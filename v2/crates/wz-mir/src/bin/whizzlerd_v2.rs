@@ -326,9 +326,129 @@ fn evaluate_two_tier_rss(
     }
 }
 
+/// Workaround for an upstream macOS `libmimalloc-sys` v0.1.49 bug: `mi_malloc_zone`
+/// declares `version = 10`, which causes `libsystem_malloc`'s `_malloc_fork_child` to
+/// invoke `zone->introspect->reinit_lock(zone)` on every `fork()` (e.g. when `rustc`
+/// spawns `cc`), but `alloc-override-zone.c` leaves `reinit_lock` NULL.
+#[cfg(target_os = "macos")]
+fn patch_macos_mimalloc_fork_hook() {
+    #[repr(C)]
+    struct AppleMallocIntrospection {
+        enumerator: *const libc::c_void,
+        good_size: *const libc::c_void,
+        check: *const libc::c_void,
+        print: *const libc::c_void,
+        log: *const libc::c_void,
+        force_lock: *const libc::c_void,
+        force_unlock: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+        statistics: *const libc::c_void,
+        zone_locked: *const libc::c_void,
+        enable_discharge_checking: *const libc::c_void,
+        disable_discharge_checking: *const libc::c_void,
+        discharge: *const libc::c_void,
+        enumerate_discharged_pointers: *const libc::c_void,
+        reinit_lock: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    }
+
+    #[repr(C)]
+    struct AppleMallocZone {
+        reserved1: *mut libc::c_void,
+        reserved2: *mut libc::c_void,
+        size: *const libc::c_void,
+        malloc: *const libc::c_void,
+        calloc: *const libc::c_void,
+        valloc: *const libc::c_void,
+        free: *const libc::c_void,
+        realloc: *const libc::c_void,
+        destroy: *const libc::c_void,
+        zone_name: *const libc::c_char,
+        batch_malloc: *const libc::c_void,
+        batch_free: *const libc::c_void,
+        introspect: *mut AppleMallocIntrospection,
+        version: libc::c_uint,
+    }
+
+    unsafe extern "C" fn noop_reinit_lock(_zone: *mut libc::c_void) {}
+
+    unsafe extern "C" {
+        fn malloc_get_all_zones(
+            task: libc::c_uint,
+            reader: *const libc::c_void,
+            addresses: *mut *mut *mut AppleMallocZone,
+            count: *mut libc::c_uint,
+        ) -> libc::c_int;
+        fn malloc_get_zone_name(zone: *mut AppleMallocZone) -> *const libc::c_char;
+    }
+
+    // SAFETY: `malloc_get_all_zones(0, NULL, ...)` enumerates all registered zones in the
+    // current process. For the `"mimalloc"` zone (version >= 9), we fill in its missing
+    // `reinit_lock` callback inside mimalloc's writable `static mi_introspect`.
+    unsafe {
+        let mut zones: *mut *mut AppleMallocZone = std::ptr::null_mut();
+        let mut count: libc::c_uint = 0;
+        if malloc_get_all_zones(0, std::ptr::null(), &mut zones, &mut count) != 0
+            || zones.is_null()
+        {
+            return;
+        }
+        for i in 0..(count as usize) {
+            let zone = *zones.add(i);
+            if zone.is_null() {
+                continue;
+            }
+            let name_ptr = malloc_get_zone_name(zone);
+            if name_ptr.is_null() {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(name_ptr);
+            if name.to_bytes() != b"mimalloc" || (*zone).version < 9 || (*zone).introspect.is_null()
+            {
+                continue;
+            }
+            if (*(*zone).introspect).reinit_lock.is_none() {
+                (*(*zone).introspect).reinit_lock =
+                    (*(*zone).introspect).force_unlock.or(Some(noop_reinit_lock));
+            }
+        }
+    }
+}
+
+/// Configures mimalloc defaults for `whizzlerd-v2` so empty compile-time heap segments can
+/// be returned directly to the OS kernel via `munmap()` on `mi_collect(true)` instead of
+/// staying pinned in a persistent 1 GiB arena reservation.
+fn configure_daemon_allocator() {
+    #[cfg(target_os = "macos")]
+    patch_macos_mimalloc_fork_hook();
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    unsafe {
+        // Mimalloc v3 `mi_option_t` ordinals (verified against `libmimalloc-sys` v0.1.49 /
+        // mimalloc 3.3.2 `include/mimalloc.h`):
+        // - 15: `mi_option_purge_delay` (keep pages warm for 500 ms mid-compile; explicit
+        //       `mi_collect(true)` still purges immediately between compiles)
+        // - 23: `mi_option_arena_reserve` (0 = do not pin a persistent 1 GiB arena)
+        // - 26: `mi_option_disallow_arena_alloc` (1 = allocate OS segments directly so
+        //       `mi_collect(true)` immediately `munmap()`s empty segments)
+        if libmimalloc_sys::mi_version() >= 30000 {
+            const MI_OPTION_PURGE_DELAY: libc::c_int = 15;
+            const MI_OPTION_ARENA_RESERVE: libc::c_int = 23;
+            const MI_OPTION_DISALLOW_ARENA_ALLOC: libc::c_int = 26;
+            libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 500);
+            libmimalloc_sys::mi_option_set_default(MI_OPTION_ARENA_RESERVE, 0);
+            libmimalloc_sys::mi_option_set_default(MI_OPTION_DISALLOW_ARENA_ALLOC, 1);
+        }
+    }
+}
+
 /// Advises the OS allocator to return freed pages (such as rustc compile arenas) back
-/// to the kernel so resident worker RSS drops immediately after a soft cache reset.
+/// to the kernel so resident worker RSS drops immediately between compiles.
 fn release_malloc_pages() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // SAFETY: `mi_collect(true)` is thread-safe and force-collects empty pages/segments,
+    // returning them to the kernel via `munmap()` when arena reservation is disabled.
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
@@ -338,7 +458,7 @@ fn release_malloc_pages() {
             ) -> libc::size_t;
         }
         // SAFETY: Passing NULL for `zone` and `0` for `goal` is Apple's documented
-        // `<malloc/malloc.h>` API to purge unused pages across all malloc zones.
+        // `<malloc/malloc.h>` API to purge unused pages across any remaining system zones.
         unsafe {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
@@ -390,10 +510,9 @@ fn args_are_o0(args: &[String]) -> bool {
 }
 
 /// Checks resident memory after a compile finishes (under `compile_lock`).
-/// - Tier 0 (macOS): on non-delta compiles, only trims freed malloc pages when RSS
-///   exceeds 85% of `soft_rss_bytes` (or `hard_rss_bytes` if soft is unset) so normal
-///   cold compiles and warm delta edits never thrash `malloc_zone_pressure_relief`
-///   page faults after every crate.
+/// - Tier 0: calls `release_malloc_pages()` (`mi_collect(true)` on Unix, ~20 µs) after
+///   every compile so freed `rustc_driver` arenas are returned to the OS immediately
+///   instead of staying pinned at the worker's all-time high-water mark.
 /// - Tier 1 (soft): if RSS still exceeds `soft_rss_bytes` (clamped to `hard_rss_bytes` when
 ///   both are set), clears daemon caches (`global_rmeta_cache`, `prune_cache`,
 ///   `global_content_cache`) and purges malloc pages without killing the warm worker, then
@@ -405,28 +524,13 @@ fn maybe_recycle_worker(
     shared: &DaemonShared,
     soft_rss_bytes: Option<u64>,
     hard_rss_bytes: Option<u64>,
-    skip_macos_trim: bool,
+    _skip_macos_trim: bool,
 ) {
+    release_malloc_pages();
     if soft_rss_bytes.is_none() && hard_rss_bytes.is_none() {
         return;
     }
-    let mut initial_rss = current_rss_bytes();
-    if cfg!(target_os = "macos")
-        && !skip_macos_trim
-        && let Some(rss) = initial_rss
-    {
-        let trim_limit = match (soft_rss_bytes, hard_rss_bytes) {
-            (Some(soft), Some(hard)) => Some(soft.min(hard)),
-            (soft, hard) => soft.or(hard),
-        };
-        let trim_threshold = trim_limit
-            .map(|limit| limit.saturating_mul(85) / 100)
-            .unwrap_or(u64::MAX);
-        if rss > trim_threshold {
-            release_malloc_pages();
-            initial_rss = current_rss_bytes();
-        }
-    }
+    let initial_rss = current_rss_bytes();
     let action = evaluate_two_tier_rss(initial_rss, soft_rss_bytes, hard_rss_bytes, || {
         reset_daemon_state();
         release_malloc_pages();
@@ -3373,6 +3477,7 @@ fn run_windows_daemon(cfg: CliConfig) -> io::Result<()> {
 }
 
 fn main() {
+    configure_daemon_allocator();
     let cfg = match parse_cli() {
         Ok(c) => c,
         Err(e) => {

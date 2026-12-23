@@ -24,6 +24,9 @@ use wire::{CrewLine, CrewOrder, FrameVerdict};
 
 /// Connect timeout for a running worker.
 const REACH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Warm workers retained per lane when all builds finish (keeps single-edit and 4-way
+/// parallel worktree edits hot with zero cold-spawn penalty while releasing burst workers).
+pub const WARM_RESERVE_BERTHS: usize = 4;
 
 /// What the pool did with the last compile of this process (the wrapper runs one unit).
 #[derive(Clone, Debug, PartialEq)]
@@ -340,9 +343,81 @@ fn summon_worker(
     inject_default_env(&mut env, names::RMETA_CACHE_MB, dynamic_rmeta_cache_mb(berth_count));
     inject_default_env(&mut env, names::WORKER_SOFT_RSS_MB, dynamic_worker_soft_rss_mb(berth_count));
     inject_default_env(&mut env, names::WORKER_MAX_RSS_MB, dynamic_worker_max_rss_mb(berth_count));
-    let launched = launch::launch_worker(whizzlerd, &files.rendezvous, &env).map_err(Some)?;
+    // Ensure mimalloc inside `whizzlerd-v2` reads arena/purge defaults during early
+    // `mi_process_init()` so `mi_collect(true)` immediately `munmap()`s empty compile arenas.
+    inject_default_env(&mut env, "MIMALLOC_ARENA_RESERVE", 0);
+    inject_default_env(&mut env, "MIMALLOC_DISALLOW_ARENA_ALLOC", 1);
+    inject_default_env(&mut env, "MIMALLOC_PURGE_DELAY", 500);
+    let idle_secs = if usize::from(files.berth) >= WARM_RESERVE_BERTHS {
+        launch::SURPLUS_IDLE_SECS
+    } else {
+        launch::IDLE_SECS
+    };
+    let launched = launch::launch_worker_with_idle(whizzlerd, &files.rendezvous, &env, idle_secs).map_err(Some)?;
     let _ = whizzler_depot::swap_in_owner_note(&files.badge, badge_text(mark, launched.pid).as_bytes());
     CrewLine::reach(&files.rendezvous, REACH_TIMEOUT).map_err(|e| Some(format!("cannot reach the new worker ({e})")))
+}
+
+/// Retires idle surplus cold-burst workers beyond `keep_per_lane` once no builds are active,
+/// keeping up to `keep_per_lane` warm workers per lane ready for subsequent incremental or
+/// parallel edits. Never blocks on or disturbs a busy worker or an active concurrent build.
+pub fn trim_surplus_idle_workers(home: &Path, keep_per_lane: usize) -> usize {
+    if crate::budget::SeatBoard::active_build_count(home) > 0 {
+        return 0;
+    }
+    let sightings = crate::poolmap::sight_crew(home);
+    if sightings.len() <= keep_per_lane {
+        return 0;
+    }
+    let mut by_lane: std::collections::BTreeMap<crate::poolmap::Lane, Vec<crate::poolmap::CrewSighting>> =
+        std::collections::BTreeMap::new();
+    for s in sightings {
+        by_lane.entry(s.lane).or_default().push(s);
+    }
+    let mut retired = 0usize;
+    for (lane, entries) in by_lane {
+        if entries.len() <= keep_per_lane {
+            continue;
+        }
+        let excess = entries.len() - keep_per_lane;
+        let mut lane_retired = 0usize;
+        // Prefer retiring higher-numbered burst berths first; only touch berths whose
+        // non-blocking lock succeeds while no other build is active.
+        let mut to_close: Vec<(berth::BerthHold, CrewLine)> = Vec::new();
+        for s in entries.into_iter().rev() {
+            if lane_retired + to_close.len() >= excess {
+                break;
+            }
+            if crate::budget::SeatBoard::active_build_count(home) > 0 {
+                break;
+            }
+            let Some(hold) = berth::take_berth(home, lane, &[s.berth]) else {
+                continue;
+            };
+            if crate::budget::SeatBoard::active_build_count(home) > 0 {
+                break;
+            }
+            if let Ok(mut line) = CrewLine::reach(&hold.files.rendezvous, Duration::from_millis(200)) {
+                line.wait_cap(Some(Duration::from_millis(500)));
+                if line.send_bytes(b"SHUTDOWN\n").is_ok() {
+                    let _ = line.take_reply();
+                    to_close.push((hold, line));
+                    continue;
+                }
+            }
+            let _ = std::fs::remove_file(&hold.files.rendezvous);
+            let _ = std::fs::remove_file(&hold.files.badge);
+            lane_retired += 1;
+        }
+        for (hold, mut line) in to_close {
+            line.await_close();
+            let _ = std::fs::remove_file(&hold.files.rendezvous);
+            let _ = std::fs::remove_file(&hold.files.badge);
+            lane_retired += 1;
+        }
+        retired += lane_retired;
+    }
+    retired
 }
 
 /// How long a worker that sent something unreadable gets to stop on its own once the
@@ -526,5 +601,28 @@ mod prewarm_tests {
         assert_eq!(dynamic_worker_max_rss_mb(7), 658);
         assert_eq!(dynamic_worker_max_rss_mb(8), 576);
         assert_eq!(dynamic_worker_max_rss_mb(16), 576);
+    }
+
+    #[test]
+    fn trim_surplus_idle_workers_retires_only_excess_idle_berths() {
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let home = crate::chores::burrow::scratch_den_in(&base, "pool-trim");
+        berth::ready_quarters(&home).unwrap();
+        let mark = "d".repeat(64);
+        let pid = std::process::id();
+        for b in 0..6u8 {
+            let f = crate::poolmap::berth_files(&home, crate::poolmap::Lane::Many, b);
+            std::fs::write(&f.badge, berth::badge_text(&mark, pid)).unwrap();
+            std::fs::write(&f.rendezvous, b"").unwrap();
+        }
+        // Hold berth 5 as busy: trimming to 4 must skip busy berth 5 and retire berths 4 and 3.
+        let busy = berth::take_berth(&home, crate::poolmap::Lane::Many, &[5]).unwrap();
+        assert_eq!(trim_surplus_idle_workers(&home, 4), 2);
+        let remaining: Vec<u8> = crate::poolmap::sight_crew(&home).into_iter().map(|s| s.berth).collect();
+        assert_eq!(remaining, vec![0, 1, 2, 5]);
+        // Trimming again when <= 4 remain is a no-op.
+        assert_eq!(trim_surplus_idle_workers(&home, 4), 0);
+        drop(busy);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

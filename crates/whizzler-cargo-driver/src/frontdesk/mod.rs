@@ -709,6 +709,9 @@ impl BuildErrand<'_> {
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);
         drop(rundir);
+        if !knobs.pool_off && knobs.pool_size.is_none() {
+            let _ = crate::pool::trim_surplus_idle_workers(&ctx.home, crate::pool::WARM_RESERVE_BERTHS);
+        }
 
         if code != RunCode::OK && hot_outcome == HotOutcome::Unchanged {
             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);

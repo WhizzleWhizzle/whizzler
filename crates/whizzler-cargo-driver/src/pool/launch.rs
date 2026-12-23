@@ -19,6 +19,8 @@ use crate::toolfacts::run::exe_leaf;
 pub const READY_WAIT: Duration = Duration::from_secs(10);
 /// Pool workers exit after this many idle seconds.
 pub const IDLE_SECS: u32 = 300;
+/// Surplus cold-burst workers beyond the warm reserve exit faster when idle.
+pub const SURPLUS_IDLE_SECS: u32 = 30;
 /// The fd sweep never looks past this descriptor, whatever the limit says.
 pub const FD_SWEEP_CEILING_COUNT: i64 = 4096;
 
@@ -113,10 +115,20 @@ fn next_ready_poll_delay(current: Duration) -> Duration {
     }
 }
 
-/// Starts whizzlerd on `rendezvous` and waits for it to listen.
+/// Starts whizzlerd on `rendezvous` and waits for it to listen, using [`IDLE_SECS`].
 pub fn launch_worker(whizzlerd: &Path, rendezvous: &Path, env: &[(OsString, OsString)]) -> Result<Launched, String> {
+    launch_worker_with_idle(whizzlerd, rendezvous, env, IDLE_SECS)
+}
+
+/// Starts whizzlerd on `rendezvous` with an explicit idle timeout and waits for it to listen.
+pub fn launch_worker_with_idle(
+    whizzlerd: &Path,
+    rendezvous: &Path,
+    env: &[(OsString, OsString)],
+    idle_secs: u32,
+) -> Result<Launched, String> {
     let mut cmd = Command::new(whizzlerd);
-    cmd.arg("--sock").arg(rendezvous).arg("--idle-secs").arg(IDLE_SECS.to_string());
+    cmd.arg("--sock").arg(rendezvous).arg("--idle-secs").arg(idle_secs.to_string());
     cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::null()).stderr(Stdio::null());
     if let Some(dir) = rendezvous.parent() {
@@ -126,7 +138,7 @@ pub fn launch_worker(whizzlerd: &Path, rendezvous: &Path, env: &[(OsString, OsSt
     if cfg!(windows) {
         #[cfg(windows)]
         {
-            let proc = win_spawn::spawn_detached_no_inherit(whizzlerd, rendezvous, env)?;
+            let proc = win_spawn::spawn_detached_no_inherit(whizzlerd, rendezvous, env, idle_secs)?;
             let pid = proc.pid();
             let deadline = Instant::now() + READY_WAIT;
             let mut delay = Duration::from_millis(1);
@@ -264,7 +276,7 @@ mod win_spawn {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{IDLE_SECS, WORKER_NO_CONSOLE_FLAG, WORKER_OWN_GROUP_FLAG};
+    use super::{WORKER_NO_CONSOLE_FLAG, WORKER_OWN_GROUP_FLAG};
 
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const WAIT_OBJECT_0: u32 = 0;
@@ -427,9 +439,10 @@ mod win_spawn {
         whizzlerd: &Path,
         rendezvous: &Path,
         env: &[(OsString, OsString)],
+        idle_secs: u32,
     ) -> Result<DetachedProc, String> {
         let app = to_wide_nul(whizzlerd.as_os_str());
-        let idle = IDLE_SECS.to_string();
+        let idle = idle_secs.to_string();
         let mut cmdline = Vec::new();
         for (idx, arg) in [
             whizzlerd.as_os_str(),
