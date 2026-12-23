@@ -34,7 +34,7 @@ pub use const_specialize::ConstSpecializePass;
 pub use dce_dse::DseAdcePass;
 pub use fill_memset::FillMemsetPass;
 pub use gvn::GvnPass;
-pub use heap_opt::{ColdSlotPromotePass, HeapOptPass};
+pub use heap_opt::{ColdSlotPromotePass, HeapOptPass, NarrowLoopArrayPass};
 pub use icf::BisimulationIcfPass;
 pub use inline::InlinePass;
 pub use instcombine::InstCombinePass;

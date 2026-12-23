@@ -41,7 +41,7 @@ use crate::analysis::{
 use crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads;
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, remove_phi_incoming, rename_phi_pred,
-    replace_all_uses_with, replace_terminator_target, unlink_inst_clean,
+    replace_all_uses_with, replace_terminator_target, replace_use_in_inst, unlink_inst_clean,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -510,7 +510,7 @@ impl FunctionPass for HeapOptPass {
         //    etc.) whose only escaping uses are cold/non-capturing calls (`VecDeque::grow`,
         //    unwind `drop_glue`), flushing/reloading the original stack slot only around those
         //    cold calls so `SroaMem2RegPass` promotes all hot accesses to SSA registers.
-        if can_cold_slot && promote_cold_call_slots(func, module, summary_ref) {
+        if can_cold_slot && promote_cold_call_slots(func, module, summary_ref, true) {
             func.recompute_cfg();
             prune_dead_blocks_and_eh_pads(func);
             func.recompute_cfg();
@@ -559,7 +559,50 @@ impl FunctionPass for ColdSlotPromotePass {
         }
         let summary = analyses.heap_opt_summary_arc();
         let summary_ref = summary.as_deref();
-        if promote_cold_call_slots(func, module, summary_ref) {
+        if promote_cold_call_slots(func, module, summary_ref, false) {
+            func.recompute_cfg();
+            prune_dead_blocks_and_eh_pads(func);
+            func.recompute_cfg();
+            Ok(PreservedAnalyses::NONE)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+/// Late `-O3` pass cloning single-exit loops behind `n <= i32::MAX` to narrow non-escaping
+/// local `i64` buffers (`___rust_alloc(n * 8, 8)`) to `i32` (`n * 4` bytes) with `SExt` loads
+/// whenever every stored value is proven in `{0, u64::MAX} ∪ [0, n)`.
+pub struct NarrowLoopArrayPass;
+
+impl FunctionPass for NarrowLoopArrayPass {
+    fn name(&self) -> &'static str {
+        "narrow-loop-array"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        module: Option<&Module>,
+        cfg: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if cfg.level != OptLevel::Aggressive || crate::optimize_for_size(cfg.level) {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        if func.blocks.is_empty() || func.aux_calls.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let Some(module) = module else {
+            return Ok(PreservedAnalyses::ALL);
+        };
+        let has_alloc = func.aux_calls.iter().any(|cd| {
+            matches!(cd.target, CallTarget::Direct(cid) if classify_callee_allocator(module, cid) == Some(AllocatorKind::Alloc))
+        });
+        if !has_alloc {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        if narrow_loop_i64_arrays(func, module) {
             func.recompute_cfg();
             prune_dead_blocks_and_eh_pads(func);
             func.recompute_cfg();
@@ -3696,6 +3739,7 @@ fn promote_cold_call_slots(
     func: &mut Function,
     module: &Module,
     summary: Option<&HeapOptSummary>,
+    defer_inlinable_vecdeque: bool,
 ) -> bool {
     let initial_slots = func.slots.len();
     if initial_slots == 0 || func.aux_calls.is_empty() {
@@ -3824,7 +3868,7 @@ fn promote_cold_call_slots(
             continue;
         }
         let slot = SlotId::from_usize(s_idx);
-        if try_promote_cold_call_slot(func, module, summary, slot) {
+        if try_promote_cold_call_slot(func, module, summary, slot, defer_inlinable_vecdeque) {
             func.recompute_cfg();
             changed = true;
         }
@@ -3837,6 +3881,7 @@ fn try_promote_cold_call_slot(
     module: &Module,
     summary: Option<&HeapOptSummary>,
     slot: SlotId,
+    defer_inlinable_vecdeque: bool,
 ) -> bool {
     let sl = &func.slots[slot.index()];
     if sl.size < 8 || sl.size > 64 || !sl.size.is_multiple_of(8) || sl.align < 8 {
@@ -4125,9 +4170,13 @@ fn try_promote_cold_call_slot(
         return false;
     }
 
-    // Defer shadow-promoting a 32-byte `VecDeque` slot inside an inlinable internal helper so
-    // an enclosing caller loop can still hoist and reuse the `VecDeque` buffer after inlining.
-    if matches!(func.meta.linkage, Linkage::Internal | Linkage::Private)
+    // During early `HeapOptPass`, defer shadow-promoting a 32-byte `VecDeque` slot inside an
+    // inlinable internal helper so an enclosing caller loop can still hoist and reuse the
+    // `VecDeque` buffer after inlining. In late `ColdSlotPromotePass` (after all inlining and
+    // loop buffer hoisting have completed), promote internal functions too—including Rust's
+    // `fn main()`, which carries `Linkage::Internal`.
+    if defer_inlinable_vecdeque
+        && matches!(func.meta.linkage, Linkage::Internal | Linkage::Private)
         && !func.meta.no_inline
         && slot_size == 32
         && cold_calls.iter().any(|&(iid, _)| {
@@ -4475,6 +4524,1557 @@ fn is_extern_global_allocator_zst_self(module: &Module, fid: FuncId, param_idx: 
         || name.contains("8allocate17h")
         || name.contains("15allocate_zeroed17h")
         || name.contains("10deallocate17h")
+}
+
+// ===========================================================================
+// 5. Guarded Loop Local `i64` -> `i32` Array Narrowing (`NarrowLoopArrayPass`)
+// ===========================================================================
+
+/// Matches `v == n * 8` (`Shl(n, 3)`, `Mul(n, 8)`, `Mul(8, n)`, or
+/// `ExtractResult(MulOverflow(n, 8), 0)`).
+fn extract_mul_by_8(func: &Function, v: ValueId) -> Option<ValueId> {
+    let meta = func
+        .value_meta(v)
+        .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))?;
+    let inst = func.insts.get(meta.def as usize)?;
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::Shl if ops.len() >= 2 => {
+            if const_int_of(func, ValueId::new(ops[1])).map(|(c, _)| c) == Some(3) {
+                Some(ValueId::new(ops[0]))
+            } else {
+                None
+            }
+        }
+        Opcode::Mul if ops.len() >= 2 => {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if const_int_of(func, b).map(|(c, _)| c) == Some(8) {
+                Some(a)
+            } else if const_int_of(func, a).map(|(c, _)| c) == Some(8) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        Opcode::ExtractResult if !ops.is_empty() && inst.aux == 0 => {
+            let agg_v = ValueId::new(ops[0]);
+            let agg_m = func
+                .value_meta(agg_v)
+                .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))?;
+            let agg_inst = func.insts.get(agg_m.def as usize)?;
+            if agg_inst.op != Opcode::MulOverflow {
+                return None;
+            }
+            let aops = func.inst_raw_operands(agg_inst);
+            if aops.len() < 2 {
+                return None;
+            }
+            let a = ValueId::new(aops[0]);
+            let b = ValueId::new(aops[1]);
+            if const_int_of(func, b).map(|(c, _)| c) == Some(8) {
+                Some(a)
+            } else if const_int_of(func, a).map(|(c, _)| c) == Some(8) {
+                Some(b)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks if a pointer value is a benign non-heap constant (`null`, dangling small align `<= 16`,
+/// `undef`/`poison`, or a load from an immutable rodata global containing a small constant `<= 16`).
+fn is_benign_nonheap_ptr(func: &Function, module: &Module, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => true,
+        Opcode::IntToPtr if !ops.is_empty() => {
+            const_int_of(func, ValueId::new(ops[0])).is_some_and(|(c, _)| c <= 16)
+        }
+        Opcode::Bitcast if !ops.is_empty() => {
+            is_benign_nonheap_ptr(func, module, ValueId::new(ops[0]))
+        }
+        Opcode::Load if !ops.is_empty() && !inst.flags.contains(InstFlags::VOLATILE) => {
+            let addr = ValueId::new(ops[0]);
+            let Some(am) = func
+                .value_meta(addr)
+                .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
+            else {
+                return false;
+            };
+            let Some(ai) = func.insts.get(am.def as usize) else {
+                return false;
+            };
+            if ai.op != Opcode::AddrOfGlobal || ai.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                return false;
+            }
+            let aops = func.inst_raw_operands(ai);
+            if aops.is_empty() {
+                return false;
+            }
+            let did = DataId::new(aops[0]);
+            let Some(dobj) = module.data_objects.get(did.index()) else {
+                return false;
+            };
+            !dobj.writable
+                && dobj.relocs.is_empty()
+                && dobj.bytes.len() >= 8
+                && u64::from_le_bytes(dobj.bytes[..8].try_into().unwrap()) <= 16
+        }
+        _ => false,
+    }
+}
+
+/// Structural proof that `callee_id` is a trivial buffer-only `Vec<T>` drop glue:
+/// it only reads the `{cap, ptr, len}` fields of its single pointer parameter `param[0]`,
+/// never dereferences the heap buffer pointer loaded from `param[0]`, performs zero writes,
+/// and only calls `___rust_dealloc`.
+fn is_dealloc_only_vec_drop_glue(module: &Module, callee_id: FuncId) -> bool {
+    let Some(callee) = module.defined_func(callee_id) else {
+        return false;
+    };
+    if callee.blocks.is_empty()
+        || callee.sig.variadic
+        || callee.params.len() != 1
+        || callee.sig.params.first() != Some(&TypeId::PTR)
+        || matches!(
+            callee.meta.linkage,
+            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+        )
+    {
+        return false;
+    }
+    let live = collect_live_insts(callee);
+    let mut param_ptrs: FxHashSet<ValueId> = FxHashSet::default();
+    param_ptrs.insert(callee.params[0]);
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &iid in &live {
+            let inst = callee.insts[iid.index()];
+            if !inst.result.is_valid() || param_ptrs.contains(&inst.result) {
+                continue;
+            }
+            let ops = callee.inst_raw_operands(&inst);
+            if matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
+                && !ops.is_empty()
+                && param_ptrs.contains(&ValueId::new(ops[0]))
+            {
+                param_ptrs.insert(inst.result);
+                progress = true;
+            }
+        }
+    }
+    let mut saw_dealloc = false;
+    for &iid in &live {
+        let inst = callee.insts[iid.index()];
+        let ops = callee.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Load if !ops.is_empty() => {
+                if !param_ptrs.contains(&ValueId::new(ops[0])) {
+                    return false;
+                }
+            }
+            Opcode::Store
+            | Opcode::Memcpy
+            | Opcode::Memmove
+            | Opcode::Memset
+            | Opcode::IndirectCall
+            | Opcode::TailCall
+            | Opcode::InlineAsm
+            | Opcode::AtomicLoad
+            | Opcode::AtomicStore
+            | Opcode::AtomicRmw
+            | Opcode::AtomicCmpXchg => return false,
+            Opcode::Call | Opcode::Invoke => {
+                let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
+                    return false;
+                };
+                let CallTarget::Direct(cid) = cd.target else {
+                    return false;
+                };
+                if classify_callee_allocator(module, cid) != Some(AllocatorKind::Dealloc) {
+                    return false;
+                }
+                saw_dealloc = true;
+            }
+            _ => {}
+        }
+    }
+    saw_dealloc
+}
+
+/// Checks if `dst_ptr` points into a local stack slot whose ONLY escaping uses across the
+/// function are `Call`/`Invoke` to `is_dealloc_only_vec_drop_glue` (plus stores/lifetimes).
+fn is_dealloc_only_slot_store(
+    func: &Function,
+    module: &Module,
+    live_insts: &[InstId],
+    dst_ptr: ValueId,
+) -> bool {
+    let Some((slot, _)) = slot_and_const_offset(func, dst_ptr) else {
+        return false;
+    };
+    let mut slot_ptrs: FxHashSet<ValueId> = FxHashSet::default();
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid() || slot_ptrs.contains(&inst.result) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if inst.op == Opcode::AddrOfSlot
+                && !ops.is_empty()
+                && SlotId::new(ops[0]) == slot
+            {
+                slot_ptrs.insert(inst.result);
+                progress = true;
+            } else if matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
+                && !ops.is_empty()
+                && slot_ptrs.contains(&ValueId::new(ops[0]))
+            {
+                slot_ptrs.insert(inst.result);
+                progress = true;
+            }
+        }
+    }
+    if slot_ptrs.is_empty() {
+        return false;
+    }
+    let mut saw_drop = false;
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.result.is_valid() && slot_ptrs.contains(&inst.result) {
+            continue;
+        }
+        if !inst_uses_any(func, &inst, |u| slot_ptrs.contains(&u)) {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Store if ops.len() >= 2 => {
+                if !slot_ptrs.contains(&ValueId::new(ops[0]))
+                    || slot_ptrs.contains(&ValueId::new(ops[1]))
+                {
+                    return false;
+                }
+            }
+            Opcode::Call | Opcode::Invoke => {
+                let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+                    return false;
+                };
+                let CallTarget::Direct(cid) = cd.target else {
+                    return false;
+                };
+                if !is_dealloc_only_vec_drop_glue(module, cid) {
+                    return false;
+                }
+                let args = call_arg_slice(func, &inst);
+                if args.len() != 1 || !slot_ptrs.contains(&ValueId::new(args[0])) {
+                    return false;
+                }
+                saw_drop = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_drop
+}
+
+enum NSource {
+    Outside(ValueId),
+    HoistSlotLoad {
+        orig_val: ValueId,
+        slot: SlotId,
+        off: u64,
+        align: u32,
+    },
+}
+
+fn narrow_loop_i64_arrays(func: &mut Function, module: &Module) -> bool {
+    let cfg_info = CfgInfo::compute(func);
+    let dom = DomTree::compute(func, &cfg_info);
+    let loops = LoopForest::compute(func, &cfg_info, &dom);
+    if loops.loops.is_empty() {
+        return false;
+    }
+    let live_insts = collect_live_insts(func);
+    for lp in &loops.loops {
+        if try_narrow_loop_i64_alloc(func, module, &cfg_info, &dom, lp, &live_insts) {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_narrow_loop_i64_alloc(
+    func: &mut Function,
+    module: &Module,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
+    lp: &LoopInfo,
+    live_insts: &[InstId],
+) -> bool {
+    let Some(ph) = lp.preheader else {
+        return false;
+    };
+    if lp.blocks.is_empty() || lp.blocks.len() > 128 {
+        return false;
+    }
+    let ph_last = func.blocks[ph.index()].last_inst;
+    if !ph_last.is_valid() {
+        return false;
+    }
+    let ph_term = func.insts[ph_last.index()];
+    if ph_term.op != Opcode::Jump
+        || func.inst_raw_operands(&ph_term).first().copied() != Some(lp.header.raw())
+    {
+        return false;
+    }
+
+    let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+
+    // Reject unsupported instructions inside `L` so cloning stays simple and verifier-clean.
+    for &bb in &lp.blocks {
+        for iid in func.block_insts(bb) {
+            let op = func.insts[iid.index()].op;
+            if matches!(
+                op,
+                Opcode::Switch
+                    | Opcode::InlineAsm
+                    | Opcode::IndirectCall
+                    | Opcode::TailCall
+                    | Opcode::VecShuffle
+                    | Opcode::LandingPad
+                    | Opcode::CatchSwitch
+                    | Opcode::CatchPad
+                    | Opcode::CleanupPad
+                    | Opcode::CleanupRet
+                    | Opcode::CatchRet
+            ) {
+                return false;
+            }
+        }
+    }
+
+    // Find a candidate `___rust_alloc(n * 8, 8)` inside `L`.
+    let mut candidate: Option<(InstId, ValueId, ValueId)> = None;
+    for &bb in &lp.blocks {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if !matches!(inst.op, Opcode::Call | Opcode::Invoke) || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+                continue;
+            };
+            let CallTarget::Direct(cid) = cd.target else {
+                continue;
+            };
+            if classify_callee_allocator(module, cid) != Some(AllocatorKind::Alloc) {
+                continue;
+            }
+            let args = call_arg_slice(func, &inst);
+            if args.len() != 2 {
+                continue;
+            }
+            let byte_sz = ValueId::new(args[0]);
+            let align_v = ValueId::new(args[1]);
+            if const_int_of(func, align_v).map(|(c, _)| c) != Some(8) {
+                continue;
+            }
+            if let Some(n_val) = extract_mul_by_8(func, byte_sz)
+                && func.value_type(n_val) == Some(TypeId::I64)
+            {
+                candidate = Some((iid, byte_sz, n_val));
+                break;
+            }
+        }
+        if candidate.is_some() {
+            break;
+        }
+    }
+    let Some((alloc_iid, alloc_byte_sz, n_val)) = candidate else {
+        return false;
+    };
+
+    // Guard against re-narrowing a loop that is already guarded by `n <= i32::MAX` from `ph`
+    // or whose preheader predecessor already branches on `n <= i32::MAX`.
+    for &pred in cfg_info.preds(ph) {
+        let last = func.blocks[pred.index()].last_inst;
+        if last.is_valid() && func.insts[last.index()].op == Opcode::Branch {
+            let bops = func.inst_raw_operands(&func.insts[last.index()]);
+            if !bops.is_empty()
+                && let Some(cm) = func.value_meta(ValueId::new(bops[0]))
+                && !cm.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(ci) = func.insts.get(cm.def as usize)
+                && ci.op == Opcode::ICmp
+                && ICmpPred::from_u16(ci.aux) == Some(ICmpPred::Ule)
+                && func.inst_raw_operands(ci).get(1).is_some_and(|&w| {
+                    const_int_of(func, ValueId::new(w)).map(|(c, _)| c) == Some(i32::MAX as u128)
+                })
+            {
+                return false;
+            }
+        }
+    }
+
+    // Resolve `n_val` at `ph`: either already dominates `ph`, or is an invariant non-escaping
+    // stack-slot load inside `L` (e.g., `edges.len()`).
+    let n_source = {
+        let meta = match func.value_meta(n_val) {
+            Some(m) => *m,
+            None => return false,
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            NSource::Outside(n_val)
+        } else {
+            let def_bb = func.inst_links[meta.def as usize].block;
+            if !loop_blocks.contains(&def_bb) && dom.dominates(def_bb, ph) {
+                NSource::Outside(n_val)
+            } else if loop_blocks.contains(&def_bb) {
+                let def_inst = func.insts[meta.def as usize];
+                let dops = func.inst_raw_operands(&def_inst);
+                if def_inst.op != Opcode::Load
+                    || def_inst.flags.contains(InstFlags::VOLATILE)
+                    || dops.is_empty()
+                {
+                    return false;
+                }
+                let Some((slot, off)) = slot_and_const_offset(func, ValueId::new(dops[0])) else {
+                    return false;
+                };
+                // Verify `slot` is never mutated or passed to any call inside `L`.
+                for &bb in &lp.blocks {
+                    for iid in func.block_insts(bb) {
+                        let inst = func.insts[iid.index()];
+                        let ops = func.inst_raw_operands(&inst);
+                        match inst.op {
+                            Opcode::Store if !ops.is_empty() => {
+                                if slot_and_const_offset(func, ValueId::new(ops[0]))
+                                    .is_some_and(|(s, _)| s == slot)
+                                {
+                                    return false;
+                                }
+                            }
+                            Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
+                                if !ops.is_empty() =>
+                            {
+                                if slot_and_const_offset(func, ValueId::new(ops[0]))
+                                    .is_some_and(|(s, _)| s == slot)
+                                {
+                                    return false;
+                                }
+                            }
+                            Opcode::Call | Opcode::Invoke => {
+                                for &a in call_arg_slice(func, &inst) {
+                                    if slot_and_const_offset(func, ValueId::new(a))
+                                        .is_some_and(|(s, _)| s == slot)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let align = dops.get(1).copied().unwrap_or(8).clamp(1, 8);
+                NSource::HoistSlotLoad {
+                    orig_val: n_val,
+                    slot,
+                    off,
+                    align,
+                }
+            } else {
+                return false;
+            }
+        }
+    };
+
+    // Track all base pointers (offset 0) and integer-cast carriers (`ptrtoint`/`inttoptr`,
+    // `PtrOffset(_, 0)`, `Bitcast`, `Phi`, `Select`) derived from `alloc_iid.result` using a
+    // greatest-fixed-point (optimistic expand + sound prune) closure so loop-carried Phi SCCs
+    // (such as `cache_loop_alloc_pairs` cache pointers) are tracked cleanly.
+    let alloc_res = func.insts[alloc_iid.index()].result;
+    let mut base_ptrs: FxHashSet<ValueId> = FxHashSet::default();
+    let mut base_ints: FxHashSet<ValueId> = FxHashSet::default();
+    base_ptrs.insert(alloc_res);
+    // Phase 1: optimistic forward expansion.
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid() {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if !base_ptrs.contains(&inst.result) {
+                match inst.op {
+                    Opcode::Bitcast if !ops.is_empty() => {
+                        if func.value_type(inst.result) == Some(TypeId::PTR)
+                            && base_ptrs.contains(&ValueId::new(ops[0]))
+                        {
+                            base_ptrs.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::PtrOffset if ops.len() >= 2 => {
+                        if base_ptrs.contains(&ValueId::new(ops[0]))
+                            && const_int_of(func, ValueId::new(ops[1])).map(|(c, _)| c) == Some(0)
+                        {
+                            base_ptrs.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::IntToPtr if !ops.is_empty() => {
+                        if base_ints.contains(&ValueId::new(ops[0])) {
+                            base_ptrs.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::Phi if func.value_type(inst.result) == Some(TypeId::PTR) => {
+                        if func
+                            .phi_incomings(&inst)
+                            .iter()
+                            .any(|&(_, v)| base_ptrs.contains(&v))
+                        {
+                            base_ptrs.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::Select
+                        if ops.len() >= 3
+                            && func.value_type(inst.result) == Some(TypeId::PTR) =>
+                    {
+                        let t = ValueId::new(ops[1]);
+                        let f = ValueId::new(ops[2]);
+                        if base_ptrs.contains(&t) || base_ptrs.contains(&f) {
+                            base_ptrs.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !base_ints.contains(&inst.result) {
+                match inst.op {
+                    Opcode::PtrToInt if !ops.is_empty() => {
+                        if base_ptrs.contains(&ValueId::new(ops[0])) {
+                            base_ints.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::Phi if func.value_type(inst.result) == Some(TypeId::I64) => {
+                        if func
+                            .phi_incomings(&inst)
+                            .iter()
+                            .any(|&(_, v)| base_ints.contains(&v))
+                        {
+                            base_ints.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    Opcode::Select
+                        if ops.len() >= 3
+                            && func.value_type(inst.result) == Some(TypeId::I64) =>
+                    {
+                        let t = ValueId::new(ops[1]);
+                        let f = ValueId::new(ops[2]);
+                        if base_ints.contains(&t) || base_ints.contains(&f) {
+                            base_ints.insert(inst.result);
+                            progress = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Phase 2: sound greatest-fixed-point pruning of any Phi/Select merging unknown values.
+    let mut pruned = true;
+    while pruned {
+        pruned = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid() || inst.result == alloc_res {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if base_ptrs.contains(&inst.result) {
+                let keep = match inst.op {
+                    Opcode::Bitcast | Opcode::PtrOffset => {
+                        !ops.is_empty() && base_ptrs.contains(&ValueId::new(ops[0]))
+                    }
+                    Opcode::IntToPtr => {
+                        !ops.is_empty() && base_ints.contains(&ValueId::new(ops[0]))
+                    }
+                    Opcode::Phi => {
+                        let incs = func.phi_incomings(&inst);
+                        !incs.is_empty()
+                            && incs.iter().all(|&(_, v)| {
+                                base_ptrs.contains(&v) || is_benign_nonheap_ptr(func, module, v)
+                            })
+                    }
+                    Opcode::Select if ops.len() >= 3 => {
+                        let t = ValueId::new(ops[1]);
+                        let f = ValueId::new(ops[2]);
+                        (base_ptrs.contains(&t) || is_benign_nonheap_ptr(func, module, t))
+                            && (base_ptrs.contains(&f) || is_benign_nonheap_ptr(func, module, f))
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    base_ptrs.remove(&inst.result);
+                    pruned = true;
+                }
+            }
+            if base_ints.contains(&inst.result) {
+                let keep = match inst.op {
+                    Opcode::PtrToInt => {
+                        !ops.is_empty() && base_ptrs.contains(&ValueId::new(ops[0]))
+                    }
+                    Opcode::Phi => {
+                        let incs = func.phi_incomings(&inst);
+                        !incs.is_empty()
+                            && incs.iter().all(|&(_, v)| {
+                                base_ints.contains(&v)
+                                    || const_int_of(func, v).is_some_and(|(c, _)| c <= 16)
+                            })
+                    }
+                    Opcode::Select if ops.len() >= 3 => {
+                        let t = ValueId::new(ops[1]);
+                        let f = ValueId::new(ops[2]);
+                        (base_ints.contains(&t)
+                            || const_int_of(func, t).is_some_and(|(c, _)| c <= 16))
+                            && (base_ints.contains(&f)
+                                || const_int_of(func, f).is_some_and(|(c, _)| c <= 16))
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    base_ints.remove(&inst.result);
+                    pruned = true;
+                }
+            }
+        }
+    }
+
+    // Verify no `base_int` escapes (only `ICmp`, `IntToPtr` in `base_ptrs`, or `Phi`/`Select` in `base_ints`).
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if !inst_uses_any(func, &inst, |u| base_ints.contains(&u)) {
+            continue;
+        }
+        let ok = inst.op == Opcode::ICmp
+            || (inst.op == Opcode::IntToPtr
+                && inst.result.is_valid()
+                && base_ptrs.contains(&inst.result))
+            || (matches!(inst.op, Opcode::Phi | Opcode::Select)
+                && inst.result.is_valid()
+                && base_ints.contains(&inst.result));
+        if !ok {
+            return false;
+        }
+    }
+
+    // Collect `elem_ptrs`: `PtrOffset(base_ptr, idx * 8)` (offset-0 already tracked in `base_ptrs`).
+    let mut elem_ptrs: FxHashMap<ValueId, (InstId, Option<ValueId>)> = FxHashMap::default();
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::PtrOffset && inst.result.is_valid() {
+            if base_ptrs.contains(&inst.result) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() >= 2 && base_ptrs.contains(&ValueId::new(ops[0])) {
+                let bb = func.inst_links[iid.index()].block;
+                if !loop_blocks.contains(&bb) {
+                    return false;
+                }
+                let off_v = ValueId::new(ops[1]);
+                if let Some(idx) = extract_mul_by_8(func, off_v) {
+                    elem_ptrs.insert(inst.result, (iid, Some(idx)));
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Collect all size values matching `n_val * 8` inside `L` (and their Phi/Select cache carriers).
+    let mut size_mul8_vals: FxHashSet<ValueId> = FxHashSet::default();
+    size_mul8_vals.insert(alloc_byte_sz);
+    for &bb in &lp.blocks {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.result.is_valid() && extract_mul_by_8(func, inst.result) == Some(n_val) {
+                size_mul8_vals.insert(inst.result);
+            }
+        }
+    }
+
+    // Track `c_sz` cache carriers (`Phi` / `Select` merging `size_mul8_vals` and `0`) via
+    // greatest-fixed-point closure so loop-carried `c_sz` Phi SCCs are tracked cleanly.
+    let mut size_carriers: FxHashSet<ValueId> = size_mul8_vals.clone();
+    let mut sz_prog = true;
+    while sz_prog {
+        sz_prog = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid() || size_carriers.contains(&inst.result) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::Phi => {
+                    if func
+                        .phi_incomings(&inst)
+                        .iter()
+                        .any(|&(_, v)| size_carriers.contains(&v))
+                    {
+                        size_carriers.insert(inst.result);
+                        sz_prog = true;
+                    }
+                }
+                Opcode::Select if ops.len() >= 3 => {
+                    let t = ValueId::new(ops[1]);
+                    let f = ValueId::new(ops[2]);
+                    if size_carriers.contains(&t) || size_carriers.contains(&f) {
+                        size_carriers.insert(inst.result);
+                        sz_prog = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut sz_pruned = true;
+    while sz_pruned {
+        sz_pruned = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid()
+                || !size_carriers.contains(&inst.result)
+                || size_mul8_vals.contains(&inst.result)
+            {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            let keep = match inst.op {
+                Opcode::Phi => {
+                    let incs = func.phi_incomings(&inst);
+                    !incs.is_empty()
+                        && incs.iter().all(|&(_, v)| {
+                            size_carriers.contains(&v)
+                                || const_int_of(func, v).map(|(c, _)| c) == Some(0)
+                        })
+                }
+                Opcode::Select if ops.len() >= 3 => {
+                    let t = ValueId::new(ops[1]);
+                    let f = ValueId::new(ops[2]);
+                    (size_carriers.contains(&t)
+                        || const_int_of(func, t).map(|(c, _)| c) == Some(0))
+                        && (size_carriers.contains(&f)
+                            || const_int_of(func, f).map(|(c, _)| c) == Some(0))
+                }
+                _ => false,
+            };
+            if !keep {
+                size_carriers.remove(&inst.result);
+                sz_pruned = true;
+            }
+        }
+    }
+
+    // Classify and verify EVERY use of every `base_ptr` and `elem_ptr` across the entire function.
+    let mut narrow_loads: Vec<InstId> = Vec::new();
+    let mut narrow_stores: Vec<(InstId, ValueId)> = Vec::new();
+    let mut narrow_memsets: Vec<InstId> = Vec::new();
+    let mut dealloc_in_loop: Vec<InstId> = Vec::new();
+    let mut narrow_alloc_size = true;
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if iid == alloc_iid {
+            continue;
+        }
+        let bb = func.inst_links[iid.index()].block;
+        let uses_base = inst_uses_any(func, &inst, |u| base_ptrs.contains(&u));
+        let uses_elem = inst_uses_any(func, &inst, |u| elem_ptrs.contains_key(&u));
+        if !uses_base && !uses_elem {
+            continue;
+        }
+        if matches!(
+            inst.op,
+            Opcode::Phi | Opcode::Select | Opcode::Bitcast | Opcode::PtrOffset
+        ) && inst.result.is_valid()
+            && base_ptrs.contains(&inst.result)
+        {
+            continue;
+        }
+        if inst.op == Opcode::PtrToInt
+            && inst.result.is_valid()
+            && base_ints.contains(&inst.result)
+        {
+            continue;
+        }
+        if inst.op == Opcode::PtrOffset
+            && inst.result.is_valid()
+            && elem_ptrs.contains_key(&inst.result)
+        {
+            continue;
+        }
+
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::ICmp | Opcode::PtrToInt => {
+                if uses_elem {
+                    return false;
+                }
+            }
+            Opcode::Load if !ops.is_empty() && inst.result.is_valid() => {
+                if !loop_blocks.contains(&bb)
+                    || inst.flags.contains(InstFlags::VOLATILE)
+                    || func.value_type(inst.result) != Some(TypeId::I64)
+                {
+                    return false;
+                }
+                let p = ValueId::new(ops[0]);
+                if !base_ptrs.contains(&p) && !elem_ptrs.contains_key(&p) {
+                    return false;
+                }
+                narrow_loads.push(iid);
+            }
+            Opcode::Store if ops.len() >= 2 => {
+                let p = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                if base_ptrs.contains(&val) {
+                    // Allow storing the base pointer into a local `Vec` struct slot whose ONLY
+                    // escaping use is a trivial buffer-only `drop_glue` (dealloc only, never reads
+                    // elements). Keep `alloc`/`dealloc` at original `n * 8` size for exact ABI match.
+                    if !uses_elem
+                        && !inst.flags.contains(InstFlags::VOLATILE)
+                        && is_dealloc_only_slot_store(func, module, live_insts, p)
+                    {
+                        narrow_alloc_size = false;
+                        continue;
+                    }
+                    return false;
+                }
+                if elem_ptrs.contains_key(&val) {
+                    return false;
+                }
+                if !loop_blocks.contains(&bb) || inst.flags.contains(InstFlags::VOLATILE) {
+                    return false;
+                }
+                if (!base_ptrs.contains(&p) && !elem_ptrs.contains_key(&p))
+                    || func.value_type(val) != Some(TypeId::I64)
+                {
+                    return false;
+                }
+                narrow_stores.push((iid, val));
+            }
+            Opcode::Memset if ops.len() >= 3 => {
+                if !loop_blocks.contains(&bb)
+                    || inst.flags.contains(InstFlags::VOLATILE)
+                    || uses_elem
+                {
+                    return false;
+                }
+                let dst = ValueId::new(ops[0]);
+                let byte_v = ValueId::new(ops[1]);
+                let len_v = ValueId::new(ops[2]);
+                if !base_ptrs.contains(&dst)
+                    || !matches!(const_int_of(func, byte_v).map(|(c, _)| c), Some(0 | 0xFF))
+                    || !size_mul8_vals.contains(&len_v)
+                {
+                    return false;
+                }
+                narrow_memsets.push(iid);
+            }
+            Opcode::Call | Opcode::Invoke => {
+                if uses_elem {
+                    return false;
+                }
+                let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+                    return false;
+                };
+                let CallTarget::Direct(cid) = cd.target else {
+                    return false;
+                };
+                if classify_callee_allocator(module, cid) != Some(AllocatorKind::Dealloc) {
+                    return false;
+                }
+                let args = call_arg_slice(func, &inst);
+                if args.len() != 3
+                    || !base_ptrs.contains(&ValueId::new(args[0]))
+                    || !size_carriers.contains(&ValueId::new(args[1]))
+                {
+                    return false;
+                }
+                // If dealloc uses a dynamic align Phi (from loop-cached alloc) instead of const 8,
+                // keep `alloc`/`dealloc` at original `n * 8` size.
+                if const_int_of(func, ValueId::new(args[2])).map(|(c, _)| c) != Some(8) {
+                    narrow_alloc_size = false;
+                }
+                if loop_blocks.contains(&bb) {
+                    dealloc_in_loop.push(iid);
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    if narrow_loads.is_empty() || narrow_stores.is_empty() {
+        return false;
+    }
+
+    // Determine whether we can also narrow `alloc`/`dealloc` byte sizes (`n * 8 -> n * 4`),
+    // or safely keep `alloc`/`dealloc` at `n * 8` and narrow only `Memset` + element accesses.
+    let mut sz_rewrite_uses: Vec<(InstId, ValueId)> = Vec::new();
+    if narrow_alloc_size {
+        for &bb in &lp.blocks {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                let mut touched: Vec<ValueId> = Vec::new();
+                for_each_inst_value_use(func, &inst, |u| {
+                    if size_mul8_vals.contains(&u) && !touched.contains(&u) {
+                        touched.push(u);
+                    }
+                });
+                if touched.is_empty() {
+                    continue;
+                }
+                let allow = iid == alloc_iid
+                    || narrow_memsets.contains(&iid)
+                    || dealloc_in_loop.contains(&iid)
+                    || (matches!(inst.op, Opcode::Phi | Opcode::Select)
+                        && inst.result.is_valid()
+                        && size_carriers.contains(&inst.result))
+                    || (inst.op == Opcode::ICmp && {
+                        let ops = func.inst_raw_operands(&inst);
+                        ops.len() >= 2 && {
+                            let a = ValueId::new(ops[0]);
+                            let b = ValueId::new(ops[1]);
+                            let other = if size_mul8_vals.contains(&a) { b } else { a };
+                            size_carriers.contains(&other)
+                                || const_int_of(func, other).is_some_and(|(c, _)| {
+                                    c == 0
+                                        || c == 0x7FFF_FFFF_FFFF_FFF8
+                                        || c == (i64::MAX as u128)
+                                })
+                        }
+                    })
+                    || (matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                        && func.blocks[bb.index()].cold);
+                if !allow {
+                    narrow_alloc_size = false;
+                    sz_rewrite_uses.clear();
+                    break;
+                }
+                for u in touched {
+                    sz_rewrite_uses.push((iid, u));
+                }
+            }
+            if !narrow_alloc_size {
+                break;
+            }
+        }
+    }
+    if !narrow_alloc_size {
+        // Keep `alloc`, `dealloc`, and `c_sz` at `n * 8`; rewrite ONLY `Memset` length to `n * 4`.
+        for &miid in &narrow_memsets {
+            let ops = func.inst_raw_operands(&func.insts[miid.index()]);
+            if ops.len() >= 3 {
+                sz_rewrite_uses.push((miid, ValueId::new(ops[2])));
+            }
+        }
+    }
+
+    // Prove via DomTree DFS that every stored value in `narrow_stores` is in `{0, u64::MAX} ∪ [0, n)`.
+    let store_set: FxHashMap<InstId, ValueId> = narrow_stores.iter().copied().collect();
+    let mut proven_stores: FxHashSet<InstId> = FxHashSet::default();
+    {
+        enum Ev {
+            Enter(BlockId, Option<ValueId>),
+            Leave,
+        }
+        let mut known_lt_n: FxHashSet<ValueId> = FxHashSet::default();
+        let mut undo: Vec<ValueId> = Vec::new();
+        let mut marks: Vec<usize> = Vec::new();
+        let mut stack = vec![Ev::Enter(BlockId::new(0), None)];
+        while let Some(ev) = stack.pop() {
+            match ev {
+                Ev::Leave => {
+                    if let Some(m) = marks.pop() {
+                        while undo.len() > m {
+                            if let Some(v) = undo.pop() {
+                                known_lt_n.remove(&v);
+                            }
+                        }
+                    }
+                }
+                Ev::Enter(bb, fact) => {
+                    marks.push(undo.len());
+                    if let Some(v) = fact
+                        && known_lt_n.insert(v)
+                    {
+                        undo.push(v);
+                    }
+                    let mut branch_fact: Option<(ValueId, BlockId)> = None;
+                    for iid in func.block_insts(bb) {
+                        if let Some(&val) = store_set.get(&iid) {
+                            let ok_const = matches!(
+                                const_int_of(func, val).map(|(c, _)| c),
+                                Some(0) | Some(0xFFFF_FFFF_FFFF_FFFF)
+                            );
+                            if ok_const || known_lt_n.contains(&val) {
+                                proven_stores.insert(iid);
+                            }
+                        }
+                        let inst = func.insts[iid.index()];
+                        if inst.op == Opcode::Branch {
+                            let ops = func.inst_raw_operands(&inst);
+                            if ops.len() >= 3 {
+                                let cond = ValueId::new(ops[0]);
+                                let t_bb = BlockId::new(ops[1]);
+                                let f_bb = BlockId::new(ops[2]);
+                                if t_bb != f_bb
+                                    && let Some((lhs, rhs, holds_on_true)) =
+                                        extract_ult_cond(func, cond)
+                                    && rhs == n_val
+                                {
+                                    let target = if holds_on_true { t_bb } else { f_bb };
+                                    branch_fact = Some((lhs, target));
+                                }
+                            }
+                        }
+                    }
+                    stack.push(Ev::Leave);
+                    for &child in dom.children(bb).iter().rev() {
+                        let cf = if let Some((v, tgt)) = branch_fact
+                            && child == tgt
+                            && !cfg_info.preds(child).is_empty()
+                            && cfg_info
+                                .preds(child)
+                                .iter()
+                                .all(|&p| p == bb || dom.dominates(child, p))
+                        {
+                            Some(v)
+                        } else {
+                            None
+                        };
+                        stack.push(Ev::Enter(child, cf));
+                    }
+                }
+            }
+        }
+    }
+    if proven_stores.len() != narrow_stores.len() {
+        return false;
+    }
+
+    // Collect all values defined inside `L` and verify every outside-`L` use is either:
+    // (a) a Phi incoming from a predecessor in `L`, or
+    // (b) in a block (or Phi incoming predecessor) dominated by `lp.header` so Braun et al.
+    //     recursive SSA reconstruction can place exact join Phis across `L` and `L_narrow`.
+    let mut vals_in_loop: FxHashSet<ValueId> = FxHashSet::default();
+    for &bb in &lp.blocks {
+        for iid in func.block_insts(bb) {
+            let res = func.insts[iid.index()].result;
+            if res.is_valid() {
+                vals_in_loop.insert(res);
+            }
+        }
+    }
+    let mut outside_inst_uses: Vec<(InstId, BlockId, ValueId)> = Vec::new();
+    let mut outside_phi_uses: Vec<(InstId, BlockId, ValueId)> = Vec::new();
+    for &iid in live_insts {
+        let u_bb = func.inst_links[iid.index()].block;
+        if loop_blocks.contains(&u_bb) {
+            continue;
+        }
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            for (pred, v) in func.phi_incomings(&inst) {
+                if vals_in_loop.contains(&v) && !loop_blocks.contains(&pred) {
+                    if dom.dominates(lp.header, pred) {
+                        outside_phi_uses.push((iid, pred, v));
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        let mut seen_u: Vec<ValueId> = Vec::new();
+        let mut bad = false;
+        for_each_inst_value_use(func, &inst, |u| {
+            if vals_in_loop.contains(&u) && !seen_u.contains(&u) {
+                seen_u.push(u);
+                if dom.dominates(lp.header, u_bb) {
+                    outside_inst_uses.push((iid, u_bb, u));
+                } else {
+                    bad = true;
+                }
+            }
+        });
+        if bad {
+            return false;
+        }
+    }
+
+    // All soundness checks passed! Materialize `n_ph` and `narrow_bytes = Shl_nuw(n_ph, 2)` in `ph`.
+    let n_ph = match n_source {
+        NSource::Outside(v) => v,
+        NSource::HoistSlotLoad {
+            slot, off, align, ..
+        } => {
+            let base = insert_slot_addr_before(func, ph_last, slot);
+            let addr = if off == 0 {
+                base
+            } else {
+                let c_off = insert_const_int_before(func, ph_last, TypeId::I64, u128::from(off));
+                insert_binop_before(func, ph_last, Opcode::PtrOffset, TypeId::PTR, base, c_off)
+            };
+            insert_load_before(func, ph_last, addr, TypeId::I64, align)
+        }
+    };
+    let c2_ph = insert_const_int_before(func, ph_last, TypeId::I64, 2);
+    let narrow_bytes = {
+        let next_iid = func.insts.len() as u32;
+        let res = func.alloc_value(next_iid, TypeId::I64, ValueFlags::NONE);
+        let (os, ol) = func.push_operands(&[n_ph.raw(), c2_ph.raw()]);
+        let iid = func.insert_inst_before(
+            ph_last,
+            Inst {
+                op: Opcode::Shl,
+                flags: InstFlags::NUW,
+                aux: 0,
+                ops_start: os,
+                ops_len: ol,
+                result: res,
+            },
+        );
+        func.values[res.index()].def = iid.raw();
+        res
+    };
+
+    // Clone all blocks of `L` into `L_narrow`.
+    let mut bb_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    for &bb in &lp.blocks {
+        let cbb = func.create_block();
+        func.blocks[cbb.index()].cold = func.blocks[bb.index()].cold;
+        func.blocks[cbb.index()].region = func.blocks[bb.index()].region;
+        bb_map.insert(bb, cbb);
+    }
+
+    let mut val_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut inst_map: FxHashMap<InstId, InstId> = FxHashMap::default();
+    let mut cloned_insts: Vec<InstId> = Vec::new();
+
+    for &bb in &lp.blocks {
+        let cbb = bb_map[&bb];
+        let orig_insts: Vec<InstId> = func.block_insts(bb).collect();
+        for oiid in orig_insts {
+            let oinst = func.insts[oiid.index()];
+            let (ops_start, ops_len) = if oinst.ops_len == 0 {
+                (oinst.ops_start, 0)
+            } else {
+                let mut words = func.inst_raw_operands(&oinst).to_vec();
+                match oinst.op {
+                    Opcode::Jump if !words.is_empty() => {
+                        let t = BlockId::new(words[0]);
+                        if let Some(&ct) = bb_map.get(&t) {
+                            words[0] = ct.raw();
+                        }
+                    }
+                    Opcode::Branch if words.len() >= 3 => {
+                        for k in 1..=2 {
+                            let t = BlockId::new(words[k]);
+                            if let Some(&ct) = bb_map.get(&t) {
+                                words[k] = ct.raw();
+                            }
+                        }
+                    }
+                    Opcode::Invoke if words.len() >= 2 => {
+                        for k in 0..=1 {
+                            let t = BlockId::new(words[k]);
+                            if let Some(&ct) = bb_map.get(&t) {
+                                words[k] = ct.raw();
+                            }
+                        }
+                    }
+                    Opcode::Phi => {
+                        let mut i = 0;
+                        while i + 1 < words.len() {
+                            let p = BlockId::new(words[i]);
+                            if let Some(&cp) = bb_map.get(&p) {
+                                words[i] = cp.raw();
+                            }
+                            i += 2;
+                        }
+                    }
+                    _ => {}
+                }
+                func.push_operands(&words)
+            };
+            let new_aux = if matches!(oinst.op, Opcode::Call | Opcode::Invoke) {
+                let cd = func.aux_calls[oinst.aux as usize].clone();
+                let idx = func.aux_calls.len() as u16;
+                func.aux_calls.push(cd);
+                idx
+            } else {
+                oinst.aux
+            };
+            let new_res = if oinst.result.is_valid() {
+                let ty = func.values[oinst.result.index()].ty;
+                let flags = func.values[oinst.result.index()].flags;
+                let next_id = func.insts.len() as u32;
+                let nv = func.alloc_value(next_id, ty, flags);
+                val_map.insert(oinst.result, nv);
+                nv
+            } else {
+                ValueId::INVALID
+            };
+            let ciid = func.append_inst(
+                cbb,
+                Inst {
+                    op: oinst.op,
+                    flags: oinst.flags,
+                    aux: new_aux,
+                    ops_start,
+                    ops_len,
+                    result: new_res,
+                },
+            );
+            if new_res.is_valid() {
+                func.values[new_res.index()].def = ciid.raw();
+            }
+            inst_map.insert(oiid, ciid);
+            cloned_insts.push(ciid);
+        }
+    }
+
+    // Copy branch weights for cloned blocks.
+    let mut new_weights = Vec::new();
+    for &(b, tw, fw) in &func.branch_weights {
+        if let Some(&cb) = bb_map.get(&b) {
+            new_weights.push((cb, tw, fw));
+        }
+    }
+    func.branch_weights.extend(new_weights);
+
+    // Remap all intra-loop SSA value uses inside cloned instructions.
+    for &ciid in &cloned_insts {
+        let inst = func.insts[ciid.index()];
+        let mut old_uses: Vec<ValueId> = Vec::new();
+        for_each_inst_value_use(func, &inst, |u| {
+            if val_map.contains_key(&u) && !old_uses.contains(&u) {
+                old_uses.push(u);
+            }
+        });
+        for old_u in old_uses {
+            let new_u = val_map[&old_u];
+            replace_use_in_inst(func, ciid, old_u, new_u);
+        }
+    }
+
+    // Update existing Phis in outside blocks whose predecessors include blocks in `L`.
+    let mut outside_succs: FxHashSet<BlockId> = FxHashSet::default();
+    for &bb in &lp.blocks {
+        let last = func.blocks[bb.index()].last_inst;
+        if last.is_valid() {
+            let term = func.insts[last.index()];
+            for succ in func.terminator_succs(&term) {
+                if !loop_blocks.contains(&succ) {
+                    outside_succs.insert(succ);
+                }
+            }
+        }
+    }
+    for &succ in &outside_succs {
+        let phis: Vec<InstId> = func
+            .block_insts(succ)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for pid in phis {
+            let inst = func.insts[pid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            let mut words = ops.to_vec();
+            let mut changed_phi = false;
+            let mut i = 0;
+            while i + 1 < ops.len() {
+                let p = BlockId::new(ops[i]);
+                let v = ValueId::new(ops[i + 1]);
+                if let Some(&cp) = bb_map.get(&p) {
+                    let cv = val_map.get(&v).copied().unwrap_or(v);
+                    words.push(cp.raw());
+                    words.push(cv.raw());
+                    changed_phi = true;
+                }
+                i += 2;
+            }
+            if changed_phi {
+                let (os, ol) = func.push_operands(&words);
+                func.insts[pid.index()].ops_start = os;
+                func.insts[pid.index()].ops_len = ol;
+            }
+        }
+    }
+
+    // Reconstruct SSA for every loop-defined value used outside `L` via Braun et al. recursive
+    // lookup over the post-clone predecessor graph.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_outside_val(
+        func: &mut Function,
+        cfg_info: &CfgInfo,
+        loop_blocks: &FxHashSet<BlockId>,
+        bb_map: &FxHashMap<BlockId, BlockId>,
+        bb: BlockId,
+        orig_v: ValueId,
+        clone_v: ValueId,
+        memo: &mut FxHashMap<(BlockId, ValueId), ValueId>,
+    ) -> ValueId {
+        if let Some(&v) = memo.get(&(bb, orig_v)) {
+            return v;
+        }
+        if loop_blocks.contains(&bb) {
+            return orig_v;
+        }
+        let mut new_preds: Vec<BlockId> = Vec::new();
+        for &p in cfg_info.preds(bb) {
+            new_preds.push(p);
+            if let Some(&cp) = bb_map.get(&p) {
+                new_preds.push(cp);
+            }
+        }
+        if new_preds.len() == 1 {
+            let p = new_preds[0];
+            let v = if loop_blocks.contains(&p) {
+                orig_v
+            } else {
+                resolve_outside_val(func, cfg_info, loop_blocks, bb_map, p, orig_v, clone_v, memo)
+            };
+            memo.insert((bb, orig_v), v);
+            return v;
+        }
+        // Pre-insert a placeholder Phi before recursing so post-loop cycles terminate cleanly.
+        let ty = func.values[orig_v.index()].ty;
+        let first_iid = func.blocks[bb.index()].first_inst;
+        let next_id = func.insts.len() as u32;
+        let phi_v = func.alloc_value(next_id, ty, ValueFlags::NONE);
+        let pid = func.insert_inst_before(
+            first_iid,
+            Inst {
+                op: Opcode::Phi,
+                flags: InstFlags::NONE,
+                aux: 0,
+                ops_start: 0,
+                ops_len: 0,
+                result: phi_v,
+            },
+        );
+        func.values[phi_v.index()].def = pid.raw();
+        memo.insert((bb, orig_v), phi_v);
+
+        let mut words: Vec<u32> = Vec::with_capacity(new_preds.len() * 2);
+        for &p in cfg_info.preds(bb) {
+            if let Some(&cp) = bb_map.get(&p) {
+                words.push(p.raw());
+                words.push(orig_v.raw());
+                words.push(cp.raw());
+                words.push(clone_v.raw());
+            } else {
+                let pv = resolve_outside_val(
+                    func,
+                    cfg_info,
+                    loop_blocks,
+                    bb_map,
+                    p,
+                    orig_v,
+                    clone_v,
+                    memo,
+                );
+                words.push(p.raw());
+                words.push(pv.raw());
+            }
+        }
+        let (os, ol) = func.push_operands(&words);
+        func.insts[pid.index()].ops_start = os;
+        func.insts[pid.index()].ops_len = ol;
+        phi_v
+    }
+
+    let mut ssa_memo: FxHashMap<(BlockId, ValueId), ValueId> = FxHashMap::default();
+    for (uiid, u_bb, orig_v) in outside_inst_uses {
+        let Some(&clone_v) = val_map.get(&orig_v) else {
+            continue;
+        };
+        let rv = resolve_outside_val(
+            func,
+            cfg_info,
+            &loop_blocks,
+            &bb_map,
+            u_bb,
+            orig_v,
+            clone_v,
+            &mut ssa_memo,
+        );
+        replace_use_in_inst(func, uiid, orig_v, rv);
+    }
+    for (pid, pred, orig_v) in outside_phi_uses {
+        let Some(&clone_v) = val_map.get(&orig_v) else {
+            continue;
+        };
+        let rv = resolve_outside_val(
+            func,
+            cfg_info,
+            &loop_blocks,
+            &bb_map,
+            pred,
+            orig_v,
+            clone_v,
+            &mut ssa_memo,
+        );
+        let mut words = func.inst_raw_operands(&func.insts[pid.index()]).to_vec();
+        let mut i = 0;
+        let mut changed_w = false;
+        while i + 1 < words.len() {
+            if BlockId::new(words[i]) == pred && ValueId::new(words[i + 1]) == orig_v {
+                words[i + 1] = rv.raw();
+                changed_w = true;
+            }
+            i += 2;
+        }
+        if changed_w {
+            let (os, ol) = func.push_operands(&words);
+            func.insts[pid.index()].ops_start = os;
+            func.insts[pid.index()].ops_len = ol;
+        }
+    }
+
+    // Now apply the `i64 -> i32` narrowing transformations strictly inside `L_narrow`:
+    // (a) Replace hoisted `n` inside `L_narrow` with `n_ph`.
+    if let NSource::HoistSlotLoad { orig_val, .. } = n_source
+        && let Some(&cloned_n) = val_map.get(&orig_val)
+    {
+        for &ciid in &cloned_insts {
+            replace_use_in_inst(func, ciid, cloned_n, n_ph);
+        }
+    }
+
+    // (b) Rewrite size operands (`alloc`, `dealloc`, `Memset`, `c_sz` carriers/compares) to `narrow_bytes`.
+    for (oiid, old_sz) in sz_rewrite_uses {
+        let Some(&ciid) = inst_map.get(&oiid) else {
+            continue;
+        };
+        let remapped_sz = val_map.get(&old_sz).copied().unwrap_or(old_sz);
+        replace_use_in_inst(func, ciid, remapped_sz, narrow_bytes);
+    }
+
+    // (c) Rewrite every `elem_ptr` `PtrOffset(base, idx * 8)` -> `PtrOffset(base, Shl_nuw(idx, 2))`.
+    for (_orig_ep, (po_oiid, idx_opt)) in &elem_ptrs {
+        let Some(orig_idx) = *idx_opt else {
+            continue;
+        };
+        let Some(&po_ciid) = inst_map.get(po_oiid) else {
+            continue;
+        };
+        let remapped_idx = val_map.get(&orig_idx).copied().unwrap_or(orig_idx);
+        let c2 = insert_const_int_before(func, po_ciid, TypeId::I64, 2);
+        let next_id = func.insts.len() as u32;
+        let off4 = func.alloc_value(next_id, TypeId::I64, ValueFlags::NONE);
+        let (os, ol) = func.push_operands(&[remapped_idx.raw(), c2.raw()]);
+        let shl_iid = func.insert_inst_before(
+            po_ciid,
+            Inst {
+                op: Opcode::Shl,
+                flags: InstFlags::NUW,
+                aux: 0,
+                ops_start: os,
+                ops_len: ol,
+                result: off4,
+            },
+        );
+        func.values[off4.index()].def = shl_iid.raw();
+        let mut pops = func.inst_raw_operands(&func.insts[po_ciid.index()]).to_vec();
+        pops[1] = off4.raw();
+        let (pos, pol) = func.push_operands(&pops);
+        func.insts[po_ciid.index()].ops_start = pos;
+        func.insts[po_ciid.index()].ops_len = pol;
+    }
+
+    // (d) Rewrite every `Store(elem_ptr, val_i64, align)` -> `Store(elem_ptr, Trunc(val_i64, I32), align.min(4))`.
+    for (st_oiid, _) in &narrow_stores {
+        let Some(&st_ciid) = inst_map.get(st_oiid) else {
+            continue;
+        };
+        let sops = func.inst_raw_operands(&func.insts[st_ciid.index()]).to_vec();
+        let dst_p = sops[0];
+        let val64 = ValueId::new(sops[1]);
+        let align = sops.get(2).copied().unwrap_or(8).min(4).max(1);
+        let val32 = insert_unary_before(func, st_ciid, Opcode::Trunc, TypeId::I32, val64);
+        let (os, ol) = func.push_operands(&[dst_p, val32.raw(), align]);
+        func.insts[st_ciid.index()].ops_start = os;
+        func.insts[st_ciid.index()].ops_len = ol;
+    }
+
+    // (e) Rewrite every `Load(elem_ptr, I64, align)` -> `SExt(Load(elem_ptr, I32, align.min(4)), I64)`.
+    for ld_oiid in &narrow_loads {
+        let Some(&ld_ciid) = inst_map.get(ld_oiid) else {
+            continue;
+        };
+        let old_res = func.insts[ld_ciid.index()].result;
+        let lops = func.inst_raw_operands(&func.insts[ld_ciid.index()]).to_vec();
+        let ptr_w = lops[0];
+        let align = lops.get(1).copied().unwrap_or(8).min(4).max(1);
+
+        let ld32_val = func.alloc_value(ld_ciid.raw(), TypeId::I32, ValueFlags::NONE);
+        let (los, lol) = func.push_operands(&[ptr_w, align]);
+        func.insts[ld_ciid.index()].ops_start = los;
+        func.insts[ld_ciid.index()].ops_len = lol;
+        func.insts[ld_ciid.index()].result = ld32_val;
+
+        let next_iid = func.inst_links[ld_ciid.index()].next;
+        let (sos, sol) = func.push_operands(&[ld32_val.raw()]);
+        let sext_iid = func.insert_inst_before(
+            next_iid,
+            Inst {
+                op: Opcode::SExt,
+                flags: InstFlags::NONE,
+                aux: 0,
+                ops_start: sos,
+                ops_len: sol,
+                result: old_res,
+            },
+        );
+        func.values[old_res.index()].def = sext_iid.raw();
+    }
+
+    // (f) Wire `ph`: replace `Jump(lp.header)` with `Branch(n_ph <= i32::MAX, narrow_hdr, lp.header)`.
+    let narrow_hdr = bb_map[&lp.header];
+    unlink_inst_clean(func, ph_last);
+    let max_i32 = append_const_int(func, ph, TypeId::I64, i32::MAX as u128);
+    let fits_i32 = append_icmp(func, ph, ICmpPred::Ule, n_ph, max_i32);
+    append_branch(func, ph, fits_i32, narrow_hdr, lp.header);
+
+    true
 }
 
 /// Interprocedural structural proof that `callee_id` never captures (stores to memory,
@@ -6634,5 +8234,241 @@ mod tests {
             PreservedAnalyses::NONE,
             "cold-call slot promotion must fire when Phi merges same-offset slot addresses"
         );
+    }
+
+    #[test]
+    fn cold_slot_promote_promotes_internal_vecdeque_after_inlining() {
+        use super::{
+            ColdSlotPromotePass, FunctionAnalysisCache, FunctionPass, HeapOptSummary, Linkage,
+            PreservedAnalyses,
+        };
+        let target = TargetSpec::host();
+        let mut mb = ModuleBuilder::new(target);
+        let global_grow = mb.declare_extern(
+            "_RNvXs1_NtCsi5ExzniCm18_5alloc5allocNtB5_6GlobalNtNtCscU3eBM7XTL9_4core5alloc9Allocator4grow",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            ),
+        );
+        let mut grow_meta = wz_ir::FunctionMeta::new(target.features);
+        grow_meta.linkage = Linkage::Internal;
+        grow_meta.no_inline = true;
+        let vd_grow = mb.declare_function_with_meta(
+            "_RNvMs4_NtNtCs_5alloc11collections9vec_dequeINtB5_8VecDequejE4growCs_test",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+            grow_meta,
+        );
+        {
+            let mut fb = mb.build_function(vd_grow);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let p0 = fb.param(0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let p_ptr = fb.ptr_offset(p0, c8);
+            let old_ptr = fb.load(p_ptr, TypeId::PTR, 8);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let new_ptr = fb
+                .call(global_grow, &[p0, old_ptr, c64], TypeId::PTR, None, None)
+                .unwrap();
+            fb.store(p_ptr, new_ptr, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let mut main_meta = wz_ir::FunctionMeta::new(target.features);
+        main_meta.linkage = Linkage::Internal;
+        let internal_main = mb.declare_function_with_meta(
+            "_RNvCs_test4main",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            main_meta,
+        );
+        {
+            let mut fb = mb.build_function(internal_main);
+            let entry = fb.create_block();
+            let grow_bb = fb.create_block();
+            let merge_bb = fb.create_block();
+
+            let slot = fb.create_slot(32, 8);
+
+            fb.switch_to_block(entry);
+            let s0 = fb.addr_of_slot(slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            let p_ptr = fb.ptr_offset(s0, c8);
+            let p_head = fb.ptr_offset(s0, c16);
+            let p_len = fb.ptr_offset(s0, c24);
+            let n = fb.param(0);
+            let null_p = fb.const_zero(TypeId::PTR);
+            fb.store(s0, n, 8);
+            fb.store(p_ptr, null_p, 8);
+            fb.store(p_head, c0, 8);
+            fb.store(p_len, n, 8);
+            let is_z = fb.icmp(ICmpPred::Eq, n, c0);
+            fb.branch(is_z, grow_bb, merge_bb);
+
+            fb.switch_to_block(grow_bb);
+            fb.call(vd_grow, &[s0], TypeId::VOID, None, None);
+            fb.jump(merge_bb);
+
+            fb.switch_to_block(merge_bb);
+            let v_cap = fb.load(s0, TypeId::I64, 8);
+            let v_len = fb.load(p_len, TypeId::I64, 8);
+            let sum = fb.add(v_cap, v_len);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        module.defined_func_mut(internal_main).unwrap().blocks[1].cold = true;
+        verify_module(&module).unwrap();
+
+        let summary = std::sync::Arc::new(HeapOptSummary::compute(&module));
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Early HeapOptPass still defers 32-byte VecDeque slots inside inlinable internal funcs.
+        let mut fc_early = FunctionAnalysisCache::new();
+        fc_early.set_heap_opt_summary(Some(summary.clone()));
+        let mut f_early = module.defined_func(internal_main).unwrap().clone();
+        let early_preserved = HeapOptPass
+            .run(&mut f_early, Some(&module), &cfg, &mut fc_early)
+            .unwrap();
+        assert_eq!(
+            early_preserved,
+            PreservedAnalyses::ALL,
+            "early HeapOptPass should still defer 32B VecDeque promotion in inlinable internal funcs"
+        );
+
+        // Late ColdSlotPromotePass (after all inlining) must promote it.
+        let mut fc_late = FunctionAnalysisCache::new();
+        fc_late.set_heap_opt_summary(Some(summary));
+        let mut f_late = module.defined_func(internal_main).unwrap().clone();
+        let late_preserved = ColdSlotPromotePass
+            .run(&mut f_late, Some(&module), &cfg, &mut fc_late)
+            .unwrap();
+        *module.defined_func_mut(internal_main).unwrap() = f_late;
+        verify_module(&module).unwrap();
+        assert_eq!(
+            late_preserved,
+            PreservedAnalyses::NONE,
+            "late ColdSlotPromotePass must promote 32B VecDeque slots in Linkage::Internal functions like main"
+        );
+    }
+
+    #[test]
+    fn narrow_loop_array_narrows_bounded_i64_alloc_to_i32_with_sext_bijection() {
+        use super::{
+            FunctionAnalysisCache, FunctionPass, NarrowLoopArrayPass, PreservedAnalyses,
+        };
+        let target = TargetSpec::host();
+        let mut mb = ModuleBuilder::new(target);
+        let alloc_fn = mb.declare_extern(
+            "___rust_alloc",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+        );
+        let dealloc_fn = mb.declare_extern(
+            "___rust_dealloc",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+                vec![],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "narrow_loop_test",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let n = fb.param(0);
+            let idx = fb.param(1);
+            let reps = fb.param(2);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let cff = fb.const_int(TypeId::I8, 0xFF);
+            let neg1 = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_iid, i_phi) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let (acc_phi_iid, acc_phi) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let cont = fb.icmp(ICmpPred::Ult, i_phi, reps);
+            fb.branch(cont, body, exit);
+
+            fb.switch_to_block(body);
+            let bytes = fb.binop(Opcode::Shl, InstFlags::NONE, n, c3);
+            let ptr = fb
+                .call(alloc_fn, &[bytes, c8], TypeId::PTR, None, None)
+                .unwrap();
+            fb.memset(ptr, cff, bytes, 8, false);
+            let in_bounds = fb.icmp(ICmpPred::Ult, idx, n);
+            let store_bb = fb.create_block();
+            let latch = fb.create_block();
+            fb.branch(in_bounds, store_bb, latch);
+
+            fb.switch_to_block(store_bb);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, idx, c3);
+            let ep = fb.ptr_offset(ptr, off);
+            let prev = fb.load(ep, TypeId::I64, 8);
+            let was_max = fb.icmp(ICmpPred::Eq, prev, neg1);
+            let was_max64 = fb.cast(Opcode::ZExt, was_max, TypeId::I64);
+            fb.store(ep, idx, 8);
+            let after = fb.load(ep, TypeId::I64, 8);
+            let step = fb.add(was_max64, after);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, step_phi) = fb.phi(TypeId::I64, &[(body, c0), (store_bb, step)]);
+            fb.call(dealloc_fn, &[ptr, bytes, c8], TypeId::VOID, None, None);
+            let i_next = fb.add(i_phi, c1);
+            let acc_next = fb.add(acc_phi, step_phi);
+            fb.jump(hdr);
+
+            fb.add_phi_incoming(i_phi_iid, latch, i_next);
+            fb.add_phi_incoming(acc_phi_iid, latch, acc_next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_phi]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut fc = FunctionAnalysisCache::new();
+        let mut f = module.defined_func(fid).unwrap().clone();
+        let preserved = NarrowLoopArrayPass
+            .run(&mut f, Some(&module), &cfg, &mut fc)
+            .unwrap();
+        *module.defined_func_mut(fid).unwrap() = f;
+        verify_module(&module).unwrap();
+        assert_eq!(
+            preserved,
+            PreservedAnalyses::NONE,
+            "NarrowLoopArrayPass must clone loop behind n <= i32::MAX and narrow i64 buffer to i32"
+        );
+        let f_after = module.defined_func(fid).unwrap();
+        let has_i32_load = (0..f_after.blocks.len()).any(|bi| {
+            f_after
+                .block_insts(wz_ir::BlockId::from_usize(bi))
+                .any(|iid| {
+                let ins = f_after.insts[iid.index()];
+                ins.op == Opcode::Load && f_after.value_type(ins.result) == Some(TypeId::I32)
+            })
+        });
+        assert!(has_i32_load, "narrowed clone must contain narrowed I32 Load");
     }
 }

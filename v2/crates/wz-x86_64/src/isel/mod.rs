@@ -310,6 +310,10 @@ pub(super) struct LowerCtx<'a> {
     pub fused_select_conds: FxHashSet<ValueId>,
     /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)`.
     pub folded_cmp_loads: FxHashSet<ValueId>,
+    /// Same-block single-use scalar `Load` (`i8`/`i16`/`i32`) results folded directly into `SExt(..., i64)` (`movsx`/`movsxd`).
+    pub folded_sext_loads: FxHashSet<ValueId>,
+    /// Same-block single-use `Trunc(..., i8|i16|i32)` results folded directly into an immediately following `Store`.
+    pub folded_trunc_stores: FxHashSet<ValueId>,
     /// Per-block cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results shared across
     /// chained `PtrOffset(PtrOffset(base, Mul(idx, factor << k)), disp)` memory accesses.
     pub scaled_mul_cache: FxHashMap<(ValueId, u8), VReg>,
@@ -419,6 +423,8 @@ pub(crate) fn lower_function_with_cfg(
         fused_branch_cc: None,
         fused_select_conds: FxHashSet::default(),
         folded_cmp_loads: FxHashSet::default(),
+        folded_sext_loads: FxHashSet::default(),
+        folded_trunc_stores: FxHashSet::default(),
         scaled_mul_cache: FxHashMap::default(),
         pending_carry: None,
         carry_vreg_ready: FxHashMap::default(),
@@ -856,6 +862,8 @@ impl<'a> LowerCtx<'a> {
             self.fused_branch_cc = None;
             self.fused_select_conds.clear();
             self.folded_cmp_loads.clear();
+            self.folded_sext_loads.clear();
+            self.folded_trunc_stores.clear();
             self.scaled_mul_cache.clear();
             self.pending_carry = None;
             self.carry_vreg_ready.clear();
@@ -980,25 +988,84 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
+                let is_pure_const_op = |op: Opcode| {
+                    matches!(
+                        op,
+                        Opcode::ConstInt
+                            | Opcode::ConstZero
+                            | Opcode::ConstUndef
+                            | Opcode::ConstPoison
+                    )
+                };
                 for pos in 0..term_idx {
-                    let load_inst = self.func.insts[inst_ids[pos].index()];
-                    let cmp_inst = self.func.insts[inst_ids[pos + 1].index()];
-                    if load_inst.op == Opcode::Load
-                        && cmp_inst.op == Opcode::ICmp
-                        && load_inst.result.is_valid()
-                        && self.total_uses.get(load_inst.result.index()).copied().unwrap_or(0) == 1
-                        && !self.fused_select_conds.contains(&cmp_inst.result)
+                    let inst = self.func.insts[inst_ids[pos].index()];
+                    if !inst.result.is_valid()
+                        || self.total_uses.get(inst.result.index()).copied().unwrap_or(0) != 1
                     {
-                        let ty = self.result_ty(load_inst);
-                        let cops = self.func.inst_raw_operands(&cmp_inst);
-                        if matches!(
-                            ty,
-                            TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR
-                        ) && cops.len() >= 2
-                            && ValueId::new(cops[0]) == load_inst.result
-                            && self.const_imm32(ValueId::new(cops[1]), ty).is_some()
+                        continue;
+                    }
+                    // Find the next non-const instruction in the same block.
+                    let mut next_pos = pos + 1;
+                    while next_pos < term_idx
+                        && is_pure_const_op(self.func.insts[inst_ids[next_pos].index()].op)
+                    {
+                        next_pos += 1;
+                    }
+                    if next_pos >= term_idx {
+                        continue;
+                    }
+                    let next_inst = self.func.insts[inst_ids[next_pos].index()];
+                    if inst.op == Opcode::Load && !inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
+                        let ty = self.result_ty(inst);
+                        if next_inst.op == Opcode::ICmp
+                            && !self.fused_select_conds.contains(&next_inst.result)
                         {
-                            self.folded_cmp_loads.insert(load_inst.result);
+                            // If `ICmp` is fused with the terminator, ensure no non-const inst sits
+                            // between `ICmp` and the terminator so the folded load cannot cross a store.
+                            let safe_defer = Some(next_pos) != fused_branch_cond_pos
+                                || ((next_pos + 1)..term_idx).all(|k| {
+                                    is_pure_const_op(self.func.insts[inst_ids[k].index()].op)
+                                });
+                            let cops = self.func.inst_raw_operands(&next_inst);
+                            if safe_defer
+                                && matches!(
+                                    ty,
+                                    TypeId::I8
+                                        | TypeId::I16
+                                        | TypeId::I32
+                                        | TypeId::I64
+                                        | TypeId::PTR
+                                )
+                                && cops.len() >= 2
+                                && ValueId::new(cops[0]) == inst.result
+                                && self.const_imm32(ValueId::new(cops[1]), ty).is_some()
+                            {
+                                self.folded_cmp_loads.insert(inst.result);
+                            }
+                        } else if next_inst.op == Opcode::SExt
+                            && matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                            && self.result_ty(next_inst) == TypeId::I64
+                        {
+                            let sops = self.func.inst_raw_operands(&next_inst);
+                            if !sops.is_empty() && ValueId::new(sops[0]) == inst.result {
+                                self.folded_sext_loads.insert(inst.result);
+                            }
+                        }
+                    } else if inst.op == Opcode::Trunc && next_inst.op == Opcode::Store {
+                        let dst_ty = self.result_ty(inst);
+                        let tops = self.func.inst_raw_operands(&inst);
+                        let sops = self.func.inst_raw_operands(&next_inst);
+                        if matches!(dst_ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                            && !tops.is_empty()
+                            && matches!(
+                                self.val_ty(ValueId::new(tops[0])),
+                                TypeId::I16 | TypeId::I32 | TypeId::I64
+                            )
+                            && sops.len() >= 2
+                            && ValueId::new(sops[1]) == inst.result
+                            && ValueId::new(sops[0]) != inst.result
+                        {
+                            self.folded_trunc_stores.insert(inst.result);
                         }
                     }
                 }
@@ -1012,7 +1079,9 @@ impl<'a> LowerCtx<'a> {
                     }
                     if inst.result.is_valid()
                         && (self.fused_select_conds.contains(&inst.result)
-                            || self.folded_cmp_loads.contains(&inst.result))
+                            || self.folded_cmp_loads.contains(&inst.result)
+                            || self.folded_sext_loads.contains(&inst.result)
+                            || self.folded_trunc_stores.contains(&inst.result))
                     {
                         continue;
                     }
@@ -3565,6 +3634,78 @@ mod tests {
                 "must not emit SetCc or Test for fused f64 Select"
             );
         }
+    }
+
+    #[test]
+    fn folds_const_interleaved_cmp_mem_imm_sext_load_and_trunc_store() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        // 1. Load(i32) -> ConstInt(-1) -> ICmp(eq) folds into CmpMemImm(B32, -1).
+        // 2. Trunc(i64 -> i32) -> Store(i32) folds directly into Store(B32) with no MovExtend copy.
+        // 3. Load(i32) -> SExt(i64) folds into Load(B32, signed: true).
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::SysV64,
+        );
+        let fid = m.define_function("folded_i32_ops", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb0 = f.create_block();
+        let bb_t = f.create_block();
+        let bb_f = f.create_block();
+        let (base, idx, val64) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb0);
+        let c4 = b.const_int(TypeId::I64, 4);
+        let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, c4);
+        let ptr = b.ptr_offset(base, off);
+        let ld = b.load(ptr, TypeId::I32, 4);
+        let neg1 = b.const_int(TypeId::I32, u32::MAX as u128);
+        let eq = b.icmp(ICmpPred::Eq, ld, neg1);
+        b.branch(eq, bb_t, bb_f);
+        b.switch_to_block(bb_t);
+        let tr = b.cast(Opcode::Trunc, val64, TypeId::I32);
+        b.store(ptr, tr, 4);
+        b.ret(&[val64]);
+        b.switch_to_block(bb_f);
+        let ld2 = b.load(ptr, TypeId::I32, 4);
+        let sx = b.cast(Opcode::SExt, ld2, TypeId::I64);
+        b.ret(&[sx]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::CmpMemImm {
+                    size: GprSize::B32,
+                    imm: -1,
+                    ..
+                }
+            )),
+            "expected CmpMemImm(B32, -1) across intervening ConstInt: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::Load {
+                    size: GprSize::B32,
+                    signed: true,
+                    ..
+                }
+            )),
+            "expected signed Load(B32) for SExt(Load): {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            !lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|mi| matches!(mi.kind, MKind::MovExtend { .. })),
+            "expected Trunc+Store and Load+SExt to elide MovExtend: {:?}",
+            lowered.vcode.insts
+        );
     }
 
     #[test]

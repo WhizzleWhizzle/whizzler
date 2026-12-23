@@ -582,7 +582,7 @@ impl OptPipeline {
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
             ColdSlotPromotePass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
             HeapOptPass, InlinePass, InstCombinePass, LicmPass, LoopRotatePass,
-            MultiversionX86Pass,
+            MultiversionX86Pass, NarrowLoopArrayPass,
             NarrowCopiesPass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
             SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchLutPass, TailRecPass,
         };
@@ -700,6 +700,15 @@ impl OptPipeline {
                 ColdSlotPromotePass,
                 vec![
                     Box::new(SroaMem2RegPass),
+                    Box::new(InstCombinePass),
+                    Box::new(GvnPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                ],
+            );
+            pipe.add_function_then_cleanup(
+                NarrowLoopArrayPass,
+                vec![
                     Box::new(InstCombinePass),
                     Box::new(GvnPass),
                     Box::new(CfgSimplifyPass),

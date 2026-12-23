@@ -3044,6 +3044,21 @@ fn lower_sext(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let src_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let src_ty = ctx.val_ty(src_v);
     let dst_ty = ctx.result_ty(inst);
+    if dst_ty == TypeId::I64
+        && ctx.folded_sext_loads.contains(&src_v)
+        && let Some(load_def) = ctx.same_block_def(src_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, addr_ops) = ctx.lower_addr(ptr)?;
+        let dst = ctx.val_reg(inst.result)?;
+        let size = int_gpr_size(src_ty)?;
+        let mut ops = addr_ops;
+        ops.push(def_any(dst));
+        ctx.vcode
+            .push_inst(MKind::Load { size, signed: true, addr }, &ops);
+        return Ok(());
+    }
     let src = ctx.val_reg(src_v)?;
     if dst_ty == TypeId::I128 {
         ctx.flush_carry_before_clobber();
@@ -4228,6 +4243,14 @@ fn lower_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
         ctx.emit_store_typed(vlo, TypeId::I64, addr, &addr_ops)?;
         ctx.emit_store_typed(vhi, TypeId::I64, offset_vaddr(addr, 8), &addr_ops)?;
         return Ok(());
+    }
+    if ctx.folded_trunc_stores.contains(&val_v)
+        && let Some(trunc_def) = ctx.same_block_def(val_v)
+        && trunc_def.op == Opcode::Trunc
+    {
+        let orig_v = ValueId::new(ctx.func.inst_raw_operands(&trunc_def)[0]);
+        let val = ctx.val_reg(orig_v)?;
+        return ctx.emit_store_typed(val, ty, addr, &addr_ops);
     }
     let val = ctx.val_reg(val_v)?;
     ctx.emit_store_typed(val, ty, addr, &addr_ops)
