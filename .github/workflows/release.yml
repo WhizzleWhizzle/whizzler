@@ -1,0 +1,268 @@
+name: Release Whizzler v2
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.0.0 or v2.0.0-rc.1)"
+        required: true
+        type: string
+      channel:
+        description: "Release channel"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - nightly
+      publish:
+        description: "Publish GitHub Release (set false for dry-run packaging)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: [self-hosted, Linux, X64, whizzler]
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      channel: ${{ steps.meta.outputs.channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run release gate checks
+        run: python3 scripts/package_release.py --self-test
+
+      - name: Compute release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            CHANNEL="${{ inputs.channel }}"
+            SHOULD_PUBLISH="${{ inputs.publish }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then
+              CHANNEL="nightly"
+            else
+              CHANNEL="stable"
+            fi
+            SHOULD_PUBLISH="true"
+          fi
+          if [[ "$TAG" == *-* || "$CHANNEL" == "nightly" ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          EPOCH="$(git log -1 --format=%ct)"
+          {
+            echo "tag=$TAG"
+            echo "channel=$CHANNEL"
+            echo "prerelease=$PRERELEASE"
+            echo "source_date_epoch=$EPOCH"
+            echo "should_publish=$SHOULD_PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare draft GitHub Release
+        id: draft
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            EXTRA="--prerelease"
+          fi
+          RELEASE_ID="$(python3 scripts/package_release.py gh-prepare \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --name "Whizzler ${{ steps.meta.outputs.tag }}" \
+            --sha "${{ github.sha }}" \
+            $EXTRA)"
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build & Package (${{ matrix.target }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs_on: [self-hosted, Linux, X64, whizzler]
+            target: x86_64-unknown-linux-gnu
+            whizzler: whizzler
+            daemon: whizzlerd-v2
+            plugin: librustc_codegen_whizzler_v2.so
+          - runs_on: [self-hosted, macOS, ARM64, whizzler]
+            target: aarch64-apple-darwin
+            whizzler: whizzler
+            daemon: whizzlerd-v2
+            plugin: librustc_codegen_whizzler_v2.dylib
+          - runs_on: [self-hosted, Windows, X64, whizzler]
+            target: x86_64-pc-windows-msvc
+            whizzler: whizzler.exe
+            daemon: whizzlerd-v2.exe
+            plugin: rustc_codegen_whizzler_v2.dll
+    runs-on: ${{ matrix.runs_on }}
+    env:
+      WHIZZLER_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
+      WHIZZLER_BUILD_SHA: ${{ github.sha }}
+      WHIZZLER_BUILD_CHANNEL: ${{ needs.prepare.outputs.channel }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install pinned nightly toolchain for wz-mir
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-13
+          components: rustc-dev, llvm-tools-preview
+
+      - name: Build whizzler conductor (release)
+        run: cargo build --release -p whizzler-conductor --locked
+
+      - name: Build wz-mir plugin and whizzlerd-v2 daemon (release)
+        run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+
+      - name: Ad-hoc sign macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --force --sign - "target/release/${{ matrix.whizzler }}"
+          codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
+          codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+
+      - name: Run release smoke test & LLVM differential parity (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/${{ matrix.whizzler }} -vV
+          WHIZZLER_HOME="$(mktemp -d)"
+          trap 'rm -rf "$WHIZZLER_HOME"' EXIT
+          export WHIZZLER_HOME
+          ./target/release/${{ matrix.whizzler }} kit deploy \
+            --plugin "$PWD/v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
+            --whizzlerd "$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
+          test -f "$WHIZZLER_HOME/bin/${{ matrix.daemon }}"
+          WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
+            cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+
+      - name: Run release smoke test & LLVM differential parity (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\target\release\${{ matrix.whizzler }} -vV
+          $env:WHIZZLER_HOME = Join-Path $env:RUNNER_TEMP "wz-rel-home"
+          if (Test-Path $env:WHIZZLER_HOME) { Remove-Item -Recurse -Force $env:WHIZZLER_HOME }
+          & .\target\release\${{ matrix.whizzler }} kit deploy `
+            --plugin "$PWD\v2\crates\wz-mir\target\release\${{ matrix.plugin }}" `
+            --whizzlerd "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
+          if (-not (Test-Path "$env:WHIZZLER_HOME\bin\${{ matrix.daemon }}")) { throw "missing daemon" }
+          $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.plugin }}"
+          cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+
+      - name: Capture nightly rustc -vV and package deterministic tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then PY="python"; else PY="python3"; fi
+          rustc +nightly-2026-11-13 -vV > rustc-vv.txt
+          "$PY" scripts/package_release.py package \
+            --tag "${WHIZZLER_BUILD_TAG}" \
+            --target "${{ matrix.target }}" \
+            --channel "${WHIZZLER_BUILD_CHANNEL}" \
+            --sha "${WHIZZLER_BUILD_SHA}" \
+            --toolchain "${WHIZZLER_NIGHTLY_TOOLCHAIN}" \
+            --whizzler "target/release/${{ matrix.whizzler }}" \
+            --whizzlerd "v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \
+            --plugin "v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
+            --rustc-vv-file rustc-vv.txt \
+            --source-date-epoch "${SOURCE_DATE_EPOCH}" \
+            --out-dir dist
+
+      - name: Upload packaged archive to draft GitHub Release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then PY="python"; else PY="python3"; fi
+          "$PY" scripts/package_release.py gh-upload \
+            --release-id "${{ needs.prepare.outputs.release_id }}" \
+            dist/whizzler-*.tar.gz
+
+  publish:
+    name: Generate SHA256SUMS & Publish Release
+    needs: [prepare, build]
+    runs-on: [self-hosted, Linux, X64, whizzler]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compute SHA256SUMS, upload installers & publish GitHub Release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXTRA=""
+          if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
+            EXTRA="$EXTRA --prerelease"
+          fi
+          if [ "${{ needs.prepare.outputs.should_publish }}" = "true" ]; then
+            EXTRA="$EXTRA --publish"
+          fi
+          python3 scripts/package_release.py gh-finalize \
+            --release-id "${{ needs.prepare.outputs.release_id }}" \
+            --dir dist \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --extra-file scripts/install.sh \
+            --extra-file scripts/install.ps1 \
+            $EXTRA

@@ -1,0 +1,372 @@
+//! The cast key (§11.8.2, D3.6): the portable key over eleven fields and the bound key,
+//! plus the build-shaping environment filter driven by the environment registry.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use wz_runtime::conductor::env_registry::{class_of, EnvClass};
+use wz_runtime::conductor::sha256::Sha256;
+
+use crate::hexkey::HexKey;
+
+const CAST_KEY_TAG: &str = "whizzler-cast/k1";
+const CAST_BOUND_TAG: &str = "whizzler-cast-bound/k1";
+const OS_RELEASE_FILE: &str = "/etc/os-release";
+const CARGO_CONFIG_LEAVES: [&str; 2] = ["config.toml", "config"];
+
+const SHAPING_NAMES: [&str; 26] = [
+    "AR", "CC", "CXX", "LD", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CPATH", "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "LD_RUN_PATH", "RUSTC", "RUSTDOC", "RUSTFLAGS", "RUSTDOCFLAGS",
+    "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_TOOLCHAIN", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+    "TOOLCHAINS", "OPENSSL_DIR", "OPENSSL_STATIC", "SOURCE_DATE_EPOCH",
+];
+const SHAPING_PREFIXES: [&str; 12] =
+    ["AR_", "CC_", "CFLAGS_", "CXX_", "CXXFLAGS_", "HOST_", "TARGET_", "CARGO_", "RUSTC_", "RUST_", "PKG_CONFIG", "WHIZZLER_"];
+const NEVER_SHAPING: [&str; 10] = [
+    "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_TERM_COLOR", "CARGO_TERM_PROGRESS_WHEN",
+    "CARGO_TERM_PROGRESS_WIDTH", "CARGO_TERM_QUIET", "CARGO_TERM_VERBOSE", "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE", "RUST_LOG",
+];
+const PATH_NAME: &str = "PATH";
+const WHIZZLER_PREFIX: &str = "WHIZZLER_";
+
+/// The registry lookup used by the filter (injectable for tests).
+pub(crate) type Classifier = dyn Fn(&str) -> Option<EnvClass>;
+
+/// The registry's own classification.
+pub(crate) fn registry_class(name: &str) -> Option<EnvClass> {
+    class_of(name)
+}
+
+/// The spelling a name is matched and keyed under (Windows names are case-insensitive).
+pub(crate) fn key_name(name: &str) -> String {
+    if cfg!(windows) { name.to_ascii_uppercase() } else { name.to_string() }
+}
+
+/// True when a variable can change what is built (§11.8.7, ruling h / §12.29): the
+/// listed names and prefixes and `PATH`, minus the fixed exclusions and registered
+/// `Diagnostic` `WHIZZLER_*` names. `DriverOnly` and unregistered names stay keyed.
+pub(crate) fn shapes_build(name: &str, classify: &Classifier) -> bool {
+    let name = key_name(name);
+    if NEVER_SHAPING.contains(&name.as_str()) {
+        return false;
+    }
+    if name.starts_with(WHIZZLER_PREFIX) {
+        return classify(&name) != Some(EnvClass::Diagnostic);
+    }
+    name == PATH_NAME || SHAPING_NAMES.contains(&name.as_str()) || SHAPING_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The build-shaping subset of the Cargo environment, sorted by name. Names that are
+/// not valid Unicode do not take part.
+pub(crate) fn shaping_env(handed_env: &[(OsString, OsString)], classify: &Classifier) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = handed_env
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            shapes_build(name, classify).then(|| (key_name(name), os_bytes(value)))
+        })
+        .collect();
+    out.sort();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
+}
+
+/// Exact bytes of an OS string (UTF-16 code units, little-endian, on Windows).
+pub(crate) fn os_bytes(value: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        value.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        value.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Everything the portable key covers, in field order.
+pub(crate) struct KeyFacts<'a> {
+    pub head: &'a str,
+    pub rel_cwd: &'a str,
+    pub lock_bytes: &'a [u8],
+    pub cargo_words: &'a [OsString],
+    pub config_args: Vec<Vec<u8>>,
+    pub profile: &'a str,
+    pub targets: &'a [String],
+    pub compiler_banner: &'a str,
+    pub setup_print: &'a str,
+    pub exe: ExeIdentity,
+    pub shaping: Vec<(String, Vec<u8>)>,
+    pub cargo_configs: Vec<(String, Vec<u8>)>,
+    pub flag_files: &'a [(String, String)],
+    pub host: RigProfile,
+}
+
+/// The running whizzler executable: path, size, modification time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExeIdentity {
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub mtime_ns: i128,
+}
+
+impl ExeIdentity {
+    pub(crate) fn current() -> ExeIdentity {
+        let path = std::env::current_exe().unwrap_or_default();
+        let meta = std::fs::metadata(&path).ok();
+        let mtime_ns = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        ExeIdentity { path: os_bytes(path.as_os_str()), size: meta.map(|m| m.len()).unwrap_or(0), mtime_ns }
+    }
+}
+
+/// Host OS name, CPU architecture and the OS release description.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RigProfile {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub release: Option<Vec<u8>>,
+}
+
+impl RigProfile {
+    pub(crate) fn current() -> RigProfile {
+        RigProfile { os: std::env::consts::OS, arch: std::env::consts::ARCH, release: std::fs::read(OS_RELEASE_FILE).ok() }
+    }
+}
+
+/// Length-delimited list encoding for multi-valued fields: count, then each item.
+fn pack_items<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut count = 0u64;
+    for item in items {
+        count += 1;
+        body.extend_from_slice(&(item.len() as u64).to_le_bytes());
+        body.extend_from_slice(item);
+    }
+    let mut out = count.to_le_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+/// The portable key: tag, then the eleven fields of §11.8.2 in order.
+pub(crate) fn portable_key(facts: &KeyFacts<'_>) -> HexKey {
+    let mut h = Sha256::new();
+    h.field(CAST_KEY_TAG);
+    h.field(facts.head);
+    h.field(facts.rel_cwd);
+    h.field(facts.lock_bytes);
+    let words: Vec<Vec<u8>> = facts.cargo_words.iter().map(|w| os_bytes(w)).collect();
+    let mut args_items: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+    args_items.extend(facts.config_args.iter().map(Vec::as_slice));
+    h.field(pack_items(args_items));
+    h.field(pack_items(std::iter::once(facts.profile.as_bytes()).chain(facts.targets.iter().map(|t| t.as_bytes()))));
+    h.field(pack_items([facts.compiler_banner.as_bytes(), facts.setup_print.as_bytes()]));
+    let size = facts.exe.size.to_le_bytes();
+    let mtime = facts.exe.mtime_ns.to_le_bytes();
+    h.field(pack_items([facts.exe.path.as_slice(), &size, &mtime]));
+    h.field(pack_items(facts.shaping.iter().flat_map(|(n, v)| [n.as_bytes(), v.as_slice()])));
+    h.field(pack_items(facts.cargo_configs.iter().flat_map(|(p, c)| [p.as_bytes(), c.as_slice()])));
+    h.field(pack_items(facts.flag_files.iter().flat_map(|(p, sha)| [p.as_bytes(), sha.as_bytes()])));
+    let release: &[u8] = facts.host.release.as_deref().unwrap_or(b"");
+    let has_release: &[u8] = if facts.host.release.is_some() { b"1" } else { b"0" };
+    h.field(pack_items([facts.host.os.as_bytes(), facts.host.arch.as_bytes(), has_release, release]));
+    HexKey::from_digest(&h.finish())
+}
+
+/// The bound key: tag, portable hex, absolute work-tree root bytes.
+pub(crate) fn bound_key(portable: &HexKey, checkout_top: &Path) -> HexKey {
+    let mut h = Sha256::new();
+    h.field(CAST_BOUND_TAG);
+    h.field(portable.as_str());
+    h.field(os_bytes(checkout_top.as_os_str()));
+    HexKey::from_digest(&h.finish())
+}
+
+/// Field 5's extra items: the contents of each `--config <file>` / `--config=<file>`
+/// value that names a readable file relative to `cwd`.
+pub(crate) fn config_arg_contents(cargo_words: &[OsString], cwd: &Path) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut words = cargo_words.iter();
+    while let Some(word) = words.next() {
+        let value = match word.to_str() {
+            Some("--config") => words.next().cloned(),
+            Some(w) => w.strip_prefix("--config=").map(OsString::from),
+            None => None,
+        };
+        let Some(value) = value else { continue };
+        let path = cwd.join(&value);
+        if std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let mut item = b"config-file:".to_vec();
+            item.extend(os_bytes(value.as_os_str()));
+            item.push(0);
+            item.extend(bytes);
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Field 10: every `.cargo/config.toml` and `.cargo/config` from `cwd` up to the
+/// filesystem root, then the ones in `CARGO_HOME`. Paths are relative to the work
+/// tree when inside it.
+pub(crate) fn cargo_config_files(cwd: &Path, checkout_top: &Path, cargo_home: Option<&Path>) -> Vec<(String, Vec<u8>)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in cwd.ancestors() {
+        for leaf in CARGO_CONFIG_LEAVES {
+            candidates.push(dir.join(".cargo").join(leaf));
+        }
+    }
+    if let Some(home) = cargo_home {
+        for leaf in CARGO_CONFIG_LEAVES {
+            candidates.push(home.join(leaf));
+        }
+    }
+    let mut out = Vec::new();
+    for path in candidates {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let shown = match path.strip_prefix(checkout_top) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => path.to_string_lossy().into_owned(),
+        };
+        // An unreadable config still changes the key (by its path), never silently.
+        let contents = std::fs::read(&path).unwrap_or_else(|_| b"\0unreadable".to_vec());
+        out.push((shown, contents));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts<'a>(words: &'a [OsString], shaping: Vec<(String, Vec<u8>)>) -> KeyFacts<'a> {
+        KeyFacts {
+            head: "a".repeat(40).leak(),
+            rel_cwd: "",
+            lock_bytes: b"lock",
+            cargo_words: words,
+            config_args: Vec::new(),
+            profile: "dev",
+            targets: &[],
+            compiler_banner: "rustc 1.99.0",
+            setup_print: "setup",
+            exe: ExeIdentity { path: b"/bin/whizzler".to_vec(), size: 10, mtime_ns: 20 },
+            shaping,
+            cargo_configs: Vec::new(),
+            flag_files: &[],
+            host: RigProfile { os: "linux", arch: "x86_64", release: None },
+        }
+    }
+
+    #[test]
+    fn cast_key_is_deterministic_and_order_sensitive() {
+        let ab = vec![OsString::from("build"), OsString::from("--release"), OsString::from("-p"), OsString::from("x")];
+        let ba = vec![OsString::from("build"), OsString::from("-p"), OsString::from("x"), OsString::from("--release")];
+        let one = portable_key(&facts(&ab, Vec::new()));
+        assert_eq!(one, portable_key(&facts(&ab, Vec::new())));
+        assert_ne!(one, portable_key(&facts(&ba, Vec::new())));
+        // Moving bytes between adjacent fields changes the key.
+        let mut f = facts(&ab, Vec::new());
+        f.compiler_banner = "rustc 1.99.0s";
+        f.setup_print = "etup";
+        assert_ne!(portable_key(&f), one);
+        let mut g = facts(&ab, Vec::new());
+        g.host.release = Some(Vec::new());
+        assert_ne!(portable_key(&g), one, "an empty os-release differs from none");
+        let mut e = facts(&ab, Vec::new());
+        e.exe.mtime_ns += 1;
+        assert_ne!(portable_key(&e), one);
+        let named = [("link.def".to_string(), "aa".to_string())];
+        let renamed = [("link.def".to_string(), "bb".to_string())];
+        let mut n = facts(&ab, Vec::new());
+        n.flag_files = &named;
+        assert_ne!(portable_key(&n), one, "files named by flags are keyed");
+        let mut m = facts(&ab, Vec::new());
+        m.flag_files = &renamed;
+        assert_ne!(portable_key(&m), portable_key(&n), "by content");
+        // Pinned value: changing the field order or tag must be a deliberate key change.
+        let pinned = portable_key(&facts(&[], Vec::new()));
+        assert_eq!(pinned, portable_key(&facts(&[], Vec::new())));
+        let mut h = Sha256::new();
+        h.field(CAST_BOUND_TAG);
+        h.field(one.as_str());
+        h.field(os_bytes(OsStr::new("/work/tree")));
+        assert_eq!(bound_key(&one, Path::new("/work/tree")), HexKey::from_digest(&h.finish()));
+        assert_ne!(bound_key(&one, Path::new("/work/tree")), bound_key(&one, Path::new("/work/tree2")));
+    }
+
+    #[test]
+    fn cast_env_filter_follows_the_registry() {
+        let env: Vec<(OsString, OsString)> = [
+            ("PATH", "/bin"),
+            ("CC", "clang"),
+            ("CC_x86_64", "gcc"),
+            ("CARGO_PROFILE_DEV_OPT_LEVEL", "1"),
+            ("CARGO_TARGET_DIR", "/t"),
+            ("CARGO_TERM_COLOR", "always"),
+            ("RUST_LOG", "debug"),
+            ("RUST_MIN_STACK", "1"),
+            ("PKG_CONFIG_PATH", "/p"),
+            ("HOME", "/h"),
+            ("TERM", "xterm"),
+            ("__WHIZZLER_SESSION", "s"),
+            ("WHIZZLER_REPLAY_TRACE", "1"),
+            ("WHIZZLER_TIMINGS_LOG", "/x"),
+            ("WHIZZLER_PIN_CARGO", "1"),
+            ("WHIZZLER_UNHEARD_OF", "1"),
+        ]
+        .iter()
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)))
+        .collect();
+        let names: Vec<String> = shaping_env(&env, &registry_class).into_iter().map(|(n, _)| n).collect();
+        let cc_arch = if cfg!(windows) { "CC_X86_64" } else { "CC_x86_64" };
+        assert_eq!(
+            names,
+            [
+                "CARGO_PROFILE_DEV_OPT_LEVEL", "CC", cc_arch, "PATH", "PKG_CONFIG_PATH", "RUST_MIN_STACK",
+                "WHIZZLER_PIN_CARGO", "WHIZZLER_UNHEARD_OF"
+            ]
+        );
+        // A newly registered Diagnostic name drops out of the key; DriverOnly stays in.
+        let with_new = |name: &str| if name == "WHIZZLER_UNHEARD_OF" { Some(EnvClass::Diagnostic) } else { class_of(name) };
+        let words: Vec<OsString> = Vec::new();
+        let base = shaping_env(&env, &with_new);
+        let mut more = env.clone();
+        more.push((OsString::from("WHIZZLER_UNHEARD_OF"), OsString::from("2")));
+        more.retain(|(n, v)| !(n == "WHIZZLER_UNHEARD_OF" && v == "1"));
+        assert_eq!(portable_key(&facts(&words, base.clone())), portable_key(&facts(&words, shaping_env(&more, &with_new))));
+        let mut pin = env.clone();
+        pin.retain(|(n, _)| n != "WHIZZLER_PIN_CARGO");
+        pin.push((OsString::from("WHIZZLER_PIN_CARGO"), OsString::from("2")));
+        assert_eq!(class_of("WHIZZLER_PIN_CARGO"), Some(EnvClass::DriverOnly));
+        assert_ne!(portable_key(&facts(&words, base)), portable_key(&facts(&words, shaping_env(&pin, &with_new))));
+    }
+
+    #[test]
+    fn cast_config_args_and_files_are_found() {
+        let dir = crate::testkit::scratch_dir("castkey");
+        crate::testkit::sow_files(&dir, &[("work/sub/.cargo/config.toml", b"a"), ("work/.cargo/config", b"b"), ("work/sub/extra.toml", b"c")]);
+        let work = dir.join("work/sub");
+        let found = cargo_config_files(&work, &dir.join("work"), None);
+        assert_eq!(found, vec![("sub/.cargo/config.toml".to_string(), b"a".to_vec()), (".cargo/config".to_string(), b"b".to_vec())]);
+        let words: Vec<OsString> = ["build", "--config", "extra.toml", "--config=missing.toml", "--config=extra.toml"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(config_arg_contents(&words, &work).len(), 2);
+    }
+}

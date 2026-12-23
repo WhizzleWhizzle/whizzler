@@ -1,0 +1,876 @@
+//! Machine code over virtual registers (`VCode`), the [`MachineFunc`] view handed to
+//! `wz-regalloc`.
+//!
+//! Every machine instruction carries an operand list. For [`MKind::Real`]
+//! instructions the register fields of the [`A64Inst`] template are *placeholders*:
+//! general register `Gpr::new(k)` / vector register `VReg::new(k)` stands for the
+//! register allocated to operand `k` (`SP` and `ZR` keep their meaning). Pseudo
+//! instructions document their operand layout on each variant.
+
+use wz_regalloc::{
+    Block, Constraint, Inst, InstRange, MachineFunc, Operand, PReg, PRegSet, RegClass, RematKind,
+    VReg,
+};
+
+use crate::enc::{A64Inst, Gpr, Size, SymRef, SysReg, VReg as PhysVReg};
+use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
+use crate::enc::{AtomicPairOp, DataProc2Op, LdStOp, LogicOp, MemSize, PairOp, RegExtend, Shift};
+use crate::enc::{Crypto2Op, Crypto3Op, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
+use crate::enc::{VArr, VecBinOp, VecShiftOp, VecUnOp};
+
+/// Machine block index (equals the `wz-regalloc` block id).
+pub type MBlock = u32;
+
+/// Base of a memory access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MBase {
+    /// The register of operand 1.
+    Reg,
+    /// Frame object (IR stack slot or backend temporary) `idx`, `sp`-relative.
+    Frame(u32),
+    /// The outgoing stack-argument area at `sp`.
+    OutArg,
+    /// The incoming stack-argument area at `x29 + 16`.
+    InArg,
+}
+
+/// Width/kind of a memory access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemOp {
+    Int(LdStOp),
+    Fp(FpMemSize),
+}
+
+impl MemOp {
+    /// Access size in bytes.
+    pub fn bytes(self) -> u32 {
+        match self {
+            MemOp::Int(op) => 1 << op.log2(),
+            MemOp::Fp(s) => s.bytes(),
+        }
+    }
+}
+
+/// Call target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallTgt {
+    /// `bl sym`.
+    Sym(SymRef),
+    /// `blr` through the register of operand 0.
+    Reg,
+}
+
+/// A GPR operand inside an inline-assembly step (either a `VInst` operand index or a fixed hardware register).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmGpr {
+    Op(u16),
+    Fixed(Gpr),
+}
+
+/// A SIMD/FP register operand inside an inline-assembly step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmFpr {
+    Op(u16),
+    Fixed(PhysVReg),
+}
+
+/// Data register for inline-assembly loads/stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmDataReg {
+    Gpr(AsmGpr),
+    Fpr(AsmFpr),
+}
+
+/// Right-hand operand (register or integer immediate) for inline-assembly ALU/shift/compare steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmRhs {
+    Reg(AsmGpr),
+    Imm(u64),
+}
+
+/// Memory offset form for inline-assembly loads and stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmMemOff {
+    Imm(i64),
+    Reg {
+        rm: AsmGpr,
+        extend: RegExtend,
+        shifted: bool,
+    },
+}
+
+/// Unary integer operations supported in AArch64 inline assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmUnOp {
+    Mvn,
+    Neg,
+    Rbit,
+    Rev,
+    Rev16,
+    Rev32,
+    Clz,
+}
+
+/// One parsed AArch64 inline-assembly instruction.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AsmStep {
+    Raw(A64Inst),
+    Mrs { rt: AsmGpr, reg: SysReg },
+    Msr { reg: SysReg, rt: AsmGpr },
+    Mov { size: Size, rd: AsmGpr, src: AsmRhs },
+    DataProc2(DataProc2Op, Size, AsmGpr, AsmGpr, AsmGpr),
+    UnOp { op: AsmUnOp, size: Size, rd: AsmGpr, rn: AsmGpr },
+    AddSub { op: AddSubOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
+    Logic { op: LogicOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
+    VecBin(VecBinOp, VArr, AsmFpr, AsmFpr, AsmFpr),
+    Shift { shift: Shift, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
+    Cmp { is_cmn: bool, size: Size, rn: AsmGpr, rhs: AsmRhs },
+    Tst { size: Size, rn: AsmGpr, rhs: AsmRhs },
+    VecUn(VecUnOp, VArr, AsmFpr, AsmFpr),
+    LdSt { load: bool, op: MemOp, rt: AsmDataReg, rn: AsmGpr, off: AsmMemOff },
+    VMov { rd: AsmFpr, rn: AsmFpr },
+    FpUnary { op: FpUnaryOp, size: FpSize, rd: AsmFpr, rn: AsmFpr },
+    VecShiftImm(VecShiftOp, VArr, AsmFpr, AsmFpr, u8),
+    FpBinary { op: FpBinOp, size: FpSize, rd: AsmFpr, rn: AsmFpr, rm: AsmFpr },
+    FpTernary(FpTernOp, FpSize, AsmFpr, AsmFpr, AsmFpr, AsmFpr),
+    FpCvt { from: FpSize, to: FpSize, rd: AsmFpr, rn: AsmFpr },
+    Crypto2(Crypto2Op, AsmFpr, AsmFpr),
+    CondSelect { op: CondSelOp, size: Size, rd: AsmGpr, rn: AsmGpr, rm: AsmGpr, cond: Cond },
+    CondCompare(CondCmpOp, Size, AsmGpr, AsmRhs, u8, Cond),
+    AddSubCarry { op: CarryOp, size: Size, rd: AsmGpr, rn: AsmGpr, rm: AsmGpr },
+    Crypto3(Crypto3Op, AsmFpr, AsmFpr, AsmFpr),
+    LoadAcquire { size: MemSize, rt: AsmGpr, rn: AsmGpr },
+    StoreRelease { size: MemSize, rt: AsmGpr, rn: AsmGpr },
+    LoadStorePair { op: PairOp, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr, offset: i16 },
+    Label(u32),
+    LoadExclusive { acquire: bool, size: MemSize, rt: AsmGpr, rn: AsmGpr },
+    StoreExclusive { release: bool, size: MemSize, rs: AsmGpr, rt: AsmGpr, rn: AsmGpr },
+    Branch { cond: Option<Cond>, label_slot: u32 },
+    Ret(AsmGpr),
+    LoadExclusivePair { acquire: bool, size: Size, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
+    StoreExclusivePair { release: bool, size: Size, rs: AsmGpr, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
+    Bl { label_slot: u32 },
+    Cas(MemSize, bool, bool, AsmGpr, AsmGpr, AsmGpr),
+    Casp(Size, bool, bool, AsmGpr, AsmGpr, AsmGpr),
+    Cbz { size: Size, nonzero: bool, rt: AsmGpr, label_slot: u32 },
+    LoadStorePairOrdered { load: bool, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
+    AtomicPair128(AtomicPairOp, bool, bool, AsmGpr, AsmGpr, AsmGpr),
+}
+
+/// Payload for [`MKind::InlineAsm`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineAsmData {
+    pub steps: Vec<AsmStep>,
+    pub label_count: u32,
+}
+
+/// Instruction kinds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MKind {
+    /// A real instruction with placeholder registers.
+    Real(A64Inst),
+    /// `ops[0]` (def, GPR) = 64-bit constant.
+    Const { bits: u64 },
+    /// `ops[0]` (def, FP) = floating constant.
+    FConst { size: FpSize, bits: u64 },
+    /// `ops[0]` (def, Vec128) = 128-bit vector constant (emitted via `movi` or 16B literal pool).
+    VConst { bytes: [u8; 16] },
+    /// 2-register `tbl vd.16b, {vn.16b, vn+1.16b}, vm.16b`:
+    /// `ops[0]` (def, Vec128) = dst, `ops[1]` (fixed `v28`) = table lo,
+    /// `ops[2]` (fixed `v29`) = table hi, `ops[3]` (use, Vec128) = byte indices.
+    VecTbl2,
+    /// `ops[0]` (def) = address of frame object `obj` + `addend`.
+    FrameAddr { obj: u32, addend: i64 },
+    /// `ops[0]` (def) = address of `sym` + `addend` (`got`: load it from the GOT).
+    SymAddr { sym: SymRef, addend: i64, got: bool },
+    /// `ops[0]` (def, fixed `x0`) = address of Darwin TLV `sym` (clobbers only `tlv_clobbers()`).
+    Tlv { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Linux ELF64 Local-Exec TLS `sym`.
+    TlsElfLe { sym: SymRef },
+    /// `ops[0]` (def, GPR) = address of Linux ELF64 Initial-Exec TLS `sym`.
+    TlsElfIe { sym: SymRef },
+    /// Load (`ops[0]` def) or store (`ops[0]` use); `ops[1]` is the base register for
+    /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so
+    /// `peephole_pair_ldst` never merges it into `ldp`/`stp`.
+    Mem { load: bool, op: MemOp, base: MBase, off: i64, volatile: bool },
+    /// Function entry: defines the incoming register arguments (fixed defs).
+    Args,
+    /// Call; operands: `[callee?] + fixed arg uses + fixed result defs + clobbers`.
+    Call { tgt: CallTgt },
+    /// Sibling tail call; operands: `[callee (fixed x9)?] + fixed arg uses`.
+    /// Tears down the current frame and branches directly to `tgt` without pushing a new frame.
+    TailCall { tgt: CallTgt },
+    /// Itanium `invoke`: a call that *terminates* its block (operands: `[callee?] +
+    /// fixed arg uses + clobbers`, no defs). Falls through / jumps to `normal`;
+    /// the unwinder enters `unwind` (a landing-pad entry block for `unwind_ir`).
+    Invoke { tgt: CallTgt, normal: MBlock, unwind: MBlock, unwind_ir: wz_ir::BlockId },
+    /// No code: defines its operands in fixed registers at a block head (results
+    /// of an `Invoke`, or `x0`/`x1` = exception pointer / selector at a landing pad).
+    FixedDefs,
+    /// Return (fixed uses of the return registers); expands to the epilogue.
+    Ret,
+    /// Unconditional jump.
+    Jump { target: MBlock },
+    /// `b.cond taken` on flags set by the previous instruction, else `not_taken`.
+    BrFlags { cond: Cond, taken: MBlock, not_taken: MBlock },
+    /// `cbz`/`cbnz` on `ops[0]` (GPR).
+    BrZero { size: Size, nonzero: bool, taken: MBlock, not_taken: MBlock },
+    /// Branch on bit `bit` (`0..=63`) of `ops[0]` (`tbnz` when `nonzero`, `tbz` when `!nonzero`).
+    BrBit { bit: u8, nonzero: bool, taken: MBlock, not_taken: MBlock },
+    /// Bounds-checked jump table on `ops[1]` (64-bit index), with `0..=3` peeled
+    /// sparse outlier comparisons against raw scrutinee `ops[0]` (width `bits`):
+    /// `index >= targets.len()` goes to `default`.
+    JumpTable {
+        bits: u8,
+        outliers: Vec<(u64, MBlock)>,
+        default: MBlock,
+        targets: Vec<MBlock>,
+    },
+    /// Compare chain on the scrutinee (`ops[0]`, plus `ops[1]` = high half for i128).
+    SwitchChain { bits: u8, cases: Vec<(u128, MBlock)>, default: MBlock },
+    /// `brk #imm` (traps; never returns).
+    Trap { imm: u16 },
+    /// Inline copy of `len` bytes from `ops[1]` to `ops[0]` (`overlap`: memmove).
+    /// When `overlap && len > 16`, trailing early-clobber FP `Q` registers (`ops[2..]`)
+    /// buffer all source bytes before any store executes.
+    InlineCopy { len: u32, overlap: bool },
+    /// Runtime-length inline fast-path `memcpy` (`len <= 16` handled inline with overlapping
+    /// loads/stores, `len > 16` falls back to `bl sym`).
+    /// Operands: fixed uses `x0` (dst), `x1` (src), `x2` (len) + `CallClobberSet`.
+    InlineCopyDyn { sym: SymRef },
+    /// Inline fill of `len` bytes at `ops[0]` with the byte in `ops[1]` (or `byte`).
+    InlineFill { len: u32, byte: Option<u8> },
+    /// Runtime-length inline NEON fill of `ops[1]` bytes at `ops[0]` using scratch
+    /// early-clobbers `ops[2]` (cur GPR), `ops[3]` (rem GPR), `ops[4]` (splat V128),
+    /// and optional dynamic byte `ops[5]` when `byte.is_none()`.
+    InlineFillDyn { byte: Option<u8> },
+    /// Atomic RMW via an exclusive-monitor LL/SC loop:
+    /// `ops[0]` (early-clobber def) = old value, `ops[1]` = pointer, `ops[2]` = operand.
+    AtomicRmwLlsc {
+        op: wz_ir::AtomicRmwOp,
+        size: MemSize,
+        acquire: bool,
+        release: bool,
+    },
+    /// Atomic compare-exchange (8/16/32/64-bit) via LL/SC retry loop with `clrex` on mismatch:
+    /// `ops[0]` (early-clobber def) = old value, `ops[1]` = pointer, `ops[2]` = expected, `ops[3]` = desired.
+    AtomicCasLlsc {
+        size: MemSize,
+        acquire: bool,
+        release: bool,
+    },
+    /// 128-bit LSE `casp{,a,l,al}`:
+    /// fixed uses `(x0, x1)` = expected, `(x2, x3)` = desired, `x4` = ptr; fixed defs `(x0, x1)` = old.
+    AtomicCas128Lse {
+        acquire: bool,
+        release: bool,
+    },
+    /// 128-bit LL/SC compare-exchange via `ld{a}xp`/`st{l}xp` + `clrex`:
+    /// `ops[0]` (early-clobber) = old_lo, `ops[1]` (early-clobber) = old_hi,
+    /// `ops[2]` = ptr, `ops[3]` = exp_lo, `ops[4]` = exp_hi, `ops[5]` = des_lo, `ops[6]` = des_hi.
+    AtomicCas128Llsc {
+        acquire: bool,
+        release: bool,
+    },
+    /// 128-bit atomic load via single-copy atomic `ldp` (FEAT_LSE2) + barriers:
+    /// `ops[0]` (early-clobber) = lo, `ops[1]` (early-clobber) = hi, `ops[2]` = ptr.
+    AtomicLoad128Lse2 {
+        order: wz_ir::AtomicOrder,
+    },
+    /// 128-bit atomic load via `ld{a}xp`/`st{l}xp` retry loop:
+    /// `ops[0]` (early-clobber) = lo, `ops[1]` (early-clobber) = hi, `ops[2]` = ptr.
+    AtomicLoad128Llsc {
+        acquire: bool,
+        release: bool,
+    },
+    /// 128-bit atomic store via `ld{a}xp`/`st{l}xp` retry loop:
+    /// `ops[0]` = ptr, `ops[1]` = val_lo, `ops[2]` = val_hi.
+    AtomicStore128Llsc {
+        acquire: bool,
+        release: bool,
+    },
+    /// 128-bit atomic RMW via `ld{a}xp`/`st{l}xp` retry loop:
+    /// `ops[0]` (early-clobber) = old_lo, `ops[1]` (early-clobber) = old_hi,
+    /// `ops[2]` (early-clobber) = tmp_lo, `ops[3]` (early-clobber) = tmp_hi,
+    /// `ops[4]` = ptr, `ops[5]` = val_lo, `ops[6]` = val_hi.
+    AtomicRmw128Llsc {
+        op: wz_ir::AtomicRmwOp,
+        acquire: bool,
+        release: bool,
+    },
+    /// Target inline assembly sequence.
+    InlineAsm(Box<InlineAsmData>),
+    /// No code.
+    Nop,
+}
+
+impl MKind {
+    pub fn is_terminator(&self) -> bool {
+        use MKind::*;
+        matches!(
+            self,
+            Ret | TailCall { .. }
+                | Invoke { .. }
+                | Jump { .. }
+                | BrFlags { .. }
+                | BrZero { .. }
+                | BrBit { .. }
+                | JumpTable { .. }
+                | SwitchChain { .. }
+                | Trap { .. }
+        )
+    }
+}
+
+/// One machine instruction.
+#[derive(Clone, Debug)]
+pub struct VInst {
+    pub kind: MKind,
+    pub ops_start: u32,
+    pub ops_len: u16,
+    pub is_call: bool,
+    pub is_move: Option<(VReg, VReg)>,
+    /// Source `wz_ir::InstId::raw()` for debug line-table mapping, if any.
+    pub ir_inst: Option<u32>,
+}
+
+/// One machine block.
+#[derive(Clone, Debug, Default)]
+pub struct VBlock {
+    pub start: u32,
+    pub end: u32,
+    pub succs: Vec<Block>,
+    pub preds: Vec<Block>,
+    pub phis: Vec<VReg>,
+    /// `phi_inputs[pred_index]`, parallel to `phis`.
+    pub phi_inputs: Vec<Vec<VReg>>,
+    pub loop_depth: u32,
+    /// Cold blocks report loop depth 0 to `wz-regalloc` so cold paths never evict hot loop registers.
+    pub cold: bool,
+}
+
+/// Rematerialization side tables (indices used by [`RematKind`]).
+#[derive(Clone, Debug, Default)]
+pub struct RematTables {
+    /// `StackSlotAddr(i)` -> (frame object, addend).
+    pub frame: Vec<(u32, i64)>,
+    /// `GlobalAddr(i)` -> (symbol, addend, via GOT).
+    pub sym: Vec<(SymRef, i64, bool)>,
+}
+
+/// A function in machine form.
+#[derive(Clone, Debug, Default)]
+pub struct VCode {
+    pub insts: Vec<VInst>,
+    pub ops: Vec<Operand>,
+    pub blocks: Vec<VBlock>,
+    pub classes: Vec<RegClass>,
+    pub remat: Vec<Option<RematKind>>,
+    pub remat_tables: RematTables,
+}
+
+impl VCode {
+    pub fn new_vreg(&mut self, class: RegClass) -> VReg {
+        self.classes.push(class);
+        self.remat.push(None);
+        VReg(self.classes.len() as u32 - 1)
+    }
+
+    pub fn inst_ops(&self, i: usize) -> &[Operand] {
+        let s = self.insts[i].ops_start as usize;
+        &self.ops[s..s + self.insts[i].ops_len as usize]
+    }
+
+    /// Eliminates pure, non-flag-setting dead `VInst`s whose defined `VReg`s have
+    /// zero uses (across all remaining instructions and block `phi_inputs`) to fixpoint,
+    /// then compacts `insts`/`ops` and updates `VBlock::{start, end}` ranges.
+    pub fn eliminate_dead_insts(&mut self) {
+        self.eliminate_dead_insts_with_limit(false);
+    }
+
+    /// Eliminates dead `VInst`s; when `single_pass` is true (`-O0`), performs one fast
+    /// reverse pass over RPO blocks instead of iterating to fixpoint.
+    pub fn eliminate_dead_insts_with_limit(&mut self, single_pass: bool) {
+        let n_insts = self.insts.len();
+        let n_vregs = self.classes.len();
+        if n_insts == 0 || n_vregs == 0 {
+            return;
+        }
+
+        let mut uses = vec![0u32; n_vregs];
+        for blk in &self.blocks {
+            for inputs in &blk.phi_inputs {
+                for &v in inputs {
+                    uses[v.index()] += 1;
+                }
+            }
+        }
+        for i in 0..n_insts {
+            for op in self.inst_ops(i) {
+                if let Operand::Use(v, _) = *op {
+                    uses[v.index()] += 1;
+                }
+            }
+        }
+
+        let mut dead = vec![false; n_insts];
+        let mut any_dead = false;
+        loop {
+            let mut changed = false;
+            for bi in (0..self.blocks.len()).rev() {
+                let start = self.blocks[bi].start as usize;
+                let end = self.blocks[bi].end as usize;
+                for i in (start..end).rev() {
+                    if dead[i] {
+                        continue;
+                    }
+                    let vi = &self.insts[i];
+                    if vi.is_call || vi.kind.is_terminator() || !is_dce_safe_kind(&vi.kind) {
+                        continue;
+                    }
+                    let ops = self.inst_ops(i);
+                    let mut def_count = 0usize;
+                    let mut can_drop = true;
+                    for op in ops {
+                        match *op {
+                            Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) => {
+                                def_count += 1;
+                                if uses[v.index()] != 0 {
+                                    can_drop = false;
+                                    break;
+                                }
+                            }
+                            Operand::Def(_, Constraint::Fixed(_))
+                            | Operand::EarlyClobber(..)
+                            | Operand::CallClobberSet(_) => {
+                                can_drop = false;
+                                break;
+                            }
+                            Operand::Use(..) => {}
+                        }
+                    }
+                    if def_count == 0 || !can_drop {
+                        continue;
+                    }
+                    dead[i] = true;
+                    any_dead = true;
+                    changed = true;
+                    let ops_start = vi.ops_start as usize;
+                    let ops_end = ops_start + vi.ops_len as usize;
+                    for k in ops_start..ops_end {
+                        match self.ops[k] {
+                            Operand::Use(v, _) => {
+                                uses[v.index()] = uses[v.index()].saturating_sub(1);
+                            }
+                            Operand::Def(v, _) => {
+                                self.remat[v.index()] = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if single_pass || !changed {
+                break;
+            }
+        }
+
+        if !any_dead {
+            return;
+        }
+
+        let mut new_insts = Vec::with_capacity(n_insts);
+        let mut new_ops = Vec::with_capacity(self.ops.len());
+        for blk in &mut self.blocks {
+            let new_start = new_insts.len() as u32;
+            let old_start = blk.start as usize;
+            let old_end = blk.end as usize;
+            for (i, &is_dead) in dead.iter().enumerate().take(old_end).skip(old_start) {
+                if is_dead {
+                    continue;
+                }
+                let mut vi = self.insts[i].clone();
+                let os = vi.ops_start as usize;
+                let oe = os + vi.ops_len as usize;
+                vi.ops_start = new_ops.len() as u32;
+                new_ops.extend_from_slice(&self.ops[os..oe]);
+                new_insts.push(vi);
+            }
+            blk.start = new_start;
+            blk.end = new_insts.len() as u32;
+            debug_assert!(
+                blk.start < blk.end,
+                "VCode DCE must never leave a block empty"
+            );
+        }
+        self.insts = new_insts;
+        self.ops = new_ops;
+    }
+}
+
+fn is_dce_safe_kind(kind: &MKind) -> bool {
+    match kind {
+        MKind::Const { .. }
+        | MKind::FConst { .. }
+        | MKind::VConst { .. }
+        | MKind::FrameAddr { .. }
+        | MKind::SymAddr { .. } => true,
+        MKind::Real(inst) => {
+            is_dce_safe_a64_int(inst) || is_dce_safe_a64_fp(inst) || is_dce_safe_a64_vec(inst)
+        }
+        _ => false,
+    }
+}
+
+fn is_dce_safe_a64_int(inst: &A64Inst) -> bool {
+    match *inst {
+        A64Inst::AddSubImm { op, .. }
+        | A64Inst::AddSubShifted { op, .. }
+        | A64Inst::AddSubExtended { op, .. } => !op.sets_flags(),
+        A64Inst::LogicalShifted { op, .. } => !matches!(op, LogicOp::Ands | LogicOp::Bics),
+        A64Inst::LogicalImm { op, .. } => op != crate::enc::LogicImmOp::Ands,
+        A64Inst::MovWide { .. } | A64Inst::Adr { .. } | A64Inst::Adrp { .. } => true,
+        A64Inst::DataProc1 { .. } | A64Inst::DataProc2 { .. } | A64Inst::DataProc3 { .. } => true,
+        A64Inst::Bitfield { .. } | A64Inst::Extr { .. } | A64Inst::CondSelect { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_dce_safe_a64_fp(inst: &A64Inst) -> bool {
+    if matches!(
+        *inst,
+        A64Inst::FpUnary { .. }
+            | A64Inst::FpCvt { .. }
+            | A64Inst::FpBinary { .. }
+            | A64Inst::FpTernary { .. }
+            | A64Inst::FpCsel { .. }
+            | A64Inst::FpMovImm { .. }
+    ) {
+        return true;
+    }
+    matches!(
+        *inst,
+        A64Inst::FmovToGpr { .. }
+            | A64Inst::FmovFromGpr { .. }
+            | A64Inst::FmovToGprHigh { .. }
+            | A64Inst::FmovFromGprHigh { .. }
+            | A64Inst::FpToInt { .. }
+            | A64Inst::IntToFp { .. }
+    )
+}
+
+fn is_dce_safe_a64_vec(inst: &A64Inst) -> bool {
+    if matches!(
+        *inst,
+        A64Inst::VecBinary { .. }
+            | A64Inst::VecUnary { .. }
+            | A64Inst::VecAcross { .. }
+            | A64Inst::VecShiftImm { .. }
+            | A64Inst::VecMovi { .. }
+            | A64Inst::VecFmovImm { .. }
+            | A64Inst::VecExt { .. }
+    ) {
+        return true;
+    }
+    matches!(
+        *inst,
+        A64Inst::VecTbl { .. }
+            | A64Inst::VecDupElement { .. }
+            | A64Inst::VecDupGpr { .. }
+            | A64Inst::VecInsElement { .. }
+            | A64Inst::VecInsGpr { .. }
+            | A64Inst::VecUmov { .. }
+            | A64Inst::VecSmov { .. }
+    )
+}
+
+impl MachineFunc for VCode {
+    fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+    fn num_insts(&self) -> usize {
+        self.insts.len()
+    }
+    fn num_vregs(&self) -> usize {
+        self.classes.len()
+    }
+    fn block_insts(&self, block: Block) -> InstRange {
+        let b = &self.blocks[block.index()];
+        InstRange::new(b.start, b.end)
+    }
+    fn succs(&self, block: Block) -> &[Block] {
+        &self.blocks[block.index()].succs
+    }
+    fn preds(&self, block: Block) -> &[Block] {
+        &self.blocks[block.index()].preds
+    }
+    fn phis(&self, block: Block) -> &[VReg] {
+        &self.blocks[block.index()].phis
+    }
+    fn phi_inputs(&self, block: Block, pred_index: usize) -> &[VReg] {
+        &self.blocks[block.index()].phi_inputs[pred_index]
+    }
+    fn operands(&self, inst: Inst) -> &[Operand] {
+        self.inst_ops(inst.index())
+    }
+    fn is_call(&self, inst: Inst) -> bool {
+        self.insts[inst.index()].is_call
+    }
+    fn is_move(&self, inst: Inst) -> Option<(VReg, VReg)> {
+        self.insts[inst.index()].is_move
+    }
+    fn loop_depth(&self, block: Block) -> u32 {
+        let b = &self.blocks[block.index()];
+        if b.cold { 0 } else { b.loop_depth }
+    }
+    fn vreg_class(&self, vreg: VReg) -> RegClass {
+        self.classes[vreg.index()]
+    }
+    fn remat(&self, vreg: VReg) -> Option<RematKind> {
+        self.remat[vreg.index()]
+    }
+}
+
+/// Builder for one instruction's operand list; hands out placeholders.
+#[derive(Default)]
+pub struct OpList {
+    pub ops: Vec<Operand>,
+    pub clobbers: Option<PRegSet>,
+}
+
+impl OpList {
+    fn push(&mut self, op: Operand) -> u8 {
+        let k = self.ops.len();
+        assert!(k <= 30, "too many register operands on one instruction");
+        self.ops.push(op);
+        k as u8
+    }
+    /// Placeholder GPR for a use of `v`.
+    pub fn ug(&mut self, v: VReg) -> Gpr {
+        Gpr::new(self.use_idx(v))
+    }
+    /// Placeholder GPR for a def of `v`.
+    pub fn dg(&mut self, v: VReg) -> Gpr {
+        Gpr::new(self.push(Operand::Def(v, Constraint::AnyReg)))
+    }
+    /// Placeholder vector register for a use of `v`.
+    pub fn uv(&mut self, v: VReg) -> PhysVReg {
+        PhysVReg::new(self.use_idx(v))
+    }
+    /// Placeholder vector register for a def of `v`.
+    pub fn dv(&mut self, v: VReg) -> PhysVReg {
+        PhysVReg::new(self.push(Operand::Def(v, Constraint::AnyReg)))
+    }
+    /// Use operand, deduplicated for repeated plain uses of the same vreg.
+    fn use_idx(&mut self, v: VReg) -> u8 {
+        if let Some(k) = self
+            .ops
+            .iter()
+            .position(|o| matches!(o, Operand::Use(u, Constraint::AnyReg) if *u == v))
+        {
+            return k as u8;
+        }
+        self.push(Operand::Use(v, Constraint::AnyReg))
+    }
+    pub fn raw(&mut self, op: Operand) -> u8 {
+        self.push(op)
+    }
+    /// Appends an operand without the 31-placeholder limit (for `InlineAsm` / calls).
+    pub fn push_unbounded(&mut self, op: Operand) -> u16 {
+        let k = self.ops.len();
+        assert!(k < usize::from(u16::MAX), "too many operands on one instruction");
+        self.ops.push(op);
+        k as u16
+    }
+}
+
+/// Rewrites every register field of `inst` through `g` (general registers other
+/// than `SP`/`ZR`) and `v` (vector registers).
+pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> PhysVReg) -> A64Inst {
+    let gm = |r: Gpr| if r.is_sp() || r.is_zr() { r } else { g(r) };
+    let mode = |m: AddrMode| match m {
+        AddrMode::Reg { rm, extend, shifted } => AddrMode::Reg {
+            rm: gm(rm),
+            extend,
+            shifted,
+        },
+        other => other,
+    };
+    let mut i = *inst;
+    use A64Inst as I;
+    match &mut i {
+        I::AddSubImm { rd, rn, .. }
+        | I::LogicalImm { rd, rn, .. }
+        | I::DataProc1 { rd, rn, .. }
+        | I::Bitfield { rd, rn, .. } => {
+            *rd = gm(*rd);
+            *rn = gm(*rn);
+        }
+        I::AddSubShifted { rd, rn, rm, .. }
+        | I::AddSubExtended { rd, rn, rm, .. }
+        | I::AddSubCarry { rd, rn, rm, .. }
+        | I::LogicalShifted { rd, rn, rm, .. }
+        | I::DataProc2 { rd, rn, rm, .. }
+        | I::Extr { rd, rn, rm, .. }
+        | I::CondSelect { rd, rn, rm, .. } => {
+            *rd = gm(*rd);
+            *rn = gm(*rn);
+            *rm = gm(*rm);
+        }
+        I::DataProc3 { rd, rn, rm, ra, .. } => {
+            *rd = gm(*rd);
+            *rn = gm(*rn);
+            *rm = gm(*rm);
+            *ra = gm(*ra);
+        }
+        I::MovWide { rd, .. } | I::Adr { rd, .. } | I::Adrp { rd, .. } => *rd = gm(*rd),
+        I::CondCompare { rn, rhs, .. } => {
+            *rn = gm(*rn);
+            if let CcmpRhs::Reg(r) = rhs {
+                *r = gm(*r);
+            }
+        }
+        I::LoadStore { rt, rn, mode: m, .. } => {
+            *rt = gm(*rt);
+            *rn = gm(*rn);
+            *m = mode(*m);
+        }
+        I::LoadStoreFp { rt, rn, mode: m, .. } => {
+            *rt = v(*rt);
+            *rn = gm(*rn);
+            *m = mode(*m);
+        }
+        I::LoadStorePair { rt, rt2, rn, .. } => {
+            *rt = gm(*rt);
+            *rt2 = gm(*rt2);
+            *rn = gm(*rn);
+        }
+        I::LoadStorePairFp { rt, rt2, rn, .. } => {
+            *rt = v(*rt);
+            *rt2 = v(*rt2);
+            *rn = gm(*rn);
+        }
+        I::LoadLiteral { rt, .. } => *rt = gm(*rt),
+        I::LoadLiteralFp { rt, .. } => *rt = v(*rt),
+        I::LoadExclusive { rt, rn, .. } | I::LoadAcquire { rt, rn, .. } | I::StoreRelease { rt, rn, .. } => {
+            *rt = gm(*rt);
+            *rn = gm(*rn);
+        }
+        I::StoreExclusive { rs, rt, rn, .. }
+        | I::Cas { rs, rt, rn, .. }
+        | I::Casp { rs, rt, rn, .. }
+        | I::AtomicRmw { rs, rt, rn, .. } => {
+            *rs = gm(*rs);
+            *rt = gm(*rt);
+            *rn = gm(*rn);
+        }
+        I::LoadExclusivePair { rt, rt2, rn, .. }
+        | I::LoadStorePairOrdered { rt, rt2, rn, .. }
+        | I::AtomicPair128 { rt, rt2, rn, .. } => {
+            *rt = gm(*rt);
+            *rt2 = gm(*rt2);
+            *rn = gm(*rn);
+        }
+        I::StoreExclusivePair { rs, rt, rt2, rn, .. } => {
+            *rs = gm(*rs);
+            *rt = gm(*rt);
+            *rt2 = gm(*rt2);
+            *rn = gm(*rn);
+        }
+        I::Br { rn } | I::Blr { rn } | I::Ret { rn } => *rn = gm(*rn),
+        I::Cbz { rt, .. } | I::Tbz { rt, .. } => *rt = gm(*rt),
+        I::FpUnary { rd, rn, .. } | I::FpCvt { rd, rn, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+        }
+        I::FpBinary { rd, rn, rm, .. } | I::FpCsel { rd, rn, rm, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+            *rm = v(*rm);
+        }
+        I::FpTernary { rd, rn, rm, ra, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+            *rm = v(*rm);
+            *ra = v(*ra);
+        }
+        I::FpCmp { rn, rm, .. } => {
+            *rn = v(*rn);
+            if let Some(r) = rm {
+                *r = v(*r);
+            }
+        }
+        I::FpMovImm { rd, .. } | I::VecMovi { rd, .. } | I::VecFmovImm { rd, .. } => *rd = v(*rd),
+        I::FmovToGpr { rd, rn, .. } | I::FmovToGprHigh { rd, rn } | I::FpToInt { rd, rn, .. } => {
+            *rd = gm(*rd);
+            *rn = v(*rn);
+        }
+        I::FmovFromGpr { rd, rn, .. } | I::FmovFromGprHigh { rd, rn } | I::IntToFp { rd, rn, .. } => {
+            *rd = v(*rd);
+            *rn = gm(*rn);
+        }
+        I::VecBinary { rd, rn, rm, .. } | I::VecExt { rd, rn, rm, .. } | I::VecTbl { rd, rn, rm, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+            *rm = v(*rm);
+        }
+        I::Crypto3 { rd, rn, rm, .. } => {
+            for r in [rd, rn, rm] {
+                *r = v(*r);
+            }
+        }
+        I::Crypto2 { rd, rn, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+        }
+        I::VecUnary { rd, rn, .. }
+        | I::VecAcross { rd, rn, .. }
+        | I::VecShiftImm { rd, rn, .. }
+        | I::VecDupElement { rd, rn, .. }
+        | I::VecInsElement { rd, rn, .. } => {
+            *rd = v(*rd);
+            *rn = v(*rn);
+        }
+        I::VecDupGpr { rd, rn, .. } | I::VecInsGpr { rd, rn, .. } => {
+            *rd = v(*rd);
+            *rn = gm(*rn);
+        }
+        I::VecUmov { rd, rn, .. } | I::VecSmov { rd, rn, .. } => {
+            *rd = gm(*rd);
+            *rn = v(*rn);
+        }
+        I::VecLdSt1 { rt, rn, post, .. } => {
+            *rt = v(*rt);
+            *rn = gm(*rn);
+            if let Some(crate::enc::PostInc::Reg(r)) = post {
+                *r = gm(*r);
+            }
+        }
+        I::Mrs { rt, .. } | I::Msr { rt, .. } => *rt = gm(*rt),
+        I::B { .. }
+        | I::Bl { .. }
+        | I::BCond { .. }
+        | I::Clrex
+        | I::Barrier { .. }
+        | I::Isb
+        | I::Sb
+        | I::Nop
+        | I::Hint { .. }
+        | I::Brk { .. }
+        | I::Udf { .. }
+        | I::Svc { .. }
+        | I::MsrImm { .. }
+        | I::RawWord(_) => {}
+    }
+    i
+}
+
+/// Convenience: a fixed-register `Use`.
+pub fn use_fixed(v: VReg, p: PReg) -> Operand {
+    Operand::Use(v, Constraint::Fixed(p))
+}
+
+/// Convenience: a fixed-register `Def`.
+pub fn def_fixed(v: VReg, p: PReg) -> Operand {
+    Operand::Def(v, Constraint::Fixed(p))
+}

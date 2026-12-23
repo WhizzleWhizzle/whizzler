@@ -1,0 +1,30 @@
+00000 9a820020 csel x0, x1, x2, eq
+00004 1a821020 csel w0, w1, w2, ne
+00008 9a822420 csinc x0, x1, x2, hs
+0000c da823020 csinv x0, x1, x2, lo
+00010 da824420 csneg x0, x1, x2, mi
+00014 9a9f17e0 cset x0, eq
+00018 1a9f97e0 cset w0, hi
+0001c da9fa3e0 csetm x0, lt
+00020 9a81b420 cinc x0, x1, ge
+00024 da81a420 cneg x0, x1, lt
+00028 9a82e420 csinc x0, x1, x2, al
+0002c fa410000 ccmp x0, x1, #0x0, eq
+00030 7a41100f ccmp w0, w1, #0xf, ne
+00034 fa5fc804 ccmp x0, #0x1f, #0x4, gt
+00038 ba40d862 ccmn x3, #0x0, #0x2, le
+0003c 3a446068 ccmn w3, w4, #0x8, vs
+00040 9a8700c5 csel x5, x6, x7, eq
+00044 9a8710c5 csel x5, x6, x7, ne
+00048 9a8720c5 csel x5, x6, x7, hs
+0004c 9a8730c5 csel x5, x6, x7, lo
+00050 9a8740c5 csel x5, x6, x7, mi
+00054 9a8750c5 csel x5, x6, x7, pl
+00058 9a8760c5 csel x5, x6, x7, vs
+0005c 9a8770c5 csel x5, x6, x7, vc
+00060 9a8780c5 csel x5, x6, x7, hi
+00064 9a8790c5 csel x5, x6, x7, ls
+00068 9a87a0c5 csel x5, x6, x7, ge
+0006c 9a87b0c5 csel x5, x6, x7, lt
+00070 9a87c0c5 csel x5, x6, x7, gt
+00074 9a87d0c5 csel x5, x6, x7, le

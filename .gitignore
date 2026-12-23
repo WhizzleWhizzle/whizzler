@@ -1,0 +1,28 @@
+# Build outputs (any Cargo target dir, at any depth)
+target/
+target-*/
+# Stray compiler outputs (rustc/cc run outside a target dir)
+*.o
+*.obj
+*.d
+*.rlib
+*.rmeta
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+*.wasm
+*.profraw
+*.profdata
+# Benchmark fixtures & scratch
+/bench/out/
+/bench/**/Cargo.lock
+/bench/**/rust-toolchain.toml
+bench/assembly/__pycache__/
+**/__pycache__/
+# OS metadata
+.DS_Store

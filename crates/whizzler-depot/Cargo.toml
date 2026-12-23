@@ -1,0 +1,25 @@
+# Content-addressed build cache ("depot") for the whizzler toolchain.
+
+[package]
+name = "whizzler-depot"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+description = "The whizzler depot: content-addressed objects, unit entries, whole-tree restore, build-script cache, maintenance and read-only sharing"
+
+[lib]
+name = "whizzler_depot"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+wz-runtime = { workspace = true }
+lz4_flex = { workspace = true }
+memchr = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

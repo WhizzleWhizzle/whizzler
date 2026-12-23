@@ -1,0 +1,557 @@
+//! The plugin: discovery, the use-or-not judgement, and its backend ID through the
+//! digest memo `$WHIZZLER_HOME/cache/engine-memo/<key>.memo` (§3.4, D5).
+
+use std::cell::OnceCell;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use wz_runtime::conductor::sha256::Sha256;
+
+use super::banner::FileMark;
+use super::pick::Remember;
+use super::{EngineVerdict, ToolchainPick};
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::seams::Ctx;
+use crate::toolfacts::plugin_file::{driver_tag_of, read_vv_marker, search_paths, sysroot_driver_tags, VersionMarker};
+use crate::toolfacts::{host_loads_plugin, host_triple, trust_verdict, Trust};
+use crate::voice::lines;
+
+const CACHE_AREA: &str = "cache";
+const MEMO_AREA: &str = "engine-memo";
+const MEMO_SUFFIX: &str = "memo";
+const MEMO_HEAD: &str = "wz-engine-memo 1";
+const MEMO_KEY_HEX_LEN: usize = 32;
+const BOOTSTRAP_REFUSED: &str = "-1";
+const READ_CHUNK_BYTES: usize = 1 << 20;
+const TORN_READ_TRIES: usize = 2;
+
+#[cfg(target_arch = "x86_64")]
+const DIGEST_ALGO: &str = "blake3";
+#[cfg(not(target_arch = "x86_64"))]
+const DIGEST_ALGO: &str = "sha256";
+
+pub(super) fn seek(ctx: &Ctx, v2: bool) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let explicit = if v2 {
+        ctx.knobs.v2_plugin.as_ref()
+    } else {
+        ctx.knobs.plugin.as_ref().or(ctx.knobs.v2_plugin.as_ref())
+    };
+    let absolute = explicit.map(|p| ctx.cwd.join(p));
+    let search = search_paths(absolute.as_deref(), &ctx.self_exe, &ctx.home, v2);
+    (search.found.map(|(path, _)| path), search.searched)
+}
+
+/// What the memo knows about one plugin file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Recall {
+    /// `blake3-<hex>` on x86-64 hosts, SHA-256 hex elsewhere.
+    pub digest: String,
+    /// The `rustc_driver-<hash>` the plugin links against.
+    pub driver: Option<String>,
+}
+
+impl Recall {
+    pub fn engine_id(&self) -> String {
+        format!("{}{}", super::V2_PREFIX, self.digest)
+    }
+}
+
+/// The facts the judgement reads, behind a seam so the rule order can be tested.
+pub(super) trait EngineFacts {
+    fn trust(&self, plugin: &Path) -> Trust;
+    fn linked_driver(&self, plugin: &Path) -> Option<String>;
+    fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String>;
+    fn marker(&self, plugin: &Path) -> Option<VersionMarker>;
+    fn engine_id(&self, plugin: &Path) -> Option<String>;
+    /// The installed toolchain that provides a `rustc_driver-<hash>` tag (for the mismatch hint).
+    fn name_of_driver(&self, _tag: &str) -> Option<String> {
+        None
+    }
+}
+
+struct DiskFacts<'a> {
+    home: &'a Path,
+    recall: OnceCell<Option<Recall>>,
+}
+
+impl DiskFacts<'_> {
+    fn known(&self, plugin: &Path) -> Option<&Recall> {
+        self.recall.get_or_init(|| recall(plugin, self.home, Remember::Yes)).as_ref()
+    }
+}
+
+impl EngineFacts for DiskFacts<'_> {
+    fn trust(&self, plugin: &Path) -> Trust {
+        trust_verdict(plugin)
+    }
+    fn linked_driver(&self, plugin: &Path) -> Option<String> {
+        self.known(plugin).and_then(|r| r.driver.clone())
+    }
+    fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String> {
+        sysroot_driver_tags(sysroot)
+    }
+    fn marker(&self, plugin: &Path) -> Option<VersionMarker> {
+        read_vv_marker(plugin)
+    }
+    fn engine_id(&self, plugin: &Path) -> Option<String> {
+        self.known(plugin).map(Recall::engine_id)
+    }
+    fn name_of_driver(&self, tag: &str) -> Option<String> {
+        crate::toolfacts::rustup::toolchain_for_driver(tag, std::time::Duration::from_secs(10))
+    }
+}
+
+/// The process-level inputs of the judgement.
+pub(super) struct Stance<'a> {
+    /// The triple of the rustc that would load the plugin.
+    pub host: &'a str,
+    pub bootstrap_refused: bool,
+    pub allow_untrusted: bool,
+}
+
+pub(super) fn judge(ctx: &Ctx, _v2: bool, env: &ConductorEnv, pick: &ToolchainPick, found: Option<&Path>, searched: &[PathBuf]) -> EngineVerdict {
+    let host = if pick.host.is_empty() { host_triple() } else { pick.host.as_str() };
+    let stance = Stance {
+        host,
+        bootstrap_refused: env.text(names::RUSTC_BOOTSTRAP).map(str::trim) == Some(BOOTSTRAP_REFUSED),
+        allow_untrusted: ctx.knobs.plugin_allow_untrusted,
+    };
+    let facts = DiskFacts { home: &ctx.home, recall: OnceCell::new() };
+    rule_engine(&facts, &stance, pick, found, searched)
+}
+
+/// Host, `RUSTC_BOOTSTRAP=-1`, presence, trust, toolchain match, then the backend ID.
+pub(super) fn rule_engine(
+    facts: &dyn EngineFacts,
+    stance: &Stance<'_>,
+    pick: &ToolchainPick,
+    found: Option<&Path>,
+    searched: &[PathBuf],
+) -> EngineVerdict {
+    let refuse = |reason: String, hint: Option<String>| EngineVerdict::Unavailable { reason, hint };
+    if !host_loads_plugin(stance.host) {
+        return refuse(lines::reason_host_cannot(stance.host), None);
+    }
+    if stance.bootstrap_refused {
+        return refuse(lines::REASON_BOOTSTRAP_OFF.to_string(), None);
+    }
+    let Some(plugin) = found else {
+        return refuse(lines::reason_no_plugin(searched), None);
+    };
+    let untrusted = match facts.trust(plugin) {
+        Trust::Trusted => None,
+        Trust::Untrusted(why) if stance.allow_untrusted => Some(why),
+        Trust::Untrusted(why) => return refuse(lines::reason_untrusted(plugin, &why), Some(lines::HINT_UNTRUSTED.to_string())),
+    };
+    let marker = facts.marker(plugin);
+    let linked_driver = facts.linked_driver(plugin);
+    let sysroot_drivers = facts.sysroot_drivers(&pick.sysroot);
+    if let Err(plugin_tc) = driver_fit(linked_driver.as_deref(), &sysroot_drivers, marker.as_ref(), pick) {
+        let plugin_tc = if plugin_tc.starts_with("rustc_driver-") { facts.name_of_driver(&plugin_tc).unwrap_or(plugin_tc) } else { plugin_tc };
+        return refuse(lines::reason_mismatch(&plugin_tc, &pick.display_name()), Some(lines::hint_mismatch(&plugin_tc)));
+    }
+    match facts.engine_id(plugin) {
+        Some(engine_id) => EngineVerdict::Ready { plugin: plugin.to_path_buf(), engine_id, untrusted },
+        None => refuse(lines::reason_no_plugin(&[plugin.to_path_buf()]), None),
+    }
+}
+
+/// Whether the plugin was built for this toolchain: by `rustc_driver` hash when both
+/// sides are known, else by the marker's commit (or release). `Err` carries what the
+/// plugin was built for (the marker's toolchain, else its driver hash).
+pub(super) fn driver_fit(
+    linked_driver: Option<&str>,
+    sysroot_drivers: &[String],
+    marker: Option<&VersionMarker>,
+    pick: &ToolchainPick,
+) -> Result<(), String> {
+    let built_for = || {
+        marker
+            .map(|m| m.toolchain.clone())
+            .or_else(|| linked_driver.map(str::to_string))
+            .unwrap_or_else(|| "another toolchain".to_string())
+    };
+    if let Some(driver) = linked_driver
+        && !sysroot_drivers.is_empty()
+    {
+        return if sysroot_drivers.iter().any(|tag| tag == driver) { Ok(()) } else { Err(built_for()) };
+    }
+    let Some(marker) = marker else {
+        return Ok(());
+    };
+    let agrees = match (&marker.commit_hash, &pick.commit) {
+        (Some(theirs), Some(ours)) => theirs == ours,
+        _ => marker.release.as_deref().is_none_or(|release| release == pick.release),
+    };
+    if agrees { Ok(()) } else { Err(built_for()) }
+}
+
+/// The memo entry for `plugin`, reusing a stored one only when the stat identity is
+/// unchanged, otherwise hashing the file (and remembering it when settled).
+pub(super) fn recall(plugin: &Path, home: &Path, remember: Remember) -> Option<Recall> {
+    recall_against(plugin, home, remember, SystemTime::now())
+}
+
+/// `recall` with the instant the file must have settled before.
+fn recall_against(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<Recall> {
+    let canonical = std::fs::canonicalize(plugin).ok()?;
+    let slot = memo_slot(home, &canonical);
+    let mark = FileMark::of(&std::fs::metadata(&canonical).ok()?);
+    if let Some(known) = std::fs::read_to_string(&slot).ok().and_then(|text| memo_lookup(&text, &canonical, &mark)) {
+        return Some(known);
+    }
+    let (known, mark, settled) = fresh_recall(&canonical, reference)?;
+    if remember == Remember::Yes && settled {
+        let _ = whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &known).as_bytes());
+    }
+    Some(known)
+}
+
+/// Hashes the file between two stats; a change in between is retried once, then given up.
+fn fresh_recall(canonical: &Path, reference: SystemTime) -> Option<(Recall, FileMark, bool)> {
+    for _ in 0..TORN_READ_TRIES {
+        let before_meta = std::fs::metadata(canonical).ok()?;
+        let before = FileMark::of(&before_meta);
+        let digest = file_digest(canonical)?;
+        let driver = driver_tag_of(canonical);
+        let after_meta = std::fs::metadata(canonical).ok()?;
+        if FileMark::of(&after_meta) == before {
+            let settled = whizzler_depot::has_quiesced(&after_meta, reference);
+            return Some((Recall { digest, driver }, before, settled));
+        }
+    }
+    None
+}
+
+fn file_digest(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            let n = file.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        Some(format!("blake3-{}", hasher.finalize().to_hex()))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut sha = Sha256::new();
+        loop {
+            let n = file.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&chunk[..n]);
+        }
+        Some(sha.hex())
+    }
+}
+
+/// `<home>/cache/engine-memo/<first 32 hex of sha256(canonical path)>.memo`.
+pub(super) fn memo_slot(home: &Path, canonical: &Path) -> PathBuf {
+    let mut sha = Sha256::new();
+    sha.update(canonical.as_os_str().as_encoded_bytes());
+    let hex = sha.hex();
+    home.join(CACHE_AREA).join(MEMO_AREA).join(format!("{}.{MEMO_SUFFIX}", &hex[..MEMO_KEY_HEX_LEN]))
+}
+
+/// Path bytes with `%`, control bytes and non-ASCII bytes as `%XX`.
+pub(super) fn memo_escape(path: &Path) -> String {
+    let mut out = String::new();
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte == b'%' || !(0x20..0x7f).contains(&byte) {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+pub(super) fn memo_text(canonical: &Path, mark: &FileMark, known: &Recall) -> String {
+    format!(
+        "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\ndriver {}\n",
+        memo_escape(canonical),
+        mark.dev,
+        mark.ino,
+        mark.len,
+        mark.mod_ns,
+        mark.chg_ns,
+        known.digest,
+        known.driver.as_deref().unwrap_or("-"),
+    )
+}
+
+/// The stored entry, only when its algorithm, path and every stat field match.
+pub(super) fn memo_lookup(text: &str, canonical: &Path, mark: &FileMark) -> Option<Recall> {
+    let mut lines = text.lines();
+    if lines.next()? != MEMO_HEAD {
+        return None;
+    }
+    let mut value = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ').map(str::to_string);
+    let fields = [
+        value("algo")?,
+        value("path")?,
+        value("dev")?,
+        value("ino")?,
+        value("len")?,
+        value("mod_ns")?,
+        value("chg_ns")?,
+    ];
+    let expected = [
+        DIGEST_ALGO.to_string(),
+        memo_escape(canonical),
+        mark.dev.to_string(),
+        mark.ino.to_string(),
+        mark.len.to_string(),
+        mark.mod_ns.to_string(),
+        mark.chg_ns.to_string(),
+    ];
+    if fields != expected {
+        return None;
+    }
+    let digest = value("digest")?.trim().to_string();
+    let driver = value("driver")?.trim().to_string();
+    let digest_shape = digest.strip_prefix("blake3-").unwrap_or(&digest);
+    if digest_shape.len() != 64 || !digest_shape.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(Recall { digest, driver: (driver != "-" && !driver.is_empty()).then_some(driver) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let base = if cfg!(unix) { PathBuf::from("/tmp/partB-tc/scratch") } else { std::env::temp_dir().join("partB-tc").join("scratch") };
+        crate::chores::burrow::scratch_den_in(&base, tag)
+    }
+
+    fn pick_with(sysroot: &str, commit: Option<&str>) -> ToolchainPick {
+        ToolchainPick {
+            name: Some("nightly-2026-11-13".into()),
+            source: "+nightly-2026-11-13".into(),
+            toolchain_file: None,
+            cargo: PathBuf::from("/tc/bin/cargo"),
+            rustc: PathBuf::from("/tc/bin/rustc"),
+            rustdoc: PathBuf::from("/tc/bin/rustdoc"),
+            sysroot: PathBuf::from(sysroot),
+            compiler_banner: "rustc 1.94.0-nightly\nrelease: 1.94.0-nightly\n".into(),
+            release: "1.94.0-nightly".into(),
+            commit: commit.map(str::to_string),
+            host: "aarch64-apple-darwin".into(),
+            nightly: true,
+        }
+    }
+
+    fn marker_for(toolchain: &str, commit: Option<&str>) -> VersionMarker {
+        VersionMarker {
+            banner: String::new(),
+            release: Some("1.94.0-nightly".into()),
+            commit_hash: commit.map(str::to_string),
+            host: None,
+            toolchain: toolchain.into(),
+        }
+    }
+
+    struct FakeFacts {
+        trust: Trust,
+        driver: Option<String>,
+        sysroot_tags: Vec<String>,
+        marker: Option<VersionMarker>,
+        id: Option<String>,
+        asked_for_id: Cell<bool>,
+    }
+
+    impl FakeFacts {
+        fn agreeable() -> FakeFacts {
+            FakeFacts {
+                trust: Trust::Trusted,
+                driver: Some("rustc_driver-0011223344".into()),
+                sysroot_tags: vec!["rustc_driver-0011223344".into()],
+                marker: Some(marker_for("nightly-2026-11-13", Some("abc"))),
+                id: Some("whizzler-v2:blake3-00".into()),
+                asked_for_id: Cell::new(false),
+            }
+        }
+    }
+
+    impl EngineFacts for FakeFacts {
+        fn trust(&self, _: &Path) -> Trust {
+            self.trust.clone()
+        }
+        fn linked_driver(&self, _: &Path) -> Option<String> {
+            self.driver.clone()
+        }
+        fn sysroot_drivers(&self, _: &Path) -> Vec<String> {
+            self.sysroot_tags.clone()
+        }
+        fn marker(&self, _: &Path) -> Option<VersionMarker> {
+            self.marker.clone()
+        }
+        fn engine_id(&self, _: &Path) -> Option<String> {
+            self.asked_for_id.set(true);
+            self.id.clone()
+        }
+    }
+
+    fn stance(host: &str) -> Stance<'_> {
+        Stance { host, bootstrap_refused: false, allow_untrusted: false }
+    }
+
+    const PLUGIN: &str = "/home/u/.whizzler/backend/librustc_codegen_whizzler_v2.dylib";
+
+    #[test]
+    fn rule_engine_accepts_a_matching_trusted_plugin() {
+        let facts = FakeFacts::agreeable();
+        let verdict = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick_with("/tc", Some("abc")), Some(Path::new(PLUGIN)), &[]);
+        assert_eq!(
+            verdict,
+            EngineVerdict::Ready { plugin: PathBuf::from(PLUGIN), engine_id: "whizzler-v2:blake3-00".into(), untrusted: None }
+        );
+    }
+
+    #[test]
+    fn rule_engine_checks_the_host_before_anything_else() {
+        let facts = FakeFacts::agreeable();
+        let mut st = stance("riscv64gc-unknown-linux-gnu");
+        st.bootstrap_refused = true;
+        let verdict = rule_engine(&facts, &st, &pick_with("/tc", None), None, &[]);
+        assert_eq!(verdict, EngineVerdict::Unavailable { reason: lines::reason_host_cannot("riscv64gc-unknown-linux-gnu"), hint: None });
+    }
+
+    #[test]
+    fn rule_engine_honours_bootstrap_refusal_before_discovery() {
+        let facts = FakeFacts::agreeable();
+        let mut st = stance("aarch64-apple-darwin");
+        st.bootstrap_refused = true;
+        let verdict = rule_engine(&facts, &st, &pick_with("/tc", None), None, &[]);
+        assert_eq!(verdict, EngineVerdict::Unavailable { reason: lines::REASON_BOOTSTRAP_OFF.into(), hint: None });
+    }
+
+    #[test]
+    fn rule_engine_names_every_searched_place_when_missing() {
+        let facts = FakeFacts::agreeable();
+        let searched = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        let verdict = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick_with("/tc", None), None, &searched);
+        assert_eq!(verdict, EngineVerdict::Unavailable { reason: lines::reason_no_plugin(&searched), hint: None });
+    }
+
+    #[test]
+    fn rule_engine_refuses_untrusted_unless_allowed() {
+        let mut facts = FakeFacts::agreeable();
+        facts.trust = Trust::Untrusted("its directory is world-writable".into());
+        let pick = pick_with("/tc", Some("abc"));
+        let refused = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick, Some(Path::new(PLUGIN)), &[]);
+        assert_eq!(
+            refused,
+            EngineVerdict::Unavailable {
+                reason: lines::reason_untrusted(Path::new(PLUGIN), "its directory is world-writable"),
+                hint: Some(lines::HINT_UNTRUSTED.into()),
+            }
+        );
+        assert!(!facts.asked_for_id.get());
+        let mut st = stance("aarch64-apple-darwin");
+        st.allow_untrusted = true;
+        let allowed = rule_engine(&facts, &st, &pick, Some(Path::new(PLUGIN)), &[]);
+        assert!(matches!(allowed, EngineVerdict::Ready { untrusted: Some(ref why), .. } if why == "its directory is world-writable"));
+    }
+
+    #[test]
+    fn rule_engine_refuses_a_driver_mismatch_before_hashing() {
+        let mut facts = FakeFacts::agreeable();
+        facts.sysroot_tags = vec!["rustc_driver-ffffffffff".into()];
+        let pick = pick_with("/tc", Some("abc"));
+        let verdict = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick, Some(Path::new(PLUGIN)), &[]);
+        assert_eq!(
+            verdict,
+            EngineVerdict::Unavailable {
+                reason: lines::reason_mismatch("nightly-2026-11-13", "nightly-2026-11-13"),
+                hint: Some(lines::hint_mismatch("nightly-2026-11-13")),
+            }
+        );
+        assert!(!facts.asked_for_id.get());
+    }
+
+    #[test]
+    fn driver_fit_falls_back_to_the_marker_commit() {
+        let marker = marker_for("nightly-2026-11-13", Some("abc"));
+        assert_eq!(driver_fit(None, &[], Some(&marker), &pick_with("/tc", Some("abc"))), Ok(()));
+        assert_eq!(driver_fit(None, &[], Some(&marker), &pick_with("/tc", Some("def"))), Err("nightly-2026-11-13".into()));
+        assert_eq!(driver_fit(None, &[], None, &pick_with("/tc", Some("def"))), Ok(()));
+    }
+
+    #[test]
+    fn memo_lookup_reuses_only_an_identical_stat_identity() {
+        let mark = FileMark { dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 };
+        let path = Path::new("/p/lib%x\nplugin.so");
+        let known = Recall { digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)), driver: Some("rustc_driver-0011223344".into()) };
+        let text = memo_text(path, &mark, &known);
+        assert!(text.contains("path /p/lib%25x%0Aplugin.so\n"));
+        assert_eq!(memo_lookup(&text, path, &mark), Some(known));
+        for changed in [
+            FileMark { dev: 9, ..mark },
+            FileMark { ino: 9, ..mark },
+            FileMark { len: 9, ..mark },
+            FileMark { mod_ns: 9, ..mark },
+            FileMark { chg_ns: 9, ..mark },
+        ] {
+            assert_eq!(memo_lookup(&text, path, &changed), None);
+        }
+        assert_eq!(memo_lookup(&text, Path::new("/p/other.so"), &mark), None);
+        assert_eq!(memo_lookup(&text.replacen(DIGEST_ALGO, "md5", 1), path, &mark), None);
+    }
+
+    #[test]
+    fn recall_writes_no_memo_for_an_unsettled_file_and_reuses_a_settled_one() {
+        let dir = scratch("memo");
+        let home = dir.join("home");
+        let plugin = dir.join("plugin.so");
+        std::fs::write(&plugin, b"plugin bytes").unwrap();
+        let canonical = std::fs::canonicalize(&plugin).unwrap();
+        let slot = memo_slot(&home, &canonical);
+        let first = recall_against(&plugin, &home, Remember::Yes, SystemTime::UNIX_EPOCH).unwrap();
+        assert!(!slot.exists(), "a plugin changed after the reference instant is not settled");
+        assert_eq!(first.engine_id(), format!("whizzler-v2:{}", first.digest));
+        let far_later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(recall_against(&plugin, &home, Remember::No, far_later), Some(first.clone()));
+        assert!(!slot.exists(), "Remember::No never writes");
+        assert_eq!(recall_against(&plugin, &home, Remember::Yes, far_later), Some(first.clone()));
+        assert!(slot.exists(), "a settled plugin is remembered");
+        // Even a custom-named plugin file produces the canonical v2 engine ID prefix.
+        assert_eq!(super::super::engine_id_of(&plugin, &home), Some(format!("whizzler-v2:{}", first.digest)));
+
+        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let planted = Recall { digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "b".repeat(64)), driver: None };
+        whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
+        assert_eq!(recall(&plugin, &home, Remember::No), Some(planted));
+
+        std::fs::write(&plugin, b"other plugin bytes").unwrap();
+        let rehashed = recall(&plugin, &home, Remember::No).unwrap();
+        assert_ne!(rehashed, first);
+        assert_ne!(rehashed.digest, "b".repeat(64));
+    }
+
+    #[test]
+    fn file_digest_uses_the_host_algorithm() {
+        let dir = scratch("digest");
+        let file = dir.join("f");
+        std::fs::write(&file, b"abc").unwrap();
+        let digest = file_digest(&file).unwrap();
+        if DIGEST_ALGO == "blake3" {
+            assert!(digest.starts_with("blake3-"));
+        } else {
+            assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        }
+    }
+}

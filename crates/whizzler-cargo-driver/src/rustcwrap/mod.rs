@@ -1,0 +1,616 @@
+//! The `rustc` / `clippy-driver` wrapper role (§2.4). Cargo calls
+//! `whizzler <rustc|clippy-driver> [rustc] <args…>`; without the front end's context, or
+//! with anything unreadable, rustc runs unchanged.
+
+use std::{
+    ffi::OsString,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+
+use wz_runtime::conductor::env_registry::flag_is_on;
+use whizzler_depot::Depot;
+
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::keys::LLVM_ENGINE;
+use crate::rustcwrap::backend_choice::{host_side, pick_backend, unit_target, UnitPlace};
+use crate::rustcwrap::compile::{run_verbatim, spawn_compiler, CompileLine, CompileVerdict, DiagRelay};
+use crate::rustcwrap::depot_route::{reap_outputs, gather_variant, key_unit, resolve_link_unit, restore_hit, seek_hit, shelve_unit, Harvest};
+use crate::rustcwrap::inject::{dress_unit, DressInputs, UnitDress};
+use crate::rustcwrap::invocation::{drop_incremental, read_rustc_line, split_programs, unfold_response_files, ProgramWords, RustcLine};
+use crate::rustcwrap::remap::{plan_relocation, UnitRelocation, UnitRoots};
+use crate::rustcwrap::route::{choose_route, read_handoff, Handoff, UnitRoute};
+use crate::routing::names_rustc;
+use crate::seams::{CompileAsk, DiagSink, JournalEntry, PoolVerdict, RunCode, RunDirLayout, RunJournal};
+use crate::voice::lines;
+use crate::voice::Voice;
+
+pub mod backend_choice;
+pub mod compile;
+pub mod depinfo;
+pub mod depot_route;
+pub mod inject;
+pub mod invocation;
+pub mod macronote;
+pub mod postunit;
+pub mod probe_cache;
+pub mod remap;
+pub mod route;
+pub mod veto;
+pub mod wzid;
+
+/// Set only on the whole-tree recorder's listing Cargo: that run must find every unit
+/// fresh, so any compile it asks for is refused instead of writing into a target
+/// directory another command may be removing or building in.
+pub const LISTING_ONLY: &str = "__WHIZZLER_LISTING";
+
+/// How long a compile waits for a cross-build CPU seat before running anyway.
+const SEAT_WAIT_LIMIT: Duration = Duration::from_secs(300);
+
+/// One unit on its way through the wrapper.
+pub struct UnitJob<'a> {
+    pub handoff: &'a Handoff,
+    pub line: &'a RustcLine,
+    pub programs: &'a [PathBuf],
+    pub cwd: PathBuf,
+    /// The environment Cargo gave the wrapper.
+    pub base_env: &'a ConductorEnv,
+    pub dress: UnitDress,
+    pub relocation: UnitRelocation,
+    pub krate: String,
+    /// The backend ID of this unit, including the plugin generation and digest when applicable.
+    pub engine: String,
+    pub rustc_id: String,
+    pub target: String,
+    pub plugin_unit: bool,
+}
+
+impl UnitJob<'_> {
+    fn backend_name(&self) -> &'static str {
+        if !self.plugin_unit {
+            "llvm"
+        } else if self.engine.starts_with(crate::toolchain::V2_PREFIX) {
+            "whizzler-v2"
+        } else {
+            "whizzler"
+        }
+    }
+}
+
+/// Runs one rustc invocation Cargo handed to the wrapper.
+pub fn run(args: Vec<OsString>) -> RunCode {
+    let Some(split) = split_programs(args) else {
+        return RunCode(1);
+    };
+    if let Some(code) = run_user_layer(&split) {
+        return code;
+    }
+    let env = ConductorEnv::inherit();
+    if env.present_value(LISTING_ONLY).is_some_and(|v| !v.is_empty()) {
+        let line = unfold_response_files(&split.rest).and_then(read_rustc_line);
+        if !line.as_ref().is_some_and(RustcLine::asks_only) {
+            let krate = line.and_then(|l| l.crate_name).unwrap_or_else(|| "unknown".to_string());
+            Voice::for_stderr().say_error(&lines::listing_would_compile(&krate));
+            return RunCode(1);
+        }
+    }
+    let Some(handoff) = read_handoff(&env) else {
+        return RunCode(run_verbatim(&split.programs, &split.rest));
+    };
+    let Some(mut line) = unfold_response_files(&split.rest).and_then(read_rustc_line) else {
+        crate::hotedit::record_unit_activity(crate::hotedit::UnitActivity::Full);
+        return RunCode(run_verbatim(&split.programs, &split.rest));
+    };
+    // A cold build runs without incremental (§3.2.2). The front end hints it rather
+    // than setting CARGO_INCREMENTAL=0, which would change every unit's metadata hash.
+    let mut split = split;
+    if env.get(names::TREE_FRESH).is_some() && line.incremental() {
+        let words = drop_incremental(&line.words);
+        split.rest = words.iter().map(OsString::from).collect();
+        match read_rustc_line(words) {
+            Some(cold) => line = cold,
+            None => {
+                crate::hotedit::record_unit_activity(crate::hotedit::UnitActivity::Full);
+                return RunCode(run_verbatim(&split.programs, &split.rest));
+            }
+        }
+    }
+    if line.asks_only() {
+        return answer_probe(&split, &line, &env);
+    }
+    RunCode(drive_unit(&split, &line, &handoff, &env))
+}
+
+/// Cargo put a user workspace wrapper first (`<wrapper> <rustc> args…`): run it as the
+/// outermost layer, with this wrapper role standing in for rustc inside it, so both apply.
+fn run_user_layer(split: &ProgramWords) -> Option<RunCode> {
+    let outer = split.programs.first()?;
+    if names_rustc(outer.as_os_str()) || !split.rest.first().is_some_and(|w| names_rustc(w)) {
+        return None;
+    }
+    let me = match std::env::current_exe() {
+        Ok(me) => me,
+        Err(e) => {
+            Voice::for_stderr().say_error(&lines::rustc_spawn_failed(outer, &e.to_string()));
+            return Some(RunCode(1));
+        }
+    };
+    let mut words = vec![me.into_os_string()];
+    words.extend(split.rest.iter().cloned());
+    Some(RunCode(run_verbatim(std::slice::from_ref(outer), &words)))
+}
+
+/// §2.4 step 1: probes answer from the probe cache when they can.
+fn answer_probe(split: &ProgramWords, line: &RustcLine, env: &ConductorEnv) -> RunCode {
+    let stdin = (line.input.as_deref() == Some("-")).then(|| {
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+        buf
+    });
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = whizzler_depot::home_base();
+    let key = if flag_is_on(env.get(names::REPROBE)) {
+        None
+    } else {
+        probe_cache::probe_memo_key(&split.programs, &split.rest, stdin.as_deref().unwrap_or_default(), &cwd, env)
+    };
+    if let Some(key) = &key
+        && let Some(answer) = probe_cache::recall_probe(&home, key)
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&answer.stdout);
+        let _ = out.flush();
+        return RunCode(answer.exit);
+    }
+    let compile_line = CompileLine { programs: &split.programs, words: &split.rest, extra: &[], extra_os: &[], cwd: None };
+    let outcome = spawn_compiler(&compile_line, env, &mut DiagRelay::new(true), stdin.as_deref());
+    if let Some(err) = &outcome.spawn_error {
+        Voice::for_stderr().say_error(&lines::rustc_spawn_failed(&split.programs[0], err));
+        return RunCode(1);
+    }
+    if let Some(key) = key
+        && outcome.succeeded()
+        && outcome.stderr.is_empty()
+    {
+        probe_cache::keep_probe(&home, &key, &probe_cache::ProbeAnswer { exit: 0, stdout: outcome.stdout });
+    }
+    RunCode(outcome.exit)
+}
+
+/// Cargo's package-version variable for the compiler (read here only).
+const PKG_VERSION_VAR: &str = "CARGO_PKG_VERSION";
+
+/// The stable identity of a unit for its LLVM-only marker and host-macro note: package
+/// name and version, its source (the templated manifest directory), crate name, crate
+/// types and target triple. Never `-C metadata`, `extra-filename`, `--extern` paths or
+/// any other argument: Cargo changes those between cold and warm builds, and a marker
+/// that covers more units only sends more code to LLVM. The rustc and backend identity
+/// are hashed in by the callers.
+fn marker_identity(line: &RustcLine, env: &ConductorEnv, relocation: &UnitRelocation, target: &str) -> Vec<String> {
+    let text = |name: &str| env.present_value(name).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+    let source = env
+        .present_value(names::CARGO_MANIFEST_DIR)
+        .map(|dir| relocation.templates.apply(&dir.to_string_lossy()))
+        .unwrap_or_default();
+    let mut types = line.crate_types.clone();
+    types.sort();
+    vec![
+        format!("package={}", text(names::CARGO_PKG_NAME)),
+        format!("version={}", text(PKG_VERSION_VAR)),
+        format!("source={source}"),
+        format!("crate={}", line.crate_name.as_deref().unwrap_or_default()),
+        format!("types={}", types.join(",")),
+        format!("target={target}"),
+    ]
+}
+
+/// The marker area: the depot's, else this build's session memos.
+fn veto_area(depot: Option<&Depot>) -> Option<PathBuf> {
+    match depot {
+        Some(depot) => Some(depot.veto_dir()),
+        None => RunDirLayout::read_from_env().map(|layout| layout.memos.join("veto")),
+    }
+}
+
+fn say_explain(job: &UnitJob<'_>, said: lines::Said) {
+    if job.handoff.explain {
+        Voice::for_stderr().say_note(&said);
+    }
+}
+
+fn journal(entry: &JournalEntry<'_>) {
+    if let Some(log) = RunJournal::read_from_env() {
+        log.append(entry);
+    }
+}
+
+/// Runs one compile: the pool when it takes the unit, else a spawned compiler.
+fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &ConductorEnv, keep: bool) -> (CompileVerdict, bool) {
+    let mut relay = DiagRelay::new(keep);
+    let poolable = job.plugin_unit && job.programs.len() == 1 && !job.line.wants_whole_lto() && !job.handoff.pool_off;
+    if poolable && let Some(plugin) = job.handoff.plugin.as_deref() {
+        let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();
+        let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
+        let ask = CompileAsk {
+            rustc: &job.programs[0],
+            args: &args,
+            cwd: &job.cwd,
+            env,
+            engine_id: &job.handoff.engine_id,
+            plugin,
+            affinity: &job.krate,
+            delta_rlib: delta_rlib.as_deref(),
+            changed_files: &[],
+            prune_untouched: !job.handoff.prune_off,
+        };
+        let started = Instant::now();
+        if let PoolVerdict::Done { exit, compile_ms, .. } = crate::pool::compile(&ask, &mut relay) {
+            let millis = if compile_ms > 0.0 { compile_ms as u64 } else { started.elapsed().as_millis() as u64 };
+            let outcome = CompileVerdict {
+                exit,
+                signalled: false,
+                stderr: std::mem::take(&mut relay.stderr),
+                stdout: std::mem::take(&mut relay.stdout),
+                millis,
+                spawn_error: None,
+            };
+            return (outcome, true);
+        }
+        // A worker that failed part-way is a pool failure: the unit is compiled below
+        // with the same backend, without repeating what Cargo already saw.
+        relay.rerun_after_pool();
+    }
+    let line = CompileLine { programs: job.programs, words, extra: &job.dress.flags, extra_os: &job.dress.os_flags, cwd: None };
+    (spawn_compiler(&line, env, &mut relay, None), false)
+}
+
+fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &ConductorEnv) -> i32 {
+    let voice = Voice::for_stderr();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let rustc = split.programs.last().cloned().unwrap_or_default();
+    let pinned = env.get(names::RUSTC).is_some_and(|r| Path::new(r) == rustc);
+    let rustc_id = handoff.rustc_id.clone().filter(|_| pinned);
+    let krate = line.crate_name.clone().unwrap_or_else(|| "unknown".to_string());
+    let depot = if handoff.bypass || rustc_id.is_none() { None } else { Depot::from_handoff() };
+    let target = unit_target(handoff, line).to_string();
+    let place = UnitPlace { target: &target, host_side: host_side(handoff, line) };
+    let mut plugin_unit = rustc_id.is_some() && pick_backend(handoff, line, &place).is_ok();
+    let roots = UnitRoots::gather(handoff, env, &rustc);
+    let relocation = plan_relocation(handoff, line, env, &roots);
+    let rustc_id_text = rustc_id.clone().unwrap_or_default();
+
+    let veto_file = if plugin_unit {
+        veto_area(depot.as_ref()).map(|area| veto::veto_file(&area, &rustc_id_text, &handoff.engine_id, &marker_identity(line, env, &relocation, &target)))
+    } else {
+        None
+    };
+    if let Some(reason) = veto_file.as_deref().and_then(veto::read_veto) {
+        if handoff.strict {
+            voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &reason));
+            journal(&JournalEntry::Fail { krate: &krate, reason: &reason });
+            return 1;
+        }
+        plugin_unit = false;
+        journal(&JournalEntry::Llvm { krate: &krate, reason: &reason });
+    }
+    let macro_note = if plugin_unit && place.host_side {
+        line.out_dir.as_deref().map(|dir| {
+            let home = macronote::profile_home(&cwd.join(dir));
+            macronote::macro_note_file(&home, &krate, &rustc_id_text, &marker_identity(line, env, &relocation, &target))
+        })
+    } else {
+        None
+    };
+    let mut macro_retry = false;
+    if let Some(note) = macro_note.as_deref().and_then(macronote::read_macro_note) {
+        if note.engine == handoff.engine_id {
+            if handoff.strict {
+                voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &note.reason));
+                journal(&JournalEntry::Fail { krate: &krate, reason: &note.reason });
+                return 1;
+            }
+            plugin_unit = false;
+            journal(&JournalEntry::HostMacro { what: "note", krate: &krate });
+        } else {
+            macro_retry = true;
+            journal(&JournalEntry::HostMacro { what: "retry", krate: &krate });
+        }
+    }
+    let engine = if plugin_unit { handoff.engine_id.clone() } else { LLVM_ENGINE.to_string() };
+    let timings_tag = env.present_value(names::TIMINGS_LOG).map(|_| format!("{}-{}", std::process::id(), crate::session::epoch_micros()));
+    let inputs = DressInputs {
+        handoff,
+        line,
+        place: &place,
+        plugin_unit,
+        relocation: &relocation,
+        timings_tag: timings_tag.as_deref(),
+    };
+    let dress = dress_unit(&inputs, env);
+    let route = choose_route(handoff, line, depot.is_some());
+    let job = UnitJob {
+        handoff,
+        line,
+        programs: &split.programs,
+        cwd,
+        base_env: env,
+        dress,
+        relocation,
+        krate,
+        engine,
+        rustc_id: rustc_id_text,
+        target: target.clone(),
+        plugin_unit,
+    };
+    let backend = job.backend_name();
+    let tag = timings_tag.unwrap_or_default();
+    let start_us = crate::session::epoch_micros();
+
+    let key = match (route, depot.as_ref()) {
+        (UnitRoute::Depot, Some(_)) => match key_unit(&job) {
+            Ok(key) => Some(key),
+            Err(why) => {
+                say_explain(&job, lines::explain_depot(&job.krate, &format!("uncacheable ({why})")));
+                None
+            }
+        },
+        _ => None,
+    };
+    if let (Some(depot), Some(key)) = (depot.as_ref(), key.as_ref()) {
+        let restoring = Instant::now();
+        if let Some(found) = seek_hit(depot, key, &job) {
+            match restore_hit(depot, &found, &job) {
+                Ok(restored) => {
+                    say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), ""));
+                    say_explain(&job, lines::explain_depot(&job.krate, "hit"));
+                    let (unit, complete) = resolve_link_unit(&job, key, &found.spot.variant);
+                    postunit::record_ids(&restored.outputs, unit.as_ref(), complete);
+                    if let Some((path, text)) = &restored.depinfo {
+                        postunit::settle_depinfo(&job, path, text);
+                    }
+                    let mut relay = DiagRelay::new(false);
+                    for piece in restored.stderr.split_inclusive(|b| *b == b'\n') {
+                        relay.stderr_line(piece);
+                    }
+                    if !restored.stdout.is_empty() {
+                        relay.stdout_bytes(&restored.stdout);
+                    }
+                    journal(&JournalEntry::Hit {
+                        krate: &job.krate,
+                        bytes: restored.bytes,
+                        ms: restoring.elapsed().as_millis() as u64,
+                        method: restored.method,
+                    });
+                    postunit::shim_build_script(&job, Some(depot.root()));
+                    let paths: Vec<PathBuf> = restored.outputs.iter().map(|(p, _)| p.clone()).collect();
+                    postunit::note_for_hotedit(&job, &paths);
+                    postunit::clock_unit(&job, start_us, true, route.label(), &tag);
+                    return 0;
+                }
+                Err(why) => say_explain(&job, lines::explain_depot(&job.krate, &format!("restore failed ({why}), compiling"))),
+            }
+        }
+    }
+
+    let seat = crate::budget::take_seat(env, SEAT_WAIT_LIMIT);
+    let mut child_env = job.dress.env.clone();
+    if let Some(seat) = &seat {
+        seat.pass_to_child(&mut child_env);
+    }
+    let started = SystemTime::now();
+    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit);
+    drop(seat);
+    say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));
+    if let Some(err) = &outcome.spawn_error {
+        voice.say_error(&lines::rustc_spawn_failed(&split.programs[0], err));
+        return 1;
+    }
+    if !outcome.succeeded() {
+        report_failure(&job, &outcome, veto_file.as_deref(), macro_note.as_deref(), &place);
+        postunit::clock_unit(&job, start_us, false, route.label(), &tag);
+        return outcome.exit;
+    }
+    if macro_retry && let Some(note) = macro_note.as_deref() && macronote::drop_macro_note(note) {
+        journal(&JournalEntry::HostMacro { what: "clear", krate: &job.krate });
+    }
+
+    let depinfo_path = line.depinfo_path();
+    let depinfo_text = depinfo_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+    let mut produced: Vec<PathBuf> = Vec::new();
+    if let (Some(depot), Some(key)) = (depot.as_ref(), key.as_ref()) {
+        let mut stored = false;
+        let mut bytes = 0;
+        let harvested = (|| -> Result<(), String> {
+            let text = depinfo_text.as_deref().ok_or("the dep-info file is missing")?;
+            let path = depinfo_path.as_deref().ok_or("no dep-info")?;
+            let variant = gather_variant(&job, text, Some(started))?;
+            produced = reap_outputs(&job, started)?;
+            let variant_key = variant.key();
+            let harvest = Harvest {
+                key,
+                variant: &variant,
+                depinfo_path: path,
+                depinfo_text: text,
+                stderr: &outcome.stderr,
+                stdout: &outcome.stdout,
+                outputs: &produced,
+                compile_ms: outcome.millis,
+            };
+            let stored_ids = shelve_unit(depot, &job, &harvest);
+            let ids = match stored_ids {
+                Ok(Some(ids)) => {
+                    stored = true;
+                    ids
+                }
+                Ok(None) => raw_ids(&produced),
+                Err(why) => {
+                    say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
+                    raw_ids(&produced)
+                }
+            };
+            bytes = ids.iter().filter_map(|(p, _)| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+            let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
+            postunit::record_ids(&ids, unit.as_ref(), complete);
+            Ok(())
+        })();
+        if let Err(why) = harvested {
+            say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
+        } else if stored {
+            say_explain(&job, lines::explain_depot(&job.krate, "miss, stored"));
+        }
+        journal(&JournalEntry::Miss { krate: &job.krate, bytes, ms: outcome.millis, stored });
+    }
+    if let (Some(path), Some(text)) = (depinfo_path.as_deref(), depinfo_text.as_deref()) {
+        postunit::settle_depinfo(&job, path, text);
+    }
+    postunit::shim_build_script(&job, depot.as_ref().map(Depot::root));
+    postunit::note_for_hotedit(&job, &produced);
+    postunit::clock_unit(&job, start_us, false, route.label(), &tag);
+    outcome.exit
+}
+
+fn raw_ids(paths: &[PathBuf]) -> Vec<(PathBuf, whizzler_depot::HexKey)> {
+    paths.iter().filter_map(|p| depot_route::digest_file_memoized(p).ok().map(|(sha, _)| (p.clone(), sha))).collect()
+}
+
+/// §2.4 step 9: a plugin failure writes an LLVM-only marker (or refuses in strict mode).
+/// When an LLVM link fails against a lazy `.rlib` carrying `__wz_deferred_` stubs,
+/// journals `JournalEntry::Eager` so the front end retries cleanly with `WHIZZLER_LAZY_LIBS=0`.
+fn report_failure(job: &UnitJob<'_>, outcome: &CompileVerdict, veto_file: Option<&Path>, macro_note: Option<&Path>, place: &UnitPlace<'_>) {
+    if !job.plugin_unit {
+        if job.line.links_artifact()
+            && !job.handoff.lazy_libs_off
+            && failed_link_references_lazy_rlib(job, &outcome.stderr)
+        {
+            journal(&JournalEntry::Eager { krate: &job.krate });
+        }
+        return;
+    }
+    let Some(reason) = veto::backend_failure(Some(outcome.exit), outcome.signalled, &outcome.stderr) else { return };
+    if job.handoff.strict {
+        Voice::for_stderr().say_error(&lines::fallback_refused(&lines::crate_in_ticks(&job.krate), reason));
+        journal(&JournalEntry::Fail { krate: &job.krate, reason });
+        return;
+    }
+    if place.host_side {
+        if let Some(note) = macro_note {
+            macronote::write_macro_note(note, &job.handoff.engine_id, reason);
+        }
+        journal(&JournalEntry::HostMacro { what: "fallback", krate: &job.krate });
+        return;
+    }
+    if let Some(file) = veto_file {
+        veto::write_veto(file, &job.krate, reason);
+    }
+    journal(&JournalEntry::Fail { krate: &job.krate, reason });
+}
+
+fn failed_link_references_lazy_rlib(job: &UnitJob<'_>, stderr: &[u8]) -> bool {
+    let prefix = wz_runtime::DEFERRED_SYMBOL_PREFIX.as_bytes();
+    if stderr.windows(prefix.len()).any(|w| w == prefix) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let is_link_failure = [
+        "linking with",
+        "LNK2001",
+        "LNK2019",
+        "LNK2005",
+        "LNK1120",
+        "undefined reference",
+        "Undefined symbols",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker));
+    if !is_link_failure {
+        return false;
+    }
+    job.line.externs.iter().any(|(_, path_opt)| {
+        let Some(path) = path_opt else { return false };
+        let abs = job.cwd.join(path);
+        if abs.extension().is_none_or(|e| !e.eq_ignore_ascii_case("rlib")) {
+            return false;
+        }
+        std::fs::read(&abs)
+            .is_ok_and(|bytes| bytes.windows(prefix.len()).any(|w| w == prefix))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_names_follow_stable_unit_identity_only() {
+        let line = |s: &str| read_rustc_line(s.split_whitespace().map(str::to_string).collect()).unwrap();
+        let none = UnitRelocation::default();
+        let env = |dir: &str| {
+            let mut env = ConductorEnv::default();
+            env.set(names::CARGO_PKG_NAME, "mylib");
+            env.set(PKG_VERSION_VAR, "0.1.0");
+            env.set(names::CARGO_MANIFEST_DIR, dir);
+            env
+        };
+        let here = env("/w/mylib");
+        // Cold (CARGO_INCREMENTAL=0) and warm builds: other metadata, extra-filename,
+        // --extern paths, out dirs, incremental and reporting options.
+        let warm = line("--crate-name m m.rs --crate-type proc-macro -C metadata=1 -C extra-filename=-1 --extern dep=/t/debug/deps/libdep-1.rlib --out-dir /t/debug/deps -C incremental=/t/debug/incremental --error-format=json -Zthreads=8 --remap-path-prefix /w=/x");
+        let cold = line("--crate-name m m.rs --crate-type proc-macro -C metadata=2 -C extra-filename=-2 --extern dep=/t/debug/deps/libdep-2.rlib --out-dir=/u/debug/deps --error-format json");
+        let host = "aarch64-apple-darwin";
+        assert_eq!(marker_identity(&warm, &here, &none, host), marker_identity(&cold, &here, &none, host));
+        assert_eq!(
+            marker_identity(&cold, &here, &none, host),
+            ["package=mylib", "version=0.1.0", "source=/w/mylib", "crate=m", "types=proc-macro", "target=aarch64-apple-darwin"]
+        );
+        assert_ne!(marker_identity(&cold, &here, &none, host), marker_identity(&cold, &here, &none, "x86_64-unknown-linux-gnu"));
+        assert_ne!(marker_identity(&cold, &here, &none, host), marker_identity(&cold, &env("/w/other"), &none, host));
+        assert_ne!(marker_identity(&cold, &here, &none, host), marker_identity(&line("--crate-name m m.rs --crate-type lib"), &here, &none, host));
+    }
+
+    #[test]
+    fn v2_engine_allows_llvm_fallback_unless_strict_is_set() {
+        let dir = crate::chores::burrow::scratch_den("v2-fallback");
+        let line = read_rustc_line(vec!["--crate-name".into(), "demo".into(), "lib.rs".into(), "--crate-type".into(), "lib".into()]).unwrap();
+        let place = UnitPlace { target: "aarch64-apple-darwin", host_side: false };
+        let crash = CompileVerdict {
+            exit: 101,
+            signalled: false,
+            stderr: b"thread 'rustc' panicked at 'internal compiler error'".to_vec(),
+            stdout: Vec::new(),
+            millis: 1,
+            spawn_error: None,
+        };
+        let env_relaxed = ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "whizzler-v2:ab".into())]);
+        let h_relaxed = read_handoff(&env_relaxed).unwrap();
+        let veto_relaxed = dir.join("relaxed.veto");
+        let job_relaxed = UnitJob {
+            handoff: &h_relaxed,
+            line: &line,
+            programs: &[],
+            cwd: dir.clone(),
+            base_env: &env_relaxed,
+            dress: UnitDress::default(),
+            relocation: UnitRelocation::default(),
+            krate: "demo".into(),
+            engine: "whizzler-v2:ab".into(),
+            rustc_id: "r1".into(),
+            target: "aarch64-apple-darwin".into(),
+            plugin_unit: true,
+        };
+        report_failure(&job_relaxed, &crash, Some(&veto_relaxed), None, &place);
+        assert!(veto_relaxed.is_file(), "default v2 build must record veto for LLVM fallback when strict is unset");
+
+        let env_strict = ConductorEnv::seeded_with([
+            ("__WHIZZLER_GEN_ENGINE".into(), "whizzler-v2:ab".into()),
+            (names::STRICT.into(), "1".into()),
+        ]);
+        let h_strict = read_handoff(&env_strict).unwrap();
+        let veto_strict = dir.join("strict.veto");
+        let job_strict = UnitJob { handoff: &h_strict, base_env: &env_strict, ..job_relaxed };
+        report_failure(&job_strict, &crash, Some(&veto_strict), None, &place);
+        assert!(!veto_strict.exists(), "strict v2 build must refuse LLVM fallback and write no veto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

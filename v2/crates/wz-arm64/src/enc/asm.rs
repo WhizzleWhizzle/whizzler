@@ -1,0 +1,1446 @@
+//! Per-function assembler: labels, branch relaxation, literal pools, jump
+//! tables and external relocations.
+//!
+//! Instructions are recorded as items and laid out in [`Assembler::finish`],
+//! which runs an iterative fixed-point relaxation (spec 05 §8.2):
+//!
+//! - `tbz/tbnz` (`±32 KiB`) relax to `tbnz/tbz rt, #bit, .+8; b target`,
+//! - `cbz/cbnz` and `b.cond` (`±1 MiB`) relax to the inverted branch over a
+//!   `b target`,
+//! - relaxation only grows offsets, so the iteration converges.
+//!
+//! Literal pools hold 4/8/16-byte constants loaded with PC-relative
+//! `ldr (literal)`. Pending literals are flushed into an island after an
+//! unconditional control transfer once they have been pending for
+//! [`POOL_SOFT_DISTANCE`] bytes, or forcibly (behind a `b` over the island)
+//! at [`POOL_HARD_DISTANCE`]; whatever is left is placed at the end of the
+//! function. The thresholds keep every literal load within `±1 MiB` even if
+//! every intervening branch is later relaxed (at most doubling code size).
+//!
+//! Output is fully deterministic for a given sequence of calls.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use super::encode::{encode, try_encode};
+use super::inst::{A64Inst, AddSubOp, AddrMode, LdStOp, LitOp, RegExtend};
+use super::regs::{Cond, FpMemSize, Gpr, Size, VReg};
+use super::reloc::{ExtReloc, RelocKind, SymRef};
+
+/// Pending literals are flushed after the next unconditional branch once the
+/// oldest reference is this many (nominal) bytes behind.
+pub const POOL_SOFT_DISTANCE: u32 = 128 * 1024;
+/// Pending literals are flushed behind a `b` over the island once the oldest
+/// reference is this many (nominal) bytes behind.
+pub const POOL_HARD_DISTANCE: u32 = 256 * 1024;
+
+/// A code label within one function.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct Label(u32);
+
+impl Label {
+    /// The label's index (dense, in creation order).
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Assembly failure detected at layout time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AsmError {
+    /// A referenced label was never bound.
+    UnboundLabel(Label),
+    /// A PC-relative reference cannot reach its target even after relaxation.
+    OutOfRange {
+        what: &'static str,
+        offset: u32,
+        displacement: i64,
+    },
+}
+
+impl fmt::Display for AsmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AsmError::UnboundLabel(l) => write!(f, "label {} referenced but never bound", l.0),
+            AsmError::OutOfRange {
+                what,
+                offset,
+                displacement,
+            } => write!(f, "{what} at offset {offset:#x} cannot reach displacement {displacement}"),
+        }
+    }
+}
+
+impl std::error::Error for AsmError {}
+
+/// Destination of a literal-pool load.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PoolDst {
+    /// `ldr wt, =imm32`.
+    W(Gpr),
+    /// `ldr xt, =imm64`.
+    X(Gpr),
+    /// `ldr st, =bits32`.
+    S(VReg),
+    /// `ldr dt, =bits64`.
+    D(VReg),
+    /// `ldr qt, =bits128`.
+    Q(VReg),
+}
+
+impl PoolDst {
+    const fn len(self) -> u8 {
+        match self {
+            PoolDst::W(_) | PoolDst::S(_) => 4,
+            PoolDst::X(_) | PoolDst::D(_) => 8,
+            PoolDst::Q(_) => 16,
+        }
+    }
+
+    fn inst(self, offset: i32) -> A64Inst {
+        match self {
+            PoolDst::W(rt) => A64Inst::LoadLiteral { op: LitOp::W, rt, offset },
+            PoolDst::X(rt) => A64Inst::LoadLiteral { op: LitOp::X, rt, offset },
+            PoolDst::S(rt) => A64Inst::LoadLiteralFp {
+                size: FpMemSize::S,
+                rt,
+                offset,
+            },
+            PoolDst::D(rt) => A64Inst::LoadLiteralFp {
+                size: FpMemSize::D,
+                rt,
+                offset,
+            },
+            PoolDst::Q(rt) => A64Inst::LoadLiteralFp {
+                size: FpMemSize::Q,
+                rt,
+                offset,
+            },
+        }
+    }
+}
+
+/// How [`Assembler::sym_addr`] materializes a symbol address.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SymAccess {
+    /// `adrp + add` (`PAGE21` + `PAGEOFF12`).
+    Direct,
+    /// `adrp + ldr` through the GOT (`GOT_LOAD_PAGE21` + `GOT_LOAD_PAGEOFF12`).
+    Got,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BranchKind {
+    B,
+    Bl,
+    BCond(Cond),
+    Cbz { nonzero: bool, size: Size, rt: Gpr },
+    Tbz { nonzero: bool, rt: Gpr, bit: u8 },
+}
+
+impl BranchKind {
+    fn inst(self, offset: i32) -> A64Inst {
+        match self {
+            BranchKind::B => A64Inst::B { offset },
+            BranchKind::Bl => A64Inst::Bl { offset },
+            BranchKind::BCond(cond) => A64Inst::BCond { cond, offset },
+            BranchKind::Cbz { nonzero, size, rt } => A64Inst::Cbz {
+                nonzero,
+                size,
+                rt,
+                offset,
+            },
+            BranchKind::Tbz { nonzero, rt, bit } => A64Inst::Tbz {
+                nonzero,
+                rt,
+                bit,
+                offset,
+            },
+        }
+    }
+
+    /// The inverted short branch used to skip the relaxed `b`.
+    fn inverted(self) -> Option<BranchKind> {
+        match self {
+            BranchKind::B | BranchKind::Bl => None,
+            BranchKind::BCond(c) => Some(BranchKind::BCond(c.invert())),
+            BranchKind::Cbz { nonzero, size, rt } => Some(BranchKind::Cbz {
+                nonzero: !nonzero,
+                size,
+                rt,
+            }),
+            BranchKind::Tbz { nonzero, rt, bit } => Some(BranchKind::Tbz {
+                nonzero: !nonzero,
+                rt,
+                bit,
+            }),
+        }
+    }
+
+    fn range_bits(self) -> u32 {
+        match self {
+            BranchKind::B | BranchKind::Bl => 26,
+            BranchKind::BCond(_) | BranchKind::Cbz { .. } => 19,
+            BranchKind::Tbz { .. } => 14,
+        }
+    }
+}
+
+fn in_range(disp: i64, bits: u32) -> bool {
+    let lim = 1i64 << (bits + 1);
+    disp & 3 == 0 && disp >= -lim && disp < lim
+}
+
+#[derive(Clone, Debug)]
+enum Item {
+    Word(u32),
+    /// Non-fusible instruction word (volatile loads/stores, inline asm): emits identically
+    /// to `Word`, but is never combined by `peephole_pair_ldst`.
+    PinnedWord(u32),
+    Bind(Label),
+    Branch { kind: BranchKind, target: Label },
+    Adr { rd: Gpr, target: Label },
+    PoolLoad { dst: PoolDst, entry: u32 },
+    Reloc { word: u32, kind: RelocKind, sym: SymRef, addend: i64 },
+    Abs64 { sym: SymRef, addend: i64 },
+    Bytes(Vec<u8>),
+    Align { align: u32 },
+    JumpTable { base: Label, targets: Vec<Label> },
+    Pool { entries: Vec<u32>, align: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoolEntry {
+    bytes: [u8; 16],
+    len: u8,
+}
+
+/// Result of [`Assembler::finish`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsmOutput {
+    /// Machine code (and in-function data: literal pools, jump tables).
+    pub code: Vec<u8>,
+    /// External relocations, sorted by offset.
+    pub relocs: Vec<ExtReloc>,
+    /// Required alignment of the function start (`>= 4`; raised to 8/16 when
+    /// literal pools or explicit alignment require it).
+    pub align: u32,
+    /// Number of branches that needed relaxation.
+    pub relaxed_branches: usize,
+    /// Number of literal-pool islands placed (including the final pool).
+    pub pool_islands: usize,
+    /// Resolved `(ir_raw, byte_offset)` pairs recorded via [`Assembler::mark_debug_inst`].
+    pub debug_offsets: Vec<(u32, u32)>,
+    labels: Vec<Option<u32>>,
+}
+
+impl AsmOutput {
+    /// Final byte offset of a bound label.
+    pub fn label_offset(&self, label: Label) -> Option<u32> {
+        self.labels.get(label.0 as usize).copied().flatten()
+    }
+
+    /// Relocations converted to `wz_obj` form.
+    pub fn obj_relocs(&self) -> Vec<wz_obj::Relocation> {
+        self.relocs.iter().map(ExtReloc::to_obj).collect()
+    }
+
+    /// Relocations converted to `wz_obj` form for the given object `format`.
+    pub fn obj_relocs_for(&self, format: wz_target::ObjectFormat) -> Vec<wz_obj::Relocation> {
+        self.relocs.iter().map(|r| r.to_obj_for(format)).collect()
+    }
+}
+
+/// Per-function AArch64 assembler.
+#[derive(Clone, Debug, Default)]
+pub struct Assembler {
+    items: Vec<Item>,
+    labels: u32,
+    bound: Vec<bool>,
+    entries: Vec<PoolEntry>,
+    pending: Vec<u32>,
+    pending_map: HashMap<(u8, [u8; 16]), u32>,
+    pending_since: u32,
+    pending_bytes: u32,
+    nominal: u32,
+    align: u32,
+    pool_islands: usize,
+    debug_anchors: Vec<(u32, u32)>,
+    pin_emits: bool,
+}
+
+impl Assembler {
+    /// Creates an empty assembler.
+    pub fn new() -> Assembler {
+        Assembler {
+            align: 4,
+            ..Assembler::default()
+        }
+    }
+
+    /// Creates a new, unbound label.
+    pub fn new_label(&mut self) -> Label {
+        let l = Label(self.labels);
+        self.labels += 1;
+        self.bound.push(false);
+        l
+    }
+
+    /// Binds `label` to the current position.
+    ///
+    /// # Panics
+    /// Panics if the label was already bound.
+    pub fn bind(&mut self, label: Label) {
+        let slot = &mut self.bound[label.0 as usize];
+        assert!(!*slot, "label {} bound twice", label.0);
+        *slot = true;
+        self.items.push(Item::Bind(label));
+    }
+
+    /// Records a debug instruction anchor `(item_idx, ir_raw)` at the current position
+    /// without allocating a [`Label`] or pushing an `Item::Bind` into the relaxation
+    /// stream. Resolved in O(1) amortized time during [`Assembler::finish`].
+    pub fn mark_debug_inst(&mut self, ir_raw: u32) {
+        let idx = self.items.len() as u32;
+        if let Some(last) = self.debug_anchors.last_mut()
+            && last.0 == idx
+        {
+            last.1 = ir_raw;
+        } else {
+            self.debug_anchors.push((idx, ir_raw));
+        }
+    }
+
+    /// Approximate current offset (before relaxation / pool padding).
+    pub fn nominal_offset(&self) -> u32 {
+        self.nominal
+    }
+
+    fn push(&mut self, item: Item, nominal: u32) {
+        self.items.push(item);
+        self.nominal += nominal;
+    }
+
+    /// Controls whether subsequent `emit`/`emit_word` calls emit `Item::PinnedWord`
+    /// (preventing `peephole_pair_ldst` from fusing volatile or inline-asm instructions).
+    pub fn set_pin_emits(&mut self, pinned: bool) {
+        self.pin_emits = pinned;
+    }
+
+    /// Emits a fully-resolved instruction.
+    pub fn emit(&mut self, inst: A64Inst) {
+        let w = encode(&inst);
+        let item = if self.pin_emits {
+            Item::PinnedWord(w)
+        } else {
+            Item::Word(w)
+        };
+        self.push(item, 4);
+        if inst.is_unconditional_terminator() {
+            self.after_terminator();
+        } else {
+            self.check_pool_hard();
+        }
+    }
+
+    /// Emits a fully-resolved instruction as a non-fusible `Item::PinnedWord`.
+    pub fn emit_pinned(&mut self, inst: A64Inst) {
+        self.push(Item::PinnedWord(encode(&inst)), 4);
+        if inst.is_unconditional_terminator() {
+            self.after_terminator();
+        } else {
+            self.check_pool_hard();
+        }
+    }
+
+    /// Emits a sequence of instructions.
+    pub fn emit_all(&mut self, insts: &[A64Inst]) {
+        for &i in insts {
+            self.emit(i);
+        }
+    }
+
+    /// Emits a raw instruction word.
+    pub fn emit_word(&mut self, word: u32) {
+        let item = if self.pin_emits {
+            Item::PinnedWord(word)
+        } else {
+            Item::Word(word)
+        };
+        self.push(item, 4);
+        self.check_pool_hard();
+    }
+
+    fn branch(&mut self, kind: BranchKind, target: Label) {
+        self.push(Item::Branch { kind, target }, 4);
+        if matches!(kind, BranchKind::B) {
+            self.after_terminator();
+        } else {
+            self.check_pool_hard();
+        }
+    }
+
+    /// `b label`.
+    pub fn b(&mut self, target: Label) {
+        self.branch(BranchKind::B, target);
+    }
+
+    /// `bl label` (intra-function call, e.g. to an outlined block).
+    pub fn bl(&mut self, target: Label) {
+        self.branch(BranchKind::Bl, target);
+    }
+
+    /// `b.cond label` (relaxed if out of range). `Al` emits a plain `b`.
+    pub fn b_cond(&mut self, cond: Cond, target: Label) {
+        match cond {
+            Cond::Al | Cond::Nv => self.branch(BranchKind::B, target),
+            _ => self.branch(BranchKind::BCond(cond), target),
+        }
+    }
+
+    /// `cbz rt, label`.
+    pub fn cbz(&mut self, size: Size, rt: Gpr, target: Label) {
+        self.branch(BranchKind::Cbz { nonzero: false, size, rt }, target);
+    }
+
+    /// `cbnz rt, label`.
+    pub fn cbnz(&mut self, size: Size, rt: Gpr, target: Label) {
+        self.branch(BranchKind::Cbz { nonzero: true, size, rt }, target);
+    }
+
+    /// `tbz rt, #bit, label`.
+    pub fn tbz(&mut self, rt: Gpr, bit: u8, target: Label) {
+        self.branch(BranchKind::Tbz { nonzero: false, rt, bit }, target);
+    }
+
+    /// `tbnz rt, #bit, label`.
+    pub fn tbnz(&mut self, rt: Gpr, bit: u8, target: Label) {
+        self.branch(BranchKind::Tbz { nonzero: true, rt, bit }, target);
+    }
+
+    /// `adr rd, label` (`±1 MiB`, not relaxed).
+    pub fn adr(&mut self, rd: Gpr, target: Label) {
+        self.push(Item::Adr { rd, target }, 4);
+        self.check_pool_hard();
+    }
+
+    /// Loads a constant from the function's literal pool:
+    /// `ldr <dst>, =value`. Only the low `4/8/16` bytes of `value` are used
+    /// according to `dst`. Identical pending constants are shared.
+    pub fn load_literal(&mut self, dst: PoolDst, value: u128) {
+        let len = dst.len();
+        let mut bytes = [0u8; 16];
+        bytes[..len as usize].copy_from_slice(&value.to_le_bytes()[..len as usize]);
+        let entry = match self.pending_map.get(&(len, bytes)) {
+            Some(&e) => e,
+            None => {
+                let e = self.entries.len() as u32;
+                self.entries.push(PoolEntry { bytes, len });
+                if self.pending.is_empty() {
+                    self.pending_since = self.nominal;
+                }
+                self.pending.push(e);
+                self.pending_map.insert((len, bytes), e);
+                self.pending_bytes += u32::from(len);
+                e
+            }
+        };
+        self.push(Item::PoolLoad { dst, entry }, 4);
+        self.check_pool_hard();
+    }
+
+    /// Places all pending literals here. The caller guarantees this point is
+    /// unreachable by fall-through (e.g. right after `ret`/`b`).
+    pub fn emit_literal_pool(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut entries = core::mem::take(&mut self.pending);
+        // Largest first: naturally aligned without per-entry padding.
+        entries.sort_by_key(|&e| (core::cmp::Reverse(self.entries[e as usize].len), e));
+        let align = u32::from(self.entries[entries[0] as usize].len).max(4);
+        self.align = self.align.max(align);
+        let nominal = self.pending_bytes + (align - 4);
+        self.pending_map.clear();
+        self.pending_bytes = 0;
+        self.pool_islands += 1;
+        self.push(Item::Pool { entries, align }, nominal);
+    }
+
+    fn pending_distance(&self) -> u32 {
+        if self.pending.is_empty() {
+            0
+        } else {
+            self.nominal - self.pending_since + self.pending_bytes
+        }
+    }
+
+    fn after_terminator(&mut self) {
+        if self.pending_distance() >= POOL_SOFT_DISTANCE {
+            self.emit_literal_pool();
+        }
+    }
+
+    fn check_pool_hard(&mut self) {
+        if self.pending_distance() >= POOL_HARD_DISTANCE {
+            let skip = self.new_label();
+            self.push(Item::Branch {
+                kind: BranchKind::B,
+                target: skip,
+            }, 4);
+            self.emit_literal_pool();
+            self.bind(skip);
+        }
+    }
+
+    /// Aligns the next item to `align` bytes (power of two, `>= 4`), padding
+    /// with `nop`s; raises the function alignment accordingly.
+    pub fn align(&mut self, align: u32) {
+        assert!(align.is_power_of_two() && align >= 4, "alignment must be a power of two >= 4");
+        self.align = self.align.max(align);
+        self.push(Item::Align { align }, align - 4);
+    }
+
+    /// Emits raw data bytes into the instruction stream (caller ensures it is
+    /// not executed and that following instructions stay 4-byte aligned).
+    pub fn emit_bytes(&mut self, bytes: &[u8]) {
+        self.push(Item::Bytes(bytes.to_vec()), bytes.len() as u32);
+    }
+
+    /// Emits an 8-byte absolute pointer to `sym + addend` (`Abs64`).
+    pub fn emit_abs64(&mut self, sym: SymRef, addend: i64) {
+        self.push(Item::Abs64 { sym, addend }, 8);
+    }
+
+    /// Emits `inst` (whose relocated immediate field should be zero) with an
+    /// external relocation at its offset.
+    pub fn emit_reloc(&mut self, inst: A64Inst, kind: RelocKind, sym: SymRef, addend: i64) {
+        self.push(
+            Item::Reloc {
+                word: encode(&inst),
+                kind,
+                sym,
+                addend,
+            },
+            4,
+        );
+        if inst.is_unconditional_terminator() {
+            self.after_terminator();
+        } else {
+            self.check_pool_hard();
+        }
+    }
+
+    /// `bl sym` (`Call26`).
+    pub fn bl_sym(&mut self, sym: SymRef, addend: i64) {
+        self.emit_reloc(A64Inst::Bl { offset: 0 }, RelocKind::Call26, sym, addend);
+    }
+
+    /// `bl sym` bounded by exact `(start, end)` labels covering only the 4-byte call instruction
+    /// (preventing any literal-pool island from being inserted between `start` and `end`).
+    pub fn bl_sym_span(&mut self, sym: SymRef, addend: i64) -> (Label, Label) {
+        let start = self.new_label();
+        let end = self.new_label();
+        self.bind(start);
+        self.push(
+            Item::Reloc {
+                word: encode(&A64Inst::Bl { offset: 0 }),
+                kind: RelocKind::Call26,
+                sym,
+                addend,
+            },
+            4,
+        );
+        self.bind(end);
+        self.check_pool_hard();
+        (start, end)
+    }
+
+    /// Emits `inst` bounded by exact `(start, end)` labels covering only its 4 bytes.
+    pub fn emit_span(&mut self, inst: A64Inst) -> (Label, Label) {
+        let start = self.new_label();
+        let end = self.new_label();
+        self.bind(start);
+        self.push(Item::Word(encode(&inst)), 4);
+        self.bind(end);
+        if inst.is_unconditional_terminator() {
+            self.after_terminator();
+        } else {
+            self.check_pool_hard();
+        }
+        (start, end)
+    }
+
+    /// `b sym` — tail call (`Branch26`).
+    pub fn b_sym(&mut self, sym: SymRef, addend: i64) {
+        self.emit_reloc(A64Inst::B { offset: 0 }, RelocKind::Branch26, sym, addend);
+    }
+
+    /// `adrp rd, sym@PAGE`.
+    pub fn adrp_sym(&mut self, rd: Gpr, sym: SymRef, addend: i64) {
+        self.emit_reloc(A64Inst::Adrp { rd, pages: 0 }, RelocKind::Page21, sym, addend);
+    }
+
+    /// `add rd, rn, sym@PAGEOFF`.
+    pub fn add_pageoff(&mut self, rd: Gpr, rn: Gpr, sym: SymRef, addend: i64) {
+        self.emit_reloc(A64Inst::add_imm(AddSubOp::Add, Size::X, rd, rn, 0), RelocKind::PageOff12, sym, addend);
+    }
+
+    /// Integer load/store `[rn, sym@PAGEOFF]` with the size-matched
+    /// `PageOff12LdSt*` relocation.
+    pub fn ldst_pageoff(&mut self, op: LdStOp, rt: Gpr, rn: Gpr, sym: SymRef, addend: i64) {
+        self.emit_reloc(
+            A64Inst::LoadStore {
+                op,
+                rt,
+                rn,
+                mode: AddrMode::Scaled(0),
+            },
+            RelocKind::pageoff_ldst(op.log2()),
+            sym,
+            addend,
+        );
+    }
+
+    /// SIMD&FP load/store `[rn, sym@PAGEOFF]`.
+    pub fn ldst_fp_pageoff(&mut self, load: bool, size: FpMemSize, rt: VReg, rn: Gpr, sym: SymRef, addend: i64) {
+        self.emit_reloc(
+            A64Inst::LoadStoreFp {
+                load,
+                size,
+                rt,
+                rn,
+                mode: AddrMode::Scaled(0),
+            },
+            RelocKind::pageoff_ldst(size.log2()),
+            sym,
+            addend,
+        );
+    }
+
+    /// Materializes the address of `sym + addend` into `rd`.
+    pub fn sym_addr(&mut self, rd: Gpr, sym: SymRef, addend: i64, access: SymAccess) {
+        match access {
+            SymAccess::Direct => {
+                self.adrp_sym(rd, sym, addend);
+                self.add_pageoff(rd, rd, sym, addend);
+            }
+            SymAccess::Got => {
+                debug_assert_eq!(addend, 0, "GOT loads take no addend; add it afterwards");
+                self.emit_reloc(A64Inst::Adrp { rd, pages: 0 }, RelocKind::GotLoadPage21, sym, 0);
+                self.emit_reloc(
+                    A64Inst::LoadStore {
+                        op: LdStOp::LdrX,
+                        rt: rd,
+                        rn: rd,
+                        mode: AddrMode::Scaled(0),
+                    },
+                    RelocKind::GotLoadPageOff12,
+                    sym,
+                    0,
+                );
+            }
+        }
+    }
+
+    /// Darwin thread-local variable access: leaves the address of `sym` in
+    /// `x0` (`adrp x0, sym@TLVPPAGE; ldr x0, [x0, sym@TLVPPAGEOFF];
+    /// ldr x8, [x0]; blr x8`). Clobbers `x0`, `x8`, `x16`, `x17`, `x30`, NZCV.
+    pub fn tlv_addr(&mut self, sym: SymRef) {
+        let x0 = Gpr::new(0);
+        let x8 = Gpr::new(8);
+        self.emit_reloc(A64Inst::Adrp { rd: x0, pages: 0 }, RelocKind::TlvpLoadPage21, sym, 0);
+        self.emit_reloc(
+            A64Inst::LoadStore {
+                op: LdStOp::LdrX,
+                rt: x0,
+                rn: x0,
+                mode: AddrMode::Scaled(0),
+            },
+            RelocKind::TlvpLoadPageOff12,
+            sym,
+            0,
+        );
+        self.emit(A64Inst::LoadStore {
+            op: LdStOp::LdrX,
+            rt: x8,
+            rn: x0,
+            mode: AddrMode::Scaled(0),
+        });
+        self.emit(A64Inst::Blr { rn: x8 });
+    }
+
+    /// Linux ELF64 Local-Exec TLS access:
+    /// `mrs rd, tpidr_el0; add rd, rd, :tprel_hi12:sym, lsl #12; add rd, rd, :tprel_lo12_nc:sym`.
+    pub fn tls_elf_le(&mut self, rd: Gpr, sym: SymRef) {
+        self.emit(A64Inst::Mrs {
+            rt: rd,
+            reg: super::inst::SysReg::TpidrEl0,
+        });
+        self.emit_reloc(
+            A64Inst::AddSubImm {
+                op: AddSubOp::Add,
+                size: Size::X,
+                rd,
+                rn: rd,
+                imm12: 0,
+                lsl12: true,
+            },
+            RelocKind::TlsLeHi12,
+            sym,
+            0,
+        );
+        self.emit_reloc(
+            A64Inst::add_imm(AddSubOp::Add, Size::X, rd, rd, 0),
+            RelocKind::TlsLeLo12,
+            sym,
+            0,
+        );
+    }
+
+    /// Linux ELF64 Initial-Exec TLS access:
+    /// `mrs rd, tpidr_el0; adrp tmp, :gottprel:sym; ldr tmp, [tmp, :gottprel_lo12:sym]; add rd, rd, tmp`.
+    pub fn tls_elf_ie(&mut self, rd: Gpr, tmp: Gpr, sym: SymRef) {
+        self.emit(A64Inst::Mrs {
+            rt: rd,
+            reg: super::inst::SysReg::TpidrEl0,
+        });
+        self.emit_reloc(A64Inst::Adrp { rd: tmp, pages: 0 }, RelocKind::TlsIePage21, sym, 0);
+        self.emit_reloc(
+            A64Inst::LoadStore {
+                op: LdStOp::LdrX,
+                rt: tmp,
+                rn: tmp,
+                mode: AddrMode::Scaled(0),
+            },
+            RelocKind::TlsIePageOff12,
+            sym,
+            0,
+        );
+        self.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, rd, rd, tmp));
+    }
+
+    /// Emits a jump-table dispatch on the 64-bit `index` (already
+    /// bounds-checked by the caller) followed by the table itself:
+    ///
+    /// ```text
+    ///     adr   t1, table
+    ///     ldrsw t2, [t1, index, lsl #2]
+    ///     add   t1, t1, t2
+    ///     br    t1
+    /// table:
+    ///     .word target_i - table   (for each target)
+    /// ```
+    ///
+    /// Entries are resolved at layout time (no relocations). `t1`/`t2` are
+    /// scratch registers (typically `x16`/`x17`) distinct from `index`.
+    pub fn jump_table(&mut self, index: Gpr, t1: Gpr, t2: Gpr, targets: &[Label]) {
+        let table = self.new_label();
+        self.adr(t1, table);
+        self.emit(A64Inst::LoadStore {
+            op: LdStOp::Ldrsw,
+            rt: t2,
+            rn: t1,
+            mode: AddrMode::Reg {
+                rm: index,
+                extend: RegExtend::Lsl,
+                shifted: true,
+            },
+        });
+        self.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, t1, t1, t2));
+        self.push(Item::Word(encode(&A64Inst::Br { rn: t1 })), 4);
+        self.bind(table);
+        self.push(
+            Item::JumpTable {
+                base: table,
+                targets: targets.to_vec(),
+            },
+            4 * targets.len() as u32,
+        );
+        self.after_terminator();
+    }
+
+    /// Computes item offsets for the current relaxation state.
+    fn layout(&self, relaxed: &[bool], label_offs: &mut [Option<u32>], entry_offs: &mut [u32], item_offs: &mut Vec<u32>) -> u32 {
+        item_offs.clear();
+        let mut off = 0u32;
+        for (i, item) in self.items.iter().enumerate() {
+            item_offs.push(off);
+            off += match item {
+                Item::Word(_)
+                | Item::PinnedWord(_)
+                | Item::Adr { .. }
+                | Item::PoolLoad { .. }
+                | Item::Reloc { .. } => 4,
+                Item::Branch { .. } => {
+                    if relaxed[i] {
+                        8
+                    } else {
+                        4
+                    }
+                }
+                Item::Bind(l) => {
+                    label_offs[l.0 as usize] = Some(off);
+                    0
+                }
+                Item::Abs64 { .. } => 8,
+                Item::Bytes(b) => b.len() as u32,
+                Item::Align { align } => (align - off % align) % align,
+                Item::JumpTable { targets, .. } => 4 * targets.len() as u32,
+                Item::Pool { entries, align } => {
+                    let pad = (align - off % align) % align;
+                    let mut p = off + pad;
+                    for &e in entries {
+                        entry_offs[e as usize] = p;
+                        p += u32::from(self.entries[e as usize].len);
+                    }
+                    p - off
+                }
+            };
+        }
+        off
+    }
+
+    /// Lays out, relaxes and encodes the function.
+    pub fn finish(mut self) -> Result<AsmOutput, AsmError> {
+        // Remaining literals go at the end.
+        self.emit_literal_pool();
+
+        let n = self.items.len();
+        let mut relaxed = vec![false; n];
+        let mut label_offs = vec![None; self.labels as usize];
+        let mut entry_offs = vec![0u32; self.entries.len()];
+        let mut item_offs = Vec::with_capacity(n);
+
+        // Unbound-label check.
+        for item in &self.items {
+            let check = |l: &Label| -> Result<(), AsmError> {
+                if self.bound[l.0 as usize] { Ok(()) } else { Err(AsmError::UnboundLabel(*l)) }
+            };
+            match item {
+                Item::Branch { target, .. } | Item::Adr { target, .. } => check(target)?,
+                Item::JumpTable { base, targets } => {
+                    check(base)?;
+                    for t in targets {
+                        check(t)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Iterative fixed-point relaxation (monotone: only ever relaxes).
+        let mut total;
+        loop {
+            total = self.layout(&relaxed, &mut label_offs, &mut entry_offs, &mut item_offs);
+            let mut changed = false;
+            for (i, item) in self.items.iter().enumerate() {
+                if let Item::Branch { kind, target } = item
+                    && !relaxed[i]
+                    && kind.inverted().is_some()
+                {
+                    let disp = i64::from(label_offs[target.0 as usize].unwrap()) - i64::from(item_offs[i]);
+                    if !in_range(disp, kind.range_bits()) {
+                        relaxed[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut code = Vec::with_capacity(total as usize);
+        let mut relocs = Vec::new();
+        let mut debug_offsets: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+        let mut da_idx = 0usize;
+        let put = |code: &mut Vec<u8>, w: u32| code.extend_from_slice(&w.to_le_bytes());
+        for (i, item) in self.items.iter().enumerate() {
+            let off = item_offs[i];
+            while da_idx < self.debug_anchors.len() && self.debug_anchors[da_idx].0 == i as u32 {
+                let ir_raw = self.debug_anchors[da_idx].1;
+                if let Some(last) = debug_offsets.last_mut()
+                    && last.1 == off
+                {
+                    last.0 = ir_raw;
+                } else {
+                    debug_offsets.push((ir_raw, off));
+                }
+                da_idx += 1;
+            }
+            debug_assert_eq!(code.len() as u32, off);
+            match item {
+                Item::Word(w) | Item::PinnedWord(w) => put(&mut code, *w),
+                Item::Bind(_) => {}
+                Item::Branch { kind, target } => {
+                    let t = i64::from(label_offs[target.0 as usize].unwrap());
+                    let (first, b_at) = if relaxed[i] {
+                        let inv = kind.inverted().unwrap();
+                        put(&mut code, encode(&inv.inst(8)));
+                        (false, off + 4)
+                    } else {
+                        (true, off)
+                    };
+                    let disp = t - i64::from(b_at);
+                    let k = if first { *kind } else { BranchKind::B };
+                    let what = if first { "branch" } else { "relaxed branch" };
+                    let word = try_encode(&k.inst(disp as i32))
+                        .ok()
+                        .filter(|_| i32::try_from(disp).is_ok())
+                        .ok_or(AsmError::OutOfRange {
+                            what,
+                            offset: b_at,
+                            displacement: disp,
+                        })?;
+                    put(&mut code, word);
+                }
+                Item::Adr { rd, target } => {
+                    let disp = i64::from(label_offs[target.0 as usize].unwrap()) - i64::from(off);
+                    let word = try_encode(&A64Inst::Adr {
+                        rd: *rd,
+                        offset: disp as i32,
+                    })
+                    .map_err(|_| AsmError::OutOfRange {
+                        what: "adr",
+                        offset: off,
+                        displacement: disp,
+                    })?;
+                    put(&mut code, word);
+                }
+                Item::PoolLoad { dst, entry } => {
+                    let disp = i64::from(entry_offs[*entry as usize]) - i64::from(off);
+                    let word = try_encode(&dst.inst(disp as i32)).map_err(|_| AsmError::OutOfRange {
+                        what: "literal load",
+                        offset: off,
+                        displacement: disp,
+                    })?;
+                    put(&mut code, word);
+                }
+                Item::Reloc { word, kind, sym, addend } => {
+                    relocs.push(ExtReloc {
+                        offset: off,
+                        kind: *kind,
+                        symbol: *sym,
+                        addend: *addend,
+                    });
+                    put(&mut code, *word);
+                }
+                Item::Abs64 { sym, addend } => {
+                    relocs.push(ExtReloc {
+                        offset: off,
+                        kind: RelocKind::Abs64,
+                        symbol: *sym,
+                        addend: *addend,
+                    });
+                    code.extend_from_slice(&[0; 8]);
+                }
+                Item::Bytes(b) => code.extend_from_slice(b),
+                Item::Align { align } => {
+                    let pad = (align - off % align) % align;
+                    let nop = encode(&A64Inst::Nop);
+                    let mut p = 0;
+                    while p + 4 <= pad && off % 4 == 0 {
+                        put(&mut code, nop);
+                        p += 4;
+                    }
+                    code.resize(code.len() + (pad - p) as usize, 0);
+                }
+                Item::JumpTable { base, targets } => {
+                    let b = i64::from(label_offs[base.0 as usize].unwrap());
+                    for t in targets {
+                        let d = i64::from(label_offs[t.0 as usize].unwrap()) - b;
+                        put(&mut code, d as i32 as u32);
+                    }
+                }
+                Item::Pool { entries, align } => {
+                    let pad = (align - off % align) % align;
+                    code.resize(code.len() + pad as usize, 0);
+                    for &e in entries {
+                        let pe = &self.entries[e as usize];
+                        code.extend_from_slice(&pe.bytes[..pe.len as usize]);
+                    }
+                }
+            }
+        }
+        let end_off = code.len() as u32;
+        while da_idx < self.debug_anchors.len() {
+            let ir_raw = self.debug_anchors[da_idx].1;
+            if let Some(last) = debug_offsets.last_mut()
+                && last.1 == end_off
+            {
+                last.0 = ir_raw;
+            } else {
+                debug_offsets.push((ir_raw, end_off));
+            }
+            da_idx += 1;
+        }
+        debug_assert_eq!(code.len() as u32, total);
+        relocs.sort_by_key(|r| (r.offset, r.kind));
+        Ok(AsmOutput {
+            code,
+            relocs,
+            align: self.align,
+            relaxed_branches: relaxed.iter().filter(|&&r| r).count(),
+            pool_islands: self.pool_islands,
+            debug_offsets,
+            labels: label_offs,
+        })
+    }
+
+    /// Post-regalloc peephole pass that fuses strictly adjacent 64-bit/32-bit GPR or
+    /// 32/64/128-bit FP/SIMD (`s`/`d`/`q`) `ldr`/`str`/`ldur`/`stur` instructions sharing
+    /// the same base register and consecutive aligned offsets into a single `ldp`/`stp`.
+    ///
+    /// Soundness invariants:
+    /// - Never fuses across labels (`Item::Bind`), branches, relocations, `PinnedWord`, or any other instruction.
+    /// - For `ldp`: rejects `rt1 == rt2` (architecturally UNPREDICTABLE on AArch64).
+    /// - For GPR `ldp`: rejects `rt1 == rn` (when `rn != SP`) in forward order, and `rt1 == rn || rt2 == rn`
+    ///   in reversed order, so the base register is never clobbered before the second load.
+    /// - Enforces signed 7-bit scaled offset bounds (`[-256, 252]` for 32-bit, `[-512, 504]` for 64-bit,
+    ///   `[-1024, 1008]` for 128-bit).
+    /// - Remaps `debug_anchors` cleanly when two `Item::Word` entries collapse into one.
+    pub fn peephole_pair_ldst(&mut self) {
+        if self.items.len() < 2 {
+            return;
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LdStKind {
+            LdrX,
+            StrX,
+            LdrW,
+            StrW,
+            LdrS,
+            StrS,
+            LdrD,
+            StrD,
+            LdrQ,
+            StrQ,
+        }
+        #[inline]
+        fn decode_ldst(w: u32) -> Option<(LdStKind, u8, u8, i32)> {
+            let rt = (w & 0x1f) as u8;
+            let rn = ((w >> 5) & 0x1f) as u8;
+            // Unsigned-offset LDR/STR (GPR and SIMD/FP): bits [31:22]
+            match w & 0xffc0_0000 {
+                0xf940_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 8;
+                    return Some((LdStKind::LdrX, rt, rn, off));
+                }
+                0xf900_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 8;
+                    return Some((LdStKind::StrX, rt, rn, off));
+                }
+                0xb940_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 4;
+                    return Some((LdStKind::LdrW, rt, rn, off));
+                }
+                0xb900_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 4;
+                    return Some((LdStKind::StrW, rt, rn, off));
+                }
+                0xbd40_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 4;
+                    return Some((LdStKind::LdrS, rt, rn, off));
+                }
+                0xbd00_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 4;
+                    return Some((LdStKind::StrS, rt, rn, off));
+                }
+                0xfd40_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 8;
+                    return Some((LdStKind::LdrD, rt, rn, off));
+                }
+                0xfd00_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 8;
+                    return Some((LdStKind::StrD, rt, rn, off));
+                }
+                0x3dc0_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 16;
+                    return Some((LdStKind::LdrQ, rt, rn, off));
+                }
+                0x3d80_0000 => {
+                    let off = (((w >> 10) & 0xfff) as i32) * 16;
+                    return Some((LdStKind::StrQ, rt, rn, off));
+                }
+                _ => {}
+            }
+            // Unscaled LDUR/STUR (GPR and SIMD/FP): bits [31:21] and [11:10] == 0b00
+            let imm9 = ((((w >> 12) & 0x1ff) as i32) << 23) >> 23;
+            match w & 0xffe0_0c00 {
+                0xf840_0000 => Some((LdStKind::LdrX, rt, rn, imm9)),
+                0xf800_0000 => Some((LdStKind::StrX, rt, rn, imm9)),
+                0xb840_0000 => Some((LdStKind::LdrW, rt, rn, imm9)),
+                0xb800_0000 => Some((LdStKind::StrW, rt, rn, imm9)),
+                0xbc40_0000 => Some((LdStKind::LdrS, rt, rn, imm9)),
+                0xbc00_0000 => Some((LdStKind::StrS, rt, rn, imm9)),
+                0xfc40_0000 => Some((LdStKind::LdrD, rt, rn, imm9)),
+                0xfc00_0000 => Some((LdStKind::StrD, rt, rn, imm9)),
+                0x3cc0_0000 => Some((LdStKind::LdrQ, rt, rn, imm9)),
+                0x3c80_0000 => Some((LdStKind::StrQ, rt, rn, imm9)),
+                _ => None,
+            }
+        }
+
+        let n = self.items.len();
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut i = 0usize;
+        let mut fused_any = false;
+
+        while i < n {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            if i + 1 < n
+                && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
+                && let (Some((k1, rt1, rn1, off1)), Some((k2, rt2, rn2, off2))) =
+                    (decode_ldst(*w1), decode_ldst(*w2))
+                && k1 == k2
+                && rn1 == rn2
+            {
+                let (step, min_off, max_off, is_load, is_fp) = match k1 {
+                    LdStKind::LdrX => (8, -512, 504, true, false),
+                    LdStKind::StrX => (8, -512, 504, false, false),
+                    LdStKind::LdrW => (4, -256, 252, true, false),
+                    LdStKind::StrW => (4, -256, 252, false, false),
+                    LdStKind::LdrS => (4, -256, 252, true, true),
+                    LdStKind::StrS => (4, -256, 252, false, true),
+                    LdStKind::LdrD => (8, -512, 504, true, true),
+                    LdStKind::StrD => (8, -512, 504, false, true),
+                    LdStKind::LdrQ => (16, -1024, 1008, true, true),
+                    LdStKind::StrQ => (16, -1024, 1008, false, true),
+                };
+                let pair = if off2 == off1 + step {
+                    let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || rt1 != rn1));
+                    safe.then_some((rt1, rt2, off1))
+                } else if off1 == off2 + step {
+                    let safe =
+                        !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || (rt1 != rn1 && rt2 != rn1)));
+                    safe.then_some((rt2, rt1, off2))
+                } else {
+                    None
+                };
+                if let Some((pa, pb, base_off)) = pair
+                    && base_off % step == 0
+                    && base_off >= min_off
+                    && base_off <= max_off
+                {
+                    if has_anchors {
+                        idx_map[i + 1] = new_items.len() as u32;
+                    }
+                    let gpr_rn = |r: u8| if r == 31 { Gpr::SP } else { Gpr::new(r) };
+                    let inst = if is_fp {
+                        let size = match k1 {
+                            LdStKind::LdrS | LdStKind::StrS => FpMemSize::S,
+                            LdStKind::LdrD | LdStKind::StrD => FpMemSize::D,
+                            LdStKind::LdrQ | LdStKind::StrQ => FpMemSize::Q,
+                            _ => unreachable!(),
+                        };
+                        A64Inst::LoadStorePairFp {
+                            load: is_load,
+                            size,
+                            rt: VReg::new(pa),
+                            rt2: VReg::new(pb),
+                            rn: gpr_rn(rn1),
+                            mode: crate::enc::inst::PairMode::Offset,
+                            offset: base_off as i16,
+                        }
+                    } else {
+                        let pair_op = match k1 {
+                            LdStKind::LdrX => crate::enc::inst::PairOp::LdpX,
+                            LdStKind::StrX => crate::enc::inst::PairOp::StpX,
+                            LdStKind::LdrW => crate::enc::inst::PairOp::LdpW,
+                            LdStKind::StrW => crate::enc::inst::PairOp::StpW,
+                            _ => unreachable!(),
+                        };
+                        let gpr_rt = |r: u8| if r == 31 { Gpr::ZR } else { Gpr::new(r) };
+                        A64Inst::LoadStorePair {
+                            op: pair_op,
+                            rt: gpr_rt(pa),
+                            rt2: gpr_rt(pb),
+                            rn: gpr_rn(rn1),
+                            mode: crate::enc::inst::PairMode::Offset,
+                            offset: base_off as i16,
+                        }
+                    };
+                    new_items.push(Item::Word(encode(&inst)));
+                    fused_any = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            new_items.push(self.items[i].clone());
+            i += 1;
+        }
+        if !fused_any {
+            return;
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+}
+
+#[cfg(test)]
+mod peephole_ldst_tests {
+    use super::*;
+    use crate::enc::inst::{A64Inst, AddrMode, LdStOp, PairMode, PairOp};
+    use crate::enc::regs::Gpr;
+
+    #[test]
+    fn pairs_adjacent_ldr_and_str_64_and_32() {
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::new(2), AddrMode::Scaled(8)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::new(2), AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::LdrW, Gpr::new(3), Gpr::new(4), AddrMode::Scaled(4)));
+        a.emit(A64Inst::ldst(LdStOp::LdrW, Gpr::new(5), Gpr::new(4), AddrMode::Scaled(8)));
+        a.peephole_pair_ldst();
+        let out = a.finish().expect("assemble");
+        assert_eq!(out.code.len(), 12, "6 ldsts must fuse into 3 pairs (12 bytes)");
+        let w0 = u32::from_le_bytes(out.code[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(out.code[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(out.code[8..12].try_into().unwrap());
+        assert_eq!(
+            w0,
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: Gpr::new(0),
+                rt2: Gpr::new(1),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+        assert_eq!(
+            w1,
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: Gpr::ZR,
+                rt2: Gpr::ZR,
+                rn: Gpr::new(2),
+                mode: PairMode::Offset,
+                offset: 0,
+            })
+        );
+        assert_eq!(
+            w2,
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::LdpW,
+                rt: Gpr::new(3),
+                rt2: Gpr::new(5),
+                rn: Gpr::new(4),
+                mode: PairMode::Offset,
+                offset: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_ldp_base_clobber_same_dst_and_label_hazards() {
+        let mut a = Assembler::new();
+        // Hazard 1: dst1 == base (x0 overwritten before [x0, #8])
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::new(0), AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::new(0), AddrMode::Scaled(8)));
+        // Hazard 2: dst1 == dst2 (unpredictable on AArch64)
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(2), Gpr::SP, AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(2), Gpr::SP, AddrMode::Scaled(8)));
+        // Hazard 3: intervening label
+        let lbl = a.new_label();
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(3), Gpr::SP, AddrMode::Scaled(16)));
+        a.bind(lbl);
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(4), Gpr::SP, AddrMode::Scaled(24)));
+        // Hazard 4: offset out of 7-bit scaled range (> 504)
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(3), Gpr::SP, AddrMode::Scaled(512)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(4), Gpr::SP, AddrMode::Scaled(520)));
+        a.peephole_pair_ldst();
+        let out = a.finish().expect("assemble");
+        assert_eq!(out.code.len(), 32, "none of the 8 hazardous ldsts may be fused");
+    }
+
+    #[test]
+    fn does_not_fuse_pinned_volatile_or_inline_asm_ldst_pairs() {
+        let mut a = Assembler::new();
+        // Volatile / pinned pair via `set_pin_emits(true)`:
+        a.set_pin_emits(true);
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::new(2), AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::new(2), AddrMode::Scaled(8)));
+        a.set_pin_emits(false);
+        // InlineAsm RawWord pair via `emit_pinned`:
+        a.emit_pinned(A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::new(3), AddrMode::Scaled(0)));
+        a.emit_pinned(A64Inst::ldst(LdStOp::StrX, Gpr::new(1), Gpr::new(3), AddrMode::Scaled(8)));
+        a.peephole_pair_ldst();
+        let out = a.finish().expect("assemble");
+        assert_eq!(
+            out.code.len(),
+            16,
+            "pinned volatile / inline-asm ldst pairs must never be fused into ldp/stp"
+        );
+    }
+
+    #[test]
+    fn pairs_adjacent_fp_simd_s_d_q_ldst_and_rejects_same_dst() {
+        let mut a = Assembler::new();
+        // D pair (8B)
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::D,
+            rt: VReg::new(0),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(16),
+        });
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::D,
+            rt: VReg::new(1),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(24),
+        });
+        // Q pair (16B) reversed store
+        a.emit(A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: VReg::new(2),
+            rn: Gpr::new(0),
+            mode: AddrMode::Scaled(16),
+        });
+        a.emit(A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: VReg::new(3),
+            rn: Gpr::new(0),
+            mode: AddrMode::Scaled(0),
+        });
+        // S pair (4B) unscaled negative offset
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::S,
+            rt: VReg::new(4),
+            rn: Gpr::FP,
+            mode: AddrMode::Unscaled(-16),
+        });
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::S,
+            rt: VReg::new(5),
+            rn: Gpr::FP,
+            mode: AddrMode::Unscaled(-12),
+        });
+        // Hazard: same destination VReg on load -> must NOT fuse
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::Q,
+            rt: VReg::new(6),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(0),
+        });
+        a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::Q,
+            rt: VReg::new(6),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(16),
+        });
+        a.peephole_pair_ldst();
+        let out = a.finish().expect("assemble");
+        // 3 fused pairs (12B) + 2 unfused loads (8B) = 20B
+        assert_eq!(out.code.len(), 20);
+        let w0 = u32::from_le_bytes(out.code[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(out.code[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(out.code[8..12].try_into().unwrap());
+        assert_eq!(
+            w0,
+            encode(&A64Inst::LoadStorePairFp {
+                load: true,
+                size: FpMemSize::D,
+                rt: VReg::new(0),
+                rt2: VReg::new(1),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+        assert_eq!(
+            w1,
+            encode(&A64Inst::LoadStorePairFp {
+                load: false,
+                size: FpMemSize::Q,
+                rt: VReg::new(3),
+                rt2: VReg::new(2),
+                rn: Gpr::new(0),
+                mode: PairMode::Offset,
+                offset: 0,
+            })
+        );
+        assert_eq!(
+            w2,
+            encode(&A64Inst::LoadStorePairFp {
+                load: true,
+                size: FpMemSize::S,
+                rt: VReg::new(4),
+                rt2: VReg::new(5),
+                rn: Gpr::FP,
+                mode: PairMode::Offset,
+                offset: -16,
+            })
+        );
+    }
+}
+
+#[cfg(test)]
+mod debug_anchor_tests {
+    use super::*;
+    use crate::enc::inst::{A64Inst, AddSubOp};
+    use crate::enc::regs::{Cond, Gpr, Size};
+
+    #[test]
+    fn debug_anchors_resolve_without_labels_and_track_branch_relaxation() {
+        let mut a = Assembler::new();
+        let target = a.new_label();
+
+        // Anchor before first instruction.
+        a.mark_debug_inst(10);
+        // Back-to-back anchor with 0 bytes in between deduplicates to the latest ir_raw.
+        a.mark_debug_inst(11);
+        a.b_cond(Cond::Eq, target);
+
+        // Emit enough NOPs (> 1 MiB) so `b.eq` MUST relax from 4 bytes to 8 bytes!
+        a.mark_debug_inst(20);
+        for _ in 0..((1 << 18) + 8) {
+            a.emit(A64Inst::Nop);
+        }
+
+        a.bind(target);
+        a.mark_debug_inst(30);
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::new(0), Gpr::new(0), 1));
+        a.emit(A64Inst::Ret { rn: Gpr::LR });
+
+        // Only the single branch target label was ever allocated.
+        assert_eq!(a.labels, 1);
+
+        let out = a.finish().expect("assemble");
+        assert_eq!(out.relaxed_branches, 1, "b.eq must have relaxed");
+        let target_off = out.label_offset(target).expect("target bound");
+        assert_eq!(
+            out.debug_offsets,
+            vec![(11, 0), (20, 8), (30, target_off)],
+            "debug anchors must track post-relaxation byte offsets"
+        );
+    }
+}

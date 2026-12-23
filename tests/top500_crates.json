@@ -1,0 +1,3007 @@
+{
+  "fetched_at": "2026-12-15T04:48:51.845957+00:00",
+  "source": "https://crates.io/api/v1/crates?sort=downloads&per_page=100&page=1..5",
+  "count": 500,
+  "crates": [
+    {
+      "rank": 1,
+      "name": "hashbrown",
+      "version": "0.17.2",
+      "downloads": 3547990264
+    },
+    {
+      "rank": 2,
+      "name": "syn",
+      "version": "3.0.10",
+      "downloads": 3511925767
+    },
+    {
+      "rank": 3,
+      "name": "getrandom",
+      "version": "0.4.4",
+      "downloads": 3028345332
+    },
+    {
+      "rank": 4,
+      "name": "bitflags",
+      "version": "2.13.2",
+      "downloads": 2558903035
+    },
+    {
+      "rank": 5,
+      "name": "rand_core",
+      "version": "0.10.1",
+      "downloads": 2522007485
+    },
+    {
+      "rank": 6,
+      "name": "rand",
+      "version": "0.10.5",
+      "downloads": 2498134514
+    },
+    {
+      "rank": 7,
+      "name": "base64",
+      "version": "0.23.1",
+      "downloads": 2255700375
+    },
+    {
+      "rank": 8,
+      "name": "libc",
+      "version": "0.2.191",
+      "downloads": 2221809713
+    },
+    {
+      "rank": 9,
+      "name": "quote",
+      "version": "1.0.47",
+      "downloads": 2208291199
+    },
+    {
+      "rank": 10,
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "downloads": 2195863682
+    },
+    {
+      "rank": 11,
+      "name": "windows-sys",
+      "version": "0.101.0",
+      "downloads": 2165628256
+    },
+    {
+      "rank": 12,
+      "name": "indexmap",
+      "version": "2.15.0",
+      "downloads": 2127997185
+    },
+    {
+      "rank": 13,
+      "name": "thiserror-impl",
+      "version": "2.0.21",
+      "downloads": 2122616095
+    },
+    {
+      "rank": 14,
+      "name": "thiserror",
+      "version": "2.0.21",
+      "downloads": 2122478701
+    },
+    {
+      "rank": 15,
+      "name": "itertools",
+      "version": "0.16.0",
+      "downloads": 2063673642
+    },
+    {
+      "rank": 16,
+      "name": "cfg-if",
+      "version": "1.0.5",
+      "downloads": 1995625012
+    },
+    {
+      "rank": 17,
+      "name": "memchr",
+      "version": "2.8.4",
+      "downloads": 1975492324
+    },
+    {
+      "rank": 18,
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "downloads": 1947111982
+    },
+    {
+      "rank": 19,
+      "name": "serde",
+      "version": "1.0.230",
+      "downloads": 1927816577
+    },
+    {
+      "rank": 20,
+      "name": "regex-syntax",
+      "version": "0.8.12",
+      "downloads": 1895495515
+    },
+    {
+      "rank": 21,
+      "name": "itoa",
+      "version": "1.0.19",
+      "downloads": 1870382129
+    },
+    {
+      "rank": 22,
+      "name": "rand_chacha",
+      "version": "0.10.0",
+      "downloads": 1863884300
+    },
+    {
+      "rank": 23,
+      "name": "serde_derive",
+      "version": "1.0.230",
+      "downloads": 1836984639
+    },
+    {
+      "rank": 24,
+      "name": "serde_json",
+      "version": "1.0.157",
+      "downloads": 1836025942
+    },
+    {
+      "rank": 25,
+      "name": "autocfg",
+      "version": "1.5.2",
+      "downloads": 1747184236
+    },
+    {
+      "rank": 26,
+      "name": "heck",
+      "version": "0.5.0",
+      "downloads": 1745384028
+    },
+    {
+      "rank": 27,
+      "name": "log",
+      "version": "0.4.35",
+      "downloads": 1733875503
+    },
+    {
+      "rank": 28,
+      "name": "once_cell",
+      "version": "1.21.4",
+      "downloads": 1728627606
+    },
+    {
+      "rank": 29,
+      "name": "cc",
+      "version": "1.14.0",
+      "downloads": 1719569652
+    },
+    {
+      "rank": 30,
+      "name": "regex-automata",
+      "version": "0.4.19",
+      "downloads": 1689088749
+    },
+    {
+      "rank": 31,
+      "name": "socket2",
+      "version": "0.6.7",
+      "downloads": 1672193534
+    },
+    {
+      "rank": 32,
+      "name": "smallvec",
+      "version": "1.16.6",
+      "downloads": 1658104658
+    },
+    {
+      "rank": 33,
+      "name": "digest",
+      "version": "0.11.3",
+      "downloads": 1607200370
+    },
+    {
+      "rank": 34,
+      "name": "rustix",
+      "version": "1.1.6",
+      "downloads": 1590061832
+    },
+    {
+      "rank": 35,
+      "name": "block-buffer",
+      "version": "0.12.2",
+      "downloads": 1574972350
+    },
+    {
+      "rank": 36,
+      "name": "aho-corasick",
+      "version": "1.1.5",
+      "downloads": 1559129109
+    },
+    {
+      "rank": 37,
+      "name": "regex",
+      "version": "1.13.2",
+      "downloads": 1557747786
+    },
+    {
+      "rank": 38,
+      "name": "cpufeatures",
+      "version": "0.3.2",
+      "downloads": 1540077026
+    },
+    {
+      "rank": 39,
+      "name": "linux-raw-sys",
+      "version": "0.12.1",
+      "downloads": 1498273857
+    },
+    {
+      "rank": 40,
+      "name": "ryu",
+      "version": "1.0.23",
+      "downloads": 1482337883
+    },
+    {
+      "rank": 41,
+      "name": "clap",
+      "version": "4.6.10",
+      "downloads": 1471633639
+    },
+    {
+      "rank": 42,
+      "name": "parking_lot_core",
+      "version": "0.10.0",
+      "downloads": 1457987348
+    },
+    {
+      "rank": 43,
+      "name": "bytes",
+      "version": "1.12.2",
+      "downloads": 1448448120
+    },
+    {
+      "rank": 44,
+      "name": "sha2",
+      "version": "0.11.3",
+      "downloads": 1438708973
+    },
+    {
+      "rank": 45,
+      "name": "pin-project-lite",
+      "version": "0.2.19",
+      "downloads": 1431587051
+    },
+    {
+      "rank": 46,
+      "name": "windows_x86_64_msvc",
+      "version": "0.53.1",
+      "downloads": 1426479375
+    },
+    {
+      "rank": 47,
+      "name": "mio",
+      "version": "1.2.6",
+      "downloads": 1424604109
+    },
+    {
+      "rank": 48,
+      "name": "parking_lot",
+      "version": "0.13.0",
+      "downloads": 1423656374
+    },
+    {
+      "rank": 49,
+      "name": "http",
+      "version": "1.6.0",
+      "downloads": 1421842528
+    },
+    {
+      "rank": 50,
+      "name": "strsim",
+      "version": "0.11.1",
+      "downloads": 1409446401
+    },
+    {
+      "rank": 51,
+      "name": "num-traits",
+      "version": "0.2.19",
+      "downloads": 1401217041
+    },
+    {
+      "rank": 52,
+      "name": "version_check",
+      "version": "0.9.5",
+      "downloads": 1395610286
+    },
+    {
+      "rank": 53,
+      "name": "crypto-common",
+      "version": "0.2.2",
+      "downloads": 1394325381
+    },
+    {
+      "rank": 54,
+      "name": "either",
+      "version": "1.19.0",
+      "downloads": 1384517490
+    },
+    {
+      "rank": 55,
+      "name": "windows_x86_64_gnu",
+      "version": "0.53.1",
+      "downloads": 1374102398
+    },
+    {
+      "rank": 56,
+      "name": "windows-targets",
+      "version": "0.53.5",
+      "downloads": 1368723602
+    },
+    {
+      "rank": 57,
+      "name": "windows_aarch64_msvc",
+      "version": "0.53.1",
+      "downloads": 1364999391
+    },
+    {
+      "rank": 58,
+      "name": "winnow",
+      "version": "1.0.5",
+      "downloads": 1362846834
+    },
+    {
+      "rank": 59,
+      "name": "windows_i686_msvc",
+      "version": "0.53.1",
+      "downloads": 1361719260
+    },
+    {
+      "rank": 60,
+      "name": "windows_i686_gnu",
+      "version": "0.53.1",
+      "downloads": 1359535068
+    },
+    {
+      "rank": 61,
+      "name": "semver",
+      "version": "1.0.28",
+      "downloads": 1350319917
+    },
+    {
+      "rank": 62,
+      "name": "tokio",
+      "version": "1.54.2",
+      "downloads": 1346949896
+    },
+    {
+      "rank": 63,
+      "name": "lock_api",
+      "version": "0.5.0",
+      "downloads": 1334412825
+    },
+    {
+      "rank": 64,
+      "name": "anyhow",
+      "version": "1.0.105",
+      "downloads": 1317682793
+    },
+    {
+      "rank": 65,
+      "name": "lazy_static",
+      "version": "1.5.1",
+      "downloads": 1310971185
+    },
+    {
+      "rank": 66,
+      "name": "zerocopy",
+      "version": "0.8.66",
+      "downloads": 1310967597
+    },
+    {
+      "rank": 67,
+      "name": "futures-core",
+      "version": "0.3.34",
+      "downloads": 1308821394
+    },
+    {
+      "rank": 68,
+      "name": "windows_aarch64_gnullvm",
+      "version": "0.53.1",
+      "downloads": 1307220663
+    },
+    {
+      "rank": 69,
+      "name": "windows_x86_64_gnullvm",
+      "version": "0.53.1",
+      "downloads": 1307098260
+    },
+    {
+      "rank": 70,
+      "name": "toml",
+      "version": "1.2.3+spec-1.1.0",
+      "downloads": 1295663596
+    },
+    {
+      "rank": 71,
+      "name": "futures-util",
+      "version": "0.3.34",
+      "downloads": 1292810055
+    },
+    {
+      "rank": 72,
+      "name": "idna",
+      "version": "1.1.0",
+      "downloads": 1292566392
+    },
+    {
+      "rank": 73,
+      "name": "slab",
+      "version": "0.4.12",
+      "downloads": 1289723257
+    },
+    {
+      "rank": 74,
+      "name": "futures-task",
+      "version": "0.3.34",
+      "downloads": 1289446204
+    },
+    {
+      "rank": 75,
+      "name": "shlex",
+      "version": "2.0.1",
+      "downloads": 1286125511
+    },
+    {
+      "rank": 76,
+      "name": "typenum",
+      "version": "1.20.1",
+      "downloads": 1284034854
+    },
+    {
+      "rank": 77,
+      "name": "scopeguard",
+      "version": "1.2.0",
+      "downloads": 1282096707
+    },
+    {
+      "rank": 78,
+      "name": "miniz_oxide",
+      "version": "0.9.1",
+      "downloads": 1281667021
+    },
+    {
+      "rank": 79,
+      "name": "fastrand",
+      "version": "2.5.0",
+      "downloads": 1274262153
+    },
+    {
+      "rank": 80,
+      "name": "hyper",
+      "version": "1.13.1",
+      "downloads": 1271587921
+    },
+    {
+      "rank": 81,
+      "name": "rustls",
+      "version": "0.23.49",
+      "downloads": 1262221228
+    },
+    {
+      "rank": 82,
+      "name": "percent-encoding",
+      "version": "2.3.2",
+      "downloads": 1253460597
+    },
+    {
+      "rank": 83,
+      "name": "crossbeam-utils",
+      "version": "0.8.23",
+      "downloads": 1252632311
+    },
+    {
+      "rank": 84,
+      "name": "generic-array",
+      "version": "1.4.5",
+      "downloads": 1244051507
+    },
+    {
+      "rank": 85,
+      "name": "equivalent",
+      "version": "1.0.3",
+      "downloads": 1236823070
+    },
+    {
+      "rank": 86,
+      "name": "http-body",
+      "version": "1.1.0",
+      "downloads": 1224487427
+    },
+    {
+      "rank": 87,
+      "name": "futures-channel",
+      "version": "0.3.34",
+      "downloads": 1216798116
+    },
+    {
+      "rank": 88,
+      "name": "futures-sink",
+      "version": "0.3.34",
+      "downloads": 1216126016
+    },
+    {
+      "rank": 89,
+      "name": "toml_datetime",
+      "version": "1.1.3+spec-1.1.0",
+      "downloads": 1214795497
+    },
+    {
+      "rank": 90,
+      "name": "errno",
+      "version": "0.3.15",
+      "downloads": 1214758036
+    },
+    {
+      "rank": 91,
+      "name": "url",
+      "version": "2.5.9",
+      "downloads": 1207532737
+    },
+    {
+      "rank": 92,
+      "name": "tracing-core",
+      "version": "0.1.37",
+      "downloads": 1203498999
+    },
+    {
+      "rank": 93,
+      "name": "time",
+      "version": "0.3.55",
+      "downloads": 1199825479
+    },
+    {
+      "rank": 94,
+      "name": "ppv-lite86",
+      "version": "0.2.21",
+      "downloads": 1194272227
+    },
+    {
+      "rank": 95,
+      "name": "tracing",
+      "version": "0.1.45",
+      "downloads": 1192920728
+    },
+    {
+      "rank": 96,
+      "name": "clap_lex",
+      "version": "1.1.2",
+      "downloads": 1177864394
+    },
+    {
+      "rank": 97,
+      "name": "rustc-hash",
+      "version": "2.1.4",
+      "downloads": 1177770306
+    },
+    {
+      "rank": 98,
+      "name": "toml_edit",
+      "version": "0.25.21+spec-1.1.0",
+      "downloads": 1169229689
+    },
+    {
+      "rank": 99,
+      "name": "futures-io",
+      "version": "0.3.34",
+      "downloads": 1152852465
+    },
+    {
+      "rank": 100,
+      "name": "form_urlencoded",
+      "version": "1.2.3",
+      "downloads": 1126858526
+    },
+    {
+      "rank": 101,
+      "name": "tempfile",
+      "version": "3.27.0",
+      "downloads": 1124492763
+    },
+    {
+      "rank": 102,
+      "name": "uuid",
+      "version": "1.29.3",
+      "downloads": 1122382828
+    },
+    {
+      "rank": 103,
+      "name": "rustls-webpki",
+      "version": "0.103.17",
+      "downloads": 1117083775
+    },
+    {
+      "rank": 104,
+      "name": "rustversion",
+      "version": "1.0.23",
+      "downloads": 1112036947
+    },
+    {
+      "rank": 105,
+      "name": "untrusted",
+      "version": "0.9.0",
+      "downloads": 1110383505
+    },
+    {
+      "rank": 106,
+      "name": "tokio-macros",
+      "version": "2.7.2",
+      "downloads": 1108557037
+    },
+    {
+      "rank": 107,
+      "name": "nix",
+      "version": "0.32.0",
+      "downloads": 1103780422
+    },
+    {
+      "rank": 108,
+      "name": "chrono",
+      "version": "0.4.46",
+      "downloads": 1099222176
+    },
+    {
+      "rank": 109,
+      "name": "futures-macro",
+      "version": "0.3.34",
+      "downloads": 1085819219
+    },
+    {
+      "rank": 110,
+      "name": "unicode-width",
+      "version": "0.2.3",
+      "downloads": 1084889705
+    },
+    {
+      "rank": 111,
+      "name": "h2",
+      "version": "0.4.21",
+      "downloads": 1084575167
+    },
+    {
+      "rank": 112,
+      "name": "fnv",
+      "version": "1.0.7",
+      "downloads": 1082542355
+    },
+    {
+      "rank": 113,
+      "name": "pkg-config",
+      "version": "0.3.34",
+      "downloads": 1081452658
+    },
+    {
+      "rank": 114,
+      "name": "tokio-util",
+      "version": "0.7.20",
+      "downloads": 1076070810
+    },
+    {
+      "rank": 115,
+      "name": "synstructure",
+      "version": "0.14.0",
+      "downloads": 1073448208
+    },
+    {
+      "rank": 116,
+      "name": "serde_core",
+      "version": "1.0.230",
+      "downloads": 1062642584
+    },
+    {
+      "rank": 117,
+      "name": "tokio-rustls",
+      "version": "0.26.6",
+      "downloads": 1062319826
+    },
+    {
+      "rank": 118,
+      "name": "byteorder",
+      "version": "1.5.1",
+      "downloads": 1061783185
+    },
+    {
+      "rank": 119,
+      "name": "webpki-roots",
+      "version": "1.0.12",
+      "downloads": 1055216763
+    },
+    {
+      "rank": 120,
+      "name": "clap_builder",
+      "version": "4.6.10",
+      "downloads": 1050322853
+    },
+    {
+      "rank": 121,
+      "name": "darling_core",
+      "version": "0.24.1",
+      "downloads": 1045852212
+    },
+    {
+      "rank": 122,
+      "name": "darling",
+      "version": "0.24.1",
+      "downloads": 1045614786
+    },
+    {
+      "rank": 123,
+      "name": "darling_macro",
+      "version": "0.24.1",
+      "downloads": 1045575552
+    },
+    {
+      "rank": 124,
+      "name": "tracing-attributes",
+      "version": "0.1.32",
+      "downloads": 1042706876
+    },
+    {
+      "rank": 125,
+      "name": "reqwest",
+      "version": "0.13.5",
+      "downloads": 1040881661
+    },
+    {
+      "rank": 126,
+      "name": "futures",
+      "version": "0.3.34",
+      "downloads": 1040630060
+    },
+    {
+      "rank": 127,
+      "name": "anstyle",
+      "version": "1.0.15",
+      "downloads": 1032559006
+    },
+    {
+      "rank": 128,
+      "name": "tinyvec",
+      "version": "1.13.3",
+      "downloads": 1030192810
+    },
+    {
+      "rank": 129,
+      "name": "rustc_version",
+      "version": "0.4.1",
+      "downloads": 1029183569
+    },
+    {
+      "rank": 130,
+      "name": "clap_derive",
+      "version": "4.6.9",
+      "downloads": 1028877905
+    },
+    {
+      "rank": 131,
+      "name": "ring",
+      "version": "0.17.14",
+      "downloads": 1026533291
+    },
+    {
+      "rank": 132,
+      "name": "zeroize",
+      "version": "1.9.2",
+      "downloads": 1025700410
+    },
+    {
+      "rank": 133,
+      "name": "signal-hook-registry",
+      "version": "1.4.9",
+      "downloads": 1023139588
+    },
+    {
+      "rank": 134,
+      "name": "httparse",
+      "version": "1.10.1",
+      "downloads": 1022890056
+    },
+    {
+      "rank": 135,
+      "name": "futures-executor",
+      "version": "0.3.34",
+      "downloads": 1015427409
+    },
+    {
+      "rank": 136,
+      "name": "nom",
+      "version": "8.0.0",
+      "downloads": 1014476382
+    },
+    {
+      "rank": 137,
+      "name": "foldhash",
+      "version": "0.2.0",
+      "downloads": 1014137962
+    },
+    {
+      "rank": 138,
+      "name": "ahash",
+      "version": "0.8.17",
+      "downloads": 1006327537
+    },
+    {
+      "rank": 139,
+      "name": "subtle",
+      "version": "2.6.1",
+      "downloads": 1003415934
+    },
+    {
+      "rank": 140,
+      "name": "crc32fast",
+      "version": "1.5.6",
+      "downloads": 1001357119
+    },
+    {
+      "rank": 141,
+      "name": "stable_deref_trait",
+      "version": "1.2.1",
+      "downloads": 986092468
+    },
+    {
+      "rank": 142,
+      "name": "wasi",
+      "version": "0.14.7+wasi-0.2.4",
+      "downloads": 985293231
+    },
+    {
+      "rank": 143,
+      "name": "flate2",
+      "version": "1.1.11",
+      "downloads": 976171557
+    },
+    {
+      "rank": 144,
+      "name": "tower",
+      "version": "0.5.3",
+      "downloads": 963095163
+    },
+    {
+      "rank": 145,
+      "name": "num-integer",
+      "version": "0.1.47",
+      "downloads": 962003571
+    },
+    {
+      "rank": 146,
+      "name": "time-macros",
+      "version": "0.2.32",
+      "downloads": 955753871
+    },
+    {
+      "rank": 147,
+      "name": "redox_syscall",
+      "version": "0.10.0",
+      "downloads": 953449802
+    },
+    {
+      "rank": 148,
+      "name": "anstream",
+      "version": "1.0.1",
+      "downloads": 947355108
+    },
+    {
+      "rank": 149,
+      "name": "thread_local",
+      "version": "1.1.10",
+      "downloads": 941335911
+    },
+    {
+      "rank": 150,
+      "name": "anstyle-parse",
+      "version": "1.0.1",
+      "downloads": 931647594
+    },
+    {
+      "rank": 151,
+      "name": "time-core",
+      "version": "0.1.9",
+      "downloads": 926604592
+    },
+    {
+      "rank": 152,
+      "name": "tinystr",
+      "version": "0.8.5",
+      "downloads": 926312745
+    },
+    {
+      "rank": 153,
+      "name": "yoke",
+      "version": "0.8.4",
+      "downloads": 925605937
+    },
+    {
+      "rank": 154,
+      "name": "iana-time-zone",
+      "version": "0.1.65",
+      "downloads": 924462852
+    },
+    {
+      "rank": 155,
+      "name": "displaydoc",
+      "version": "0.2.7",
+      "downloads": 923384345
+    },
+    {
+      "rank": 156,
+      "name": "async-trait",
+      "version": "0.1.92",
+      "downloads": 922770217
+    },
+    {
+      "rank": 157,
+      "name": "sync_wrapper",
+      "version": "1.0.3",
+      "downloads": 920658163
+    },
+    {
+      "rank": 158,
+      "name": "crossbeam-epoch",
+      "version": "0.9.21",
+      "downloads": 919258687
+    },
+    {
+      "rank": 159,
+      "name": "memoffset",
+      "version": "0.9.1",
+      "downloads": 918916227
+    },
+    {
+      "rank": 160,
+      "name": "yoke-derive",
+      "version": "0.8.4",
+      "downloads": 914826208
+    },
+    {
+      "rank": 161,
+      "name": "hyper-rustls",
+      "version": "0.27.10",
+      "downloads": 914339955
+    },
+    {
+      "rank": 162,
+      "name": "zerovec",
+      "version": "0.11.9",
+      "downloads": 913708521
+    },
+    {
+      "rank": 163,
+      "name": "litemap",
+      "version": "0.8.3",
+      "downloads": 912898093
+    },
+    {
+      "rank": 164,
+      "name": "hex",
+      "version": "0.4.3",
+      "downloads": 911866312
+    },
+    {
+      "rank": 165,
+      "name": "spin",
+      "version": "0.12.3",
+      "downloads": 911241357
+    },
+    {
+      "rank": 166,
+      "name": "icu_provider",
+      "version": "2.4.0",
+      "downloads": 910260803
+    },
+    {
+      "rank": 167,
+      "name": "icu_properties_data",
+      "version": "2.4.0",
+      "downloads": 910168185
+    },
+    {
+      "rank": 168,
+      "name": "colorchoice",
+      "version": "1.0.6",
+      "downloads": 909798423
+    },
+    {
+      "rank": 169,
+      "name": "tower-service",
+      "version": "0.3.3",
+      "downloads": 908032492
+    },
+    {
+      "rank": 170,
+      "name": "anstyle-query",
+      "version": "1.1.6",
+      "downloads": 907053271
+    },
+    {
+      "rank": 171,
+      "name": "zerovec-derive",
+      "version": "0.11.7",
+      "downloads": 906688915
+    },
+    {
+      "rank": 172,
+      "name": "icu_collections",
+      "version": "2.4.0",
+      "downloads": 906493134
+    },
+    {
+      "rank": 173,
+      "name": "icu_properties",
+      "version": "2.4.0",
+      "downloads": 906421453
+    },
+    {
+      "rank": 174,
+      "name": "writeable",
+      "version": "0.6.4",
+      "downloads": 902495023
+    },
+    {
+      "rank": 175,
+      "name": "phf_shared",
+      "version": "0.14.0",
+      "downloads": 898240198
+    },
+    {
+      "rank": 176,
+      "name": "icu_normalizer_data",
+      "version": "2.4.0",
+      "downloads": 896672369
+    },
+    {
+      "rank": 177,
+      "name": "want",
+      "version": "0.3.2",
+      "downloads": 895826294
+    },
+    {
+      "rank": 178,
+      "name": "icu_normalizer",
+      "version": "2.4.0",
+      "downloads": 893113266
+    },
+    {
+      "rank": 179,
+      "name": "try-lock",
+      "version": "0.2.5",
+      "downloads": 887539488
+    },
+    {
+      "rank": 180,
+      "name": "zerofrom",
+      "version": "0.1.8",
+      "downloads": 886623434
+    },
+    {
+      "rank": 181,
+      "name": "serde_spanned",
+      "version": "1.1.3",
+      "downloads": 884166991
+    },
+    {
+      "rank": 182,
+      "name": "zerocopy-derive",
+      "version": "0.8.66",
+      "downloads": 883160631
+    },
+    {
+      "rank": 183,
+      "name": "zerofrom-derive",
+      "version": "0.1.8",
+      "downloads": 882260830
+    },
+    {
+      "rank": 184,
+      "name": "hmac",
+      "version": "0.13.0",
+      "downloads": 880184183
+    },
+    {
+      "rank": 185,
+      "name": "walkdir",
+      "version": "3.1.1",
+      "downloads": 879741874
+    },
+    {
+      "rank": 186,
+      "name": "strum_macros",
+      "version": "0.28.0",
+      "downloads": 874876259
+    },
+    {
+      "rank": 187,
+      "name": "deranged",
+      "version": "0.5.9",
+      "downloads": 873709965
+    },
+    {
+      "rank": 188,
+      "name": "zmij",
+      "version": "1.0.23",
+      "downloads": 872857156
+    },
+    {
+      "rank": 189,
+      "name": "num-bigint",
+      "version": "0.5.1",
+      "downloads": 868411960
+    },
+    {
+      "rank": 190,
+      "name": "find-msvc-tools",
+      "version": "0.1.18",
+      "downloads": 865887483
+    },
+    {
+      "rank": 191,
+      "name": "utf8parse",
+      "version": "0.2.2",
+      "downloads": 865465178
+    },
+    {
+      "rank": 192,
+      "name": "strum",
+      "version": "0.28.0",
+      "downloads": 865055211
+    },
+    {
+      "rank": 193,
+      "name": "crossbeam-deque",
+      "version": "0.8.8",
+      "downloads": 864874994
+    },
+    {
+      "rank": 194,
+      "name": "mime",
+      "version": "0.3.18",
+      "downloads": 864122769
+    },
+    {
+      "rank": 195,
+      "name": "same-file",
+      "version": "1.0.6",
+      "downloads": 854767556
+    },
+    {
+      "rank": 196,
+      "name": "idna_adapter",
+      "version": "1.2.2",
+      "downloads": 853557463
+    },
+    {
+      "rank": 197,
+      "name": "openssl-probe",
+      "version": "0.2.2",
+      "downloads": 847409922
+    },
+    {
+      "rank": 198,
+      "name": "ipnet",
+      "version": "2.12.3",
+      "downloads": 844944037
+    },
+    {
+      "rank": 199,
+      "name": "tracing-subscriber",
+      "version": "0.3.24",
+      "downloads": 844252545
+    },
+    {
+      "rank": 200,
+      "name": "phf",
+      "version": "0.14.0",
+      "downloads": 842067802
+    },
+    {
+      "rank": 201,
+      "name": "bumpalo",
+      "version": "3.20.4",
+      "downloads": 833748693
+    },
+    {
+      "rank": 202,
+      "name": "httpdate",
+      "version": "1.0.4",
+      "downloads": 829299007
+    },
+    {
+      "rank": 203,
+      "name": "num-conv",
+      "version": "0.2.2",
+      "downloads": 824596908
+    },
+    {
+      "rank": 204,
+      "name": "tinyvec_macros",
+      "version": "0.1.1",
+      "downloads": 824257204
+    },
+    {
+      "rank": 205,
+      "name": "pin-utils",
+      "version": "0.1.1",
+      "downloads": 823665455
+    },
+    {
+      "rank": 206,
+      "name": "utf8_iter",
+      "version": "1.1.0",
+      "downloads": 813945666
+    },
+    {
+      "rank": 207,
+      "name": "glob",
+      "version": "0.3.4",
+      "downloads": 813189612
+    },
+    {
+      "rank": 208,
+      "name": "rustls-pki-types",
+      "version": "1.16.0",
+      "downloads": 807067389
+    },
+    {
+      "rank": 209,
+      "name": "powerfmt",
+      "version": "0.2.1",
+      "downloads": 806280421
+    },
+    {
+      "rank": 210,
+      "name": "sha1",
+      "version": "0.11.0",
+      "downloads": 804185831
+    },
+    {
+      "rank": 211,
+      "name": "cfg_aliases",
+      "version": "0.2.2",
+      "downloads": 804006322
+    },
+    {
+      "rank": 212,
+      "name": "siphasher",
+      "version": "1.0.5",
+      "downloads": 800867911
+    },
+    {
+      "rank": 213,
+      "name": "jobserver",
+      "version": "0.1.35",
+      "downloads": 795687054
+    },
+    {
+      "rank": 214,
+      "name": "serde_urlencoded",
+      "version": "0.7.1",
+      "downloads": 794072610
+    },
+    {
+      "rank": 215,
+      "name": "adler2",
+      "version": "2.0.1",
+      "downloads": 793850323
+    },
+    {
+      "rank": 216,
+      "name": "object",
+      "version": "0.41.1",
+      "downloads": 793154144
+    },
+    {
+      "rank": 217,
+      "name": "prost",
+      "version": "0.14.6",
+      "downloads": 792605856
+    },
+    {
+      "rank": 218,
+      "name": "arrayvec",
+      "version": "0.7.9",
+      "downloads": 790353338
+    },
+    {
+      "rank": 219,
+      "name": "crossbeam-channel",
+      "version": "0.5.17",
+      "downloads": 784668859
+    },
+    {
+      "rank": 220,
+      "name": "rustls-native-certs",
+      "version": "0.8.5",
+      "downloads": 780861835
+    },
+    {
+      "rank": 221,
+      "name": "const-oid",
+      "version": "0.10.3",
+      "downloads": 780444882
+    },
+    {
+      "rank": 222,
+      "name": "windows_i686_gnullvm",
+      "version": "0.53.1",
+      "downloads": 780404068
+    },
+    {
+      "rank": 223,
+      "name": "prost-derive",
+      "version": "0.14.6",
+      "downloads": 777769389
+    },
+    {
+      "rank": 224,
+      "name": "unicode-segmentation",
+      "version": "1.14.0",
+      "downloads": 776755844
+    },
+    {
+      "rank": 225,
+      "name": "schemars",
+      "version": "1.2.3",
+      "downloads": 774449005
+    },
+    {
+      "rank": 226,
+      "name": "tower-layer",
+      "version": "0.3.3",
+      "downloads": 772066813
+    },
+    {
+      "rank": 227,
+      "name": "unicode-xid",
+      "version": "0.2.6",
+      "downloads": 771799412
+    },
+    {
+      "rank": 228,
+      "name": "is_terminal_polyfill",
+      "version": "1.70.2",
+      "downloads": 771374390
+    },
+    {
+      "rank": 229,
+      "name": "sharded-slab",
+      "version": "0.1.7",
+      "downloads": 764867878
+    },
+    {
+      "rank": 230,
+      "name": "unicode-normalization",
+      "version": "0.1.26",
+      "downloads": 763998162
+    },
+    {
+      "rank": 231,
+      "name": "pin-project-internal",
+      "version": "1.2.0",
+      "downloads": 757431458
+    },
+    {
+      "rank": 232,
+      "name": "pin-project",
+      "version": "1.2.0",
+      "downloads": 757245253
+    },
+    {
+      "rank": 233,
+      "name": "tracing-log",
+      "version": "0.2.0",
+      "downloads": 752457880
+    },
+    {
+      "rank": 234,
+      "name": "hyper-util",
+      "version": "0.1.22",
+      "downloads": 751555803
+    },
+    {
+      "rank": 235,
+      "name": "proc-macro-crate",
+      "version": "3.5.0",
+      "downloads": 750224149
+    },
+    {
+      "rank": 236,
+      "name": "wasm-bindgen",
+      "version": "0.2.130",
+      "downloads": 749304165
+    },
+    {
+      "rank": 237,
+      "name": "rayon",
+      "version": "1.12.0",
+      "downloads": 749178131
+    },
+    {
+      "rank": 238,
+      "name": "wasm-bindgen-macro-support",
+      "version": "0.2.130",
+      "downloads": 748484440
+    },
+    {
+      "rank": 239,
+      "name": "wasm-bindgen-macro",
+      "version": "0.2.130",
+      "downloads": 748275778
+    },
+    {
+      "rank": 240,
+      "name": "wasm-bindgen-shared",
+      "version": "0.2.130",
+      "downloads": 747786016
+    },
+    {
+      "rank": 241,
+      "name": "atomic-waker",
+      "version": "1.1.2",
+      "downloads": 746130604
+    },
+    {
+      "rank": 242,
+      "name": "nu-ansi-term",
+      "version": "0.50.3",
+      "downloads": 741444398
+    },
+    {
+      "rank": 243,
+      "name": "rayon-core",
+      "version": "1.13.0",
+      "downloads": 735229359
+    },
+    {
+      "rank": 244,
+      "name": "http-body-util",
+      "version": "0.1.5",
+      "downloads": 734199831
+    },
+    {
+      "rank": 245,
+      "name": "tower-http",
+      "version": "0.7.1",
+      "downloads": 733545753
+    },
+    {
+      "rank": 246,
+      "name": "convert_case",
+      "version": "0.12.0",
+      "downloads": 729457450
+    },
+    {
+      "rank": 247,
+      "name": "num_cpus",
+      "version": "1.17.0",
+      "downloads": 726027630
+    },
+    {
+      "rank": 248,
+      "name": "encoding_rs",
+      "version": "0.8.44",
+      "downloads": 722396979
+    },
+    {
+      "rank": 249,
+      "name": "event-listener",
+      "version": "5.4.2",
+      "downloads": 721145306
+    },
+    {
+      "rank": 250,
+      "name": "libloading",
+      "version": "0.9.1",
+      "downloads": 719574185
+    },
+    {
+      "rank": 251,
+      "name": "minimal-lexical",
+      "version": "0.2.1",
+      "downloads": 717037715
+    },
+    {
+      "rank": 252,
+      "name": "zerotrie",
+      "version": "0.2.5",
+      "downloads": 712507408
+    },
+    {
+      "rank": 253,
+      "name": "icu_locale_core",
+      "version": "2.4.0",
+      "downloads": 711961620
+    },
+    {
+      "rank": 254,
+      "name": "potential_utf",
+      "version": "0.1.6",
+      "downloads": 708490204
+    },
+    {
+      "rank": 255,
+      "name": "allocator-api2",
+      "version": "0.4.0",
+      "downloads": 708035468
+    },
+    {
+      "rank": 256,
+      "name": "js-sys",
+      "version": "0.3.107",
+      "downloads": 696769535
+    },
+    {
+      "rank": 257,
+      "name": "gimli",
+      "version": "0.34.1",
+      "downloads": 696361786
+    },
+    {
+      "rank": 258,
+      "name": "rustc-demangle",
+      "version": "0.1.28",
+      "downloads": 691855354
+    },
+    {
+      "rank": 259,
+      "name": "bit-vec",
+      "version": "0.10.2",
+      "downloads": 691126602
+    },
+    {
+      "rank": 260,
+      "name": "prettyplease",
+      "version": "0.3.0",
+      "downloads": 686681439
+    },
+    {
+      "rank": 261,
+      "name": "portable-atomic",
+      "version": "1.15.0",
+      "downloads": 685996820
+    },
+    {
+      "rank": 262,
+      "name": "libm",
+      "version": "0.2.16",
+      "downloads": 684867362
+    },
+    {
+      "rank": 263,
+      "name": "petgraph",
+      "version": "0.8.3",
+      "downloads": 684786202
+    },
+    {
+      "rank": 264,
+      "name": "static_assertions",
+      "version": "1.1.0",
+      "downloads": 683482473
+    },
+    {
+      "rank": 265,
+      "name": "matchers",
+      "version": "0.2.0",
+      "downloads": 681981879
+    },
+    {
+      "rank": 266,
+      "name": "fixedbitset",
+      "version": "0.5.9",
+      "downloads": 680595733
+    },
+    {
+      "rank": 267,
+      "name": "axum",
+      "version": "0.8.9",
+      "downloads": 676496128
+    },
+    {
+      "rank": 268,
+      "name": "vcpkg",
+      "version": "0.2.15",
+      "downloads": 676064345
+    },
+    {
+      "rank": 269,
+      "name": "paste",
+      "version": "1.0.15",
+      "downloads": 673396637
+    },
+    {
+      "rank": 270,
+      "name": "hermit-abi",
+      "version": "0.5.3",
+      "downloads": 672822139
+    },
+    {
+      "rank": 271,
+      "name": "der",
+      "version": "0.8.3",
+      "downloads": 671862408
+    },
+    {
+      "rank": 272,
+      "name": "derive_more",
+      "version": "2.1.1",
+      "downloads": 671083446
+    },
+    {
+      "rank": 273,
+      "name": "env_logger",
+      "version": "0.11.13",
+      "downloads": 670600059
+    },
+    {
+      "rank": 274,
+      "name": "axum-core",
+      "version": "0.5.6",
+      "downloads": 670337650
+    },
+    {
+      "rank": 275,
+      "name": "windows-link",
+      "version": "0.101.0",
+      "downloads": 669557353
+    },
+    {
+      "rank": 276,
+      "name": "tokio-stream",
+      "version": "0.1.19",
+      "downloads": 661765261
+    },
+    {
+      "rank": 277,
+      "name": "ident_case",
+      "version": "1.0.1",
+      "downloads": 658081298
+    },
+    {
+      "rank": 278,
+      "name": "phf_generator",
+      "version": "0.14.0",
+      "downloads": 655132175
+    },
+    {
+      "rank": 279,
+      "name": "simd-adler32",
+      "version": "0.3.10",
+      "downloads": 649402219
+    },
+    {
+      "rank": 280,
+      "name": "matchit",
+      "version": "0.9.2",
+      "downloads": 648825524
+    },
+    {
+      "rank": 281,
+      "name": "half",
+      "version": "2.7.1",
+      "downloads": 648534541
+    },
+    {
+      "rank": 282,
+      "name": "unicode-bidi",
+      "version": "0.3.18",
+      "downloads": 642735000
+    },
+    {
+      "rank": 283,
+      "name": "quick-xml",
+      "version": "0.42.0",
+      "downloads": 637677220
+    },
+    {
+      "rank": 284,
+      "name": "winapi",
+      "version": "0.3.9",
+      "downloads": 635808963
+    },
+    {
+      "rank": 285,
+      "name": "signature",
+      "version": "3.0.0",
+      "downloads": 635240124
+    },
+    {
+      "rank": 286,
+      "name": "core-foundation",
+      "version": "0.10.1",
+      "downloads": 632772049
+    },
+    {
+      "rank": 287,
+      "name": "rustls-pemfile",
+      "version": "2.2.0",
+      "downloads": 630194407
+    },
+    {
+      "rank": 288,
+      "name": "termcolor",
+      "version": "1.4.1",
+      "downloads": 630143978
+    },
+    {
+      "rank": 289,
+      "name": "addr2line",
+      "version": "0.27.1",
+      "downloads": 628784586
+    },
+    {
+      "rank": 290,
+      "name": "windows-core",
+      "version": "0.101.0",
+      "downloads": 627238495
+    },
+    {
+      "rank": 291,
+      "name": "r-efi",
+      "version": "7.2.0",
+      "downloads": 626829808
+    },
+    {
+      "rank": 292,
+      "name": "bit-set",
+      "version": "0.11.1",
+      "downloads": 617829534
+    },
+    {
+      "rank": 293,
+      "name": "ordered-float",
+      "version": "5.5.1",
+      "downloads": 611412045
+    },
+    {
+      "rank": 294,
+      "name": "data-encoding",
+      "version": "2.11.1",
+      "downloads": 610737144
+    },
+    {
+      "rank": 295,
+      "name": "spki",
+      "version": "0.8.1",
+      "downloads": 610141347
+    },
+    {
+      "rank": 296,
+      "name": "prost-types",
+      "version": "0.14.6",
+      "downloads": 609211387
+    },
+    {
+      "rank": 297,
+      "name": "backtrace",
+      "version": "0.3.77",
+      "downloads": 588646135
+    },
+    {
+      "rank": 298,
+      "name": "base64ct",
+      "version": "1.8.3",
+      "downloads": 580137397
+    },
+    {
+      "rank": 299,
+      "name": "pkcs8",
+      "version": "0.11.0",
+      "downloads": 575940112
+    },
+    {
+      "rank": 300,
+      "name": "bstr",
+      "version": "1.14.0",
+      "downloads": 572093712
+    },
+    {
+      "rank": 301,
+      "name": "core-foundation-sys",
+      "version": "0.8.7",
+      "downloads": 570830122
+    },
+    {
+      "rank": 302,
+      "name": "foreign-types",
+      "version": "0.5.0",
+      "downloads": 563928675
+    },
+    {
+      "rank": 303,
+      "name": "foreign-types-shared",
+      "version": "0.3.1",
+      "downloads": 563264856
+    },
+    {
+      "rank": 304,
+      "name": "unicase",
+      "version": "2.10.0",
+      "downloads": 559912528
+    },
+    {
+      "rank": 305,
+      "name": "zstd-safe",
+      "version": "8.4.0",
+      "downloads": 558687294
+    },
+    {
+      "rank": 306,
+      "name": "openssl-sys",
+      "version": "0.9.118",
+      "downloads": 557691144
+    },
+    {
+      "rank": 307,
+      "name": "winapi-util",
+      "version": "0.1.11",
+      "downloads": 556933146
+    },
+    {
+      "rank": 308,
+      "name": "windows-result",
+      "version": "0.101.0",
+      "downloads": 554165719
+    },
+    {
+      "rank": 309,
+      "name": "cipher",
+      "version": "0.5.2",
+      "downloads": 552046129
+    },
+    {
+      "rank": 310,
+      "name": "bytemuck",
+      "version": "1.25.2",
+      "downloads": 551600846
+    },
+    {
+      "rank": 311,
+      "name": "home",
+      "version": "0.5.12",
+      "downloads": 548383659
+    },
+    {
+      "rank": 312,
+      "name": "zstd",
+      "version": "0.14.5",
+      "downloads": 547088382
+    },
+    {
+      "rank": 313,
+      "name": "md-5",
+      "version": "0.11.0",
+      "downloads": 544719161
+    },
+    {
+      "rank": 314,
+      "name": "toml_parser",
+      "version": "1.1.7+spec-1.1.0",
+      "downloads": 539736430
+    },
+    {
+      "rank": 315,
+      "name": "num-complex",
+      "version": "0.4.6",
+      "downloads": 538446522
+    },
+    {
+      "rank": 316,
+      "name": "web-sys",
+      "version": "0.3.107",
+      "downloads": 535911491
+    },
+    {
+      "rank": 317,
+      "name": "quick-error",
+      "version": "2.0.1",
+      "downloads": 531568011
+    },
+    {
+      "rank": 318,
+      "name": "winapi-x86_64-pc-windows-gnu",
+      "version": "0.4.0",
+      "downloads": 530416824
+    },
+    {
+      "rank": 319,
+      "name": "winapi-i686-pc-windows-gnu",
+      "version": "0.4.0",
+      "downloads": 527475878
+    },
+    {
+      "rank": 320,
+      "name": "num-rational",
+      "version": "0.4.2",
+      "downloads": 526899083
+    },
+    {
+      "rank": 321,
+      "name": "humantime",
+      "version": "2.4.0",
+      "downloads": 526805107
+    },
+    {
+      "rank": 322,
+      "name": "num-iter",
+      "version": "0.1.46",
+      "downloads": 523559626
+    },
+    {
+      "rank": 323,
+      "name": "tonic",
+      "version": "0.14.10",
+      "downloads": 522686602
+    },
+    {
+      "rank": 324,
+      "name": "filetime",
+      "version": "0.2.30",
+      "downloads": 519839366
+    },
+    {
+      "rank": 325,
+      "name": "hashlink",
+      "version": "0.12.3",
+      "downloads": 519756257
+    },
+    {
+      "rank": 326,
+      "name": "dyn-clone",
+      "version": "1.0.20",
+      "downloads": 517940419
+    },
+    {
+      "rank": 327,
+      "name": "which",
+      "version": "8.0.7",
+      "downloads": 517108097
+    },
+    {
+      "rank": 328,
+      "name": "crunchy",
+      "version": "0.2.4",
+      "downloads": 516144243
+    },
+    {
+      "rank": 329,
+      "name": "bindgen",
+      "version": "0.73.2",
+      "downloads": 514524888
+    },
+    {
+      "rank": 330,
+      "name": "target-lexicon",
+      "version": "0.13.6",
+      "downloads": 514274151
+    },
+    {
+      "rank": 331,
+      "name": "serde_yaml",
+      "version": "0.9.34+deprecated",
+      "downloads": 509280956
+    },
+    {
+      "rank": 332,
+      "name": "quinn-proto",
+      "version": "0.11.19",
+      "downloads": 508652973
+    },
+    {
+      "rank": 333,
+      "name": "lru",
+      "version": "0.19.2",
+      "downloads": 506538216
+    },
+    {
+      "rank": 334,
+      "name": "textwrap",
+      "version": "0.16.4",
+      "downloads": 506099342
+    },
+    {
+      "rank": 335,
+      "name": "security-framework",
+      "version": "3.7.0",
+      "downloads": 505873262
+    },
+    {
+      "rank": 336,
+      "name": "windows-strings",
+      "version": "0.101.0",
+      "downloads": 505708674
+    },
+    {
+      "rank": 337,
+      "name": "quinn-udp",
+      "version": "0.6.3",
+      "downloads": 503692160
+    },
+    {
+      "rank": 338,
+      "name": "dashmap",
+      "version": "6.2.1",
+      "downloads": 503450220
+    },
+    {
+      "rank": 339,
+      "name": "chacha20",
+      "version": "0.10.2",
+      "downloads": 499812804
+    },
+    {
+      "rank": 340,
+      "name": "zstd-sys",
+      "version": "2.2.0+zstd.1.6.0",
+      "downloads": 498512724
+    },
+    {
+      "rank": 341,
+      "name": "parking",
+      "version": "2.2.1",
+      "downloads": 498280536
+    },
+    {
+      "rank": 342,
+      "name": "openssl",
+      "version": "0.10.82",
+      "downloads": 498018135
+    },
+    {
+      "rank": 343,
+      "name": "quinn",
+      "version": "0.11.12",
+      "downloads": 497967666
+    },
+    {
+      "rank": 344,
+      "name": "serde_with",
+      "version": "3.25.0",
+      "downloads": 496910167
+    },
+    {
+      "rank": 345,
+      "name": "crossbeam-queue",
+      "version": "0.3.14",
+      "downloads": 492561174
+    },
+    {
+      "rank": 346,
+      "name": "memmap2",
+      "version": "0.9.12",
+      "downloads": 488894928
+    },
+    {
+      "rank": 347,
+      "name": "serde_with_macros",
+      "version": "3.25.0",
+      "downloads": 487850938
+    },
+    {
+      "rank": 348,
+      "name": "aes",
+      "version": "0.9.4",
+      "downloads": 482456456
+    },
+    {
+      "rank": 349,
+      "name": "dunce",
+      "version": "1.0.5",
+      "downloads": 480547510
+    },
+    {
+      "rank": 350,
+      "name": "prost-build",
+      "version": "0.14.6",
+      "downloads": 476097289
+    },
+    {
+      "rank": 351,
+      "name": "dirs-sys",
+      "version": "0.5.0",
+      "downloads": 474153583
+    },
+    {
+      "rank": 352,
+      "name": "pem-rfc7468",
+      "version": "1.0.0",
+      "downloads": 473388710
+    },
+    {
+      "rank": 353,
+      "name": "arc-swap",
+      "version": "1.9.5",
+      "downloads": 471272387
+    },
+    {
+      "rank": 354,
+      "name": "cmake",
+      "version": "0.1.58",
+      "downloads": 470827456
+    },
+    {
+      "rank": 355,
+      "name": "inout",
+      "version": "0.2.6",
+      "downloads": 470817993
+    },
+    {
+      "rank": 356,
+      "name": "wasm-bindgen-futures",
+      "version": "0.4.80",
+      "downloads": 466918992
+    },
+    {
+      "rank": 357,
+      "name": "console",
+      "version": "0.16.8",
+      "downloads": 465495809
+    },
+    {
+      "rank": 358,
+      "name": "windows",
+      "version": "0.101.0",
+      "downloads": 464561150
+    },
+    {
+      "rank": 359,
+      "name": "tungstenite",
+      "version": "0.30.0",
+      "downloads": 464193301
+    },
+    {
+      "rank": 360,
+      "name": "dirs",
+      "version": "7.0.0",
+      "downloads": 462261321
+    },
+    {
+      "rank": 361,
+      "name": "pem",
+      "version": "4.0.1",
+      "downloads": 459783356
+    },
+    {
+      "rank": 362,
+      "name": "concurrent-queue",
+      "version": "2.5.0",
+      "downloads": 457549296
+    },
+    {
+      "rank": 363,
+      "name": "windows-implement",
+      "version": "0.101.0",
+      "downloads": 457055797
+    },
+    {
+      "rank": 364,
+      "name": "anstyle-wincon",
+      "version": "3.0.12",
+      "downloads": 452205060
+    },
+    {
+      "rank": 365,
+      "name": "windows-interface",
+      "version": "0.101.0",
+      "downloads": 449082765
+    },
+    {
+      "rank": 366,
+      "name": "serde_path_to_error",
+      "version": "0.1.20",
+      "downloads": 443032725
+    },
+    {
+      "rank": 367,
+      "name": "constant_time_eq",
+      "version": "0.6.2",
+      "downloads": 442840464
+    },
+    {
+      "rank": 368,
+      "name": "phf_codegen",
+      "version": "0.14.0",
+      "downloads": 440482382
+    },
+    {
+      "rank": 369,
+      "name": "async-channel",
+      "version": "2.5.0",
+      "downloads": 439248907
+    },
+    {
+      "rank": 370,
+      "name": "hyper-timeout",
+      "version": "0.5.2",
+      "downloads": 435405902
+    },
+    {
+      "rank": 371,
+      "name": "pest",
+      "version": "2.9.7",
+      "downloads": 432617432
+    },
+    {
+      "rank": 372,
+      "name": "opaque-debug",
+      "version": "0.4.0",
+      "downloads": 431810405
+    },
+    {
+      "rank": 373,
+      "name": "async-stream",
+      "version": "0.3.6",
+      "downloads": 429790871
+    },
+    {
+      "rank": 374,
+      "name": "ref-cast",
+      "version": "1.0.27",
+      "downloads": 429571499
+    },
+    {
+      "rank": 375,
+      "name": "ref-cast-impl",
+      "version": "1.0.27",
+      "downloads": 429554989
+    },
+    {
+      "rank": 376,
+      "name": "async-stream-impl",
+      "version": "0.3.6",
+      "downloads": 429518700
+    },
+    {
+      "rank": 377,
+      "name": "fs_extra",
+      "version": "1.3.0",
+      "downloads": 426466939
+    },
+    {
+      "rank": 378,
+      "name": "android_system_properties",
+      "version": "0.1.7",
+      "downloads": 424855466
+    },
+    {
+      "rank": 379,
+      "name": "security-framework-sys",
+      "version": "2.17.0",
+      "downloads": 421815761
+    },
+    {
+      "rank": 380,
+      "name": "derive_more-impl",
+      "version": "2.1.1",
+      "downloads": 420890210
+    },
+    {
+      "rank": 381,
+      "name": "is-terminal",
+      "version": "0.4.17",
+      "downloads": 420757383
+    },
+    {
+      "rank": 382,
+      "name": "wit-bindgen",
+      "version": "0.64.1",
+      "downloads": 418285795
+    },
+    {
+      "rank": 383,
+      "name": "phf_macros",
+      "version": "0.14.0",
+      "downloads": 418226746
+    },
+    {
+      "rank": 384,
+      "name": "hyper-tls",
+      "version": "0.6.0",
+      "downloads": 418197493
+    },
+    {
+      "rank": 385,
+      "name": "native-tls",
+      "version": "0.2.18",
+      "downloads": 417772911
+    },
+    {
+      "rank": 386,
+      "name": "tokio-tungstenite",
+      "version": "0.30.0",
+      "downloads": 416975962
+    },
+    {
+      "rank": 387,
+      "name": "hkdf",
+      "version": "0.13.0",
+      "downloads": 415563428
+    },
+    {
+      "rank": 388,
+      "name": "bincode",
+      "version": "3.0.0",
+      "downloads": 414575097
+    },
+    {
+      "rank": 389,
+      "name": "schannel",
+      "version": "0.1.31",
+      "downloads": 414506112
+    },
+    {
+      "rank": 390,
+      "name": "openssl-macros",
+      "version": "0.1.2",
+      "downloads": 413876076
+    },
+    {
+      "rank": 391,
+      "name": "ucd-trie",
+      "version": "0.1.8",
+      "downloads": 407809264
+    },
+    {
+      "rank": 392,
+      "name": "zeroize_derive",
+      "version": "1.5.0",
+      "downloads": 406845160
+    },
+    {
+      "rank": 393,
+      "name": "lru-slab",
+      "version": "0.1.3",
+      "downloads": 406798697
+    },
+    {
+      "rank": 394,
+      "name": "fallible-iterator",
+      "version": "0.3.0",
+      "downloads": 406369999
+    },
+    {
+      "rank": 395,
+      "name": "indoc",
+      "version": "2.0.8",
+      "downloads": 405915994
+    },
+    {
+      "rank": 396,
+      "name": "iana-time-zone-haiku",
+      "version": "0.1.2",
+      "downloads": 403857312
+    },
+    {
+      "rank": 397,
+      "name": "multimap",
+      "version": "0.10.1",
+      "downloads": 402548323
+    },
+    {
+      "rank": 398,
+      "name": "clang-sys",
+      "version": "1.9.1",
+      "downloads": 402275689
+    },
+    {
+      "rank": 399,
+      "name": "futures-lite",
+      "version": "2.7.0",
+      "downloads": 401452825
+    },
+    {
+      "rank": 400,
+      "name": "web-time",
+      "version": "1.1.0",
+      "downloads": 400353427
+    },
+    {
+      "rank": 401,
+      "name": "async-lock",
+      "version": "3.5.0",
+      "downloads": 398339095
+    },
+    {
+      "rank": 402,
+      "name": "crypto-bigint",
+      "version": "0.7.12",
+      "downloads": 397446766
+    },
+    {
+      "rank": 403,
+      "name": "zip",
+      "version": "9.9.0",
+      "downloads": 396122008
+    },
+    {
+      "rank": 404,
+      "name": "serde_repr",
+      "version": "0.1.21",
+      "downloads": 394199636
+    },
+    {
+      "rank": 405,
+      "name": "mime_guess",
+      "version": "2.0.5",
+      "downloads": 394139339
+    },
+    {
+      "rank": 406,
+      "name": "unsafe-libyaml",
+      "version": "0.2.11",
+      "downloads": 394094197
+    },
+    {
+      "rank": 407,
+      "name": "proc-macro-error",
+      "version": "1.0.4",
+      "downloads": 392464600
+    },
+    {
+      "rank": 408,
+      "name": "curve25519-dalek",
+      "version": "5.1.0",
+      "downloads": 392338341
+    },
+    {
+      "rank": 409,
+      "name": "num",
+      "version": "0.4.3",
+      "downloads": 391734672
+    },
+    {
+      "rank": 410,
+      "name": "crc",
+      "version": "3.4.0",
+      "downloads": 391608248
+    },
+    {
+      "rank": 411,
+      "name": "proc-macro-error-attr",
+      "version": "1.0.4",
+      "downloads": 390864487
+    },
+    {
+      "rank": 412,
+      "name": "valuable",
+      "version": "0.1.1",
+      "downloads": 390627726
+    },
+    {
+      "rank": 413,
+      "name": "brotli-decompressor",
+      "version": "6.4.2",
+      "downloads": 389593780
+    },
+    {
+      "rank": 414,
+      "name": "cexpr",
+      "version": "0.6.0",
+      "downloads": 389532243
+    },
+    {
+      "rank": 415,
+      "name": "combine",
+      "version": "4.6.10",
+      "downloads": 386391719
+    },
+    {
+      "rank": 416,
+      "name": "tracing-serde",
+      "version": "0.2.0",
+      "downloads": 383912876
+    },
+    {
+      "rank": 417,
+      "name": "atty",
+      "version": "0.2.14",
+      "downloads": 383535180
+    },
+    {
+      "rank": 418,
+      "name": "rand_xorshift",
+      "version": "0.5.0",
+      "downloads": 382532306
+    },
+    {
+      "rank": 419,
+      "name": "aws-lc-sys",
+      "version": "0.48.0",
+      "downloads": 379359329
+    },
+    {
+      "rank": 420,
+      "name": "pest_derive",
+      "version": "2.9.7",
+      "downloads": 379329162
+    },
+    {
+      "rank": 421,
+      "name": "libsqlite3-sys",
+      "version": "0.41.0",
+      "downloads": 379099625
+    },
+    {
+      "rank": 422,
+      "name": "brotli",
+      "version": "9.1.5",
+      "downloads": 378445987
+    },
+    {
+      "rank": 423,
+      "name": "pest_meta",
+      "version": "2.9.7",
+      "downloads": 377529874
+    },
+    {
+      "rank": 424,
+      "name": "pest_generator",
+      "version": "2.9.7",
+      "downloads": 377292246
+    },
+    {
+      "rank": 425,
+      "name": "event-listener-strategy",
+      "version": "0.5.4",
+      "downloads": 376719717
+    },
+    {
+      "rank": 426,
+      "name": "criterion",
+      "version": "0.8.2",
+      "downloads": 376604790
+    },
+    {
+      "rank": 427,
+      "name": "aws-lc-rs",
+      "version": "1.20.0",
+      "downloads": 375924066
+    },
+    {
+      "rank": 428,
+      "name": "simdutf8",
+      "version": "0.1.5",
+      "downloads": 374904459
+    },
+    {
+      "rank": 429,
+      "name": "png",
+      "version": "0.18.1",
+      "downloads": 374828285
+    },
+    {
+      "rank": 430,
+      "name": "instant",
+      "version": "0.1.13",
+      "downloads": 371731465
+    },
+    {
+      "rank": 431,
+      "name": "opentelemetry",
+      "version": "0.33.1",
+      "downloads": 371349429
+    },
+    {
+      "rank": 432,
+      "name": "sct",
+      "version": "0.7.1",
+      "downloads": 369991913
+    },
+    {
+      "rank": 433,
+      "name": "toml_writer",
+      "version": "1.2.0+spec-1.1.0",
+      "downloads": 369352798
+    },
+    {
+      "rank": 434,
+      "name": "camino",
+      "version": "1.2.6",
+      "downloads": 367334985
+    },
+    {
+      "rank": 435,
+      "name": "crc-catalog",
+      "version": "2.5.0",
+      "downloads": 365560789
+    },
+    {
+      "rank": 436,
+      "name": "linked-hash-map",
+      "version": "0.5.6",
+      "downloads": 364418968
+    },
+    {
+      "rank": 437,
+      "name": "jiff",
+      "version": "1.1.1",
+      "downloads": 363903864
+    },
+    {
+      "rank": 438,
+      "name": "fancy-regex",
+      "version": "0.21.0",
+      "downloads": 363657470
+    },
+    {
+      "rank": 439,
+      "name": "criterion-plot",
+      "version": "0.8.2",
+      "downloads": 363554365
+    },
+    {
+      "rank": 440,
+      "name": "bitvec",
+      "version": "1.1.1",
+      "downloads": 363052908
+    },
+    {
+      "rank": 441,
+      "name": "urlencoding",
+      "version": "2.1.3",
+      "downloads": 362602119
+    },
+    {
+      "rank": 442,
+      "name": "base16ct",
+      "version": "1.0.0",
+      "downloads": 359677838
+    },
+    {
+      "rank": 443,
+      "name": "cast",
+      "version": "0.3.0",
+      "downloads": 357794866
+    },
+    {
+      "rank": 444,
+      "name": "tap",
+      "version": "1.0.1",
+      "downloads": 355896874
+    },
+    {
+      "rank": 445,
+      "name": "radium",
+      "version": "1.1.1",
+      "downloads": 355880846
+    },
+    {
+      "rank": 446,
+      "name": "xattr",
+      "version": "1.7.0",
+      "downloads": 355733154
+    },
+    {
+      "rank": 447,
+      "name": "serde_derive_internals",
+      "version": "0.30.0",
+      "downloads": 355447488
+    },
+    {
+      "rank": 448,
+      "name": "num_enum",
+      "version": "0.7.6",
+      "downloads": 355388522
+    },
+    {
+      "rank": 449,
+      "name": "num_enum_derive",
+      "version": "0.7.6",
+      "downloads": 355240951
+    },
+    {
+      "rank": 450,
+      "name": "schemars_derive",
+      "version": "1.2.3",
+      "downloads": 354692329
+    },
+    {
+      "rank": 451,
+      "name": "tokio-native-tls",
+      "version": "0.3.1",
+      "downloads": 353189414
+    },
+    {
+      "rank": 452,
+      "name": "ff",
+      "version": "0.14.0",
+      "downloads": 351739713
+    },
+    {
+      "rank": 453,
+      "name": "utf-8",
+      "version": "0.7.6",
+      "downloads": 350384110
+    },
+    {
+      "rank": 454,
+      "name": "wasmparser",
+      "version": "0.264.0",
+      "downloads": 349243694
+    },
+    {
+      "rank": 455,
+      "name": "wyz",
+      "version": "0.6.1",
+      "downloads": 348994150
+    },
+    {
+      "rank": 456,
+      "name": "funty",
+      "version": "2.0.0",
+      "downloads": 348781775
+    },
+    {
+      "rank": 457,
+      "name": "oorandom",
+      "version": "11.1.5",
+      "downloads": 348566830
+    },
+    {
+      "rank": 458,
+      "name": "arrayref",
+      "version": "0.3.9",
+      "downloads": 348540736
+    },
+    {
+      "rank": 459,
+      "name": "pyo3-build-config",
+      "version": "0.30.1",
+      "downloads": 347574330
+    },
+    {
+      "rank": 460,
+      "name": "group",
+      "version": "0.14.0",
+      "downloads": 347311659
+    },
+    {
+      "rank": 461,
+      "name": "alloc-stdlib",
+      "version": "0.3.0",
+      "downloads": 345870194
+    },
+    {
+      "rank": 462,
+      "name": "alloc-no-stdlib",
+      "version": "3.0.0",
+      "downloads": 344046480
+    },
+    {
+      "rank": 463,
+      "name": "elliptic-curve",
+      "version": "0.14.3",
+      "downloads": 343810803
+    },
+    {
+      "rank": 464,
+      "name": "sec1",
+      "version": "0.8.1",
+      "downloads": 339740222
+    },
+    {
+      "rank": 465,
+      "name": "ciborium-io",
+      "version": "0.2.2",
+      "downloads": 339714261
+    },
+    {
+      "rank": 466,
+      "name": "ciborium-ll",
+      "version": "0.2.2",
+      "downloads": 339603937
+    },
+    {
+      "rank": 467,
+      "name": "ciborium",
+      "version": "0.2.2",
+      "downloads": 339574344
+    },
+    {
+      "rank": 468,
+      "name": "rand_pcg",
+      "version": "0.10.3",
+      "downloads": 338781373
+    },
+    {
+      "rank": 469,
+      "name": "twox-hash",
+      "version": "2.1.5",
+      "downloads": 337950801
+    },
+    {
+      "rank": 470,
+      "name": "pyo3",
+      "version": "0.30.1",
+      "downloads": 336827520
+    },
+    {
+      "rank": 471,
+      "name": "aead",
+      "version": "0.6.1",
+      "downloads": 336665246
+    },
+    {
+      "rank": 472,
+      "name": "ecdsa",
+      "version": "0.17.1",
+      "downloads": 336557544
+    },
+    {
+      "rank": 473,
+      "name": "zlib-rs",
+      "version": "0.6.9",
+      "downloads": 335567154
+    },
+    {
+      "rank": 474,
+      "name": "tinytemplate",
+      "version": "1.2.1",
+      "downloads": 335208690
+    },
+    {
+      "rank": 475,
+      "name": "yansi",
+      "version": "1.0.1",
+      "downloads": 334548442
+    },
+    {
+      "rank": 476,
+      "name": "flume",
+      "version": "0.12.0",
+      "downloads": 334165598
+    },
+    {
+      "rank": 477,
+      "name": "pyo3-macros-backend",
+      "version": "0.30.1",
+      "downloads": 333533122
+    },
+    {
+      "rank": 478,
+      "name": "signal-hook",
+      "version": "0.4.6",
+      "downloads": 333519636
+    },
+    {
+      "rank": 479,
+      "name": "pyo3-macros",
+      "version": "0.30.1",
+      "downloads": 333513110
+    },
+    {
+      "rank": 480,
+      "name": "ed25519",
+      "version": "3.0.0",
+      "downloads": 333435348
+    },
+    {
+      "rank": 481,
+      "name": "cargo_metadata",
+      "version": "0.23.1",
+      "downloads": 332907191
+    },
+    {
+      "rank": 482,
+      "name": "pbkdf2",
+      "version": "0.13.0",
+      "downloads": 332699991
+    },
+    {
+      "rank": 483,
+      "name": "globset",
+      "version": "0.4.22",
+      "downloads": 332395651
+    },
+    {
+      "rank": 484,
+      "name": "wasm-bindgen-backend",
+      "version": "0.2.104",
+      "downloads": 332318465
+    },
+    {
+      "rank": 485,
+      "name": "tar",
+      "version": "0.4.47",
+      "downloads": 330911378
+    },
+    {
+      "rank": 486,
+      "name": "wasip2",
+      "version": "2.0.2+wasi-0.2.12",
+      "downloads": 328520993
+    },
+    {
+      "rank": 487,
+      "name": "rfc6979",
+      "version": "0.6.0",
+      "downloads": 327837624
+    },
+    {
+      "rank": 488,
+      "name": "universal-hash",
+      "version": "0.6.1",
+      "downloads": 325968781
+    },
+    {
+      "rank": 489,
+      "name": "polling",
+      "version": "3.12.0",
+      "downloads": 325228516
+    },
+    {
+      "rank": 490,
+      "name": "hybrid-array",
+      "version": "0.4.16",
+      "downloads": 324082003
+    },
+    {
+      "rank": 491,
+      "name": "whoami",
+      "version": "2.1.3",
+      "downloads": 323125584
+    },
+    {
+      "rank": 492,
+      "name": "pyo3-ffi",
+      "version": "0.30.1",
+      "downloads": 322350377
+    },
+    {
+      "rank": 493,
+      "name": "csv",
+      "version": "1.4.0",
+      "downloads": 322064081
+    },
+    {
+      "rank": 494,
+      "name": "ed25519-dalek",
+      "version": "3.0.0",
+      "downloads": 321517047
+    },
+    {
+      "rank": 495,
+      "name": "csv-core",
+      "version": "0.1.13",
+      "downloads": 320990066
+    },
+    {
+      "rank": 496,
+      "name": "tonic-build",
+      "version": "0.14.10",
+      "downloads": 318972505
+    },
+    {
+      "rank": 497,
+      "name": "opentelemetry_sdk",
+      "version": "0.33.1",
+      "downloads": 318452642
+    },
+    {
+      "rank": 498,
+      "name": "erased-serde",
+      "version": "0.4.11",
+      "downloads": 318333109
+    },
+    {
+      "rank": 499,
+      "name": "cookie",
+      "version": "0.18.4",
+      "downloads": 318326909
+    },
+    {
+      "rank": 500,
+      "name": "tiny-keccak",
+      "version": "2.0.2",
+      "downloads": 317189589
+    }
+  ]
+}

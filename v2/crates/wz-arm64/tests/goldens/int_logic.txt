@@ -1,0 +1,33 @@
+00000 8a020020 and x0, x1, x2
+00004 8a220420 bic x0, x1, x2, lsl #1
+00008 2a427c20 orr w0, w1, w2, lsr #31
+0000c aaa2fc20 orn x0, x1, x2, asr #63
+00010 cac23420 eor x0, x1, x2, ror #13
+00014 4ae20020 eon w0, w1, w2, ror #0
+00018 ea020020 ands x0, x1, x2
+0001c ea220020 bics x0, x1, x2
+00020 ea04007f tst x3, x4
+00024 6a44087f tst w3, w4, lsr #2
+00028 aa2103e0 mvn x0, x1
+0002c 2a2117e0 mvn w0, w1, lsl #5
+00030 aa010fe0 orr x0, xzr, x1, lsl #3
+00034 92401c20 and x0, x1, #0xff
+00038 12001c20 and w0, w1, #0xff
+0003c 92400020 and x0, x1, #0x1
+00040 92410020 and x0, x1, #0x8000000000000000
+00044 9240f820 and x0, x1, #0x7fffffffffffffff
+00048 927ff820 and x0, x1, #0xfffffffffffffffe
+0004c b200f020 orr x0, x1, #0x5555555555555555
+00050 d201f020 eor x0, x1, #0xaaaaaaaaaaaaaaaa
+00054 52010420 eor w0, w1, #0x80000001
+00058 3200cc20 orr w0, w1, #0xf0f0f0f
+0005c 92009c20 and x0, x1, #0xff00ff00ff00ff
+00060 92507c20 and x0, x1, #0xffff00000000ffff
+00064 925c1c20 and x0, x1, #0xff000000000
+00068 f27e0c20 ands x0, x1, #0x3c
+0006c 721d003f tst w1, #0x8
+00070 927cec3f and sp, x1, #0xfffffffffffffff0
+00074 b200f3e0 mov x0, #0x5555555555555555
+00078 32089fe0 mov w0, #-0xff0100
+0007c b2401fe0 orr x0, xzr, #0xff
+00080 b200cfff mov sp, #0xf0f0f0f0f0f0f0f

@@ -1,0 +1,75 @@
+00000 1e604020 fmov d0, d1
+00004 1e204020 fmov s0, s1
+00008 1ee04020 fmov h0, h1
+0000c 1e60c062 fabs d2, d3
+00010 1e214062 fneg s2, s3
+00014 1e61c062 fsqrt d2, d3
+00018 1ee1c062 fsqrt h2, h3
+0001c 1e644020 frintn d0, d1
+00020 1e64c020 frintp d0, d1
+00024 1e254020 frintm s0, s1
+00028 1e25c020 frintz s0, s1
+0002c 1e664020 frinta d0, d1
+00030 1e674020 frintx d0, d1
+00034 1e67c020 frinti d0, d1
+00038 1e22c020 fcvt d0, s1
+0003c 1e624020 fcvt s0, d1
+00040 1ee24020 fcvt s0, h1
+00044 1ee2c020 fcvt d0, h1
+00048 1e23c020 fcvt h0, s1
+0004c 1e63c020 fcvt h0, d1
+00050 1e622820 fadd d0, d1, d2
+00054 1e223820 fsub s0, s1, s2
+00058 1e7f0820 fmul d0, d1, d31
+0005c 1e621820 fdiv d0, d1, d2
+00060 1ee22820 fadd h0, h1, h2
+00064 1e624820 fmax d0, d1, d2
+00068 1e225820 fmin s0, s1, s2
+0006c 1e626820 fmaxnm d0, d1, d2
+00070 1e627820 fminnm d0, d1, d2
+00074 1e628820 fnmul d0, d1, d2
+00078 1f420c20 fmadd d0, d1, d2, d3
+0007c 1f028c20 fmsub s0, s1, s2, s3
+00080 1f620c20 fnmadd d0, d1, d2, d3
+00084 1f628c20 fnmsub d0, d1, d2, d3
+00088 1e612000 fcmp d0, d1
+0008c 1e202008 fcmp s0, #0.0
+00090 1e612010 fcmpe d0, d1
+00094 1e6020b8 fcmpe d5, #0.0
+00098 1ee12000 fcmp h0, h1
+0009c 1e62cc20 fcsel d0, d1, d2, gt
+000a0 1e224c20 fcsel s0, s1, s2, mi
+000a4 1e6e1000 fmov d0, #1.00000000
+000a8 1e309000 fmov s0, #-2.50000000
+000ac 1e681000 fmov d0, #0.12500000
+000b0 1e67f000 fmov d0, #31.00000000
+000b4 1eec1000 fmov h0, #0.50000000
+000b8 1e260020 fmov w0, s1
+000bc 9e660020 fmov x0, d1
+000c0 1ee60020 fmov w0, h1
+000c4 1e270020 fmov s0, w1
+000c8 9e670020 fmov d0, x1
+000cc 9e6703e0 fmov d0, xzr
+000d0 9ee70020 fmov h0, x1
+000d4 9eae0020 fmov.d x0, v1[1]
+000d8 9eaf0020 fmov.d v0[1], x1
+000dc 9e780020 fcvtzs x0, d1
+000e0 1e380020 fcvtzs w0, s1
+000e4 1e790020 fcvtzu w0, d1
+000e8 9e390020 fcvtzu x0, s1
+000ec 9ef80020 fcvtzs x0, h1
+000f0 9e600020 fcvtns x0, d1
+000f4 9e610020 fcvtnu x0, d1
+000f8 9e680020 fcvtps x0, d1
+000fc 9e690020 fcvtpu x0, d1
+00100 9e700020 fcvtms x0, d1
+00104 9e710020 fcvtmu x0, d1
+00108 9e640020 fcvtas x0, d1
+0010c 1e250020 fcvtau w0, s1
+00110 9e620020 scvtf d0, x1
+00114 1e220020 scvtf s0, w1
+00118 9e230020 ucvtf s0, x1
+0011c 1e630020 ucvtf d0, w1
+00120 1ee20020 scvtf h0, w1
+00124 bd400403 ldr s3, [x0, #0x4]
+00128 fd000403 str d3, [x0, #0x8]

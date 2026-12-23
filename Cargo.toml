@@ -1,0 +1,66 @@
+# Sole unified Clean-Room Whizzler v2 Cargo workspace.
+#
+# Contains strictly original Apache-2.0 crates: the `whizzler` Cargo driver
+# (`whizzler-conductor`), content-addressed depot, and all clean-room `wz-*`
+# compiler backend crates. `v2/crates/wz-mir` remains an excluded standalone
+# nightly (`rustc_private`) crate so the main workspace builds on stable Rust.
+
+[workspace]
+members = [
+    "crates/whizzler-cargo-driver",
+    "crates/whizzler-depot",
+    "v2/crates/wz-arm64",
+    "v2/crates/wz-ir",
+    "v2/crates/wz-obj",
+    "v2/crates/wz-opt",
+    "v2/crates/wz-patcher",
+    "v2/crates/wz-regalloc",
+    "v2/crates/wz-runtime",
+    "v2/crates/wz-target",
+    "v2/crates/wz-x86_64",
+]
+exclude = [
+    "v2/crates/wz-mir",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "2.0.0"
+repository = "https://github.com/TradeScriptHQ/whizzler"
+homepage = "https://whizzle.io/whizzler"
+
+[workspace.dependencies]
+# Clean-room internal workspace crates
+whizzler-depot = { path = "crates/whizzler-depot" }
+wz-ir = { path = "v2/crates/wz-ir" }
+wz-obj = { path = "v2/crates/wz-obj" }
+wz-opt = { path = "v2/crates/wz-opt" }
+wz-patcher = { path = "v2/crates/wz-patcher" }
+wz-regalloc = { path = "v2/crates/wz-regalloc" }
+wz-runtime = { path = "v2/crates/wz-runtime" }
+wz-target = { path = "v2/crates/wz-target" }
+
+# Shared external crates (zero LLVM dependencies)
+blake3 = "1.8"
+libc = "0.2"
+lz4_flex = { version = "0.14", default-features = false, features = ["checked-decode", "safe-decode", "safe-encode", "std"] }
+memchr = "2"
+object = { version = "0.37", default-features = false, features = ["coff", "elf", "macho", "read", "std", "write"] }
+rustc-hash = "2.1"
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+[profile.dev]
+opt-level = 1
+rpath = true
+
+[profile.release]
+codegen-units = 16
+incremental = false
+lto = "thin"
+rpath = true
+strip = "symbols"

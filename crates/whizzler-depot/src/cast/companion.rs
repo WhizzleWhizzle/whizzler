@@ -1,0 +1,3229 @@
+//! Companion bundle for `cast`: persists and restores hot-edit state (`.whizzler-delta/`),
+//! splice snapshots/prepared bases (`.wz-splice/`), and `*.trim-paths.json` sidecars
+//! alongside each cast record.
+//!
+//! Large binary blobs (`image.snap`, `image.prepared`, `*.symidx`, `.whizzler-base-rlib`,
+//! `.whizzler-base-rmeta`, `.whizzler-abi`, and any referenced `deps/` rlib/exe not already
+//! in `CastRecord::artifacts`) are stored content-addressed under `cast-companions/blobs/`
+//! using APFS CoW clones (`reflink_or_fail` / `duplicate_into`) for zero extra disk usage.
+//! Text/JSON metadata files are templated with distinct `@@wz:shelf@@`, `@@wz:target@@`,
+//! `@@wz:tree@@`, and `@@wz:checkout@@` placeholders (at path boundaries, and via JSON
+//! value traversal for JSON files) so they restore portably into any worktree path with
+//! verified source stamps and recomputed `.wz-splice/<tag>` hashes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{json, Value};
+use wz_runtime::conductor::driver_contract::fnv1a64;
+use wz_runtime::conductor::sha256::{hex_of, Sha256};
+
+use super::codec::{leaf_is_safe, BUILD_DIR, DEPS_DIR, EXAMPLES_DIR, OUT_DIR};
+use super::{CaptureScene, CastPlan, NeedleScan, OBJECT_EXEC_MODE, OBJECT_FILE_MODE, RESTORED_EXEC_MODE, RESTORED_FILE_MODE};
+use crate::cow::{clone_dir_or_fail, clones_switched_off, duplicate_into, reflink_or_fail};
+use crate::fsguard::{chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped, set_mtime_unfollowed};
+use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
+use crate::layout::{Depot, AREA_CAST_COMPANIONS};
+
+const COMPANION_BLOBS_SUBDIR: &str = "blobs";
+const COMPANION_TREES_SUBDIR: &str = "trees";
+const BUILD_FINGERPRINTS_SUBDIR: &str = "build-fingerprints";
+const BUILD_CUSTOM_SUBDIR: &str = "build-custom";
+const BUILD_SCRIPTS_SUBDIR: &str = "build-scripts";
+const FINGERPRINT_TREE_CAP_BYTES: u64 = 128 << 20;
+const CUSTOM_BUILD_OUT_CAP_BYTES: u64 = 16 << 20;
+const BUILD_SCRIPTS_CAP_BYTES: u64 = 64 << 20;
+const INCREMENTAL_TREE_CAP_BYTES: u64 = 64 << 20;
+const DELTA_ABI_SIDECAR_FILENAME: &str = ".wz-delta-abi.json";
+const DELTA_ABI_SCHEMA_VERSION: u32 = 4;
+
+pub(crate) struct CompanionRestore {
+    #[allow(dead_code)]
+    pub(crate) restored: usize,
+    pub(crate) hot_state_restored: bool,
+}
+const COMPANION_FORMAT: u64 = 2;
+const COMPANION_LIMIT_BYTES: u64 = 64 << 20;
+const DELTA_DIR: &str = ".whizzler-delta";
+const SPLICE_DIR: &str = ".wz-splice";
+const PLACEHOLDER_SHELF: &str = "@@wz:shelf@@";
+const PLACEHOLDER_TARGET: &str = "@@wz:target@@";
+const PLACEHOLDER_TREE: &str = "@@wz:tree@@";
+const PLACEHOLDER_CHECKOUT: &str = "@@wz:checkout@@";
+const HOT_STATE_WAIT: Duration = Duration::from_millis(400);
+const HOT_STATE_POLL: Duration = Duration::from_millis(10);
+/// Maximum inline text file size packed directly into the bundle JSON (2 MiB).
+const INLINE_FILE_CAP: u64 = 2 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompanionBlob {
+    rel: String,
+    key: HexKey,
+    size: u64,
+    executable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompanionText {
+    rel: String,
+    kind: String,
+    body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpliceEntry {
+    output_rel: String,
+    old_tag: String,
+    links_templated: String,
+    blobs: Vec<CompanionBlob>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompanionBundle {
+    splices: Vec<SpliceEntry>,
+    blobs: Vec<CompanionBlob>,
+    texts: Vec<CompanionText>,
+}
+
+impl CompanionBundle {
+    fn is_empty(&self) -> bool {
+        self.splices.is_empty() && self.blobs.is_empty() && self.texts.is_empty()
+    }
+
+    fn encode(&self) -> String {
+        let blob_json = |b: &CompanionBlob| {
+            json!({
+                "rel": b.rel,
+                "key": b.key.as_str(),
+                "size": b.size,
+                "exec": b.executable,
+            })
+        };
+        let splices: Vec<Value> = self
+            .splices
+            .iter()
+            .map(|s| {
+                json!({
+                    "output_rel": s.output_rel,
+                    "old_tag": s.old_tag,
+                    "links": s.links_templated,
+                    "blobs": s.blobs.iter().map(blob_json).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let blobs: Vec<Value> = self.blobs.iter().map(blob_json).collect();
+        let texts: Vec<Value> = self
+            .texts
+            .iter()
+            .map(|t| json!({"rel": t.rel, "kind": t.kind, "body": t.body}))
+            .collect();
+        json!({
+            "wz_cast_companion": COMPANION_FORMAT,
+            "splices": splices,
+            "blobs": blobs,
+            "texts": texts,
+        })
+        .to_string()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() as u64 > COMPANION_LIMIT_BYTES {
+            return None;
+        }
+        let doc: Value = serde_json::from_slice(bytes).ok()?;
+        if doc.get("wz_cast_companion")?.as_u64()? != COMPANION_FORMAT {
+            return None;
+        }
+        let parse_blob = |v: &Value| -> Option<CompanionBlob> {
+            Some(CompanionBlob {
+                rel: v.get("rel")?.as_str()?.to_string(),
+                key: HexKey::parse(v.get("key")?.as_str()?)?,
+                size: v.get("size")?.as_u64()?,
+                executable: v.get("exec")?.as_bool()?,
+            })
+        };
+        let mut splices = Vec::new();
+        for item in doc.get("splices")?.as_array()? {
+            let mut sblobs = Vec::new();
+            for b in item.get("blobs")?.as_array()? {
+                sblobs.push(parse_blob(b)?);
+            }
+            splices.push(SpliceEntry {
+                output_rel: item.get("output_rel")?.as_str()?.to_string(),
+                old_tag: item.get("old_tag")?.as_str()?.to_string(),
+                links_templated: item.get("links")?.as_str()?.to_string(),
+                blobs: sblobs,
+            });
+        }
+        let mut blobs = Vec::new();
+        for b in doc.get("blobs")?.as_array()? {
+            blobs.push(parse_blob(b)?);
+        }
+        let mut texts = Vec::new();
+        for t in doc.get("texts")?.as_array()? {
+            texts.push(CompanionText {
+                rel: t.get("rel")?.as_str()?.to_string(),
+                kind: t.get("kind")?.as_str()?.to_string(),
+                body: t.get("body")?.as_str()?.to_string(),
+            });
+        }
+        Some(CompanionBundle { splices, blobs, texts })
+    }
+
+    fn blob_keys(&self) -> Vec<HexKey> {
+        let mut out = Vec::with_capacity(self.blobs.len() + self.splices.len() * 4);
+        for b in &self.blobs {
+            out.push(b.key);
+        }
+        for s in &self.splices {
+            for b in &s.blobs {
+                out.push(b.key);
+            }
+        }
+        out
+    }
+}
+
+/// Returns all companion blob keys referenced by a companion manifest (used by upkeep
+/// `audit` and `trim`). Returns `None` if the manifest does not decode.
+pub(crate) fn companion_blob_refs(bytes: &[u8]) -> Option<Vec<HexKey>> {
+    Some(CompanionBundle::decode(bytes)?.blob_keys())
+}
+
+/// Validates a companion relative path: non-empty, forward-slash separated, no `..`, no
+/// leading `/`, no `\`, no `:`, no NUL.
+fn companion_rel_is_safe(rel: &str) -> bool {
+    if rel.is_empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains(['\\', ':', '\0']) {
+        return false;
+    }
+    rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Joins a `/`-separated relative path onto `base` using native path separators.
+fn join_rel_native(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        out.push(seg);
+    }
+    out
+}
+
+/// Ordered longest-first `(from, placeholder)` pairs for path templating, keeping
+/// `tree_top` (`@@wz:tree@@`) distinct from `checkout_top` (`@@wz:checkout@@`).
+fn template_rules(scene: &CaptureScene) -> Vec<(String, &'static str)> {
+    let mut pairs: Vec<(String, &'static str)> = Vec::new();
+    let mut push_path = |path: &Path, placeholder: &'static str| {
+        for p in [Some(path.to_path_buf()), std::fs::canonicalize(path).ok()].into_iter().flatten() {
+            if let Some(s) = p.to_str() {
+                let trimmed = s.trim_end_matches(['/', '\\']);
+                if !trimmed.is_empty() && !pairs.iter().any(|(existing, _)| existing == trimmed) {
+                    pairs.push((trimmed.to_string(), placeholder));
+                }
+            }
+        }
+    };
+    push_path(&scene.shelf, PLACEHOLDER_SHELF);
+    push_path(&scene.yard, PLACEHOLDER_TARGET);
+    push_path(&scene.tree_top, PLACEHOLDER_TREE);
+    push_path(&scene.checkout_top, PLACEHOLDER_CHECKOUT);
+    // Longest prefix first so shelf > target > tree_top > checkout_top.
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    pairs
+}
+
+fn is_path_boundary_after(ch: Option<char>) -> bool {
+    matches!(
+        ch,
+        None | Some('/' | '\\' | '"' | '\'' | '\t' | '\n' | '\r' | ' ' | ':' | ',' | ']' | '}' | '=')
+    )
+}
+
+fn is_path_boundary_before(ch: Option<char>) -> bool {
+    matches!(
+        ch,
+        None | Some('=' | '"' | '\'' | '\t' | '\n' | '\r' | ' ' | ':' | ',' | '[' | '{')
+    )
+}
+
+/// Replaces `from` with `to` only when `from` sits at valid path boundaries so `/tmp/app`
+/// never matches inside `/tmp/app-2`.
+fn replace_at_path_boundary(text: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || !text.contains(from) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_idx) = text[cursor..].find(from) {
+        let start = cursor + rel_idx;
+        let end = start + from.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if is_path_boundary_before(before) && is_path_boundary_after(after) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(to);
+            cursor = end;
+        } else {
+            // Advance past one character of the non-matching occurrence.
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&text[cursor..start + step]);
+            cursor = start + step;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn template_text(text: &str, rules: &[(String, &'static str)]) -> String {
+    let mut out = text.to_string();
+    for (from, to) in rules {
+        if out.contains(from.as_str()) {
+            out = replace_at_path_boundary(&out, from, to);
+        }
+    }
+    out
+}
+
+fn expand_text(text: &str, plan: &CastPlan) -> String {
+    let shelf = plan.shelf.to_string_lossy();
+    let yard = plan.yard.to_string_lossy();
+    let tree = plan.tree_top.to_string_lossy();
+    let checkout = plan.checkout_top.to_string_lossy();
+    let s = replace_at_path_boundary(text, PLACEHOLDER_SHELF, shelf.trim_end_matches(['/', '\\']));
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TARGET, yard.trim_end_matches(['/', '\\']));
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TREE, tree.trim_end_matches(['/', '\\']));
+    replace_at_path_boundary(&s, PLACEHOLDER_CHECKOUT, checkout.trim_end_matches(['/', '\\']))
+}
+
+fn canonical_or_same(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn expand_text_canonical(text: &str, plan: &CastPlan) -> String {
+    let shelf_p = canonical_or_same(&plan.shelf);
+    let yard_p = canonical_or_same(&plan.yard);
+    let tree_p = canonical_or_same(&plan.tree_top);
+    let checkout_p = canonical_or_same(&plan.checkout_top);
+    let shelf = shelf_p.to_string_lossy();
+    let yard = yard_p.to_string_lossy();
+    let tree = tree_p.to_string_lossy();
+    let checkout = checkout_p.to_string_lossy();
+    let s = replace_at_path_boundary(text, PLACEHOLDER_SHELF, shelf.trim_end_matches(['/', '\\']));
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TARGET, yard.trim_end_matches(['/', '\\']));
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TREE, tree.trim_end_matches(['/', '\\']));
+    replace_at_path_boundary(&s, PLACEHOLDER_CHECKOUT, checkout.trim_end_matches(['/', '\\']))
+}
+
+/// Recursively transforms all string values and object keys in a parsed JSON value,
+/// guaranteeing proper JSON escaping of `\` and `"` on every platform.
+fn rewrite_json_strings(val: &mut Value, f: &dyn Fn(&str) -> String) {
+    match val {
+        Value::String(s) => {
+            *s = f(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                rewrite_json_strings(item, f);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let new_k = f(&k);
+                rewrite_json_strings(&mut v, f);
+                map.insert(new_k, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn template_json_text(raw: &str, rules: &[(String, &'static str)]) -> String {
+    if let Ok(mut doc) = serde_json::from_str::<Value>(raw) {
+        rewrite_json_strings(&mut doc, &|s| template_text(s, rules));
+        return doc.to_string();
+    }
+    template_text(raw, rules)
+}
+
+fn rewrite_json_strings_checked(val: &mut Value, f: &dyn Fn(&str) -> String) -> bool {
+    match val {
+        Value::String(s) => {
+            *s = f(s);
+            true
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if !rewrite_json_strings_checked(item, f) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let new_k = f(&k);
+                if !rewrite_json_strings_checked(&mut v, f) {
+                    return false;
+                }
+                if let Some(prev) = map.insert(new_k, v)
+                    && &prev != map.get(&f(&k)).unwrap()
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn template_json_text_checked(raw: &str, rules: &[(String, &'static str)]) -> Option<String> {
+    let mut doc = serde_json::from_str::<Value>(raw).ok()?;
+    if !rewrite_json_strings_checked(&mut doc, &|s| template_text(s, rules)) {
+        return None;
+    }
+    Some(doc.to_string())
+}
+
+fn expand_json_value(raw: &str, plan: &CastPlan) -> Option<Value> {
+    let mut doc: Value = serde_json::from_str(raw).ok()?;
+    rewrite_json_strings(&mut doc, &|s| expand_text(s, plan));
+    Some(doc)
+}
+
+fn expand_json_value_canonical_checked(raw: &str, plan: &CastPlan) -> Option<Value> {
+    let mut doc: Value = serde_json::from_str(raw).ok()?;
+    if !rewrite_json_strings_checked(&mut doc, &|s| expand_text_canonical(s, plan)) {
+        return None;
+    }
+    Some(doc)
+}
+
+/// Same format as `whizzler_conductor::pool::berth::inode_stamp`.
+fn inode_stamp(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return "missing".to_string();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{} {} {} {}.{} {}.{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        format!("{} {mtime}", meta.len())
+    }
+}
+
+/// Same format as `wz_patcher::arm64_macho::file_source_stamp` for `image.prepared.src`.
+fn prepared_src_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), mtime_nanos))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!("{}:{}", meta.len(), mtime_nanos))
+    }
+}
+
+fn stat_source_fields(path: &Path) -> Option<(u64, u128, u64, u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mod_ns = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let (dev, ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u128::try_from(meta.ctime()).unwrap_or(0);
+        let nsecs = u128::try_from(meta.ctime_nsec()).unwrap_or(0);
+        (meta.dev(), meta.ino(), secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+    Some((len, mod_ns, dev, ino, ctime_ns))
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = open_unfollowed(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(HexKey::from_digest(&hasher.finish()).as_str().to_string())
+}
+
+/// Verifies whether an on-disk file is safe to refresh onto a recorded `SourceStamp`:
+/// requires `on_disk.len == recorded_len`, AND when `recorded_hash` is present, requires
+/// `sha256(on_disk) == recorded_hash`. When `recorded_hash` is absent (legacy stamp),
+/// requires the path to lie inside the verified-clean `checkout_top`.
+fn can_refresh_source_stamp(
+    path: &Path,
+    recorded_len: u64,
+    recorded_hash: Option<&str>,
+    on_disk_len: u64,
+    checkout_top: &Path,
+) -> bool {
+    if on_disk_len != recorded_len {
+        return false;
+    }
+    match recorded_hash {
+        Some(expected_hex) => sha256_file_hex(path).as_deref() == Some(expected_hex),
+        None => path.starts_with(checkout_top),
+    }
+}
+
+/// Recomputes the FNV-1a 64-bit sealing trailer of a `whizzler-inputs-v2` file after
+/// path expansion.
+fn reseal_whizzler_inputs(text: &str) -> String {
+    let Some(open) = text.strip_suffix('\n') else {
+        return text.to_string();
+    };
+    let Some((body, trailer)) = open.rfind('\n').map(|at| text.split_at(at + 1)) else {
+        return text.to_string();
+    };
+    let trailer = trailer.strip_suffix('\n').unwrap_or(trailer);
+    let fields: Vec<&str> = trailer.split('\t').collect();
+    let ["end", m_count, r_count, _old_print] = fields.as_slice() else {
+        return text.to_string();
+    };
+    let print = fnv1a64(body.as_bytes());
+    format!("{body}end\t{m_count}\t{r_count}\t{print:016x}\n")
+}
+
+/// Waits briefly (bounded at 400 ms) if a detached `__note-hotedit` worker is still
+/// finishing `hot-state.json`.
+fn wait_for_hot_state(delta_dir: &Path) {
+    let pending = delta_dir.join("hot-state.pending");
+    let state = delta_dir.join("hot-state.json");
+    if !pending.exists() || state.exists() {
+        return;
+    }
+    let deadline = Instant::now() + HOT_STATE_WAIT;
+    while pending.exists() && !state.exists() && Instant::now() < deadline {
+        std::thread::sleep(HOT_STATE_POLL);
+    }
+}
+
+fn strip_shelf_rel(path: &Path, shelf: &Path, shelf_real: &Path) -> Option<String> {
+    let rel: PathBuf = path
+        .strip_prefix(shelf)
+        .or_else(|_| path.strip_prefix(shelf_real))
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let real = std::fs::canonicalize(path).ok()?;
+            real.strip_prefix(shelf_real).ok().map(Path::to_path_buf)
+        })?;
+    let text = rel.to_str()?.replace('\\', "/");
+    companion_rel_is_safe(&text).then_some(text)
+}
+
+fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let leaf = dest.file_name().and_then(|l| l.to_str()).unwrap_or("file");
+    let temp = parent.join(format!(".{leaf}.wz~{}.{}", std::process::id(), next_seq()));
+    let written = (|| {
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(&temp, dest)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+fn ensure_safe_parent_dirs(shelf: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !companion_rel_is_safe(rel) {
+        return Err(format!("unsafe companion path: {rel}"));
+    }
+    let mut cur = shelf.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if !meta.is_dir() {
+                return Err(format!("non-directory in companion path: {}", cur.display()));
+            }
+        } else {
+            std::fs::create_dir(&cur).map_err(|e| format!("create dir {}: {e}", cur.display()))?;
+        }
+    }
+    cur.push(parts[parts.len() - 1]);
+    Ok(cur)
+}
+
+impl Depot {
+    fn companion_manifest_path(&self, cast_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_CAST_COMPANIONS)
+            .join(cast_key.shard())
+            .join(cast_key.as_str())
+    }
+
+    fn companion_blob_path(&self, blob_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_CAST_COMPANIONS)
+            .join(COMPANION_BLOBS_SUBDIR)
+            .join(blob_key.shard())
+            .join(blob_key.as_str())
+    }
+
+    fn companion_tree_dir(&self, cast_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_CAST_COMPANIONS)
+            .join(COMPANION_TREES_SUBDIR)
+            .join(cast_key.shard())
+            .join(cast_key.as_str())
+    }
+
+    /// Snapshots `<shelf>/.fingerprint`, Cargo 1.102+ `<shelf>/build/<pkg>/<hash>/fingerprint/`,
+    /// and `<shelf>/incremental` (if its logical size fits within `INCREMENTAL_TREE_CAP_BYTES`)
+    /// via APFS directory `clonefile(2)` under `cast-companions/trees/<shard>/<cast_key>/`.
+    /// Returns `true` if at least one tree was captured; silently skips on non-macOS,
+    /// unsupported filesystems, symlinks, incomplete output coverage, or portable casts
+    /// with embedded worktree/target paths.
+    fn record_companion_trees(
+        &self,
+        cast_key: &HexKey,
+        scene: &CaptureScene,
+        rules: &[(String, &'static str)],
+        covered_rels: &BTreeSet<String>,
+    ) -> bool {
+        if clones_switched_off() {
+            return false;
+        }
+        let is_portable = *cast_key == scene.portable;
+        let path_needles = if is_portable {
+            let mut needles = scene.needles.clone();
+            for p in [&scene.tree_top, &scene.yard] {
+                let bytes = p.as_os_str().as_encoded_bytes().to_vec();
+                if !bytes.is_empty() && !needles.contains(&bytes) {
+                    needles.push(bytes);
+                }
+            }
+            needles
+        } else {
+            Vec::new()
+        };
+
+        // 1. Legacy `<shelf>/.fingerprint` and `<shelf>/incremental` (only when shelf outputs are covered).
+        let legacy_covered = scene.test_mode || shelf_outputs_covered(&scene.shelf, covered_rels);
+        let fp_src = scene.shelf.join(".fingerprint");
+        let inc_src = scene.shelf.join("incremental");
+        let has_fp = legacy_covered
+            && std::fs::symlink_metadata(&fp_src).is_ok_and(|m| m.is_dir())
+            && dir_logical_size_capped(&fp_src, FINGERPRINT_TREE_CAP_BYTES).is_some();
+        let has_inc = legacy_covered
+            && std::fs::symlink_metadata(&inc_src).is_ok_and(|m| m.is_dir())
+            && dir_logical_size_capped(&inc_src, INCREMENTAL_TREE_CAP_BYTES).is_some();
+        let keep_fp = has_fp && (!is_portable || !tree_contains_needles(&fp_src, &path_needles));
+        // Never attach `incremental/` without `.fingerprint/` on a portable cast if `.fingerprint/` was rejected.
+        let keep_inc = has_inc
+            && (!has_fp || keep_fp)
+            && (!is_portable || !tree_contains_needles(&inc_src, &path_needles));
+
+        // 2. Cargo 1.102+ per-unit `<shelf>/build/<pkg>/<hash>/fingerprint/` and portable `custom-build` units.
+        enum CustomBuildLayout {
+            Legacy {
+                output_tmpl: String,
+                root_output_tmpl: String,
+            },
+            RunDir {
+                stdout_tmpl: String,
+                root_output_tmpl: String,
+                stderr_tmpl: Option<String>,
+            },
+        }
+        struct CustomBuildUnit {
+            pkg: String,
+            hash: String,
+            fp_dir: PathBuf,
+            out_dir: Option<PathBuf>,
+            layout: CustomBuildLayout,
+        }
+        struct BuildScriptUnit {
+            pkg: String,
+            hash: String,
+            fp_dir: PathBuf,
+            out_files: Vec<(String, PathBuf)>,
+            out_tmpls: Vec<(String, String)>,
+        }
+        let mut build_fps: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut custom_builds: Vec<CustomBuildUnit> = Vec::new();
+        let mut build_scripts: Vec<BuildScriptUnit> = Vec::new();
+        let build_root = scene.shelf.join(BUILD_DIR);
+        if std::fs::symlink_metadata(&build_root).is_ok_and(|m| m.is_dir())
+            && let Ok(pkgs) = std::fs::read_dir(&build_root)
+        {
+            let mut remaining_budget = FINGERPRINT_TREE_CAP_BYTES;
+            let mut remaining_out_budget = CUSTOM_BUILD_OUT_CAP_BYTES;
+            let mut remaining_script_budget = BUILD_SCRIPTS_CAP_BYTES;
+            for pkg in pkgs.flatten() {
+                let pkg_path = pkg.path();
+                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                if !leaf_is_safe(&pkg_name) || !std::fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(&pkg_path) else { continue };
+                for hash in hashes.flatten() {
+                    let hash_path = hash.path();
+                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                    if !leaf_is_safe(&hash_name) || !std::fs::symlink_metadata(&hash_path).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let fp_dir = hash_path.join("fingerprint");
+                    if !std::fs::symlink_metadata(&fp_dir).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let run_dir = hash_path.join("run");
+                    let output_path = hash_path.join("output");
+                    let root_output_path = hash_path.join("root-output");
+                    let is_run_custom = std::fs::symlink_metadata(&run_dir).is_ok();
+                    let is_legacy_custom = std::fs::symlink_metadata(&output_path).is_ok()
+                        || std::fs::symlink_metadata(&root_output_path).is_ok();
+                    let (fp_has_run_build_script, fp_has_build_script) =
+                        std::fs::read_dir(&fp_dir).ok().map_or((false, false), |entries| {
+                            let mut has_run = false;
+                            let mut has_bin = false;
+                            for e in entries.flatten() {
+                                if let Some(n) = e.file_name().to_str() {
+                                    if n.starts_with("run-build-script-") {
+                                        has_run = true;
+                                    } else if n.starts_with("build-script-") {
+                                        has_bin = true;
+                                    }
+                                }
+                            }
+                            (has_run, has_bin)
+                        });
+                    if is_run_custom || is_legacy_custom || fp_has_run_build_script {
+                        let read_templated = |path: &Path| -> Option<String> {
+                            let meta = std::fs::symlink_metadata(path).ok()?;
+                            if !meta.is_file() || meta.len() > INLINE_FILE_CAP {
+                                return None;
+                            }
+                            let raw = std::fs::read_to_string(path).ok()?;
+                            let tmpl = template_text(&raw, rules);
+                            if is_portable && bytes_contain_needles(tmpl.as_bytes(), &path_needles) {
+                                return None;
+                            }
+                            Some(tmpl)
+                        };
+                        let layout = if is_run_custom {
+                            if !std::fs::symlink_metadata(&run_dir).is_ok_and(|m| m.is_dir()) {
+                                continue;
+                            }
+                            let Some(stdout_tmpl) = read_templated(&run_dir.join("stdout")) else { continue };
+                            let Some(root_output_tmpl) = read_templated(&run_dir.join("root-output")) else { continue };
+                            let stderr_path = run_dir.join("stderr");
+                            let stderr_tmpl = if std::fs::symlink_metadata(&stderr_path).is_ok() {
+                                let Some(t) = read_templated(&stderr_path) else { continue };
+                                Some(t)
+                            } else {
+                                None
+                            };
+                            CustomBuildLayout::RunDir { stdout_tmpl, root_output_tmpl, stderr_tmpl }
+                        } else if is_legacy_custom {
+                            let Some(output_tmpl) = read_templated(&output_path) else { continue };
+                            let Some(root_output_tmpl) = read_templated(&root_output_path) else { continue };
+                            CustomBuildLayout::Legacy { output_tmpl, root_output_tmpl }
+                        } else {
+                            // `run-build-script-*` fingerprint without `run/` or `output`: fail closed.
+                            continue;
+                        };
+                        let Some(fp_bytes) = dir_logical_size_capped(&fp_dir, remaining_budget) else {
+                            continue;
+                        };
+                        if is_portable && tree_contains_needles(&fp_dir, &path_needles) {
+                            continue;
+                        }
+                        let out_dir_path = hash_path.join(OUT_DIR);
+                        let captured_out = match std::fs::symlink_metadata(&out_dir_path) {
+                            Ok(meta) if meta.is_dir() => {
+                                let Some(out_bytes) = dir_logical_size_capped(&out_dir_path, remaining_out_budget) else {
+                                    continue;
+                                };
+                                if is_portable && tree_contains_needles(&out_dir_path, &path_needles) {
+                                    continue;
+                                }
+                                remaining_out_budget = remaining_out_budget.saturating_sub(out_bytes);
+                                Some(out_dir_path)
+                            }
+                            Ok(_) => continue, // symlink or non-dir at `out` -> fail closed
+                            Err(_) => None,
+                        };
+                        remaining_budget = remaining_budget.saturating_sub(fp_bytes);
+                        custom_builds.push(CustomBuildUnit {
+                            pkg: pkg_name.clone(),
+                            hash: hash_name,
+                            fp_dir,
+                            out_dir: captured_out,
+                            layout,
+                        });
+                        continue;
+                    }
+                    if fp_has_build_script {
+                        let out_dir_path = hash_path.join(OUT_DIR);
+                        if !std::fs::symlink_metadata(&out_dir_path).is_ok_and(|m| m.is_dir()) {
+                            continue;
+                        }
+                        let Some(script_bytes) = dir_logical_size_capped(&out_dir_path, remaining_script_budget) else {
+                            continue;
+                        };
+                        let Some(fp_bytes) = dir_logical_size_capped(&fp_dir, remaining_budget) else {
+                            continue;
+                        };
+                        if is_portable && tree_contains_needles(&fp_dir, &path_needles) {
+                            continue;
+                        }
+                        let Ok(entries) = std::fs::read_dir(&out_dir_path) else { continue };
+                        let mut out_files: Vec<(String, PathBuf)> = Vec::new();
+                        let mut out_tmpls: Vec<(String, String)> = Vec::new();
+                        let mut unit_ok = true;
+                        for entry in entries.flatten() {
+                            let fpath = entry.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&fpath) else {
+                                unit_ok = false;
+                                break;
+                            };
+                            if !meta.is_file() {
+                                unit_ok = false;
+                                break;
+                            }
+                            let Some(leaf) = entry.file_name().to_str().map(str::to_string) else {
+                                unit_ok = false;
+                                break;
+                            };
+                            if !leaf_is_safe(&leaf) {
+                                unit_ok = false;
+                                break;
+                            }
+                            // Cargo does not need `.d` inside `out/` for freshness (it reads `fingerprint/dep-build-script-*`).
+                            if leaf.ends_with(".d") || is_trim_paths_sidecar(&leaf) {
+                                continue;
+                            }
+                            // Template tiny `#!/` launcher scripts (e.g. Whizzler's ~404-byte `build_script_build` wrapper).
+                            if meta.len() <= 8192
+                                && let Ok(raw_bytes) = std::fs::read(&fpath)
+                                && raw_bytes.starts_with(b"#!/")
+                                && let Ok(raw_text) = String::from_utf8(raw_bytes)
+                            {
+                                let tmpl = template_text(&raw_text, rules);
+                                if is_portable && bytes_contain_needles(tmpl.as_bytes(), &path_needles) {
+                                    unit_ok = false;
+                                    break;
+                                }
+                                out_tmpls.push((leaf, tmpl));
+                                continue;
+                            }
+                            if is_portable && file_contains_needles(&fpath, &path_needles) {
+                                unit_ok = false;
+                                break;
+                            }
+                            out_files.push((leaf, fpath));
+                        }
+                        if !unit_ok || (out_files.is_empty() && out_tmpls.is_empty()) {
+                            continue;
+                        }
+                        remaining_script_budget = remaining_script_budget.saturating_sub(script_bytes);
+                        remaining_budget = remaining_budget.saturating_sub(fp_bytes);
+                        build_scripts.push(BuildScriptUnit {
+                            pkg: pkg_name.clone(),
+                            hash: hash_name,
+                            fp_dir,
+                            out_files,
+                            out_tmpls,
+                        });
+                        continue;
+                    }
+                    if !scene.test_mode
+                        && !build_unit_out_covered(&hash_path.join(OUT_DIR), &pkg_name, &hash_name, covered_rels)
+                    {
+                        continue;
+                    }
+                    let Some(bytes) = dir_logical_size_capped(&fp_dir, remaining_budget) else {
+                        continue;
+                    };
+                    if is_portable && tree_contains_needles(&fp_dir, &path_needles) {
+                        continue;
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(bytes);
+                    build_fps.push((pkg_name.clone(), hash_name, fp_dir));
+                }
+            }
+        }
+
+        if !keep_fp && !keep_inc && build_fps.is_empty() && custom_builds.is_empty() && build_scripts.is_empty() {
+            return false;
+        }
+        let Ok(shard_dir) = self.ready_dir(&[AREA_CAST_COMPANIONS, COMPANION_TREES_SUBDIR, cast_key.shard()]) else {
+            return false;
+        };
+        let staging = shard_dir.join(format!(".wz~{}.{}.{}", cast_key.as_str(), std::process::id(), next_seq()));
+        if std::fs::create_dir(&staging).is_err() {
+            return false;
+        }
+        let mut cloned_any = false;
+        if keep_fp && clone_dir_or_fail(&fp_src, &staging.join("fingerprint")).is_ok() {
+            cloned_any = true;
+        }
+        if keep_inc && clone_dir_or_fail(&inc_src, &staging.join("incremental")).is_ok() {
+            cloned_any = true;
+        }
+        if !build_fps.is_empty() {
+            let bf_root = staging.join(BUILD_FINGERPRINTS_SUBDIR);
+            for (pkg, hash, fp_dir) in &build_fps {
+                let unit_parent = bf_root.join(pkg).join(hash);
+                if std::fs::create_dir_all(&unit_parent).is_ok()
+                    && clone_dir_or_fail(fp_dir, &unit_parent.join("fingerprint")).is_ok()
+                {
+                    cloned_any = true;
+                }
+            }
+        }
+        if !custom_builds.is_empty() {
+            let bc_root = staging.join(BUILD_CUSTOM_SUBDIR);
+            for cb in &custom_builds {
+                let unit_dir = bc_root.join(&cb.pkg).join(&cb.hash);
+                let ok = (|| -> std::io::Result<()> {
+                    std::fs::create_dir_all(&unit_dir)?;
+                    match &cb.layout {
+                        CustomBuildLayout::Legacy { output_tmpl, root_output_tmpl } => {
+                            write_atomic_bytes(&unit_dir.join("output.tmpl"), output_tmpl.as_bytes())?;
+                            write_atomic_bytes(&unit_dir.join("root-output.tmpl"), root_output_tmpl.as_bytes())?;
+                        }
+                        CustomBuildLayout::RunDir { stdout_tmpl, root_output_tmpl, stderr_tmpl } => {
+                            write_atomic_bytes(&unit_dir.join("run-stdout.tmpl"), stdout_tmpl.as_bytes())?;
+                            write_atomic_bytes(&unit_dir.join("run-root-output.tmpl"), root_output_tmpl.as_bytes())?;
+                            if let Some(stderr_tmpl) = stderr_tmpl {
+                                write_atomic_bytes(&unit_dir.join("run-stderr.tmpl"), stderr_tmpl.as_bytes())?;
+                            }
+                        }
+                    }
+                    if let Some(out_dir) = &cb.out_dir {
+                        clone_dir_or_fail(out_dir, &unit_dir.join(OUT_DIR))?;
+                    }
+                    clone_dir_or_fail(&cb.fp_dir, &unit_dir.join("fingerprint"))?;
+                    Ok(())
+                })();
+                if ok.is_ok() {
+                    cloned_any = true;
+                } else {
+                    let _ = erase_path(&unit_dir);
+                }
+            }
+        }
+        if !build_scripts.is_empty() {
+            let bs_root = staging.join(BUILD_SCRIPTS_SUBDIR);
+            for bs in &build_scripts {
+                let unit_dir = bs_root.join(&bs.pkg).join(&bs.hash);
+                let ok = (|| -> std::io::Result<()> {
+                    let staged_out = unit_dir.join(OUT_DIR);
+                    std::fs::create_dir_all(&staged_out)?;
+                    for (leaf, src_path) in &bs.out_files {
+                        duplicate_into(src_path, &staged_out.join(leaf))?;
+                    }
+                    if !bs.out_tmpls.is_empty() {
+                        let tmpl_dir = unit_dir.join("out-tmpl");
+                        std::fs::create_dir_all(&tmpl_dir)?;
+                        for (leaf, tmpl) in &bs.out_tmpls {
+                            write_atomic_bytes(&tmpl_dir.join(format!("{leaf}.tmpl")), tmpl.as_bytes())?;
+                        }
+                    }
+                    clone_dir_or_fail(&bs.fp_dir, &unit_dir.join("fingerprint"))?;
+                    Ok(())
+                })();
+                if ok.is_ok() {
+                    cloned_any = true;
+                } else {
+                    let _ = erase_path(&unit_dir);
+                }
+            }
+        }
+        if !cloned_any {
+            let _ = erase_path(&staging);
+            return false;
+        }
+        let dest = self.companion_tree_dir(cast_key);
+        if swap_dir_into_place(&staging, &dest).is_err() {
+            let _ = erase_path(&staging);
+            return false;
+        }
+        true
+    }
+
+    /// Restores snapshotted `.fingerprint/`, Cargo 1.102+ `build/<pkg>/<hash>/fingerprint/`,
+    /// portable `custom-build` units, and `incremental/` directories from
+    /// `cast-companions/trees/<shard>/<cast_key>/` via APFS directory `clonefile(2)`.
+    /// Refreshes every `invoked.timestamp` (and `custom-build` `output`/`root-output`)
+    /// mtime to `now` so Cargo treats all unchanged clean-HEAD crates as fresh while any
+    /// subsequent edit has `mtime > invoked.timestamp`.
+    fn restore_companion_trees(&self, cast_key: &HexKey, plan: &CastPlan) -> usize {
+        if clones_switched_off() {
+            return 0;
+        }
+        let shelf = &plan.shelf;
+        let tree_dir = self.companion_tree_dir(cast_key);
+        if !std::fs::symlink_metadata(&tree_dir).is_ok_and(|m| m.is_dir()) {
+            return 0;
+        }
+        let mut restored = 0usize;
+        let mut mtime_targets: Vec<PathBuf> = Vec::new();
+        let mut script_out_files: Vec<PathBuf> = Vec::new();
+
+        for (src_leaf, dst_leaf) in [("fingerprint", ".fingerprint"), ("incremental", "incremental")] {
+            let src = tree_dir.join(src_leaf);
+            if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let temp = shelf.join(format!(".{dst_leaf}.wz~{}.{}", std::process::id(), next_seq()));
+            if clone_dir_or_fail(&src, &temp).is_err() {
+                let _ = erase_path(&temp);
+                continue;
+            }
+            let dst = shelf.join(dst_leaf);
+            if swap_dir_into_place(&temp, &dst).is_err() {
+                let _ = erase_path(&temp);
+                continue;
+            }
+            if dst_leaf == ".fingerprint"
+                && let Ok(entries) = std::fs::read_dir(&dst)
+            {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    push_regular_files(&entry.path(), &mut mtime_targets);
+                }
+            }
+            restored += 1;
+        }
+
+        // Restore Cargo 1.102+ per-unit `build/<pkg>/<hash>/fingerprint/` directories.
+        let bf_root = tree_dir.join(BUILD_FINGERPRINTS_SUBDIR);
+        if std::fs::symlink_metadata(&bf_root).is_ok_and(|m| m.is_dir())
+            && let Ok(pkgs) = std::fs::read_dir(&bf_root)
+        {
+            for pkg in pkgs.flatten() {
+                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                if !leaf_is_safe(&pkg_name) {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
+                for hash in hashes.flatten() {
+                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                    if !leaf_is_safe(&hash_name) {
+                        continue;
+                    }
+                    let src_fp = hash.path().join("fingerprint");
+                    if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}/fingerprint");
+                    let Ok(dst_fp) = ensure_safe_parent_dirs(shelf, &rel) else { continue };
+                    let Some(unit_dir) = dst_fp.parent() else { continue };
+                    let temp = unit_dir.join(format!(".fingerprint.wz~{}.{}", std::process::id(), next_seq()));
+                    if clone_dir_or_fail(&src_fp, &temp).is_err() {
+                        let _ = erase_path(&temp);
+                        continue;
+                    }
+                    if swap_dir_into_place(&temp, &dst_fp).is_err() {
+                        let _ = erase_path(&temp);
+                        continue;
+                    }
+                    push_regular_files(&unit_dir.join(OUT_DIR), &mut script_out_files);
+                    push_regular_files(&dst_fp, &mut mtime_targets);
+                    restored += 1;
+                }
+            }
+        }
+
+        // Restore compiled `build-scripts/<pkg>/<hash>/{out, out-tmpl, fingerprint}` units.
+        let bs_root = tree_dir.join(BUILD_SCRIPTS_SUBDIR);
+        if std::fs::symlink_metadata(&bs_root).is_ok_and(|m| m.is_dir())
+            && let Ok(pkgs) = std::fs::read_dir(&bs_root)
+        {
+            for pkg in pkgs.flatten() {
+                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                if !leaf_is_safe(&pkg_name) {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
+                for hash in hashes.flatten() {
+                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                    if !leaf_is_safe(&hash_name) {
+                        continue;
+                    }
+                    let src_unit = hash.path();
+                    let src_out = src_unit.join(OUT_DIR);
+                    let src_fp = src_unit.join("fingerprint");
+                    if !std::fs::symlink_metadata(&src_out).is_ok_and(|m| m.is_dir())
+                        || !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir())
+                    {
+                        continue;
+                    }
+                    let fp_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}/fingerprint");
+                    let Ok(dst_fp) = ensure_safe_parent_dirs(shelf, &fp_rel) else { continue };
+                    let Some(dst_unit) = dst_fp.parent() else { continue };
+                    let temp_out = dst_unit.join(format!(".out.wz~{}.{}", std::process::id(), next_seq()));
+                    if clone_dir_or_fail(&src_out, &temp_out).is_err() {
+                        let _ = erase_path(&temp_out);
+                        continue;
+                    }
+                    let dst_out = dst_unit.join(OUT_DIR);
+                    if swap_dir_into_place(&temp_out, &dst_out).is_err() {
+                        let _ = erase_path(&temp_out);
+                        continue;
+                    }
+                    // Expand any templated `#!/` launcher scripts in `out-tmpl/` with executable permissions.
+                    let src_tmpl_dir = src_unit.join("out-tmpl");
+                    let mut tmpl_ok = true;
+                    if std::fs::symlink_metadata(&src_tmpl_dir).is_ok_and(|m| m.is_dir())
+                        && let Ok(entries) = std::fs::read_dir(&src_tmpl_dir)
+                    {
+                        for entry in entries.flatten() {
+                            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                                continue;
+                            }
+                            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                                tmpl_ok = false;
+                                break;
+                            };
+                            let Some(leaf) = name.strip_suffix(".tmpl") else { continue };
+                            if !leaf_is_safe(leaf) {
+                                tmpl_ok = false;
+                                break;
+                            }
+                            let Ok(tmpl) = std::fs::read_to_string(entry.path()) else {
+                                tmpl_ok = false;
+                                break;
+                            };
+                            let expanded = expand_text(&tmpl, plan);
+                            let dst_file = dst_out.join(leaf);
+                            if write_atomic_bytes(&dst_file, expanded.as_bytes()).is_err()
+                                || chmod_path(&dst_file, RESTORED_EXEC_MODE).is_err()
+                            {
+                                tmpl_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !tmpl_ok {
+                        continue;
+                    }
+                    let temp_fp = dst_unit.join(format!(".fingerprint.wz~{}.{}", std::process::id(), next_seq()));
+                    if clone_dir_or_fail(&src_fp, &temp_fp).is_err() {
+                        let _ = erase_path(&temp_fp);
+                        continue;
+                    }
+                    if swap_dir_into_place(&temp_fp, &dst_fp).is_err() {
+                        let _ = erase_path(&temp_fp);
+                        continue;
+                    }
+                    push_regular_files(&dst_out, &mut script_out_files);
+                    push_regular_files(&dst_fp, &mut mtime_targets);
+                    restored += 1;
+                }
+            }
+        }
+
+        // Restore portable `custom-build` units atomically (`out/`, `output`, `root-output`, then `fingerprint/`).
+        let bc_root = tree_dir.join(BUILD_CUSTOM_SUBDIR);
+        if std::fs::symlink_metadata(&bc_root).is_ok_and(|m| m.is_dir())
+            && let Ok(pkgs) = std::fs::read_dir(&bc_root)
+        {
+            for pkg in pkgs.flatten() {
+                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                if !leaf_is_safe(&pkg_name) {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
+                for hash in hashes.flatten() {
+                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                    if !leaf_is_safe(&hash_name) {
+                        continue;
+                    }
+                    let src_unit = hash.path();
+                    let src_fp = src_unit.join("fingerprint");
+                    if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let src_run_stdout = src_unit.join("run-stdout.tmpl");
+                    let src_run_root = src_unit.join("run-root-output.tmpl");
+                    let src_out_tmpl = src_unit.join("output.tmpl");
+                    let src_root_tmpl = src_unit.join("root-output.tmpl");
+                    let is_run_dir = std::fs::symlink_metadata(&src_run_stdout).is_ok_and(|m| m.is_file())
+                        && std::fs::symlink_metadata(&src_run_root).is_ok_and(|m| m.is_file());
+                    let is_legacy = !is_run_dir
+                        && std::fs::symlink_metadata(&src_out_tmpl).is_ok_and(|m| m.is_file())
+                        && std::fs::symlink_metadata(&src_root_tmpl).is_ok_and(|m| m.is_file());
+                    if !is_run_dir && !is_legacy {
+                        continue;
+                    }
+
+                    let fp_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}/fingerprint");
+                    let Ok(dst_fp) = ensure_safe_parent_dirs(shelf, &fp_rel) else { continue };
+                    let Some(dst_unit) = dst_fp.parent() else { continue };
+
+                    // 1. Clone `out/` if captured (before writing outputs or `fingerprint`).
+                    let src_out_dir = src_unit.join(OUT_DIR);
+                    if std::fs::symlink_metadata(&src_out_dir).is_ok_and(|m| m.is_dir()) {
+                        let temp_out = dst_unit.join(format!(".out.wz~{}.{}", std::process::id(), next_seq()));
+                        if clone_dir_or_fail(&src_out_dir, &temp_out).is_err() {
+                            let _ = erase_path(&temp_out);
+                            continue;
+                        }
+                        if swap_dir_into_place(&temp_out, &dst_unit.join(OUT_DIR)).is_err() {
+                            let _ = erase_path(&temp_out);
+                            continue;
+                        }
+                    }
+
+                    // 2. Write expanded outputs (`run/{stdout,root-output,stderr,invoked.timestamp}` or legacy `output`/`root-output`).
+                    let mut unit_mtimes: Vec<PathBuf> = Vec::new();
+                    if is_run_dir {
+                        let Ok(stdout_tmpl) = std::fs::read_to_string(&src_run_stdout) else { continue };
+                        let Ok(root_tmpl) = std::fs::read_to_string(&src_run_root) else { continue };
+                        let stdout_expanded = expand_text(&stdout_tmpl, plan);
+                        let root_expanded = expand_text(&root_tmpl, plan);
+                        let run_stdout_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}/run/stdout");
+                        let Ok(dst_stdout) = ensure_safe_parent_dirs(shelf, &run_stdout_rel) else { continue };
+                        let Some(dst_run) = dst_stdout.parent() else { continue };
+                        let dst_root_output = dst_run.join("root-output");
+                        let dst_run_ts = dst_run.join("invoked.timestamp");
+                        if write_atomic_bytes(&dst_stdout, stdout_expanded.as_bytes()).is_err()
+                            || write_atomic_bytes(&dst_root_output, root_expanded.as_bytes()).is_err()
+                            || write_atomic_bytes(&dst_run_ts, b"").is_err()
+                        {
+                            continue;
+                        }
+                        let src_run_stderr = src_unit.join("run-stderr.tmpl");
+                        if std::fs::symlink_metadata(&src_run_stderr).is_ok_and(|m| m.is_file()) {
+                            let Ok(stderr_tmpl) = std::fs::read_to_string(&src_run_stderr) else { continue };
+                            let stderr_expanded = expand_text(&stderr_tmpl, plan);
+                            if write_atomic_bytes(&dst_run.join("stderr"), stderr_expanded.as_bytes()).is_err() {
+                                continue;
+                            }
+                        }
+                        unit_mtimes.push(dst_stdout);
+                        unit_mtimes.push(dst_root_output);
+                        unit_mtimes.push(dst_run_ts);
+                    } else {
+                        let Ok(output_tmpl) = std::fs::read_to_string(&src_out_tmpl) else { continue };
+                        let Ok(root_output_tmpl) = std::fs::read_to_string(&src_root_tmpl) else { continue };
+                        let output_expanded = expand_text(&output_tmpl, plan);
+                        let root_output_expanded = expand_text(&root_output_tmpl, plan);
+                        let dst_output = dst_unit.join("output");
+                        let dst_root_output = dst_unit.join("root-output");
+                        if write_atomic_bytes(&dst_output, output_expanded.as_bytes()).is_err()
+                            || write_atomic_bytes(&dst_root_output, root_output_expanded.as_bytes()).is_err()
+                        {
+                            continue;
+                        }
+                        unit_mtimes.push(dst_output);
+                        unit_mtimes.push(dst_root_output);
+                        unit_mtimes.push(dst_unit.join("invoked.timestamp"));
+                    }
+
+                    // 3. Only after `out/` and run outputs are all in place, restore `fingerprint/`.
+                    let temp_fp = dst_unit.join(format!(".fingerprint.wz~{}.{}", std::process::id(), next_seq()));
+                    if clone_dir_or_fail(&src_fp, &temp_fp).is_err() {
+                        let _ = erase_path(&temp_fp);
+                        continue;
+                    }
+                    if swap_dir_into_place(&temp_fp, &dst_fp).is_err() {
+                        let _ = erase_path(&temp_fp);
+                        continue;
+                    }
+                    push_regular_files(&dst_unit.join(OUT_DIR), &mut script_out_files);
+                    push_regular_files(&dst_fp, &mut mtime_targets);
+                    mtime_targets.extend(unit_mtimes);
+                    restored += 1;
+                }
+            }
+        }
+
+        // Capture a single shared timestamp AFTER all artifacts & `build_script_build`
+        // binaries are on disk: stamp `build_script_build` to `stamp_now - 1s` and EVERY
+        // `invoked.timestamp` / `run/{stdout,root-output}` to the exact same `stamp_now`
+        // so `dep_mtime <= consumer_mtime` holds across the entire Cargo dependency graph.
+        let stamp_now = SystemTime::now();
+        let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
+        for path in script_out_files {
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = set_mtime_unfollowed(&path, script_time);
+            }
+        }
+        for path in mtime_targets {
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = set_mtime_unfollowed(&path, stamp_now);
+            }
+        }
+        restored
+    }
+
+    /// Stores a companion binary blob under `cast-companions/blobs/<shard>/<sha256>` using
+    /// APFS CoW clones on macOS so zero extra disk blocks are duplicated.
+    fn stage_companion_blob(&self, src: &Path, executable: bool) -> Result<(HexKey, u64), String> {
+        let staging = self.dock_path("castcomp").map_err(|e| e.to_string())?;
+        let staged = (|| -> Result<(HexKey, u64), String> {
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            let cloned = cfg!(target_os = "macos") && !clones_switched_off() && reflink_or_fail(src, &staging).is_ok();
+            let fail = |e: std::io::Error| format!("{}: {e}", src.display());
+            if cloned {
+                let mut input = open_unfollowed(&staging).map_err(fail)?;
+                loop {
+                    let n = input.read(&mut buf).map_err(fail)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    size += n as u64;
+                }
+            } else {
+                let mut input = open_unfollowed(src).map_err(fail)?;
+                let mut output = mint_owner_file(&staging).map_err(fail)?;
+                loop {
+                    let n = input.read(&mut buf).map_err(fail)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    output.write_all(&buf[..n]).map_err(fail)?;
+                    size += n as u64;
+                }
+                output.flush().map_err(fail)?;
+            }
+            chmod_path(&staging, if executable { OBJECT_EXEC_MODE } else { OBJECT_FILE_MODE }).map_err(fail)?;
+            Ok((HexKey::from_digest(&hasher.finish()), size))
+        })();
+        let (key, size) = match staged {
+            Ok(done) => done,
+            Err(why) => {
+                let _ = std::fs::remove_file(&staging);
+                return Err(why);
+            }
+        };
+        let dest = self.companion_blob_path(&key);
+        if dest.is_file() {
+            let _ = std::fs::remove_file(&staging);
+            return Ok((key, size));
+        }
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::rename(&staging, &dest) {
+            let _ = std::fs::remove_file(&staging);
+            if !dest.is_file() {
+                return Err(e.to_string());
+            }
+        }
+        Ok((key, size))
+    }
+
+    /// Captures and stores the lean companion bundle (`.whizzler-delta/`, `.wz-splice/`,
+    /// referenced `deps/` rlibs/exes not in `primary_rels`, and `*.trim-paths.json`) for
+    /// `cast_key` under `LatchKind::Cast`.
+    pub(crate) fn record_companion(
+        &self,
+        cast_key: &HexKey,
+        scene: &CaptureScene,
+        primary_rels: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let shelf_real = std::fs::canonicalize(&scene.shelf).unwrap_or_else(|_| scene.shelf.clone());
+        let rules = template_rules(scene);
+        let mut bundle = CompanionBundle {
+            splices: Vec::new(),
+            blobs: Vec::new(),
+            texts: Vec::new(),
+        };
+        let mut referenced_shelf_bins: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Capture `.wz-splice/<tag>/`
+        let splice_root = scene.shelf.join(SPLICE_DIR);
+        if std::fs::symlink_metadata(&splice_root).is_ok_and(|m| m.is_dir())
+            && let Ok(entries) = std::fs::read_dir(&splice_root)
+        {
+            for entry in entries.flatten() {
+                let tag_dir = entry.path();
+                let Some(old_tag) = entry.file_name().to_str().map(str::to_string) else { continue };
+                if !std::fs::symlink_metadata(&tag_dir).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let links_path = tag_dir.join("image.links");
+                let Ok(links_raw) = std::fs::read_to_string(&links_path) else { continue };
+                let Ok(links_doc) = serde_json::from_str::<Value>(&links_raw) else { continue };
+                let Some(output_str) = links_doc.get("output").and_then(Value::as_str) else { continue };
+                let Some(output_rel) = strip_shelf_rel(Path::new(output_str), &scene.shelf, &shelf_real) else {
+                    continue;
+                };
+                referenced_shelf_bins.insert(output_rel.clone());
+                if let Some(rlibs) = links_doc.get("rlibs").and_then(Value::as_array) {
+                    for r in rlibs {
+                        if let Some(p) = r.get("path").and_then(Value::as_str)
+                            && let Some(rel) = strip_shelf_rel(Path::new(p), &scene.shelf, &shelf_real)
+                        {
+                            referenced_shelf_bins.insert(rel);
+                        }
+                    }
+                }
+                let mut sblobs = Vec::new();
+                for leaf in ["image.snap", "image.prepared", "image.prepared.symidx", "image.snap.map"] {
+                    let p = tag_dir.join(leaf);
+                    let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let executable = if cfg!(unix) { has_exec_bit(&meta) } else { leaf == "image.snap" || leaf == "image.prepared" };
+                    let (key, size) = self.stage_companion_blob(&p, executable)?;
+                    sblobs.push(CompanionBlob { rel: leaf.to_string(), key, size, executable });
+                }
+                if !sblobs.is_empty() {
+                    bundle.splices.push(SpliceEntry {
+                        output_rel,
+                        old_tag,
+                        links_templated: template_json_text(&links_raw, &rules),
+                        blobs: sblobs,
+                    });
+                }
+            }
+        }
+        bundle.splices.sort_by(|a, b| a.output_rel.cmp(&b.output_rel));
+
+        // 2. Capture `.whizzler-delta/`
+        let delta_root = scene.shelf.join(DELTA_DIR);
+        if std::fs::symlink_metadata(&delta_root).is_ok_and(|m| m.is_dir()) {
+            wait_for_hot_state(&delta_root);
+            self.collect_delta_dir(&delta_root, &scene.shelf, &shelf_real, &rules, &mut bundle, &mut referenced_shelf_bins)?;
+        }
+
+        // 3. Stage any referenced `deps/` or `build/*/out/` artifacts not already in `CastRecord::artifacts`
+        // (essential for `cargo build` mode where `record.artifacts` only lists uplifted `<shelf>/<exe>`!).
+        for rel in referenced_shelf_bins {
+            if primary_rels.contains(&rel) || !companion_rel_is_safe(&rel) {
+                continue;
+            }
+            let abs = join_rel_native(&scene.shelf, &rel);
+            let Ok(meta) = std::fs::symlink_metadata(&abs) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let executable = if cfg!(unix) { has_exec_bit(&meta) } else { false };
+            let (key, size) = self.stage_companion_blob(&abs, executable)?;
+            bundle.blobs.push(CompanionBlob { rel, key, size, executable });
+        }
+
+        // 4. Capture `*.trim-paths.json` sidecars (lightweight, only 1-2 files per build).
+        self.collect_trim_paths_sidecars(&scene.shelf, &rules, &mut bundle);
+
+        // 5. Snapshot `.fingerprint/`, Cargo 1.102+ `build/*/*/fingerprint/`, portable `custom-build` units, and small `incremental/` via APFS directory `clonefile`.
+        let mut covered_rels = primary_rels.clone();
+        for blob in &bundle.blobs {
+            covered_rels.insert(blob.rel.clone());
+        }
+        let has_trees = self.record_companion_trees(cast_key, scene, &rules, &covered_rels);
+
+        if bundle.is_empty() && !has_trees {
+            return Ok(false);
+        }
+
+        self.ready_dir(&[AREA_CAST_COMPANIONS, cast_key.shard()]).map_err(|e| e.to_string())?;
+        let manifest_path = self.companion_manifest_path(cast_key);
+        let encoded = bundle.encode();
+        write_atomic_bytes(&manifest_path, encoded.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    fn collect_delta_dir(
+        &self,
+        delta_root: &Path,
+        shelf: &Path,
+        shelf_real: &Path,
+        rules: &[(String, &'static str)],
+        bundle: &mut CompanionBundle,
+        referenced_bins: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let mut stack = vec![(delta_root.to_path_buf(), DELTA_DIR.to_string())];
+        while let Some((dir, rel_prefix)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut items: Vec<_> = entries.flatten().collect();
+            items.sort_by_key(|e| e.file_name());
+            for entry in items {
+                let path = entry.path();
+                let Some(leaf) = entry.file_name().to_str().map(str::to_string) else { continue };
+                let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                let rel = format!("{rel_prefix}/{leaf}");
+                if meta.is_dir() {
+                    if matches!(leaf.as_str(), "recipes" | "fast-bins") {
+                        stack.push((path, rel));
+                    }
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                // Skip transient lock/pending/delta files.
+                if leaf == "hot-state.pending"
+                    || leaf == "hot-state.lock"
+                    || leaf.starts_with("hot-state.job.")
+                    || leaf.ends_with(".whizzler-delta.o")
+                    || leaf.ends_with(".whizzler-delta.roots")
+                    || leaf == "delta.o"
+                {
+                    continue;
+                }
+                let is_abi_sidecar = leaf.ends_with(".whizzler-abi") || leaf.ends_with(".whizzler-base-abi");
+                let is_blob = leaf.ends_with(".whizzler-base-rlib") || leaf.ends_with(".whizzler-base-rmeta");
+                if is_blob {
+                    let (key, size) = self.stage_companion_blob(&path, false)?;
+                    bundle.blobs.push(CompanionBlob { rel, key, size, executable: false });
+                    continue;
+                }
+                if is_abi_sidecar {
+                    // v2 writes JSON `DeltaAbiFingerprint` into `*.whizzler-abi` / `*.whizzler-base-abi`;
+                    // v1 writes opaque binary blobs. Detect JSON and route v2 through `delta-abi`.
+                    if meta.len() <= INLINE_FILE_CAP
+                        && let Ok(text) = std::fs::read_to_string(&path)
+                        && text.trim_start().starts_with('{')
+                    {
+                        if !verify_delta_abi_json(&text) {
+                            continue;
+                        }
+                        let Some(templated) = template_json_text_checked(&text, rules) else {
+                            continue;
+                        };
+                        if let Ok(doc) = serde_json::from_str::<Value>(&text)
+                            && let Some(artifacts) = doc.get("artifacts").and_then(Value::as_array)
+                        {
+                            for a in artifacts {
+                                if let Some(p) = a.get("path").and_then(Value::as_str)
+                                    && let Some(a_rel) = strip_shelf_rel(Path::new(p), shelf, shelf_real)
+                                {
+                                    referenced_bins.insert(a_rel);
+                                }
+                            }
+                        }
+                        bundle.texts.push(CompanionText { rel, kind: "delta-abi".to_string(), body: templated });
+                        continue;
+                    }
+                    let (key, size) = self.stage_companion_blob(&path, false)?;
+                    bundle.blobs.push(CompanionBlob { rel, key, size, executable: false });
+                    continue;
+                }
+                if meta.len() > INLINE_FILE_CAP {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let (kind, body) = if rel == format!("{DELTA_DIR}/hot-state.json") {
+                    ("hot-state", template_json_text(&text, rules))
+                } else if leaf == DELTA_ABI_SIDECAR_FILENAME || leaf.ends_with(DELTA_ABI_SIDECAR_FILENAME) {
+                    if !verify_delta_abi_json(&text) {
+                        continue;
+                    }
+                    let Some(templated) = template_json_text_checked(&text, rules) else {
+                        continue;
+                    };
+                    if let Ok(doc) = serde_json::from_str::<Value>(&text)
+                        && let Some(artifacts) = doc.get("artifacts").and_then(Value::as_array)
+                    {
+                        for a in artifacts {
+                            if let Some(p) = a.get("path").and_then(Value::as_str)
+                                && let Some(a_rel) = strip_shelf_rel(Path::new(p), shelf, shelf_real)
+                            {
+                                referenced_bins.insert(a_rel);
+                            }
+                        }
+                    }
+                    ("delta-abi", templated)
+                } else if rel_prefix == format!("{DELTA_DIR}/recipes") && leaf.ends_with(".recipe.json") {
+                    if let Ok(doc) = serde_json::from_str::<Value>(&text)
+                        && let Some(rlib) = doc.get("rlib").and_then(Value::as_str)
+                        && let Some(rlib_rel) = strip_shelf_rel(Path::new(rlib), shelf, shelf_real)
+                    {
+                        referenced_bins.insert(rlib_rel);
+                    }
+                    ("recipe", template_json_text(&text, rules))
+                } else if rel_prefix == format!("{DELTA_DIR}/fast-bins") && leaf.ends_with(".json") {
+                    if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                        if let Some(out) = doc.get("output").and_then(Value::as_str)
+                            && let Some(out_rel) = strip_shelf_rel(Path::new(out), shelf, shelf_real)
+                        {
+                            referenced_bins.insert(out_rel);
+                        }
+                        if let Some(rlibs) = doc.get("rlibs").and_then(Value::as_array) {
+                            for r in rlibs {
+                                if let Some(p) = r.as_str()
+                                    && let Some(r_rel) = strip_shelf_rel(Path::new(p), shelf, shelf_real)
+                                {
+                                    referenced_bins.insert(r_rel);
+                                }
+                            }
+                        }
+                    }
+                    ("fast-bin", template_json_text(&text, rules))
+                } else if leaf.ends_with(".whizzler-inputs") {
+                    ("inputs", template_text(&text, rules))
+                } else if leaf.ends_with(".json") {
+                    ("json", template_json_text(&text, rules))
+                } else {
+                    ("text", template_text(&text, rules))
+                };
+                bundle.texts.push(CompanionText { rel, kind: kind.to_string(), body });
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_trim_paths_sidecars(
+        &self,
+        shelf: &Path,
+        rules: &[(String, &'static str)],
+        bundle: &mut CompanionBundle,
+    ) {
+        let mut push_trim_paths = |path: &Path, rel: String| {
+            let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+            if !meta.is_file() || meta.len() > INLINE_FILE_CAP || !companion_rel_is_safe(&rel) {
+                return;
+            }
+            if let Ok(text) = std::fs::read_to_string(path) {
+                bundle.texts.push(CompanionText {
+                    rel,
+                    kind: "json".to_string(),
+                    body: template_json_text(&text, rules),
+                });
+            }
+        };
+
+        for (dir, prefix) in [
+            (shelf.to_path_buf(), String::new()),
+            (shelf.join(EXAMPLES_DIR), EXAMPLES_DIR.to_string()),
+            (shelf.join(DEPS_DIR), DEPS_DIR.to_string()),
+        ] {
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Some(leaf) = entry.file_name().to_str().map(str::to_string) else { continue };
+                if !is_trim_paths_sidecar(&leaf) {
+                    continue;
+                }
+                let rel = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
+                push_trim_paths(&entry.path(), rel);
+            }
+        }
+
+        let build_root = shelf.join(BUILD_DIR);
+        if std::fs::symlink_metadata(&build_root).is_ok_and(|m| m.is_dir())
+            && let Ok(pkgs) = std::fs::read_dir(&build_root)
+        {
+            for pkg in pkgs.flatten() {
+                let pkg_path = pkg.path();
+                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                if !std::fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let Ok(hashes) = std::fs::read_dir(&pkg_path) else { continue };
+                for hash in hashes.flatten() {
+                    let hash_path = hash.path();
+                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                    let out_dir = hash_path.join(OUT_DIR);
+                    if !std::fs::symlink_metadata(&out_dir).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let Ok(files) = std::fs::read_dir(&out_dir) else { continue };
+                    for file in files.flatten() {
+                        let Some(leaf) = file.file_name().to_str().map(str::to_string) else { continue };
+                        if is_trim_paths_sidecar(&leaf) {
+                            push_trim_paths(
+                                &file.path(),
+                                format!("{BUILD_DIR}/{pkg_name}/{hash_name}/{OUT_DIR}/{leaf}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restores the companion bundle (if present) for `cast_key` into `plan.shelf`.
+    /// Cleans up any partially written companion files if an error occurs mid-restore.
+    pub(crate) fn restore_companion(&self, cast_key: &HexKey, plan: &CastPlan) -> Result<CompanionRestore, String> {
+        let tree_restored = self.restore_companion_trees(cast_key, plan);
+        let manifest_path = self.companion_manifest_path(cast_key);
+        let Ok(mut file) = open_unfollowed(&manifest_path) else {
+            return Ok(CompanionRestore { restored: tree_restored, hot_state_restored: false });
+        };
+        let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).map_err(|e| e.to_string())?;
+        let Some(bundle) = CompanionBundle::decode(&bytes) else {
+            return Err("companion bundle failed to decode".to_string());
+        };
+
+        let mut written_files: Vec<PathBuf> = Vec::new();
+        let outcome = self.restore_companion_inner(&bundle, plan, &mut written_files);
+        if outcome.is_err() {
+            for path in written_files.iter().rev() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        outcome.map(|(n, hot_state_restored)| CompanionRestore {
+            restored: n + tree_restored,
+            hot_state_restored,
+        })
+    }
+
+    fn restore_companion_inner(
+        &self,
+        bundle: &CompanionBundle,
+        plan: &CastPlan,
+        written_files: &mut Vec<PathBuf>,
+    ) -> Result<(usize, bool), String> {
+        let mut restored = 0usize;
+        let mut hot_state_restored = false;
+
+        // Step 1: Always atomically overwrite/clone companion binary blobs so stale files
+        // from earlier builds are never stamped as valid.
+        for blob in &bundle.blobs {
+            let dest = ensure_safe_parent_dirs(&plan.shelf, &blob.rel)?;
+            let src = self.companion_blob_path(&blob.key);
+            if !src.is_file() {
+                return Err(format!("missing companion blob {}", blob.key));
+            }
+            let parent = dest.parent().ok_or_else(|| "missing blob parent".to_string())?;
+            let leaf = dest.file_name().and_then(|l| l.to_str()).unwrap_or("blob");
+            let temp = parent.join(format!(".{leaf}.wz~{}.{}", std::process::id(), next_seq()));
+            let placed = (|| {
+                duplicate_into(&src, &temp)?;
+                chmod_path(&temp, if blob.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                std::fs::rename(&temp, &dest)
+            })();
+            if let Err(e) = placed {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("companion blob restore failed: {} ({e})", dest.display()));
+            }
+            written_files.push(dest);
+            restored += 1;
+        }
+
+        // Step 2: Restore `.wz-splice/<new_tag>/` directories with native-separator
+        // path reconstruction and dynamically recomputed tags.
+        let mut tag_map: HashMap<String, String> = HashMap::new();
+        for splice in &bundle.splices {
+            if !companion_rel_is_safe(&splice.output_rel) {
+                continue;
+            }
+            let new_output = join_rel_native(&plan.shelf, &splice.output_rel);
+            let new_tag = hex_of(new_output.as_os_str().as_encoded_bytes())[..16].to_string();
+            tag_map.insert(splice.old_tag.clone(), new_tag.clone());
+            let splice_dir_rel = format!("{SPLICE_DIR}/{new_tag}");
+
+            let mut snap_path: Option<PathBuf> = None;
+            let mut prepared_path: Option<PathBuf> = None;
+            for blob in &splice.blobs {
+                let rel = format!("{splice_dir_rel}/{}", blob.rel);
+                let dest = ensure_safe_parent_dirs(&plan.shelf, &rel)?;
+                let src = self.companion_blob_path(&blob.key);
+                if !src.is_file() {
+                    return Err(format!("missing splice blob {}", blob.key));
+                }
+                let parent = dest.parent().ok_or_else(|| "missing splice parent".to_string())?;
+                let temp = parent.join(format!(".{}.wz~{}.{}", blob.rel, std::process::id(), next_seq()));
+                let placed = (|| {
+                    duplicate_into(&src, &temp)?;
+                    chmod_path(&temp, if blob.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                    std::fs::rename(&temp, &dest)
+                })();
+                if let Err(e) = placed {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(format!("splice blob restore failed: {} ({e})", dest.display()));
+                }
+                if blob.rel == "image.snap" {
+                    snap_path = Some(dest.clone());
+                } else if blob.rel == "image.prepared" {
+                    prepared_path = Some(dest.clone());
+                }
+                written_files.push(dest);
+                restored += 1;
+            }
+
+            if let (Some(snap), Some(_prep)) = (&snap_path, &prepared_path)
+                && let Some(stamp) = prepared_src_stamp(snap)
+            {
+                let src_stamp_dest = ensure_safe_parent_dirs(&plan.shelf, &format!("{splice_dir_rel}/image.prepared.src"))?;
+                write_atomic_bytes(&src_stamp_dest, stamp.as_bytes()).map_err(|e| e.to_string())?;
+                written_files.push(src_stamp_dest);
+                restored += 1;
+            }
+
+            let refreshed_links = refresh_image_links_json(&splice.links_templated, plan, snap_path.as_deref());
+            let links_dest = ensure_safe_parent_dirs(&plan.shelf, &format!("{splice_dir_rel}/image.links"))?;
+            write_atomic_bytes(&links_dest, refreshed_links.as_bytes()).map_err(|e| e.to_string())?;
+            written_files.push(links_dest);
+            restored += 1;
+        }
+
+        // Step 3: Restore templated text/JSON files with verified stamps & trailers.
+        // Restore `delta-abi` sidecars (`*.whizzler-abi`, `.wz-delta-abi.json`) FIRST so
+        // `refresh_recipe_json` computes `abi_stamp` against the restored files on disk.
+        let delta_dir = plan.shelf.join(DELTA_DIR);
+        let ordered_texts = bundle
+            .texts
+            .iter()
+            .filter(|t| t.kind == "delta-abi")
+            .chain(bundle.texts.iter().filter(|t| t.kind != "delta-abi"));
+        for text in ordered_texts {
+            let dest = ensure_safe_parent_dirs(&plan.shelf, &text.rel)?;
+            let rendered = match text.kind.as_str() {
+                "inputs" => reseal_whizzler_inputs(&expand_text(&text.body, plan)),
+                "fast-bin" => refresh_fast_bin_json(&text.body, plan, &tag_map),
+                "recipe" => refresh_recipe_json(&text.body, plan, &delta_dir),
+                "hot-state" => refresh_hot_state_json(&text.body, plan),
+                "delta-abi" => match refresh_delta_abi_json(&text.body, plan) {
+                    Some(rendered) => rendered,
+                    None => continue,
+                },
+                "json" => expand_json_value(&text.body, plan)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| expand_text(&text.body, plan)),
+                _ => expand_text(&text.body, plan),
+            };
+            write_atomic_bytes(&dest, rendered.as_bytes()).map_err(|e| e.to_string())?;
+            if text.kind == "hot-state" && text.rel == format!("{DELTA_DIR}/hot-state.json") {
+                hot_state_restored = true;
+            }
+            written_files.push(dest);
+            restored += 1;
+        }
+
+        Ok((restored, hot_state_restored))
+    }
+}
+
+fn refresh_image_links_json(templated: &str, plan: &CastPlan, snap_path: Option<&Path>) -> String {
+    let Some(mut doc) = expand_json_value(templated, plan) else {
+        return expand_text(templated, plan);
+    };
+    if let Some(snap) = snap_path {
+        doc["snap_stamp"] = Value::String(inode_stamp(snap));
+    }
+    if let Some(rlibs) = doc.get_mut("rlibs").and_then(Value::as_array_mut) {
+        for rlib in rlibs {
+            if let Some(path_str) = rlib.get("path").and_then(Value::as_str).map(str::to_string) {
+                let p = Path::new(&path_str);
+                if p.is_file() {
+                    rlib["stamp"] = Value::String(inode_stamp(p));
+                }
+            }
+        }
+    }
+    doc.to_string()
+}
+
+fn rewrite_splice_tags(s: &str, tag_map: &HashMap<String, String>) -> String {
+    let mut out = s.to_string();
+    for (old_tag, new_tag) in tag_map {
+        for sep in ['/', '\\'] {
+            let from = format!("{SPLICE_DIR}{sep}{old_tag}{sep}");
+            let to = format!("{SPLICE_DIR}{sep}{new_tag}{sep}");
+            if out.contains(&from) {
+                out = out.replace(&from, &to);
+            }
+        }
+    }
+    out
+}
+
+fn refresh_fast_bin_json(templated: &str, plan: &CastPlan, tag_map: &HashMap<String, String>) -> String {
+    let Some(mut doc) = expand_json_value(templated, plan) else {
+        return rewrite_splice_tags(&expand_text(templated, plan), tag_map);
+    };
+    rewrite_json_strings(&mut doc, &|s| rewrite_splice_tags(s, tag_map));
+    if let Some(out_str) = doc.get("output").and_then(Value::as_str).map(str::to_string) {
+        let out = Path::new(&out_str);
+        if out.is_file() {
+            doc["wz_stamp"] = Value::String(inode_stamp(out));
+        }
+    }
+    doc.to_string()
+}
+
+fn refresh_recipe_json(templated: &str, plan: &CastPlan, delta_dir: &Path) -> String {
+    let Some(mut doc) = expand_json_value(templated, plan) else {
+        return expand_text(templated, plan);
+    };
+    if let Some(rlib_str) = doc.get("rlib").and_then(Value::as_str).map(str::to_string) {
+        let rlib = Path::new(&rlib_str);
+        if rlib.is_file() {
+            doc["rlib_stamp"] = Value::String(inode_stamp(rlib));
+        }
+        if let Some(leaf) = rlib.file_name().and_then(|l| l.to_str()) {
+            let abi = delta_dir.join(format!("{leaf}.whizzler-abi"));
+            if abi.is_file() {
+                doc["abi_stamp"] = Value::String(inode_stamp(&abi));
+            }
+        }
+    }
+    if let Some(base_stamps) = doc.get_mut("base_stamps").and_then(Value::as_object_mut) {
+        let keys: Vec<String> = base_stamps.keys().cloned().collect();
+        for key in keys {
+            let Some(entry) = base_stamps.get_mut(&key).and_then(Value::as_object_mut) else { continue };
+            let Some(recorded_len) = entry.get("len").and_then(Value::as_u64) else { continue };
+            let recorded_hash = entry.get("content_hash").and_then(Value::as_str).map(str::to_string);
+            let path = Path::new(&key);
+            if let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_source_fields(path)
+                && can_refresh_source_stamp(path, recorded_len, recorded_hash.as_deref(), len, &plan.checkout_top)
+            {
+                entry.insert("len".to_string(), json!(len));
+                entry.insert("mod_ns".to_string(), json!(mod_ns.to_string()));
+                entry.insert("dev".to_string(), json!(dev));
+                entry.insert("ino".to_string(), json!(ino));
+                entry.insert("ctime_ns".to_string(), json!(ctime_ns.to_string()));
+            }
+        }
+    }
+    doc.to_string()
+}
+
+fn refresh_stamp_rows(rows: &mut [Value], checkout_top: &Path) {
+    for row in rows {
+        let Some(arr) = row.as_array_mut() else { continue };
+        let Some(path_str) = arr.first().and_then(Value::as_str).map(str::to_string) else { continue };
+        let Some(recorded_len) = arr.get(1).and_then(Value::as_u64) else { continue };
+        let recorded_hash = arr.get(6).and_then(Value::as_str).map(str::to_string);
+        let path = Path::new(&path_str);
+        if let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_source_fields(path)
+            && can_refresh_source_stamp(path, recorded_len, recorded_hash.as_deref(), len, checkout_top)
+        {
+            let existing_hash = arr.get(6).cloned().unwrap_or(Value::Null);
+            *arr = vec![
+                Value::String(path_str),
+                json!(len),
+                Value::String(mod_ns.to_string()),
+                json!(dev),
+                json!(ino),
+                Value::String(ctime_ns.to_string()),
+                existing_hash,
+            ];
+        }
+    }
+}
+
+fn refresh_hot_state_json(templated: &str, plan: &CastPlan) -> String {
+    let Some(mut doc) = expand_json_value(templated, plan) else {
+        return expand_text(templated, plan);
+    };
+    if let Some(sources) = doc.get_mut("sources").and_then(Value::as_array_mut) {
+        refresh_stamp_rows(sources, &plan.checkout_top);
+    }
+    if let Some(pinned) = doc.get_mut("pinned").and_then(Value::as_array_mut) {
+        refresh_stamp_rows(pinned, &plan.checkout_top);
+    }
+    doc.to_string()
+}
+
+fn compute_delta_crate_abi_hash(
+    schema_version: u32,
+    crate_name: &str,
+    target_triple: &str,
+    items: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wz-delta-abi-v1\0");
+    hasher.update(&schema_version.to_le_bytes());
+    hasher.update(&(crate_name.len() as u64).to_le_bytes());
+    hasher.update(crate_name.as_bytes());
+    hasher.update(&(target_triple.len() as u64).to_le_bytes());
+    hasher.update(target_triple.as_bytes());
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    for (k, v) in items {
+        hasher.update(&(k.len() as u64).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&(v.len() as u64).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn compute_delta_source_files_hash(
+    source_files: &BTreeMap<String, String>,
+    inline_callee_files: &BTreeSet<String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wz-delta-sources-v3\0");
+    hasher.update(&(source_files.len() as u64).to_le_bytes());
+    for (k, v) in source_files {
+        hasher.update(&(k.len() as u64).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update(&(v.len() as u64).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    hasher.update(&(inline_callee_files.len() as u64).to_le_bytes());
+    for p in inline_callee_files {
+        hasher.update(&(p.len() as u64).to_le_bytes());
+        hasher.update(p.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Verifies that a `.wz-delta-abi.json` on disk has `schema_version == DELTA_ABI_SCHEMA_VERSION`,
+/// required structural fields (`inline_dependents`, non-empty `artifacts`), and valid
+/// `crate_abi_hash` + `source_files_hash` digests before capturing it into a companion bundle.
+fn verify_delta_abi_json(raw: &str) -> bool {
+    let Ok(doc) = serde_json::from_str::<Value>(raw) else { return false };
+    let Some(obj) = doc.as_object() else { return false };
+    let Some(schema_version) = obj.get("schema_version").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) else {
+        return false;
+    };
+    if schema_version != DELTA_ABI_SCHEMA_VERSION {
+        return false;
+    }
+    let Some(crate_name) = obj.get("crate_name").and_then(Value::as_str) else { return false };
+    let Some(target_triple) = obj.get("target_triple").and_then(Value::as_str) else { return false };
+    let Some(recorded_abi_hash) = obj.get("crate_abi_hash").and_then(Value::as_str) else { return false };
+    let Some(recorded_src_hash) = obj.get("source_files_hash").and_then(Value::as_str) else { return false };
+    if obj.get("inline_dependents").and_then(Value::as_object).is_none() {
+        return false;
+    }
+    let Some(artifacts) = obj.get("artifacts").and_then(Value::as_array) else { return false };
+    if artifacts.is_empty() {
+        return false;
+    }
+    let Some(items_obj) = obj.get("items").and_then(Value::as_object) else { return false };
+    let mut items = BTreeMap::new();
+    for (k, v) in items_obj {
+        let Some(s) = v.as_str() else { return false };
+        items.insert(k.clone(), s.to_string());
+    }
+    let Some(src_obj) = obj.get("source_files").and_then(Value::as_object) else { return false };
+    let mut source_files = BTreeMap::new();
+    for (k, v) in src_obj {
+        let Some(s) = v.as_str() else { return false };
+        source_files.insert(k.clone(), s.to_string());
+    }
+    let Some(callees_arr) = obj.get("inline_callee_files").and_then(Value::as_array) else { return false };
+    let mut inline_callee_files = BTreeSet::new();
+    for entry in callees_arr {
+        let Some(s) = entry.as_str() else { return false };
+        inline_callee_files.insert(s.to_string());
+    }
+    recorded_abi_hash == compute_delta_crate_abi_hash(schema_version, crate_name, target_triple, &items)
+        && recorded_src_hash == compute_delta_source_files_hash(&source_files, &inline_callee_files)
+}
+
+/// Expands templated paths inside `.wz-delta-abi.json` using canonicalized destination
+/// worktree/target paths, sorts `source_files`, `inline_callee_files`, `items`, and
+/// `artifacts`, and recomputes `source_files_hash` and `crate_abi_hash` (keeping recorded
+/// artifact `size` and `blake3` untouched so `verify_artifacts_for_base` still verifies
+/// restored binaries cryptographically). Returns `None` (fail-closed) if `schema_version`
+/// does not match `DELTA_ABI_SCHEMA_VERSION`, key collisions occur, or required fields
+/// (`inline_dependents`, non-empty `artifacts`, UTF-8 paths) are missing or malformed.
+fn refresh_delta_abi_json(templated: &str, plan: &CastPlan) -> Option<String> {
+    let mut doc = expand_json_value_canonical_checked(templated, plan)?;
+    let obj = doc.as_object_mut()?;
+    let schema_version = u32::try_from(obj.get("schema_version")?.as_u64()?).ok()?;
+    if schema_version != DELTA_ABI_SCHEMA_VERSION {
+        return None;
+    }
+    let crate_name = obj.get("crate_name")?.as_str()?.to_string();
+    let target_triple = obj.get("target_triple")?.as_str()?.to_string();
+    obj.get("inline_dependents")?.as_object()?;
+
+    let mut items = BTreeMap::new();
+    for (k, v) in obj.get("items")?.as_object()? {
+        items.insert(k.clone(), v.as_str()?.to_string());
+    }
+    let mut source_files = BTreeMap::new();
+    for (k, v) in obj.get("source_files")?.as_object()? {
+        source_files.insert(k.clone(), v.as_str()?.to_string());
+    }
+    let mut inline_callee_files = BTreeSet::new();
+    for entry in obj.get("inline_callee_files")?.as_array()? {
+        inline_callee_files.insert(entry.as_str()?.to_string());
+    }
+
+    let artifacts_arr = obj.get_mut("artifacts")?.as_array_mut()?;
+    if artifacts_arr.is_empty() {
+        return None;
+    }
+    let mut parsed: Vec<(PathBuf, u64, String)> = Vec::with_capacity(artifacts_arr.len());
+    for a in artifacts_arr.iter() {
+        let p = PathBuf::from(a.get("path")?.as_str()?);
+        let canon = canonical_or_same(&p);
+        let size = a.get("size")?.as_u64()?;
+        let blake3 = a.get("blake3")?.as_str()?.to_string();
+        parsed.push((canon, size, blake3));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut deduped: Vec<(PathBuf, u64, String)> = Vec::with_capacity(parsed.len());
+    for entry in parsed {
+        if let Some(last) = deduped.last()
+            && last.0 == entry.0
+        {
+            if last.1 != entry.1 || last.2 != entry.2 {
+                return None;
+            }
+            continue;
+        }
+        deduped.push(entry);
+    }
+    let mut rebuilt_artifacts = Vec::with_capacity(deduped.len());
+    for (p, size, blake3) in deduped {
+        let path_str = p.to_str()?;
+        rebuilt_artifacts.push(json!({
+            "path": path_str,
+            "size": size,
+            "blake3": blake3,
+        }));
+    }
+    *artifacts_arr = rebuilt_artifacts;
+
+    let crate_abi_hash = compute_delta_crate_abi_hash(schema_version, &crate_name, &target_triple, &items);
+    let source_files_hash = compute_delta_source_files_hash(&source_files, &inline_callee_files);
+
+    let mut items_map = serde_json::Map::with_capacity(items.len());
+    for (k, v) in items {
+        items_map.insert(k, Value::String(v));
+    }
+    let mut src_map = serde_json::Map::with_capacity(source_files.len());
+    for (k, v) in source_files {
+        src_map.insert(k, Value::String(v));
+    }
+    obj.insert("items".to_string(), Value::Object(items_map));
+    obj.insert("source_files".to_string(), Value::Object(src_map));
+    obj.insert(
+        "inline_callee_files".to_string(),
+        Value::Array(inline_callee_files.into_iter().map(Value::String).collect()),
+    );
+    obj.insert("crate_abi_hash".to_string(), Value::String(crate_abi_hash));
+    obj.insert("source_files_hash".to_string(), Value::String(source_files_hash));
+    Some(doc.to_string())
+}
+
+/// Returns `true` when every entry in `<shelf>/build/<pkg>/<hash>/out/` is a regular file
+/// (excluding `.d` and `*.trim-paths.json`) covered by `covered_rels`; fails closed on
+/// subdirectories, symlinks, or unreadable entries.
+fn build_unit_out_covered(
+    out_dir: &Path,
+    pkg_name: &str,
+    hash_name: &str,
+    covered_rels: &BTreeSet<String>,
+) -> bool {
+    if !std::fs::symlink_metadata(out_dir).is_ok_and(|m| m.is_dir()) {
+        return true;
+    }
+    let Ok(files) = std::fs::read_dir(out_dir) else {
+        return false;
+    };
+    for file in files.flatten() {
+        let fpath = file.path();
+        let Ok(meta) = std::fs::symlink_metadata(&fpath) else { return false };
+        if !meta.is_file() {
+            return false;
+        }
+        let Some(leaf) = file.file_name().to_str().map(str::to_string) else {
+            return false;
+        };
+        if leaf.ends_with(".d") || is_trim_paths_sidecar(&leaf) {
+            continue;
+        }
+        if !covered_rels.contains(&format!("{BUILD_DIR}/{pkg_name}/{hash_name}/{OUT_DIR}/{leaf}")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Atomically replaces `dst` with `temp` via rename-aside + rollback so `dst` is never
+/// lost if the final rename fails.
+fn swap_dir_into_place(temp: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dst).is_err() {
+        return std::fs::rename(temp, dst);
+    }
+    let parent = dst.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
+    let leaf = dst.file_name().and_then(|l| l.to_str()).unwrap_or("dir");
+    let old_tmp = parent.join(format!(".{leaf}.old.wz~{}.{}", std::process::id(), next_seq()));
+    std::fs::rename(dst, &old_tmp)?;
+    match std::fs::rename(temp, dst) {
+        Ok(()) => {
+            let _ = erase_path(&old_tmp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&old_tmp, dst);
+            Err(e)
+        }
+    }
+}
+
+/// Returns `true` when every regular build output in `<shelf>/deps` (excluding `.d`
+/// dep-info and `.trim-paths.json`) and `<shelf>/build/<pkg>/<hash>/out/` is covered by
+/// `covered_rels` so restoring `.fingerprint/` cannot leave Cargo expecting missing files.
+fn shelf_outputs_covered(shelf: &Path, covered_rels: &BTreeSet<String>) -> bool {
+    let deps_dir = shelf.join(DEPS_DIR);
+    if std::fs::symlink_metadata(&deps_dir).is_ok_and(|m| m.is_dir())
+        && let Ok(entries) = std::fs::read_dir(&deps_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(leaf) = entry.file_name().to_str().map(str::to_string) else {
+                return false;
+            };
+            if leaf.ends_with(".d") || is_trim_paths_sidecar(&leaf) {
+                continue;
+            }
+            if !covered_rels.contains(&format!("{DEPS_DIR}/{leaf}")) {
+                return false;
+            }
+        }
+    }
+    let build_dir = shelf.join(BUILD_DIR);
+    if std::fs::symlink_metadata(&build_dir).is_ok_and(|m| m.is_dir())
+        && let Ok(pkgs) = std::fs::read_dir(&build_dir)
+    {
+        for pkg in pkgs.flatten() {
+            let pkg_path = pkg.path();
+            let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+            if !std::fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Ok(hashes) = std::fs::read_dir(&pkg_path) else { continue };
+            for hash in hashes.flatten() {
+                let hash_path = hash.path();
+                let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                let out_dir = hash_path.join(OUT_DIR);
+                if !std::fs::symlink_metadata(&out_dir).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(&out_dir) else { continue };
+                for file in files.flatten() {
+                    let fpath = file.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&fpath) else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let Some(leaf) = file.file_name().to_str().map(str::to_string) else {
+                        return false;
+                    };
+                    if leaf.ends_with(".d") || is_trim_paths_sidecar(&leaf) {
+                        continue;
+                    }
+                    if !covered_rels.contains(&format!("{BUILD_DIR}/{pkg_name}/{hash_name}/{OUT_DIR}/{leaf}")) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn push_regular_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            out.push(entry.path());
+        }
+    }
+}
+
+fn file_contains_needles(path: &Path, needles: &[Vec<u8>]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let Ok(mut file) = open_unfollowed(path) else {
+        return true;
+    };
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut scan = NeedleScan::new(needles);
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return true;
+        };
+        if n == 0 {
+            break;
+        }
+        scan.feed(&buf[..n]);
+        if scan.found {
+            return true;
+        }
+    }
+    false
+}
+
+fn bytes_contain_needles(bytes: &[u8], needles: &[Vec<u8>]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let mut scan = NeedleScan::new(needles);
+    scan.feed(bytes);
+    scan.found
+}
+
+/// Scans regular files under `dir` (without following symlinks) for any byte sequence in
+/// `needles`; returns `true` if any needle matches or a file/dir cannot be read safely.
+fn tree_contains_needles(dir: &Path, needles: &[Vec<u8>]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let Ok(mut file) = open_unfollowed(&path) else {
+                    return true;
+                };
+                let mut scan = NeedleScan::new(needles);
+                loop {
+                    let Ok(n) = file.read(&mut buf) else {
+                        return true;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    scan.feed(&buf[..n]);
+                    if scan.found {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Some(logical_bytes)` when `dir` is a plain directory tree (no symlinks) whose
+/// total regular-file byte length does not exceed `cap`; `None` otherwise.
+fn dir_logical_size_capped(dir: &Path, cap: u64) -> Option<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = std::fs::read_dir(&cur).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > cap {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Returns `true` for Cargo's `trim-paths` JSON sidecars (`*.trim-paths.json`) which
+/// embed `workspace_root` and are handled as templated companions rather than raw binary
+/// cast artifacts.
+pub(crate) fn is_trim_paths_sidecar(leaf: &str) -> bool {
+    leaf.ends_with(".trim-paths.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cast::fixture::{git, scene, FakeFacts};
+    use crate::cast::{CastRecording, CastRequest, CastTry};
+
+    #[test]
+    fn cast_companion_records_and_restores_hotedit_splice_and_trim_paths_portably() {
+        let s = scene("cast-companion-e2e");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+
+        let listing = s.fake_build(shelf, b"\x7fELF app body");
+        let deps_exe = shelf.join("deps/app-1111");
+        let deps_rlib = shelf.join("deps/libgear-2222.rlib");
+        let old_tag = hex_of(deps_exe.as_os_str().as_encoded_bytes())[..16].to_string();
+        let splice_dir = shelf.join(SPLICE_DIR).join(&old_tag);
+        let main_rs = s.repo.join("src/main.rs");
+        let main_hash = sha256_file_hex(&main_rs).unwrap();
+        let main_len = std::fs::metadata(&main_rs).unwrap().len();
+        let cargo_toml = s.repo.join("Cargo.toml");
+        let toml_hash = sha256_file_hex(&cargo_toml).unwrap();
+        let toml_len = std::fs::metadata(&cargo_toml).unwrap().len();
+
+        let inputs_body = format!("whizzler-inputs-v2\nm\t{}\n", main_rs.display());
+        let inputs_sealed = format!("{inputs_body}end\t1\t0\t{:016x}\n", fnv1a64(inputs_body.as_bytes()));
+
+        let hot_state = json!({
+            "hot_state": 2,
+            "shape": "shape-1",
+            "cwd": s.repo.to_string_lossy(),
+            "cargo_words": ["build"],
+            "sources": [[main_rs.to_string_lossy(), main_len, "100", 1, 2, "200", main_hash]],
+            "pinned": [[cargo_toml.to_string_lossy(), toml_len, "100", 1, 3, "200", toml_hash]],
+            "gears": [],
+            "open_packages": [],
+            "env_seen": []
+        })
+        .to_string();
+
+        let recipe = json!({
+            "recipe": 1,
+            "rlib": deps_rlib.to_string_lossy(),
+            "depinfo": shelf.join("deps/gear-2222.d").to_string_lossy(),
+            "cwd": s.repo.to_string_lossy(),
+            "rustc": "/tc/rustc",
+            "argv": [format!("--remap-path-prefix={}=/whizzler-workspace", s.repo.display())],
+            "envs": [],
+            "pkg_home": s.repo.to_string_lossy(),
+            "tree_top": s.repo.to_string_lossy(),
+            "setup_print": "setup",
+            "base_stamps": {
+                main_rs.to_string_lossy().into_owned(): {
+                    "len": main_len, "mod_ns": "100", "dev": 1, "ino": 2, "ctime_ns": "200", "content_hash": main_hash
+                }
+            },
+            "crate": "gear",
+            "exe": false,
+            "rlib_stamp": "stale-rlib-stamp",
+            "abi_stamp": "stale-abi-stamp",
+            "env_deps": []
+        })
+        .to_string();
+
+        let fast_bin = json!({
+            "output": deps_exe.to_string_lossy(),
+            "rlibs": [deps_rlib.to_string_lossy()],
+            "prev_bin": splice_dir.join("image.snap").to_string_lossy(),
+            "prep_bin": splice_dir.join("image.prepared").to_string_lossy(),
+            "wz_setup": "setup",
+            "wz_stamp": "stale-bin-stamp",
+            "wz_target": "app"
+        })
+        .to_string();
+
+        let image_links = json!({
+            "links": 1,
+            "output": deps_exe.to_string_lossy(),
+            "statics": "s",
+            "objects": [],
+            "rlibs": [{"path": deps_rlib.to_string_lossy(), "stamp": "stale-link-stamp"}],
+            "cold_compile": false,
+            "snap_stamp": "stale-snap-stamp"
+        })
+        .to_string();
+
+        let trim_paths = json!({
+            "version": 1,
+            "workspace_root": s.repo.to_string_lossy(),
+            "remaps": [{"from": ".", "to": s.repo.to_string_lossy()}]
+        })
+        .to_string();
+
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("deps/app-1111", b"\x7fELF app body"),
+                ("deps/libgear-2222.rlib", b"!<arch>\ngear"),
+                ("app.trim-paths.json", trim_paths.as_bytes()),
+                (".whizzler-delta/hot-state.json", hot_state.as_bytes()),
+                (".whizzler-delta/recipes/libgear-2222.rlib.recipe.json", recipe.as_bytes()),
+                (".whizzler-delta/fast-bins/app-1111.json", fast_bin.as_bytes()),
+                (".whizzler-delta/libgear-2222.rlib.whizzler-inputs", inputs_sealed.as_bytes()),
+                (".whizzler-delta/libgear-2222.rlib.whizzler-abi", b"ABI-BYTES"),
+                (".whizzler-delta/libgear-2222.rlib.whizzler-base-rlib", b"!<arch>\ngear"),
+                (&format!(".wz-splice/{old_tag}/image.snap"), b"\x7fELF snap"),
+                (&format!(".wz-splice/{old_tag}/image.prepared"), b"\x7fELF prepared"),
+                (&format!(".wz-splice/{old_tag}/image.prepared.symidx"), b"SYMIDX"),
+                (&format!(".wz-splice/{old_tag}/image.links"), image_links.as_bytes()),
+            ],
+        );
+        crate::fsguard::chmod_path(&deps_exe, 0o755).unwrap();
+
+        match s.depot.record_cast(&plan, &listing) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 1),
+            CastRecording::NotRecorded(why) => panic!("not recorded: {why}"),
+        }
+        assert!(s.depot.load_cast(&plan.portable).is_some(), "must stay portable");
+        assert!(s.depot.load_cast(&plan.bound).is_none(), "must not fall back to bound");
+
+        let wt2 = s.scratch.join("worktree-two");
+        git(&s.repo, &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()]);
+        let wt2_real = std::fs::canonicalize(&wt2).unwrap();
+        let facts2 = FakeFacts { top: wt2_real.clone(), moves: false };
+        let req2 = CastRequest {
+            cwd: &wt2_real,
+            facts: &facts2,
+            ..s.request(&s.env)
+        };
+        let plan2 = s.depot.plan_cast(&req2).expect("worktree 2 plans");
+        assert!(plan2.holds_record(), "worktree 2 hits portable cast");
+
+        // Pre-populate a stale deps/libgear-2222.rlib in worktree 2 to prove restore overwrites it!
+        let stale_rlib = plan2.shelf().join("deps/libgear-2222.rlib");
+        std::fs::create_dir_all(stale_rlib.parent().unwrap()).unwrap();
+        std::fs::write(&stale_rlib, b"STALE-OLD-RLIB").unwrap();
+
+        match s.depot.try_cast(&plan2, Instant::now(), true) {
+            CastTry::Restored { artifacts, hot_state_restored } => {
+                assert_eq!(artifacts, 1);
+                assert!(hot_state_restored);
+            }
+            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+        }
+
+        let shelf2 = plan2.shelf();
+        let deps_exe2 = shelf2.join("deps/app-1111");
+        let deps_rlib2 = shelf2.join("deps/libgear-2222.rlib");
+        assert_eq!(std::fs::read(&deps_exe2).unwrap(), b"\x7fELF app body");
+        assert_eq!(std::fs::read(&deps_rlib2).unwrap(), b"!<arch>\ngear", "stale blob must be overwritten");
+
+        let new_tag = hex_of(deps_exe2.as_os_str().as_encoded_bytes())[..16].to_string();
+        assert_ne!(old_tag, new_tag);
+        let splice2 = shelf2.join(SPLICE_DIR).join(&new_tag);
+        assert_eq!(std::fs::read(splice2.join("image.snap")).unwrap(), b"\x7fELF snap");
+        assert_eq!(std::fs::read(splice2.join("image.prepared")).unwrap(), b"\x7fELF prepared");
+        assert_eq!(std::fs::read(splice2.join("image.prepared.symidx")).unwrap(), b"SYMIDX");
+        assert_eq!(
+            std::fs::read_to_string(splice2.join("image.prepared.src")).unwrap(),
+            prepared_src_stamp(&splice2.join("image.snap")).unwrap()
+        );
+        let links2: Value = serde_json::from_str(&std::fs::read_to_string(splice2.join("image.links")).unwrap()).unwrap();
+        assert_eq!(links2["output"].as_str(), Some(deps_exe2.to_str().unwrap()));
+        assert_eq!(links2["snap_stamp"].as_str(), Some(inode_stamp(&splice2.join("image.snap")).as_str()));
+        assert_eq!(links2["rlibs"][0]["path"].as_str(), Some(deps_rlib2.to_str().unwrap()));
+        assert_eq!(links2["rlibs"][0]["stamp"].as_str(), Some(inode_stamp(&deps_rlib2).as_str()));
+
+        let fb2: Value = serde_json::from_str(
+            &std::fs::read_to_string(shelf2.join(".whizzler-delta/fast-bins/app-1111.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fb2["prev_bin"].as_str(), Some(splice2.join("image.snap").to_str().unwrap()));
+        assert_eq!(fb2["prep_bin"].as_str(), Some(splice2.join("image.prepared").to_str().unwrap()));
+        assert_eq!(fb2["wz_stamp"].as_str(), Some(inode_stamp(&deps_exe2).as_str()));
+
+        let rec2: Value = serde_json::from_str(
+            &std::fs::read_to_string(shelf2.join(".whizzler-delta/recipes/libgear-2222.rlib.recipe.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec2["rlib"].as_str(), Some(deps_rlib2.to_str().unwrap()));
+        assert_eq!(
+            rec2["argv"][0].as_str(),
+            Some(format!("--remap-path-prefix={}=/whizzler-workspace", wt2_real.display()).as_str())
+        );
+        assert_eq!(rec2["rlib_stamp"].as_str(), Some(inode_stamp(&deps_rlib2).as_str()));
+        assert_eq!(
+            rec2["abi_stamp"].as_str(),
+            Some(inode_stamp(&shelf2.join(".whizzler-delta/libgear-2222.rlib.whizzler-abi")).as_str())
+        );
+        let main2 = wt2_real.join("src/main.rs");
+        let main2_stamp = &rec2["base_stamps"][main2.to_str().unwrap()];
+        assert_eq!(main2_stamp["len"].as_u64(), Some(main_len));
+        assert_eq!(main2_stamp["content_hash"].as_str(), Some(main_hash.as_str()));
+        assert_ne!(main2_stamp["mod_ns"].as_str(), Some("100"), "verified stamp must refresh mod_ns");
+
+        let hs2: Value = serde_json::from_str(
+            &std::fs::read_to_string(shelf2.join(".whizzler-delta/hot-state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hs2["cwd"].as_str(), Some(wt2_real.to_str().unwrap()));
+        assert_eq!(hs2["sources"][0][0].as_str(), Some(main2.to_str().unwrap()));
+        assert_eq!(hs2["sources"][0][6].as_str(), Some(main_hash.as_str()));
+        assert_ne!(hs2["sources"][0][2].as_str(), Some("100"));
+
+        let inputs2 = std::fs::read_to_string(shelf2.join(".whizzler-delta/libgear-2222.rlib.whizzler-inputs")).unwrap();
+        assert!(inputs2.contains(main2.to_str().unwrap()));
+        let expected_body2 = format!("whizzler-inputs-v2\nm\t{}\n", main2.display());
+        assert!(inputs2.ends_with(&format!("end\t1\t0\t{:016x}\n", fnv1a64(expected_body2.as_bytes()))));
+
+        let tp2: Value = serde_json::from_str(&std::fs::read_to_string(shelf2.join("app.trim-paths.json")).unwrap()).unwrap();
+        assert_eq!(tp2["workspace_root"].as_str(), Some(wt2_real.to_str().unwrap()));
+    }
+
+    #[test]
+    fn templating_separates_tree_top_from_checkout_top_and_respects_boundaries() {
+        let s = scene("cast-companion-subws");
+        let checkout = s.scratch.join("app");
+        let sub_ws = checkout.join("sub");
+        let yard = sub_ws.join("target");
+        let shelf = yard.join("debug");
+        std::fs::create_dir_all(&shelf).unwrap();
+
+        let scene_obj = CaptureScene {
+            portable: crate::hexkey::hash_of_bytes(b"p"),
+            bound: crate::hexkey::hash_of_bytes(b"b"),
+            needles: vec![],
+            checkout_top: checkout.clone(),
+            tree_top: sub_ws.clone(),
+            yard: yard.clone(),
+            shelf: shelf.clone(),
+            test_mode: false,
+            head: "a".repeat(40),
+        };
+        let rules = template_rules(&scene_obj);
+
+        // Path boundary check: `/tmp/.../app-2/file.rs` must NOT match `/tmp/.../app`!
+        let sibling = format!("{}-2/src/lib.rs", checkout.display());
+        let in_sub = format!("{}/src/lib.rs", sub_ws.display());
+        let in_root = format!("{}/README.md", checkout.display());
+        assert_eq!(template_text(&sibling, &rules), sibling, "prefix must not match sibling dir");
+        assert_eq!(template_text(&in_sub, &rules), "@@wz:tree@@/src/lib.rs");
+        assert_eq!(template_text(&in_root, &rules), "@@wz:checkout@@/README.md");
+
+        // Expand into a second checkout with its own `sub` workspace.
+        let wt2_checkout = s.scratch.join("other-checkout");
+        let wt2_sub = wt2_checkout.join("sub");
+        let wt2_yard = wt2_sub.join("target");
+        let wt2_shelf = wt2_yard.join("debug");
+        let mut plan2 = s.plan().unwrap();
+        plan2.checkout_top = wt2_checkout.clone();
+        plan2.tree_top = wt2_sub.clone();
+        plan2.yard = wt2_yard;
+        plan2.shelf = wt2_shelf;
+
+        assert_eq!(expand_text("@@wz:tree@@/src/lib.rs", &plan2), format!("{}/src/lib.rs", wt2_sub.display()));
+        assert_eq!(expand_text("@@wz:checkout@@/README.md", &plan2), format!("{}/README.md", wt2_checkout.display()));
+    }
+
+    #[test]
+    fn source_stamp_refresh_refuses_mismatched_content_hash() {
+        let s = scene("cast-companion-hash-guard");
+        let plan = s.plan().unwrap();
+        let main_rs = s.repo.join("src/main.rs");
+        let main_len = std::fs::metadata(&main_rs).unwrap().len();
+        let wrong_hash = "0".repeat(64);
+        let hs = json!({
+            "hot_state": 2,
+            "sources": [[main_rs.to_string_lossy(), main_len, "100", 1, 2, "200", wrong_hash]],
+            "pinned": []
+        })
+        .to_string();
+        let refreshed: Value = serde_json::from_str(&refresh_hot_state_json(&hs, &plan)).unwrap();
+        assert_eq!(
+            refreshed["sources"][0][2].as_str(),
+            Some("100"),
+            "must NOT overwrite stamp when on-disk content hash disagrees with recorded hash"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_companion_clones_restores_and_gcs_fingerprint_and_incremental_trees() {
+        use std::time::{Duration, SystemTime};
+        use crate::fsguard::set_mtime_unfollowed;
+        use crate::upkeep::{AuditMode, Survey, TrimPlan};
+
+        let s = scene("cast-companion-trees");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF app body");
+
+        // Create `.fingerprint/<pkg>/invoked.timestamp` with an old mtime and a small `incremental/`.
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                (".fingerprint/app-1234/invoked.timestamp", b""),
+                (".fingerprint/app-1234/bin-app.json", b"{}"),
+                ("incremental/app-1234/s-1/dep-graph.bin", b"graph-bytes"),
+            ],
+        );
+        set_mtime_unfollowed(&shelf.join(".fingerprint/app-1234/invoked.timestamp"), old_time).unwrap();
+
+        match s.depot.record_cast(&plan, &listing) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 1),
+            CastRecording::NotRecorded(why) => panic!("not recorded: {why}"),
+        }
+
+        let tree_dir = s.depot.companion_tree_dir(&plan.portable);
+        assert!(tree_dir.join("fingerprint/app-1234/bin-app.json").is_file());
+        assert!(tree_dir.join("incremental/app-1234/s-1/dep-graph.bin").is_file());
+
+        // Audit reports clean with `cast-companions/trees/` present.
+        let Survey::Found(audit) = s.depot.audit(AuditMode::ReportOnly).unwrap() else {
+            panic!("audit survey missing");
+        };
+        assert!(audit.problems.is_empty(), "audit problems: {:?}", audit.problems);
+
+        // Restore into a second worktree and verify `.fingerprint/`, `incremental/`, and refreshed timestamp.
+        let wt2 = s.scratch.join("worktree-trees");
+        git(&s.repo, &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()]);
+        let wt2_real = std::fs::canonicalize(&wt2).unwrap();
+        let facts2 = FakeFacts { top: wt2_real.clone(), moves: false };
+        let req2 = CastRequest { cwd: &wt2_real, facts: &facts2, ..s.request(&s.env) };
+        let plan2 = s.depot.plan_cast(&req2).expect("worktree 2 plans");
+        assert!(plan2.holds_record());
+
+        // Pre-populate a stale hot-state.json in worktree 2; since this cast has no
+        // hot-state.json in its companion bundle, restore must remove it and report false.
+        let stale_hs = plan2.shelf().join(".whizzler-delta/hot-state.json");
+        std::fs::create_dir_all(stale_hs.parent().unwrap()).unwrap();
+        std::fs::write(&stale_hs, b"{\"hot_state\":2}").unwrap();
+
+        match s.depot.try_cast(&plan2, Instant::now(), true) {
+            CastTry::Restored { artifacts, hot_state_restored } => {
+                assert_eq!(artifacts, 1);
+                assert!(!hot_state_restored);
+            }
+            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+        }
+        assert!(!stale_hs.exists(), "stale hot-state.json must be removed when companion did not restore one");
+
+        let shelf2 = plan2.shelf();
+        assert_eq!(std::fs::read(shelf2.join(".fingerprint/app-1234/bin-app.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(shelf2.join("incremental/app-1234/s-1/dep-graph.bin")).unwrap(), b"graph-bytes");
+        let restored_ts = std::fs::metadata(shelf2.join(".fingerprint/app-1234/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(restored_ts > old_time + Duration::from_secs(60), "invoked.timestamp must be refreshed to now");
+
+        // Evict the cast record via `trim --all` (grace = 0) and verify orphaned tree is GC'd.
+        let trim = s
+            .depot
+            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO })
+            .unwrap();
+        assert!(matches!(trim, Survey::Found(_)));
+        assert!(!tree_dir.exists(), "orphaned cast-companions/trees entry must be GC'd by trim");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_companion_clones_restores_and_gcs_cargo_build_unit_fingerprints() {
+        use std::time::{Duration, SystemTime};
+        use crate::fsguard::set_mtime_unfollowed;
+        use crate::upkeep::{AuditMode, Survey, TrimPlan};
+
+        let s = scene("cast-companion-build-fps");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF app body");
+
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let leaked_body = format!("contains {}", s.repo.display());
+        let custom_out_dir = shelf.join("build/portable-cb/h5555/out");
+        let custom_root_output = custom_out_dir.to_string_lossy().into_owned();
+        let custom_output = format!("cargo:rustc-cfg=portable\ncargo:rerun-if-changed={}/Cargo.toml\n", s.repo.display());
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("build/app/h1111/fingerprint/invoked.timestamp", b""),
+                ("build/app/h1111/fingerprint/bin-app.json", b"{\"rustc\":1}"),
+                ("build/leaked/h2222/fingerprint/dep-lib", leaked_body.as_bytes()),
+                // Missing `root-output` -> fail-closed, skipped.
+                ("build/custom/h3333/output", b"cargo:rustc-cfg=foo\n"),
+                ("build/custom/h3333/fingerprint/run-build-script", b"{}"),
+                // Subdir in `out/` on non-custom unit -> fail-closed, skipped.
+                ("build/withsub/h4444/out/nested/gen.rs", b"pub fn x() {}"),
+                ("build/withsub/h4444/fingerprint/lib-withsub.json", b"{}"),
+                // Portable `custom-build` unit with `output`, `root-output`, clean `out/`, and `fingerprint/`.
+                ("build/portable-cb/h5555/output", custom_output.as_bytes()),
+                ("build/portable-cb/h5555/root-output", custom_root_output.as_bytes()),
+                ("build/portable-cb/h5555/out/gen.rs", b"pub const X: u32 = 42;\n"),
+                ("build/portable-cb/h5555/fingerprint/invoked.timestamp", b""),
+                ("build/portable-cb/h5555/fingerprint/run-build-script", b"{}"),
+                // Non-portable `custom-build` unit (`out/` embeds worktree path) -> rejected.
+                ("build/leaked-cb/h6666/output", b"cargo:rustc-cfg=bad\n"),
+                ("build/leaked-cb/h6666/root-output", shelf.join("build/leaked-cb/h6666/out").to_string_lossy().as_bytes()),
+                ("build/leaked-cb/h6666/out/leaked.rs", leaked_body.as_bytes()),
+                ("build/leaked-cb/h6666/fingerprint/run-build-script", b"{}"),
+                // Cargo 1.102+ `run/` layout custom-build unit (`run/{stdout,root-output,stderr,invoked.timestamp}`).
+                ("build/libc/h7777/run/stdout", custom_output.as_bytes()),
+                ("build/libc/h7777/run/root-output", shelf.join("build/libc/h7777/out").to_string_lossy().as_bytes()),
+                ("build/libc/h7777/run/stderr", b""),
+                ("build/libc/h7777/run/invoked.timestamp", b""),
+                ("build/libc/h7777/out/cfg.rs", b"pub const LIBC: u32 = 1;\n"),
+                ("build/libc/h7777/fingerprint/invoked.timestamp", b""),
+                ("build/libc/h7777/fingerprint/run-build-script-build-script-build", b"{}"),
+                // Orphan `run-build-script-*` fingerprint without `run/` or `output` -> fail closed.
+                ("build/orphan-cb/h8888/fingerprint/run-build-script-build-script-build", b"{}"),
+                // Compiled `build_script_build` unit with `#!/bin/sh` launcher + `.wz-inner` + `.d` ->
+                // launcher templated, `.wz-inner` cloned, `.d` skipped, all `out/*` stamped < `fingerprint/*`.
+                (
+                    "build/libc/hb999/out/build_script_build",
+                    format!("#!/bin/sh\nexec \"{}/build/libc/hb999/out/build_script_build.wz-inner\" \"$@\"\n", shelf.display()).as_bytes(),
+                ),
+                ("build/libc/hb999/out/build_script_build.wz-inner", b"\x7fELF build-script"),
+                ("build/libc/hb999/out/build_script_build.d", leaked_body.as_bytes()),
+                ("build/libc/hb999/fingerprint/invoked.timestamp", b""),
+                ("build/libc/hb999/fingerprint/build-script-build-script-build", b"{}"),
+                // Compiled `build_script_build` binary embedding worktree path -> rejected on portable cast.
+                ("build/leaked-bs/hb000/out/build_script_build", leaked_body.as_bytes()),
+                ("build/leaked-bs/hb000/fingerprint/build-script-build-script-build", b"{}"),
+            ],
+        );
+        crate::fsguard::chmod_path(&shelf.join("build/libc/hb999/out/build_script_build"), 0o755).unwrap();
+        crate::fsguard::chmod_path(&shelf.join("build/libc/hb999/out/build_script_build.wz-inner"), 0o755).unwrap();
+        set_mtime_unfollowed(&shelf.join("build/app/h1111/fingerprint/invoked.timestamp"), old_time).unwrap();
+        set_mtime_unfollowed(&shelf.join("build/portable-cb/h5555/fingerprint/invoked.timestamp"), old_time).unwrap();
+        set_mtime_unfollowed(&shelf.join("build/portable-cb/h5555/output"), old_time).unwrap();
+        set_mtime_unfollowed(&shelf.join("build/libc/h7777/fingerprint/invoked.timestamp"), old_time).unwrap();
+        set_mtime_unfollowed(&shelf.join("build/libc/h7777/run/invoked.timestamp"), old_time).unwrap();
+
+        match s.depot.record_cast(&plan, &listing) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 1),
+            CastRecording::NotRecorded(why) => panic!("not recorded: {why}"),
+        }
+
+        let tree_dir = s.depot.companion_tree_dir(&plan.portable);
+        assert!(tree_dir.join("build-fingerprints/app/h1111/fingerprint/bin-app.json").is_file());
+        assert!(
+            !tree_dir.join("build-fingerprints/leaked").exists(),
+            "fingerprint dir embedding worktree path must be rejected on portable cast"
+        );
+        assert!(
+            !tree_dir.join("build-fingerprints/custom").exists() && !tree_dir.join("build-custom/custom").exists(),
+            "custom-build unit missing `root-output` must fail closed"
+        );
+        assert!(
+            !tree_dir.join("build-fingerprints/withsub").exists(),
+            "unit with subdirectory in `out/` must fail closed"
+        );
+        assert!(
+            tree_dir.join("build-custom/portable-cb/h5555/fingerprint/run-build-script").is_file(),
+            "portable custom-build unit must be captured"
+        );
+        assert!(
+            !tree_dir.join("build-custom/leaked-cb").exists(),
+            "custom-build unit with worktree path inside `out/` must be rejected on portable cast"
+        );
+
+        let Survey::Found(audit) = s.depot.audit(AuditMode::ReportOnly).unwrap() else {
+            panic!("audit survey missing");
+        };
+        assert!(audit.problems.is_empty(), "audit problems: {:?}", audit.problems);
+
+        let wt2 = s.scratch.join("worktree-build-fps");
+        git(&s.repo, &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()]);
+        let wt2_real = std::fs::canonicalize(&wt2).unwrap();
+        let facts2 = FakeFacts { top: wt2_real.clone(), moves: false };
+        let req2 = CastRequest { cwd: &wt2_real, facts: &facts2, ..s.request(&s.env) };
+        let plan2 = s.depot.plan_cast(&req2).expect("worktree 2 plans");
+        assert!(plan2.holds_record());
+
+        match s.depot.try_cast(&plan2, Instant::now(), true) {
+            CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
+            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+        }
+
+        let shelf2 = plan2.shelf();
+        assert_eq!(
+            std::fs::read(shelf2.join("build/app/h1111/fingerprint/bin-app.json")).unwrap(),
+            b"{\"rustc\":1}"
+        );
+        assert!(!shelf2.join("build/leaked/h2222/fingerprint").exists());
+        let restored_ts = std::fs::metadata(shelf2.join("build/app/h1111/fingerprint/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(restored_ts > old_time + Duration::from_secs(60), "invoked.timestamp must be refreshed to now");
+
+        // Verify portable `custom-build` unit restored atomically with expanded paths & refreshed mtimes.
+        assert_eq!(
+            std::fs::read_to_string(shelf2.join("build/portable-cb/h5555/root-output")).unwrap(),
+            shelf2.join("build/portable-cb/h5555/out").to_string_lossy()
+        );
+        assert_eq!(
+            std::fs::read_to_string(shelf2.join("build/portable-cb/h5555/output")).unwrap(),
+            format!("cargo:rustc-cfg=portable\ncargo:rerun-if-changed={}/Cargo.toml\n", wt2_real.display())
+        );
+        assert_eq!(
+            std::fs::read(shelf2.join("build/portable-cb/h5555/out/gen.rs")).unwrap(),
+            b"pub const X: u32 = 42;\n"
+        );
+        assert!(shelf2.join("build/portable-cb/h5555/fingerprint/run-build-script").is_file());
+        let cb_ts = std::fs::metadata(shelf2.join("build/portable-cb/h5555/fingerprint/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let cb_out_ts = std::fs::metadata(shelf2.join("build/portable-cb/h5555/output"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(cb_ts > old_time + Duration::from_secs(60), "custom-build invoked.timestamp refreshed");
+        assert!(cb_out_ts > old_time + Duration::from_secs(60), "custom-build output mtime refreshed");
+        assert!(!shelf2.join("build/leaked-cb/h6666/fingerprint").exists());
+        assert!(!shelf2.join("build/orphan-cb/h8888/fingerprint").exists());
+
+        // Verify Cargo 1.102+ `run/` layout custom-build unit restored atomically.
+        assert_eq!(
+            std::fs::read_to_string(shelf2.join("build/libc/h7777/run/root-output")).unwrap(),
+            shelf2.join("build/libc/h7777/out").to_string_lossy()
+        );
+        assert_eq!(
+            std::fs::read_to_string(shelf2.join("build/libc/h7777/run/stdout")).unwrap(),
+            format!("cargo:rustc-cfg=portable\ncargo:rerun-if-changed={}/Cargo.toml\n", wt2_real.display())
+        );
+        assert_eq!(std::fs::read(shelf2.join("build/libc/h7777/run/stderr")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(shelf2.join("build/libc/h7777/out/cfg.rs")).unwrap(),
+            b"pub const LIBC: u32 = 1;\n"
+        );
+        assert!(shelf2.join("build/libc/h7777/fingerprint/run-build-script-build-script-build").is_file());
+        let libc_run_ts = std::fs::metadata(shelf2.join("build/libc/h7777/run/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let libc_fp_ts = std::fs::metadata(shelf2.join("build/libc/h7777/fingerprint/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(libc_run_ts > old_time + Duration::from_secs(60), "Cargo 1.102+ run/invoked.timestamp refreshed");
+        assert!(libc_fp_ts > old_time + Duration::from_secs(60), "Cargo 1.102+ fingerprint/invoked.timestamp refreshed");
+        // Single shared timestamp invariant across EVERY regular file in EVERY restored `fingerprint/` dir.
+        let app_fp_file_ts = std::fs::metadata(shelf2.join("build/app/h1111/fingerprint/bin-app.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let libc_fp_file_ts = std::fs::metadata(shelf2.join("build/libc/h7777/fingerprint/run-build-script-build-script-build"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(restored_ts, libc_run_ts, "all restored invoked.timestamp files must share exact same mtime");
+        assert_eq!(restored_ts, libc_fp_ts, "all restored fingerprint invoked.timestamp files must share exact same mtime");
+        assert_eq!(restored_ts, cb_ts, "custom-build and regular crates must share exact same mtime");
+        assert_eq!(restored_ts, app_fp_file_ts, "non-timestamp fingerprint files must share exact same stamp_now");
+        assert_eq!(restored_ts, libc_fp_file_ts, "custom-build fingerprint files must share exact same stamp_now");
+
+        // Verify `#!/bin/sh` `build_script_build` launcher templated to shelf2 + `.wz-inner` cloned + `.d` skipped.
+        let restored_bs = shelf2.join("build/libc/hb999/out/build_script_build");
+        let restored_inner = shelf2.join("build/libc/hb999/out/build_script_build.wz-inner");
+        assert_eq!(
+            std::fs::read_to_string(&restored_bs).unwrap(),
+            format!("#!/bin/sh\nexec \"{}/build/libc/hb999/out/build_script_build.wz-inner\" \"$@\"\n", shelf2.display())
+        );
+        assert_eq!(std::fs::read(&restored_inner).unwrap(), b"\x7fELF build-script");
+        assert!(!shelf2.join("build/libc/hb999/out/build_script_build.d").exists());
+        assert!(shelf2.join("build/libc/hb999/fingerprint/build-script-build-script-build").is_file());
+        let bs_mtime = std::fs::metadata(&restored_bs).unwrap().modified().unwrap();
+        let inner_mtime = std::fs::metadata(&restored_inner).unwrap().modified().unwrap();
+        assert!(bs_mtime < libc_run_ts, "build_script_build mtime must be strictly older than run/invoked.timestamp");
+        assert_eq!(bs_mtime, inner_mtime, "all build-scripts out/* files share exact stamp_now - 1s");
+        assert!(
+            !shelf2.join("build/leaked-bs/hb000/out/build_script_build").exists(),
+            "build_script_build embedding worktree path must be rejected on portable cast"
+        );
+
+        let trim = s
+            .depot
+            .trim(&TrimPlan { unused_for: None, shrink_to: None, everything: true, grace: Duration::ZERO })
+            .unwrap();
+        assert!(matches!(trim, Survey::Found(_)));
+        assert!(!tree_dir.exists(), "orphaned build-fingerprints tree must be GC'd by trim");
+    }
+
+    #[test]
+    fn cast_companion_rewrites_and_rehashes_delta_abi_json_portably() {
+        let s = scene("cast-companion-delta-abi");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF app body");
+
+        let repo_real = canonical_or_same(&s.repo);
+        let main1 = repo_real.join("src/main.rs").to_string_lossy().into_owned();
+        let deps_exe1 = shelf.join("deps/app-1111");
+        std::fs::create_dir_all(deps_exe1.parent().unwrap()).unwrap();
+        std::fs::write(&deps_exe1, b"\x7fELF app body").unwrap();
+        let deps_exe1_real = canonical_or_same(&deps_exe1).to_string_lossy().into_owned();
+
+        let mut items1 = BTreeMap::new();
+        items1.insert("fn::main".to_string(), "h_main".to_string());
+        items1.insert(format!("dep:{main1}"), "h_dep".to_string());
+        let mut src1 = BTreeMap::new();
+        src1.insert(main1.clone(), "src_digest_1".to_string());
+        let mut callees1 = BTreeSet::new();
+        callees1.insert(main1.clone());
+
+        let delta_abi = json!({
+            "schema_version": DELTA_ABI_SCHEMA_VERSION,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "crate_abi_hash": compute_delta_crate_abi_hash(DELTA_ABI_SCHEMA_VERSION, "app", "aarch64-apple-darwin", &items1),
+            "items": items1,
+            "body_hashes": {},
+            "inline_dependents": {},
+            "source_files": src1,
+            "inline_callee_files": callees1,
+            "source_files_hash": compute_delta_source_files_hash(&src1, &callees1),
+            "artifacts": [{
+                "path": deps_exe1_real,
+                "size": 13,
+                "blake3": "deadbeef"
+            }]
+        })
+        .to_string();
+
+        let recipe1 = json!({
+            "recipe": 1,
+            "rlib": deps_exe1.to_string_lossy(),
+            "depinfo": null,
+            "cwd": s.repo.to_string_lossy(),
+            "rustc": "/tc/rustc",
+            "argv": [],
+            "envs": [],
+            "pkg_home": s.repo.to_string_lossy(),
+            "tree_top": s.repo.to_string_lossy(),
+            "setup_print": "setup",
+            "base_stamps": {},
+            "crate": "app",
+            "exe": true,
+            "rlib_stamp": "stale",
+            "abi_stamp": "stale-abi",
+            "env_deps": []
+        })
+        .to_string();
+
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                (".whizzler-delta/.wz-delta-abi.json", delta_abi.as_bytes()),
+                (".whizzler-delta/app-1111.whizzler-abi", delta_abi.as_bytes()),
+                (".whizzler-delta/app-1111.whizzler-base-abi", delta_abi.as_bytes()),
+                (".whizzler-delta/recipes/app-1111.recipe.json", recipe1.as_bytes()),
+            ],
+        );
+
+        match s.depot.record_cast(&plan, &listing) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 1),
+            CastRecording::NotRecorded(why) => panic!("not recorded: {why}"),
+        }
+
+        let wt2 = s.scratch.join("worktree-delta-abi");
+        git(&s.repo, &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()]);
+        let wt2_real = std::fs::canonicalize(&wt2).unwrap();
+        let facts2 = FakeFacts { top: wt2_real.clone(), moves: false };
+        let req2 = CastRequest { cwd: &wt2_real, facts: &facts2, ..s.request(&s.env) };
+        let plan2 = s.depot.plan_cast(&req2).expect("worktree 2 plans");
+        assert!(plan2.holds_record());
+
+        match s.depot.try_cast(&plan2, Instant::now(), true) {
+            CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
+            CastTry::NotRestored => panic!("worktree 2 restore failed"),
+        }
+
+        let shelf2 = plan2.shelf();
+        let main2 = canonical_or_same(&wt2_real.join("src/main.rs")).to_string_lossy().into_owned();
+        let deps_exe2_real = canonical_or_same(&shelf2.join("deps/app-1111")).to_string_lossy().into_owned();
+
+        let abi2_raw = std::fs::read_to_string(shelf2.join(".whizzler-delta/.wz-delta-abi.json"))
+            .expect("restored .wz-delta-abi.json");
+        let abi2: Value = serde_json::from_str(&abi2_raw).unwrap();
+
+        let mut expected_items = BTreeMap::new();
+        expected_items.insert("fn::main".to_string(), "h_main".to_string());
+        expected_items.insert(format!("dep:{main2}"), "h_dep".to_string());
+        let mut expected_src = BTreeMap::new();
+        expected_src.insert(main2.clone(), "src_digest_1".to_string());
+        let mut expected_callees = BTreeSet::new();
+        expected_callees.insert(main2.clone());
+
+        assert_eq!(abi2["source_files"][&main2].as_str(), Some("src_digest_1"));
+        assert_eq!(abi2["inline_callee_files"][0].as_str(), Some(main2.as_str()));
+        assert_eq!(abi2["items"][&format!("dep:{main2}")].as_str(), Some("h_dep"));
+        assert_eq!(abi2["artifacts"][0]["path"].as_str(), Some(deps_exe2_real.as_str()));
+        assert_eq!(abi2["artifacts"][0]["size"].as_u64(), Some(13));
+        assert_eq!(abi2["artifacts"][0]["blake3"].as_str(), Some("deadbeef"));
+
+        // Independently compute expected BLAKE3 digests without calling helper under test.
+        let mut h_src = blake3::Hasher::new();
+        h_src.update(b"wz-delta-sources-v3\0");
+        h_src.update(&(expected_src.len() as u64).to_le_bytes());
+        for (k, v) in &expected_src {
+            h_src.update(&(k.len() as u64).to_le_bytes());
+            h_src.update(k.as_bytes());
+            h_src.update(&(v.len() as u64).to_le_bytes());
+            h_src.update(v.as_bytes());
+        }
+        h_src.update(&(expected_callees.len() as u64).to_le_bytes());
+        for p in &expected_callees {
+            h_src.update(&(p.len() as u64).to_le_bytes());
+            h_src.update(p.as_bytes());
+        }
+        let expected_src_hex = h_src.finalize().to_hex().to_string();
+
+        let mut h_abi = blake3::Hasher::new();
+        h_abi.update(b"wz-delta-abi-v1\0");
+        h_abi.update(&DELTA_ABI_SCHEMA_VERSION.to_le_bytes());
+        h_abi.update(&(3u64).to_le_bytes());
+        h_abi.update(b"app");
+        h_abi.update(&(20u64).to_le_bytes());
+        h_abi.update(b"aarch64-apple-darwin");
+        h_abi.update(&(expected_items.len() as u64).to_le_bytes());
+        for (k, v) in &expected_items {
+            h_abi.update(&(k.len() as u64).to_le_bytes());
+            h_abi.update(k.as_bytes());
+            h_abi.update(&(v.len() as u64).to_le_bytes());
+            h_abi.update(v.as_bytes());
+        }
+        let expected_abi_hex = h_abi.finalize().to_hex().to_string();
+
+        assert_eq!(abi2["source_files_hash"].as_str(), Some(expected_src_hex.as_str()));
+        assert_eq!(abi2["crate_abi_hash"].as_str(), Some(expected_abi_hex.as_str()));
+
+        // Verify v2 `*.whizzler-abi` and `*.whizzler-base-abi` were ALSO routed through `delta-abi`
+        // AND restored BEFORE `recipes/*.recipe.json` so `abi_stamp` matches the restored file!
+        for leaf in ["app-1111.whizzler-abi", "app-1111.whizzler-base-abi"] {
+            let sidecar_path = shelf2.join(".whizzler-delta").join(leaf);
+            let sidecar_doc: Value = serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+            assert_eq!(sidecar_doc["source_files"][&main2].as_str(), Some("src_digest_1"), "{leaf}");
+            assert_eq!(sidecar_doc["source_files_hash"].as_str(), Some(expected_src_hex.as_str()), "{leaf}");
+            assert_eq!(sidecar_doc["crate_abi_hash"].as_str(), Some(expected_abi_hex.as_str()), "{leaf}");
+        }
+        let rec2: Value = serde_json::from_str(
+            &std::fs::read_to_string(shelf2.join(".whizzler-delta/recipes/app-1111.recipe.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec2["abi_stamp"].as_str(),
+            Some(inode_stamp(&shelf2.join(".whizzler-delta/app-1111.whizzler-abi")).as_str()),
+            "recipe abi_stamp must match the restored v2 .whizzler-abi"
+        );
+
+        // Fail-closed checks: unknown schema_version, empty artifacts, missing inline_dependents,
+        // conflicting duplicate artifacts, key collision, and corrupt on-disk sidecar.
+        let future_schema = json!({
+            "schema_version": 999,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "items": {},
+            "inline_dependents": {},
+            "source_files": {},
+            "inline_callee_files": [],
+            "artifacts": [{"path": deps_exe2_real, "size": 13, "blake3": "deadbeef"}]
+        })
+        .to_string();
+        assert!(refresh_delta_abi_json(&future_schema, &plan2).is_none());
+
+        let empty_artifacts = json!({
+            "schema_version": DELTA_ABI_SCHEMA_VERSION,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "items": {},
+            "inline_dependents": {},
+            "source_files": {},
+            "inline_callee_files": [],
+            "artifacts": []
+        })
+        .to_string();
+        assert!(refresh_delta_abi_json(&empty_artifacts, &plan2).is_none());
+
+        let missing_inline = json!({
+            "schema_version": DELTA_ABI_SCHEMA_VERSION,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "items": {},
+            "source_files": {},
+            "inline_callee_files": [],
+            "artifacts": [{"path": deps_exe2_real, "size": 13, "blake3": "deadbeef"}]
+        })
+        .to_string();
+        assert!(refresh_delta_abi_json(&missing_inline, &plan2).is_none());
+
+        let conflicting_dup_artifacts = json!({
+            "schema_version": DELTA_ABI_SCHEMA_VERSION,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "items": {},
+            "inline_dependents": {},
+            "source_files": {},
+            "inline_callee_files": [],
+            "artifacts": [
+                {"path": deps_exe2_real, "size": 13, "blake3": "aaaa"},
+                {"path": deps_exe2_real, "size": 13, "blake3": "bbbb"}
+            ]
+        })
+        .to_string();
+        assert!(refresh_delta_abi_json(&conflicting_dup_artifacts, &plan2).is_none());
+
+        // Key collision: two distinct source_files keys expand to the same path with different digests.
+        let key_collision = json!({
+            "schema_version": DELTA_ABI_SCHEMA_VERSION,
+            "crate_name": "app",
+            "target_triple": "aarch64-apple-darwin",
+            "items": {},
+            "inline_dependents": {},
+            "source_files": {
+                "@@wz:tree@@/src/main.rs": "digest-a",
+                "@@wz:checkout@@/src/main.rs": "digest-b"
+            },
+            "inline_callee_files": [],
+            "artifacts": [{"path": deps_exe2_real, "size": 13, "blake3": "deadbeef"}]
+        })
+        .to_string();
+        assert!(refresh_delta_abi_json(&key_collision, &plan2).is_none());
+
+        // Corrupt on-disk sidecar (tampered source_files_hash) is rejected by pre-capture verification.
+        let mut corrupt_doc: Value = serde_json::from_str(&delta_abi).unwrap();
+        corrupt_doc["source_files_hash"] = Value::String("0".repeat(64));
+        assert!(!verify_delta_abi_json(&corrupt_doc.to_string()));
+    }
+}

@@ -1,0 +1,69 @@
+//! The binary's own internal modes (§2.1 row 5): the build-script shim and the
+//! whole-tree recorder run inside the depot; `__stage-base` stages the patchable base.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::seams::RunCode;
+use crate::voice::{Voice, lines};
+
+/// `--whizzler-build-script <real> <root> [args…]`; `args` is everything after the mode word.
+pub fn run_build_script(args: &[OsString]) -> RunCode {
+    RunCode(whizzler_depot::run_build_script_shim(args))
+}
+
+/// `__record-replay <job>`; `args` is everything after the mode word.
+pub fn record_cast_job(args: &[OsString]) -> RunCode {
+    match args {
+        [job] => RunCode(whizzler_depot::run_cast_recorder(job)),
+        _ => Voice::for_stderr().failure(&lines::record_job_missing()),
+    }
+}
+
+/// `__stage-base <prev> <prepared>` (§2.9): builds the patchable base and its symbol
+/// index next to the snapshot. Always exits 0: a failure only means the base is unused.
+pub fn stage_base(args: Vec<OsString>) -> RunCode {
+    if let [prev, prepared] = args.as_slice() {
+        stage_now(Path::new(prev), Path::new(prepared));
+    }
+    RunCode::OK
+}
+
+/// `__note-hotedit <job>`: indexes a finished build for fast edit in the background
+/// so cold builds exit immediately without paying a synchronous second `cargo` run.
+/// Always exits 0: a failure only means the next edit falls back to Cargo.
+pub fn note_hotedit(args: &[OsString]) -> RunCode {
+    if let [job] = args {
+        crate::hotedit::run_note_build_job(Path::new(job));
+    }
+    RunCode::OK
+}
+
+/// Prepares `prepared` from `prev` unless it already matches, under a per-directory lock
+/// so a background preparer and a fast edit never write the same files at once.
+pub fn stage_now(prev: &Path, prepared: &Path) {
+    let lock_path = prepared.with_extension("prepared.lock");
+    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path) else { return };
+    if lock.lock().is_err() {
+        return;
+    }
+    if wz_patcher::prepared_base_matches_source(prev, prepared) {
+        return;
+    }
+    ready_stage_copy(prev, prepared);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let _ = wz_patcher::arm64_macho::prepare_patchable_base(prev, prepared);
+}
+
+#[cfg(windows)]
+fn ready_stage_copy(prev: &Path, prepared: &Path) {
+    let mut map = prev.as_os_str().to_owned();
+    map.push(".map");
+    let _ = wz_patcher::x86_64_pe::prepare_patchable_pe_base(prev, Path::new(&map), prepared);
+}
+
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), windows)))]
+fn ready_stage_copy(_prev: &Path, _prepared: &Path) {}

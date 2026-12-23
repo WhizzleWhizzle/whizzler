@@ -1,0 +1,549 @@
+//! Plugin files: names per OS, discovery order, the `rustc_driver-<hash>` scan
+//! (ELF `DT_NEEDED`, byte scan for Mach-O / PE) and the `.rustc-version` markers (§3.4).
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use memchr::memmem;
+
+/// The installer's marker extension next to a plugin (§3.4, contract).
+pub const VV_MARKER_SUFFIX: &str = "rustc-version";
+/// The prefix of the toolchain library every plugin links against.
+const DRIVER_PREFIX: &[u8] = b"rustc_driver-";
+/// A driver tag needs at least this many hex digits after the prefix.
+const DRIVER_HASH_MIN_DIGITS: usize = 8;
+/// Byte scans read the plugin in chunks of this size.
+const SCAN_CHUNK_BYTES: usize = 1 << 20;
+/// The home sub-directory holding plugin slots (§3.5, contract).
+pub const BACKEND_DIR: &str = "backend";
+/// The label of the default slot `backend/<PLUGIN>`.
+pub const DEFAULT_SLOT: &str = "default";
+
+/// `librustc_codegen_whizzler_v2.{dylib,so}` / `rustc_codegen_whizzler_v2.dll`.
+pub fn v2_dylib_leaf() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "librustc_codegen_whizzler_v2.dylib"
+    } else if cfg!(windows) {
+        "rustc_codegen_whizzler_v2.dll"
+    } else {
+        "librustc_codegen_whizzler_v2.so"
+    }
+}
+
+/// `<plugin with its extension replaced by .rustc-version>`.
+pub fn vv_marker_beside(plugin: &Path) -> PathBuf {
+    plugin.with_extension(VV_MARKER_SUFFIX)
+}
+
+/// `rustc_driver-<hash>` the plugin links against, or None when it names none.
+pub fn driver_tag_of(plugin: &Path) -> Option<String> {
+    let mut file = File::open(plugin).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if magic == *b"\x7fELF"
+        && let Some(needed) = elf_needed_libraries(&mut file)
+    {
+        return needed.iter().find_map(|lib| driver_tag_in_bytes(lib.as_bytes()));
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    scan_for_driver_tag(&mut file)
+}
+
+/// The first `rustc_driver-<≥8 hex>` in a byte slice.
+pub fn driver_tag_in_bytes(bytes: &[u8]) -> Option<String> {
+    memmem::find_iter(bytes, DRIVER_PREFIX).find_map(|at| tag_at(&bytes[at..]).map(|(tag, _)| tag))
+}
+
+/// `Some((tag, complete))` when `bytes` starts with the prefix and enough hex digits;
+/// `complete` is false when the digits run to the end of the slice.
+fn tag_at(bytes: &[u8]) -> Option<(String, bool)> {
+    let digits = bytes[DRIVER_PREFIX.len()..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if digits < DRIVER_HASH_MIN_DIGITS {
+        return None;
+    }
+    let end = DRIVER_PREFIX.len() + digits;
+    let complete = end < bytes.len();
+    Some((String::from_utf8_lossy(&bytes[..end]).into_owned(), complete))
+}
+
+fn scan_for_driver_tag(reader: &mut impl Read) -> Option<String> {
+    let finder = memmem::Finder::new(DRIVER_PREFIX);
+    let keep = 128usize;
+    let mut window: Vec<u8> = Vec::with_capacity(SCAN_CHUNK_BYTES + keep);
+    let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut chunk).ok()?;
+        let at_end = n == 0;
+        window.extend_from_slice(&chunk[..n]);
+        for at in finder.find_iter(&window) {
+            if let Some((tag, complete)) = tag_at(&window[at..])
+                && (complete || at_end)
+            {
+                return Some(tag);
+            }
+        }
+        if at_end {
+            return None;
+        }
+        let drop_to = window.len().saturating_sub(keep);
+        window.drain(..drop_to);
+    }
+}
+
+/// `DT_NEEDED` names of an ELF file, or None when it does not parse.
+fn elf_needed_libraries(file: &mut File) -> Option<Vec<String>> {
+    let ident = read_at(file, 0, 64)?;
+    let wide = match ident[4] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let big = match ident[5] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let num = |bytes: &[u8]| -> u64 {
+        let mut value = 0u64;
+        if big {
+            for b in bytes {
+                value = (value << 8) | u64::from(*b);
+            }
+        } else {
+            for b in bytes.iter().rev() {
+                value = (value << 8) | u64::from(*b);
+            }
+        }
+        value
+    };
+    let (phoff, phentsize, phnum) = if wide {
+        (num(&ident[0x20..0x28]), num(&ident[0x36..0x38]), num(&ident[0x38..0x3A]))
+    } else {
+        (num(&ident[0x1C..0x20]), num(&ident[0x2A..0x2C]), num(&ident[0x2C..0x2E]))
+    };
+    if phnum == 0 || phentsize < if wide { 56 } else { 32 } || phnum > 4096 {
+        return None;
+    }
+    let table = read_at(file, phoff, phentsize.checked_mul(phnum)?)?;
+    let mut loads = Vec::new();
+    let mut dynamic = None;
+    for entry in table.chunks(phentsize as usize) {
+        let kind = num(&entry[0..4]);
+        let (offset, vaddr, filesz) = if wide {
+            (num(&entry[8..16]), num(&entry[16..24]), num(&entry[32..40]))
+        } else {
+            (num(&entry[4..8]), num(&entry[8..12]), num(&entry[16..20]))
+        };
+        match kind {
+            1 => loads.push((offset, vaddr, filesz)),
+            2 => dynamic = Some((offset, filesz)),
+            _ => {}
+        }
+    }
+    let (dyn_off, dyn_size) = dynamic?;
+    let dyn_bytes = read_at(file, dyn_off, dyn_size.min(1 << 20))?;
+    let entry_size = if wide { 16 } else { 8 };
+    let half = entry_size / 2;
+    let mut needed = Vec::new();
+    let mut strtab = None;
+    let mut strsz = None;
+    for entry in dyn_bytes.chunks_exact(entry_size) {
+        let tag = num(&entry[..half]);
+        let value = num(&entry[half..]);
+        match tag {
+            0 => break,
+            1 => needed.push(value),
+            5 => strtab = Some(value),
+            10 => strsz = Some(value),
+            _ => {}
+        }
+    }
+    let strtab_vaddr = strtab?;
+    let strtab_off = loads
+        .iter()
+        .find(|(_, vaddr, filesz)| {
+            vaddr.checked_add(*filesz).is_some_and(|end| *vaddr <= strtab_vaddr && strtab_vaddr < end)
+        })
+        .and_then(|(offset, vaddr, _)| offset.checked_add(strtab_vaddr - vaddr))?;
+    let table = read_at(file, strtab_off, strsz.unwrap_or(1 << 16).min(1 << 22))?;
+    Some(
+        needed
+            .into_iter()
+            .filter_map(|at| {
+                let start = usize::try_from(at).ok()?;
+                let rest = table.get(start..)?;
+                let end = memchr::memchr(0, rest)?;
+                Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+            })
+            .collect(),
+    )
+}
+
+fn read_at(file: &mut File, offset: u64, len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(len).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == len).then_some(bytes)
+}
+
+/// The driver tags a toolchain sysroot provides (`<sysroot>/lib/librustc_driver-<hash>.*`,
+/// and `<sysroot>/bin/rustc_driver-<hash>.dll` on Windows).
+pub fn sysroot_driver_tags(sysroot: &Path) -> Vec<String> {
+    let mut tags = Vec::new();
+    for sub in ["lib", "bin"] {
+        let Ok(entries) = std::fs::read_dir(sysroot.join(sub)) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(tag) = driver_tag_in_bytes(name.as_encoded_bytes())
+                && !tags.contains(&tag)
+            {
+                tags.push(tag);
+            }
+        }
+    }
+    tags
+}
+
+/// The installer's `.rustc-version` marker: `rustc -vV` output, then `toolchain: <name>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionMarker {
+    pub banner: String,              // the verbatim `rustc -vV` block (every line before `toolchain:`)
+    pub release: Option<String>,     // value of its `release:` line
+    pub commit_hash: Option<String>, // value of its `commit-hash:` line
+    pub host: Option<String>,        // value of its `host:` line
+    pub toolchain: String,           // value of the `toolchain:` line (pinned toolchain name)
+}
+
+impl VersionMarker {
+    pub fn parse(text: &str) -> Option<VersionMarker> {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|line| line.starts_with("toolchain:"))?;
+        let toolchain = lines[at]["toolchain:".len()..].trim().to_string();
+        if toolchain.is_empty() {
+            return None;
+        }
+        let banner_lines = &lines[..at];
+        let field = |name: &str| {
+            banner_lines
+                .iter()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        Some(VersionMarker {
+            banner: banner_lines.join("\n"),
+            release: field("release:"),
+            commit_hash: field("commit-hash:"),
+            host: field("host:"),
+            toolchain,
+        })
+    }
+
+    pub fn render(&self) -> String {
+        if self.banner.is_empty() {
+            format!("toolchain: {}\n", self.toolchain)
+        } else {
+            format!("{}\ntoolchain: {}\n", self.banner.trim_end(), self.toolchain)
+        }
+    }
+}
+
+/// Reads the marker next to `plugin`.
+pub fn read_vv_marker(plugin: &Path) -> Option<VersionMarker> {
+    let text = std::fs::read_to_string(vv_marker_beside(plugin)).ok()?;
+    VersionMarker::parse(&text)
+}
+
+/// The marker text for a `rustc -vV` banner and a toolchain name.
+pub fn vv_marker_text(vv: &str, toolchain: &str) -> io::Result<String> {
+    VersionMarker::parse(&format!("{}\ntoolchain: {toolchain}\n", vv.trim_end()))
+        .map(|marker| marker.render())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty toolchain name"))
+}
+
+/// Writes the marker next to `plugin` atomically (temp sibling + rename).
+pub fn write_vv_marker(plugin: &Path, vv: &str, toolchain: &str) -> io::Result<()> {
+    whizzler_depot::swap_in_owner_file(&vv_marker_beside(plugin), vv_marker_text(vv, toolchain)?.as_bytes())
+}
+
+/// Where a plugin was found (§3.4 discovery order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineOrigin {
+    /// `WHIZZLER_PLUGIN`.
+    Explicit,
+    /// Next to the canonical executable.
+    BesideBinary,
+    /// In the lib directory alongside the executable directory (v2).
+    SiblingLib,
+    /// `$WHIZZLER_HOME/backend/<PLUGIN>`.
+    HomeDefault,
+    /// `$WHIZZLER_HOME/backend/<slot>/<PLUGIN>`.
+    HomeSlot(String),
+}
+
+/// The result of plugin discovery.
+#[derive(Clone, Debug)]
+pub struct PluginSearch {
+    pub found: Option<(PathBuf, EngineOrigin)>,
+    /// Every place looked at, in order (for the "searched …" messages).
+    pub searched: Vec<PathBuf>,
+}
+
+/// §3.4 order: `WHIZZLER_PLUGIN` (must be a file), next to the canonical executable,
+/// `$WHIZZLER_HOME/backend/<PLUGIN>`, then `$WHIZZLER_HOME/backend/*/<PLUGIN>` (sorted).
+pub fn seek_plugin(explicit: Option<&Path>, self_exe: &Path, home: &Path) -> PluginSearch {
+    search_paths(explicit, self_exe, home, true)
+}
+
+pub(crate) fn search_paths(explicit: Option<&Path>, self_exe: &Path, home: &Path, _v2: bool) -> PluginSearch {
+    let mut searched = Vec::new();
+    if let Some(path) = explicit {
+        searched.push(path.to_path_buf());
+        let found = path.is_file().then(|| (path.to_path_buf(), EngineOrigin::Explicit));
+        return PluginSearch { found, searched };
+    }
+    let leaf = v2_dylib_leaf();
+    let mut candidates = Vec::new();
+    if let Some(dir) = self_exe.parent() {
+        candidates.push((dir.join(leaf), EngineOrigin::BesideBinary));
+        if let Some(prefix) = dir.parent() {
+            candidates.push((prefix.join("lib").join(leaf), EngineOrigin::SiblingLib));
+        }
+    }
+    candidates.push((home.join(BACKEND_DIR).join(leaf), EngineOrigin::HomeDefault));
+    for (slot, path) in slots_for(home, leaf).into_iter().filter(|(slot, _)| slot != DEFAULT_SLOT) {
+        candidates.push((path, EngineOrigin::HomeSlot(slot)));
+    }
+    for (path, source) in candidates {
+        searched.push(path.clone());
+        if path.is_file() {
+            return PluginSearch { found: Some((path, source)), searched };
+        }
+    }
+    // No named slot was found: say that every slot directory was looked at too.
+    if !searched.iter().any(|p| p.parent().and_then(Path::parent) == Some(home.join(BACKEND_DIR).as_path())) {
+        searched.push(home.join(BACKEND_DIR).join("*").join(leaf));
+    }
+    PluginSearch { found: None, searched }
+}
+
+/// Every installed plugin slot: `("default", backend/<PLUGIN>)` then `(<slot>, backend/<slot>/<PLUGIN>)`,
+/// checking `rustc_codegen_whizzler_v2.*`.
+pub fn home_plugin_slots(home: &Path) -> Vec<(String, PathBuf)> {
+    slots_for(home, v2_dylib_leaf())
+}
+
+fn slots_for(home: &Path, leaf: &str) -> Vec<(String, PathBuf)> {
+    let backend = home.join(BACKEND_DIR);
+    let mut slots = Vec::new();
+    if backend.join(leaf).is_file() {
+        slots.push((DEFAULT_SLOT.to_string(), backend.join(leaf)));
+    }
+    let mut named: Vec<(String, PathBuf)> = std::fs::read_dir(&backend)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| {
+            let plugin = entry.path().join(leaf);
+            plugin.is_file().then(|| (entry.file_name().to_string_lossy().into_owned(), plugin))
+        })
+        .collect();
+    named.sort();
+    slots.extend(named);
+    slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elf64_with_needed(needed: &[&str]) -> Vec<u8> {
+        // Layout: ELF header (64) | one PT_LOAD + one PT_DYNAMIC (2 × 56) | dynamic | strtab.
+        let mut strtab = vec![0u8];
+        let mut offsets = Vec::new();
+        for name in needed {
+            offsets.push(strtab.len() as u64);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+        let phoff = 64u64;
+        let dyn_off = phoff + 2 * 56;
+        let dyn_entries = needed.len() as u64 + 3;
+        let str_off = dyn_off + dyn_entries * 16;
+        let vaddr_base = 0x1000u64;
+        let total = str_off + strtab.len() as u64;
+        let mut out = vec![0u8; 64];
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 1;
+        out[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
+        out[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        out[0x38..0x3A].copy_from_slice(&2u16.to_le_bytes());
+        let mut ph = |kind: u32, offset: u64, vaddr: u64, size: u64| {
+            let mut entry = vec![0u8; 56];
+            entry[0..4].copy_from_slice(&kind.to_le_bytes());
+            entry[8..16].copy_from_slice(&offset.to_le_bytes());
+            entry[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            entry[32..40].copy_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&entry);
+        };
+        ph(1, 0, vaddr_base, total);
+        ph(2, dyn_off, vaddr_base + dyn_off, dyn_entries * 16);
+        let mut push_dyn = |tag: u64, value: u64| {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        };
+        for offset in &offsets {
+            push_dyn(1, *offset);
+        }
+        push_dyn(5, vaddr_base + str_off);
+        push_dyn(10, strtab.len() as u64);
+        push_dyn(0, 0);
+        out.extend_from_slice(&strtab);
+        out
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        crate::chores::burrow::scratch_den(&format!("plugin-file-{tag}"))
+    }
+
+    #[test]
+    fn plugin_file_driver_tag_from_elf_dt_needed() {
+        let dir = scratch("elf");
+        let path = dir.join("plugin.so");
+        std::fs::write(&path, elf64_with_needed(&["libc.so.6", "librustc_driver-0123abcd89ef.so"])).unwrap();
+        assert_eq!(driver_tag_of(&path).as_deref(), Some("rustc_driver-0123abcd89ef"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_file_driver_tag_by_byte_scan_for_macho_and_pe() {
+        let dir = scratch("scan");
+        let mut macho = vec![0xcf, 0xfa, 0xed, 0xfe];
+        macho.extend(std::iter::repeat_n(0u8, SCAN_CHUNK_BYTES - 19));
+        macho.extend_from_slice(b"@rpath/librustc_driver-deadbeef0001.dylib\0");
+        std::fs::write(dir.join("p.dylib"), &macho).unwrap();
+        assert_eq!(driver_tag_of(&dir.join("p.dylib")).as_deref(), Some("rustc_driver-deadbeef0001"), "across a chunk edge");
+        let mut pe = b"MZ\x90\0".to_vec();
+        pe.extend_from_slice(b"....rustc_driver-1234567.dll....rustc_driver-89abcdef12.dll");
+        std::fs::write(dir.join("p.dll"), &pe).unwrap();
+        assert_eq!(driver_tag_of(&dir.join("p.dll")).as_deref(), Some("rustc_driver-89abcdef12"), "7 digits are too few");
+        std::fs::write(dir.join("none.dylib"), b"\xcf\xfa\xed\xfe nothing here").unwrap();
+        assert_eq!(driver_tag_of(&dir.join("none.dylib")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_file_version_marker_round_trip() {
+        let text = "rustc 1.99.0-nightly (abc 2026-11-13)\nbinary: rustc\ncommit-hash: abc123\nhost: aarch64-apple-darwin\nrelease: 1.99.0-nightly\ntoolchain: nightly-2026-11-13\n";
+        let marker = VersionMarker::parse(text).unwrap();
+        assert_eq!(marker.toolchain, "nightly-2026-11-13");
+        assert_eq!(marker.release.as_deref(), Some("1.99.0-nightly"));
+        assert_eq!(marker.commit_hash.as_deref(), Some("abc123"));
+        assert_eq!(marker.host.as_deref(), Some("aarch64-apple-darwin"));
+        assert_eq!(marker.render(), text);
+        assert_eq!(VersionMarker::parse("rustc 1\n"), None, "no toolchain line");
+        assert_eq!(VersionMarker::parse("toolchain: \n"), None, "empty toolchain");
+        let dir = scratch("marker");
+        let plugin = dir.join(v2_dylib_leaf());
+        write_vv_marker(&plugin, "rustc 1.0\nhost: x\n", "stable").unwrap();
+        assert_eq!(vv_marker_beside(&plugin).extension().unwrap(), "rustc-version");
+        assert_eq!(read_vv_marker(&plugin).unwrap().toolchain, "stable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_search_uses_its_own_filename_and_respects_overrides() {
+        let dir = scratch("seek-v2");
+        let [home, bin, lib] = ["home", "bin", "lib"].map(|name| dir.join(name));
+        let exe = bin.join("whizzler");
+        let slot = home.join("backend/nightly");
+        for folder in [&bin, &lib, &slot] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let legacy_leaf = if cfg!(target_os = "macos") {
+            "librustc_codegen_whizzler.dylib"
+        } else if cfg!(windows) {
+            "rustc_codegen_whizzler.dll"
+        } else {
+            "librustc_codegen_whizzler.so"
+        };
+        for folder in [&bin, &lib, &home.join("backend"), &slot] {
+            std::fs::write(folder.join(legacy_leaf), b"v1").unwrap();
+        }
+        assert!(seek_plugin(None, &exe, &home).found.is_none());
+        assert!(home_plugin_slots(&home).is_empty());
+        let search = || search_paths(None, &exe, &home, true);
+        let missing = search();
+        assert!(missing.found.is_none());
+        let leaf = v2_dylib_leaf();
+        assert_eq!(missing.searched[0], bin.join(leaf));
+        assert_eq!(missing.searched[1], lib.join(leaf));
+        for folder in [&slot, &home.join("backend"), &lib, &bin] {
+            let candidate = folder.join(leaf);
+            std::fs::write(&candidate, b"v2").unwrap();
+            assert_eq!(search().found.unwrap().0, candidate);
+        }
+        assert!(search_paths(Some(&dir.join("missing")), &exe, &home, true).found.is_none());
+        assert_eq!(seek_plugin(None, &exe, &home).found.unwrap().0, bin.join(leaf));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_file_discovery_order() {
+        let dir = scratch("seek");
+        let home = dir.join("home");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(home.join("backend/nightly-x")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("whizzler");
+        let leaf = v2_dylib_leaf();
+        std::fs::write(home.join("backend/nightly-x").join(leaf), b"p").unwrap();
+        let search = seek_plugin(None, &exe, &home);
+        assert_eq!(search.found.as_ref().map(|f| f.1.clone()), Some(EngineOrigin::HomeSlot("nightly-x".into())));
+        std::fs::write(home.join("backend").join(leaf), b"p").unwrap();
+        assert_eq!(seek_plugin(None, &exe, &home).found.unwrap().1, EngineOrigin::HomeDefault);
+        std::fs::write(bin.join(leaf), b"p").unwrap();
+        assert_eq!(seek_plugin(None, &exe, &home).found.unwrap().1, EngineOrigin::BesideBinary);
+        let explicit = dir.join("missing.so");
+        let search = seek_plugin(Some(&explicit), &exe, &home);
+        assert!(search.found.is_none(), "an explicit path must be a file");
+        assert_eq!(search.searched, vec![explicit]);
+        assert_eq!(home_plugin_slots(&home).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elf_needed_rejects_overflowing_pt_load_without_panicking() {
+        let dir = scratch("elf-ovf");
+        let path = dir.join("crafted.so");
+        let mut img = vec![0u8; 512];
+        // ELF64 little-endian header: phoff=64, phentsize=56, phnum=2
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[32..40].copy_from_slice(&64u64.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&2u16.to_le_bytes());
+        // PHDR 0: PT_LOAD (1) with overflowing vaddr + filesz
+        let p0 = 64;
+        img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+        img[p0 + 16..p0 + 24].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        img[p0 + 32..p0 + 40].copy_from_slice(&64u64.to_le_bytes());
+        // PHDR 1: PT_DYNAMIC (2) at offset 256, size 32
+        let p1 = 64 + 56;
+        img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        img[p1 + 8..p1 + 16].copy_from_slice(&256u64.to_le_bytes());
+        img[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes());
+        // Dynamic entry: DT_STRTAB (5) = u64::MAX - 4, then DT_NULL (0)
+        img[256..264].copy_from_slice(&5u64.to_le_bytes());
+        img[264..272].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        std::fs::write(&path, &img).unwrap();
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(elf_needed_libraries(&mut f), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1175 @@
+//! Flat value-graph arenas for [`Function`], [`Block`], [`StackSlot`],
+//! [`Region`], and [`FunctionMeta`].
+
+use core::fmt;
+
+use wz_target::{CallingConv, CpuFeatures, OptLevel};
+
+use crate::ids::{BlockId, FuncId, InstId, RegionId, SlotId, ValueId};
+use crate::inst::{
+    AsmData, CallData, ConstData, EhAux, Inst, InstFlags, InstLink, Opcode, ShuffleMask, Signature,
+    SwitchData, ValueFlags, ValueMeta,
+};
+use crate::types::TypeId;
+
+/// Symbol linkage for functions and static data objects.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Linkage {
+    /// Externally visible strong definition or declaration.
+    #[default]
+    External = 0,
+    /// Module-internal symbol (not exported to the linker).
+    Internal = 1,
+    /// Private local symbol omitted from the symbol table when possible.
+    Private = 2,
+    /// Weak symbol (non-ODR).
+    WeakAny = 3,
+    /// Weak ODR symbol (coalesced across translation units).
+    WeakOdr = 4,
+    /// LinkOnce symbol (may be discarded if unused).
+    LinkOnceAny = 5,
+    /// LinkOnce ODR symbol.
+    LinkOnceOdr = 6,
+    /// Tentative common symbol.
+    Common = 7,
+    /// Imported body available for inlining but defined elsewhere (ThinLTO).
+    AvailableExternally = 8,
+}
+
+impl Linkage {
+    /// Decodes a `Linkage` from its `u8` wire tag.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::External),
+            1 => Some(Self::Internal),
+            2 => Some(Self::Private),
+            3 => Some(Self::WeakAny),
+            4 => Some(Self::WeakOdr),
+            5 => Some(Self::LinkOnceAny),
+            6 => Some(Self::LinkOnceOdr),
+            7 => Some(Self::Common),
+            8 => Some(Self::AvailableExternally),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase textual name.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Internal => "internal",
+            Self::Private => "private",
+            Self::WeakAny => "weak_any",
+            Self::WeakOdr => "weak_odr",
+            Self::LinkOnceAny => "linkonce_any",
+            Self::LinkOnceOdr => "linkonce_odr",
+            Self::Common => "common",
+            Self::AvailableExternally => "available_externally",
+        }
+    }
+
+    /// Parses a `Linkage` from its textual name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "external" => Some(Self::External),
+            "internal" => Some(Self::Internal),
+            "private" => Some(Self::Private),
+            "weak_any" => Some(Self::WeakAny),
+            "weak_odr" => Some(Self::WeakOdr),
+            "linkonce_any" => Some(Self::LinkOnceAny),
+            "linkonce_odr" => Some(Self::LinkOnceOdr),
+            "common" => Some(Self::Common),
+            "available_externally" => Some(Self::AvailableExternally),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Linkage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Dynamic symbol visibility for functions and static data objects.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Visibility {
+    /// Default ELF/Mach-O/COFF symbol visibility.
+    #[default]
+    Default = 0,
+    /// Hidden from dynamic symbol table outside the DSO.
+    Hidden = 1,
+    /// Protected visibility (non-interposable within DSO).
+    Protected = 2,
+}
+
+impl Visibility {
+    /// Decodes a `Visibility` from its `u8` wire tag.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Default),
+            1 => Some(Self::Hidden),
+            2 => Some(Self::Protected),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase textual name.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Hidden => "hidden",
+            Self::Protected => "protected",
+        }
+    }
+
+    /// Parses a `Visibility` from its textual name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Self::Default),
+            "hidden" => Some(Self::Hidden),
+            "protected" => Some(Self::Protected),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Visibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-function optimization, ABI, target-feature, linkage, and EH metadata.
+///
+/// Uses the single authoritative [`wz_target::OptLevel`], [`wz_target::CallingConv`],
+/// and [`wz_target::CpuFeatures`] definitions directly with zero duplicate enums.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionMeta {
+    /// Per-function optimization level.
+    pub opt_level: OptLevel,
+    /// Function ABI calling convention.
+    pub calling_conv: CallingConv,
+    /// Architecture-typed CPU features required/enabled for this function.
+    pub target_features: CpuFeatures,
+    /// Marks function as cold (emitted to unlikely/cold text section).
+    pub cold: bool,
+    /// `#[inline]` hint.
+    pub inline_hint: bool,
+    /// `#[inline(never)]` constraint.
+    pub no_inline: bool,
+    /// `#[inline(always)]` directive.
+    pub always_inline: bool,
+    /// Optional exception-handling personality function (`FuncId`).
+    pub personality: Option<FuncId>,
+    /// Symbol linkage.
+    pub linkage: Linkage,
+    /// Symbol visibility.
+    pub visibility: Visibility,
+    /// Whether this function's exact runtime address is observable (governs ICF alias vs thunk).
+    pub address_significant: bool,
+}
+
+impl FunctionMeta {
+    /// Constructs default metadata for a function compiled with `target_features`.
+    pub fn new(target_features: CpuFeatures) -> Self {
+        Self {
+            opt_level: OptLevel::Default,
+            calling_conv: CallingConv::Rust,
+            target_features,
+            cold: false,
+            inline_hint: false,
+            no_inline: false,
+            always_inline: false,
+            personality: None,
+            linkage: Linkage::External,
+            visibility: Visibility::Default,
+            address_significant: true,
+        }
+    }
+}
+
+/// Basic block arena entry within a [`Function`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Block {
+    /// First instruction in the intrusive doubly-linked list, or [`InstId::INVALID`].
+    pub first_inst: InstId,
+    /// Last instruction in the intrusive doubly-linked list, or [`InstId::INVALID`].
+    pub last_inst: InstId,
+    /// Start index into `Function::cfg_edges` for cached CFG predecessors.
+    pub pred_start: u32,
+    /// Number of cached CFG predecessors.
+    pub pred_len: u16,
+    /// Number of cached CFG successors.
+    pub succ_len: u16,
+    /// Start index into `Function::cfg_edges` for cached CFG successors.
+    pub succ_start: u32,
+    /// Optional enclosing structural [`RegionId`] (`RegionId::INVALID` if top-level).
+    pub region: RegionId,
+    /// Whether this block is marked cold (unlikely / panic / unwind path).
+    pub cold: bool,
+}
+
+impl Default for Block {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            first_inst: InstId::INVALID,
+            last_inst: InstId::INVALID,
+            pred_start: 0,
+            pred_len: 0,
+            succ_len: 0,
+            succ_start: 0,
+            region: RegionId::INVALID,
+            cold: false,
+        }
+    }
+}
+
+/// Stack allocation slot descriptor scaling cleanly past 8,192+ slots per function.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct StackSlot {
+    /// Byte size of the slot (`0` permitted for zero-sized slots).
+    pub size: u32,
+    /// Non-zero power-of-two byte alignment.
+    pub align: u32,
+    /// True if [`Opcode::AddrOfSlot`] escapes beyond direct slot loads/stores.
+    pub addr_taken: bool,
+    /// Optional human-readable slot name for diagnostics and textual IR.
+    pub name: Option<String>,
+}
+
+impl StackSlot {
+    /// Constructs a stack slot with the given byte size and power-of-two alignment.
+    pub fn new(size: u32, align: u32) -> Self {
+        Self {
+            size,
+            align,
+            addr_taken: false,
+            name: None,
+        }
+    }
+}
+
+/// Optional structural region kind layered cleanly over the CFG.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum RegionKind {
+    /// Natural loop region with header, latch blocks, and 1-based nesting depth.
+    Loop {
+        /// Loop header block.
+        header: BlockId,
+        /// Latch blocks with backedges targeting `header`.
+        latches: Vec<BlockId>,
+        /// Nesting depth (`1` for outermost loops).
+        depth: u16,
+    },
+    /// Cold / unlikely control-flow region.
+    Cold,
+    /// Structured exception-handling scope or MSVC SEH funclet.
+    EhScope {
+        /// Entry pad instruction (`LandingPad`, `CatchPad`, `CleanupPad`, or `CatchSwitch`).
+        pad_inst: InstId,
+        /// `true` for Windows MSVC SEH outlined funclets; `false` for Itanium EH scopes.
+        is_funclet: bool,
+    },
+}
+
+/// Optional region hierarchy entry stored in `Function::regions`.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Region {
+    /// Dense region handle (`RegionId(index)`).
+    pub id: RegionId,
+    /// Enclosing parent region, or [`RegionId::INVALID`] for top-level regions.
+    pub parent: RegionId,
+    /// Region classification and structural links.
+    pub kind: RegionKind,
+}
+
+/// Inclusive unsigned integer value range `[lo, hi]` attached to an SSA integer value
+/// (`06-wz-opt.md` §3.2 SCCP & §5.6B known-bits / disjoint-OR-to-add).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ValueRange {
+    /// Inclusive lower bound (masked to the value's scalar integer width).
+    pub lo: u128,
+    /// Inclusive upper bound (`lo <= hi <= (1 << width) - 1`).
+    pub hi: u128,
+}
+
+impl ValueRange {
+    /// Constructs an inclusive unsigned integer range `[lo, hi]`.
+    #[inline]
+    pub const fn new(lo: u128, hi: u128) -> Self {
+        Self { lo, hi }
+    }
+}
+
+/// Flat-arena SSA function representation.
+///
+/// All instructions, values, blocks, operand words, stack slots, regions, and
+/// auxiliary payloads reside in contiguous `Vec` arenas indexed by dense handles.
+#[derive(Clone, Debug)]
+pub struct Function {
+    /// Module-assigned function handle.
+    pub id: FuncId,
+    /// Symbol name.
+    pub name: String,
+    /// Function ABI signature (`params`, `returns`, `calling_conv`, `variadic`).
+    pub sig: Signature,
+    /// Optimization, ABI, target-feature, linkage, and EH metadata.
+    pub meta: FunctionMeta,
+    /// SSA parameter [`ValueId`]s (indices `0..sig.params.len()`).
+    pub params: Vec<ValueId>,
+    /// Basic blocks (`bb0` is the function entry block).
+    pub blocks: Vec<Block>,
+    /// Fixed 16-byte instruction records.
+    pub insts: Vec<Inst>,
+    /// Parallel doubly-linked list nodes (`inst_links.len() == insts.len()`).
+    pub inst_links: Vec<InstLink>,
+    /// Fixed 8-byte SSA value metadata records.
+    pub values: Vec<ValueMeta>,
+    /// Flat contiguous `u32` operand word pool shared by all instructions.
+    pub operand_pool: Vec<u32>,
+    /// Cached flat CFG predecessor/successor adjacency lists.
+    pub cfg_edges: Vec<BlockId>,
+    /// Stack allocation slot table (scales to `>= 8,192` slots via `SlotId(u32)`).
+    pub slots: Vec<StackSlot>,
+    /// Optional layered loop / cold / EH region metadata table.
+    pub regions: Vec<Region>,
+    /// Side pool for 64/128-bit integer, float, and vector constants.
+    pub aux_consts: Vec<ConstData>,
+    /// Side pool for call/invoke/tail-call descriptors.
+    pub aux_calls: Vec<CallData>,
+    /// Side pool for multi-way switch case tables.
+    pub aux_switches: Vec<SwitchData>,
+    /// Side pool for Itanium `LandingPad` and MSVC SEH `CatchSwitch` metadata.
+    pub aux_eh: Vec<EhAux>,
+    /// Side pool for compile-time SIMD lane shuffle masks.
+    pub aux_shuffles: Vec<ShuffleMask>,
+    /// Side pool for inline assembly templates, operands, clobbers, and options.
+    pub aux_asm: Vec<AsmData>,
+    /// Optional conditional branch weights `(block, true_weight, false_weight)` (`06-wz-opt.md` §3.9).
+    pub branch_weights: Vec<(BlockId, u32, u32)>,
+    /// Optional known unsigned integer value ranges `(value, ValueRange)` (`06-wz-opt.md` §3.2 / §5.6B).
+    pub value_ranges: Vec<(ValueId, ValueRange)>,
+}
+
+impl Function {
+    /// Creates an empty defined function with pre-allocated parameter SSA values.
+    pub fn new(
+        id: FuncId,
+        name: impl Into<String>,
+        sig: Signature,
+        mut meta: FunctionMeta,
+    ) -> Self {
+        meta.calling_conv = sig.calling_conv;
+        let mut params = Vec::with_capacity(sig.params.len());
+        let mut values = Vec::with_capacity(sig.params.len());
+        for (idx, &ty) in sig.params.iter().enumerate() {
+            let vid = ValueId::from_usize(idx);
+            params.push(vid);
+            values.push(ValueMeta {
+                def: idx as u32,
+                ty,
+                flags: ValueFlags::IS_PARAM,
+            });
+        }
+        Self {
+            id,
+            name: name.into(),
+            sig,
+            meta,
+            params,
+            blocks: Vec::new(),
+            insts: Vec::new(),
+            inst_links: Vec::new(),
+            values,
+            operand_pool: Vec::new(),
+            cfg_edges: Vec::new(),
+            slots: Vec::new(),
+            regions: Vec::new(),
+            aux_consts: Vec::new(),
+            aux_calls: Vec::new(),
+            aux_switches: Vec::new(),
+            aux_eh: Vec::new(),
+            aux_shuffles: Vec::new(),
+            aux_asm: Vec::new(),
+            branch_weights: Vec::new(),
+            value_ranges: Vec::new(),
+        }
+    }
+
+    /// Allocates a new empty basic block and returns its [`BlockId`].
+    pub fn create_block(&mut self) -> BlockId {
+        let id = BlockId::from_usize(self.blocks.len());
+        self.blocks.push(Block::default());
+        id
+    }
+
+    /// Allocates a new [`StackSlot`] and returns its [`SlotId`].
+    pub fn create_slot(&mut self, slot: StackSlot) -> SlotId {
+        let id = SlotId::from_usize(self.slots.len());
+        self.slots.push(slot);
+        id
+    }
+
+    /// Adds a structural [`Region`] and returns its [`RegionId`].
+    pub fn create_region(&mut self, parent: RegionId, kind: RegionKind) -> RegionId {
+        let id = RegionId::from_usize(self.regions.len());
+        self.regions.push(Region { id, parent, kind });
+        id
+    }
+
+    /// Allocates a fresh SSA [`ValueId`] bound to `def` with `ty` and `flags`.
+    pub fn alloc_value(&mut self, def: u32, ty: TypeId, flags: ValueFlags) -> ValueId {
+        let vid = ValueId::from_usize(self.values.len());
+        self.values.push(ValueMeta { def, ty, flags });
+        vid
+    }
+
+    /// Appends raw `u32` operand words into `operand_pool` and returns `(ops_start, ops_len)`.
+    ///
+    /// If `words.len() >= u16::MAX as usize`, stores the exact `u32` count at `ops_start`
+    /// followed by `words`, and returns `ops_len = u16::MAX`.
+    pub fn push_operands(&mut self, words: &[u32]) -> (u32, u16) {
+        if words.is_empty() {
+            return (0, 0);
+        }
+        let start = self.operand_pool.len() as u32;
+        if words.len() < u16::MAX as usize {
+            self.operand_pool.extend_from_slice(words);
+            (start, words.len() as u16)
+        } else {
+            self.operand_pool.push(words.len() as u32);
+            self.operand_pool.extend_from_slice(words);
+            (start, u16::MAX)
+        }
+    }
+
+    /// Returns the raw `u32` operand slice for `inst` without panicking even on malformed indices.
+    #[inline]
+    pub fn inst_raw_operands(&self, inst: &Inst) -> &[u32] {
+        if inst.ops_len == 0 {
+            return &[];
+        }
+        let start = inst.ops_start as usize;
+        if inst.ops_len == u16::MAX {
+            let Some(&count) = self.operand_pool.get(start) else {
+                return &[];
+            };
+            let begin = start.saturating_add(1);
+            let end = begin
+                .saturating_add(count as usize)
+                .min(self.operand_pool.len());
+            if begin <= end {
+                &self.operand_pool[begin..end]
+            } else {
+                &[]
+            }
+        } else {
+            let end = start
+                .saturating_add(inst.ops_len as usize)
+                .min(self.operand_pool.len());
+            if start <= end {
+                &self.operand_pool[start..end]
+            } else {
+                &[]
+            }
+        }
+    }
+
+    /// Returns the `ValueMeta` for `vid` if in bounds.
+    #[inline]
+    pub fn value_meta(&self, vid: ValueId) -> Option<&ValueMeta> {
+        if vid.is_invalid() {
+            return None;
+        }
+        self.values.get(vid.index())
+    }
+
+    /// Returns the [`TypeId`] of `vid` if in bounds.
+    #[inline]
+    pub fn value_type(&self, vid: ValueId) -> Option<TypeId> {
+        self.value_meta(vid).map(|m| m.ty)
+    }
+
+    /// Appends `inst` to the end of `bb` and links it into the intrusive block list.
+    pub fn append_inst(&mut self, bb: BlockId, inst: Inst) -> InstId {
+        let id = InstId::from_usize(self.insts.len());
+        self.insts.push(inst);
+        let prev = self.blocks[bb.index()].last_inst;
+        self.inst_links.push(InstLink {
+            prev,
+            next: InstId::INVALID,
+            block: bb,
+        });
+        if prev.is_valid() {
+            self.inst_links[prev.index()].next = id;
+        } else {
+            self.blocks[bb.index()].first_inst = id;
+        }
+        self.blocks[bb.index()].last_inst = id;
+        id
+    }
+
+    /// Inserts `inst` immediately before `before` in `before`'s containing block.
+    pub fn insert_inst_before(&mut self, before: InstId, inst: Inst) -> InstId {
+        let bb = self.inst_links[before.index()].block;
+        let prev = self.inst_links[before.index()].prev;
+        let id = InstId::from_usize(self.insts.len());
+        self.insts.push(inst);
+        self.inst_links.push(InstLink {
+            prev,
+            next: before,
+            block: bb,
+        });
+        self.inst_links[before.index()].prev = id;
+        if prev.is_valid() {
+            self.inst_links[prev.index()].next = id;
+        } else {
+            self.blocks[bb.index()].first_inst = id;
+        }
+        id
+    }
+
+    /// Unlinks `id` from its containing block in O(1).
+    pub fn unlink_inst(&mut self, id: InstId) {
+        let link = self.inst_links[id.index()];
+        if link.block.is_invalid() {
+            return;
+        }
+        let bb = link.block.index();
+        if link.prev.is_valid() {
+            self.inst_links[link.prev.index()].next = link.next;
+        } else {
+            self.blocks[bb].first_inst = link.next;
+        }
+        if link.next.is_valid() {
+            self.inst_links[link.next.index()].prev = link.prev;
+        } else {
+            self.blocks[bb].last_inst = link.prev;
+        }
+        self.inst_links[id.index()] = InstLink::default();
+    }
+
+    /// Iterates over instructions in `bb` from `first_inst` to `last_inst`.
+    ///
+    /// Bounded by `self.insts.len()` so corrupted cyclic links never loop infinitely.
+    pub fn block_insts(&self, bb: BlockId) -> BlockInstIter<'_> {
+        let first = self
+            .blocks
+            .get(bb.index())
+            .map_or(InstId::INVALID, |b| b.first_inst);
+        BlockInstIter {
+            func: self,
+            cur: first,
+            remaining: self.insts.len(),
+        }
+    }
+
+    /// Returns cached CFG predecessor slice for `bb`.
+    #[inline]
+    pub fn block_preds(&self, bb: BlockId) -> &[BlockId] {
+        let Some(blk) = self.blocks.get(bb.index()) else {
+            return &[];
+        };
+        let start = blk.pred_start as usize;
+        let end = start
+            .saturating_add(blk.pred_len as usize)
+            .min(self.cfg_edges.len());
+        if start <= end {
+            &self.cfg_edges[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns cached CFG successor slice for `bb`.
+    #[inline]
+    pub fn block_succs(&self, bb: BlockId) -> &[BlockId] {
+        let Some(blk) = self.blocks.get(bb.index()) else {
+            return &[];
+        };
+        let start = blk.succ_start as usize;
+        let end = start
+            .saturating_add(blk.succ_len as usize)
+            .min(self.cfg_edges.len());
+        if start <= end {
+            &self.cfg_edges[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    /// Invokes `f` for each direct CFG successor target of a terminator instruction
+    /// without allocating.
+    #[inline]
+    pub fn for_each_terminator_succ(&self, inst: &Inst, f: impl FnMut(BlockId)) {
+        for_each_terminator_succ_raw(
+            &self.operand_pool,
+            &self.aux_switches,
+            &self.aux_eh,
+            inst,
+            f,
+        );
+    }
+
+    /// Extracts the direct CFG successor targets of a terminator instruction.
+    pub fn terminator_succs(&self, inst: &Inst) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        self.for_each_terminator_succ(inst, |b| out.push(b));
+        out
+    }
+
+    /// Recomputes cached predecessor and successor lists in `cfg_edges` deterministically.
+    pub fn recompute_cfg(&mut self) {
+        let n = self.blocks.len();
+        self.cfg_edges.clear();
+        if n == 0 {
+            return;
+        }
+
+        // Reuse a stack buffer for typical functions (<= 64 blocks) to avoid heap
+        // allocations completely once `self.cfg_edges` has capacity.
+        let mut stack_counts = [0u32; 64];
+        let mut heap_counts = Vec::new();
+        let pred_counts: &mut [u32] = if n <= stack_counts.len() {
+            &mut stack_counts[..n]
+        } else {
+            heap_counts.resize(n, 0);
+            &mut heap_counts[..]
+        };
+
+        let mut total_preds: usize = 0;
+
+        // Reusable timestamp array for O(1) successor deduplication per block
+        // (avoiding O(K^2) linear `Vec::contains` on large `Switch` terminators).
+        let mut stack_seen = [0usize; 64];
+        let mut heap_seen = Vec::new();
+        let seen_succ: &mut [usize] = if n <= stack_seen.len() {
+            &mut stack_seen[..n]
+        } else {
+            heap_seen.resize(n, 0);
+            &mut heap_seen[..]
+        };
+
+        // Pass 1: write deduplicated successors directly into `self.cfg_edges` and count
+        // predecessors for each valid in-bounds target (preserving exact appearance order
+        // and `u16::MAX` clamp semantics).
+        for bb_idx in 0..n {
+            let last = self.blocks[bb_idx].last_inst;
+            let succ_start = self.cfg_edges.len();
+            self.blocks[bb_idx].succ_start = succ_start as u32;
+            if last.is_invalid() || last.index() >= self.insts.len() {
+                self.blocks[bb_idx].succ_len = 0;
+                continue;
+            }
+            let inst = self.insts[last.index()];
+            let stamp = bb_idx + 1;
+            let mut stored_succs = 0usize;
+            for_each_terminator_succ_raw(
+                &self.operand_pool,
+                &self.aux_switches,
+                &self.aux_eh,
+                &inst,
+                |target| {
+                    if stored_succs >= u16::MAX as usize {
+                        return;
+                    }
+                    let is_new = if target.is_valid() && target.index() < n {
+                        let slot = &mut seen_succ[target.index()];
+                        if *slot == stamp {
+                            false
+                        } else {
+                            *slot = stamp;
+                            true
+                        }
+                    } else {
+                        !self.cfg_edges[succ_start..].contains(&target)
+                    };
+                    if is_new {
+                        self.cfg_edges.push(target);
+                        stored_succs += 1;
+                        if target.is_valid() && target.index() < n {
+                            let cnt = &mut pred_counts[target.index()];
+                            if *cnt < u32::from(u16::MAX) {
+                                *cnt += 1;
+                                total_preds += 1;
+                            }
+                        }
+                    }
+                },
+            );
+            self.blocks[bb_idx].succ_len = stored_succs as u16;
+        }
+
+        // Pass 2: reserve space for all predecessors, compute prefix-sum write cursors in
+        // place, and scatter predecessors in deterministic ascending `bb_idx` order.
+        let pred_base = self.cfg_edges.len();
+        self.cfg_edges
+            .resize(pred_base + total_preds, BlockId::INVALID);
+
+        let mut cursor = pred_base;
+        for (block, pred_count) in self.blocks[..n].iter_mut().zip(pred_counts[..n].iter_mut()) {
+            let count = *pred_count as usize;
+            block.pred_start = cursor as u32;
+            block.pred_len = count as u16;
+            *pred_count = cursor as u32;
+            cursor += count;
+        }
+
+        for bb_idx in 0..n {
+            let s_start = self.blocks[bb_idx].succ_start as usize;
+            let s_len = self.blocks[bb_idx].succ_len as usize;
+            let src = BlockId::from_usize(bb_idx);
+            for idx in s_start..s_start + s_len {
+                let target = self.cfg_edges[idx];
+                if target.is_valid() && target.index() < n {
+                    let ti = target.index();
+                    let end = self.blocks[ti].pred_start as usize
+                        + self.blocks[ti].pred_len as usize;
+                    let pos = pred_counts[ti] as usize;
+                    if pos < end {
+                        self.cfg_edges[pos] = src;
+                        pred_counts[ti] = (pos + 1) as u32;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invokes `f` for each incoming `(BlockId, ValueId)` pair of a `Phi` instruction
+    /// without allocating.
+    #[inline]
+    pub fn for_each_phi_incoming(&self, inst: &Inst, mut f: impl FnMut(BlockId, ValueId)) {
+        if inst.op != Opcode::Phi {
+            return;
+        }
+        let ops = self.inst_raw_operands(inst);
+        let mut i = 0;
+        while i + 1 < ops.len() {
+            f(BlockId::new(ops[i]), ValueId::new(ops[i + 1]));
+            i += 2;
+        }
+    }
+
+    /// Returns incoming `(BlockId, ValueId)` pairs for a `Phi` instruction.
+    pub fn phi_incomings(&self, inst: &Inst) -> Vec<(BlockId, ValueId)> {
+        if inst.op != Opcode::Phi {
+            return Vec::new();
+        }
+        let ops = self.inst_raw_operands(inst);
+        let mut out = Vec::with_capacity(ops.len() / 2);
+        self.for_each_phi_incoming(inst, |b, v| out.push((b, v)));
+        out
+    }
+
+    /// Computes `(BlockId, index_in_block)` for an instruction if linked into a block.
+    pub fn inst_position(&self, id: InstId) -> Option<(BlockId, usize)> {
+        if id.is_invalid() || id.index() >= self.inst_links.len() {
+            return None;
+        }
+        let bb = self.inst_links[id.index()].block;
+        if bb.is_invalid() || bb.index() >= self.blocks.len() {
+            return None;
+        }
+        for (pos, cur) in self.block_insts(bb).enumerate() {
+            if cur == id {
+                return Some((bb, pos));
+            }
+        }
+        None
+    }
+
+    /// Attaches or updates conditional branch weights `(true_weight, false_weight)` for `bb`.
+    pub fn set_branch_weight(&mut self, bb: BlockId, true_weight: u32, false_weight: u32) {
+        if let Some(entry) = self.branch_weights.iter_mut().find(|(b, _, _)| *b == bb) {
+            entry.1 = true_weight;
+            entry.2 = false_weight;
+        } else {
+            self.branch_weights.push((bb, true_weight, false_weight));
+        }
+    }
+
+    /// Returns the conditional branch weights `(true_weight, false_weight)` for `bb`, if set.
+    #[inline]
+    pub fn branch_weight(&self, bb: BlockId) -> Option<(u32, u32)> {
+        self.branch_weights
+            .iter()
+            .find(|(b, _, _)| *b == bb)
+            .map(|&(_, tw, fw)| (tw, fw))
+    }
+
+    /// Attaches or updates the known unsigned [`ValueRange`] for `val`.
+    pub fn set_value_range(&mut self, val: ValueId, range: ValueRange) {
+        if let Some(entry) = self.value_ranges.iter_mut().find(|(v, _)| *v == val) {
+            entry.1 = range;
+        } else {
+            self.value_ranges.push((val, range));
+        }
+    }
+
+    /// Returns the known unsigned [`ValueRange`] for `val`, if set.
+    #[inline]
+    pub fn value_range(&self, val: ValueId) -> Option<ValueRange> {
+        self.value_ranges
+            .iter()
+            .find(|(v, _)| *v == val)
+            .map(|&(_, r)| r)
+    }
+}
+
+/// Iterator over [`InstId`]s in a basic block.
+pub struct BlockInstIter<'a> {
+    func: &'a Function,
+    cur: InstId,
+    remaining: usize,
+}
+
+impl Iterator for BlockInstIter<'_> {
+    type Item = InstId;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur.is_invalid() || self.remaining == 0 {
+            return None;
+        }
+        let idx = self.cur.index();
+        if idx >= self.func.inst_links.len() {
+            self.cur = InstId::INVALID;
+            return None;
+        }
+        let out = self.cur;
+        self.cur = self.func.inst_links[idx].next;
+        self.remaining -= 1;
+        Some(out)
+    }
+}
+
+impl PartialEq for Function {
+    fn eq(&self, other: &Self) -> bool {
+        if self.id != other.id
+            || self.name != other.name
+            || self.sig != other.sig
+            || self.meta != other.meta
+            || self.params != other.params
+            || self.slots != other.slots
+            || self.blocks.len() != other.blocks.len()
+            || self.regions.len() != other.regions.len()
+            || self.branch_weights != other.branch_weights
+            || self.value_ranges != other.value_ranges
+        {
+            return false;
+        }
+
+        // Compare parameter ValueMeta flags/types
+        for &p in &self.params {
+            if self.value_meta(p) != other.value_meta(p) {
+                return false;
+            }
+        }
+
+        // Compare regions (resolving EhScope::pad_inst by block position)
+        for (ra, rb) in self.regions.iter().zip(other.regions.iter()) {
+            if ra.id != rb.id || ra.parent != rb.parent {
+                return false;
+            }
+            match (&ra.kind, &rb.kind) {
+                (
+                    RegionKind::Loop {
+                        header: h1,
+                        latches: l1,
+                        depth: d1,
+                    },
+                    RegionKind::Loop {
+                        header: h2,
+                        latches: l2,
+                        depth: d2,
+                    },
+                ) => {
+                    if h1 != h2 || l1 != l2 || d1 != d2 {
+                        return false;
+                    }
+                }
+                (RegionKind::Cold, RegionKind::Cold) => {}
+                (
+                    RegionKind::EhScope {
+                        pad_inst: p1,
+                        is_funclet: f1,
+                    },
+                    RegionKind::EhScope {
+                        pad_inst: p2,
+                        is_funclet: f2,
+                    },
+                ) => {
+                    if f1 != f2 {
+                        return false;
+                    }
+                    let pos1 = self.inst_position(*p1);
+                    let pos2 = other.inst_position(*p2);
+                    match (pos1, pos2) {
+                        (Some(a), Some(b)) => {
+                            if a != b {
+                                return false;
+                            }
+                        }
+                        (None, None) => {
+                            if p1 != p2 {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+
+        // Compare every block's metadata and instruction sequence
+        for bb_idx in 0..self.blocks.len() {
+            let bb = BlockId::from_usize(bb_idx);
+            let ba = &self.blocks[bb_idx];
+            let bb_other = &other.blocks[bb_idx];
+            if ba.region != bb_other.region || ba.cold != bb_other.cold {
+                return false;
+            }
+            let mut it_a = self.block_insts(bb);
+            let mut it_b = other.block_insts(bb);
+            loop {
+                match (it_a.next(), it_b.next()) {
+                    (None, None) => break,
+                    (Some(ia), Some(ib)) => {
+                        let a = self.insts[ia.index()];
+                        let b = other.insts[ib.index()];
+                        if !insts_semantically_eq(self, &a, other, &b) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        true
+    }
+}
+
+impl Eq for Function {}
+
+fn insts_semantically_eq(fa: &Function, a: &Inst, fb: &Function, b: &Inst) -> bool {
+    if a.op != b.op || a.flags != b.flags || a.result != b.result {
+        return false;
+    }
+    if a.result.is_valid() {
+        let ma = fa.value_meta(a.result);
+        let mb = fb.value_meta(b.result);
+        match (ma, mb) {
+            (Some(va), Some(vb)) => {
+                if va.ty != vb.ty || va.flags != vb.flags {
+                    return false;
+                }
+            }
+            (None, None) => {}
+            _ => return false,
+        }
+    }
+    if fa.inst_raw_operands(a) != fb.inst_raw_operands(b) {
+        return false;
+    }
+    match a.op {
+        Opcode::ConstInt | Opcode::ConstFloat | Opcode::ConstVec => {
+            fa.aux_consts.get(a.ops_start as usize) == fb.aux_consts.get(b.ops_start as usize)
+        }
+        Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke => {
+            fa.aux_calls.get(a.aux as usize) == fb.aux_calls.get(b.aux as usize)
+        }
+        Opcode::Switch => {
+            fa.aux_switches.get(a.aux as usize) == fb.aux_switches.get(b.aux as usize)
+        }
+        Opcode::LandingPad | Opcode::CatchSwitch => {
+            fa.aux_eh.get(a.aux as usize) == fb.aux_eh.get(b.aux as usize)
+        }
+        Opcode::VecShuffle => {
+            fa.aux_shuffles.get(a.aux as usize) == fb.aux_shuffles.get(b.aux as usize)
+        }
+        Opcode::InlineAsm => fa.aux_asm.get(a.aux as usize) == fb.aux_asm.get(b.aux as usize),
+        _ => a.aux == b.aux,
+    }
+}
+
+#[inline]
+fn inst_raw_operands_slice<'a>(operand_pool: &'a [u32], inst: &Inst) -> &'a [u32] {
+    if inst.ops_len == 0 {
+        return &[];
+    }
+    let start = inst.ops_start as usize;
+    if inst.ops_len == u16::MAX {
+        let Some(&count) = operand_pool.get(start) else {
+            return &[];
+        };
+        let begin = start.saturating_add(1);
+        let end = begin
+            .saturating_add(count as usize)
+            .min(operand_pool.len());
+        if begin <= end {
+            &operand_pool[begin..end]
+        } else {
+            &[]
+        }
+    } else {
+        let end = start
+            .saturating_add(inst.ops_len as usize)
+            .min(operand_pool.len());
+        if start <= end {
+            &operand_pool[start..end]
+        } else {
+            &[]
+        }
+    }
+}
+
+#[inline]
+fn for_each_terminator_succ_raw(
+    operand_pool: &[u32],
+    aux_switches: &[SwitchData],
+    aux_eh: &[EhAux],
+    inst: &Inst,
+    mut f: impl FnMut(BlockId),
+) {
+    let ops = inst_raw_operands_slice(operand_pool, inst);
+    match inst.op {
+        Opcode::Jump => {
+            if let Some(&t) = ops.first() {
+                f(BlockId::new(t));
+            }
+        }
+        Opcode::Branch => {
+            if let Some(&t) = ops.get(1) {
+                f(BlockId::new(t));
+            }
+            if let Some(&e) = ops.get(2) {
+                f(BlockId::new(e));
+            }
+        }
+        Opcode::Switch => {
+            if let Some(&def) = ops.get(1) {
+                f(BlockId::new(def));
+            }
+            if let Some(sw) = aux_switches.get(inst.aux as usize) {
+                for &(_, target) in &sw.cases {
+                    f(target);
+                }
+            }
+        }
+        Opcode::Invoke => {
+            if let Some(&normal) = ops.first() {
+                f(BlockId::new(normal));
+            }
+            if let Some(&unwind) = ops.get(1) {
+                f(BlockId::new(unwind));
+            }
+        }
+        Opcode::CatchSwitch => {
+            if let Some(EhAux::CatchSwitch {
+                handlers,
+                unwind_dest,
+                ..
+            }) = aux_eh.get(inst.aux as usize)
+            {
+                for &h in handlers {
+                    f(h);
+                }
+                if let Some(u) = *unwind_dest {
+                    f(u);
+                }
+            }
+        }
+        Opcode::CatchRet => {
+            if let Some(&t) = ops.get(1) {
+                f(BlockId::new(t));
+            }
+        }
+        Opcode::CleanupRet => {
+            if inst.flags.contains(InstFlags::HAS_UNWIND_DEST)
+                && let Some(&t) = ops.get(1)
+            {
+                f(BlockId::new(t));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CallingConv, ModuleBuilder, TargetSpec, TypeId, verify_module};
+
+    #[test]
+    fn recompute_cfg_dedups_large_switch_deterministically() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "large_switch_cfg",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_entry, bb_def, targets);
+        {
+            let mut fb = mb.build_function(fid);
+            let key = fb.param(0);
+            bb_entry = fb.create_block();
+            bb_def = fb.create_block();
+            // > 64 blocks to exercise the heap timestamp path as well as heavy duplication.
+            let mut t = Vec::with_capacity(80);
+            for _ in 0..80 {
+                t.push(fb.create_block());
+            }
+            targets = t;
+
+            fb.switch_to_block(bb_entry);
+            let mut cases = Vec::with_capacity(2000);
+            for i in 0..2000u128 {
+                // Deliberately repeat targets in a non-trivial order, including `bb_def`.
+                let tgt = if i % 17 == 0 {
+                    bb_def
+                } else {
+                    targets[(i as usize) % targets.len()]
+                };
+                cases.push((i, tgt));
+            }
+            fb.switch(key, bb_def, cases);
+
+            fb.switch_to_block(bb_def);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+
+            for (idx, &bb) in targets.iter().enumerate() {
+                fb.switch_to_block(bb);
+                let c = fb.const_int(TypeId::I64, idx as u128 + 1);
+                fb.ret(&[c]);
+            }
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let func = module.defined_func_mut(fid).unwrap();
+        func.recompute_cfg();
+
+        // Exact appearance order: `bb_def` first (from Switch default), then each unique
+        // case target in order of first occurrence (i=68 hits i%17==0 so `targets[68]` is last).
+        let succs = func.block_succs(bb_entry);
+        assert_eq!(succs.len(), 1 + targets.len());
+        assert_eq!(succs[0], bb_def);
+        assert_eq!(succs[1], targets[1]);
+        assert_eq!(*succs.last().unwrap(), targets[68]);
+
+        for &bb in std::iter::once(&bb_def).chain(targets.iter()) {
+            assert_eq!(func.block_preds(bb), &[bb_entry]);
+        }
+        verify_module(&module).expect("module must verify after recompute_cfg");
+    }
+}

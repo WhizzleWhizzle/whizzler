@@ -1,0 +1,15 @@
+[package]
+name = "wz-runtime"
+description = "Clean-room runtime, jobserver worker pool, WFC6/Rmeta caches, env registry, LTO envelope, and incremental path helpers for Whizzler v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+blake3.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

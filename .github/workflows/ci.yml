@@ -1,0 +1,249 @@
+name: Cross-Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  WHIZZLER_NIGHTLY_TOOLCHAIN: nightly-2026-11-13
+
+jobs:
+  release-packager:
+    name: Release Packager Self-Tests
+    runs-on: [self-hosted, Linux, X64, whizzler]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run release packager self-tests
+        run: python3 scripts/package_release.py --self-test
+
+  workspace-stable:
+    name: Workspace Stable (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs_on: [self-hosted, Linux, X64, whizzler]
+            target: x86_64-unknown-linux-gnu
+          - runs_on: [self-hosted, macOS, ARM64, whizzler]
+            target: aarch64-apple-darwin
+          - runs_on: [self-hosted, Windows, X64, whizzler]
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache Cargo artifacts
+        if: runner.environment != 'self-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: stable-${{ matrix.target }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run workspace clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  nightly-backend:
+    name: Nightly wz-mir & Parity (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs_on: [self-hosted, Linux, X64, whizzler]
+            target: x86_64-unknown-linux-gnu
+            dylib: librustc_codegen_whizzler_v2.so
+            daemon: whizzlerd-v2
+            whizzler: whizzler
+          - runs_on: [self-hosted, macOS, ARM64, whizzler]
+            target: aarch64-apple-darwin
+            dylib: librustc_codegen_whizzler_v2.dylib
+            daemon: whizzlerd-v2
+            whizzler: whizzler
+          - runs_on: [self-hosted, Windows, X64, whizzler]
+            target: x86_64-pc-windows-msvc
+            dylib: rustc_codegen_whizzler_v2.dll
+            daemon: whizzlerd-v2.exe
+            whizzler: whizzler.exe
+    runs-on: ${{ matrix.runs_on }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-13
+          components: rustc-dev, llvm-tools-preview
+
+      - name: Cache Cargo artifacts
+        if: runner.environment != 'self-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-${{ matrix.target }}
+          workspaces: |
+            . -> target
+            v2/crates/wz-mir -> v2/crates/wz-mir/target
+
+      - name: Build wz-mir plugin and whizzlerd-v2 daemon
+        run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+
+      - name: Run wz-mir and whizzlerd-v2 tests
+        run: >
+          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          --lib --bin whizzlerd-v2
+          --test subsystems_and_daemon
+          --test daemon_and_loader_regressions
+          --test abi_attrs_lowering
+          --test backend_seam_regressions
+          --test lowering_regressions
+          --test e2e_rustc_interpreter
+
+      - name: Run wz-mir native ARM64 e2e tests (macOS ARM64)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: >
+          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          --test e2e_native_arm64
+
+      - name: Run wz-mir Windows native and SEH tests (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked
+          --test e2e_native_win64
+          --test windows_and_seh_seams
+
+      - name: Build whizzler conductor
+        run: cargo +nightly-2026-11-13 build --release -p whizzler-conductor --locked
+
+      - name: Smoke-test kit deploy and daemon trial launch (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHIZZLER_HOME="$(mktemp -d)"
+          trap 'rm -rf "$WHIZZLER_HOME"' EXIT
+          export WHIZZLER_HOME
+          ./target/release/${{ matrix.whizzler }} kit deploy \
+            --plugin "$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+            --whizzlerd "$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
+          test -f "$WHIZZLER_HOME/bin/${{ matrix.daemon }}"
+          test -f "$WHIZZLER_HOME/backend/${{ matrix.dylib }}"
+          "$WHIZZLER_HOME/bin/${{ matrix.whizzler }}" checkup --format json
+
+      - name: Smoke-test kit deploy and daemon trial launch (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WHIZZLER_HOME = Join-Path $env:RUNNER_TEMP "wz-ci-home"
+          if (Test-Path $env:WHIZZLER_HOME) { Remove-Item -Recurse -Force $env:WHIZZLER_HOME }
+          & .\target\release\${{ matrix.whizzler }} kit deploy `
+            --plugin "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}" `
+            --whizzlerd "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
+          if (-not (Test-Path "$env:WHIZZLER_HOME\bin\${{ matrix.daemon }}")) { throw "missing daemon" }
+          if (-not (Test-Path "$env:WHIZZLER_HOME\backend\${{ matrix.dylib }}")) { throw "missing plugin" }
+          & "$env:WHIZZLER_HOME\bin\${{ matrix.whizzler }}" checkup --format json
+
+      - name: Run LLVM differential parity gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+            cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+
+      - name: Run LLVM differential parity gate (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
+          cargo +nightly-2026-11-13 test -p whizzler-conductor --test llvm_diff_gate --locked
+
+      - name: Run fast-edit gate (macOS ARM64)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+          WHIZZLER_POOL_EXE="$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \
+            cargo +nightly-2026-11-13 test -p whizzler-conductor --test fast_edit_gate --locked
+
+      - name: Run fast-edit gate (Windows x86-64)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
+          $env:WHIZZLER_POOL_EXE = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
+          cargo +nightly-2026-11-13 test -p whizzler-conductor --test fast_edit_gate --locked
+
+      - name: Run live plugin, pool & fast-edit surface gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            surface_kit_deploy_into_a_scratch_home
+            surface_build_restores_with_the_plugin
+            surface_pool_lists_workers_and_never_reuses_one_across_depot_roots
+            surface_pooled_compiles_see_included_files_change
+            surface_builds_survive_workers_dying_mid_compile
+          )
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            tests+=(
+              surface_fast_edit_patches_a_leaf_crate_like_a_full_build
+              surface_fast_edit_never_patches_over_code_it_did_not_recompile
+              surface_fast_edit_needs_every_changed_binary_baseline
+              surface_module_files_read_by_include_macros_compile_in_full
+              surface_cargo_build_after_a_fast_patch_links_cleanly
+              surface_patch_linker_reports_patch_links
+            )
+          fi
+          WZ_GATE_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+          WZ_GATE_TOOLCHAIN="${{ env.WHIZZLER_NIGHTLY_TOOLCHAIN }}" \
+            cargo +nightly-2026-11-13 test -p whizzler-conductor --test surface_gate --locked -- "${tests[@]}"
+
+      - name: Run live plugin, pool & fast-edit surface gate (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WZ_GATE_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
+          $env:WZ_GATE_TOOLCHAIN = "${{ env.WHIZZLER_NIGHTLY_TOOLCHAIN }}"
+          cargo +nightly-2026-11-13 test -p whizzler-conductor --test surface_gate --locked -- `
+            surface_kit_deploy_into_a_scratch_home `
+            surface_build_restores_with_the_plugin `
+            surface_pool_lists_workers_and_never_reuses_one_across_depot_roots `
+            surface_pooled_compiles_see_included_files_change `
+            surface_fast_edit_patches_a_leaf_crate_like_a_full_build `
+            surface_fast_edit_never_patches_over_code_it_did_not_recompile `
+            surface_fast_edit_needs_every_changed_binary_baseline `
+            surface_module_files_read_by_include_macros_compile_in_full `
+            surface_cargo_build_after_a_fast_patch_links_cleanly `
+            surface_patch_linker_reports_patch_links

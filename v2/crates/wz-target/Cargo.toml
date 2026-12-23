@@ -1,0 +1,10 @@
+[package]
+name = "wz-target"
+description = "Target architecture, ABI, optimization level, and CPU feature specifications for Whizzler v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]

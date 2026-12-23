@@ -1,0 +1,416 @@
+//! What the wrapper adds to a unit (§2.4 step 5, §3.2.4, §4.3, §4.7): flags on top of
+//! Cargo's arguments and the per-unit environment of the compiler.
+
+use std::ffi::{OsStr, OsString};
+
+use wz_runtime::conductor::env_registry::{lookup, Readers};
+
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::rustcwrap::backend_choice::UnitPlace;
+use crate::rustcwrap::invocation::RustcLine;
+use crate::rustcwrap::remap::UnitRelocation;
+use crate::rustcwrap::route::{Handoff, NightlyGate};
+use crate::seams::UnitShape;
+
+/// Per-unit variables the wrapper owns; inherited copies are always dropped first.
+const PER_UNIT_VARS: [&str; 5] = [names::LTO_STASH, names::LTO_STASH_ID, names::LTO_SKIP, names::LIBS_LAZY_ONE, names::CLOCK_RUN_ID];
+
+/// The default host-macro optimisation level.
+const HOST_MACRO_OPT_DEFAULT: &str = "1";
+
+/// A unit as the compiler will see it.
+#[derive(Clone, Debug, Default)]
+pub struct UnitDress {
+    /// Every injected flag, in order, appended after Cargo's arguments.
+    pub flags: Vec<String>,
+    /// Non-UTF-8 injected flags (such as a non-UTF-8 `-Zcodegen-backend=<path>`) so they
+    /// are never silently dropped when spawning rustc.
+    pub os_flags: Vec<OsString>,
+    /// The injected flags that enter the unit key (no `-Zthreads`, no plugin path).
+    pub keyed_flags: Vec<String>,
+    /// Policy tags that enter the unit key.
+    pub tags: Vec<&'static str>,
+    /// The compiler's environment.
+    pub env: ConductorEnv,
+    /// A linker redirect was added (the unit is then never stored).
+    pub redirected: bool,
+}
+
+/// What `dress_unit` needs besides the parsed line.
+pub struct DressInputs<'a> {
+    pub handoff: &'a Handoff,
+    pub line: &'a RustcLine,
+    pub place: &'a UnitPlace<'a>,
+    pub plugin_unit: bool,
+    pub relocation: &'a UnitRelocation,
+    pub timings_tag: Option<&'a str>,
+}
+
+/// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off
+/// and the host-macro defaults.
+const FRONT_END_ONLY: [&str; 3] = [names::REMAP_OFF, names::MACRO_FORCE, names::MACRO_OFF];
+
+/// True when §3.2.4 keeps this variable away from a plugin unit: a named front-end-only
+/// variable, or a registered binary-owned name the plugin neither reads nor knows (it
+/// would turn the LTO object cache off). Everything the compiler reads, every
+/// LTO-cache-safe name and every unregistered name reaches rustc unchanged.
+fn kept_from_plugin(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    if FRONT_END_ONLY.contains(&name) {
+        return true;
+    }
+    lookup(name).is_some_and(|var| !var.lto_cache_safe && !var.readers.contains(Readers::COMPILER))
+}
+
+pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
+    let DressInputs { handoff, line, place, plugin_unit, relocation, .. } = *inputs;
+    let mut dress = UnitDress { env: base.clone(), ..UnitDress::default() };
+    for var in PER_UNIT_VARS {
+        dress.env.remove(var);
+    }
+    let push = |dress: &mut UnitDress, flag: String, keyed: bool| {
+        if keyed {
+            dress.keyed_flags.push(flag.clone());
+        }
+        dress.flags.push(flag);
+    };
+
+    if plugin_unit && let Some(plugin) = handoff.plugin.as_deref() {
+        match plugin.to_str() {
+            Some(text) => push(&mut dress, format!("-Zcodegen-backend={text}"), false),
+            None => {
+                let mut raw = OsString::from("-Zcodegen-backend=");
+                raw.push(plugin.as_os_str());
+                dress.os_flags.push(raw);
+            }
+        }
+    }
+    for remap in &relocation.remaps {
+        push(&mut dress, remap.clone(), true);
+    }
+    if relocation.relocated {
+        dress.tags.push("relocated");
+    }
+    let nightly_ok = handoff.nightly == NightlyGate::Open || (plugin_unit && handoff.nightly == NightlyGate::PluginUnits);
+    if let Some(n) = handoff.zthreads.filter(|n| *n > 1)
+        && nightly_ok
+        && !line.has_unstable("threads")
+    {
+        push(&mut dress, format!("-Zthreads={n}"), false);
+    }
+    if plugin_unit && place.host_side && line.opt_level().is_none() {
+        let opt = handoff.macro_opt.as_deref().unwrap_or(HOST_MACRO_OPT_DEFAULT);
+        push(&mut dress, format!("-Copt-level={opt}"), true);
+    }
+    if plugin_unit && handoff.compile_std && line.opt_level() == Some("3") && sysroot_crate(line) {
+        push(&mut dress, "-Copt-level=2".to_string(), true);
+    }
+    let host = handoff.host.as_deref().unwrap_or("");
+    let target = place.target;
+    if target.contains("-linux-musl") && !host.contains("-linux-") && !line.user_linker() && line.links_artifact() {
+        push(&mut dress, "-Clinker=rust-lld".to_string(), true);
+    }
+    let apple_link = host.contains("-apple-darwin") && target.contains("-apple-darwin") && line.links_artifact();
+    let user_has_oso_prefix = line.words.iter().any(|w| w.contains("-oso_prefix"));
+    if apple_link
+        && !user_has_oso_prefix
+        && (relocation.relocated || (handoff.remap && line.user_remap))
+        && let Some(yard) = handoff.yard.as_deref()
+    {
+        // Use the canonical yard path when available (e.g. `/private/tmp/...` on macOS) so
+        // ld64 strips `N_OSO` prefixes even when Cargo's `trim-paths` sets `line.user_remap`.
+        // Skip if `yard` contains `,` (which splits `-Wl,` arguments).
+        let resolved = std::fs::canonicalize(yard).unwrap_or_else(|_| yard.to_path_buf());
+        if let Some(yard_str) = resolved.to_str()
+            && !yard_str.contains(',')
+        {
+            push(&mut dress, format!("-Clink-arg=-Wl,-oso_prefix,{}/", yard_str.trim_end_matches('/')), false);
+        }
+    }
+    if apple_link && line.makes_macro_lib() && let Some(stem) = line.artifact_stem() {
+        push(&mut dress, format!("-Clink-arg=-Wl,-install_name,@rpath/lib{stem}.dylib"), true);
+    }
+    if line.links_artifact() && line.yields_exe() {
+        let shape = UnitShape {
+            target,
+            host,
+            // §2.5: never build scripts; LLVM units have no deltas to patch in.
+            dev_exe: plugin_unit && !line.is_setup_script() && line.opt_level().is_none_or(|o| o == "0"),
+            user_linker: line.user_linker(),
+            opt: line.opt_level().is_some_and(|o| o != "0"),
+            stripped: line.knob("strip").is_some_and(|s| s != "none"),
+        };
+        if let Some(redirect) = crate::splice::redirect_for(&shape) {
+            for flag in redirect.rustc_args {
+                push(&mut dress, flag, true);
+            }
+            for (k, v) in redirect.env {
+                dress.env.set(k, v);
+            }
+            dress.redirected = true;
+        }
+    }
+
+    if plugin_unit {
+        let strip: Vec<_> = dress
+            .env
+            .pairs()
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| kept_from_plugin(k))
+            .collect();
+        for name in strip {
+            if let Some(name) = name.to_str() {
+                dress.env.remove(name);
+            }
+        }
+        if let Some(tag) = inputs.timings_tag {
+            dress.env.set(names::CLOCK_RUN_ID, tag);
+        }
+        if handoff.nightly == NightlyGate::PluginUnits && base.present_value(names::RUSTC_BOOTSTRAP).is_none() {
+            dress.env.set(names::RUSTC_BOOTSTRAP, "1");
+        }
+        if dress.env.get(names::CACHE_DIR).is_none()
+            && let Some(root) = handoff.cache_root.as_deref()
+        {
+            dress.env.set(names::CACHE_DIR, whizzler_depot::Depot::at(root.to_path_buf()).mono_dir());
+        }
+    }
+    dress
+}
+
+/// A standard-library crate built from the sysroot sources (`-Zbuild-std`).
+fn sysroot_crate(line: &RustcLine) -> bool {
+    line.input.as_deref().is_some_and(|i| i.contains("/lib/rustlib/src/rust/library/") || i.contains("\\lib\\rustlib\\src\\rust\\library\\"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rustcwrap::backend_choice::{host_side, unit_target};
+    use crate::rustcwrap::invocation::read_rustc_line;
+    use crate::rustcwrap::route::read_handoff;
+    use std::ffi::OsString;
+
+    fn env_of(pairs: &[(&str, &str)]) -> ConductorEnv {
+        ConductorEnv::seeded_with(pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))))
+    }
+
+    fn handoff(host: &str, extra: &[(&str, &str)]) -> Handoff {
+        let mut pairs = vec![
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:aa"),
+            ("__WHIZZLER_GEN_DYLIB", "/p/libplugin.dylib"),
+            ("__WHIZZLER_TC_HOST", host),
+            ("__WHIZZLER_GEN_MACRO_EPOCH", "1"),
+            ("__WHIZZLER_TC_BOOTSTRAP", "1"),
+            ("__WHIZZLER_CPU_ZTHREADS", "4"),
+            ("__WHIZZLER_TREE_YARD", "/w/target"),
+            ("WHIZZLER_LTO", "auto"),
+        ];
+        pairs.extend_from_slice(extra);
+        read_handoff(&env_of(&pairs)).unwrap()
+    }
+
+    fn dress(h: &Handoff, args: &str, plugin_unit: bool, relocated: bool, base: &ConductorEnv) -> UnitDress {
+        let line = read_rustc_line(args.split_whitespace().map(str::to_string).collect()).unwrap();
+        let place = UnitPlace { target: unit_target(h, &line), host_side: host_side(h, &line) };
+        let relocation = UnitRelocation { relocated, remaps: vec!["--remap-path-prefix=/w=/whizzler-workspace".into()], ..Default::default() };
+        let inputs = DressInputs {
+            handoff: h,
+            line: &line,
+            place: &place,
+            plugin_unit,
+            relocation: &relocation,
+            timings_tag: Some("t1"),
+        };
+        dress_unit(&inputs, base)
+    }
+
+    #[test]
+    fn v2_uses_the_selected_plugin_with_pool_and_splice_enabled_and_without_v1_link_hooks() {
+        let host = if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "aarch64-apple-darwin" };
+        let h_v1 = handoff(host, &[]);
+        let h_v2 = handoff(host, &[("__WHIZZLER_GEN_ENGINE", "whizzler-v2:ab")]);
+        assert!(!h_v2.pool_off && !h_v2.lazy_libs_off);
+        let h_no_pool = handoff(
+            host,
+            &[("__WHIZZLER_GEN_ENGINE", "whizzler-v2:ab"), ("WHIZZLER_POOL_OFF", "1")],
+        );
+        assert!(h_no_pool.pool_off && !h_no_pool.lazy_libs_off);
+        let h_eager = handoff(
+            host,
+            &[("__WHIZZLER_GEN_ENGINE", "whizzler-v2:ab"), ("WHIZZLER_LAZY_LIBS", "0")],
+        );
+        assert!(h_eager.lazy_libs_off);
+        let exe_shape = UnitShape { target: host, host, dev_exe: true, user_linker: false, opt: false, stripped: false };
+        let expected_redirect = crate::splice::redirect_for(&exe_shape);
+        for kind in ["lib", "bin", "proc-macro"] {
+            let args = format!("--crate-name example main.rs --crate-type {kind} --emit=link");
+            let d_v1 = dress(&h_v1, &args, true, false, &ConductorEnv::default());
+            let d_v2 = dress(&h_v2, &args, true, false, &ConductorEnv::default());
+            assert!(d_v2.flags.iter().any(|f| f == "-Zcodegen-backend=/p/libplugin.dylib"));
+            assert_eq!(d_v2.flags, d_v1.flags, "{kind}: v2 flags match v1");
+            assert_eq!(d_v2.tags, d_v1.tags, "{kind}: v2 tags match v1");
+            assert_eq!(d_v2.redirected, d_v1.redirected, "{kind}: v2 redirect matches v1");
+            if kind == "bin" {
+                assert_eq!(d_v2.redirected, expected_redirect.is_some());
+                if let Some(redirect) = &expected_redirect {
+                    for flag in &redirect.rustc_args {
+                        assert!(d_v2.flags.contains(flag), "missing splice flag {flag} in {:?}", d_v2.flags);
+                    }
+                    for (k, v) in &redirect.env {
+                        let key = k.to_str().expect("UTF-8 redirect env key");
+                        assert_eq!(d_v2.env.get(key), Some(v.as_os_str()), "missing splice env {key}");
+                    }
+                }
+            } else {
+                assert!(!d_v2.redirected, "{kind} must not redirect");
+            }
+            for name in [names::LIBS_LAZY_ONE, names::LTO_SKIP, names::LTO_STASH, names::LTO_STASH_ID] {
+                assert!(d_v2.env.get(name).is_none(), "{kind}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_units_on_stable_get_the_backend_bootstrap_and_threads() {
+        let h = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[("WHIZZLER_LTO", "auto"), ("WHIZZLER_STRICT", "1"), ("WHIZZLER_SPLICE_REPORT", "1"), ("__WHIZZLER_NO_LTO", "x")]);
+        let d = dress(&h, "--crate-name a a.rs --crate-type lib", true, true, &base);
+        assert_eq!(d.flags[0], "-Zcodegen-backend=/p/libplugin.dylib");
+        assert!(d.flags.contains(&"-Zthreads=4".to_string()));
+        assert!(!d.keyed_flags.iter().any(|f| f.starts_with("-Zthreads") || f.starts_with("-Zcodegen-backend")));
+        assert_eq!(d.env.text("RUSTC_BOOTSTRAP"), Some("1"));
+        assert_eq!(d.env.text("__WHIZZLER_LAZY_LIB"), None);
+        assert_eq!(d.env.text("__WHIZZLER_NO_LTO"), None, "inherited per-unit variables are dropped");
+        assert_eq!(d.env.text("__WHIZZLER_LTO_CACHE"), None);
+        assert_eq!(d.env.text("__WHIZZLER_LTO_CACHE_ID"), None);
+        assert_eq!(d.env.text("__WHIZZLER_TIMINGS_ID"), Some("t1"));
+        for (name, _) in d.env.pairs() {
+            assert!(!kept_from_plugin(&name), "{name:?} should have been stripped");
+        }
+        assert_eq!(d.tags, vec!["relocated"]);
+    }
+
+    #[test]
+    fn plugin_units_keep_compiler_knobs_and_lose_only_front_end_variables() {
+        let h = handoff("aarch64-apple-darwin", &[]);
+        let kept = ["WHIZZLER_LTO_RAW", "WHIZZLER_DYLIB_LTO", "WHIZZLER_VERIFY", "WHIZZLER_STRICT", "WHIZZLER_GATE_UNREGISTERED"];
+        let gone = ["WHIZZLER_REMAP_OFF", "WHIZZLER_MACRO_FORCE", "WHIZZLER_MACRO_OFF", "WHIZZLER_FAST_INSTALL_OFF"];
+        let all_on: Vec<(&str, &str)> = kept.iter().chain(&gone).map(|name| (*name, "1")).collect();
+        let d = dress(&h, "--crate-name a a.rs --crate-type lib", true, false, &env_of(&all_on));
+        let seen: Vec<Option<&str>> = kept.iter().chain(&gone).map(|name| d.env.text(name)).collect();
+        assert_eq!(seen[..kept.len()], [Some("1"); 5], "compiler knobs reach the plugin");
+        assert_eq!(seen[kept.len()..], [None; 4], "front-end-only variables are stripped");
+        // Every registered compiler-read variable survives.
+        for var in wz_runtime::conductor::env_registry::REGISTRY {
+            if var.readers.contains(Readers::COMPILER) {
+                assert!(!kept_from_plugin(OsStr::new(var.name)), "{}", var.name);
+            }
+        }
+    }
+
+    #[test]
+    fn llvm_units_on_stable_get_no_nightly_flags() {
+        let h = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[("WHIZZLER_STRICT", "1")]);
+        let d = dress(&h, "--crate-name a a.rs --crate-type lib", false, false, &base);
+        assert!(!d.flags.iter().any(|f| f.starts_with("-Z")), "{:?}", d.flags);
+        assert_eq!(d.env.text("RUSTC_BOOTSTRAP"), None);
+        assert_eq!(d.env.text("WHIZZLER_STRICT"), Some("1"), "LLVM units keep the environment");
+        let nightly = handoff("aarch64-apple-darwin", &[("__WHIZZLER_TC_BOOTSTRAP", "nightly")]);
+        assert!(dress(&nightly, "--crate-name a a.rs", false, false, &base).flags.contains(&"-Zthreads=4".to_string()));
+        assert!(!dress(&nightly, "--crate-name a a.rs -Zthreads=2", false, false, &base).flags.contains(&"-Zthreads=4".to_string()));
+    }
+
+    #[test]
+    fn budget_share_puts_dressed_units_on_the_parallel_lane() {
+        use wz_runtime::conductor::driver_contract::wants_parallel_frontend;
+        let lane_args = |zthreads: &str, args: &str| {
+            let h = handoff("aarch64-apple-darwin", &[("__WHIZZLER_CPU_ZTHREADS", zthreads)]);
+            let d = dress(&h, args, true, false, &env_of(&[]));
+            let mut all: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+            all.extend(d.flags);
+            all
+        };
+        assert!(wants_parallel_frontend(&lane_args("4", "--crate-name a a.rs --crate-type lib")));
+        assert!(wants_parallel_frontend(&lane_args("2", "--crate-name a a.rs --crate-type lib")));
+        assert!(!wants_parallel_frontend(&lane_args("1", "--crate-name a a.rs --crate-type lib")), "1 = serial lane");
+        assert!(!wants_parallel_frontend(&lane_args("4", "--crate-name a a.rs -Zthreads=1")), "the user's flag wins");
+    }
+
+    #[test]
+    fn host_units_get_macro_opt_and_no_lto_and_apple_link_args() {
+        let h = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[]);
+        let pm = dress(&h, "--crate-name m m.rs --crate-type proc-macro -C extra-filename=-9", true, true, &base);
+        let wanted = ["-Copt-level=1", "-Clink-arg=-Wl,-install_name,@rpath/libm-9.dylib", "-Clink-arg=-Wl,-oso_prefix,/w/target/"];
+        let missing: Vec<&str> = wanted.into_iter().filter(|flag| !pm.flags.iter().any(|f| f == flag)).collect();
+        assert!(missing.is_empty(), "missing {missing:?} in {:?}", pm.flags);
+        assert_eq!((pm.env.text("__WHIZZLER_NO_LTO"), pm.env.text("__WHIZZLER_LAZY_LIB")), (None, None));
+        let opt = dress(&h, "--crate-name m m.rs --crate-type proc-macro -C opt-level=3", true, true, &base);
+        assert!(!opt.flags.iter().any(|f| f.starts_with("-Copt-level")), "the user's opt-level wins");
+    }
+
+    #[test]
+    fn apple_link_emits_oso_prefix_even_when_cargo_trim_paths_sets_user_remap() {
+        let h = handoff("aarch64-apple-darwin", &[("__WHIZZLER_TREE_REMAP", "1")]);
+        let base = env_of(&[]);
+        // Cargo `trim-paths = "all"` passes `--remap-path-prefix=...`, which sets `line.user_remap = true`
+        // and leaves `relocation.relocated = false`. We must still emit `-Wl,-oso_prefix,<yard>/`.
+        let d = dress(
+            &h,
+            "--crate-name omp_diff src/lib.rs --crate-type bin --emit=link --remap-path-prefix=/w=.",
+            true,
+            false,
+            &base,
+        );
+        assert!(
+            d.flags.contains(&"-Clink-arg=-Wl,-oso_prefix,/w/target/".to_string()),
+            "expected -Wl,-oso_prefix even with user_remap: {:?}",
+            d.flags
+        );
+        // When WHIZZLER_REMAP_OFF disables remap in handoff, do not emit -oso_prefix.
+        let h_off = handoff("aarch64-apple-darwin", &[("__WHIZZLER_TREE_REMAP", "0")]);
+        let d_off = dress(
+            &h_off,
+            "--crate-name omp_diff src/lib.rs --crate-type bin --emit=link --remap-path-prefix=/w=.",
+            true,
+            false,
+            &base,
+        );
+        assert!(!d_off.flags.iter().any(|f| f.contains("-oso_prefix")), "{:?}", d_off.flags);
+        // Skip if user args already pass -oso_prefix or yard contains a comma.
+        let d_existing = dress(
+            &h,
+            "--crate-name omp_diff src/lib.rs --crate-type bin --emit=link -Clink-arg=-Wl,-oso_prefix,/custom/",
+            true,
+            true,
+            &base,
+        );
+        assert!(!d_existing.flags.iter().any(|f| f.contains("-oso_prefix")), "{:?}", d_existing.flags);
+        let h_comma = handoff("aarch64-apple-darwin", &[("__WHIZZLER_TREE_YARD", "/w/a,b/target")]);
+        let d_comma = dress(
+            &h_comma,
+            "--crate-name omp_diff src/lib.rs --crate-type bin --emit=link",
+            true,
+            true,
+            &base,
+        );
+        assert!(!d_comma.flags.iter().any(|f| f.contains("-oso_prefix")), "{:?}", d_comma.flags);
+    }
+
+    #[test]
+    fn cross_linker_for_musl_off_linux() {
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[]);
+        let d = dress(&mac, "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-musl", true, false, &base);
+        assert!(d.flags.contains(&"-Clinker=rust-lld".to_string()));
+        let linux = handoff("x86_64-unknown-linux-gnu", &[]);
+        let d = dress(&linux, "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-musl", true, false, &base);
+        assert!(!d.flags.contains(&"-Clinker=rust-lld".to_string()));
+        let user = dress(&mac, "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-musl -C linker=cc", true, false, &base);
+        assert!(!user.flags.contains(&"-Clinker=rust-lld".to_string()));
+    }
+}

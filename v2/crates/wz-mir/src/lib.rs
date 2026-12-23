@@ -1,0 +1,71 @@
+//! Clean-Room Whizzler v2 `rustc_codegen_ssa` Bridge (`wz-mir`).
+//!
+//! Lowers rustc MIR directly into verified `wz-ir` SSA modules with zero LLVM
+//! dependency, plugs into `wz-opt` / `wz-arm64` / `wz-x86_64` via the clean
+//! [`ModuleOptimizer`] and [`CodegenEmitter`] traits, and exports the exact
+//! 6 daemon symbols required by `whizzlerd-v2`.
+
+#![feature(rustc_private)]
+#![allow(internal_features)]
+
+extern crate rustc_abi;
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
+extern crate rustc_codegen_ssa;
+extern crate rustc_data_structures;
+extern crate rustc_driver;
+extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_index;
+extern crate rustc_metadata;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_structures;
+extern crate rustc_symbol_mangling;
+extern crate rustc_target;
+
+pub mod abi;
+pub mod allocator;
+pub mod asm;
+pub mod builder;
+pub mod consts;
+pub mod cx;
+pub mod debuginfo;
+pub mod delta_compile;
+pub mod driver;
+pub mod fast_deps;
+pub mod intrinsics;
+pub mod lto;
+pub mod pre_lto;
+pub mod pruning_loader;
+pub mod repr;
+pub mod rmeta_loader;
+pub mod rustc_compat;
+pub mod simd;
+pub mod timings;
+pub mod types;
+
+use rustc_codegen_ssa::traits::CodegenBackend;
+
+// The 6 authoritative daemon seam exports + pluggable backend pipeline traits.
+pub use crate::delta_compile::{
+    DeltaCompileReport, DeltaFallbackReason, compile_hotpatch_direct, try_compile_delta,
+    verify_delta_module_against_base, verify_delta_module_against_symbols,
+};
+pub use crate::driver::{
+    Arm64Emitter, CodegenEmitter, EmitOptions, ModuleOptimizer, NoMachineBackendEmitter,
+    NoopOptimizer, WzCodegenBackend, WzIrObjectEmitter, WzOptOptimizer, X86_64Emitter,
+    enable_ram_body_cache, register_pipeline, reset_daemon_state,
+};
+pub use crate::pruning_loader::{
+    PruningFileLoader, VaultStats, make_pruning_file_loader, reset_vault_stats,
+    snapshot_vault_stats,
+};
+pub use crate::rmeta_loader::CachingMetadataLoader;
+
+/// Entry point dynamically loaded by `rustc -Zcodegen-backend=librustc_codegen_whizzler_v2.dylib`.
+#[unsafe(no_mangle)]
+pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    Box::new(WzCodegenBackend::new())
+}

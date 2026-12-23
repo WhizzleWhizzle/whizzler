@@ -1,0 +1,326 @@
+//! The fast-edit state record (D5): `<P>/.whizzler-delta/hot-state.json`, the last
+//! successful `build` as Cargo saw it: the shaping print (the whole-tree key's fields
+//! without Git), cwd, Cargo words (without `-j`), every local unit of the build with the
+//! sources its dep-info names, the files that always mean a full build (manifests, the
+//! lock file, build-script watches and feeds), the packages whose build script reruns
+//! on any change, and every environment variable the build read.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use wz_runtime::conductor::driver_contract::delta_dir_for;
+
+use super::recipe::{SourceStamp, hex_decode_32, hex_encode_32};
+
+const STATE_LEAF: &str = "hot-state.json";
+const STATE_FORMAT: u64 = 2;
+
+/// What a local unit of the recorded build is (the listing's view).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GearRole {
+    Lib,
+    Bin,
+    /// Anything fast edit never recompiles: proc macros, build scripts, harnesses.
+    Fixed,
+}
+
+impl GearRole {
+    fn word(self) -> &'static str {
+        match self {
+            GearRole::Lib => "lib",
+            GearRole::Bin => "bin",
+            GearRole::Fixed => "fixed",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<GearRole> {
+        Some(match word {
+            "lib" => GearRole::Lib,
+            "bin" => GearRole::Bin,
+            "fixed" => GearRole::Fixed,
+            _ => return None,
+        })
+    }
+}
+
+/// One local unit of the recorded build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotGear {
+    pub role: GearRole,
+    pub name: String,
+    /// Cargo's outputs: the rlib (libraries) or the uplifted executable (binaries).
+    pub outputs: Vec<PathBuf>,
+    /// Indices into [`HotState::sources`].
+    pub inputs: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotState {
+    pub shape: String,
+    pub cwd: PathBuf,
+    pub cargo_words: Vec<String>,
+    /// Every local source a unit's dep-info names. `None`: the file did not exist.
+    pub sources: Vec<(PathBuf, Option<SourceStamp>)>,
+    /// Files whose change always means a full Cargo build.
+    pub pinned: Vec<(PathBuf, Option<SourceStamp>)>,
+    pub gears: Vec<HotGear>,
+    /// Packages whose build script names no `rerun-if-*` directive.
+    pub open_packages: Vec<PathBuf>,
+    /// Every variable the build read (`env!`, `rerun-if-env-changed`), as it was.
+    pub env_seen: Vec<(String, Option<String>)>,
+}
+
+pub fn hot_state_file(delta_dir: &Path) -> PathBuf {
+    delta_dir.join(STATE_LEAF)
+}
+
+/// The Cargo words with every job-count option removed (`-j N`, `-jN`, `--jobs[=]N`).
+pub fn words_without_jobs(words: &[OsString]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].to_string_lossy();
+        if w == "--" {
+            out.extend(words[i..].iter().map(|w| w.to_string_lossy().into_owned()));
+            break;
+        }
+        if w == "-j" || w == "--jobs" {
+            i += 2;
+            continue;
+        }
+        if (w.starts_with("-j") && w.len() > 2 && !w.starts_with("-j-")) || w.starts_with("--jobs=") {
+            i += 1;
+            continue;
+        }
+        out.push(w.into_owned());
+        i += 1;
+    }
+    out
+}
+
+fn render_stamps(stamps: &[(PathBuf, Option<SourceStamp>)]) -> Vec<Value> {
+    stamps
+        .iter()
+        .map(|(p, s)| match s {
+            Some(s) => json!([
+                p.to_string_lossy(),
+                s.len,
+                s.mod_ns.to_string(),
+                s.dev,
+                s.ino,
+                s.ctime_ns.to_string(),
+                s.content_hash.map(hex_encode_32),
+            ]),
+            None => json!([p.to_string_lossy(), null, null]),
+        })
+        .collect()
+}
+
+fn parse_stamps(v: &Value) -> Option<Vec<(PathBuf, Option<SourceStamp>)>> {
+    v.as_array()?
+        .iter()
+        .map(|row| {
+            let path = PathBuf::from(row.get(0)?.as_str()?);
+            let stamp = match (row.get(1)?.as_u64(), row.get(2)?.as_str()) {
+                (Some(len), Some(ns)) => {
+                    let dev = row.get(3).and_then(Value::as_u64).unwrap_or(0);
+                    let ino = row.get(4).and_then(Value::as_u64).unwrap_or(0);
+                    let ctime_ns = row.get(5).and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let content_hash = match row.get(6) {
+                        Some(Value::String(hex)) => Some(hex_decode_32(hex)?),
+                        Some(Value::Null) | None => None,
+                        _ => return None,
+                    };
+                    Some(SourceStamp { len, mod_ns: ns.parse().ok()?, dev, ino, ctime_ns, content_hash })
+                }
+                _ => None,
+            };
+            Some((path, stamp))
+        })
+        .collect()
+}
+
+/// A JSON array of strings; anything else is unreadable.
+fn texts(v: &Value) -> Option<Vec<String>> {
+    serde_json::from_value(v.clone()).ok()
+}
+
+impl HotGear {
+    fn as_hot_json(&self) -> Value {
+        let outputs: Vec<_> = self.outputs.iter().map(|p| p.to_string_lossy()).collect();
+        json!({ "role": self.role.word(), "name": self.name, "outputs": outputs, "inputs": self.inputs })
+    }
+}
+
+impl HotState {
+    pub fn render(&self) -> String {
+        json!({
+            "hot_state": STATE_FORMAT,
+            "shape": self.shape,
+            "cwd": self.cwd.to_string_lossy(),
+            "cargo_words": self.cargo_words,
+            "sources": render_stamps(&self.sources),
+            "pinned": render_stamps(&self.pinned),
+            "gears": self.gears.iter().map(HotGear::as_hot_json).collect::<Vec<_>>(),
+            "open_packages": self.open_packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "env_seen": self.env_seen,
+        })
+        .to_string()
+    }
+
+    pub fn parse(text: &str) -> Option<HotState> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        (v.get("hot_state")?.as_u64()? == STATE_FORMAT).then_some(())?;
+        let sources = parse_stamps(v.get("sources")?)?;
+        let gears = v
+            .get("gears")?
+            .as_array()?
+            .iter()
+            .map(|g| {
+                let inputs = g.get("inputs")?.as_array()?.iter().map(|i| i.as_u64().map(|i| i as usize)).collect::<Option<Vec<_>>>()?;
+                inputs.iter().all(|i| *i < sources.len()).then_some(())?;
+                Some(HotGear {
+                    role: GearRole::from_word(g.get("role")?.as_str()?)?,
+                    name: g.get("name")?.as_str()?.to_string(),
+                    outputs: texts(g.get("outputs")?)?.into_iter().map(PathBuf::from).collect(),
+                    inputs,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let env_seen = v
+            .get("env_seen")?
+            .as_array()?
+            .iter()
+            .map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str().map(str::to_string))))
+            .collect::<Option<Vec<_>>>()?;
+        Some(HotState {
+            shape: v.get("shape")?.as_str()?.to_string(),
+            cwd: PathBuf::from(v.get("cwd")?.as_str()?),
+            cargo_words: texts(v.get("cargo_words")?)?,
+            sources,
+            pinned: parse_stamps(v.get("pinned")?)?,
+            gears,
+            open_packages: texts(v.get("open_packages")?)?.into_iter().map(PathBuf::from).collect(),
+            env_seen,
+        })
+    }
+
+    pub fn read(delta_dir: &Path) -> Option<HotState> {
+        HotState::parse(&std::fs::read_to_string(hot_state_file(delta_dir)).ok()?)
+    }
+
+    pub fn write(&self, delta_dir: &Path) -> std::io::Result<()> {
+        whizzler_depot::swap_in_owner_note(&hot_state_file(delta_dir), self.render().as_bytes())
+    }
+
+    /// True when any `.whizzler-delta.o` currently exists in this build's delta directory.
+    /// Called only on the slow path when a source's inode/ctime changed while its content
+    /// hash still matches the baseline (a same-size, same-mtime revert).
+    fn has_live_delta(&self) -> bool {
+        let Some(delta_dir) = self.gears.iter().flat_map(|g| g.outputs.iter()).next().map(|p| delta_dir_for(p)) else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(&delta_dir) else {
+            return false;
+        };
+        entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".whizzler-delta.o")))
+    }
+
+    /// The first pinned file whose stamp changed (or that appeared or vanished).
+    pub fn first_pinned_change(&self) -> Option<&Path> {
+        self.pinned.iter().find(|(p, s)| !SourceStamp::matches_opt(s.as_ref(), p, || false)).map(|(p, _)| p.as_path())
+    }
+
+    /// The indices of the sources whose stamp changed.
+    pub fn changed_sources(&self) -> Vec<usize> {
+        let mut live_delta_cache: Option<bool> = None;
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, s))| {
+                !SourceStamp::matches_opt(s.as_ref(), p, || *live_delta_cache.get_or_insert_with(|| self.has_live_delta()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The indices of sources whose `(len, mod_ns)` still match the recorded stamp while
+    /// `(dev, ino, ctime_ns)` changed and either their content hash differs or a live
+    /// delta revert occurred. Cargo's `(size, mtime)` freshness check would silently miss
+    /// these edits when fast edit falls back to Cargo.
+    pub fn spoofed_same_size_mtime_sources(&self) -> Vec<usize> {
+        let mut live_delta_cache: Option<bool> = None;
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, s))| {
+                s.as_ref().is_some_and(|stamp| {
+                    stamp.is_spoofed_same_size_mtime_allowing_revert(p, || {
+                        *live_delta_cache.get_or_insert_with(|| self.has_live_delta())
+                    })
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// True when any pinned file (manifest, lockfile, build-script watch/feed) had a
+    /// spoofed same-size, same-mtime edit that Cargo's `(size, mtime)` check would miss.
+    pub fn has_spoofed_pinned(&self) -> bool {
+        self.pinned
+            .iter()
+            .any(|(p, s)| s.as_ref().is_some_and(|stamp| stamp.is_spoofed_same_size_mtime(p)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_state_ignores_job_counts() {
+        let words: Vec<OsString> = ["build", "-j", "8", "--release", "-j4", "--jobs=2", "--jobs", "3", "--", "-j", "9"].map(OsString::from).to_vec();
+        assert_eq!(words_without_jobs(&words), ["build", "--release", "--", "-j", "9"]);
+    }
+
+    #[test]
+    fn hot_state_round_trips_and_sees_changes() {
+        let dir: PathBuf = [std::env::temp_dir(), PathBuf::from(format!("wzhot-state-{}", std::process::id()))].iter().collect();
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let touch = |name: &str, body: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, body).unwrap();
+            file
+        };
+        let manifest = touch("Cargo.toml", "[package]");
+        let lib = touch("lib.rs", "pub fn a() {}");
+        let missing = dir.join("build.rs");
+        let state = HotState {
+            shape: "ab".into(),
+            cwd: dir.clone(),
+            cargo_words: vec!["build".into()],
+            sources: vec![(lib.clone(), SourceStamp::of(&lib))],
+            pinned: [manifest.clone(), missing.clone()].iter().map(|f| (f.clone(), SourceStamp::of(f))).collect(),
+            gears: vec![HotGear { role: GearRole::Lib, name: "gear".into(), outputs: vec![dir.join("libgear.rlib")], inputs: vec![0] }],
+            open_packages: vec![dir.clone()],
+            env_seen: [("FOO", Some("1")), ("BAR", None)].map(|(k, v)| (k.to_owned(), v.map(String::from))).to_vec(),
+        };
+        state.write(&dir).unwrap();
+        let read = HotState::read(&dir).expect("the state just written reads back");
+        assert_eq!(read, state);
+        assert_eq!((read.first_pinned_change(), read.changed_sources().len()), (None, 0));
+        touch("build.rs", "fn main() {}");
+        assert_eq!(read.first_pinned_change(), Some(missing.as_path()), "a new build script is a change");
+        touch("lib.rs", "pub fn a() { let _ = 1; }");
+        assert_eq!(read.changed_sources(), [0]);
+        let mut broken = state;
+        broken.gears[0].inputs[0] = 7;
+        assert_eq!(HotState::parse(&broken.render()), None, "an input index out of range is refused");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

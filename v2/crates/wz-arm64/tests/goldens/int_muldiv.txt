@@ -1,0 +1,30 @@
+00000 9b020c20 madd x0, x1, x2, x3
+00004 1b020c20 madd w0, w1, w2, w3
+00008 9b028c20 msub x0, x1, x2, x3
+0000c 9b067ca4 mul x4, x5, x6
+00010 1b067ca4 mul w4, w5, w6
+00014 9b06fca4 mneg x4, x5, x6
+00018 9b220c20 smaddl x0, w1, w2, x3
+0001c 9b228c20 smsubl x0, w1, w2, x3
+00020 9ba20c20 umaddl x0, w1, w2, x3
+00024 9ba28c20 umsubl x0, w1, w2, x3
+00028 9b227c20 smull x0, w1, w2
+0002c 9ba27c20 umull x0, w1, w2
+00030 9b22fc20 smnegl x0, w1, w2
+00034 9b427c20 smulh x0, x1, x2
+00038 9bcb7d49 umulh x9, x10, x11
+0003c 9ac20820 udiv x0, x1, x2
+00040 1ac20c20 sdiv w0, w1, w2
+00044 9ada0f7c sdiv x28, x27, x26
+00048 9ac22020 lsl x0, x1, x2
+0004c 1ac22420 lsr w0, w1, w2
+00050 9ac22820 asr x0, x1, x2
+00054 9ac22c20 ror x0, x1, x2
+00058 1ac24020 crc32b w0, w1, w2
+0005c 1ac24420 crc32h w0, w1, w2
+00060 1ac24820 crc32w w0, w1, w2
+00064 9ac24c20 crc32x w0, w1, x2
+00068 1ac25020 crc32cb w0, w1, w2
+0006c 1ac25420 crc32ch w0, w1, w2
+00070 1ac25820 crc32cw w0, w1, w2
+00074 9ac25c20 crc32cx w0, w1, x2
