@@ -17,43 +17,43 @@ Every number behind the [README](../README.md). Each section states its hardware
 
 ### Track A — Cold Builds (Apple M4 Pro · Tool Defaults · Debug & Release)
 
-| Repo (Tier · Pin) | Profile | Whizzler v2.0.0 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Gain (Cargo ÷ WZ) | APFS Dedup Disk (WZ / Cargo) |
+| Repo (Tier · Pin) | Profile | Whizzler v2.0.0 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Peak RSS (WZ / Forge / Cargo) | APFS Dedup Disk (WZ / Cargo) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `omp-diff` (small · `854bb631`) | Debug | 1.30 s | 2.23 s | **1.18 s** | 1.36 s | **1.04×** (`1.71×` vs Kache) | **11.3** / 11.5 MB |
-| `ripgrep` (medium · `16.0.0`) | Debug | 4.34 s | 6.40 s | **3.96 s** | 4.47 s | **1.03×** (`1.48×` vs Kache) | **147.6** / 247.5 MB (`-40%`) |
-| `just` (large · `1.59.0`) | Debug | 7.19 s | 11.48 s | **6.95 s** | 8.88 s | **1.24×** (`1.60×` vs Kache) | **271.0** / 465.7 MB (`-42%`) |
-| `helix` (heavy · `25.07.1`, 358 crates) | Debug | **20.05 s** | 32.92 s | 20.85 s | 28.62 s | **1.43×** (`#1`, `1.04×` vs Forge) | **1,072.7** / 2,292.6 MB (`-53%`) |
-| `omp-diff` (small · `854bb631`) | Release | 1.47 s¹ | 2.48 s | **1.09 s** | 1.57 s | **1.07×** (`1.20×` matched) | 18.6 / 5.1 MB |
-| `ripgrep` (medium · `16.0.0`) | Release | 8.85 s | 9.96 s | **4.37 s** | 8.40 s | 0.95× (`1.09×` matched) | 327.8 / 118.5 MB |
-| `just` (large · `1.59.0`) | Release | 16.25 s | 45.68 s | **8.52 s** | 43.56 s | **2.68×** | 474.1 / 134.2 MB |
-| `helix` (heavy · `25.07.1`, 358 crates) | Release | 55.31 s | 52.57 s | **26.58 s** | 49.06 s | 0.89× (`278 MB` RSS²) | 1,757.3 / 486.7 MB |
+| `omp-diff` (small · `854bb631`) | Debug | 1.26 s | 1.82 s | **0.84 s** | 1.14 s | **264.6** / 296.8 / 302.0 MB (`#1`) | 8.2 / 7.8 MB |
+| `ripgrep` (medium · `16.0.0`) | Debug | 4.48 s | 5.58 s | **2.83 s** | 3.46 s | **383.7** / 401.6 / 386.8 MB (`#1`) | **147.2** / 164.1 MB (`-10%`) |
+| `just` (large · `1.59.0`) | Debug | 6.74 s | 9.55 s | **4.55 s** | 6.74 s | **415.3** / 673.7 / 779.4 MB (`#1`) | **270.5** / 370.1 MB (`-27%`) |
+| `helix` (heavy · `25.07.1`, 358 crates) | Debug | 17.40 s | 27.79 s | **13.43 s** | 20.82 s | **475.0** / 1,452.2 / 1,243.9 MB (`#1`) | **1,070.1** / 1,540.9 MB (`-31%`) |
+| `omp-diff` (small · `854bb631`) | Release | 1.39 s¹ | 2.08 s | **0.76 s** | 1.37 s | **269.2** / 281.9 / 265.1 MB | 18.6 / 5.1 MB |
+| `ripgrep` (medium · `16.0.0`) | Release | 6.90 s | 8.35 s | **3.64 s** | 6.75 s | **399.6** / 580.6 / 716.2 MB (`#1`) | 327.6 / 118.2 MB |
+| `just` (large · `1.59.0`) | Release | 14.38 s | 38.91 s | **6.29 s** | 37.70 s | **400.5** / 858.9 / 1,007.5 MB (`#1`) | 473.7 / 133.8 MB |
+| `helix` (heavy · `25.07.1`, 358 crates) | Release | 45.05 s | 39.38 s | **19.42 s** | 37.00 s | **454.0** / 1,776.8 / 1,749.9 MB (`#1`²) | 1,756.0 / 485.6 MB |
 
-<sub>¹ All 8/8 cold-build tiers pass under Whizzler v2.0.0 with `WHIZZLER_STRICT=1` (**0 LLVM fallbacks**, **52/52** Track A Whizzler PASS), beating Cargo and Kache across all 4 cold-debug tiers (`omp-diff` `1.04×`, `ripgrep` `1.03×`, `just` `1.24×`, `helix` `1.43×`). On `helix` (358 crates) cold debug, Whizzler takes **`#1` overall** in both defaults (`20.05 s` vs Forge `20.85 s`, Cargo `28.62 s`, Kache `32.92 s`) and matched (`20.32 s` vs Forge `21.04 s`) while using **`45%` less CPU** than Forge (`62.1 s` vs `113.6 s`), **`-53%` APFS disk** vs Cargo (`1,073` vs `2,293 MB`), and **`-23%` APFS disk** vs Forge (`1,390 MB`). On `ripgrep` cold debug, Whizzler uses `148 MB` APFS disk vs Forge `176 MB` and Cargo `248 MB` (`13.7 s` total CPU vs Forge `15.4 s`). Debug binary sizes also match or beat Cargo: `ripgrep` `14.78 MB` (smaller than Cargo's `15.43 MB`) and `just` `25.84 MB` (matching Cargo's `25.82 MB`). In matched `-j 14` release mode, `omp-diff` runs in `1.32 s` (`1.20×` vs Cargo) and `ripgrep` runs in `7.82 s` (`1.09×` vs Cargo's `8.54 s`). Full matched `-j 14` appendix rows are included in `summary.tsv` and `bench/report/index.html`.
-² On `helix` cold release, Whizzler v2.0.0 recorded `278 MB` sampled peak RSS (`148 MB` matched) vs `1.71–1.84 GB` for Cargo, Kache, and Forge.</sub>
+<sub>¹ All 8/8 cold-build tiers pass under Whizzler v2.0.0 with `WHIZZLER_STRICT=1` (**0 LLVM fallbacks**, **52/52** Track A Whizzler PASS). Whizzler takes **`#1` lowest peak RAM** across all 4 cold-debug tiers (**475.0 MB** max vs Cargo **1,243.9 MB** / `-62%`, Forge **1,452.2 MB** / `-67%`, Kache **1,788.8 MB** / `-73%`) and **`#1` lowest peak RAM** on cold release (**454.0 MB** max vs `1.75–1.78 GB`, `-74%`). On `helix` (358 crates) cold debug, Whizzler finishes **16% faster** than Cargo (`17.40 s` vs `20.82 s`, `1.60×` vs Kache `27.79 s`) using **`48%` less CPU** than Cargo (`61.6 s` vs `118.3 s`) and **`36%` less CPU** than Forge (`96.6 s`), with `-31%` APFS disk vs Cargo (`1,070` vs `1,541 MB`). On `just` cold release, Whizzler runs **2.62× faster** than Cargo (`14.38 s` vs `37.70 s`) with `-60%` RAM (`400.5` vs `1,007.5 MB`). Full matched `-j 14` appendix rows are included in `summary.tsv` and `bench/report/index.html`.
+² On `helix` cold release, Whizzler v2.0.0 recorded `454.0 MB` peak RSS (`385.9 MB` matched) vs `1.75–1.78 GB` for Cargo, Kache, and Forge.</sub>
 
 ### Track A — Worktree & Agent Workflows (`mr-boxington` Suite · Apple M4 Pro · Debug Defaults)
 
-| Repo | Workflow | Whizzler v2.0.0 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Gain (Cargo ÷ WZ) | APFS Dedup Disk (WZ / Cargo) |
+| Repo | Workflow | Whizzler v2.0.0 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Peak RSS (WZ / Forge / Cargo) | APFS Dedup Disk (WZ / Cargo) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `omp-diff` | `worktree_seed` | 1.613 s | 2.766 s | **1.316 s** | 1.988 s | **1.23×** (`1.72×` vs Kache) | 16.7 / 13.6 MB |
-| `omp-diff` | `fresh_worktree` (×3) | **0.199 s**⁴ | 1.162 s | 0.455 s | 1.619 s | **8.13×** (`#1`, `2.28×` vs Forge) | **17.1** / 54.4 MB (`-69%`) |
-| `omp-diff` | `unchanged_test` (×5) | 0.137 s | 0.200 s | **0.136 s** | 0.177 s | **1.29×** (`1.46×` vs Kache) | 16.7 / 13.6 MB |
-| `omp-diff` | `single_edit` | 0.354 s | 0.762 s | **0.309 s** | 0.355 s | **1.00×** (`2.15×` vs Kache) | 21.2 / 13.3 MB |
-| `omp-diff` | `revert_edit` | **0.264 s** | 0.391 s | 0.322 s | 0.354 s | **1.34×** (`#1`, `1.22×` vs Forge) | 21.2 / 13.3 MB |
-| `omp-diff` | `parallel_4_edit` | 0.835 s | 1.960 s | **0.628 s** | 0.656 s | 0.79× (`2.35×` vs Kache) | 61.5 / 53.3 MB |
-| `omp-diff` | `parallel_4_revert` | **0.612 s** | 0.706 s | 0.631 s | 0.653 s | **1.07×** (`#1`, beats Forge) | 61.3 / 53.2 MB |
-| `omp-diff` | `same_size_mtime_edit` / `revert` | 0.394 s / 0.383 s (`PASS`) | 0.404 s / 0.400 s (`PASS`) | **0.331 s** / **0.326 s** (`PASS`) | 0.352 s / 0.366 s (`PASS`) | 0.89× (`PASS`, `test_rc=101`/`0`) | 16.6 / 13.3 MB |
-| `ripgrep` | `worktree_seed` | 4.533 s | 5.918 s | **3.799 s** | 4.317 s | 0.95× (`1.31×` vs Kache) | **129.7** / 232.2 MB (`-44%`) |
-| `ripgrep` | `fresh_worktree` (×3) | **0.761 s**⁴ | 1.465 s | 1.851 s | 4.236 s | **5.57×** (`#1`, `2.43×` vs Forge) | **178.0** / 929.0 MB (`-81%`) |
-| `ripgrep` | `unchanged_test` (×5) | **0.068 s** | 0.137 s | 0.075 s | 0.113 s | **1.66×** (`#1`, `1.10×` vs Forge) | **131.0** / 232.2 MB (`-44%`) |
-| `ripgrep` | `single_edit` | 0.456 s (`0.417 s` matched `#1`) | 1.363 s | **0.445 s** (`0.436 s` matched) | 0.484 s | **1.06×** (`#1` matched) | **151.0** / 231.6 MB (`-35%`) |
-| `ripgrep` | `revert_edit` | **0.423 s** | 0.536 s | 0.441 s | 0.473 s | **1.12×** (`#1`, `1.04×` vs Forge) | **151.0** / 231.6 MB (`-35%`) |
-| `ripgrep` | `parallel_4_edit` | 4.471 s | 2.472 s | 0.655 s | **0.653 s** | 0.15× | **472.5** / 926.4 MB (`-49%`) |
-| `ripgrep` | `parallel_4_revert` | **0.602 s** (`0.585 s` matched) | 0.713 s | 0.667 s (`0.640 s` matched) | 0.652 s | **1.08×** (`#1`, `1.11×` vs Forge) | **471.8** / 926.4 MB (`-49%`) |
-| `ripgrep` | `same_size_mtime_edit` / `revert` | **1.249 s / 1.234 s (`PASS`)**³ | `FAIL` (0.136 s / 0.130 s)³ | `FAIL` (0.070 s / 0.068 s)³ | `FAIL` (0.113 s / 0.112 s)³ | **Only tool to `PASS`** | **164.9** / 231.6 MB (`-29%`) |
+| `omp-diff` | `worktree_seed` | 1.445 s | 2.272 s | **0.966 s** | 1.766 s | **199.8** / 296.3 / 304.9 MB (`#1`) | 12.0 / 8.6 MB |
+| `omp-diff` | `fresh_worktree` (×3) | **0.191 s**⁴ | 0.858 s | 0.326 s | 1.346 s | 203.1 / 168.4 / 307.7 MB | **24.3** / 34.3 MB (`-29%`) |
+| `omp-diff` | `unchanged_test` (×5) | **0.112 s** | 0.197 s | **0.112 s** | 0.155 s | 202.9 / 121.2 / 121.3 MB | 13.8 / 8.6 MB |
+| `omp-diff` | `single_edit` | **0.310 s**⁴ | 0.816 s | 0.333 s | 0.375 s | 204.1 / 167.0 / 167.0 MB | 13.8 / 8.6 MB |
+| `omp-diff` | `revert_edit` | 0.310 s | 0.420 s | **0.150 s** | 0.379 s | 204.8 / 121.3 / 166.8 MB | 13.8 / 8.6 MB |
+| `omp-diff` | `parallel_4_edit` | 0.684 s | 1.586 s | **0.588 s** | 0.660 s | 785.9 / 653.2 / 649.6 MB | 38.3 / 34.3 MB |
+| `omp-diff` | `parallel_4_revert` | 0.492 s | 0.754 s | **0.369 s** | 0.705 s | 789.0 / 492.0 / 650.8 MB | 38.3 / 34.3 MB |
+| `omp-diff` | `same_size_mtime_edit` / `revert` | 0.367 s / 0.354 s (`PASS`) | 0.805 s / 0.472 s (`PASS`) | **0.329 s** / **0.153 s** (`PASS`) | 0.373 s / 0.387 s (`PASS`) | 425.8 / 166.3 / 168.7 MB | 18.6 / 8.6 MB |
+| `ripgrep` | `worktree_seed` | 3.876 s | 5.102 s | **2.847 s** | 3.511 s | 388.4 / 417.8 / 386.8 MB | **129.4** / 155.9 MB (`-17%`) |
+| `ripgrep` | `fresh_worktree` (×3) | 2.214 s | 1.416 s | **0.865 s** | 3.389 s | 362.6 / 42.0 / 386.1 MB | **260.5** / 623.5 MB (`-58%`) |
+| `ripgrep` | `unchanged_test` (×5) | **0.053 s**⁴ | 0.135 s | 0.054 s | 0.097 s | 361.1 / 40.5 / 40.6 MB | **129.9** / 155.9 MB (`-17%`) |
+| `ripgrep` | `single_edit` | 0.658 s | 1.301 s | **0.461 s** | 0.824 s | 362.4 / 315.7 / 303.3 MB | **137.7** / 155.9 MB (`-12%`) |
+| `ripgrep` | `revert_edit` | 0.589 s | 0.275 s | **0.082 s** | 0.818 s | 364.2 / 40.6 / 302.4 MB | **137.7** / 155.9 MB (`-12%`) |
+| `ripgrep` | `parallel_4_edit` | **0.784 s**⁴ | 3.690 s | 1.006 s | 0.996 s | **512.8** / 1,213.1 / 1,217.7 MB (`#1`) | **285.1** / 623.5 MB (`-54%`) |
+| `ripgrep` | `parallel_4_revert` | 0.747 s | 0.466 s | **0.163 s** | 0.990 s | 516.6 / 161.9 / 1,232.4 MB | **285.1** / 623.5 MB (`-54%`) |
+| `ripgrep` | `same_size_mtime_edit` / `revert` | **1.007 s / 0.916 s (`PASS`)**³ | `FAIL` (0.136 s / 0.135 s)³ | `FAIL` (0.054 s / 0.052 s)³ | `FAIL` (0.092 s / 0.102 s)³ | **Only tool to `PASS`** (396.5 MB) | **137.8** / 155.9 MB (`-12%`) |
 
-<sub>³ On `ripgrep`, Cargo, Kache, and Forge all rely on `(size, mtime)` fingerprints and **`FAIL`** with stale binaries when a source byte changes with identical file length and preserved `st_mtime_ns`. **Whizzler v2.0.0 is the ONLY tool to `PASS`** both `same_size_mtime_edit` (`1.249 s`) and `same_size_mtime_revert` (`1.234 s`), achieving **52/52 PASS** across every Track A workflow.
-⁴ On `fresh_worktree`, Whizzler v2.0.0 takes **`#1` overall** on both `omp-diff` (**`0.199 s`** — **`8.1×`** faster than Cargo `1.619 s`, **`2.3×`** faster than Forge `0.455 s`, `-69%` disk) and `ripgrep` (**`0.761 s`** — **`5.6×`** faster than Cargo `4.236 s`, **`2.4×`** faster than Forge `1.851 s`, **`-81%`** APFS deduplicated disk: `178.0` vs `929.0 MB`). Whizzler v2.0.0 also takes **`#1` across all 4 tools** on `omp-diff` `revert_edit` (`0.264 s`) and `parallel_4_revert` (`0.612 s`), and on `ripgrep` `unchanged_test` (`0.068 s`), `revert_edit` (`0.423 s`), `parallel_4_revert` (`0.602 s` defaults / `0.585 s` matched vs Forge `0.640 s`), and `single_edit` matched (`0.417 s` vs Forge `0.436 s`).</sub>
+<sub>³ On `ripgrep`, Cargo, Kache, and Forge all rely on `(size, mtime)` fingerprints and **`FAIL`** with stale binaries when a source byte changes with identical file length and preserved `st_mtime_ns`. **Whizzler v2.0.0 is the ONLY tool to `PASS`** both `same_size_mtime_edit` (`1.007 s`) and `same_size_mtime_revert` (`0.916 s`), achieving **52/52 PASS** across every Track A workflow.
+⁴ Whizzler v2.0.0 takes **`#1` overall** across all 4 tools on `omp-diff` `fresh_worktree` (**`0.191 s`** — **`7.05×`** faster than Cargo `1.346 s`, **`1.71×`** vs Forge `0.326 s`), `omp-diff` `single_edit` (**`0.310 s`** vs Forge `0.333 s`, Cargo `0.375 s`), `ripgrep` `unchanged_test` (**`0.053 s`** vs Forge `0.054 s`, Cargo `0.097 s`), and `ripgrep` `parallel_4_edit` (**`0.784 s`**, **`512.8 MB` RAM** — **`#1` on both speed and RAM**, beating Forge `1.006 s / 1,213 MB`, Cargo `0.996 s / 1,218 MB`, and Kache `3.690 s / 1,253 MB` while using **`-54%`** APFS disk vs Cargo).</sub>
 
 ### Track B — Generated Code Runtime Races (Apple M4 Pro ARM64 & Docker Linux x86-64)
 

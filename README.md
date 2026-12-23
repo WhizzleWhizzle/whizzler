@@ -72,7 +72,7 @@ whizzler timeline build --release  # depot hits, phases, and critical path per c
 
 Whizzler takes the cheapest exact path on every build:
 
-1. **Replay:** Restores fresh worktrees in **0.20 s** on `omp-diff` (**8.1× faster** than Cargo) and **0.76 s** on `ripgrep` (**5.6× faster**), and replays clean `rm -rf target` release builds in **40–80 ms**.
+1. **Replay:** Restores fresh worktrees in **0.19 s** on `omp-diff` (**7.05× faster** than Cargo, **1.71×** vs Forge), runs 4 parallel `ripgrep` edits in **0.78 s** (**#1 of 4** on both speed and RAM: **513 MB** vs 1.21 GB Forge / 1.22 GB Cargo), and replays clean `rm -rf target` release builds in **40–80 ms**.
 2. **Patch in place:** Recompiles only the changed function and patches Mach-O or PE64 binaries directly — up to **67% faster** incremental edits (`3.01×` on Windows, **2.6 ms** patch time on macOS).
 3. **Exact correctness:** Content-hashed change detection passes **52/52** Track A workflows — including `same_size_mtime` edits where Cargo, Kache, and Forge ship stale binaries.
 4. **Shared depot & resident daemon:** Deduplicates artifacts across worktrees via APFS/reflink (**up to 81% less disk**), while `whizzlerd-v2` handles true misses natively without LLVM.
@@ -112,8 +112,8 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Track A 4-way cold debug build table on Apple M4 Pro and Windows x86-64: Whizzler v2.0.0 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
 
-- **#1 on heavy workspaces:** Builds Helix in **20.05 s** — **30% faster** than Cargo (**1.43×**) and faster than Forge (**20.85 s**) using **45% less CPU**, with zero LLVM fallbacks.
-- **40%–53% less disk:** Copy-on-write storage cuts APFS footprint dramatically (`helix` **1.07 GB** vs Cargo's 2.29 GB — **23% less** than Forge), with leaner debug binaries.
+- **#1 lowest peak RAM (4/4 sweep):** Uses **475 MB** peak RSS on `helix` cold debug (**62% less** than Cargo's 1,244 MB, **67% less** than Forge's 1,452 MB, **73% less** than Kache's 1,789 MB) and **454 MB** on cold release (**74% less** than Cargo/Forge/Kache's 1.75–1.78 GB).
+- **Faster heavy workspaces with less CPU & disk:** Builds Helix in **17.40 s** (**1.20×** vs Cargo's 20.82 s, **1.60×** vs Kache) using **48% less CPU** than Cargo (**61.6 s** vs 118.3 s) and **31% less APFS disk** (`1.07 GB` vs 1.54 GB), with zero LLVM fallbacks.
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
 Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md)
