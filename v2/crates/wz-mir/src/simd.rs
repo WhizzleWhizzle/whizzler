@@ -145,6 +145,63 @@ fn unpack_lanes<'a, 'tcx>(
         return out;
     }
 
+    // SoftVec fast path: packed 64-bit integer scalar (`I64`) — unpack in registers.
+    let is_packed_i64 = bx.cx().val_ty(val) == WzType::Ir(TypeId::I64)
+        || matches!(val, WzValue::Ssa { val: vid, .. } if bx.ir_value_type(vid) == TypeId::I64);
+    if is_packed_i64
+        && shape.total_bytes() == 8
+        && (shape.elem_ir.is_int() || shape.elem_ir.is_float())
+        && let Some(eb) = shape.elem_ir.bit_width(8)
+        && eb >= 8
+        && let Some(lane_int_ty) = match eb {
+            8 => Some(TypeId::I8),
+            16 => Some(TypeId::I16),
+            32 => Some(TypeId::I32),
+            64 => Some(TypeId::I64),
+            _ => None,
+        }
+    {
+        let vid = bx.ensure_scalar(val, TypeId::I64);
+        for lane in 0..shape.lanes {
+            let shifted = if lane == 0 {
+                vid
+            } else {
+                let sh = bx.hoist_const_int(TypeId::I64, u64::from(lane) * u64::from(eb));
+                bx.emit_inst(
+                    Opcode::LShr,
+                    TypeId::I64,
+                    &[vid.raw(), sh.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            let lane_int = if lane_int_ty == TypeId::I64 {
+                shifted
+            } else {
+                bx.emit_inst(
+                    Opcode::Trunc,
+                    lane_int_ty,
+                    &[shifted.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            let lane_val = if shape.elem_ir.is_float() {
+                bx.emit_inst(
+                    Opcode::Bitcast,
+                    shape.elem_ir,
+                    &[lane_int.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            } else {
+                lane_int
+            };
+            out.push(lane_val);
+        }
+        return out;
+    }
+
     // SoftVec fast path: already unpacked in an `AggValDef` or `ConstDef::SoftVec`.
     match val {
         WzValue::Agg(aid) => {
@@ -1545,6 +1602,38 @@ pub fn try_codegen_simd_intrinsic<'a, 'tcx>(
             let res = lower_simd_cast(bx, s, vec_val, in_shape, out_shape);
             Some(finish_simd_result(bx, res, result_layout))
         }
+        "simd_bitcast" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            if in_shape.total_bytes() != out_shape.total_bytes() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedCast {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                        ret_ty,
+                        out_elem: out_shape.elem_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = bx.bitcast(vec_val, out_shape.wz_ty);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
         "simd_cast_ptr" => {
             if !ret_ty.is_simd() {
                 return simd_err(
@@ -2161,6 +2250,66 @@ fn lower_simd_binop<'a, 'tcx>(
         let b = bx.ensure_scalar(rhs, vty);
         let v = bx.emit_inst(op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
         return bx.ssa(v, vty);
+    }
+
+    if bx.cx().target.arch == wz_target::Arch::AArch64
+        && !shape.elem_is_float
+        && !shape.elem_is_ptr
+        && shape.total_bytes() == 8
+        && let Some((arr, elem_bits)) = match (shape.elem_ir, shape.lanes) {
+            (TypeId::I8, 8) => Some(("8b", 8u64)),
+            (TypeId::I16, 4) => Some(("4h", 16u64)),
+            (TypeId::I32, 2) => Some(("2s", 32u64)),
+            _ => None,
+        }
+    {
+        if name == "simd_shr"
+            && let Some(shift) = eval_soft_vec_splat_u64(bx, rhs, shape)
+            && (1..=elem_bits).contains(&shift)
+        {
+            let va = bx.ensure_scalar(lhs, TypeId::I64);
+            let mnem = if shape.elem_signed { "sshr" } else { "ushr" };
+            let asm_data = AsmData {
+                template: format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, #{shift}"),
+                operands: vec![
+                    AsmOperandKind::LateOut {
+                        constraint: "vreg".to_owned(),
+                        ty: TypeId::I64,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "vreg".to_owned(),
+                        value: va,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            };
+            if let Some(res) = bx.emit_inline_asm(TypeId::I64, asm_data) {
+                return WzValue::Ssa {
+                    func: bx.func,
+                    val: res,
+                    ty: shape.wz_ty,
+                };
+            }
+        }
+        if name == "simd_add" {
+            if let Some(res) =
+                try_emit_aarch64_softvec_mla(bx, lhs, rhs, shape, arr, elem_bits as u32)
+            {
+                return res;
+            }
+            if let Some(res) =
+                try_emit_aarch64_softvec_mla(bx, rhs, lhs, shape, arr, elem_bits as u32)
+            {
+                return res;
+            }
+        }
     }
 
     let la = unpack_lanes(bx, lhs, shape);
@@ -3087,6 +3236,304 @@ fn match_shr_const_splat(
     }
 }
 
+enum RecoveredVec64 {
+    Const(u64),
+    Ssa(ValueId),
+    Splat(ValueId),
+}
+
+fn eval_soft_vec_splat_u64<'a, 'tcx>(
+    bx: &WzBuilder<'a, 'tcx>,
+    val: WzValue,
+    shape: SimdShape<'tcx>,
+) -> Option<u64> {
+    let elem_bits = shape.elem_ir.int_bits()?;
+    if elem_bits == 0 || elem_bits > 64 {
+        return None;
+    }
+    let lane_mask = if elem_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << elem_bits) - 1
+    };
+    let eval_lane = |f: Option<&wz_ir::Function>, v: WzValue| -> Option<u64> {
+        match v {
+            WzValue::Const(_) => {
+                let raw = bx.cx().const_to_opt_u128(v, false)?;
+                Some((raw as u64) & lane_mask)
+            }
+            WzValue::Ssa { val: vid, .. } => {
+                let raw = eval_ssa_const_u128(f?, vid, 8)?;
+                Some((raw as u64) & lane_mask)
+            }
+            _ => None,
+        }
+    };
+    match val {
+        WzValue::Agg(aid) => {
+            let st = bx.cx().state.borrow();
+            let elems = &st.agg_vals[aid.0 as usize].elems;
+            if elems.len() != shape.lanes as usize || elems.is_empty() {
+                return None;
+            }
+            let f = st.module.defined_func(bx.func);
+            let first = eval_lane(f, elems[0])?;
+            for &e in &elems[1..] {
+                if eval_lane(f, e)? != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+        WzValue::Const(cid) => {
+            let def = bx.cx().state.borrow().consts[cid.0 as usize].clone();
+            match def {
+                ConstDef::Zero(_) => Some(0),
+                ConstDef::SoftVec { elems, .. }
+                    if elems.len() == shape.lanes as usize && !elems.is_empty() =>
+                {
+                    let st = bx.cx().state.borrow();
+                    let f = st.module.defined_func(bx.func);
+                    let first = eval_lane(f, elems[0])?;
+                    for &e in &elems[1..] {
+                        if eval_lane(f, e)? != first {
+                            return None;
+                        }
+                    }
+                    Some(first)
+                }
+                _ => {
+                    let bits = u64::try_from(bx.cx().const_to_opt_u128(val, false)?).ok()?;
+                    let first = bits & lane_mask;
+                    for i in 1..shape.lanes {
+                        if ((bits >> (i * u32::from(elem_bits))) & lane_mask) != first {
+                            return None;
+                        }
+                    }
+                    Some(first)
+                }
+            }
+        }
+        WzValue::Ssa { val: vid, .. } if bx.ir_value_type(vid) == TypeId::I64 => {
+            let st = bx.cx().state.borrow();
+            let f = st.module.defined_func(bx.func)?;
+            let bits = u64::try_from(eval_ssa_const_u128(f, vid, 8)?).ok()?;
+            let first = bits & lane_mask;
+            for i in 1..shape.lanes {
+                if ((bits >> (i * u32::from(elem_bits))) & lane_mask) != first {
+                    return None;
+                }
+            }
+            Some(first)
+        }
+        _ => None,
+    }
+}
+
+fn match_unpacked_lane_i64(
+    f: &wz_ir::Function,
+    v: ValueId,
+    lane_idx: u32,
+    elem_bits: u32,
+) -> Option<ValueId> {
+    let meta = f.value_meta(v)?;
+    if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = f.insts.get(wz_ir::InstId::new(meta.def).index())?;
+    if inst.op != Opcode::Trunc {
+        return None;
+    }
+    let inner = ValueId::new(*f.inst_raw_operands(inst).first()?);
+    if f.value_type(inner) != Some(TypeId::I64) {
+        return None;
+    }
+    if lane_idx == 0 {
+        if let Some(im) = f.value_meta(inner)
+            && !im.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+            && let Some(iinst) = f.insts.get(wz_ir::InstId::new(im.def).index())
+            && iinst.op == Opcode::LShr
+            && let [src_raw, sh_raw] = f.inst_raw_operands(iinst)
+            && eval_ssa_const_u128(f, ValueId::new(*sh_raw), 8) == Some(0)
+            && f.value_type(ValueId::new(*src_raw)) == Some(TypeId::I64)
+        {
+            return Some(ValueId::new(*src_raw));
+        }
+        return Some(inner);
+    }
+    let im = f.value_meta(inner)?;
+    if im.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let iinst = f.insts.get(wz_ir::InstId::new(im.def).index())?;
+    if iinst.op != Opcode::LShr {
+        return None;
+    }
+    let [src_raw, sh_raw] = f.inst_raw_operands(iinst) else {
+        return None;
+    };
+    let expected_shift = u128::from(lane_idx) * u128::from(elem_bits);
+    if eval_ssa_const_u128(f, ValueId::new(*sh_raw), 8) != Some(expected_shift) {
+        return None;
+    }
+    let src = ValueId::new(*src_raw);
+    if f.value_type(src) == Some(TypeId::I64) {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+fn recover_packed_i64_or_splat(
+    f: &wz_ir::Function,
+    lanes: &[ValueId],
+    elem_bits: u32,
+) -> Option<RecoveredVec64> {
+    if lanes.is_empty() {
+        return None;
+    }
+    let mask = if elem_bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << elem_bits) - 1
+    };
+    if let Some(first) = eval_ssa_const_u128(f, lanes[0], 8) {
+        let lane_val = (first as u64) & mask;
+        let mut all_eq = true;
+        for &lv in &lanes[1..] {
+            if eval_ssa_const_u128(f, lv, 8).map(|v| (v as u64) & mask) != Some(lane_val) {
+                all_eq = false;
+                break;
+            }
+        }
+        if all_eq {
+            let mut packed = 0u64;
+            for i in 0..lanes.len() {
+                packed |= lane_val << ((i as u32) * elem_bits);
+            }
+            return Some(RecoveredVec64::Const(packed));
+        }
+    }
+    if lanes.iter().all(|&lv| lv == lanes[0]) {
+        return Some(RecoveredVec64::Splat(lanes[0]));
+    }
+    let src0 = match_unpacked_lane_i64(f, lanes[0], 0, elem_bits)?;
+    for (i, &lv) in lanes.iter().enumerate().skip(1) {
+        if match_unpacked_lane_i64(f, lv, i as u32, elem_bits) != Some(src0) {
+            return None;
+        }
+    }
+    Some(RecoveredVec64::Ssa(src0))
+}
+
+fn materialize_recovered_vec64(
+    bx: &mut WzBuilder<'_, '_>,
+    rec: RecoveredVec64,
+    elem_ir: TypeId,
+    elem_bits: u32,
+) -> ValueId {
+    match rec {
+        RecoveredVec64::Const(bits) => bx.hoist_const_int(TypeId::I64, bits),
+        RecoveredVec64::Ssa(v) => v,
+        RecoveredVec64::Splat(s) => {
+            let z = bx.coerce_int_width(s, elem_ir, TypeId::I64, false);
+            let rep_mul = match elem_bits {
+                8 => 0x0101_0101_0101_0101u64,
+                16 => 0x0001_0001_0001_0001u64,
+                _ => 0x0000_0001_0000_0001u64,
+            };
+            let mul_c = bx.hoist_const_int(TypeId::I64, rep_mul);
+            bx.emit_inst(
+                Opcode::Mul,
+                TypeId::I64,
+                &[z.raw(), mul_c.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        }
+    }
+}
+
+fn try_emit_aarch64_softvec_mla<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    acc: WzValue,
+    prod: WzValue,
+    shape: SimdShape<'tcx>,
+    arr: &str,
+    elem_bits: u32,
+) -> Option<WzValue> {
+    let (rec_b, rec_c) = {
+        let WzValue::Agg(aid) = prod else {
+            return None;
+        };
+        let st = bx.cx().state.borrow();
+        let elems = &st.agg_vals[aid.0 as usize].elems;
+        if elems.len() != shape.lanes as usize {
+            return None;
+        }
+        let f = st.module.defined_func(bx.func)?;
+        let mut lhs_lanes = Vec::with_capacity(elems.len());
+        let mut rhs_lanes = Vec::with_capacity(elems.len());
+        for &e in elems {
+            let WzValue::Ssa { val: mv, .. } = e else {
+                return None;
+            };
+            let meta = f.value_meta(mv)?;
+            if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) || meta.ty != shape.elem_ir {
+                return None;
+            }
+            let inst = f.insts.get(wz_ir::InstId::new(meta.def).index())?;
+            if inst.op != Opcode::Mul {
+                return None;
+            }
+            let [a_raw, b_raw] = f.inst_raw_operands(inst) else {
+                return None;
+            };
+            lhs_lanes.push(ValueId::new(*a_raw));
+            rhs_lanes.push(ValueId::new(*b_raw));
+        }
+        (
+            recover_packed_i64_or_splat(f, &lhs_lanes, elem_bits)?,
+            recover_packed_i64_or_splat(f, &rhs_lanes, elem_bits)?,
+        )
+    };
+    let va = bx.ensure_scalar(acc, TypeId::I64);
+    let vb = materialize_recovered_vec64(bx, rec_b, shape.elem_ir, elem_bits);
+    let vc = materialize_recovered_vec64(bx, rec_c, shape.elem_ir, elem_bits);
+    let asm_data = AsmData {
+        template: format!("mla {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}"),
+        operands: vec![
+            AsmOperandKind::InOut {
+                constraint: "vreg".to_owned(),
+                in_value: va,
+                out_ty: TypeId::I64,
+            },
+            AsmOperandKind::In {
+                constraint: "vreg".to_owned(),
+                value: vb,
+            },
+            AsmOperandKind::In {
+                constraint: "vreg".to_owned(),
+                value: vc,
+            },
+        ],
+        clobbers: Vec::new(),
+        options: AsmOptions {
+            pure_asm: true,
+            nomem: true,
+            nostack: true,
+            preserves_flags: true,
+            ..AsmOptions::default()
+        },
+    };
+    bx.emit_inline_asm(TypeId::I64, asm_data)
+        .map(|res| WzValue::Ssa {
+            func: bx.func,
+            val: res,
+            ty: shape.wz_ty,
+        })
+}
+
 fn lower_simd_cast<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     name: &str,
@@ -3144,48 +3591,60 @@ fn lower_simd_cast<'a, 'tcx>(
             },
         };
         if let Some(low64) = bx.emit_inline_asm(TypeId::I64, asm_data) {
-            return bx.ssa(low64, TypeId::I64);
+            return WzValue::Ssa {
+                func: bx.func,
+                val: low64,
+                ty: out_shape.wz_ty,
+            };
         }
     }
 
-    // Fast AArch64 NEON unsigned widening cast (64-bit `SoftVec` -> `V128` via `zip1` with zero).
+    // Fast AArch64 NEON widening cast (64-bit `SoftVec` -> `V128` via `uxtl`/`sxtl`).
     if bx.cx().target.arch == wz_target::Arch::AArch64
         && !in_shape.elem_is_float
         && !in_shape.elem_is_ptr
-        && !in_shape.elem_signed
         && !out_shape.elem_is_float
         && !out_shape.elem_is_ptr
         && in_shape.total_bytes() == 8
         && in_shape.lanes == out_shape.lanes
         && let Some(out_vty) = out_shape.native_vec_ty()
-        && let Some((in_vty, mask)) = match (in_shape.elem_ir, out_vty) {
-            (TypeId::I8, TypeId::V128_I16) => Some((
-                TypeId::V128_I8,
-                [0u8, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23].as_slice(),
-            )),
-            (TypeId::I16, TypeId::V128_I32) => {
-                Some((TypeId::V128_I16, [0u8, 8, 1, 9, 2, 10, 3, 11].as_slice()))
-            }
-            (TypeId::I32, TypeId::V128_I64) => {
-                Some((TypeId::V128_I32, [0u8, 4, 1, 5].as_slice()))
-            }
+        && let Some((dst_arr, src_arr)) = match (in_shape.elem_ir, out_vty) {
+            (TypeId::I8, TypeId::V128_I16) => Some(("8h", "8b")),
+            (TypeId::I16, TypeId::V128_I32) => Some(("4s", "4h")),
+            (TypeId::I32, TypeId::V128_I64) => Some(("2d", "2s")),
             _ => None,
         }
-        && let Some(shuffle_mask) = ShuffleMask::from_slice(mask)
     {
         let bits64 = bx.ensure_scalar(val, TypeId::I64);
-        let v64 = bx.emit_inst(
-            Opcode::VecSplat,
-            TypeId::V128_I64,
-            &[bits64.raw()],
-            0,
-            InstFlags::NONE,
-        );
-        let v_in = bx.emit_inst(Opcode::Bitcast, in_vty, &[v64.raw()], 0, InstFlags::NONE);
-        let z_in = bx.hoist_const_vec_zero(in_vty);
-        let wide = bx.emit_vec_shuffle(in_vty, v_in, z_in, shuffle_mask);
-        let out_v = bx.emit_inst(Opcode::Bitcast, out_vty, &[wide.raw()], 0, InstFlags::NONE);
-        return bx.ssa(out_v, out_vty);
+        let mnem = if in_shape.elem_signed {
+            "sxtl"
+        } else {
+            "uxtl"
+        };
+        let asm_data = AsmData {
+            template: format!("{mnem} {{0:v}}.{dst_arr}, {{1:v}}.{src_arr}"),
+            operands: vec![
+                AsmOperandKind::LateOut {
+                    constraint: "vreg".to_owned(),
+                    ty: out_vty,
+                },
+                AsmOperandKind::In {
+                    constraint: "vreg".to_owned(),
+                    value: bits64,
+                },
+            ],
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            },
+        };
+        if let Some(wide) = bx.emit_inline_asm(out_vty, asm_data) {
+            return bx.ssa(wide, out_vty);
+        }
     }
 
     let lanes = unpack_lanes(bx, val, in_shape);

@@ -129,6 +129,21 @@ impl FunctionPass for SroaMem2RegPass {
 
         if run_mem2reg(func, ptr_bytes, analyses, &live_insts, &traced.0, &traced.1) {
             changed = true;
+            live_insts = collect_live_insts(func);
+            traced = trace_slot_pointers(func, &live_insts, &escapes);
+        }
+
+        if is_little_endian
+            && !traced.0.is_empty()
+            && forward_same_block_slot_subloads(
+                func,
+                ptr_bytes,
+                &live_insts,
+                &traced.0,
+                &traced.1,
+            )
+        {
+            changed = true;
         }
 
         if changed {
@@ -1730,6 +1745,299 @@ fn cast_int_to_scalar_before(
         }
         _ => val,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Step A2: Same-block store -> sub-word load forwarding on NoEscape slots
+// (e.g. `Store(slot, I64)` -> `Load(slot+0, I32)` + `Load(slot+4, I32)` even
+// when full SROA rejects the slot due to wider/overlapping accesses elsewhere)
+// ---------------------------------------------------------------------------
+
+fn forward_same_block_slot_subloads(
+    func: &mut Function,
+    ptr_bytes: u32,
+    live_insts: &[InstId],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+) -> bool {
+    let num_slots = func.slots.len();
+    let mut subload_dq = base_dq.to_vec();
+    for (s_idx, slot) in func.slots.iter().enumerate() {
+        if slot.size == 0 {
+            subload_dq[s_idx] = true;
+        }
+    }
+
+    let mut slot_has_int_load = vec![false; num_slots];
+    let mut slot_has_int_store = vec![false; num_slots];
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+            Opcode::Load if ops.len() >= 2 => {
+                if let Some(&info) = ptr_map.get(&ValueId::new(ops[0])) {
+                    let s = info.slot.index();
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        subload_dq[s] = true;
+                    } else if matches!(
+                        func.value_type(inst.result),
+                        Some(TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64)
+                    ) {
+                        slot_has_int_load[s] = true;
+                    }
+                }
+            }
+            Opcode::Store if ops.len() >= 3 => {
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                if let Some(&vinfo) = ptr_map.get(&val) {
+                    subload_dq[vinfo.slot.index()] = true;
+                }
+                if let Some(&info) = ptr_map.get(&ptr) {
+                    let s = info.slot.index();
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        subload_dq[s] = true;
+                    } else if matches!(
+                        func.value_type(val),
+                        Some(TypeId::I16 | TypeId::I32 | TypeId::I64)
+                    ) {
+                        slot_has_int_store[s] = true;
+                    }
+                }
+            }
+            Opcode::Memset if ops.len() >= 4 => {
+                if let Some(&vinfo) = ptr_map.get(&ValueId::new(ops[1])) {
+                    subload_dq[vinfo.slot.index()] = true;
+                }
+                if let Some(&vinfo) = ptr_map.get(&ValueId::new(ops[2])) {
+                    subload_dq[vinfo.slot.index()] = true;
+                }
+                if inst.flags.contains(InstFlags::VOLATILE)
+                    && let Some(&dinfo) = ptr_map.get(&ValueId::new(ops[0]))
+                {
+                    subload_dq[dinfo.slot.index()] = true;
+                }
+            }
+            Opcode::Memcpy | Opcode::Memmove if ops.len() >= 4 => {
+                if let Some(&vinfo) = ptr_map.get(&ValueId::new(ops[2])) {
+                    subload_dq[vinfo.slot.index()] = true;
+                }
+                if inst.flags.contains(InstFlags::VOLATILE) {
+                    if let Some(&dinfo) = ptr_map.get(&ValueId::new(ops[0])) {
+                        subload_dq[dinfo.slot.index()] = true;
+                    }
+                    if let Some(&sinfo) = ptr_map.get(&ValueId::new(ops[1])) {
+                        subload_dq[sinfo.slot.index()] = true;
+                    }
+                }
+            }
+            _ => {
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(&info) = ptr_map.get(&v) {
+                        subload_dq[info.slot.index()] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    let any_candidate = (0..num_slots)
+        .any(|s| !subload_dq[s] && slot_has_int_load[s] && slot_has_int_store[s]);
+    if !any_candidate {
+        return false;
+    }
+
+    // `(store_off, store_sz, val, val_ty)` per slot for the current basic block.
+    let mut active: FxHashMap<SlotId, Vec<(i128, u32, ValueId, TypeId)>> = FxHashMap::default();
+    let mut forwards: Vec<(InstId, ValueId, ValueId, TypeId, TypeId, u32)> = Vec::new();
+
+    for bi in 0..func.blocks.len() {
+        active.clear();
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    if let Some(&slot_raw) = ops.first() {
+                        active.remove(&SlotId::new(slot_raw));
+                    }
+                }
+                Opcode::Memset | Opcode::Memcpy | Opcode::Memmove if ops.len() >= 4 => {
+                    if let Some(&dinfo) = ptr_map.get(&ValueId::new(ops[0])) {
+                        active.remove(&dinfo.slot);
+                    }
+                }
+                Opcode::Store if ops.len() >= 3 => {
+                    if let Some(&info) = ptr_map.get(&ValueId::new(ops[0])) {
+                        let s = info.slot.index();
+                        if subload_dq[s] || !slot_has_int_load[s] {
+                            continue;
+                        }
+                        let val = ValueId::new(ops[1]);
+                        let Some(val_ty) = func.value_type(val) else {
+                            active.remove(&info.slot);
+                            continue;
+                        };
+                        let Some(s_sz) = val_ty.byte_size(ptr_bytes) else {
+                            active.remove(&info.slot);
+                            continue;
+                        };
+                        if info.offset < 0 {
+                            active.remove(&info.slot);
+                            continue;
+                        }
+                        let Some(s_end) = info.offset.checked_add(i128::from(s_sz)) else {
+                            active.remove(&info.slot);
+                            continue;
+                        };
+                        let entries = active.entry(info.slot).or_default();
+                        entries.retain(|&(e_off, e_sz, _, _)| {
+                            let e_end = e_off.saturating_add(i128::from(e_sz));
+                            e_end <= info.offset || s_end <= e_off
+                        });
+                        let is_undef_or_poison = func.value_meta(val).is_some_and(|m| {
+                            !m.flags.contains(ValueFlags::IS_PARAM)
+                                && matches!(
+                                    func.insts.get(m.def as usize).map(|i| i.op),
+                                    Some(Opcode::ConstUndef | Opcode::ConstPoison)
+                                )
+                        });
+                        if !is_undef_or_poison
+                            && matches!(val_ty, TypeId::I16 | TypeId::I32 | TypeId::I64)
+                        {
+                            entries.push((info.offset, s_sz, val, val_ty));
+                        }
+                    }
+                }
+                Opcode::Load if ops.len() >= 2 && inst.result.is_valid() => {
+                    if let Some(&info) = ptr_map.get(&ValueId::new(ops[0])) {
+                        let s = info.slot.index();
+                        if subload_dq[s] || !slot_has_int_store[s] {
+                            continue;
+                        }
+                        let Some(l_ty) = func.value_type(inst.result) else {
+                            continue;
+                        };
+                        if !matches!(l_ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) {
+                            continue;
+                        }
+                        let Some(l_sz) = l_ty.byte_size(ptr_bytes) else {
+                            continue;
+                        };
+                        if info.offset < 0 {
+                            continue;
+                        }
+                        let Some(l_end) = info.offset.checked_add(i128::from(l_sz)) else {
+                            continue;
+                        };
+                        if let Some(entries) = active.get(&info.slot)
+                            && let Some(&(s_off, _, s_val, s_ty)) =
+                                entries.iter().find(|&&(s_off, s_sz, _, _)| {
+                                    s_sz >= l_sz
+                                        && s_off <= info.offset
+                                        && l_end <= s_off.saturating_add(i128::from(s_sz))
+                                })
+                        {
+                            let shift_bits = ((info.offset - s_off) * 8) as u32;
+                            forwards.push((iid, inst.result, s_val, s_ty, l_ty, shift_bits));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if forwards.is_empty() {
+        return false;
+    }
+
+    let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead_loads: Vec<InstId> = Vec::with_capacity(forwards.len());
+    for (iid, old_res, raw_src, src_ty, dst_ty, shift_bits) in forwards {
+        let src_val = resolve_value(&replacements, raw_src);
+        let shifted = if shift_bits > 0 {
+            let sh_c = insert_const_int_before(func, iid, src_ty, u128::from(shift_bits));
+            insert_binop_before(func, iid, Opcode::LShr, src_val, sh_c, src_ty)
+        } else {
+            src_val
+        };
+        let final_val = if dst_ty != src_ty {
+            insert_unary_op_before(func, iid, Opcode::Trunc, shifted, dst_ty)
+        } else {
+            shifted
+        };
+        replacements.insert(old_res, final_val);
+        dead_loads.push(iid);
+    }
+    batch_replace_uses(func, &replacements);
+    batch_unlink_insts_clean(func, &dead_loads);
+
+    // If forwarding eliminated every read from a non-escaping, non-volatile slot,
+    // immediately unlink its now-dead trap-free stores too.
+    let mut slot_still_read = vec![false; num_slots];
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::Load if ops.len() >= 2 => {
+                    if let Some(&info) = ptr_map.get(&ValueId::new(ops[0])) {
+                        slot_still_read[info.slot.index()] = true;
+                    }
+                }
+                Opcode::Memcpy | Opcode::Memmove if ops.len() >= 4 => {
+                    if let Some(&sinfo) = ptr_map.get(&ValueId::new(ops[1])) {
+                        slot_still_read[sinfo.slot.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut dead_stores: Vec<InstId> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Store || inst.flags.contains(InstFlags::VOLATILE) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 3 {
+                continue;
+            }
+            if let Some(&info) = ptr_map.get(&ValueId::new(ops[0])) {
+                let s = info.slot.index();
+                if subload_dq[s] || !slot_has_int_load[s] || slot_still_read[s] {
+                    continue;
+                }
+                let slot_meta = &func.slots[s];
+                let Some(s_sz) = func
+                    .value_type(ValueId::new(ops[1]))
+                    .and_then(|t| t.byte_size(ptr_bytes))
+                else {
+                    continue;
+                };
+                let align = ops[2].max(1);
+                if info.offset >= 0
+                    && info
+                        .offset
+                        .checked_add(i128::from(s_sz))
+                        .is_some_and(|end| end <= i128::from(slot_meta.size))
+                    && align <= slot_meta.align.max(1)
+                    && info.offset % i128::from(align) == 0
+                {
+                    dead_stores.push(iid);
+                }
+            }
+        }
+    }
+    if !dead_stores.is_empty() {
+        batch_unlink_insts_clean(func, &dead_stores);
+    }
+    true
 }
 
 fn run_sroa(
@@ -3885,5 +4193,86 @@ mod tests {
                 "{copy_bytes}-byte NoEscape Memcpy must be scalarized by SROA"
             );
         }
+    }
+
+    #[test]
+    fn sroa_promotes_i64_to_i32_and_i32_to_i16_subword_roundtrips() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "split_i64_and_i32",
+            vec![TypeId::I64, TypeId::I32],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x64 = fb.param(0);
+            let x32 = fb.param(1);
+            let slot64 = fb.create_slot(8, 8);
+            let slot32 = fb.create_slot(4, 4);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+
+            let p64 = fb.addr_of_slot(slot64);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let p64_hi = fb.ptr_offset(p64, c4);
+            fb.store(p64, x64, 8);
+            let lo32 = fb.load(p64, TypeId::I32, 4);
+            let hi32 = fb.load(p64_hi, TypeId::I32, 4);
+
+            let p32 = fb.addr_of_slot(slot32);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let p32_hi = fb.ptr_offset(p32, c2);
+            fb.store(p32, x32, 4);
+            let lo16 = fb.load(p32, TypeId::I16, 2);
+            let hi16 = fb.load(p32_hi, TypeId::I16, 2);
+
+            let a = fb.cast(Opcode::ZExt, lo32, TypeId::I64);
+            let b = fb.cast(Opcode::ZExt, hi32, TypeId::I64);
+            let c = fb.cast(Opcode::ZExt, lo16, TypeId::I64);
+            let d = fb.cast(Opcode::ZExt, hi16, TypeId::I64);
+            let s1 = fb.add(a, b);
+            let s2 = fb.add(c, d);
+            let sum = fb.add(s1, s2);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let after = diff_check_pass(
+            &module,
+            &SroaMem2RegPass,
+            fid,
+            &[
+                InterpValue::i64(0x1122_3344_5566_7788u64 as i64),
+                InterpValue::int(0xAABB_CCDDu128, 32),
+            ],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("subword roundtrip promotion must preserve semantics");
+        wz_ir::verify_function(&after, fid).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        let ops: Vec<Opcode> = f
+            .block_insts(BlockId::new(0))
+            .map(|iid| f.insts[iid.index()].op)
+            .collect();
+        assert!(
+            !ops.contains(&Opcode::Store) && !ops.contains(&Opcode::Load),
+            "expected 0 Store/Load ops after SROA subword promotion, got {ops:?}"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&op| op == Opcode::Trunc).count(),
+            4,
+            "expected 4 Trunc ops for i64->2xi32 and i32->2xi16, got {ops:?}"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&op| op == Opcode::LShr).count(),
+            2,
+            "expected 2 LShr ops for upper halves, got {ops:?}"
+        );
     }
 }

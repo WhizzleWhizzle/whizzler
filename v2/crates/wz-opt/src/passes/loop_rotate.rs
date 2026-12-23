@@ -154,7 +154,9 @@ fn try_rotate_loop(
         return false;
     }
 
-    // 2. Both `preheader` and `latch` must end in an unconditional `Jump(header)`.
+    // 2. `latch` must end in an unconditional `Jump(header)`. `preheader` may end in
+    //    either `Jump(header)` or a conditional `Branch(cond, then, else)` where exactly
+    //    one arm targets `header` (we split that edge with a dedicated preheader block).
     let pre_last = func.blocks[preheader.index()].last_inst;
     let latch_last = func.blocks[latch.index()].last_inst;
     if pre_last.is_invalid() || latch_last.is_invalid() {
@@ -162,14 +164,32 @@ fn try_rotate_loop(
     }
     let pre_term = func.insts[pre_last.index()];
     let latch_term = func.insts[latch_last.index()];
-    if pre_term.op != Opcode::Jump || latch_term.op != Opcode::Jump {
-        return false;
-    }
-    if BlockId::new(func.inst_raw_operands(&pre_term)[0]) != header
-        || BlockId::new(func.inst_raw_operands(&latch_term)[0]) != header
+    if latch_term.op != Opcode::Jump || BlockId::new(func.inst_raw_operands(&latch_term)[0]) != header
     {
         return false;
     }
+    let pre_is_branch = match pre_term.op {
+        Opcode::Jump => {
+            if BlockId::new(func.inst_raw_operands(&pre_term)[0]) != header {
+                return false;
+            }
+            false
+        }
+        Opcode::Branch => {
+            let pops = func.inst_raw_operands(&pre_term);
+            if pops.len() < 3 {
+                return false;
+            }
+            let pt = BlockId::new(pops[1]);
+            let pf = BlockId::new(pops[2]);
+            if (pt == header) != (pf == header) {
+                true
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
 
     // 3. Header must end in `Branch(cond, then_bb, else_bb)` where one target is inside
     //    the loop (`body_bb != header`) and the other is outside (`exit_bb`).
@@ -211,10 +231,12 @@ fn try_rotate_loop(
         }
     }
 
-    // 5. `exit_bb` must not be an EH pad and must not already have `preheader` or `latch`
-    //    as predecessors (to avoid duplicate `Phi` incoming predecessor entries).
+    // 5. `exit_bb` must not be an EH pad and must not already have the effective preheader
+    //    or `latch` as predecessors (to avoid duplicate `Phi` incoming predecessor entries).
+    //    When `pre_is_branch`, a brand-new dedicated preheader block is created so `preheader`
+    //    itself may even target `exit_bb` directly on its bypass arm.
     let exit_preds = cfg.preds(exit_bb);
-    if exit_preds.contains(&preheader) || exit_preds.contains(&latch) {
+    if (!pre_is_branch && exit_preds.contains(&preheader)) || exit_preds.contains(&latch) {
         return false;
     }
     for iid in func.block_insts(exit_bb) {
@@ -270,11 +292,17 @@ fn try_rotate_loop(
     }
 
     // 7. Verify value-use constraints:
-    //    - Every non-phi value defined in `header` may ONLY be used by non-phi instructions
-    //      inside `header` (including `hdr_last`), never by any `Phi` or outside `header`.
-    //    - Track which `header` phis need a merge `Phi` in `exit_bb`, verifying `exit_bb`
-    //      dominates every outside non-Phi use and every non-loop incoming edge of outside `Phi`s.
+    //    - Non-phi values defined in `header` may be used inside `header`, by non-phi or
+    //      in-loop `Phi` instructions inside `loop_set \ {header}` (threaded via a new
+    //      `body_bb` `Phi` from `(effective_preheader, latch)`), and by outside uses
+    //      dominated by `dedicated_exit` (threaded via a new `exit_bb` `Phi`).
+    //    - Non-phi values defined in `header` may NOT be used by `header`'s own `Phi`s
+    //      or by outside `Phi`s whose incoming edge is neither `header` (at `exit_bb`)
+    //      nor dominated by `dedicated_exit`.
+    //    - Track which `header` phis and non-phis need merge `Phi`s in `body_bb` / `exit_bb`.
     let mut phis_used_outside: FxHashSet<ValueId> = FxHashSet::default();
+    let mut non_phis_used_in_body: FxHashSet<ValueId> = FxHashSet::default();
+    let mut non_phis_used_outside: FxHashSet<ValueId> = FxHashSet::default();
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
         let in_loop = loop_set.contains(&bb);
@@ -286,11 +314,25 @@ fn try_rotate_loop(
                     let pred_bb = BlockId::new(p_raw);
                     let v = ValueId::new(v_raw);
                     if hdr_non_phi_vals.contains(&v) {
-                        return false;
+                        if bb == header {
+                            if pred_bb == latch {
+                                non_phis_used_in_body.insert(v);
+                            } else {
+                                return false;
+                            }
+                        } else if bb == exit_bb && pred_bb == header {
+                            // Handled by Step 2 (splitting `[header, v]` into `[eff_ph, vp]` and `[latch, vl]`).
+                        } else if in_loop || loop_set.contains(&pred_bb) {
+                            non_phis_used_in_body.insert(v);
+                        } else if dedicated_exit && dom.dominates(exit_bb, pred_bb) {
+                            non_phis_used_outside.insert(v);
+                        } else {
+                            return false;
+                        }
                     }
                     if !in_loop && hdr_phi_set.contains(&v) {
                         if bb == exit_bb && pred_bb == header {
-                            // Handled by Step 2 (splitting `[header, v]` into `[preheader, vp]` and `[latch, vl]`).
+                            // Handled by Step 2 (splitting `[header, v]` into `[eff_ph, vp]` and `[latch, vl]`).
                         } else if loop_set.contains(&pred_bb) {
                             // Early-exit edge from inside the loop: `body_bb` dominates `pred_bb`,
                             // so `v` remains valid as `hdr_phi` and must NOT be rewritten to `exit_val`.
@@ -309,7 +351,13 @@ fn try_rotate_loop(
             let mut invalid = false;
             for_each_inst_value_use(func, &inst, |v| {
                 if hdr_non_phi_vals.contains(&v) && bb != header {
-                    invalid = true;
+                    if in_loop {
+                        non_phis_used_in_body.insert(v);
+                    } else if dedicated_exit && dom.dominates(exit_bb, bb) {
+                        non_phis_used_outside.insert(v);
+                    } else {
+                        invalid = true;
+                    }
                 }
                 if !in_loop && hdr_phi_set.contains(&v) {
                     if !dedicated_exit || !dom.dominates(exit_bb, bb) {
@@ -328,6 +376,40 @@ fn try_rotate_loop(
     // -----------------------------------------------------------------------
     // All soundness checks passed! Perform rotation.
     // -----------------------------------------------------------------------
+    // If `preheader` ended in a conditional `Branch`, split its `header` edge into a
+    // dedicated `new_ph` block so `exit_bb` never receives duplicate predecessors from `preheader`.
+    let (eff_preheader, eff_pre_last) = if pre_is_branch {
+        let new_ph = func.create_block();
+        func.blocks[new_ph.index()].region = func.blocks[preheader.index()].region;
+        func.blocks[new_ph.index()].cold = func.blocks[preheader.index()].cold;
+        let pre_inst = func.insts[pre_last.index()];
+        let mut new_pre_ops = func.inst_raw_operands(&pre_inst).to_vec();
+        if BlockId::new(new_pre_ops[1]) == header {
+            new_pre_ops[1] = new_ph.raw();
+        } else {
+            new_pre_ops[2] = new_ph.raw();
+        }
+        let (ops_start, ops_len) = func.push_operands(&new_pre_ops);
+        func.insts[pre_last.index()].ops_start = ops_start;
+        func.insts[pre_last.index()].ops_len = ops_len;
+
+        let (j_start, j_len) = func.push_operands(&[header.raw()]);
+        let j_id = func.append_inst(
+            new_ph,
+            Inst {
+                op: Opcode::Jump,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: j_start,
+                ops_len: j_len,
+                aux: 0,
+            },
+        );
+        (new_ph, j_id)
+    } else {
+        (preheader, pre_last)
+    };
+
     let mut map_p: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut map_l: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for &(_, phi_val, vp, vl) in &hdr_phis {
@@ -425,12 +507,12 @@ fn try_rotate_loop(
         }
     };
 
-    // 1. Emit guard branch into `preheader` and bottom-tested branch into `latch`.
-    clone_header_into(func, preheader, pre_last, &mut map_p);
+    // 1. Emit guard branch into `eff_preheader` and bottom-tested branch into `latch`.
+    clone_header_into(func, eff_preheader, eff_pre_last, &mut map_p);
     clone_header_into(func, latch, latch_last, &mut map_l);
 
     // 2. Update existing `Phi`s in `exit_bb`: replace `(header, val)` with
-    //    `(preheader, subst_p(val))` and `(latch, subst_l(val))`.
+    //    `(eff_preheader, subst_p(val))` and `(latch, subst_l(val))`.
     let exit_phis: Vec<InstId> = func
         .block_insts(exit_bb)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
@@ -445,7 +527,7 @@ fn try_rotate_loop(
             if pred == header {
                 let vp = map_p.get(&val).copied().unwrap_or(val);
                 let vl = map_l.get(&val).copied().unwrap_or(val);
-                new_ops.push(preheader.raw());
+                new_ops.push(eff_preheader.raw());
                 new_ops.push(vp.raw());
                 new_ops.push(latch.raw());
                 new_ops.push(vl.raw());
@@ -459,9 +541,9 @@ fn try_rotate_loop(
         func.insts[phi_iid.index()].ops_len = ops_len;
     }
 
-    // 3. For any `header` phi used by non-Phi instructions outside the loop,
-    //    insert a merge `Phi` in the dedicated `exit_bb` and rewrite outside uses.
-    if !phis_used_outside.is_empty() {
+    // 3. For any `header` phi or non-phi used outside the loop, insert a merge `Phi`
+    //    in the dedicated `exit_bb` and rewrite outside uses.
+    if !phis_used_outside.is_empty() || !non_phis_used_outside.is_empty() {
         let mut exit_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
         let exit_first = func.blocks[exit_bb.index()].first_inst;
         for &(_, phi_val, vp, vl) in &hdr_phis {
@@ -472,7 +554,7 @@ fn try_rotate_loop(
             let next_id = func.insts.len() as u32;
             let exit_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
             let (ops_start, ops_len) =
-                func.push_operands(&[preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
             func.insert_inst_before(
                 exit_first,
                 Inst {
@@ -486,11 +568,36 @@ fn try_rotate_loop(
             );
             exit_remap.insert(phi_val, exit_val);
         }
-        // Rewrite uses of `phi_val` in all blocks outside the loop:
+        for &src_iid in &hdr_non_phis {
+            let v = func.insts[src_iid.index()].result;
+            if !v.is_valid() || !non_phis_used_outside.contains(&v) {
+                continue;
+            }
+            let vp = map_p[&v];
+            let vl = map_l[&v];
+            let ty = func.value_type(v).unwrap();
+            let next_id = func.insts.len() as u32;
+            let exit_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
+            let (ops_start, ops_len) =
+                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+            func.insert_inst_before(
+                exit_first,
+                Inst {
+                    op: Opcode::Phi,
+                    flags: InstFlags::NONE,
+                    result: exit_val,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            exit_remap.insert(v, exit_val);
+        }
+        // Rewrite uses in all blocks outside the loop:
         // - For non-Phi instructions: use `replace_use_in_inst` so BlockId/SlotId/pool indices
         //   are never touched.
         // - For `Phi` instructions outside `exit_bb`: rewrite ONLY incoming slots whose
-        //   predecessor is NOT in `loop_set` (keeping early-exit `[in_loop_pred, hdr_phi]` intact).
+        //   predecessor is NOT in `loop_set` (keeping early-exit `[in_loop_pred, val]` intact).
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
             if loop_set.contains(&bb) {
@@ -535,8 +642,15 @@ fn try_rotate_loop(
         }
     }
 
-    // 4. Move `header`'s `Phi` nodes to the front of `body_bb` (preserving `ValueId`s!).
-    for &(phi_iid, _, _, _) in hdr_phis.iter().rev() {
+    // 4. Move `header`'s `Phi` nodes to the front of `body_bb` (preserving `ValueId`s!),
+    //    rewriting `preheader` -> `eff_preheader` when the entry edge was split.
+    for &(phi_iid, _, vp, vl) in hdr_phis.iter().rev() {
+        if pre_is_branch {
+            let (ops_start, ops_len) =
+                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+            func.insts[phi_iid.index()].ops_start = ops_start;
+            func.insts[phi_iid.index()].ops_len = ops_len;
+        }
         func.unlink_inst(phi_iid);
         let first_body = func.blocks[body_bb.index()].first_inst;
         func.inst_links[phi_iid.index()] = wz_ir::InstLink {
@@ -550,6 +664,105 @@ fn try_rotate_loop(
             func.blocks[body_bb.index()].last_inst = phi_iid;
         }
         func.blocks[body_bb.index()].first_inst = phi_iid;
+    }
+
+    // 4b. For any non-phi `header` value used inside the loop body (or on an early-exit
+    //     edge out of the loop), materialize a merge `Phi` in `body_bb` receiving its
+    //     `(eff_preheader, latch)` clones and rewrite uses inside `loop_set \ {header}`
+    //     (plus early-exit `Phi` edges). Original `latch` instructions are rewritten while
+    //     newly cloned instructions in `latch` already reference `map_l` values directly.
+    if !non_phis_used_in_body.is_empty() {
+        let mut body_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let body_first = func.blocks[body_bb.index()].first_inst;
+        for &src_iid in &hdr_non_phis {
+            let v = func.insts[src_iid.index()].result;
+            if !v.is_valid() || !non_phis_used_in_body.contains(&v) {
+                continue;
+            }
+            let vp = map_p[&v];
+            let vl = map_l[&v];
+            let ty = func.value_type(v).unwrap();
+            let next_id = func.insts.len() as u32;
+            let body_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
+            let (ops_start, ops_len) =
+                func.push_operands(&[eff_preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+            func.insert_inst_before(
+                body_first,
+                Inst {
+                    op: Opcode::Phi,
+                    flags: InstFlags::NONE,
+                    result: body_val,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            body_remap.insert(v, body_val);
+        }
+        for &bb in loop_blocks_vec {
+            if bb == header {
+                continue;
+            }
+            let insts: Vec<InstId> = func.block_insts(bb).collect();
+            for iid in insts {
+                let inst = func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    let orig_ops = func.inst_raw_operands(&inst);
+                    let mut new_ops = orig_ops.to_vec();
+                    let mut touched = false;
+                    for pair in new_ops.as_chunks_mut::<2>().0 {
+                        if let Some(&rep) = body_remap.get(&ValueId::new(pair[1])) {
+                            pair[1] = rep.raw();
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        let (ops_start, ops_len) = func.push_operands(&new_ops);
+                        func.insts[iid.index()].ops_start = ops_start;
+                        func.insts[iid.index()].ops_len = ops_len;
+                    }
+                    continue;
+                }
+                let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(&rep) = body_remap.get(&v) {
+                        pairs.push((v, rep));
+                    }
+                });
+                for (old_v, new_v) in pairs {
+                    replace_use_in_inst(func, iid, old_v, new_v);
+                }
+            }
+        }
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            if loop_set.contains(&bb) {
+                continue;
+            }
+            let insts: Vec<InstId> = func
+                .block_insts(bb)
+                .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                .collect();
+            for iid in insts {
+                let inst = func.insts[iid.index()];
+                let mut new_ops = func.inst_raw_operands(&inst).to_vec();
+                let mut touched = false;
+                for pair in new_ops.as_chunks_mut::<2>().0 {
+                    let pred_bb = BlockId::new(pair[0]);
+                    if loop_set.contains(&pred_bb)
+                        && let Some(&rep) = body_remap.get(&ValueId::new(pair[1]))
+                    {
+                        pair[1] = rep.raw();
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let (ops_start, ops_len) = func.push_operands(&new_ops);
+                    func.insts[iid.index()].ops_start = ops_start;
+                    func.insts[iid.index()].ops_len = ops_len;
+                }
+            }
+        }
     }
 
     // 5. Clear `header`'s remaining non-phi instructions and replace terminator with `Unreachable`.
@@ -931,6 +1144,185 @@ mod tests {
                 .expect("cloned Load must exist in guard and latch");
             let ops = f.inst_raw_operands(&f.insts[load_iid.index()]);
             assert_eq!(ops[1], 8, "cloned Load alignment must remain 8 (not remapped as ValueId)");
+        }
+    }
+
+    #[test]
+    fn rotates_conditional_preheader_and_threads_header_value_into_body() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "cond_preheader_and_hdr_val",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let (entry, hdr, body, exit);
+        {
+            let mut fb = mb.build_function(fid);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            exit = fb.create_block();
+            let n = fb.param(0);
+            let flag = fb.param(1);
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let enter = fb.icmp(ICmpPred::Ne, flag, zero);
+            // Conditional preheader targeting either `hdr` or `exit` directly!
+            fb.branch(enter, hdr, exit);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            // Non-phi value defined in `hdr` and reused inside `body`.
+            let step_val = fb.add(i_phi, one);
+            let cmp = fb.icmp(ICmpPred::Sle, step_val, n);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            let acc_next = fb.add(acc_phi, step_val);
+            fb.add_phi_incoming(i_phi_id, body, step_val);
+            fb.add_phi_incoming(acc_phi_id, body, acc_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(entry, zero), (hdr, acc_phi)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+
+        let cases = [(0, 0), (0, 1), (5, 0), (5, 1), (10, 1)];
+        let expected: Vec<i64> = cases
+            .iter()
+            .map(|&(n, flag)| eval_i64(&module, fid, &[n, flag]))
+            .collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR must verify");
+
+        let f = module.defined_func(fid).unwrap();
+        assert_eq!(
+            f.insts[f.blocks[hdr.index()].last_inst.index()].op,
+            Opcode::Unreachable,
+            "original header must be dead after rotation"
+        );
+        assert_eq!(
+            f.insts[f.blocks[body.index()].last_inst.index()].op,
+            Opcode::Branch,
+            "latch must become bottom-tested branch"
+        );
+        // Entry's `hdr` arm must now jump to a freshly split preheader block, not `hdr` or `exit`.
+        let entry_ops = f.inst_raw_operands(&f.insts[f.blocks[entry.index()].last_inst.index()]);
+        let new_ph = BlockId::new(entry_ops[1]);
+        assert_ne!(new_ph, hdr);
+        assert_ne!(new_ph, exit);
+        assert_eq!(
+            f.insts[f.blocks[new_ph.index()].last_inst.index()].op,
+            Opcode::Branch
+        );
+
+        for (idx, &(n, flag)) in cases.iter().enumerate() {
+            let got = eval_i64(&module, fid, &[n, flag]);
+            assert_eq!(got, expected[idx], "mismatch for n={n}, flag={flag}");
+        }
+    }
+
+    #[test]
+    fn rewrites_outer_loop_header_phi_when_preheader_receives_inner_header_phi_on_backedge() {
+        // Reproduces nested rotation where an outer loop header (`outer_hdr`, also serving as
+        // the inner loop's `eff_preheader`) has a `Phi` whose backedge incoming from
+        // `outer_latch` (dominated by `inner_exit`) uses an inner-loop header `Phi`.
+        // Rotating the inner loop must rewrite that outer-loop `Phi` incoming to the new
+        // `inner_exit` merge `Phi` instead of skipping `eff_preheader`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "nested_preheader_phi_rewrite",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let outer_hdr = fb.create_block();
+            let inner_hdr = fb.create_block();
+            let inner_body = fb.create_block();
+            let inner_exit = fb.create_block();
+            let outer_exit = fb.create_block();
+            let n_outer = fb.param(0);
+            let n_inner = fb.param(1);
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let has_outer = fb.icmp(ICmpPred::Sgt, n_outer, zero);
+            fb.branch(has_outer, outer_hdr, outer_exit);
+
+            // `outer_hdr` is simultaneously the outer loop header and the inner loop's preheader.
+            fb.switch_to_block(outer_hdr);
+            let (oi_id, oi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let (acc_id, acc) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            fb.jump(inner_hdr);
+
+            fb.switch_to_block(inner_hdr);
+            let (ii_id, ii) = fb.phi(TypeId::I64, &[(outer_hdr, zero)]);
+            let (inner_acc_id, inner_acc) = fb.phi(TypeId::I64, &[(outer_hdr, acc)]);
+            let icond = fb.icmp(ICmpPred::Slt, ii, n_inner);
+            fb.branch(icond, inner_body, inner_exit);
+
+            fb.switch_to_block(inner_body);
+            let ii_next = fb.add(ii, one);
+            let inner_acc_next = fb.add(inner_acc, one);
+            fb.add_phi_incoming(ii_id, inner_body, ii_next);
+            fb.add_phi_incoming(inner_acc_id, inner_body, inner_acc_next);
+            fb.jump(inner_hdr);
+
+            // `inner_exit` is the dedicated exit of the inner loop and the latch of the outer loop.
+            fb.switch_to_block(inner_exit);
+            let oi_next = fb.add(oi, one);
+            fb.add_phi_incoming(oi_id, inner_exit, oi_next);
+            // Outer-loop `Phi` in `outer_hdr` (== inner `eff_preheader`) uses `inner_acc` directly!
+            fb.add_phi_incoming(acc_id, inner_exit, inner_acc);
+            let ocond = fb.icmp(ICmpPred::Slt, oi_next, n_outer);
+            fb.branch(ocond, outer_hdr, outer_exit);
+
+            fb.switch_to_block(outer_exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(entry, zero), (inner_exit, inner_acc)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+
+        let cases = [(0, 0), (3, 0), (3, 4), (5, 2)];
+        let expected: Vec<i64> = cases
+            .iter()
+            .map(|&(o, i)| eval_i64(&module, fid, &[o, i]))
+            .collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated nested IR must verify without dominance violation");
+
+        for (idx, &(o, i)) in cases.iter().enumerate() {
+            let got = eval_i64(&module, fid, &[o, i]);
+            assert_eq!(got, expected[idx], "mismatch for o={o}, i={i}");
         }
     }
 }

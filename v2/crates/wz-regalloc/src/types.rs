@@ -393,6 +393,8 @@ pub enum RematKind {
     ConstF32(u32),
     /// `f64` constant (bit pattern).
     ConstF64(u64),
+    /// 128-bit vector constant with every byte equal to the payload byte (`movi.16b` / `movi.2d #0`).
+    ConstVecByte(u8),
     /// Address of a frame stack slot (target-defined index).
     StackSlotAddr(u32),
     /// Address of a global symbol (target-defined index).

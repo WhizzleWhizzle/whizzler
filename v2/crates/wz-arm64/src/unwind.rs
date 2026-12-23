@@ -16,6 +16,7 @@ use wz_obj::{
     UNWIND_ARM64_MODE_FRAME, UNWIND_ARM64_MODE_FRAMELESS, UNWIND_ARM64_MODE_MASK, UNWIND_HAS_LSDA,
     UnwindRecord, WinArm64EpilogScope, WinArm64UnwindData,
 };
+use wz_target::Os;
 
 use crate::enc::SymRef;
 use crate::frame::FrameLayout;
@@ -90,21 +91,53 @@ pub struct ShrinkWrapOffsets {
     pub slow_epilog_ranges: Vec<(u32, u32)>,
 }
 
+/// Whether `layout` uses the parallel non-Windows prologue/epilogue
+/// (`sub sp; stp fp, lr, [sp, #csr]; add fp, sp, #csr; stp ... [sp, #off]`).
+pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
+    layout.os != Os::Windows
+        && !layout.frameless
+        && (!layout.gpr_pairs.is_empty() || !layout.fpr_pairs.is_empty())
+        && 16 + layout.csr_size <= 504
+}
+
 fn push_framed_prolog_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
-    // stp x29, x30, [sp, #-16]!
-    ops.push(CfiOp::AdvanceLoc(4));
-    ops.push(CfiOp::DefCfaOffset(16));
-    ops.push(CfiOp::Offset {
-        reg: DW_FP,
-        offset: -16,
-    });
-    ops.push(CfiOp::Offset {
-        reg: DW_LR,
-        offset: -8,
-    });
-    // mov x29, sp
-    ops.push(CfiOp::AdvanceLoc(4));
-    ops.push(CfiOp::DefCfaRegister(DW_FP));
+    if uses_parallel_frame(layout) {
+        let csr = layout.csr_size;
+        // sub sp, sp, #(16 + csr)
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::DefCfaOffset(16 + u64::from(csr)));
+        // stp x29, x30, [sp, #csr]
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: DW_FP,
+            offset: -16,
+        });
+        ops.push(CfiOp::Offset {
+            reg: DW_LR,
+            offset: -8,
+        });
+        // add x29, sp, #csr
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::DefCfa {
+            reg: DW_FP,
+            offset: 16,
+        });
+    } else {
+        // stp x29, x30, [sp, #-16]!
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::DefCfaOffset(16));
+        ops.push(CfiOp::Offset {
+            reg: DW_FP,
+            offset: -16,
+        });
+        ops.push(CfiOp::Offset {
+            reg: DW_LR,
+            offset: -8,
+        });
+        // mov x29, sp
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::DefCfaRegister(DW_FP));
+    }
     // Callee-saved pairs: first register of pair k at fp - 8 - 16k, second at fp - 16 - 16k;
     // relative to CFA (= fp + 16): -24 - 16k and -32 - 16k.
     let mut k = 0i64;
@@ -176,7 +209,8 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
         ops.push(CfiOp::AdvanceLoc(offsets.slow_prolog_offset));
     }
     push_framed_prolog_cfi(&mut ops, layout);
-    let prolog_cfi_bytes = 4 * (2 + layout.gpr_pairs.len() + layout.fpr_pairs.len()) as u32;
+    let prolog_base = if uses_parallel_frame(layout) { 3 } else { 2 };
+    let prolog_cfi_bytes = 4 * (prolog_base + layout.gpr_pairs.len() + layout.fpr_pairs.len()) as u32;
     let mut cur_pc = offsets.slow_prolog_offset + prolog_cfi_bytes;
 
     // Collect every region after the slow prologue where the frame is inactive (`ret_bb`
@@ -807,5 +841,59 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parallel_frame_cfi_matches_darwin_linux_and_keeps_windows_legacy() {
+        let darwin = FrameLayout {
+            os: Os::MacOs,
+            gpr_pairs: vec![(19, 20), (21, 22)],
+            fpr_pairs: vec![(8, 9)],
+            csr_size: 48,
+            locals_size: 16,
+            ..Default::default()
+        };
+        assert!(uses_parallel_frame(&darwin));
+        assert_eq!(
+            frame_cfi(&darwin),
+            vec![
+                CfiOp::AdvanceLoc(4),
+                CfiOp::DefCfaOffset(64),
+                CfiOp::AdvanceLoc(4),
+                CfiOp::Offset { reg: DW_FP, offset: -16 },
+                CfiOp::Offset { reg: DW_LR, offset: -8 },
+                CfiOp::AdvanceLoc(4),
+                CfiOp::DefCfa { reg: DW_FP, offset: 16 },
+                CfiOp::AdvanceLoc(4),
+                CfiOp::Offset { reg: 19, offset: -24 },
+                CfiOp::Offset { reg: 20, offset: -32 },
+                CfiOp::AdvanceLoc(4),
+                CfiOp::Offset { reg: 21, offset: -40 },
+                CfiOp::Offset { reg: 22, offset: -48 },
+                CfiOp::AdvanceLoc(4),
+                CfiOp::Offset { reg: 72, offset: -56 },
+                CfiOp::Offset { reg: 73, offset: -64 },
+            ]
+        );
+        // Verify shrink_wrap_cfi accounts for the extra 4-byte `sub sp` instruction.
+        let sw_ops = shrink_wrap_cfi(
+            &darwin,
+            &ShrinkWrapOffsets {
+                slow_prolog_offset: 8,
+                ret_bb_range: (0, 8),
+                slow_epilog_ranges: vec![(40, 64)],
+            },
+        );
+        // Prolog ends at 8 + 4 * (3 + 3) = 32, so gap to epilog at 40 is 8 bytes.
+        assert!(
+            sw_ops.windows(2).any(|w| w[0] == CfiOp::AdvanceLoc(8) && w[1] == CfiOp::RememberState),
+            "expected 8-byte advance from parallel prolog end (32) to epilog start (40): {sw_ops:?}"
+        );
+        let win = FrameLayout {
+            os: Os::Windows,
+            ..darwin.clone()
+        };
+        assert!(!uses_parallel_frame(&win));
+        assert!(matches!(frame_cfi(&win)[1], CfiOp::DefCfaOffset(16)));
     }
 }

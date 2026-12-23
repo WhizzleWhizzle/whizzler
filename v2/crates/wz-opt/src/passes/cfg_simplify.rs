@@ -87,6 +87,16 @@ impl FunctionPass for CfgSimplifyPass {
                 }
             }
 
+            if func.blocks.len() > 2
+                && fold_sequential_range_and_dup_branches(func, &mut shared_cfg)
+            {
+                shared_cfg = None;
+                shared_dom = None;
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                round_changed = true;
+            }
+
             if func.blocks.len() > 1 && collapse_empty_self_loop_latches(func, &mut shared_cfg) {
                 shared_cfg = None;
                 shared_dom = None;
@@ -2495,6 +2505,532 @@ fn thread_correlated_branches(
 /// - `a == b`, `a >u b`, `a >=u b`, `b <u a`, `b <=u a` -> `false`
 /// - `(b - a) >=u 1`, `(b - a) >u 0`, `(b - a) != 0` -> `true`
 /// - `(b - a) == 0`, `(b - a) <u 1` -> `false`
+// ---------------------------------------------------------------------------
+// Sequential range-check & redundant duplicate-branch folding
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+struct RangeCheckBound {
+    val: ValueId,
+    ty: wz_ir::TypeId,
+    bits: u8,
+    is_signed: bool,
+    is_lower: bool,
+    /// Raw masked constant bound (`lo` for lower bound, `hi` for upper bound).
+    bound_bits: u128,
+    exit_bb: BlockId,
+    cont_bb: BlockId,
+}
+
+fn invert_icmp_pred(pred: ICmpPred) -> ICmpPred {
+    match pred {
+        ICmpPred::Eq => ICmpPred::Ne,
+        ICmpPred::Ne => ICmpPred::Eq,
+        ICmpPred::Slt => ICmpPred::Sge,
+        ICmpPred::Sle => ICmpPred::Sgt,
+        ICmpPred::Sgt => ICmpPred::Sle,
+        ICmpPred::Sge => ICmpPred::Slt,
+        ICmpPred::Ult => ICmpPred::Uge,
+        ICmpPred::Ule => ICmpPred::Ugt,
+        ICmpPred::Ugt => ICmpPred::Ule,
+        ICmpPred::Uge => ICmpPred::Ult,
+    }
+}
+
+/// Matches a `Branch(ICmp(pred, lhs, rhs), t_bb, f_bb)` whose edge to `exit_bb` rejects
+/// `val < lo` (lower) or `val > hi` (upper) for integer widths `8 | 16 | 32 | 64`.
+/// Handles constant on either operand, swapped true/false arms, and strict/inclusive forms.
+fn match_range_check_branch(
+    func: &Function,
+    cond: ValueId,
+    t_bb: BlockId,
+    f_bb: BlockId,
+    exit_bb: BlockId,
+) -> Option<RangeCheckBound> {
+    if t_bb == f_bb {
+        return None;
+    }
+    let (exit_on_true, cont_bb) = if t_bb == exit_bb {
+        (true, f_bb)
+    } else if f_bb == exit_bb {
+        (false, t_bb)
+    } else {
+        return None;
+    };
+    let meta = func.value_meta(cond)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    if inst.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(inst.aux)?;
+    let ops = func.inst_raw_operands(inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let lhs = ValueId::new(ops[0]);
+    let rhs = ValueId::new(ops[1]);
+    let (val, raw_k, eff_pred) = if let Some((k, _)) = const_int_of(func, rhs) {
+        (lhs, k, pred)
+    } else if let Some((k, _)) = const_int_of(func, lhs) {
+        let flipped = match pred {
+            ICmpPred::Ult => ICmpPred::Ugt,
+            ICmpPred::Ule => ICmpPred::Uge,
+            ICmpPred::Ugt => ICmpPred::Ult,
+            ICmpPred::Uge => ICmpPred::Ule,
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            _ => return None,
+        };
+        (rhs, k, flipped)
+    } else {
+        return None;
+    };
+    let out_pred = if exit_on_true {
+        eff_pred
+    } else {
+        invert_icmp_pred(eff_pred)
+    };
+    let ty = func.value_type(val)?;
+    let bits = ty.int_bits()?;
+    if !matches!(bits, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let max_u = mask_bits(u128::MAX, bits);
+    let k_u = mask_bits(raw_k, bits);
+    let min_s = -(1i128 << (bits - 1));
+    let max_s = (1i128 << (bits - 1)) - 1;
+    let k_s = sign_extend_bits(k_u, bits);
+
+    let (is_signed, is_lower, bound_bits) = match out_pred {
+        ICmpPred::Ult => (false, true, k_u),
+        ICmpPred::Ule => (false, true, (k_u < max_u).then_some(k_u + 1)?),
+        ICmpPred::Ugt => (false, false, k_u),
+        ICmpPred::Uge => (false, false, (k_u > 0).then_some(k_u - 1)?),
+        ICmpPred::Slt => (true, true, k_u),
+        ICmpPred::Sle => (
+            true,
+            true,
+            (k_s < max_s).then(|| mask_bits((k_s + 1) as u128, bits))?,
+        ),
+        ICmpPred::Sgt => (true, false, k_u),
+        ICmpPred::Sge => (
+            true,
+            false,
+            (k_s > min_s).then(|| mask_bits((k_s - 1) as u128, bits))?,
+        ),
+        _ => return None,
+    };
+
+    Some(RangeCheckBound {
+        val,
+        ty,
+        bits,
+        is_signed,
+        is_lower,
+        bound_bits,
+        exit_bb,
+        cont_bb,
+    })
+}
+
+/// Attempts to interpret `(b1, b2)` as an inclusive `[lo, hi]` range check with identical
+/// out-of-range exit target (`b1.exit_bb == b2.exit_bb`). Handles swapped `Ule`/`Ugt` and
+/// `Sle`/`Sgt` forms (`val <= lo-1 || val > hi` and `val < lo || val >= hi+1`).
+fn pair_to_inclusive_range(b1: RangeCheckBound, b2: RangeCheckBound) -> Option<(u128, u128)> {
+    if b1.val != b2.val
+        || b1.bits != b2.bits
+        || b1.is_signed != b2.is_signed
+        || b1.exit_bb != b2.exit_bb
+    {
+        return None;
+    }
+    let max_u = mask_bits(u128::MAX, b1.bits);
+    let min_s = -(1i128 << (b1.bits - 1));
+    let max_s = (1i128 << (b1.bits - 1)) - 1;
+
+    // Interpret a bound either as its native direction or flipped inclusive/exclusive form.
+    let (raw_lo, raw_hi) = if b1.is_lower && !b2.is_lower {
+        (b1.bound_bits, b2.bound_bits)
+    } else if !b1.is_lower && b2.is_lower {
+        (b2.bound_bits, b1.bound_bits)
+    } else {
+        return None;
+    };
+
+    if b1.is_signed {
+        let lo_s = sign_extend_bits(raw_lo, b1.bits);
+        let hi_s = sign_extend_bits(raw_hi, b1.bits);
+        if lo_s > hi_s || lo_s < min_s || hi_s > max_s {
+            return None;
+        }
+        let span = (hi_s as u128).wrapping_sub(lo_s as u128) & max_u;
+        if span >= max_u {
+            return None;
+        }
+        Some((mask_bits(lo_s as u128, b1.bits), span))
+    } else {
+        if raw_lo > raw_hi {
+            return None;
+        }
+        let span = raw_hi - raw_lo;
+        if span >= max_u {
+            return None;
+        }
+        Some((raw_lo, span))
+    }
+}
+
+/// Checks if `b2`'s sole live/non-dead non-terminator instructions are pure `ConstInt` /
+/// `ConstZero` / `ICmp` / `FCmp` with no uses outside `b2`.
+fn is_pure_branch_only_block(func: &Function, bb: BlockId, term_id: InstId) -> bool {
+    let mut defs: FxHashSet<ValueId> = FxHashSet::default();
+    let mut cur = func.blocks[bb.index()].first_inst;
+    while cur.is_valid() && cur != term_id {
+        let inst = func.insts[cur.index()];
+        if inst.op.is_eh_pad()
+            || !matches!(
+                inst.op,
+                Opcode::ConstInt | Opcode::ConstZero | Opcode::ICmp | Opcode::FCmp
+            )
+        {
+            return false;
+        }
+        if inst.result.is_valid() {
+            defs.insert(inst.result);
+        }
+        cur = func.inst_links[cur.index()].next;
+    }
+    if defs.is_empty() {
+        return true;
+    }
+    for bi in 0..func.blocks.len() {
+        let other_bb = BlockId::from_usize(bi);
+        if other_bb == bb {
+            continue;
+        }
+        for iid in func.block_insts(other_bb) {
+            let inst = func.insts[iid.index()];
+            let mut escaped = false;
+            for_each_inst_value_use(func, &inst, |v| {
+                if defs.contains(&v) {
+                    escaped = true;
+                }
+            });
+            if escaped {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff every `Phi` in `target_bb` has identical incoming values from `p1` and `p2`.
+fn phi_incomings_match(func: &Function, target_bb: BlockId, p1: BlockId, p2: BlockId) -> bool {
+    for iid in func.block_insts(target_bb) {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Phi {
+            break;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        let mut v1: Option<ValueId> = None;
+        let mut v2: Option<ValueId> = None;
+        for &[pred_raw, val_raw] in ops.as_chunks::<2>().0 {
+            let pred = BlockId::new(pred_raw);
+            if pred == p1 {
+                v1 = Some(ValueId::new(val_raw));
+            } else if pred == p2 {
+                v2 = Some(ValueId::new(val_raw));
+            }
+        }
+        if let (Some(a), Some(b)) = (v1, v2) {
+            if a != b {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compares two branch condition values for semantic equivalence.
+/// Returns `Some(false)` when `c2 == c1`, `Some(true)` when `c2 == !c1` (pure `ICmp` only),
+/// or `None` when not proven equivalent.
+fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bool> {
+    if c1 == c2 {
+        return Some(false);
+    }
+    let m1 = func.value_meta(c1)?;
+    let m2 = func.value_meta(c2)?;
+    if m1.flags.contains(ValueFlags::IS_PARAM) || m2.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let i1 = func.insts.get(m1.def as usize)?;
+    let i2 = func.insts.get(m2.def as usize)?;
+    if i1.op != i2.op {
+        return None;
+    }
+    let o1 = func.inst_raw_operands(i1);
+    let o2 = func.inst_raw_operands(i2);
+    if o1.len() < 2 || o2.len() < 2 {
+        return None;
+    }
+    let same_val = |a: u32, b: u32| -> bool {
+        let (va, vb) = (ValueId::new(a), ValueId::new(b));
+        if va == vb {
+            return true;
+        }
+        match (const_int_of(func, va), const_int_of(func, vb)) {
+            (Some((ca, ta)), Some((cb, tb))) => ca == cb && ta == tb,
+            _ => false,
+        }
+    };
+
+    match i1.op {
+        Opcode::ICmp => {
+            let p1 = ICmpPred::from_u16(i1.aux)?;
+            let p2 = ICmpPred::from_u16(i2.aux)?;
+            if same_val(o1[0], o2[0]) && same_val(o1[1], o2[1]) {
+                if p1 == p2 {
+                    return Some(false);
+                }
+                if invert_icmp_pred(p1) == p2 {
+                    return Some(true);
+                }
+            }
+            if matches!(p1, ICmpPred::Eq | ICmpPred::Ne)
+                && same_val(o1[0], o2[1])
+                && same_val(o1[1], o2[0])
+            {
+                if p1 == p2 {
+                    return Some(false);
+                }
+                if invert_icmp_pred(p1) == p2 {
+                    return Some(true);
+                }
+            }
+            None
+        }
+        Opcode::FCmp => {
+            // Only fold strictly identical `FCmp` (same predicate & operands); never invert
+            // blindly due to NaN semantics.
+            if i1.aux == i2.aux && ValueId::new(o1[0]) == ValueId::new(o2[0])
+                && ValueId::new(o1[1]) == ValueId::new(o2[1])
+            {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Folds two consecutive single-predecessor branch patterns:
+/// 1. Sequential inclusive range checks (`x < lo || x > hi`, unsigned or signed, including
+///    swapped/upper-first forms) -> `(x - lo) >u (hi - lo)`.
+/// 2. Redundant consecutive branches testing the exact same (or inverted `ICmp`) condition,
+///    including `FCmp` (e.g., duplicate `f64::is_finite` NaN/Inf guards).
+fn fold_sequential_range_and_dup_branches(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+) -> bool {
+    let num_blocks = func.blocks.len();
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let mut touched: FxHashSet<BlockId> = FxHashSet::default();
+    let mut changed = false;
+
+    for b1i in 0..num_blocks {
+        let bb1 = BlockId::from_usize(b1i);
+        if touched.contains(&bb1) || !cfg.is_reachable(bb1) {
+            continue;
+        }
+        let t1_id = func.blocks[b1i].last_inst;
+        if t1_id.is_invalid() {
+            continue;
+        }
+        let t1_inst = func.insts[t1_id.index()];
+        if t1_inst.op != Opcode::Branch {
+            continue;
+        }
+        let t1_ops = func.inst_raw_operands(&t1_inst);
+        if t1_ops.len() < 3 {
+            continue;
+        }
+        let c1 = ValueId::new(t1_ops[0]);
+        let true1 = BlockId::new(t1_ops[1]);
+        let false1 = BlockId::new(t1_ops[2]);
+        if true1 == false1 {
+            continue;
+        }
+
+        // Check both arms as potential `bb2` (for dup-branch folding and range-check folding).
+        for (bb2, other1, bb2_taken_on_true) in [(false1, true1, false), (true1, false1, true)] {
+            if bb2 == bb1
+                || bb2 == BlockId::new(0)
+                || touched.contains(&bb2)
+                || touched.contains(&other1)
+                || cfg.preds(bb2) != [bb1]
+            {
+                continue;
+            }
+            let t2_id = func.blocks[bb2.index()].last_inst;
+            if t2_id.is_invalid() {
+                continue;
+            }
+            let t2_inst = func.insts[t2_id.index()];
+            if t2_inst.op != Opcode::Branch {
+                continue;
+            }
+            let t2_ops = func.inst_raw_operands(&t2_inst);
+            if t2_ops.len() < 3 {
+                continue;
+            }
+            let c2 = ValueId::new(t2_ops[0]);
+            let true2 = BlockId::new(t2_ops[1]);
+            let false2 = BlockId::new(t2_ops[2]);
+            if true2 == false2
+                || true2 == bb1
+                || true2 == bb2
+                || false2 == bb1
+                || false2 == bb2
+            {
+                continue;
+            }
+            if !is_pure_branch_only_block(func, bb2, t2_id) {
+                continue;
+            }
+
+            // (A) Sequential inclusive range-check folding.
+            if let (Some(b1), Some(b2)) = (
+                match_range_check_branch(func, c1, true1, false1, other1),
+                match_range_check_branch(func, c2, true2, false2, other1),
+            ) && b1.cont_bb == bb2
+                && b2.cont_bb != other1
+                && b2.cont_bb != bb1
+                && b2.cont_bb != bb2
+                && !touched.contains(&b2.cont_bb)
+                && !cfg.preds(b2.cont_bb).contains(&bb1)
+                && let Some((lo_bits, span)) = pair_to_inclusive_range(b1, b2)
+                && phi_incomings_match(func, other1, bb1, bb2)
+            {
+                let body = b2.cont_bb;
+                let diff = if lo_bits == 0 {
+                    b1.val
+                } else {
+                    let lo_c = insert_const_int_before(func, t1_id, b1.ty, lo_bits);
+                    let next_id = func.insts.len() as u32;
+                    let dv = func.alloc_value(next_id, b1.ty, ValueFlags::NONE);
+                    let (ops_start, ops_len) = func.push_operands(&[b1.val.raw(), lo_c.raw()]);
+                    func.insert_inst_before(
+                        t1_id,
+                        Inst {
+                            op: Opcode::Sub,
+                            flags: InstFlags::NONE,
+                            result: dv,
+                            ops_start,
+                            ops_len,
+                            aux: 0,
+                        },
+                    );
+                    dv
+                };
+                let span_c = insert_const_int_before(func, t1_id, b1.ty, span);
+                let next_id = func.insts.len() as u32;
+                let cmp_v = func.alloc_value(next_id, wz_ir::TypeId::I1, ValueFlags::NONE);
+                let (c_start, c_len) = func.push_operands(&[diff.raw(), span_c.raw()]);
+                func.insert_inst_before(
+                    t1_id,
+                    Inst {
+                        op: Opcode::ICmp,
+                        flags: InstFlags::NONE,
+                        result: cmp_v,
+                        ops_start: c_start,
+                        ops_len: c_len,
+                        aux: ICmpPred::Ugt as u16,
+                    },
+                );
+                let (b_start, b_len) =
+                    func.push_operands(&[cmp_v.raw(), other1.raw(), body.raw()]);
+                func.insts[t1_id.index()] = Inst {
+                    op: Opcode::Branch,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: b_start,
+                    ops_len: b_len,
+                    aux: 0,
+                };
+                func.branch_weights.retain(|&(b, _, _)| b != bb1);
+                remove_phi_incoming(func, other1, bb2);
+                rename_phi_pred(func, body, bb2, bb1);
+                replace_block_with_unreachable(func, bb2, t2_id);
+                touched.insert(bb1);
+                touched.insert(bb2);
+                touched.insert(other1);
+                touched.insert(body);
+                changed = true;
+                break;
+            }
+
+            // (B) Duplicate / inverted consecutive branch condition folding.
+            if let Some(inverted) = same_or_inverted_cond(func, c1, c2) {
+                let c2_is_true = bb2_taken_on_true ^ inverted;
+                let (cont_bb, dead_bb) = if c2_is_true {
+                    (true2, false2)
+                } else {
+                    (false2, true2)
+                };
+                if touched.contains(&cont_bb) || touched.contains(&dead_bb) {
+                    continue;
+                }
+                if cont_bb == other1 {
+                    if !phi_incomings_match(func, other1, bb1, bb2) {
+                        continue;
+                    }
+                    rewrite_to_jump(func, bb1, t1_id, other1);
+                    remove_phi_incoming(func, other1, bb2);
+                    if dead_bb != other1 {
+                        remove_phi_incoming(func, dead_bb, bb2);
+                    }
+                } else {
+                    if dead_bb == other1 && !phi_incomings_match(func, other1, bb1, bb2) {
+                        continue;
+                    }
+                    if cfg.preds(cont_bb).contains(&bb1) {
+                        continue;
+                    }
+                    let (new_t, new_f) = if bb2_taken_on_true {
+                        (cont_bb, other1)
+                    } else {
+                        (other1, cont_bb)
+                    };
+                    let (b_start, b_len) =
+                        func.push_operands(&[c1.raw(), new_t.raw(), new_f.raw()]);
+                    func.insts[t1_id.index()].ops_start = b_start;
+                    func.insts[t1_id.index()].ops_len = b_len;
+                    rename_phi_pred(func, cont_bb, bb2, bb1);
+                    remove_phi_incoming(func, dead_bb, bb2);
+                }
+                replace_block_with_unreachable(func, bb2, t2_id);
+                touched.insert(bb1);
+                touched.insert(bb2);
+                touched.insert(other1);
+                touched.insert(cont_bb);
+                touched.insert(dead_bb);
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    changed
+}
+
 fn fold_dominated_ult_bounds_checks(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
@@ -5139,6 +5675,180 @@ mod tests {
                 !has_phi,
                 "both Result and Option tag Phis should collapse completely after 2-stage threading"
             );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_folds_sequential_unsigned_and_signed_range_checks() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // Unsigned range check: b'0'..=b'9' (48..=57) with Phi in exit block.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "is_digit",
+                vec![TypeId::I8],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (bb1, bb2, body, exit);
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                bb1 = fb.create_block();
+                bb2 = fb.create_block();
+                body = fb.create_block();
+                exit = fb.create_block();
+
+                fb.switch_to_block(bb1);
+                let zero = fb.const_int(TypeId::I64, 0);
+                let lo = fb.const_int(TypeId::I8, u128::from(b'0'));
+                let c1 = fb.icmp(ICmpPred::Ult, x, lo);
+                fb.branch(c1, exit, bb2);
+
+                fb.switch_to_block(bb2);
+                let hi = fb.const_int(TypeId::I8, u128::from(b'9'));
+                let c2 = fb.icmp(ICmpPred::Ugt, x, hi);
+                fb.branch(c2, exit, body);
+
+                fb.switch_to_block(body);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+
+                fb.switch_to_block(exit);
+                let (_, pv) = fb.phi(TypeId::I64, &[(bb1, zero), (bb2, zero)]);
+                fb.ret(&[pv]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for v in [0u8, 47, 48, 57, 58, 255] {
+                let after = diff_check_pass(
+                    &module,
+                    &CfgSimplifyPass,
+                    fid,
+                    &[InterpValue::int(u128::from(v), 8)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("unsigned range fold must preserve semantics");
+                wz_ir::verify_function(&after, fid).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert_eq!(f.blocks.len(), 3, "bb2 must be folded and pruned");
+                assert!(
+                    f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Sub),
+                    "folded range check must emit Sub(x, lo)"
+                );
+            }
+            let _ = (bb1, bb2, body, exit);
+        }
+
+        // Signed range check: -5..=3 on i8.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "in_signed_range",
+                vec![TypeId::I8],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let bb1 = fb.create_block();
+                let bb2 = fb.create_block();
+                let body = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(bb1);
+                let lo = fb.const_int(TypeId::I8, (-5i8 as u8) as u128);
+                let c1 = fb.icmp(ICmpPred::Slt, x, lo);
+                fb.branch(c1, exit, bb2);
+
+                fb.switch_to_block(bb2);
+                let hi = fb.const_int(TypeId::I8, 3);
+                let c2 = fb.icmp(ICmpPred::Sgt, x, hi);
+                fb.branch(c2, exit, body);
+
+                fb.switch_to_block(body);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+
+                fb.switch_to_block(exit);
+                let zero = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[zero]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for v in [-128i8, -6, -5, 0, 3, 4, 127] {
+                let after = diff_check_pass(
+                    &module,
+                    &CfgSimplifyPass,
+                    fid,
+                    &[InterpValue::int(u128::from(v as u8), 8)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("signed range fold must preserve semantics");
+                wz_ir::verify_function(&after, fid).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert_eq!(f.blocks.len(), 3, "signed bb2 must be folded and pruned");
+            }
+        }
+
+        // Duplicate consecutive branch on identical ICmp (separately materialized constant).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "dup_inf_check",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let bb1 = fb.create_block();
+                let bb2 = fb.create_block();
+                let inf_bb = fb.create_block();
+                let fin_bb = fb.create_block();
+                let k_inf = 0x7ff0_0000_0000_0000u64;
+
+                fb.switch_to_block(bb1);
+                let c_inf1 = fb.const_int(TypeId::I64, u128::from(k_inf));
+                let eq1 = fb.icmp(ICmpPred::Eq, x, c_inf1);
+                fb.branch(eq1, inf_bb, bb2);
+
+                fb.switch_to_block(bb2);
+                let c_inf2 = fb.const_int(TypeId::I64, u128::from(k_inf));
+                let eq2 = fb.icmp(ICmpPred::Eq, x, c_inf2);
+                fb.branch(eq2, inf_bb, fin_bb);
+
+                fb.switch_to_block(inf_bb);
+                let zero = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[zero]);
+
+                fb.switch_to_block(fin_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for v in [0i64, 0x7ff0_0000_0000_0000i64, 42] {
+                let after = diff_check_pass(
+                    &module,
+                    &CfgSimplifyPass,
+                    fid,
+                    &[InterpValue::i64(v)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("duplicate branch fold must preserve semantics");
+                wz_ir::verify_function(&after, fid).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert_eq!(f.blocks.len(), 3, "redundant duplicate branch block must be pruned");
+            }
         }
     }
 }

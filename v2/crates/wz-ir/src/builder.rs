@@ -252,6 +252,12 @@ impl<'a> FunctionBuilder<'a> {
         self.func.set_value_range(val, range);
     }
 
+    /// Attaches or updates dereferenceability metadata `(bytes, align)` for parameter
+    /// `param_idx` (clamping `align = align.max(1)` and dropping entries when `bytes == 0`).
+    pub fn set_param_deref(&mut self, param_idx: u32, bytes: u32, align: u32) {
+        self.func.set_param_deref(param_idx, bytes, align);
+    }
+
     /// Recomputes cached CFG edges and finishes building this function.
     pub fn finish(self) {
         self.func.recompute_cfg();

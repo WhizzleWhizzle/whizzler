@@ -357,6 +357,8 @@ pub struct Function {
     pub branch_weights: Vec<(BlockId, u32, u32)>,
     /// Optional known unsigned integer value ranges `(value, ValueRange)` (`06-wz-opt.md` §3.2 / §5.6B).
     pub value_ranges: Vec<(ValueId, ValueRange)>,
+    /// Optional parameter dereferenceability metadata `(param_idx, deref_bytes, deref_align)`.
+    pub param_deref: Vec<(u32, u32, u32)>,
 }
 
 impl Function {
@@ -401,6 +403,7 @@ impl Function {
             aux_asm: Vec::new(),
             branch_weights: Vec::new(),
             value_ranges: Vec::new(),
+            param_deref: Vec::new(),
         }
     }
 
@@ -970,6 +973,36 @@ impl Function {
             .find(|(v, _)| *v == val)
             .map(|&(_, r)| r)
     }
+
+    /// Attaches or updates dereferenceability metadata `(bytes, align)` for parameter
+    /// `param_idx`. If `bytes == 0`, removes any existing entry; otherwise clamps
+    /// `align = align.max(1)`.
+    pub fn set_param_deref(&mut self, param_idx: u32, bytes: u32, align: u32) {
+        if bytes == 0 {
+            self.param_deref.retain(|&(idx, _, _)| idx != param_idx);
+            return;
+        }
+        let align = align.max(1);
+        if let Some(entry) = self
+            .param_deref
+            .iter_mut()
+            .find(|(idx, _, _)| *idx == param_idx)
+        {
+            entry.1 = bytes;
+            entry.2 = align;
+        } else {
+            self.param_deref.push((param_idx, bytes, align));
+        }
+    }
+
+    /// Returns `(deref_bytes, deref_align)` for parameter `param_idx`, if known.
+    #[inline]
+    pub fn param_dereferenceable(&self, param_idx: u32) -> Option<(u32, u32)> {
+        self.param_deref
+            .iter()
+            .find(|&&(idx, _, _)| idx == param_idx)
+            .map(|&(_, bytes, align)| (bytes, align))
+    }
 }
 
 /// Iterator over [`InstId`]s in a basic block.
@@ -1011,6 +1044,7 @@ impl PartialEq for Function {
             || self.regions.len() != other.regions.len()
             || self.branch_weights != other.branch_weights
             || self.value_ranges != other.value_ranges
+            || self.param_deref != other.param_deref
         {
             return false;
         }
@@ -1255,7 +1289,109 @@ fn for_each_terminator_succ_raw(
 
 #[cfg(test)]
 mod tests {
-    use crate::{CallingConv, ModuleBuilder, TargetSpec, TypeId, verify_module};
+    use crate::{
+        CallingConv, CodecError, ModuleBuilder, TargetSpec, TypeId, VerifyErrorKind,
+        decode_module, encode_module, parse_module, print_module, verify_module,
+    };
+
+    #[test]
+    fn param_deref_roundtrips_and_verifies() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "deref_fn",
+            vec![TypeId::PTR, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p0 = fb.param(0);
+            let n = fb.param(1);
+            let _p2 = fb.param(2);
+            fb.set_param_deref(0, 16, 8);
+            fb.set_param_deref(0, 32, 0); // updates existing entry, clamping align to 1
+            fb.set_param_deref(2, 8, 4);
+            fb.set_param_deref(2, 0, 4); // removes entry when bytes == 0
+            let v = fb.load(p0, TypeId::I64, 8);
+            let sum = fb.add(v, n);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        assert_eq!(m.functions[0].param_dereferenceable(0), Some((32, 1)));
+        assert_eq!(m.functions[0].param_dereferenceable(1), None);
+        assert_eq!(m.functions[0].param_dereferenceable(2), None);
+        verify_module(&m).expect("param_deref module must verify");
+
+        // Textual print/parse lossless round-trip
+        let text = print_module(&m);
+        assert!(text.contains("param_deref 0: 32, 1"), "{text}");
+        let parsed = parse_module(&text).expect("param_deref IR must parse");
+        assert_eq!(parsed, m);
+        assert_eq!(print_module(&parsed), text);
+        verify_module(&parsed).expect("parsed param_deref module must verify");
+
+        // WZIR v2 binary codec round-trip (deterministic)
+        let bin1 = encode_module(&m);
+        let bin2 = encode_module(&m);
+        assert_eq!(bin1, bin2);
+        let decoded = decode_module(&bin1).expect("param_deref WZIR decode");
+        assert_eq!(decoded, m);
+        verify_module(&decoded).expect("decoded param_deref module must verify");
+
+        // Empty param_deref omits textual line and trailing extension byte
+        let mut plain_mb = ModuleBuilder::new(TargetSpec::host());
+        let pf = plain_mb.declare_function("plain_fn", vec![TypeId::PTR], vec![], CallingConv::Rust);
+        {
+            let mut fb = plain_mb.build_function(pf);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let plain = plain_mb.finish();
+        assert!(!print_module(&plain).contains("param_deref "));
+        let plain_decoded = decode_module(&encode_module(&plain)).expect("plain WZIR decode");
+        assert_eq!(plain_decoded, plain);
+
+        // Reject invalid param_deref entries in verifier (and OOB in codec)
+        {
+            let mut bad = m.clone();
+            bad.functions[0].param_deref = vec![(9, 8, 8)];
+            let errs = verify_module(&bad).unwrap_err();
+            assert!(errs.iter().any(|e| e.kind == VerifyErrorKind::OutOfBounds));
+            assert!(matches!(
+                decode_module(&encode_module(&bad)),
+                Err(CodecError::InvalidRecord(_))
+            ));
+        }
+        {
+            let mut bad = m.clone();
+            bad.functions[0].param_deref = vec![(1, 8, 8)]; // I64, not PTR
+            let errs = verify_module(&bad).unwrap_err();
+            assert!(errs.iter().any(|e| e.kind == VerifyErrorKind::TypeMismatch));
+        }
+        {
+            let mut bad = m.clone();
+            bad.functions[0].param_deref = vec![(0, 0, 8)]; // bytes == 0
+            let errs = verify_module(&bad).unwrap_err();
+            assert!(errs.iter().any(|e| e.kind == VerifyErrorKind::Structure));
+        }
+        {
+            let mut bad = m.clone();
+            bad.functions[0].param_deref = vec![(0, 8, 3)]; // non-pow2 align
+            let errs = verify_module(&bad).unwrap_err();
+            assert!(errs.iter().any(|e| e.kind == VerifyErrorKind::InvalidAlignment));
+        }
+        {
+            let mut bad = m.clone();
+            bad.functions[0].param_deref = vec![(0, 8, 8), (0, 16, 8)]; // duplicate
+            let errs = verify_module(&bad).unwrap_err();
+            assert!(errs.iter().any(|e| e.kind == VerifyErrorKind::Structure));
+        }
+    }
 
     #[test]
     fn recompute_cfg_dedups_large_switch_deterministically() {

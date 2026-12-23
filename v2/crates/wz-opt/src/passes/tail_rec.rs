@@ -634,9 +634,19 @@ fn mark_tail_calls(
     if func.sig.calling_conv == CallingConv::Naked || func.sig.variadic {
         return false;
     }
-    if function_has_eh(func) {
-        return false;
-    }
+
+    let eh_pad_blocks: FxHashSet<BlockId> = if function_has_eh(func) {
+        (0..func.blocks.len())
+            .filter_map(|bi| {
+                let bb = BlockId::from_usize(bi);
+                func.block_insts(bb)
+                    .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+                    .then_some(bb)
+            })
+            .collect()
+    } else {
+        FxHashSet::default()
+    };
 
     let escapes = compute_escape_map(func, None);
     let any_escape = escapes.iter().any(|&e| e != EscapeKind::NoEscape);
@@ -651,6 +661,7 @@ fn mark_tail_calls(
     let mut changed = false;
 
     for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
         if is_in_eh_region(func, func.blocks[bi].region) {
             continue;
         }
@@ -662,7 +673,16 @@ fn mark_tail_calls(
         if ret_inst.op != Opcode::Return {
             continue;
         }
-        let call_id = func.inst_links[ret_id.index()].prev;
+        // Walk backward past trailing `LifetimeEnd` instructions: caller stack slots are
+        // torn down before branching to the callee, and `TailCall` is a terminator so any
+        // skipped `LifetimeEnd`s are unlinked when converting.
+        let mut cur = func.inst_links[ret_id.index()].prev;
+        let mut trailing_lifetime_ends: Vec<InstId> = Vec::new();
+        while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
+            trailing_lifetime_ends.push(cur);
+            cur = func.inst_links[cur.index()].prev;
+        }
+        let call_id = cur;
         if call_id.is_invalid() {
             continue;
         }
@@ -671,12 +691,22 @@ fn mark_tail_calls(
             continue;
         }
 
+        // Soundness: reject tail calls inside/reachable from EH pad blocks (even when
+        // lacking an enclosing `RegionKind::EhScope`), while allowing non-EH `Call; Return`
+        // sites in functions that merely contain unrelated cold `Invoke` landing pads.
+        if !eh_pad_blocks.is_empty() {
+            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+            if any_block_reaches(cfg, &eh_pad_blocks, bb) {
+                continue;
+            }
+        }
+
         // Soundness: if any local stack slot escapes anywhere in the function, only allow
         // `TailCall` at `bi` when NO block containing an escaping use of any escaping slot
         // can reach `bi` (e.g., cold panic/error blocks that never flow to `bi`).
         if !escaping_blocks.is_empty() {
             let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
-            if any_block_reaches(cfg, &escaping_blocks, BlockId::from_usize(bi)) {
+            if any_block_reaches(cfg, &escaping_blocks, bb) {
                 continue;
             }
         }
@@ -731,10 +761,13 @@ fn mark_tail_calls(
             continue;
         }
 
-        // Convert `Call` + `Return` into `TailCall` terminator cleanly.
+        // Convert `Call` (+ trailing `LifetimeEnd`s) + `Return` into `TailCall` cleanly.
         let old_res = call_inst.result;
         if old_res.is_valid() {
             func.value_ranges.retain(|&(v, _)| v != old_res);
+        }
+        for lt_id in trailing_lifetime_ends {
+            unlink_inst_clean(func, lt_id);
         }
         unlink_inst_clean(func, ret_id);
         let slot = &mut func.insts[call_id.index()];
@@ -1505,6 +1538,193 @@ mod tests {
             hot_last,
             Opcode::TailCall,
             "hot tail call must be marked when slot only escapes in cold panic block"
+        );
+    }
+
+    #[test]
+    fn marks_tail_call_past_trailing_lifetime_ends() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let callee = mb.declare_function(
+            "callee",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let r = fb.add(x, c2);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "caller_with_lifetime_end",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let s1 = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.lifetime_start(s0);
+            fb.lifetime_start(s1);
+            let r = fb.call(callee, &[x], TypeId::I64, None, None).unwrap();
+            fb.lifetime_end(s0);
+            fb.lifetime_end(s1);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let snap = after.clone();
+        let mut fcache = FunctionAnalysisCache::new();
+        TailRecPass
+            .run(after.defined_func_mut(caller).unwrap(), Some(&snap), &cfg, &mut fcache)
+            .unwrap();
+        verify_module(&after).unwrap();
+
+        diff_check_module(
+            &before,
+            &after,
+            caller,
+            &[InterpValue::i64(40)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+
+        let f = after.defined_func(caller).unwrap();
+        assert_eq!(f.insts[f.blocks[0].last_inst.index()].op, Opcode::TailCall);
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::LifetimeEnd),
+            "trailing LifetimeEnd instructions must be removed when converting to TailCall"
+        );
+    }
+
+    #[test]
+    fn marks_non_eh_tail_call_in_function_with_unrelated_invoke_and_rejects_reaching_escape() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "__gxx_personality_v0",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let may_throw = mb.declare_extern(
+            "may_throw",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let cleanup_fn = mb.declare_extern(
+            "cleanup_fn",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let callee = mb.declare_function(
+            "callee_void_sret",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee);
+            let out = fb.param(0);
+            let x = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.store(out, x, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let make_caller = |mb: &mut ModuleBuilder, name: &str, escape_before_tail: bool| {
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+                meta,
+            );
+            let tail_bb;
+            let lpad_bb;
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let x = fb.param(1);
+                let local = if escape_before_tail {
+                    Some(fb.create_slot(8, 8))
+                } else {
+                    None
+                };
+                let entry = fb.create_block();
+                let slow_bb = fb.create_block();
+                lpad_bb = fb.create_block();
+                tail_bb = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let z = fb.const_int(TypeId::I64, 0);
+                let is_slow = fb.icmp(ICmpPred::Slt, x, z);
+                fb.branch(is_slow, slow_bb, tail_bb);
+
+                fb.switch_to_block(slow_bb);
+                fb.invoke(may_throw, &[], TypeId::VOID, tail_bb, lpad_bb, None, None);
+
+                fb.switch_to_block(lpad_bb);
+                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+                let (_, lp) = fb.landingpad(lpad_ty, pers, true, vec![]);
+                let _ = fb.call(cleanup_fn, &[], TypeId::VOID, None, None);
+                fb.resume(lp);
+
+                fb.switch_to_block(tail_bb);
+                let dst = if let Some(slot) = local {
+                    let p = fb.addr_of_slot(slot);
+                    fb.store(p, x, 8);
+                    p
+                } else {
+                    out
+                };
+                let _ = fb.call(callee, &[dst, x], TypeId::VOID, None, None);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            (fid, tail_bb, lpad_bb)
+        };
+
+        let (ok_fid, ok_tail, _ok_lpad) = make_caller(&mut mb, "eh_other_path_ok", false);
+        let (bad_fid, bad_tail, _bad_lpad) = make_caller(&mut mb, "eh_other_path_esc_bad", true);
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        for fid in [ok_fid, bad_fid] {
+            let snap = module.clone();
+            let mut fcache = FunctionAnalysisCache::new();
+            TailRecPass
+                .run(module.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut fcache)
+                .unwrap();
+        }
+        verify_module(&module).unwrap();
+
+        let ok_fn = module.defined_func(ok_fid).unwrap();
+        assert_eq!(
+            ok_fn.insts[ok_fn.blocks[ok_tail.index()].last_inst.index()].op,
+            Opcode::TailCall,
+            "non-EH Call; Return in function with unrelated Invoke must become TailCall"
+        );
+        let bad_fn = module.defined_func(bad_fid).unwrap();
+        assert_eq!(
+            bad_fn.insts[bad_fn.blocks[bad_tail.index()].last_inst.index()].op,
+            Opcode::Return,
+            "escaping local slot reaching tail call must block TailCall even without EH"
         );
     }
 }

@@ -1060,6 +1060,79 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
             }
             Ok(AsmStep::VecShiftImm(VecShiftOp::Shrn, dst_arr, rd, rn, imm as u8))
         }
+        "uxtl" | "uxtl2" | "sxtl" | "sxtl2" if ops.len() == 2 => {
+            let (rd, dst_arr) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, src_arr) = parse_vec_arranged_operand(ops[1], slots)?;
+            let is_part2 = mnemonic.ends_with('2');
+            let valid = if is_part2 {
+                matches!(
+                    (dst_arr, src_arr),
+                    (VArr::H8, VArr::B16) | (VArr::S4, VArr::H8) | (VArr::D2, VArr::S4)
+                )
+            } else {
+                matches!(
+                    (dst_arr, src_arr),
+                    (VArr::H8, VArr::B8) | (VArr::S4, VArr::H4) | (VArr::D2, VArr::S2)
+                )
+            };
+            if !valid {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` invalid vector arrangements"
+                )));
+            }
+            let op = if mnemonic.starts_with('u') {
+                VecShiftOp::Ushll
+            } else {
+                VecShiftOp::Sshll
+            };
+            Ok(AsmStep::VecShiftImm(op, src_arr, rd, rn, 0))
+        }
+        "ushr" | "sshr" if ops.len() == 3 => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            let valid_arr = matches!(
+                a0,
+                VArr::B8 | VArr::B16 | VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2
+            );
+            if a0 != a1 || !valid_arr {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires matching 8b/16b/4h/8h/2s/4s/2d arrangements"
+                )));
+            }
+            let imm = parse_imm(ops[2], slots)?;
+            let max_shift = i128::from(a0.elem().bits());
+            if !(1..=max_shift).contains(&imm) {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` shift immediate `{imm}` out of 1..={max_shift} range"
+                )));
+            }
+            let op = if mnemonic == "ushr" {
+                VecShiftOp::Ushr
+            } else {
+                VecShiftOp::Sshr
+            };
+            Ok(AsmStep::VecShiftImm(op, a0, rd, rn, imm as u8))
+        }
+        "mla" | "mls" if ops.len() == 3 => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
+            let valid_arr = matches!(
+                a0,
+                VArr::B8 | VArr::B16 | VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4
+            );
+            if a0 != a1 || a0 != a2 || !valid_arr {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires matching 8b/16b/4h/8h/2s/4s arrangements"
+                )));
+            }
+            let op = if mnemonic == "mla" {
+                VecBinOp::Mla
+            } else {
+                VecBinOp::Mls
+            };
+            Ok(AsmStep::VecBin(op, a0, rd, rn, rm))
+        }
         "aese" | "aesd" | "aesmc" | "aesimc" if ops.len() == 2 => {
             let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
             let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
@@ -4057,5 +4130,192 @@ mod tests {
             .unwrap();
         bad_b.ret(&[bad_out]);
         assert!(compile_module(&bad_m, &ctx).is_err(), "umaxp .2d must be rejected");
+    }
+
+    #[test]
+    fn neon_64bit_uxtl_sxtl_ushr_sshr_mla_mls_asm() {
+        use crate::enc::{A64Inst, VArr, VReg as PhysVReg, VecBinOp, VecShiftOp, encode};
+
+        let (v0, v1, v2) = (PhysVReg::new(0), PhysVReg::new(1), PhysVReg::new(2));
+        assert_eq!(
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Ushll, arr: VArr::B8, rd: v0, rn: v1, shift: 0 }),
+            0x2F08_A420
+        );
+        assert_eq!(
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Sshll, arr: VArr::H4, rd: v0, rn: v1, shift: 0 }),
+            0x0F10_A420
+        );
+        assert_eq!(
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::S2, rd: v0, rn: v1, shift: 4 }),
+            0x2F3C_0420
+        );
+        assert_eq!(
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Sshr, arr: VArr::S2, rd: v0, rn: v1, shift: 4 }),
+            0x0F3C_0420
+        );
+        assert_eq!(
+            encode(&A64Inst::vec(VecBinOp::Mla, VArr::S2, v0, v1, v2)),
+            0x0EA2_9420
+        );
+        assert_eq!(
+            encode(&A64Inst::vec(VecBinOp::Mls, VArr::S2, v0, v1, v2)),
+            0x2EA2_9420
+        );
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64, TypeId::V128_I8],
+            vec![TypeId::I64],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("asm_neon_64bit_ops", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (pa, pb, pv) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let wide = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "uxtl ${0:v}.8h, ${1:v}.8b\n",
+                        "sxtl ${0:v}.4s, ${1:v}.4h\n",
+                        "uxtl2 ${0:v}.8h, ${2:v}.16b\n",
+                        "sxtl2 ${0:v}.2d, ${2:v}.4s"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pa,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pv,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::V128_I64,
+            )
+            .unwrap();
+        let shifted = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "ushr ${0:v}.2s, ${1:v}.2s, #4\n",
+                        "sshr ${0:v}.2s, ${0:v}.2s, #3\n",
+                        "mla ${0:v}.2s, ${1:v}.2s, ${2:v}.2s\n",
+                        "mls ${0:v}.2s, ${1:v}.2s, ${2:v}.2s"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pa,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pb,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::I64,
+            )
+            .unwrap();
+        let lo = b.vec_extract_lane(wide, 0);
+        let out = b.add(shifted, lo);
+        b.ret(&[out]);
+        verify_module(&m).expect("neon 64-bit ops module must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile uxtl/sxtl/ushr/sshr/mla/mls");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x2F08_A400), "missing uxtl.8h");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x0F10_A400), "missing sxtl.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x6F08_A400), "missing uxtl2.8h");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4F20_A400), "missing sxtl2.2d");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x2F3C_0400), "missing ushr.2s #4");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x0F3D_0400), "missing sshr.2s #3");
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x0EA0_9400), "missing mla.2s");
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x2EA0_9400), "missing mls.2s");
+
+        // `mla .2d` must fail closed.
+        let mut bad_m = Module::new(target);
+        let bad_sig = Signature::new(
+            vec![TypeId::V128_I64],
+            vec![TypeId::V128_I64],
+            CallingConv::AppleAapcs64,
+        );
+        let bad_fid = bad_m.define_function("asm_bad_mla_2d", bad_sig, None);
+        let bad_f = bad_m.defined_func_mut(bad_fid).unwrap();
+        let bad_bb = bad_f.create_block();
+        let bad_p = bad_f.params[0];
+        let mut bad_b = FunctionBuilder::new(bad_f);
+        bad_b.switch_to_block(bad_bb);
+        let bad_out = bad_b
+            .inline_asm(
+                AsmData {
+                    template: "mla ${0:v}.2d, ${1:v}.2d, ${1:v}.2d".to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: bad_p,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions::default(),
+                },
+                TypeId::V128_I64,
+            )
+            .unwrap();
+        bad_b.ret(&[bad_out]);
+        assert!(compile_module(&bad_m, &ctx).is_err(), "mla .2d must be rejected");
     }
 }

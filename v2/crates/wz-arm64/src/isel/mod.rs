@@ -485,7 +485,13 @@ impl<'a> Lower<'a> {
                             }
                         } else if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                            if let Some((_, mul_v, _, _, _)) = self.match_madd_msub(bb, inst.op, a, b) {
+                            if let Some((_, mul_v, _, _, _)) =
+                                self.match_vec_mla_mls(bb, inst.op, a, b)
+                            {
+                                self.fused[mul_v.index()] = true;
+                            } else if let Some((_, mul_v, _, _, _)) =
+                                self.match_madd_msub(bb, inst.op, a, b)
+                            {
                                 self.fused[mul_v.index()] = true;
                             } else if let Some((sh_v, _, _, _, _)) =
                                 self.match_shifted_alu(bb, inst.op, a, b)
@@ -584,14 +590,17 @@ impl<'a> Lower<'a> {
     /// `UDiv`/`URem`/`SDiv`/`SRem` — and plans to hoist each constant into the deepest common
     /// dominator / loop preheader outside its loops (`<= 4` with calls, `<= 6` without).
     ///
-    /// Never hoists 1-instruction constants (`movz`/`movn`/bitmask immediates), and skips
-    /// hoisting to a branching entry block (`mb == 0`, `succs.len() > 1`) unless `cost >= 3`
-    /// or the constant is used in at least 2 distinct entry-successor arms.
+    /// Never hoists 1-instruction constants (`movz`/`movn`/bitmask immediates) except when
+    /// consumed inside a leaf loop (no non-cold calls in loops) by a register-only ALU op
+    /// (`Mul` excluding shift-add immediates, `SDiv`/`UDiv`/`SRem`/`URem`, or `madd`/`msub`),
+    /// and skips hoisting to a branching entry block (`mb == 0`, `succs.len() > 1`) unless
+    /// `cost >= 3` or the constant is used in at least 2 distinct entry-successor arms.
     fn plan_hoisted_loop_consts(&mut self) {
         let f = self.f;
-        // Map `val -> (materialize_cost, loop_use_count, distinct_loop_mblocks)`.
-        let mut imm_stats: HashMap<u64, (u32, u32, Vec<MBlock>)> = HashMap::new();
+        // Map `val -> (materialize_cost, loop_use_count, distinct_loop_mblocks, reg_only_alu)`.
+        let mut imm_stats: HashMap<u64, (u32, u32, Vec<MBlock>, bool)> = HashMap::new();
         let mut has_calls = false;
+        let mut has_loop_call = false;
 
         for (b, _) in f.blocks.iter().enumerate() {
             let Some(mb) = self.cfg.ir_to_m[b] else {
@@ -599,18 +608,20 @@ impl<'a> Lower<'a> {
             };
             let is_hot_loop = !self.cfg.blocks[mb as usize].cold
                 && self.cfg.blocks[mb as usize].loop_depth > 0;
-            let mut record_imm = |val: u64, _size: Size| {
+            let mut record_imm = |val: u64, _size: Size, reg_only_alu: bool| {
                 if val == 0 {
                     return;
                 }
                 let cost = crate::enc::materialize_imm64(crate::enc::Gpr::new(9), val, Size::X)
                     .len() as u32;
-                // Never hoist 1-instruction constants (`movz`/`movn`/bitmask immediates).
-                if cost <= 1 {
+                if cost == 0 || (cost == 1 && !reg_only_alu) {
                     return;
                 }
-                let entry = imm_stats.entry(val).or_insert_with(|| (cost, 0, Vec::new()));
+                let entry = imm_stats
+                    .entry(val)
+                    .or_insert_with(|| (cost, 0, Vec::new(), false));
                 entry.1 = entry.1.saturating_add(1);
+                entry.3 |= reg_only_alu;
                 if !entry.2.contains(&mb) {
                     entry.2.push(mb);
                 }
@@ -622,6 +633,9 @@ impl<'a> Lower<'a> {
                     Opcode::Call | Opcode::IndirectCall | Opcode::Invoke
                 ) {
                     has_calls = true;
+                    if is_hot_loop {
+                        has_loop_call = true;
+                    }
                 }
                 if !is_hot_loop {
                     continue;
@@ -635,7 +649,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let ops = f.inst_raw_operands(inst);
-                let mut note_if_reg_const = |v: ValueId, can_fold_imm: bool| {
+                let mut note_if_reg_const = |v: ValueId, can_fold_imm: bool, reg_only_alu: bool| {
                     if can_fold_imm || !v.is_valid() {
                         return;
                     }
@@ -655,7 +669,7 @@ impl<'a> Lower<'a> {
                     };
                     let val = (c as u64) & mask;
                     let sz = if bits_w == 64 { Size::X } else { Size::W };
-                    record_imm(val, sz);
+                    record_imm(val, sz, reg_only_alu);
                 };
                 match inst.op {
                     Opcode::Add | Opcode::Sub if ops.len() >= 2 => {
@@ -664,22 +678,22 @@ impl<'a> Lower<'a> {
                         if let Some((_, _, m1, m2, acc)) =
                             self.match_madd_msub(BlockId::from_usize(b), inst.op, a, b_val)
                         {
-                            note_if_reg_const(m1, false);
-                            note_if_reg_const(m2, false);
-                            note_if_reg_const(acc, false);
+                            note_if_reg_const(m1, false, true);
+                            note_if_reg_const(m2, false, true);
+                            note_if_reg_const(acc, false, true);
                         } else {
                             if let Some(ca) = self.ir_const_int(a) {
                                 let ok = inst.op == Opcode::Add
                                     && ca <= u128::from(u64::MAX)
                                     && (int::addsub_imm(ca as u64).is_some()
                                         || int::addsub_imm((ca as u64).wrapping_neg()).is_some());
-                                note_if_reg_const(a, ok);
+                                note_if_reg_const(a, ok, false);
                             }
                             if let Some(cb) = self.ir_const_int(b_val) {
                                 let ok = cb <= u128::from(u64::MAX)
                                     && (int::addsub_imm(cb as u64).is_some()
                                         || int::addsub_imm((cb as u64).wrapping_neg()).is_some());
-                                note_if_reg_const(b_val, ok);
+                                note_if_reg_const(b_val, ok, false);
                             }
                         }
                     }
@@ -691,16 +705,31 @@ impl<'a> Lower<'a> {
                                 let size = if bits == 64 { Size::X } else { Size::W };
                                 let ok = c <= u128::from(u64::MAX)
                                     && crate::enc::encode_bitmask(c as u64, size).is_some();
-                                note_if_reg_const(v, ok);
+                                note_if_reg_const(v, ok, false);
                             }
                         }
                     }
                     Opcode::Mul if ops.len() >= 2 => {
-                        note_if_reg_const(ValueId::new(ops[0]), false);
-                        note_if_reg_const(ValueId::new(ops[1]), false);
+                        for &raw in &ops[..2] {
+                            let v = ValueId::new(raw);
+                            let bits_w = int_bits(self.ty(v)).unwrap_or(0);
+                            let shift_add_fold = matches!(bits_w, 32 | 64)
+                                && self.ir_const_int(v).is_some_and(|c| {
+                                    let mask = if bits_w == 64 {
+                                        u64::MAX
+                                    } else {
+                                        (1u64 << bits_w) - 1
+                                    };
+                                    let cv = (c as u64) & mask;
+                                    cv == 0
+                                        || cv.is_power_of_two()
+                                        || matches!(cv >> cv.trailing_zeros(), 3 | 5 | 9)
+                                });
+                            note_if_reg_const(v, shift_add_fold, true);
+                        }
                     }
                     Opcode::UDiv | Opcode::URem if ops.len() >= 2 => {
-                        note_if_reg_const(ValueId::new(ops[0]), false);
+                        note_if_reg_const(ValueId::new(ops[0]), false, true);
                         let bv = ValueId::new(ops[1]);
                         let bits_w = int_bits(self.ty(bv)).unwrap_or(0);
                         if let Some(c) = self.ir_const_int(bv)
@@ -711,25 +740,25 @@ impl<'a> Lower<'a> {
                                 let d = raw_d as u32;
                                 if d >= 3 && !d.is_power_of_two() {
                                     let (m, _, _) = int::magic_u32(d);
-                                    record_imm(u64::from(m), Size::X);
+                                    record_imm(u64::from(m), Size::X, true);
                                     if inst.op == Opcode::URem {
-                                        record_imm(u64::from(d), Size::W);
+                                        record_imm(u64::from(d), Size::W, true);
                                     }
                                     continue;
                                 }
                             } else if raw_d >= 3 && !raw_d.is_power_of_two() {
                                 let (m, _, _) = int::magic_u64(raw_d);
-                                record_imm(m, Size::X);
+                                record_imm(m, Size::X, true);
                                 if inst.op == Opcode::URem {
-                                    record_imm(raw_d, Size::X);
+                                    record_imm(raw_d, Size::X, true);
                                 }
                                 continue;
                             }
                         }
-                        note_if_reg_const(bv, false);
+                        note_if_reg_const(bv, false, true);
                     }
                     Opcode::SDiv | Opcode::SRem if ops.len() >= 2 => {
-                        note_if_reg_const(ValueId::new(ops[0]), false);
+                        note_if_reg_const(ValueId::new(ops[0]), false, true);
                         let bv = ValueId::new(ops[1]);
                         let bits_w = int_bits(self.ty(bv)).unwrap_or(0);
                         if let Some(c) = self.ir_const_int(bv)
@@ -741,9 +770,9 @@ impl<'a> Lower<'a> {
                                 let ad = d.unsigned_abs();
                                 if ad >= 3 && !ad.is_power_of_two() {
                                     let (m, _, _) = int::magic_i32(d);
-                                    record_imm(i64::from(m) as u64, Size::X);
+                                    record_imm(i64::from(m) as u64, Size::X, true);
                                     if inst.op == Opcode::SRem {
-                                        record_imm(i64::from(d) as u64, Size::W);
+                                        record_imm(i64::from(d) as u64, Size::W, true);
                                     }
                                     continue;
                                 }
@@ -752,15 +781,15 @@ impl<'a> Lower<'a> {
                                 let ad = d.unsigned_abs();
                                 if ad >= 3 && !ad.is_power_of_two() {
                                     let (m, _, _) = int::magic_i64(d);
-                                    record_imm(m as u64, Size::X);
+                                    record_imm(m as u64, Size::X, true);
                                     if inst.op == Opcode::SRem {
-                                        record_imm(d as u64, Size::X);
+                                        record_imm(d as u64, Size::X, true);
                                     }
                                     continue;
                                 }
                             }
                         }
-                        note_if_reg_const(bv, false);
+                        note_if_reg_const(bv, false, true);
                     }
                     Opcode::ICmp if ops.len() >= 2 => {
                         let a = ValueId::new(ops[0]);
@@ -773,7 +802,7 @@ impl<'a> Lower<'a> {
                                 let size = if tst.bits == 64 { Size::X } else { Size::W };
                                 let ok = c <= u128::from(u64::MAX)
                                     && crate::enc::encode_bitmask(c as u64, size).is_some();
-                                note_if_reg_const(tst.y, ok);
+                                note_if_reg_const(tst.y, ok, false);
                             }
                         } else {
                             for &raw in &ops[..2] {
@@ -783,35 +812,40 @@ impl<'a> Lower<'a> {
                                         && (int::addsub_imm(c as u64).is_some()
                                             || int::addsub_imm((c as u64).wrapping_neg())
                                                 .is_some());
-                                    note_if_reg_const(v, ok);
+                                    note_if_reg_const(v, ok, false);
                                 }
                             }
                         }
                     }
                     Opcode::Select if ops.len() >= 3 => {
-                        note_if_reg_const(ValueId::new(ops[1]), false);
-                        note_if_reg_const(ValueId::new(ops[2]), false);
+                        note_if_reg_const(ValueId::new(ops[1]), false, false);
+                        note_if_reg_const(ValueId::new(ops[2]), false, false);
                     }
                     Opcode::Store if ops.len() >= 2 => {
-                        note_if_reg_const(ValueId::new(ops[1]), false);
+                        note_if_reg_const(ValueId::new(ops[1]), false, false);
                     }
                     _ => {}
                 }
             }
         }
 
-        let mut candidates: Vec<(u32, u32, u64, Vec<MBlock>)> = imm_stats
+        let mut candidates: Vec<(u32, u32, u64, Vec<MBlock>, bool)> = imm_stats
             .into_iter()
-            .map(|(val, (cost, uses, use_blocks))| (cost, uses, val, use_blocks))
+            .map(|(val, (cost, uses, use_blocks, reg_only_alu))| {
+                (cost, uses, val, use_blocks, reg_only_alu)
+            })
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
 
         let cap = if has_calls { 4 } else { 6 };
         let entry_branches = self.cfg.blocks[0].succs.len() > 1;
         let mut placed = 0usize;
-        for (cost, _uses, val, use_blocks) in candidates {
+        for (cost, _uses, val, use_blocks, reg_only_alu) in candidates {
             if placed >= cap {
                 break;
+            }
+            if cost <= 1 && (has_loop_call || !reg_only_alu) {
+                continue;
             }
             if use_blocks.is_empty() {
                 continue;
@@ -1383,6 +1417,7 @@ impl<'a> Lower<'a> {
     /// A fresh vector register holding all-zero bits.
     pub(crate) fn vzero(&mut self) -> VReg {
         let d = self.new_f();
+        self.vc.remat[d.index()] = Some(RematKind::ConstVecByte(0));
         self.real(|o| A64Inst::VecMovi {
             arr: crate::enc::VArr::D2,
             rd: o.dv(d),
@@ -2383,13 +2418,14 @@ impl<'a> Lower<'a> {
         let full_range = mcases[mcases.len() - 1].0 - mcases[0].0;
         let single_target_direct =
             single_non_default && (full_range <= 63 || mcases.len() as u128 == full_range + 1);
-        if bits <= 64 && mcases.len() >= 4 && !single_target_direct {
+        let opt_speed = self.opt_level.is_optimized() && !self.opt_level.optimize_for_size();
+        let min_cases = if opt_speed { 8 } else { 4 };
+        if bits <= 64 && mcases.len() >= min_cases && !single_target_direct {
             let n = mcases.len();
             let full_span = mcases[n - 1].0 - mcases[0].0 + 1;
-            let opt_speed = self.opt_level.is_optimized() && !self.opt_level.optimize_for_size();
-            let mut best: Option<(usize, usize, u128)> = None;
+            let mut best: Option<(usize, usize, usize, u128)> = None;
             for peel in 0..=3usize {
-                if n < 4 + peel {
+                if n < min_cases + peel {
                     break;
                 }
                 for left in 0..=peel {
@@ -2416,12 +2452,17 @@ impl<'a> Lower<'a> {
                     if peel > 0 && full_span < span * 2 {
                         continue;
                     }
-                    if best.is_none_or(|(_, _, bs)| span < bs) {
-                        best = Some((left, right, span));
+                    let better = match best {
+                        None => true,
+                        Some((bp, _, _, bs)) if bp == peel => span < bs,
+                        Some((_, _, _, bs)) => span.saturating_mul(2) <= bs,
+                    };
+                    if better {
+                        best = Some((peel, left, right, span));
                     }
                 }
             }
-            if let Some((left, right, span)) = best {
+            if let Some((_, left, right, span)) = best {
                 let core = &mcases[left..n - right];
                 let min = core[0].0;
                 let mut outliers: Vec<(u64, MBlock)> = Vec::with_capacity(left + right);
@@ -3593,6 +3634,10 @@ mod tests {
             let b_b = fb.create_block();
             let b_c = fb.create_block();
             let b_d = fb.create_block();
+            let b_e = fb.create_block();
+            let b_f = fb.create_block();
+            let b_g = fb.create_block();
+            let b_h = fb.create_block();
             let b_out = fb.create_block();
             let b_def = fb.create_block();
 
@@ -3605,7 +3650,7 @@ mod tests {
             // 48-byte constant memmove -> overlap-safe 4-Q InlineCopy
             let c48 = fb.const_int(TypeId::I64, 48);
             fb.memmove(dst, src, c48, 1, false);
-            // Dense core [10..=13] + distant outlier 10000 -> JumpTable with 1 peeled outlier
+            // Dense core [10..=17] + distant outlier 10000 -> JumpTable with 1 peeled outlier
             fb.switch(
                 len,
                 b_def,
@@ -3614,6 +3659,10 @@ mod tests {
                     (11, b_b),
                     (12, b_c),
                     (13, b_d),
+                    (14, b_e),
+                    (15, b_f),
+                    (16, b_g),
+                    (17, b_h),
                     (10000, b_out),
                 ],
             );
@@ -3623,7 +3672,11 @@ mod tests {
                 (b_b, 2),
                 (b_c, 3),
                 (b_d, 4),
-                (b_out, 5),
+                (b_e, 5),
+                (b_f, 6),
+                (b_g, 7),
+                (b_h, 8),
+                (b_out, 9),
                 (b_def, 0),
             ] {
                 fb.switch_to_block(bb);
@@ -3671,9 +3724,9 @@ mod tests {
             lowered.vcode.insts.iter().any(|vi| matches!(
                 &vi.kind,
                 MKind::JumpTable { outliers, targets, .. }
-                    if outliers.len() == 1 && outliers[0].0 == 10000 && targets.len() == 4
+                    if outliers.len() == 1 && outliers[0].0 == 10000 && targets.len() == 8
             )),
-            "expected distant outlier 10000 to be peeled from dense [10..=13] JumpTable"
+            "expected distant outlier 10000 to be peeled from dense [10..=17] JumpTable"
         );
 
         let compiled = compile_module(&m, &ctx).expect("compile + regalloc verify");
@@ -5343,6 +5396,186 @@ mod tests {
                 .iter()
                 .any(|vi| matches!(vi.kind, MKind::Const { bits: 0 })),
             "must not materialize #0 for high half of zext(u64) in i128 add"
+        );
+    }
+
+    #[test]
+    fn vec_mla_mls_fusion_handles_4s_8h_and_skips_2d() {
+        use crate::enc::{VArr, VecBinOp};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let make_vec_mod = |name: &str, ty: TypeId, is_sub: bool| {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![ty, ty, ty], vec![ty], CallingConv::AppleAapcs64);
+            let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let (acc, a, b) = (f.params[0], f.params[1], f.params[2]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let prod = fb.binop(Opcode::Mul, InstFlags::NONE, a, b);
+            let out = if is_sub {
+                fb.binop(Opcode::Sub, InstFlags::NONE, acc, prod)
+            } else {
+                fb.binop(Opcode::Add, InstFlags::NONE, acc, prod)
+            };
+            fb.ret(&[out]);
+            m
+        };
+
+        let m_4s = make_vec_mod("mla_4s", TypeId::V128_I32, false);
+        let (l_4s, _, _) = compile_and_lower_with_opt(&m_4s, OptLevel::Default);
+        assert!(
+            l_4s.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::VecBinary { op: VecBinOp::Mla, arr: VArr::S4, .. })
+            )),
+            "expected mul.4s + add.4s to fuse into mla.4s"
+        );
+
+        let m_8h = make_vec_mod("mla_8h", TypeId::V128_I16, false);
+        let (l_8h, _, _) = compile_and_lower_with_opt(&m_8h, OptLevel::Default);
+        assert!(
+            l_8h.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::VecBinary { op: VecBinOp::Mla, arr: VArr::H8, .. })
+            )),
+            "expected mul.8h + add.8h to fuse into mla.8h"
+        );
+
+        let m_4s_sub = make_vec_mod("mls_4s", TypeId::V128_I32, true);
+        let (l_4s_sub, _, _) = compile_and_lower_with_opt(&m_4s_sub, OptLevel::Default);
+        assert!(
+            l_4s_sub.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::VecBinary { op: VecBinOp::Mls, arr: VArr::S4, .. })
+            )),
+            "expected sub.4s(acc, mul.4s) to fuse into mls.4s"
+        );
+
+        let m_2d = make_vec_mod("no_mla_2d", TypeId::V128_I64, false);
+        let (l_2d, _, _) = compile_and_lower_with_opt(&m_2d, OptLevel::Default);
+        assert!(
+            !l_2d.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::VecBinary { op: VecBinOp::Mla | VecBinOp::Mls, .. })
+            )),
+            "V128_I64 (2d) must NOT fuse into mla/mls"
+        );
+    }
+
+    #[test]
+    fn small_dense_enum_uses_branch_tree_at_speed_and_jump_table_at_size() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::AppleAapcs64);
+        let fid = m.define_function("small_enum_6", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let def_bb = f.create_block();
+            let arms: Vec<BlockId> = (0..6).map(|_| f.create_block()).collect();
+            let scrut = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let cases: Vec<(u128, BlockId)> = (0..6u128).zip(arms.iter().copied()).collect();
+            fb.switch(scrut, def_bb, cases);
+            for (idx, &arm) in arms.iter().enumerate() {
+                fb.switch_to_block(arm);
+                let v = fb.const_int(TypeId::I64, (idx + 1) as u128);
+                fb.ret(&[v]);
+            }
+            fb.switch_to_block(def_bb);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+        }
+
+        let (l_speed, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+        assert!(
+            !l_speed
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+            "6-arm enum must NOT emit JumpTable at OptLevel::Default"
+        );
+
+        let (l_size, _, _) = compile_and_lower_with_opt(&m, OptLevel::Size);
+        assert!(
+            l_size
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
+            "6-arm enum must keep JumpTable at OptLevel::Size"
+        );
+    }
+
+    #[test]
+    fn leaf_loop_hoists_reg_only_const_ten_but_skips_when_loop_calls() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let make_loop_mod = |with_call: bool| {
+            let mut m = Module::new(target);
+            let ext_fid = if with_call {
+                Some(m.declare_extern_func(
+                    "loop_tick",
+                    Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::AppleAapcs64),
+                ))
+            } else {
+                None
+            };
+            let sig = Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::AppleAapcs64,
+            );
+            let fid = m.define_function("parse_acc", sig, Some(FunctionMeta::new(target.features)));
+            let f = m.defined_func_mut(fid).unwrap();
+            let [entry, loop_bb, exit_bb] = [f.create_block(), f.create_block(), f.create_block()];
+            let (n, digit) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let ten = fb.const_int(TypeId::I64, 10);
+            fb.jump(loop_bb);
+
+            fb.switch_to_block(loop_bb);
+            let (i_phi, i_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (a_phi, a_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let mul10 = fb.binop(Opcode::Mul, InstFlags::NONE, a_val, ten);
+            let madd_next = fb.binop(Opcode::Add, InstFlags::NONE, mul10, digit);
+            let a_next = if let Some(ext) = ext_fid {
+                fb.call(ext, &[madd_next], TypeId::I64, None, None).unwrap()
+            } else {
+                madd_next
+            };
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, one);
+            fb.add_phi_incoming(i_phi, loop_bb, i_next);
+            fb.add_phi_incoming(a_phi, loop_bb, a_next);
+            let cond = fb.icmp(ICmpPred::Slt, i_next, n);
+            fb.branch(cond, loop_bb, exit_bb);
+
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[a_next]);
+            m
+        };
+
+        let m_leaf = make_loop_mod(false);
+        let (l_leaf, _, _) = compile_and_lower_with_opt(&m_leaf, OptLevel::Default);
+        let entry_b0 = &l_leaf.vcode.blocks[0];
+        let hoisted_in_entry = (entry_b0.start..entry_b0.end)
+            .any(|idx| matches!(l_leaf.vcode.insts[idx as usize].kind, MKind::Const { bits: 10 }));
+        assert!(hoisted_in_entry, "expected #10 hoisted into entry preheader for leaf madd loop");
+
+        let m_call = make_loop_mod(true);
+        let (l_call, _, _) = compile_and_lower_with_opt(&m_call, OptLevel::Default);
+        let call_b0 = &l_call.vcode.blocks[0];
+        let hoisted_with_call = (call_b0.start..call_b0.end)
+            .any(|idx| matches!(l_call.vcode.insts[idx as usize].kind, MKind::Const { bits: 10 }));
+        assert!(
+            !hoisted_with_call,
+            "must NOT hoist 1-inst constant #10 when the loop contains a call"
         );
     }
 }

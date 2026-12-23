@@ -1605,6 +1605,32 @@ fn emit_remat(
                 )));
             }
         },
+        RematKind::ConstVecByte(byte) => match class {
+            RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512 => {
+                let (dv, _) = vec_from_preg(dst)?;
+                let width = match class {
+                    RegClass::Vec128 => VecWidth::V128,
+                    RegClass::Vec256 => VecWidth::V256,
+                    _ => VecWidth::V512,
+                };
+                if byte == 0 {
+                    emit_vec_zero(asm, cfg, width, dv)?;
+                } else {
+                    let buf = vec![byte; width.bytes() as usize];
+                    let lbl = asm.add_const_pool(16, buf);
+                    emit_vec_load_unaligned(asm, cfg, width, dv, Mem::rip_label(lbl))?;
+                }
+            }
+            RegClass::Gpr64 => {
+                let d = gpr_from_preg(dst)?;
+                emit_mov_imm_gpr(asm, GprSize::B64, d, u64::from_ne_bytes([byte; 8]));
+            }
+            _ => {
+                return Err(CodegenError::new(format!(
+                    "wz-x86_64: unsupported RematKind::ConstVecByte for class {class:?}"
+                )));
+            }
+        },
         RematKind::StackSlotAddr(idx) => {
             let d = gpr_from_preg(dst)?;
             let &(slot, addend) = vcode.remat_tables.slots.get(idx as usize).ok_or_else(|| {

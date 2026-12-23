@@ -1399,6 +1399,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         let symbol_name = self.normalize_symbol_name(symbol_name);
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
+        let param_deref = crate::abi::compute_param_deref(self, fn_abi, &sig_def);
         let ir_sig = sig_def.ir_sig.clone();
 
         let attrs = if self.tcx.def_kind(instance.def_id()).has_codegen_attrs() {
@@ -1455,6 +1456,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                             ir_ty,
                             nonnull,
                             noalias,
+                            readonly,
                             ..
                         } => {
                             if *ir_ty == TypeId::PTR
@@ -1466,6 +1468,9 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                                 }
                                 if *nonnull {
                                     *flags = flags.union(ValueFlags::NON_NULL);
+                                }
+                                if *readonly {
+                                    *flags = flags.union(ValueFlags::READ_ONLY);
                                 }
                             }
                             ir_idx += 1;
@@ -1481,6 +1486,9 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                             ir_idx += units.len();
                         }
                     }
+                }
+                for &(param_idx, bytes, align) in &param_deref {
+                    f.set_param_deref(param_idx, bytes, align);
                 }
             }
         }

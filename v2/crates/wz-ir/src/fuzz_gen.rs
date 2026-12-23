@@ -1032,6 +1032,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
         aux_asm: Vec::new(),
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
+        param_deref: func.param_deref.clone(),
     };
 
     for (old_bb_idx, &keep) in keep_blocks.iter().enumerate() {

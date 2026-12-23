@@ -1018,6 +1018,15 @@ pub fn canonicalize_defined_function(
         enc.u128(hi);
     }
 
+    let mut canon_pd: Vec<(u32, u32, u32)> = func.param_deref.clone();
+    canon_pd.sort_unstable();
+    enc.u32(canon_pd.len() as u32);
+    for (idx, bytes, align) in canon_pd {
+        enc.u32(idx);
+        enc.u32(bytes);
+        enc.u32(align);
+    }
+
     let canonical_stream = enc.buf;
     let bindings = symtab.bindings;
 
@@ -3338,5 +3347,40 @@ mod tests {
         let c_aother = canonicalize_function(&module, addr_other, &ctx).unwrap();
         assert_ne!(c_aself.cache_key, c_aother.cache_key);
         assert_ne!(c_aself.canonical_stream, c_aother.canonical_stream);
+    }
+
+    #[test]
+    fn canonicalize_distinguishes_param_deref_bounds_and_alignment() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let sig = Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust);
+        let build_fn = |mb: &mut ModuleBuilder, name: &str, deref: Option<(u32, u32)>| {
+            let fid = mb.declare_function_sig(name, sig.clone());
+            let mut fb = mb.build_function(fid);
+            if let Some((bytes, align)) = deref {
+                fb.set_param_deref(0, bytes, align);
+            }
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let p = fb.param(0);
+            let v = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+            fid
+        };
+        let f_wide = build_fn(&mut mb, "f_wide", Some((64, 8)));
+        let f_narrow = build_fn(&mut mb, "f_narrow", Some((16, 8)));
+        let f_unaligned = build_fn(&mut mb, "f_unaligned", Some((64, 1)));
+        let f_none = build_fn(&mut mb, "f_none", None);
+
+        let module = mb.finish();
+        let ctx = test_ctx(target);
+        let k_wide = canonicalize_function(&module, f_wide, &ctx).unwrap().cache_key;
+        let k_narrow = canonicalize_function(&module, f_narrow, &ctx).unwrap().cache_key;
+        let k_unaligned = canonicalize_function(&module, f_unaligned, &ctx).unwrap().cache_key;
+        let k_none = canonicalize_function(&module, f_none, &ctx).unwrap().cache_key;
+        assert_ne!(k_wide, k_narrow, "distinct param_deref byte sizes must not share cache key");
+        assert_ne!(k_wide, k_unaligned, "distinct param_deref alignments must not share cache key");
+        assert_ne!(k_wide, k_none, "present vs absent param_deref must not share cache key");
     }
 }

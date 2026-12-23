@@ -541,6 +541,12 @@ struct ParsedValueRange {
     col: usize,
 }
 
+struct ParsedParamDeref {
+    param_idx: u32,
+    bytes: u32,
+    align: u32,
+}
+
 enum ParsedCallTarget {
     Direct(String),
     Indirect(Signature),
@@ -723,6 +729,7 @@ struct ParsedFunc {
     regions: Vec<ParsedRegion>,
     branch_weights: Vec<ParsedBranchWeight>,
     value_ranges: Vec<ParsedValueRange>,
+    param_deref: Vec<ParsedParamDeref>,
     blocks: Vec<ParsedBlock>,
     line: usize,
     col: usize,
@@ -1685,9 +1692,10 @@ impl Parser {
         let mut regions = Vec::new();
         let mut branch_weights = Vec::new();
         let mut value_ranges = Vec::new();
+        let mut param_deref = Vec::new();
         let mut blocks = Vec::new();
 
-        // Header declarations: slot / region / branch_weight / value_range
+        // Header declarations: slot / region / branch_weight / value_range / param_deref
         while *self.peek_kind() != TokKind::RBrace {
             if matches!(self.peek_kind(), TokKind::Ident(s) if s == "slot")
                 && matches!(self.peek_next_kind(), TokKind::Local(_))
@@ -1709,6 +1717,11 @@ impl Parser {
             {
                 let vt = self.bump();
                 value_ranges.push(self.parse_value_range(vt.line, vt.col)?);
+            } else if matches!(self.peek_kind(), TokKind::Ident(s) if s == "param_deref")
+                && matches!(self.peek_next_kind(), TokKind::Int(_))
+            {
+                self.bump();
+                param_deref.push(self.parse_param_deref()?);
             } else {
                 break;
             }
@@ -1745,6 +1758,7 @@ impl Parser {
             regions,
             branch_weights,
             value_ranges,
+            param_deref,
             blocks,
             line,
             col,
@@ -1940,6 +1954,19 @@ impl Parser {
             range: ValueRange { lo, hi },
             line,
             col,
+        })
+    }
+
+    fn parse_param_deref(&mut self) -> Result<ParsedParamDeref, ParseError> {
+        let param_idx = self.expect_u32()?;
+        self.expect(&TokKind::Colon)?;
+        let bytes = self.expect_u32()?;
+        self.expect(&TokKind::Comma)?;
+        let align = self.expect_u32()?;
+        Ok(ParsedParamDeref {
+            param_idx,
+            bytes,
+            align,
         })
     }
 
@@ -3699,6 +3726,7 @@ fn resolve_function(
         aux_asm: Vec::new(),
         branch_weights: Vec::new(),
         value_ranges: Vec::new(),
+        param_deref: Vec::new(),
     };
 
     // Create blocks
@@ -4514,6 +4542,10 @@ fn resolve_function(
     for pvr in pf.value_ranges {
         let vid = lookup_val(&pvr.val, pvr.line, pvr.col)?;
         func.value_ranges.push((vid, pvr.range));
+    }
+    for ppd in pf.param_deref {
+        func.param_deref
+            .push((ppd.param_idx, ppd.bytes, ppd.align));
     }
 
     func.recompute_cfg();

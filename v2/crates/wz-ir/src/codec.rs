@@ -50,6 +50,8 @@ const SEC_FUNC_BODIES: u32 = 6;
 const SEC_ALIASES: u32 = 7;
 const MIN_SECTIONS: u32 = 6;
 const MAX_SECTIONS: u32 = 7;
+// Optional trailing function extension flag byte (all 8 bits of `meta_bits` are assigned).
+const FUNC_EXT_PARAM_DEREF: u8 = 1 << 0;
 
 // Hard anti-OOM element count ceilings (always also gated by remaining byte bounds).
 const MAX_STRINGS: usize = 1 << 22;
@@ -1159,6 +1161,18 @@ fn encode_function(w: &mut Writer, func: &Function, interner: &mut StringInterne
             w.u128_le(range.hi);
         }
     }
+
+    // Optional trailing extension block (omitted completely when empty so existing
+    // WZIR v2 streams without `param_deref` remain bit-identical).
+    if !func.param_deref.is_empty() {
+        w.u8(FUNC_EXT_PARAM_DEREF);
+        w.uleb(func.param_deref.len() as u64);
+        for &(param_idx, bytes, align) in &func.param_deref {
+            w.uleb(param_idx as u64);
+            w.uleb(bytes as u64);
+            w.uleb(align as u64);
+        }
+    }
 }
 
 fn decode_function(
@@ -1658,6 +1672,29 @@ fn decode_function(
         Vec::new()
     };
 
+    // Optional trailing extension block (`ext_bits: u8`). Earlier WZIR v2 function
+    // bodies end immediately after `value_ranges`.
+    let param_deref = if r.remaining() > 0 {
+        let ext_bits = r.u8()?;
+        if ext_bits == 0 || (ext_bits & !FUNC_EXT_PARAM_DEREF) != 0 {
+            return Err(CodecError::InvalidTag {
+                what: "Function.ext_bits",
+                raw: ext_bits as u32,
+            });
+        }
+        let pd_count = r.read_count("func.param_deref", MAX_VALUES, 3)?;
+        let mut out = Vec::with_capacity(pd_count);
+        for _ in 0..pd_count {
+            let param_idx = r.uleb_u32()?;
+            let bytes = r.uleb_u32()?;
+            let align = r.uleb_u32()?;
+            out.push((param_idx, bytes, align));
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
     r.ensure_eof("function body")?;
 
     let mut func = Function {
@@ -1682,6 +1719,7 @@ fn decode_function(
         aux_asm,
         branch_weights,
         value_ranges,
+        param_deref,
     };
     validate_decoded_function(&func, num_funcs, num_data)?;
     func.recompute_cfg();
@@ -1784,6 +1822,9 @@ fn validate_decoded_function(
     }
     for &(vid, _) in &func.value_ranges {
         check_id_bound("ValueId", vid.raw(), num_values)?;
+    }
+    for &(param_idx, _, _) in &func.param_deref {
+        check_id_bound("param_deref.param_idx", param_idx, func.params.len())?;
     }
 
     for reg in &func.regions {

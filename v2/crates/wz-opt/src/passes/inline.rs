@@ -1232,10 +1232,9 @@ fn inline_call_site(
                 caller.aux_calls.push(cd);
 
                 let call_res_ty = callee.sig.call_result_type();
-                let new_res = if let Some(rt) = call_res_ty {
-                    caller.alloc_value(0, rt, ValueFlags::NONE)
-                } else {
-                    ValueId::INVALID
+                let new_res = match call_res_ty {
+                    Some(rt) if !rt.is_void() => caller.alloc_value(0, rt, ValueFlags::NONE),
+                    _ => ValueId::INVALID,
                 };
 
                 if let Some(u_bb) = unwind_dest {
@@ -3446,6 +3445,51 @@ mod tests {
                 .expect("inlined TailCall must preserve exact runtime semantics");
             }
         }
+    }
+
+    #[test]
+    fn inline_lowers_void_tailcall_without_allocating_void_result() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let sink = mb.declare_extern(
+            "void_sink",
+            Signature::new(vec![TypeId::I64], vec![], CallingConv::Rust),
+        );
+        let tail_void = mb.declare_function(
+            "tail_void",
+            vec![TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(tail_void);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let x = fb.param(0);
+            fb.tail_call(sink, &[x], None);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "caller_void_tail",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let x = fb.param(0);
+            let _ = fb.call(tail_void, &[x], TypeId::VOID, None, None);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("pre-inline void TailCall must verify");
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("inlined void TailCall must verify without VOID result");
     }
 
     #[test]

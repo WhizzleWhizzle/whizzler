@@ -6,9 +6,10 @@
 //! `F16` vectors fail closed cleanly with [`CodegenError::unsupported`].
 
 use wz_ir::{
-    ConstData, FCmpPred, ICmpPred, Inst, InstFlags, LaneType, Opcode, TypeId, ValueId, VecWidth,
+    BlockId, ConstData, FCmpPred, ICmpPred, Inst, InstFlags, LaneType, Opcode, TypeId, ValueId,
+    VecWidth,
 };
-use wz_regalloc::{Constraint, Operand, VReg};
+use wz_regalloc::{Constraint, Operand, RematKind, VReg};
 
 use super::Lower;
 use crate::CodegenError;
@@ -89,6 +90,9 @@ impl Lower<'_> {
 
     pub(crate) fn vconst(&mut self, bytes: [u8; 16]) -> VReg {
         let d = self.new_f();
+        if bytes.iter().all(|&b| b == bytes[0]) {
+            self.vc.remat[d.index()] = Some(RematKind::ConstVecByte(bytes[0]));
+        }
         let mut o = OpList::default();
         o.dv(d);
         self.emit(MKind::VConst { bytes }, o);
@@ -389,6 +393,55 @@ impl Lower<'_> {
 
     // ------------------------------------------------ arithmetic & bitwise
 
+    /// Matches single-use same-block integer vector `Add(acc, Mul(m1, m2))` /
+    /// `Add(Mul(m1, m2), acc)` (`mla`) and `Sub(acc, Mul(m1, m2))` (`mls`) for
+    /// `i8`/`i16`/`i32` lanes (`arr != VArr::D2`, since AArch64 lacks `mla`/`mls.2d`).
+    pub(crate) fn match_vec_mla_mls(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(bool, ValueId, ValueId, ValueId, ValueId)> {
+        if self.is_o0 || !matches!(op, Opcode::Add | Opcode::Sub) {
+            return None;
+        }
+        let ty = self.ty(a);
+        if !ty.is_vec() {
+            return None;
+        }
+        let (arr, lane, _, _, _) = vec_neon_info(ty).ok()?;
+        if arr == VArr::D2 || !matches!(lane, LaneType::I8 | LaneType::I16 | LaneType::I32) {
+            return None;
+        }
+        let try_mul = |mul_v: ValueId, acc: ValueId| -> Option<(ValueId, ValueId, ValueId, ValueId)> {
+            if mul_v == acc
+                || self.uses.get(mul_v.index()).copied().unwrap_or(0) != 1
+                || !self.in_block(mul_v, bb)
+                || self.is_fused(acc)
+            {
+                return None;
+            }
+            let def = self.def_inst(mul_v)?;
+            if def.op != Opcode::Mul {
+                return None;
+            }
+            let mops = self.f.inst_raw_operands(def);
+            if mops.len() < 2 {
+                return None;
+            }
+            let (m1, m2) = (ValueId::new(mops[0]), ValueId::new(mops[1]));
+            Some((mul_v, m1, m2, acc))
+        };
+        match op {
+            Opcode::Add => try_mul(a, b)
+                .or_else(|| try_mul(b, a))
+                .map(|(mv, m1, m2, acc)| (false, mv, m1, m2, acc)),
+            Opcode::Sub => try_mul(b, a).map(|(mv, m1, m2, acc)| (true, mv, m1, m2, acc)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lower_vec_int_binop(
         &mut self,
         op: Opcode,
@@ -397,6 +450,31 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(a))?;
+        if matches!(op, Opcode::Add | Opcode::Sub)
+            && let Some((is_sub, _mul_v, m1, m2, acc)) =
+                self.match_vec_mla_mls(self.cur_ir(), op, a, b)
+        {
+            let vop = if is_sub { VecBinOp::Mls } else { VecBinOp::Mla };
+            let r1s = self.regs(m1)?;
+            let r2s = self.regs(m2)?;
+            let raccs = self.regs(acc)?;
+            let mut out = Vec::with_capacity(chunks);
+            for k in 0..chunks {
+                let d = self.new_f();
+                let mut o = OpList::default();
+                let kc = o.raw(Operand::Use(raccs[k], Constraint::AnyReg));
+                let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kc))));
+                let rn = o.uv(r1s[k]);
+                let rm = o.uv(r2s[k]);
+                self.emit(
+                    MKind::Real(A64Inst::vec(vop, arr, PhysVReg::new(kd), rn, rm)),
+                    o,
+                );
+                out.push(d);
+            }
+            self.set(res, out);
+            return Ok(());
+        }
         if matches!(op, Opcode::Shl | Opcode::LShr | Opcode::AShr)
             && let Some(c) = self.const_splat_u64(b, lane)
         {

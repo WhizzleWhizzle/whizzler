@@ -2173,7 +2173,14 @@ fn inst_may_invalidate_deref(
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) -> bool {
     match inst.op {
-        Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::IndirectCall => true,
+        Opcode::LifetimeStart
+        | Opcode::LifetimeEnd
+        | Opcode::IndirectCall
+        | Opcode::AtomicStore
+        | Opcode::AtomicRmw
+        | Opcode::AtomicCmpXchg
+        | Opcode::Fence => true,
+        Opcode::Store if inst.flags.contains(InstFlags::VOLATILE) => true,
         Opcode::Call | Opcode::Invoke => {
             let readonly_call = func
                 .aux_calls
@@ -2197,6 +2204,38 @@ fn inst_may_invalidate_deref(
             .is_some_and(|a| !a.options.may_unwind && a.options.nomem),
         _ => false,
     }
+}
+
+/// Returns `true` iff `ph` is reachable from entry `bb0` and no instruction on any path
+/// from `bb0` through `ph` (inclusive of `ph`'s terminator) satisfies `inst_may_invalidate_deref`.
+fn no_deref_invalidation_from_entry(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    ph: BlockId,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> bool {
+    if !cfg_info.is_reachable(ph) {
+        return false;
+    }
+    let mut visited: FxHashSet<BlockId> = FxHashSet::default();
+    let mut worklist: Vec<BlockId> = vec![ph];
+    visited.insert(ph);
+    while let Some(bb) = worklist.pop() {
+        for iid in func.block_insts(bb) {
+            if inst_may_invalidate_deref(func, &func.insts[iid.index()], effects) {
+                return false;
+            }
+        }
+        if bb == BlockId::new(0) {
+            continue;
+        }
+        for &p in cfg_info.preds(bb) {
+            if visited.insert(p) {
+                worklist.push(p);
+            }
+        }
+    }
+    true
 }
 
 /// Returns `true` iff `load_id` is provably safe (dereferenceable, aligned, initialized)
@@ -2243,6 +2282,23 @@ fn load_provably_safe_at_preheader(
         && target_end <= obj.bytes.len() as i128
         && align <= obj.align.max(1)
         && target_off % i128::from(align) == 0
+    {
+        return true;
+    }
+
+    // Function parameters annotated `dereferenceable(bytes, align)` are safely readable
+    // across `[0, bytes)` at function entry, provided no path from entry block `bb0` to
+    // the end of `ph` executes an instruction that may invalidate dereferenceability.
+    if let DerefBase::Val(param_vid) = target_base
+        && let Some(meta) = func.value_meta(param_vid)
+        && meta.flags.contains(ValueFlags::IS_PARAM)
+        && let Some((deref_bytes, deref_align)) = func.param_dereferenceable(meta.def)
+        && target_off >= 0
+        && target_end <= i128::from(deref_bytes)
+        && align <= deref_align.max(1)
+        && deref_align.max(1) % align == 0
+        && target_off % i128::from(align) == 0
+        && no_deref_invalidation_from_entry(func, cfg_info, ph, effects)
     {
         return true;
     }
@@ -4717,5 +4773,173 @@ mod tests {
             0,
             "preheader must not receive a misaligned speculative .rodata load"
         );
+    }
+
+    #[test]
+    fn licm_hoists_in_bounds_aligned_param_deref_load_without_invalidating_call() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "deref_hoist_ok",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, hdr, body);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            fb.set_param_deref(0, 48, 16);
+            ph = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            let off_p = fb.ptr_offset(p, c16);
+            let _v = fb.load(off_p, TypeId::V128_I8, 16);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "in-bounds aligned param_deref V128 load must hoist out of unrotated loop"
+        );
+        assert_eq!(
+            f.block_insts(ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "preheader must receive the hoisted param_deref V128 load"
+        );
+    }
+
+    #[test]
+    fn licm_rejects_param_deref_oob_misaligned_and_intervening_call() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let build_case = |offset: u64, align: u32, barrier: u8| -> (Module, wz_ir::FuncId, BlockId, BlockId) {
+            let mut mb = ModuleBuilder::new(target);
+            let clobber = mb.declare_extern(
+                "non_readonly_clobber",
+                wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+            let fid = mb.declare_function(
+                "deref_reject",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (entry, ph, body);
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let n = fb.param(1);
+                fb.set_param_deref(0, 48, 16);
+                entry = fb.create_block();
+                ph = fb.create_block();
+                let hdr = fb.create_block();
+                body = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let off = fb.const_int(TypeId::I64, u128::from(offset));
+                if barrier == 1 {
+                    let _ = fb.call(clobber, &[p], TypeId::VOID, None, None);
+                } else if barrier == 2 {
+                    let handoff = fb.create_slot(8, 8);
+                    let hp = fb.addr_of_slot(handoff);
+                    fb.atomic_store(hp, zero, 8, wz_ir::AtomicOrder::Release);
+                }
+                fb.jump(ph);
+
+                fb.switch_to_block(ph);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let more = fb.icmp(ICmpPred::Ult, i, n);
+                fb.branch(more, body, exit);
+
+                fb.switch_to_block(body);
+                let off_p = fb.ptr_offset(p, off);
+                let _v = fb.load(off_p, TypeId::V128_I8, align);
+                let next_i = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, body, next_i);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[i]);
+                fb.finish();
+            }
+            let _ = entry;
+            (mb.finish(), fid, ph, body)
+        };
+
+        for (label, offset, align, barrier) in [
+            ("out-of-bounds", 40, 16, 0u8),
+            ("misaligned", 1, 16, 0u8),
+            ("intervening non-readonly call", 16, 16, 1u8),
+            ("intervening atomic release store", 16, 16, 2u8),
+        ] {
+            let (mut m, fid, ph, body) = build_case(offset, align, barrier);
+            let mut mod_cache = crate::pipeline::AnalysisCache::new();
+            let eff = mod_cache.effects_arc(&m);
+            let m_ro = m.clone();
+            let mut fc = FunctionAnalysisCache::new();
+            fc.set_module_effects(Some(eff));
+            LicmPass
+                .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(body)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "{label} must block speculative param_deref hoist"
+            );
+            assert_eq!(
+                f.block_insts(ph)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0,
+                "{label} must not hoist load into preheader"
+            );
+        }
     }
 }

@@ -24,7 +24,7 @@ use std::fmt;
 
 use super::encode::{encode, try_encode};
 use super::inst::{A64Inst, AddSubOp, AddrMode, LdStOp, LitOp, RegExtend};
-use super::regs::{Cond, FpMemSize, Gpr, Size, VReg};
+use super::regs::{Cond, FpMemSize, Gpr, Size, VArr, VReg};
 use super::reloc::{ExtReloc, RelocKind, SymRef};
 
 /// Pending literals are flushed after the next unconditional branch once the
@@ -1225,6 +1225,118 @@ impl Assembler {
         self.items = new_items;
     }
 
+    /// Post-regalloc peephole pass fusing adjacent `Item::Word`
+    /// `ushr vT.{8h|4s|2d}, vN, #s` + `xtn vD.{8b|4h|2s}, vT` into 1-instruction
+    /// `shrn vD.{8b|4h|2s}, vN, #s`.
+    ///
+    /// Soundness invariants:
+    /// - Both items must be `Item::Word` (never crosses labels, relocations, or `PinnedWord`).
+    /// - `q_ushr == 1 && q_xtn == 0`, with matching halving element width (`8h->8b`, `4s->4h`, `2d->2s`).
+    /// - `rd_ushr == rn_xtn && rd_xtn == rd_ushr` (intermediate `vT` is overwritten and dead).
+    /// - `1 <= shift <= out_bits` (`1..=8` for `8b`, `1..=16` for `4h`, `1..=32` for `2s`).
+    /// - Remaps `debug_anchors` identically to [`Self::peephole_pair_ldst`].
+    pub fn peephole_ushr_xtn_to_shrn(&mut self) {
+        if self.items.len() < 2 {
+            return;
+        }
+        #[inline]
+        fn decode_ushr_q1(w: u32) -> Option<(u8, u8, u8, u32, VArr, u32)> {
+            // `ushr` (vector shift by immediate): `0 Q=1 U=1 011110 immh:immb 00000 1 Rn Rd`
+            if (w & 0xFF80_FC00) != 0x6F00_0400 {
+                return None;
+            }
+            let immhb = (w >> 16) & 0x7f;
+            let rn = ((w >> 5) & 0x1f) as u8;
+            let rd = (w & 0x1f) as u8;
+            let (src_size, shift, dst_arr, out_bits) = if (immhb & 0x40) != 0 {
+                (3u8, 128 - immhb, VArr::S2, 32u32)
+            } else if (immhb & 0x20) != 0 {
+                (2u8, 64 - immhb, VArr::H4, 16u32)
+            } else if (immhb & 0x10) != 0 {
+                (1u8, 32 - immhb, VArr::B8, 8u32)
+            } else {
+                return None;
+            };
+            if shift == 0 || shift > out_bits {
+                return None;
+            }
+            Some((rd, rn, src_size, shift, dst_arr, out_bits))
+        }
+        #[inline]
+        fn decode_xtn_q0(w: u32) -> Option<(u8, u8, u8)> {
+            // `xtn` (two-reg misc, Q=0, U=0, opcode=0b10010): `0 0 0 01110 size 100001 0010 10 Rn Rd`
+            if (w & 0xFF3F_FC00) != 0x0E21_2800 {
+                return None;
+            }
+            let dst_size = ((w >> 22) & 0x3) as u8;
+            if dst_size >= 3 {
+                return None;
+            }
+            let rn = ((w >> 5) & 0x1f) as u8;
+            let rd = (w & 0x1f) as u8;
+            Some((rd, rn, dst_size))
+        }
+
+        let n = self.items.len();
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut i = 0usize;
+        let mut fused_any = false;
+
+        while i < n {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            if i + 1 < n
+                && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
+                && let Some((rd_ushr, rn_ushr, src_size, shift, dst_arr, out_bits)) =
+                    decode_ushr_q1(*w1)
+                && let Some((rd_xtn, rn_xtn, dst_size)) = decode_xtn_q0(*w2)
+                && src_size == dst_size + 1
+                && rd_ushr == rn_xtn
+                && rd_xtn == rd_ushr
+                && (1..=out_bits).contains(&shift)
+            {
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                }
+                let shrn = A64Inst::VecShiftImm {
+                    op: crate::enc::inst::VecShiftOp::Shrn,
+                    arr: dst_arr,
+                    rd: VReg::new(rd_xtn),
+                    rn: VReg::new(rn_ushr),
+                    shift: shift as u8,
+                };
+                new_items.push(Item::Word(encode(&shrn)));
+                fused_any = true;
+                i += 2;
+                continue;
+            }
+            new_items.push(self.items[i].clone());
+            i += 1;
+        }
+        if !fused_any {
+            return;
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
     /// Post-regalloc peephole pass that removes redundant `mov wR, wR` (`orr wR, wzr, wR`)
     /// immediately following an `Item::Word` instruction that already guarantees bits `63..32`
     /// of `xR` are zero (any 32-bit GPR write such as `umov w`, `fmov w`, `ldrb`/`ldrh`/`ldr w`,
@@ -1638,5 +1750,71 @@ mod debug_anchor_tests {
         let out = a.finish().expect("assemble");
         // Kept: 3 elided pairs (3 insts) + 3 kept pairs (6 insts) = 9 insts (36 bytes)
         assert_eq!(out.code.len(), 36, "expected exactly 3 redundant mov w9, w9 elided");
+    }
+
+    #[test]
+    fn peephole_fuses_ushr_xtn_to_shrn_with_soundness_guards() {
+        use crate::enc::inst::{VecShiftOp, VecUnOp};
+        use crate::enc::regs::{VArr, VReg};
+
+        let mut a = Assembler::new();
+        let (v0, v1, v2, v3) = (VReg::new(0), VReg::new(1), VReg::new(2), VReg::new(3));
+
+        // 1. `ushr v0.8h, v1.8h, #8; xtn v0.8b, v0.8h` -> `shrn v0.8b, v1.8h, #8`
+        a.mark_debug_inst(1);
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::H8, rd: v0, rn: v1, shift: 8 });
+        a.mark_debug_inst(2);
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v0, v0));
+
+        // 2. `ushr v2.4s, v3.4s, #1; xtn v2.4h, v2.4s` -> `shrn v2.4h, v3.4s, #1`
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::S4, rd: v2, rn: v3, shift: 1 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::H4, v2, v2));
+
+        // 3. `ushr v1.2d, v1.2d, #32; xtn v1.2s, v1.2d` -> `shrn v1.2s, v1.2d, #32` (in-place)
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::D2, rd: v1, rn: v1, shift: 32 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::S2, v1, v1));
+
+        // 4. Reject out-of-range shift (`ushr.8h #9` > out_bits 8)
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::H8, rd: v0, rn: v1, shift: 9 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v0, v0));
+
+        // 5. Reject `rd_xtn != rd_ushr` (intermediate `v0` could remain live)
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::H8, rd: v0, rn: v1, shift: 4 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v2, v0));
+
+        // 6. Reject label barrier between `ushr` and `xtn`
+        let lbl = a.new_label();
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::H8, rd: v0, rn: v1, shift: 4 });
+        a.bind(lbl);
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v0, v0));
+
+        // 7. Reject mismatched element width (`4s` shift followed by `8b` xtn)
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::S4, rd: v0, rn: v1, shift: 4 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v0, v0));
+
+        // 8. Reject `q_ushr == 0` (`ushr.4h` cannot fuse with `xtn.8b`)
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Ushr, arr: VArr::H4, rd: v0, rn: v1, shift: 4 });
+        a.emit(A64Inst::vec_un(VecUnOp::Xtn, VArr::B8, v0, v0));
+
+        a.mark_debug_inst(99);
+        a.peephole_ushr_xtn_to_shrn();
+        let out = a.finish().expect("assemble");
+        // 3 fused pairs (12B) + 5 unfused pairs (40B) = 52B
+        assert_eq!(out.code.len(), 52);
+        let word = |idx: usize| u32::from_le_bytes(out.code[idx * 4..(idx + 1) * 4].try_into().unwrap());
+        assert_eq!(
+            word(0),
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::B8, rd: v0, rn: v1, shift: 8 })
+        );
+        assert_eq!(
+            word(1),
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::H4, rd: v2, rn: v3, shift: 1 })
+        );
+        assert_eq!(
+            word(2),
+            encode(&A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::S2, rd: v1, rn: v1, shift: 32 })
+        );
+        // Debug anchors 1 and 2 collapse onto offset 0 (keeping latest ir_raw=2); anchor 99 tracks offset 52.
+        assert_eq!(out.debug_offsets, vec![(2, 0), (99, 52)]);
     }
 }
