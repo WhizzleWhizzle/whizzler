@@ -190,9 +190,11 @@ pub enum MKind {
     /// `ops[0]` (def, GPR) = address of Linux ELF64 Initial-Exec TLS `sym`.
     TlsElfIe { sym: SymRef },
     /// Load (`ops[0]` def) or store (`ops[0]` use); `ops[1]` is the base register for
-    /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so
-    /// `peephole_pair_ldst` never merges it into `ldp`/`stp`.
-    Mem { load: bool, op: MemOp, base: MBase, off: i64, volatile: bool },
+    /// [`MBase::Reg`]. When `volatile` is true, emitted as `Item::PinnedWord` so neither
+    /// `compute_ldp_stp_pairing` nor `peephole_pair_ldst` merges it into `ldp`/`stp`.
+    /// When `zero` is `true` (`!load` and integer `op`), stores `wzr`/`xzr` with no data
+    /// operand (`ops[0]` is the base register for [`MBase::Reg`]).
+    Mem { load: bool, op: MemOp, base: MBase, off: i64, volatile: bool, zero: bool },
     /// Function entry: defines the incoming register arguments (fixed defs).
     Args,
     /// Call; operands: `[callee?] + fixed arg uses + fixed result defs + clobbers`.

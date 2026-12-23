@@ -447,21 +447,14 @@ impl<'a> Lower<'a> {
                             continue;
                         }
                         let cond = ValueId::new(ops[0]);
-                        self.try_fuse_cond(bb, cond);
-                        if self.fused[cond.index()]
-                            && let Some(def) = self.def_inst(cond)
-                            && def.op == Opcode::ICmp
-                            && let Some((_, _, _, Some(and_v))) = self.match_branch_bit_test(bb, def)
-                        {
-                            self.fused[and_v.index()] = true;
-                        }
+                        self.try_fuse_cond(bb, cond, true);
                     }
                     Opcode::Select => {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
                         let cond = ValueId::new(ops[0]);
-                        self.try_fuse_cond(bb, cond);
+                        self.try_fuse_cond(bb, cond, false);
                         if ops.len() >= 3
                             && let Some((_, _, fused_arm, _, _)) = self.match_cond_sel_op(
                                 bb,
@@ -477,7 +470,13 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if ops.len() >= 2 {
+                        if inst.op == Opcode::Add
+                            && let Some(m) = self.match_bitfield_op(bb, inst)
+                        {
+                            for fv in m.fused_vals() {
+                                self.fused[fv.index()] = true;
+                            }
+                        } else if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                             if let Some((_, mul_v, _, _, _)) = self.match_madd_msub(bb, inst.op, a, b) {
                                 self.fused[mul_v.index()] = true;
@@ -488,10 +487,22 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
-                    Opcode::ICmp => {
-                        if let Some(m) = self.match_shrn_icmp_zero(bb, inst) {
-                            self.fused[m.index()] = true;
+                    Opcode::PtrOffset => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
                         }
+                        if ops.len() >= 2
+                            && let Some((_, _, sh_v)) =
+                                self.match_ptr_offset_shift(bb, ValueId::new(ops[1]))
+                        {
+                            self.fused[sh_v.index()] = true;
+                        }
+                    }
+                    Opcode::ICmp => {
+                        if res.is_valid() && self.uses[res.index()] == 0 {
+                            continue;
+                        }
+                        self.fuse_icmp_operands(bb, inst, false);
                     }
                     Opcode::Ctz => {
                         if ops.len() == 1
@@ -515,6 +526,9 @@ impl<'a> Lower<'a> {
                         {
                             self.fused[cc.c1.index()] = true;
                             self.fused[cc.c2.index()] = true;
+                            if let Some(d1) = self.def_inst(cc.c1) {
+                                self.fuse_icmp_operands(bb, d1, false);
+                            }
                         } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::LShr | Opcode::AShr)
                             && let Some(m) = self.match_bitfield_op(bb, inst)
                         {
@@ -627,19 +641,27 @@ impl<'a> Lower<'a> {
                 match inst.op {
                     Opcode::Add | Opcode::Sub if ops.len() >= 2 => {
                         let a = ValueId::new(ops[0]);
-                        let b = ValueId::new(ops[1]);
-                        if let Some(ca) = self.ir_const_int(a) {
-                            let ok = inst.op == Opcode::Add
-                                && ca <= u128::from(u64::MAX)
-                                && (int::addsub_imm(ca as u64).is_some()
-                                    || int::addsub_imm((ca as u64).wrapping_neg()).is_some());
-                            note_if_reg_const(a, ok);
-                        }
-                        if let Some(cb) = self.ir_const_int(b) {
-                            let ok = cb <= u128::from(u64::MAX)
-                                && (int::addsub_imm(cb as u64).is_some()
-                                    || int::addsub_imm((cb as u64).wrapping_neg()).is_some());
-                            note_if_reg_const(b, ok);
+                        let b_val = ValueId::new(ops[1]);
+                        if let Some((_, _, m1, m2, acc)) =
+                            self.match_madd_msub(BlockId::from_usize(b), inst.op, a, b_val)
+                        {
+                            note_if_reg_const(m1, false);
+                            note_if_reg_const(m2, false);
+                            note_if_reg_const(acc, false);
+                        } else {
+                            if let Some(ca) = self.ir_const_int(a) {
+                                let ok = inst.op == Opcode::Add
+                                    && ca <= u128::from(u64::MAX)
+                                    && (int::addsub_imm(ca as u64).is_some()
+                                        || int::addsub_imm((ca as u64).wrapping_neg()).is_some());
+                                note_if_reg_const(a, ok);
+                            }
+                            if let Some(cb) = self.ir_const_int(b_val) {
+                                let ok = cb <= u128::from(u64::MAX)
+                                    && (int::addsub_imm(cb as u64).is_some()
+                                        || int::addsub_imm((cb as u64).wrapping_neg()).is_some());
+                                note_if_reg_const(b_val, ok);
+                            }
                         }
                     }
                     Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
@@ -722,13 +744,28 @@ impl<'a> Lower<'a> {
                         note_if_reg_const(bv, false);
                     }
                     Opcode::ICmp if ops.len() >= 2 => {
-                        for &raw in &ops[..2] {
-                            let v = ValueId::new(raw);
-                            if let Some(c) = self.ir_const_int(v) {
+                        let a = ValueId::new(ops[0]);
+                        let b_val = ValueId::new(ops[1]);
+                        if let Some(pred) = wz_ir::ICmpPred::from_u16(inst.aux)
+                            && let Some(tst) =
+                                self.match_tst_icmp(BlockId::from_usize(b), pred, a, b_val)
+                        {
+                            if let Some(c) = self.ir_const_int(tst.y) {
+                                let size = if tst.bits == 64 { Size::X } else { Size::W };
                                 let ok = c <= u128::from(u64::MAX)
-                                    && (int::addsub_imm(c as u64).is_some()
-                                        || int::addsub_imm((c as u64).wrapping_neg()).is_some());
-                                note_if_reg_const(v, ok);
+                                    && crate::enc::encode_bitmask(c as u64, size).is_some();
+                                note_if_reg_const(tst.y, ok);
+                            }
+                        } else {
+                            for &raw in &ops[..2] {
+                                let v = ValueId::new(raw);
+                                if let Some(c) = self.ir_const_int(v) {
+                                    let ok = c <= u128::from(u64::MAX)
+                                        && (int::addsub_imm(c as u64).is_some()
+                                            || int::addsub_imm((c as u64).wrapping_neg())
+                                                .is_some());
+                                    note_if_reg_const(v, ok);
+                                }
                             }
                         }
                     }
@@ -756,9 +793,10 @@ impl<'a> Lower<'a> {
             .collect();
     }
 
-    /// Marks `i8`/`i16` values whose every use across reachable blocks ignores bits above
-    /// their declared width (`Store` stored value, same-width `Add`/`Sub`/`Mul`, or
-    /// narrower `Trunc`), allowing isel to elide redundant `and #0xff`/`#0xffff` masks.
+    /// Marks `i8`/`i16` values whose every live use across reachable blocks ignores bits above
+    /// their declared width (`Store` stored value, same-width `Add`/`Sub`/`Mul`/`Neg`/`Not`/`Shl`
+    /// LHS, narrowing `Trunc`, or `And` with constant mask `<= mask64(bits)`), allowing isel to
+    /// elide redundant `and #0xff`/`#0xffff` masks.
     fn compute_low_bits_only(&mut self) {
         let f = self.f;
         let mut needs_zext = vec![false; f.values.len()];
@@ -768,6 +806,13 @@ impl<'a> Lower<'a> {
             }
             for iid in f.block_insts(BlockId::from_usize(b)) {
                 let inst = &f.insts[iid.index()];
+                if inst.op != Opcode::Phi
+                    && inst.result.is_valid()
+                    && self.uses[inst.result.index()] == 0
+                    && is_pure(inst.op)
+                {
+                    continue;
+                }
                 let ops = f.inst_raw_operands(inst);
                 match inst.op {
                     Opcode::Store if ops.len() >= 2 => {
@@ -785,6 +830,53 @@ impl<'a> Lower<'a> {
                             if self.ty(v) != res_ty
                                 && let Some(slot) = needs_zext.get_mut(v.index())
                             {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    Opcode::Neg | Opcode::Not if !ops.is_empty() => {
+                        let res_ty = self.ty(inst.result);
+                        let v = ValueId::new(ops[0]);
+                        if self.ty(v) != res_ty
+                            && let Some(slot) = needs_zext.get_mut(v.index())
+                        {
+                            *slot = true;
+                        }
+                    }
+                    Opcode::Shl if ops.len() >= 2 => {
+                        let res_ty = self.ty(inst.result);
+                        let lhs = ValueId::new(ops[0]);
+                        if self.ty(lhs) != res_ty
+                            && let Some(slot) = needs_zext.get_mut(lhs.index())
+                        {
+                            *slot = true;
+                        }
+                        let amt = ValueId::new(ops[1]);
+                        if let Some(slot) = needs_zext.get_mut(amt.index()) {
+                            *slot = true;
+                        }
+                    }
+                    Opcode::And if ops.len() >= 2 => {
+                        let res_ty = self.ty(inst.result);
+                        let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                        if let Some(bits) = int_bits(res_ty)
+                            && matches!(bits, 8 | 16)
+                        {
+                            let limit = u128::from(mask64(bits));
+                            if self.ir_const_int(b_v).is_some_and(|c| c <= limit)
+                                && self.ty(a) == res_ty
+                            {
+                                continue;
+                            }
+                            if self.ir_const_int(a).is_some_and(|c| c <= limit)
+                                && self.ty(b_v) == res_ty
+                            {
+                                continue;
+                            }
+                        }
+                        for &raw in &ops[..2] {
+                            let v = ValueId::new(raw);
+                            if let Some(slot) = needs_zext.get_mut(v.index()) {
                                 *slot = true;
                             }
                         }
@@ -969,7 +1061,35 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn try_fuse_cond(&mut self, bb: BlockId, cond: ValueId) {
+    fn fuse_icmp_operands(&mut self, bb: BlockId, inst: &Inst, is_branch: bool) {
+        if let Some(m) = self.match_shrn_icmp_zero(bb, inst) {
+            self.fused[m.index()] = true;
+            return;
+        }
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() < 2 {
+            return;
+        }
+        let Some(pred) = wz_ir::ICmpPred::from_u16(inst.aux) else {
+            return;
+        };
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if is_branch && let Some((_, _, _, fused_and)) = self.match_branch_bit_test(bb, inst) {
+            if let Some(and_v) = fused_and {
+                self.fused[and_v.index()] = true;
+            }
+            return;
+        }
+        if let Some(tst) = self.match_tst_icmp(bb, pred, a, b) {
+            self.fused[tst.fused_and.index()] = true;
+            return;
+        }
+        if let Some(sh) = self.match_shifted_icmp(bb, pred, a, b) {
+            self.fused[sh.fused_shift.index()] = true;
+        }
+    }
+
+    fn try_fuse_cond(&mut self, bb: BlockId, cond: ValueId, is_branch: bool) {
         if self.uses[cond.index()] != 1 || !self.in_block(cond, bb) {
             return;
         }
@@ -980,9 +1100,7 @@ impl<'a> Lower<'a> {
             && !self.ty(ValueId::new(self.f.inst_raw_operands(def)[0])).is_vec()
         {
             self.fused[cond.index()] = true;
-            if let Some(m) = self.match_shrn_icmp_zero(bb, def) {
-                self.fused[m.index()] = true;
-            }
+            self.fuse_icmp_operands(bb, def, is_branch);
         } else if def.op == Opcode::FCmp {
             let lhs_ty = self.ty(ValueId::new(self.f.inst_raw_operands(def)[0]));
             if matches!(lhs_ty, TypeId::F32 | TypeId::F64)
@@ -999,6 +1117,9 @@ impl<'a> Lower<'a> {
             self.fused[cond.index()] = true;
             self.fused[cc.c1.index()] = true;
             self.fused[cc.c2.index()] = true;
+            if let Some(d1) = self.def_inst(cc.c1) {
+                self.fuse_icmp_operands(bb, d1, false);
+            }
         }
     }
 
@@ -1954,7 +2075,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Matches a branch-only single-bit test on an `ICmp` instruction:
-    /// - `ICmp(Eq|Ne, And(x, 1 << k), 0)` -> `(x, k, pred == Ne, single_use_and)`
+    /// - `ICmp(Eq|Ne, And(x, 1 << k), 0 | (1 << k))` -> `(x, k, nonzero, single_use_and)`
     /// - `ICmp(Slt|Sge, x, 0)` / `ICmp(Sgt|Sle, 0, x)` -> `(x, bits - 1, is_lt_zero, None)`
     fn match_branch_bit_test(&self, bb: BlockId, icmp: &Inst) -> Option<(ValueId, u8, bool, Option<ValueId>)> {
         let dops = self.f.inst_raw_operands(icmp);
@@ -1963,13 +2084,7 @@ impl<'a> Lower<'a> {
         }
         let pred = wz_ir::ICmpPred::from_u16(icmp.aux)?;
         let (a, b) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
-        let zero_rhs = self.ir_const_int(b) == Some(0);
-        let zero_lhs = !zero_rhs && self.ir_const_int(a) == Some(0);
-        if !zero_rhs && !zero_lhs {
-            return None;
-        }
-        let x = if zero_rhs { a } else { b };
-        let ty = self.ty(x);
+        let ty = self.ty(a);
         if ty.is_vec() {
             return None;
         }
@@ -1977,43 +2092,64 @@ impl<'a> Lower<'a> {
         if bits == 0 || bits > 64 {
             return None;
         }
-        match pred {
-            wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne => {
-                let def = self.def_inst(x)?;
+        let full_mask = mask64(bits);
+
+        if matches!(pred, wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne) {
+            for (lhs, rhs) in [(a, b), (b, a)] {
+                let Some(raw_c) = self.ir_const_int(rhs) else {
+                    continue;
+                };
+                let c = (raw_c as u64) & full_mask;
+                let Some(def) = self.def_inst(lhs) else {
+                    continue;
+                };
                 if def.op != Opcode::And {
-                    return None;
+                    continue;
                 }
                 let aops = self.f.inst_raw_operands(def);
                 if aops.len() < 2 {
-                    return None;
+                    continue;
                 }
                 let (la, lb) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
-                let (src, mask) = if let Some(m) = self.ir_const_int(lb) {
-                    (la, m)
-                } else {
-                    let m = self.ir_const_int(la)?;
-                    (lb, m)
+                let (src, mask) = match (self.ir_const_int(la), self.ir_const_int(lb)) {
+                    (None, Some(m)) => (la, (m as u64) & full_mask),
+                    (Some(m), None) => (lb, (m as u64) & full_mask),
+                    _ => continue,
                 };
-                if mask == 0 || !mask.is_power_of_two() {
-                    return None;
+                if !mask.is_power_of_two() || self.is_fused(src) {
+                    continue;
                 }
                 let bit = mask.trailing_zeros() as u8;
                 if bit >= bits {
-                    return None;
+                    continue;
                 }
-                let fused_and = (self.uses.get(x.index()).copied().unwrap_or(0) == 1
-                    && self.in_block(x, bb))
-                    .then_some(x);
-                Some((src, bit, pred == wz_ir::ICmpPred::Ne, fused_and))
+                let nonzero = if c == 0 {
+                    pred == wz_ir::ICmpPred::Ne
+                } else if c == mask {
+                    pred == wz_ir::ICmpPred::Eq
+                } else {
+                    continue;
+                };
+                let fused_and = (self.uses.get(lhs.index()).copied().unwrap_or(0) == 1
+                    && self.in_block(lhs, bb))
+                    .then_some(lhs);
+                return Some((src, bit, nonzero, fused_and));
             }
-            wz_ir::ICmpPred::Slt | wz_ir::ICmpPred::Sge if zero_rhs => {
-                Some((x, bits - 1, pred == wz_ir::ICmpPred::Slt, None))
-            }
-            wz_ir::ICmpPred::Sgt | wz_ir::ICmpPred::Sle if zero_lhs => {
-                Some((x, bits - 1, pred == wz_ir::ICmpPred::Sgt, None))
-            }
-            _ => None,
         }
+
+        if self.ir_const_int(b) == Some(0)
+            && matches!(pred, wz_ir::ICmpPred::Slt | wz_ir::ICmpPred::Sge)
+            && !self.is_fused(a)
+        {
+            return Some((a, bits - 1, pred == wz_ir::ICmpPred::Slt, None));
+        }
+        if self.ir_const_int(a) == Some(0)
+            && matches!(pred, wz_ir::ICmpPred::Sgt | wz_ir::ICmpPred::Sle)
+            && !self.is_fused(b)
+        {
+            return Some((b, bits - 1, pred == wz_ir::ICmpPred::Sgt, None));
+        }
+        None
     }
 
     fn lower_branch(&mut self, inst: &Inst) -> Result<(), CodegenError> {
@@ -2028,21 +2164,6 @@ impl<'a> Lower<'a> {
             let def = self.def_inst(cond).expect("fused branch condition");
             if def.op == Opcode::ICmp {
                 let bb = self.cur_ir();
-                if let Some((src, bit, nonzero, _)) = self.match_branch_bit_test(bb, def) {
-                    let rx = self.reg(src)?;
-                    let mut o = OpList::default();
-                    o.ug(rx);
-                    self.emit(
-                        MKind::BrBit {
-                            bit,
-                            nonzero,
-                            taken: tm,
-                            not_taken: em,
-                        },
-                        o,
-                    );
-                    return Ok(());
-                }
                 let dops = self.f.inst_raw_operands(def);
                 let pred = wz_ir::ICmpPred::from_u16(def.aux).unwrap_or(wz_ir::ICmpPred::Eq);
                 let (a, b) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
@@ -2065,7 +2186,43 @@ impl<'a> Lower<'a> {
                                 o,
                             );
                             return Ok(());
-                        } else if let Some(bits) = int_bits(self.ty(x))
+                        }
+                    }
+                }
+                if let Some((src, bit, nonzero, _)) = self.match_branch_bit_test(bb, def) {
+                    let rx = self.reg(src)?;
+                    let mut o = OpList::default();
+                    o.ug(rx);
+                    self.emit(
+                        MKind::BrBit {
+                            bit,
+                            nonzero,
+                            taken: tm,
+                            not_taken: em,
+                        },
+                        o,
+                    );
+                    return Ok(());
+                }
+                if let Some(tst) = self.match_tst_icmp(bb, pred, a, b) {
+                    let c = self.emit_tst_flags(tst)?;
+                    self.emit(
+                        MKind::BrFlags {
+                            cond: c,
+                            taken: tm,
+                            not_taken: em,
+                        },
+                        OpList::default(),
+                    );
+                    return Ok(());
+                }
+                if matches!(pred, wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne) {
+                    let zero_rhs = self.ir_const_int(b) == Some(0);
+                    let zero_lhs = !zero_rhs && self.ir_const_int(a) == Some(0);
+                    if zero_rhs || zero_lhs {
+                        let x = if zero_rhs { a } else { b };
+                        if !self.is_fused(x)
+                            && let Some(bits) = int_bits(self.ty(x))
                             && bits <= 64
                         {
                             let rx = self.reg(x)?;
@@ -4263,6 +4420,496 @@ mod tests {
                 .iter()
                 .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. })),
             "dynamic memmove must not emit InlineCopyDyn"
+        );
+    }
+
+    fn lower_single_block(
+        name: &str,
+        params: Vec<TypeId>,
+        rets: Vec<TypeId>,
+        body: impl FnOnce(&mut FunctionBuilder<'_>, &[ValueId]),
+    ) -> (Lowered, Vec<u32>) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(params, rets, CallingConv::Aapcs64);
+        let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let ps = f.params.clone();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            body(&mut fb, &ps);
+        }
+        compile_and_lower(&m)
+    }
+
+    #[test]
+    fn fconst_uses_literal_pool_for_non_imm8_and_fast_paths_for_zero_and_imm8() {
+        // Non-imm8 f32 / f64 -> PC-relative `ldr s/d` literal pool loads (top bits 0x1C / 0x5C).
+        let (_, w32) = lower_single_block("f32_pi", vec![], vec![TypeId::F32], |fb, _| {
+            let c = fb.const_f32(std::f32::consts::PI);
+            fb.ret(&[c]);
+        });
+        assert!(
+            w32.iter().any(|&w| (w & 0xFF00_0000) == 0x1C00_0000),
+            "expected `ldr s, .+off` literal load for f32 PI: {w32:#x?}"
+        );
+
+        let (_, w64) = lower_single_block("f64_pi", vec![], vec![TypeId::F64], |fb, _| {
+            let c = fb.const_f64(std::f64::consts::PI);
+            fb.ret(&[c]);
+        });
+        assert!(
+            w64.iter().any(|&w| (w & 0xFF00_0000) == 0x5C00_0000),
+            "expected `ldr d, .+off` literal load for f64 PI: {w64:#x?}"
+        );
+
+        // +0.0 and 2.0 keep fast-path `fmov` without literal pool.
+        let (_, w_fast) = lower_single_block("f64_fast", vec![TypeId::F64], vec![TypeId::F64], |fb, ps| {
+            let z = fb.const_f64(0.0);
+            let two = fb.const_f64(2.0);
+            let s = fb.binop(Opcode::FAdd, InstFlags::NONE, ps[0], z);
+            let out = fb.binop(Opcode::FAdd, InstFlags::NONE, s, two);
+            fb.ret(&[out]);
+        });
+        assert!(
+            !w_fast.iter().any(|&w| (w & 0xFF00_0000) == 0x5C00_0000),
+            "+0.0 and 2.0 must use fmov fast paths, not literal pool"
+        );
+    }
+
+    #[test]
+    fn store_zero_uses_zr_and_adjacent_mem_pairs_into_stp_ldp() {
+        let (lowered_st, words_st) = lower_single_block(
+            "store_zero_pair",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            |fb, ps| {
+                let z = fb.const_int(TypeId::I64, 0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let p8 = fb.ptr_offset(ps[0], c8);
+                fb.store(ps[0], ps[1], 8);
+                fb.store(p8, z, 8);
+                fb.ret(&[]);
+            },
+        );
+        assert!(
+            lowered_st
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::Mem { load: false, zero: true, .. })),
+            "expected zero store via ZR without materializing 0"
+        );
+        // `stp x1, xzr, [x0, #0]`: 64-bit STP offset has (w & 0xFFC0_0000) == 0xA900_0000, rt2 == 31.
+        assert!(
+            words_st
+                .iter()
+                .any(|&w| (w & 0xFFC0_0000) == 0xA900_0000 && ((w >> 10) & 0x1F) == 31),
+            "expected `stp x1, xzr, [x0]` pairing: {words_st:#x?}"
+        );
+
+        let (_, words_ld) = lower_single_block(
+            "load_pair_sum",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let p8 = fb.ptr_offset(ps[0], c8);
+                let a = fb.load(ps[0], TypeId::I64, 8);
+                let b = fb.load(p8, TypeId::I64, 8);
+                let s = fb.add(a, b);
+                fb.ret(&[s]);
+            },
+        );
+        // `ldp x, x, [x0, #0]`: 64-bit LDP offset has (w & 0xFFC0_0000) == 0xA940_0000.
+        assert!(
+            words_ld.iter().any(|&w| (w & 0xFFC0_0000) == 0xA940_0000),
+            "expected `ldp x, x, [x0]` pairing: {words_ld:#x?}"
+        );
+    }
+
+    #[test]
+    fn madd_msub_fuses_general_and_mul10_but_skips_pow2_and_3_5_9() {
+        let (l_madd, _) = lower_single_block(
+            "madd_ten",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let k10 = fb.const_int(TypeId::I64, 10);
+                let prod = fb.mul(ps[0], k10);
+                let out = fb.add(prod, ps[1]);
+                fb.ret(&[out]);
+            },
+        );
+        assert!(
+            l_madd.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::DataProc3 {
+                    op: crate::enc::DataProc3Op::Madd,
+                    ra,
+                    ..
+                }) if !ra.is_zr()
+            )),
+            "expected `madd` for acc * 10 + digit"
+        );
+
+        let (l_msub, _) = lower_single_block(
+            "msub_gen",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let prod = fb.mul(ps[1], ps[2]);
+                let out = fb.sub(ps[0], prod);
+                fb.ret(&[out]);
+            },
+        );
+        assert!(
+            l_msub.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::DataProc3 {
+                    op: crate::enc::DataProc3Op::Msub,
+                    ra,
+                    ..
+                }) if !ra.is_zr()
+            )),
+            "expected `msub` for a - b * c"
+        );
+
+        let (l_skip3, _) = lower_single_block(
+            "skip_mul3",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let k3 = fb.const_int(TypeId::I64, 3);
+                let prod = fb.mul(ps[0], k3);
+                let out = fb.add(prod, ps[1]);
+                fb.ret(&[out]);
+            },
+        );
+        assert!(
+            !l_skip3.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::DataProc3 {
+                    op: crate::enc::DataProc3Op::Madd,
+                    ..
+                })
+            )),
+            "x * 3 + y must keep single-cycle shift-add instead of madd"
+        );
+    }
+
+    #[test]
+    fn tst_and_masked_eq_branch_lowering() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let build_branch_fn =
+            |name: &str, ty: TypeId, mk_cond: fn(&mut FunctionBuilder<'_>, ValueId) -> ValueId| {
+                let mut m = Module::new(target);
+                let sig = Signature::new(vec![ty], vec![TypeId::I64], CallingConv::Aapcs64);
+                let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
+                {
+                    let f = m.defined_func_mut(fid).unwrap();
+                    let entry = f.create_block();
+                    let t_bb = f.create_block();
+                    let f_bb = f.create_block();
+                    let x = f.params[0];
+                    let mut fb = FunctionBuilder::new(f);
+                    fb.switch_to_block(entry);
+                    let c = mk_cond(&mut fb, x);
+                    fb.branch(c, t_bb, f_bb);
+                    fb.switch_to_block(t_bb);
+                    let one = fb.const_int(TypeId::I64, 1);
+                    fb.ret(&[one]);
+                    fb.switch_to_block(f_bb);
+                    let zero = fb.const_int(TypeId::I64, 0);
+                    fb.ret(&[zero]);
+                }
+                compile_and_lower(&m)
+            };
+
+        // Single-bit equality `(x & (1 << 12)) == (1 << 12)` -> BrBit { bit: 12, nonzero: true }.
+        let (l_bit_eq, _) = build_branch_fn("br_bit12_eq", TypeId::I64, |fb, x| {
+            let m = fb.const_int(TypeId::I64, 1 << 12);
+            let a = fb.binop(Opcode::And, InstFlags::NONE, x, m);
+            fb.icmp(ICmpPred::Eq, a, m)
+        });
+        assert!(
+            l_bit_eq.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::BrBit {
+                    bit: 12,
+                    nonzero: true,
+                    ..
+                }
+            )),
+            "expected BrBit bit=12 nonzero=true for (x & mask) == mask"
+        );
+
+        // Multi-bit mask `(x & 0xff) == 0` -> `tst` (`LogicalImm Ands ZR`) + `BrFlags(Eq)`, no `BrZero`.
+        let (l_tst, _) = build_branch_fn("br_tst", TypeId::I64, |fb, x| {
+            let m = fb.const_int(TypeId::I64, 0xff);
+            let z = fb.const_int(TypeId::I64, 0);
+            let a = fb.binop(Opcode::And, InstFlags::NONE, x, m);
+            fb.icmp(ICmpPred::Eq, a, z)
+        });
+        assert!(
+            l_tst.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LogicalImm {
+                    op: LogicImmOp::Ands,
+                    rd,
+                    ..
+                }) if rd.is_zr()
+            )),
+            "expected `tst` LogicalImm Ands"
+        );
+        assert!(
+            !l_tst
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::BrZero { .. })),
+            "fused tst branch must not emit BrZero"
+        );
+    }
+
+    #[test]
+    fn shifted_reg_alu_cmp_ptr_offset_and_extr_on_add() {
+        let (l_alu, _) = lower_single_block(
+            "shifted_alu",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let k3 = fb.const_int(TypeId::I64, 3);
+                let sh = fb.binop(Opcode::Shl, InstFlags::NONE, ps[1], k3);
+                let sum = fb.add(ps[0], sh);
+                fb.ret(&[sum]);
+            },
+        );
+        assert!(l_alu.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::AddSubShifted {
+                op: AddSubOp::Add,
+                shift: Shift::Lsl,
+                amount: 3,
+                ..
+            })
+        )));
+
+        let (l_cmp, _) = lower_single_block(
+            "shifted_cmp",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            |fb, ps| {
+                let k4 = fb.const_int(TypeId::I64, 4);
+                let sh = fb.binop(Opcode::LShr, InstFlags::NONE, ps[0], k4);
+                let c = fb.icmp(ICmpPred::Ult, sh, ps[1]);
+                fb.ret(&[c]);
+            },
+        );
+        assert!(l_cmp.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::AddSubShifted {
+                op: AddSubOp::Subs,
+                rd,
+                shift: Shift::Lsr,
+                amount: 4,
+                ..
+            }) if rd.is_zr()
+        )));
+
+        let (l_ptr, _) = lower_single_block(
+            "shifted_ptr",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            |fb, ps| {
+                let k4 = fb.const_int(TypeId::I64, 4);
+                let sh = fb.binop(Opcode::Shl, InstFlags::NONE, ps[1], k4);
+                let p = fb.ptr_offset(ps[0], sh);
+                fb.ret(&[p]);
+            },
+        );
+        assert!(l_ptr.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::AddSubShifted {
+                op: AddSubOp::Add,
+                size: Size::X,
+                shift: Shift::Lsl,
+                amount: 4,
+                ..
+            })
+        )));
+
+        let (l_extr, _) = lower_single_block(
+            "extr_add",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let k48 = fb.const_int(TypeId::I64, 48);
+                let k16 = fb.const_int(TypeId::I64, 16);
+                let hi = fb.binop(Opcode::Shl, InstFlags::NONE, ps[0], k48);
+                let lo = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], k16);
+                let res = fb.add(hi, lo);
+                fb.ret(&[res]);
+            },
+        );
+        assert!(l_extr.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::Extr {
+                size: Size::X,
+                lsb: 16,
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn select_folds_zr_constants_and_csinc_csinv_csneg_producers() {
+        let (l_inc, _) = lower_single_block(
+            "sel_csinc",
+            vec![TypeId::I1, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            |fb, ps| {
+                let one = fb.const_int(TypeId::I64, 1);
+                let inc = fb.add(ps[1], one);
+                let res = fb.select(ps[0], inc, ps[2]);
+                fb.ret(&[res]);
+            },
+        );
+        assert!(l_inc.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::CondSelect {
+                op: CondSelOp::Csinc,
+                size: Size::X,
+                ..
+            })
+        )));
+        assert!(!l_inc.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::AddSubImm {
+                op: AddSubOp::Add,
+                ..
+            })
+        )));
+
+        let (l_neg0, _) = lower_single_block(
+            "sel_csneg_zr",
+            vec![TypeId::I1, TypeId::I32],
+            vec![TypeId::I32],
+            |fb, ps| {
+                let neg = fb.neg(ps[1]);
+                let z = fb.const_int(TypeId::I32, 0);
+                let res = fb.select(ps[0], neg, z);
+                fb.ret(&[res]);
+            },
+        );
+        assert!(l_neg0.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::CondSelect {
+                op: CondSelOp::Csneg,
+                size: Size::W,
+                rn,
+                ..
+            }) if rn.is_zr()
+        )));
+
+        let (l_all1, _) = lower_single_block(
+            "sel_csinv_zr",
+            vec![TypeId::I1, TypeId::I32],
+            vec![TypeId::I32],
+            |fb, ps| {
+                let all1 = fb.const_int(TypeId::I32, u32::MAX as u128);
+                let res = fb.select(ps[0], ps[1], all1);
+                fb.ret(&[res]);
+            },
+        );
+        assert!(l_all1.vcode.insts.iter().any(|vi| matches!(
+            vi.kind,
+            MKind::Real(A64Inst::CondSelect {
+                op: CondSelOp::Csinv,
+                size: Size::W,
+                rm,
+                ..
+            }) if rm.is_zr()
+        )));
+    }
+
+    #[test]
+    fn subword_zext_elided_for_store_trunc_and_mask_but_kept_for_return() {
+        let count_and_imm = |l: &Lowered| -> usize {
+            l.vcode
+                .insts
+                .iter()
+                .filter(|vi| {
+                    matches!(
+                        vi.kind,
+                        MKind::Real(A64Inst::LogicalImm {
+                            op: LogicImmOp::And,
+                            ..
+                        })
+                    )
+                })
+                .count()
+        };
+
+        // `i8` Add -> Store only: 2 incoming param zexts, 0 extra for Add!
+        let (l_store, _) = lower_single_block(
+            "i8_add_store",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I8],
+            vec![],
+            |fb, ps| {
+                let s = fb.add(ps[1], ps[2]);
+                fb.store(ps[0], s, 1);
+                fb.ret(&[]);
+            },
+        );
+        let (l_ret, _) = lower_single_block(
+            "i8_add_ret",
+            vec![TypeId::I8, TypeId::I8],
+            vec![TypeId::I8],
+            |fb, ps| {
+                let s = fb.add(ps[0], ps[1]);
+                fb.ret(&[s]);
+            },
+        );
+        assert_eq!(count_and_imm(&l_store), 2, "store-only i8 add must elide zext_subword");
+        assert_eq!(count_and_imm(&l_ret), 3, "returned i8 add must retain zext_subword");
+
+        // `i16` Shl -> Trunc to `i8`: 1 param zext + 1 trunc zext (`0xff`), 0 `0xffff` zext for Shl!
+        let (l_trunc, _) = lower_single_block(
+            "i16_shl_trunc",
+            vec![TypeId::I16],
+            vec![TypeId::I8],
+            |fb, ps| {
+                let k2 = fb.const_int(TypeId::I16, 2);
+                let sh = fb.binop(Opcode::Shl, InstFlags::NONE, ps[0], k2);
+                let tr = fb.cast(Opcode::Trunc, sh, TypeId::I8);
+                fb.ret(&[tr]);
+            },
+        );
+        assert_eq!(
+            count_and_imm(&l_trunc),
+            2,
+            "i16 shl feeding trunc i8 must elide 16-bit zext"
+        );
+
+        // `i8` Sub -> `And` with `0x0f`: 2 param zexts + 1 `and #0x0f`, 0 `and #0xff` for Sub!
+        let (l_mask, _) = lower_single_block(
+            "i8_sub_mask",
+            vec![TypeId::I8, TypeId::I8],
+            vec![TypeId::I8],
+            |fb, ps| {
+                let diff = fb.sub(ps[0], ps[1]);
+                let m = fb.const_int(TypeId::I8, 0x0f);
+                let out = fb.binop(Opcode::And, InstFlags::NONE, diff, m);
+                fb.ret(&[out]);
+            },
+        );
+        assert_eq!(
+            count_and_imm(&l_mask),
+            3,
+            "i8 sub feeding `and #0x0f` must elide 8-bit zext"
         );
     }
 }

@@ -808,6 +808,102 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                 let size = self.cx().layout_of(t).size.bytes();
                 if size == 0 {
                     OperandValue::Immediate(self.const_bool(true))
+                } else if size <= 32 {
+                    let a = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
+                    let b = self.ensure_scalar(args[1].immediate(), TypeId::PTR);
+                    let ptr_int = self.cx().ptr_sized_ir_int();
+                    let (load_ty, offset_buf, count): (TypeId, [u64; 4], usize) = match size {
+                        1 => (TypeId::I8, [0, 0, 0, 0], 1),
+                        2 => (TypeId::I16, [0, 0, 0, 0], 1),
+                        3 => (TypeId::I16, [0, 1, 0, 0], 2),
+                        4 => (TypeId::I32, [0, 0, 0, 0], 1),
+                        5..=7 => (TypeId::I32, [0, size - 4, 0, 0], 2),
+                        8 => (TypeId::I64, [0, 0, 0, 0], 1),
+                        9..=16 => (TypeId::I64, [0, size - 8, 0, 0], 2),
+                        17..=24 => (TypeId::I64, [0, 8, size - 8, 0], 3),
+                        25..=32 => (TypeId::I64, [0, 8, 16, size - 8], 4),
+                        _ => unreachable!(),
+                    };
+                    let offsets = &offset_buf[..count];
+                    let load_pair = |bx: &mut Self, off: u64| -> (ValueId, ValueId) {
+                        let (pa, pb) = if off == 0 {
+                            (a, b)
+                        } else {
+                            let off_v = bx.hoist_const_int(ptr_int, off);
+                            let pa = bx.emit_inst(
+                                Opcode::PtrOffset,
+                                TypeId::PTR,
+                                &[a.raw(), off_v.raw()],
+                                0,
+                                InstFlags::NONE,
+                            );
+                            let pb = bx.emit_inst(
+                                Opcode::PtrOffset,
+                                TypeId::PTR,
+                                &[b.raw(), off_v.raw()],
+                                0,
+                                InstFlags::NONE,
+                            );
+                            (pa, pb)
+                        };
+                        let va = bx.emit_inst(
+                            Opcode::Load,
+                            load_ty,
+                            &[pa.raw(), 1],
+                            0,
+                            InstFlags::NONE,
+                        );
+                        let vb = bx.emit_inst(
+                            Opcode::Load,
+                            load_ty,
+                            &[pb.raw(), 1],
+                            0,
+                            InstFlags::NONE,
+                        );
+                        (va, vb)
+                    };
+                    let eq = if offsets.len() == 1 {
+                        let (va, vb) = load_pair(self, offsets[0]);
+                        self.emit_inst(
+                            Opcode::ICmp,
+                            TypeId::I1,
+                            &[va.raw(), vb.raw()],
+                            ICmpPred::Eq as u16,
+                            InstFlags::NONE,
+                        )
+                    } else {
+                        let mut acc: Option<ValueId> = None;
+                        for &off in offsets {
+                            let (va, vb) = load_pair(self, off);
+                            let diff = self.emit_inst(
+                                Opcode::Xor,
+                                load_ty,
+                                &[va.raw(), vb.raw()],
+                                0,
+                                InstFlags::NONE,
+                            );
+                            acc = Some(match acc {
+                                None => diff,
+                                Some(prev) => self.emit_inst(
+                                    Opcode::Or,
+                                    load_ty,
+                                    &[prev.raw(), diff.raw()],
+                                    0,
+                                    InstFlags::NONE,
+                                ),
+                            });
+                        }
+                        let total = acc.expect("non-empty raw_eq offsets");
+                        let zero = self.hoist_const_zero(load_ty);
+                        self.emit_inst(
+                            Opcode::ICmp,
+                            TypeId::I1,
+                            &[total.raw(), zero.raw()],
+                            ICmpPred::Eq as u16,
+                            InstFlags::NONE,
+                        )
+                    };
+                    OperandValue::Immediate(self.ssa(eq, TypeId::I1))
                 } else {
                     let a = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
                     let b = self.ensure_scalar(args[1].immediate(), TypeId::PTR);
