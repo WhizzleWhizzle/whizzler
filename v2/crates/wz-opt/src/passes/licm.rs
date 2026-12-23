@@ -6,10 +6,13 @@ use wz_ir::{
     InstId, InstLink, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
+use crate::analysis::alias::{
+    alias_with_module_and_param_safe, compute_noalias_param_safe, ptr_base_safe_noalias_param,
+};
 use crate::analysis::{
     AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, FnEffectSummary,
-    LoopForest, LoopInfo, alias_with_module, classify_inst_effect, compute_escape_map,
-    ptr_base_noescape_slot, ptr_base_slot, ptr_is_heap_alloc,
+    LoopForest, LoopInfo, classify_inst_effect, compute_escape_map, ptr_base_noescape_slot,
+    ptr_base_slot, ptr_is_heap_alloc,
 };
 use crate::passes::util::{
     batch_replace_uses, const_int_of, first_non_phi_inst, inst_value_uses,
@@ -46,6 +49,7 @@ impl FunctionPass for LicmPass {
         let effects = analyses.module_effects();
         let readonly_funcs = analyses.readonly_funcs();
         let escapes = compute_escape_map(func, effects);
+        let param_safe = compute_noalias_param_safe(func, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut changed = false;
         let mut cfg_changed = false;
@@ -105,6 +109,7 @@ impl FunctionPass for LicmPass {
                                         effects,
                                         readonly_funcs,
                                         &escapes,
+                                        &param_safe,
                                         lp,
                                         inst_id,
                                         ptr_bytes,
@@ -147,6 +152,7 @@ impl FunctionPass for LicmPass {
                 &loop_blocks,
                 effects,
                 &escapes,
+                &param_safe,
                 ptr_bytes,
                 &mut cfg_changed,
             ) {
@@ -560,6 +566,7 @@ fn try_promote_loop_fields(
     loop_blocks: &FxHashSet<BlockId>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     escapes: &[EscapeKind],
+    param_safe: &[bool],
     ptr_bytes: u32,
     cfg_changed: &mut bool,
 ) -> bool {
@@ -688,6 +695,7 @@ fn try_promote_loop_fields(
             &inner_loop_blocks,
             effects,
             escapes,
+            param_safe,
             ptr,
             ty,
             sz,
@@ -1149,12 +1157,16 @@ fn check_field_promotable(
     inner_loop_blocks: &FxHashSet<BlockId>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     escapes: &[EscapeKind],
+    param_safe: &[bool],
     ptr: ValueId,
     ty: TypeId,
     size: u64,
     ptr_bytes: u32,
 ) -> Option<FieldPromoteInfo> {
     let is_noescape_slot = ptr_base_noescape_slot(func, escapes, ptr).is_some();
+    let is_argescape_slot = ptr_base_slot(func, ptr)
+        .is_some_and(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape));
+    let is_safe_noalias_param = ptr_base_safe_noalias_param(func, param_safe, ptr).is_some();
     let mut has_load = false;
     let mut has_store = false;
     let mut min_load_align = u32::MAX;
@@ -1205,8 +1217,9 @@ fn check_field_promotable(
                         }
                     } else {
                         let lsz = u64::from(lty.byte_size(ptr_bytes)?);
-                        if alias_with_module(func, module, escapes, ptr, size, lp_val, lsz)
-                            != AliasResult::NoAlias
+                        if alias_with_module_and_param_safe(
+                            func, module, escapes, param_safe, ptr, size, lp_val, lsz,
+                        ) != AliasResult::NoAlias
                         {
                             return None;
                         }
@@ -1232,8 +1245,9 @@ fn check_field_promotable(
                         min_store_align = min_store_align.min(align);
                     } else {
                         let ssz = u64::from(sty.byte_size(ptr_bytes)?);
-                        if alias_with_module(func, module, escapes, ptr, size, sp_val, ssz)
-                            != AliasResult::NoAlias
+                        if alias_with_module_and_param_safe(
+                            func, module, escapes, param_safe, ptr, size, sp_val, ssz,
+                        ) != AliasResult::NoAlias
                         {
                             return None;
                         }
@@ -1249,10 +1263,12 @@ fn check_field_promotable(
                         .and_then(|(c, _)| u64::try_from(c).ok())?;
                     if dst == ptr
                         || src == ptr
-                        || alias_with_module(func, module, escapes, ptr, size, dst, len)
-                            != AliasResult::NoAlias
-                        || alias_with_module(func, module, escapes, ptr, size, src, len)
-                            != AliasResult::NoAlias
+                        || alias_with_module_and_param_safe(
+                            func, module, escapes, param_safe, ptr, size, dst, len,
+                        ) != AliasResult::NoAlias
+                        || alias_with_module_and_param_safe(
+                            func, module, escapes, param_safe, ptr, size, src, len,
+                        ) != AliasResult::NoAlias
                     {
                         return None;
                     }
@@ -1265,8 +1281,9 @@ fn check_field_promotable(
                     let len = const_int_of(func, ValueId::new(ops[2]))
                         .and_then(|(c, _)| u64::try_from(c).ok())?;
                     if dst == ptr
-                        || alias_with_module(func, module, escapes, ptr, size, dst, len)
-                            != AliasResult::NoAlias
+                        || alias_with_module_and_param_safe(
+                            func, module, escapes, param_safe, ptr, size, dst, len,
+                        ) != AliasResult::NoAlias
                     {
                         return None;
                     }
@@ -1282,7 +1299,19 @@ fn check_field_promotable(
                         });
                     let safe_call = !uses_ptr
                         && callee_sum.is_some_and(|s| {
-                            s.nounwind && s.willreturn && (s.readnone || is_noescape_slot)
+                            s.nounwind
+                                && s.willreturn
+                                && (s.readnone
+                                    || is_noescape_slot
+                                    || ((is_argescape_slot || is_safe_noalias_param)
+                                        && ops.iter().all(|&w| {
+                                            let av = ValueId::new(w);
+                                            func.value_type(av) != Some(TypeId::PTR)
+                                                || alias_with_module_and_param_safe(
+                                                    func, module, escapes, param_safe, ptr, size,
+                                                    av, 0,
+                                                ) == AliasResult::NoAlias
+                                        })))
                         });
                     if !safe_call {
                         if !bb_guaranteed && !in_inner_loop {
@@ -2190,6 +2219,7 @@ fn load_is_loop_memory_invariant(
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     readonly_funcs: Option<&FxHashSet<FuncId>>,
     escapes: &[EscapeKind],
+    param_safe: &[bool],
     lp: &LoopInfo,
     load_id: InstId,
     ptr_bytes: u32,
@@ -2209,6 +2239,8 @@ fn load_is_loop_memory_invariant(
     let load_noescape_slot = ptr_base_noescape_slot(func, escapes, load_ptr).is_some();
     let load_argescape_slot = ptr_base_slot(func, load_ptr)
         .filter(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape));
+    let load_safe_noalias_param =
+        ptr_base_safe_noalias_param(func, param_safe, load_ptr).is_some();
     let load_is_heap = ptr_is_heap_alloc(func, module, load_ptr);
 
     for &bb in &lp.blocks {
@@ -2234,10 +2266,11 @@ fn load_is_loop_memory_invariant(
                     let Some(st_size) = st_ty.byte_size(ptr_bytes) else {
                         return false;
                     };
-                    if alias_with_module(
+                    if alias_with_module_and_param_safe(
                         func,
                         module,
                         escapes,
+                        param_safe,
                         load_ptr,
                         load_size,
                         st_ptr,
@@ -2256,27 +2289,6 @@ fn load_is_loop_memory_invariant(
                     if load_noescape_slot {
                         continue;
                     }
-                    if load_argescape_slot.is_some() {
-                        // An `ArgEscape` slot was never stored to memory, cast to int, returned,
-                        // or passed to a capturing call. A call that passes no pointer aliasing
-                        // this slot cannot read or write it.
-                        let ops = func.inst_raw_operands(&other);
-                        let args = if other.op == Opcode::Invoke {
-                            ops.get(2..).unwrap_or(&[])
-                        } else {
-                            ops
-                        };
-                        let call_avoids_slot = args.iter().all(|&w| {
-                            let av = ValueId::new(w);
-                            func.value_type(av) != Some(TypeId::PTR)
-                                || alias_with_module(
-                                    func, module, escapes, load_ptr, load_size, av, 0,
-                                ) == AliasResult::NoAlias
-                        });
-                        if call_avoids_slot {
-                            continue;
-                        }
-                    }
                     let callee_sum = func
                         .aux_calls
                         .get(other.aux as usize)
@@ -2284,6 +2296,42 @@ fn load_is_loop_memory_invariant(
                             CallTarget::Direct(callee) => effects.and_then(|m| m.get(&callee)),
                             _ => None,
                         });
+                    if load_argescape_slot.is_some() || load_safe_noalias_param {
+                        // An `ArgEscape` slot or non-captured `NO_ALIAS` parameter was never
+                        // stored to memory, cast to int, returned, or passed to a capturing call.
+                        // A call that passes no pointer aliasing this address (or whose bounded
+                        // `param_write_end` range is disjoint) cannot modify it.
+                        let ops = func.inst_raw_operands(&other);
+                        let args = if other.op == Opcode::Invoke {
+                            ops.get(2..).unwrap_or(&[])
+                        } else {
+                            ops
+                        };
+                        let call_avoids_ptr = args.iter().enumerate().all(|(idx, &w)| {
+                            let av = ValueId::new(w);
+                            if func.value_type(av) != Some(TypeId::PTR) {
+                                return true;
+                            }
+                            if let Some(sum) = callee_sum {
+                                match sum.param_write_end.get(idx).copied().flatten() {
+                                    Some(0) => return true,
+                                    Some(w_end) => {
+                                        return alias_with_module_and_param_safe(
+                                            func, module, escapes, param_safe, load_ptr, load_size,
+                                            av, w_end,
+                                        ) == AliasResult::NoAlias;
+                                    }
+                                    None => {}
+                                }
+                            }
+                            alias_with_module_and_param_safe(
+                                func, module, escapes, param_safe, load_ptr, load_size, av, 0,
+                            ) == AliasResult::NoAlias
+                        });
+                        if call_avoids_ptr {
+                            continue;
+                        }
+                    }
                     if let Some(sum) = callee_sum {
                         if sum.readonly {
                             continue;
@@ -2303,10 +2351,11 @@ fn load_is_loop_memory_invariant(
                             let ops = func.inst_raw_operands(&other);
                             let arg0_idx = if other.op == Opcode::Invoke { 2 } else { 0 };
                             if let Some(&w) = ops.get(arg0_idx)
-                                && alias_with_module(
+                                && alias_with_module_and_param_safe(
                                     func,
                                     module,
                                     escapes,
+                                    param_safe,
                                     load_ptr,
                                     load_size,
                                     ValueId::new(w),
@@ -2338,8 +2387,9 @@ fn load_is_loop_memory_invariant(
                     let dst = ValueId::new(ops[0]);
                     let len = const_int_of(func, ValueId::new(ops[2]))
                         .map_or(0, |(c, _)| u64::try_from(c).unwrap_or(0));
-                    if alias_with_module(func, module, escapes, load_ptr, load_size, dst, len)
-                        != AliasResult::NoAlias
+                    if alias_with_module_and_param_safe(
+                        func, module, escapes, param_safe, load_ptr, load_size, dst, len,
+                    ) != AliasResult::NoAlias
                     {
                         return false;
                     }
@@ -4096,5 +4146,160 @@ mod tests {
             body_loads, 1,
             "Load(p) must NOT be hoisted into preheader when non-dominating branch calls maybe_free(p)"
         );
+    }
+
+    #[test]
+    fn licm_noalias_param_hoists_past_disjoint_call_and_blocks_if_escaped() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: unescaped NO_ALIAS param load hoists past call taking disjoint pointer.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sink_fn = mb.declare_extern(
+                "mut_other",
+                wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+            let fid = mb.declare_function(
+                "hoist_noalias_disjoint_call",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (ph, hdr);
+            {
+                let mut fb = mb.build_function(fid);
+                let p_ro = fb.param(0);
+                let p_other = fb.param(1);
+                let n = fb.param(2);
+                fb.add_value_flags(p_ro, ValueFlags::NO_ALIAS);
+                ph = fb.create_block();
+                hdr = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let v = fb.load(p_ro, TypeId::I64, 8);
+                fb.call(sink_fn, &[p_other], TypeId::VOID, None, None);
+                let next_acc = fb.add(acc, v);
+                let next_i = fb.add(i, one);
+                let more = fb.icmp(ICmpPred::Ult, next_i, n);
+                fb.add_phi_incoming(i_phi, hdr, next_i);
+                fb.add_phi_incoming(acc_phi, hdr, next_acc);
+                fb.branch(more, hdr, exit);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[next_acc]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut analyses = FunctionAnalysisCache::new();
+            LicmPass
+                .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(ph)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "unescaped NO_ALIAS param load should hoist into preheader past disjoint call"
+            );
+            assert_eq!(
+                f.block_insts(hdr)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0
+            );
+        }
+
+        // Negative: NO_ALIAS param stored into `p_other` escapes -> call may mutate `*p_ro`,
+        // so LICM must NOT hoist the load out of the loop!
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let mut_indirect = mb.declare_function(
+                "mut_via_stored_ptr",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(mut_indirect);
+                let pp = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p = fb.load(pp, TypeId::PTR, 8);
+                let cur = fb.load(p, TypeId::I64, 8);
+                let one = fb.const_int(TypeId::I64, 1);
+                let next = fb.add(cur, one);
+                fb.store(p, next, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let fid = mb.declare_function(
+                "no_hoist_escaped_noalias",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let hdr;
+            {
+                let mut fb = mb.build_function(fid);
+                let p_ro = fb.param(0);
+                let p_other = fb.param(1);
+                let n = fb.param(2);
+                fb.add_value_flags(p_ro, ValueFlags::NO_ALIAS);
+                let ph = fb.create_block();
+                hdr = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                fb.store(p_other, p_ro, 8);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let v = fb.load(p_ro, TypeId::I64, 8);
+                fb.call(mut_indirect, &[p_other], TypeId::VOID, None, None);
+                let next_acc = fb.add(acc, v);
+                let next_i = fb.add(i, one);
+                let more = fb.icmp(ICmpPred::Ult, next_i, n);
+                fb.add_phi_incoming(i_phi, hdr, next_i);
+                fb.add_phi_incoming(acc_phi, hdr, next_acc);
+                fb.branch(more, hdr, exit);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[next_acc]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut mod_cache = crate::pipeline::AnalysisCache::new();
+            let eff = mod_cache.effects_arc(&m);
+            let m_ro = m.clone();
+            let mut fc = FunctionAnalysisCache::new();
+            fc.set_module_effects(Some(eff));
+            LicmPass
+                .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(hdr)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "escaped/stored NO_ALIAS param load must NOT hoist past mutating call"
+            );
+        }
     }
 }

@@ -36,6 +36,8 @@ pub enum Role {
     RustdocWrapper,
     /// Row 5: `--whizzler-build-script <real> <root> [args…]`.
     BuildScriptShim,
+    /// Symlinked build-script shim (`argv[0]` paired with `<argv[0]>.wz-shim`).
+    BuildScriptSymlink,
     /// Row 5: `__record-replay <job>`.
     CastRecorder,
     /// Row 5: `__stage-base <prev> <prepared>`.
@@ -60,6 +62,14 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     }
     if leaf_is(&argv0_leaf, IDENTITY_PROBE_ALIAS) && marker(names::ROLE_CC) {
         return Role::CompilerIdentity;
+    }
+    if cfg!(unix)
+        && !argv0_leaf.is_empty()
+        && !leaf_is(&argv0_leaf, "whizzler")
+        && let Some(argv0) = argv.first()
+        && whizzler_depot::read_build_script_shim(Path::new(argv0)).is_some()
+    {
+        return Role::BuildScriptSymlink;
     }
     let first = argv.get(1).map(OsString::as_os_str);
     let internal_mode = first.and_then(internal_mode_of);
@@ -296,5 +306,22 @@ mod tests {
         assert_eq!(classify_role(&argv(&["w", "rustc"]), &empty), Role::UserCommand);
         assert_eq!(classify_role(&argv(&["w"]), &empty), Role::UserCommand);
         assert_eq!(classify_role(&[], &empty), Role::UserCommand);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routing_build_script_symlink_shim_detects_sidecar_only_off_whizzler_leaf() {
+        let dir = crate::chores::burrow::scratch_den("routing-bs-symlink");
+        let payload = b"whizzler-build-script-shim 1\n/tmp/real\n/tmp/depot\n";
+        let shim = dir.join("build-script-build");
+        let wz = dir.join("whizzler");
+        crate::chores::burrow::plant_files(
+            &dir,
+            &[("build-script-build.wz-shim", payload), ("whizzler.wz-shim", payload)],
+        );
+        let none = with_env(&[]);
+        assert_eq!(classify_role(&[shim.into_os_string()], &none), Role::BuildScriptSymlink);
+        assert_eq!(classify_role(&[wz.into_os_string(), OsString::from("build")], &none), Role::UserCommand);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -202,7 +202,7 @@ impl Lower<'_> {
     ) -> Option<(ValueId, RegExtend, bool)> {
         let off_bits = int_bits(self.ty(off_v)).unwrap_or(64);
         if off_bits == 32 {
-            if self.fused[off_v.index()] {
+            if self.is_fused(off_v) {
                 return None;
             }
             if !same_block && matches!(self.vals[off_v.index()], super::ValState::Unset) {
@@ -214,8 +214,12 @@ impl Lower<'_> {
             return None;
         }
         let can_use_inner = |inner: ValueId| -> bool {
-            !self.fused[inner.index()]
-                && (same_block || matches!(self.vals[inner.index()], super::ValState::Regs(_)))
+            !self.is_fused(inner)
+                && (same_block
+                    || matches!(
+                        self.vals[inner.index()],
+                        super::ValState::Reg1(_) | super::ValState::Regs(_)
+                    ))
         };
         let log2 = access_bytes.trailing_zeros();
         if let Some(odef) = self.def_inst(off_v) {
@@ -244,7 +248,7 @@ impl Lower<'_> {
                     let sh_v = ValueId::new(oops[1]);
                     if self.const_int(sh_v) == Some(u128::from(log2)) {
                         let (inner, ext) = unwrap_ext32(idx_v);
-                        if (in_ptr_bb && !self.fused[inner.index()]
+                        if (in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner)
@@ -265,7 +269,7 @@ impl Lower<'_> {
                     };
                     if let Some(idx_v) = cand {
                         let (inner, ext) = unwrap_ext32(idx_v);
-                        if (in_ptr_bb && !self.fused[inner.index()]
+                        if (in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner)
@@ -277,7 +281,7 @@ impl Lower<'_> {
                 Opcode::ZExt | Opcode::SExt => {
                     let inner = ValueId::new(oops[0]);
                     if int_bits(self.ty(inner)) == Some(32)
-                        && ((in_ptr_bb && !self.fused[inner.index()]
+                        && ((in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner))
@@ -293,7 +297,7 @@ impl Lower<'_> {
                 _ => {}
             }
         }
-        if self.fused[off_v.index()] {
+        if self.is_fused(off_v) {
             return None;
         }
         if !same_block && matches!(self.vals[off_v.index()], super::ValState::Unset) {
@@ -327,7 +331,7 @@ impl Lower<'_> {
             }
         }
         let same_block = self.in_block(ptr, bb);
-        if !same_block && !self.reg_off_mem_only[ptr.index()] {
+        if !same_block && !self.is_reg_off_mem_only(ptr) {
             return Ok(None);
         }
         let Some(def) = self.def_inst(ptr) else {
@@ -344,7 +348,7 @@ impl Lower<'_> {
             if self.const_offset(b_v).is_some() {
                 return Ok(None);
             }
-            if self.fused[a_v.index()] {
+            if self.is_fused(a_v) {
                 return Ok(None);
             }
             if !same_block && matches!(self.vals[a_v.index()], super::ValState::Unset) {
@@ -369,7 +373,7 @@ impl Lower<'_> {
         }
         // Prefer whichever side is a scaled/extended index.
         let try_pair = |base_v: ValueId, off_v: ValueId| -> Option<(ValueId, ValueId, RegExtend, bool)> {
-            if self.fused[base_v.index()] {
+            if self.is_fused(base_v) {
                 return None;
             }
             if !same_block && matches!(self.vals[base_v.index()], super::ValState::Unset) {
@@ -574,6 +578,9 @@ impl Lower<'_> {
         volatile: bool,
     ) -> Result<(), CodegenError> {
         let opt_speed = matches!(
+            self.opt_level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && matches!(
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
         );
@@ -647,11 +654,12 @@ impl Lower<'_> {
         let l = self.reg(len)?;
         let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
-        if !overlap && !volatile && opt_speed && !is_cold {
+        if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
+            let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
-            o.raw(use_fixed(d, px(0)));
-            o.raw(use_fixed(s, px(1)));
-            o.raw(use_fixed(l, px(2)));
+            for (v, p) in args {
+                o.raw(use_fixed(v, p));
+            }
             o.clobbers = Some(self.call_clobber_set());
             self.emit(MKind::InlineCopyDyn { sym }, o);
             return Ok(());

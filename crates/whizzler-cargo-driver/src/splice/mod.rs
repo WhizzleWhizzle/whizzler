@@ -271,7 +271,10 @@ impl InputsNow {
     }
 }
 
-fn survey_objects(line: &LinkLine) -> Option<(Vec<(String, String)>, std::collections::BTreeMap<String, PathBuf>)> {
+type SurveyedObjects = (Vec<(String, String)>, std::collections::BTreeMap<String, PathBuf>);
+type LiveDelta = (PathBuf, PathBuf, Vec<String>);
+
+fn survey_objects(line: &LinkLine) -> Option<SurveyedObjects> {
     let mut objects = Vec::with_capacity(line.objects.len());
     let mut object_paths = std::collections::BTreeMap::new();
     for obj in &line.objects {
@@ -291,7 +294,7 @@ fn survey_objects(line: &LinkLine) -> Option<(Vec<(String, String)>, std::collec
     Some((objects, object_paths))
 }
 
-fn survey_rlibs_and_deltas(line: &LinkLine) -> (Vec<LinkedRlib>, Vec<(PathBuf, PathBuf, Vec<String>)>) {
+fn survey_rlibs_and_deltas(line: &LinkLine) -> (Vec<LinkedRlib>, Vec<LiveDelta>) {
     let mut rlibs: Vec<LinkedRlib> =
         line.rlibs.iter().map(|r| LinkedRlib { path: image::absolute(r), stamp: image::rlib_identity(r) }).collect();
     rlibs.sort_by(|a, b| a.path.cmp(&b.path));

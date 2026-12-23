@@ -41,7 +41,7 @@ impl ModulePass for SwitchLutPass {
         &self,
         module: &mut Module,
         cfg: &OptPipelineConfig,
-        _analyses: &mut AnalysisCache,
+        analyses: &mut AnalysisCache,
         _wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
         if matches!(cfg.level, OptLevel::None | OptLevel::Less) {
@@ -53,7 +53,7 @@ impl ModulePass for SwitchLutPass {
         let mut rodata_dedup: Option<FxHashMap<[u8; 32], Vec<DataId>>> = None;
 
         let mut any_changed = false;
-        let mut emitted_rodata = false;
+        let mut rodata_modified_fids: Vec<wz_ir::FuncId> = Vec::new();
         let num_funcs = module.functions.len();
 
         for fi in 0..num_funcs {
@@ -61,6 +61,8 @@ impl ModulePass for SwitchLutPass {
                 continue;
             }
             let mut visited_entries: FxHashSet<BlockId> = FxHashSet::default();
+            let mut func_changed = false;
+            let mut func_emitted_rodata = false;
             loop {
                 let candidate = {
                     let func = &module.functions[fi];
@@ -80,7 +82,7 @@ impl ModulePass for SwitchLutPass {
                 let table_ids = match &lowering {
                     LoweringPlan::Bitset { .. } => Vec::new(),
                     LoweringPlan::Rodata { tables, .. } => {
-                        emitted_rodata = true;
+                        func_emitted_rodata = true;
                         let dedup = rodata_dedup.get_or_insert_with(|| {
                             let mut map: FxHashMap<[u8; 32], Vec<DataId>> = FxHashMap::default();
                             for obj in &module.data_objects {
@@ -103,19 +105,31 @@ impl ModulePass for SwitchLutPass {
 
                 let func = &mut module.functions[fi];
                 apply_lowering(func, &cand, &lowering, &table_ids);
+                func_changed = true;
                 any_changed = true;
+            }
+            if func_changed {
+                let fid = module.functions[fi].id;
+                analyses.func_cache(fid).invalidate(
+                    PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS),
+                );
+                if func_emitted_rodata {
+                    rodata_modified_fids.push(fid);
+                }
             }
         }
 
         if any_changed {
             // Switch/equality-chain LUT lowering never adds, removes, or redirects calls.
-            // Pure bitset lowering also preserves memory/effect summaries; `.rodata` LUTs
-            // introduce a non-local `Load`, which changes `readnone` in `compute_module_effects`.
-            if emitted_rodata {
-                Ok(PreservedAnalyses::CALL_GRAPH)
-            } else {
-                Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS))
+            // Pure bitset lowering preserves all effect bits; `.rodata` LUTs add immutable
+            // loads (still `readonly`), so updating `readnone` in place preserves `EFFECTS`
+            // without forcing a full module effects recomputation.
+            if !rodata_modified_fids.is_empty() {
+                analyses.mark_rodata_read_non_readnone(&rodata_modified_fids);
             }
+            Ok(PreservedAnalyses::CALL_GRAPH
+                .union(PreservedAnalyses::EFFECTS)
+                .union(PreservedAnalyses::FUNC_CACHES_MANAGED))
         } else {
             Ok(PreservedAnalyses::ALL)
         }

@@ -220,6 +220,7 @@ pub(crate) fn resolve(
     info: &EnvInfo,
     a: &Analysis,
     al: &Allocator<'_>,
+    fast_o0: bool,
     out: &mut AllocOutput,
 ) -> Result<(), RegallocError> {
     let nv = a.vregs.len();
@@ -592,7 +593,11 @@ pub(crate) fn resolve(
             end: s.hi.max(s.lo.min(s.hi) + 1),
         })
         .collect();
-    let (offs, frame, max_align) = spill_pack::pack(&items, env.stack_align);
+    let (offs, frame, max_align) = if fast_o0 {
+        spill_pack::pack_bump(&items, env.stack_align)
+    } else {
+        spill_pack::pack(&items, env.stack_align)
+    };
     out.spill_slots.slots = rs
         .slots
         .iter()

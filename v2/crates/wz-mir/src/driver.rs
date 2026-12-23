@@ -19,17 +19,18 @@
 //! type except `rlib` while that emitter is active.
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_codegen_ssa::back::link::{ensure_removed, link_binary};
 use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
+use rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
 use rustc_codegen_ssa::back::write::{
     CodegenContext, EmitObj, FatLtoInput, ModuleConfig, OngoingCodegen, SharedEmitter,
     TargetMachineFactoryConfig, TargetMachineFactoryFn, ThinLtoInput,
@@ -90,8 +91,8 @@ use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
     LtoInputModule, WzThinData, compute_cross_partition_refs, gc_dead_module_items,
     import_thin_functions, internalize_partition_module, internalize_thin_module_with_keep,
-    is_object_member_name, merge_lto_modules, parse_ar_members, partition_modules_balanced,
-    select_reachable_modules,
+    is_object_member_name, merge_lto_modules, module_inst_weight, parse_ar_members,
+    partition_modules_balanced_disambiguated, select_reachable_modules,
 };
 use crate::pre_lto::{
     ModuleSymbolSummary, WzModuleBuffer, WzModuleMeta, decode_wzlt_bundle_full,
@@ -207,6 +208,31 @@ pub trait ModuleOptimizer: Send + Sync {
         threads: usize,
     ) -> Result<(), String> {
         self.optimize_with_cache_and_threads(module, opt_level, cache, threads)
+    }
+
+    /// Runs the early (pre-GC) half of the post-LTO optimization pipeline (through
+    /// `ConstSpecialize` and the final `InlinePass` round) so LTO callers can prune
+    /// `AvailableExternally` imports and dead internalized functions before the late passes.
+    fn optimize_post_lto_early_with_threads(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+    ) -> Result<(), String> {
+        self.optimize_post_lto_with_threads(module, opt_level, cache, threads)
+    }
+
+    /// Runs the late (post-GC) half of the post-LTO optimization pipeline (`HeapOpt`
+    /// through `SinkColdDefs`).
+    fn optimize_post_lto_late_with_threads(
+        &self,
+        _module: &mut IrModule,
+        _opt_level: OptLevel,
+        _cache: Option<&ContentCache>,
+        _threads: usize,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     /// Whether [`Self::optimize`] keeps every `InstId`/`ValueId` of the input valid.
@@ -392,6 +418,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         }
         let mut pipe = wz_opt::OptPipeline::for_level(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -419,6 +446,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe =
             wz_opt::OptPipeline::for_pre_lto(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -437,6 +465,45 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe =
             wz_opt::OptPipeline::for_post_lto(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
+        pipe.run_module(module, cache)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn optimize_post_lto_early_with_threads(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+    ) -> Result<(), String> {
+        if opt_level == OptLevel::None {
+            return Ok(());
+        }
+        let mut pipe =
+            wz_opt::OptPipeline::for_post_lto_early(opt_level, module.target).with_threads(threads);
+        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
+        pipe.run_module(module, cache)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn optimize_post_lto_late_with_threads(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+    ) -> Result<(), String> {
+        if opt_level == OptLevel::None {
+            return Ok(());
+        }
+        let mut pipe =
+            wz_opt::OptPipeline::for_post_lto_late(opt_level, module.target).with_threads(threads);
+        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -905,7 +972,7 @@ fn build_object_module_with_meta(
     code: Option<MachineCodeGen<'_>>,
     wz_meta: Option<&WzLinkMeta<'_>>,
 ) -> Result<ObjectModule, String> {
-    let used_set: HashSet<&str> = wz_meta
+    let used_set: FxHashSet<&str> = wz_meta
         .map(|m| m.used_symbols.iter().map(String::as_str).collect())
         .unwrap_or_default();
     let mut obj = ObjectModule::new(*target);
@@ -1356,7 +1423,7 @@ fn build_object_module_with_meta(
     //    IDs must be `>= first_free_sym` and unique; linker names must not collide
     //    with any IR symbol or another extra symbol.
     if let Some(mut mc) = machine {
-        let mut seen_extra_ids: HashSet<ObjSymbolId> = HashSet::new();
+        let mut seen_extra_ids: FxHashSet<ObjSymbolId> = FxHashSet::default();
         for decl in &mc.extra_externs {
             if decl.id.0 < first_free_sym {
                 return Err(format!(
@@ -1731,32 +1798,64 @@ fn build_line_entries_for_func(
     if inst_offsets.is_empty() {
         return Vec::new();
     }
-    let slice = inst_loc_index.entries_for(func);
-    if slice.is_empty() {
-        return Vec::new();
-    }
-    let mut line_entries = Vec::new();
-    for &(ir_raw, code_offset) in inst_offsets {
-        if code_offset > code_len {
-            continue;
+    let mut line_entries = Vec::with_capacity(inst_offsets.len());
+    let offsets_sorted = inst_offsets.windows(2).all(|w| w[0].1 <= w[1].1);
+    if let Some(entries) = dbg.inst_locs_for(func) {
+        let mut last_loc_id: Option<crate::repr::WzDebugLoc> = None;
+        for &(ir_raw, code_offset) in inst_offsets {
+            if code_offset > code_len {
+                continue;
+            }
+            let Some(&loc_id) = entries.get(ir_raw as usize) else {
+                continue;
+            };
+            if loc_id.0 == 0 {
+                continue;
+            }
+            if offsets_sorted && last_loc_id == Some(loc_id) {
+                continue;
+            }
+            if let Some(loc) = dbg.loc(loc_id) {
+                let file_id = file_id_map.get(&loc.file_id).copied().unwrap_or(0);
+                line_entries.push(LineEntry {
+                    code_offset,
+                    file_id,
+                    line: loc.line.max(1),
+                    column: loc.col,
+                    is_stmt: true,
+                });
+                last_loc_id = Some(loc_id);
+            }
         }
-        if let Some(wz_loc) = ModuleInstLocIndex::lookup_loc(slice, ir_raw)
-            && let Some(loc) = dbg.loc(wz_loc)
-        {
-            let file_id = file_id_map.get(&loc.file_id).copied().unwrap_or(0);
-            line_entries.push(LineEntry {
-                code_offset,
-                file_id,
-                line: loc.line.max(1),
-                column: loc.col,
-                is_stmt: true,
-            });
+    } else {
+        let slice = inst_loc_index.entries_for(func);
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        let mut last_loc_id: Option<crate::repr::WzDebugLoc> = None;
+        for &(ir_raw, code_offset) in inst_offsets {
+            if code_offset > code_len {
+                continue;
+            }
+            if let Some(wz_loc) = ModuleInstLocIndex::lookup_loc(slice, ir_raw) {
+                if offsets_sorted && last_loc_id == Some(wz_loc) {
+                    continue;
+                }
+                if let Some(loc) = dbg.loc(wz_loc) {
+                    let file_id = file_id_map.get(&loc.file_id).copied().unwrap_or(0);
+                    line_entries.push(LineEntry {
+                        code_offset,
+                        file_id,
+                        line: loc.line.max(1),
+                        column: loc.col,
+                        is_stmt: true,
+                    });
+                    last_loc_id = Some(wz_loc);
+                }
+            }
         }
     }
-    if !line_entries
-        .windows(2)
-        .all(|w| w[0].code_offset <= w[1].code_offset)
-    {
+    if !offsets_sorted && !line_entries.is_sorted_by_key(|e| e.code_offset) {
         line_entries.sort_by_key(|e| e.code_offset);
     }
     let mut write = 0usize;
@@ -1835,6 +1934,7 @@ impl Arm64Emitter {
         opts: &EmitOptions,
         threads: usize,
         wzir: Option<&[u8]>,
+        mono_info: Option<&MonoEmitInfo>,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -1873,6 +1973,27 @@ impl Arm64Emitter {
 
         let module = demote_available_externally(module);
         let module: &IrModule = &module;
+        let mono_cache_handle = if mono_info.is_some()
+            && is_mono_cache_enabled()
+            && (target.arch != Arch::AArch64 || opts.opt_level != OptLevel::None)
+        {
+            active_content_cache()
+        } else {
+            None
+        };
+        let mono_hook = mono_info
+            .zip(mono_cache_handle.as_deref())
+            .map(|(info, cache)| WzMonoBodyHook {
+                cache,
+                info,
+                target: *target,
+                opt_level: opts.opt_level,
+                min_insts: mono_cache_min_insts(opts.opt_level),
+                local_hits: AtomicU64::new(0),
+                local_misses: AtomicU64::new(0),
+                local_stores: AtomicU64::new(0),
+                local_skips: AtomicU64::new(0),
+            });
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
         let gen_code = |map: &ObjectSymbolMap| -> Result<MachineModuleCode, String> {
@@ -1892,8 +2013,17 @@ impl Arm64Emitter {
                 patchable_min_prefix: if opts.opt_level == OptLevel::None { 4 } else { 0 },
                 outline_size_opt: matches!(opts.opt_level, OptLevel::Size | OptLevel::MinSize),
             };
-            let compiled = wz_arm64::compile_module_with_threads(module, &ctx, threads)
-                .map_err(|e| e.to_string())?;
+            let hook_ref = mono_hook
+                .as_ref()
+                .map(|h| h as &dyn wz_arm64::MonoBodyHook);
+            let compiled = wz_arm64::compile_module_with_opt_mono_cache_and_threads(
+                module,
+                &ctx,
+                opts.opt_level,
+                hook_ref,
+                threads,
+            )
+            .map_err(|e| e.to_string())?;
             let mut functions: Vec<Option<MachineFunctionCode>> =
                 vec![None; module.func_index.len()];
             for cf in compiled.functions {
@@ -2004,6 +2134,23 @@ impl Arm64Emitter {
                 o_ms
             );
         }
+        if let Some(ref hook) = mono_hook
+            && mono_stats_logging_enabled()
+        {
+            let h = hook.local_hits.load(AtomicOrdering::Relaxed);
+            let m = hook.local_misses.load(AtomicOrdering::Relaxed);
+            let st = hook.local_stores.load(AtomicOrdering::Relaxed);
+            let sk = hook.local_skips.load(AtomicOrdering::Relaxed);
+            let total = h + m;
+            let rate = if total > 0 {
+                (h as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "  mono_cache: hits={h} misses={m} stores={st} skips={sk} ({rate:.1}% hit rate)"
+            );
+        }
         out
     }
 }
@@ -2027,7 +2174,17 @@ impl CodegenEmitter for Arm64Emitter {
         target: &TargetSpec,
         opts: &EmitOptions,
     ) -> Result<Vec<u8>, String> {
-        self.emit_with_debug(module, &FxHashSet::default(), None, None, target, opts, 1, None)
+        self.emit_with_debug(
+            module,
+            &FxHashSet::default(),
+            None,
+            None,
+            target,
+            opts,
+            1,
+            None,
+            None,
+        )
     }
 
     fn emit_wz_object(
@@ -2036,7 +2193,7 @@ impl CodegenEmitter for Arm64Emitter {
         target: &TargetSpec,
         opts: &EmitOptions,
     ) -> Result<Vec<u8>, String> {
-        self.emit_wz_object_with_wzir_and_threads(module, target, opts, None, 1)
+        self.emit_wz_object_with_mono_and_threads(module, target, opts, None, None, 1)
     }
 
     fn emit_wz_object_with_wzir_and_threads(
@@ -2045,6 +2202,18 @@ impl CodegenEmitter for Arm64Emitter {
         target: &TargetSpec,
         opts: &EmitOptions,
         wzir: Option<&[u8]>,
+        threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_and_threads(module, target, opts, wzir, None, threads)
+    }
+
+    fn emit_wz_object_with_mono_and_threads(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
         threads: usize,
     ) -> Result<Vec<u8>, String> {
         let meta = WzLinkMeta::from_module(module);
@@ -2057,6 +2226,7 @@ impl CodegenEmitter for Arm64Emitter {
             opts,
             threads.max(1),
             wzir,
+            mono,
         )
     }
 }
@@ -2177,11 +2347,32 @@ map_reloc_kinds!(
     },
 );
 
+/// Minimum IR instruction count for `mono_cache` canonicalization/store at `-O0`
+/// unless `WHIZZLER_ENABLE_MONO_CACHE=1` is explicitly set. Skipping tiny `-O0`
+/// getters/drop-glue avoids `CfgInfo` + canonicalize + BLAKE3 + cache-lock overhead
+/// while still caching large duplicated generics.
+const MONO_CACHE_O0_MIN_INSTS: usize = 24;
+
+fn mono_cache_min_insts(opt_level: OptLevel) -> usize {
+    if opt_level != OptLevel::None {
+        return 0;
+    }
+    if std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
+        .ok()
+        .as_deref()
+        .is_some_and(wz_runtime::keyword_flag_is_on)
+    {
+        return 0;
+    }
+    MONO_CACHE_O0_MIN_INSTS
+}
+
 struct WzMonoBodyHook<'a> {
     cache: &'a ContentCache,
     info: &'a MonoEmitInfo,
     target: TargetSpec,
     opt_level: OptLevel,
+    min_insts: usize,
     local_hits: AtomicU64,
     local_misses: AtomicU64,
     local_stores: AtomicU64,
@@ -2194,6 +2385,9 @@ impl<'a> WzMonoBodyHook<'a> {
         sym_ctx: &wz_x86_64::MonoSymContext<'_>,
         func: &wz_ir::Function,
     ) -> Option<mono_cache::CanonicalFunction> {
+        if func.insts.len() < self.min_insts {
+            return None;
+        }
         let debug_mode = if sym_ctx.emit_debug {
             DebugInfoMode::LineTablesOnly
         } else {
@@ -2773,16 +2967,16 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
         sym_ctx: &wz_x86_64::MonoSymContext<'_>,
         func: &wz_ir::Function,
         alloc_sym: &mut dyn FnMut() -> wz_x86_64::SymRef,
-    ) -> Option<(wz_x86_64::CompiledFunction, Vec<wz_x86_64::CompiledFunclet>)> {
+    ) -> wz_x86_64::MonoLookup<(wz_x86_64::CompiledFunction, Vec<wz_x86_64::CompiledFunclet>)> {
         let Some(canon) = self.canonicalize(sym_ctx, func) else {
             self.local_skips.fetch_add(1, AtomicOrdering::Relaxed);
             GLOBAL_MONO_STATS.skips.fetch_add(1, AtomicOrdering::Relaxed);
-            return None;
+            return wz_x86_64::MonoLookup::Miss(None);
         };
         let Some(body) = mono_cache::lookup_mono_body(self.cache, &canon.cache_key) else {
             self.local_misses.fetch_add(1, AtomicOrdering::Relaxed);
             GLOBAL_MONO_STATS.misses.fetch_add(1, AtomicOrdering::Relaxed);
-            return None;
+            return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
         };
 
         let mut funclet_syms = Vec::with_capacity(body.funclets.len());
@@ -2795,7 +2989,9 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
 
         let mut relocs = Vec::with_capacity(body.relocs.len());
         for r in &body.relocs {
-            let symbol = resolve(&r.target)?;
+            let Some(symbol) = resolve(&r.target) else {
+                return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
+            };
             relocs.push(ObjRelocation {
                 offset: r.offset,
                 symbol,
@@ -2803,12 +2999,16 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
                 addend: r.addend,
             });
         }
-        let unwind = Self::rebuild_unwind(&body.unwind, &resolve)?;
+        let Some(unwind) = Self::rebuild_unwind(&body.unwind, &resolve) else {
+            return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
+        };
 
         let mut inst_offsets = Vec::with_capacity(body.inst_offsets.len());
         if sym_ctx.emit_debug {
             for &(canon_idx, byte_off) in &body.inst_offsets {
-                let raw_iid = *canon.canon_inst_ids.get(canon_idx as usize)?;
+                let Some(&raw_iid) = canon.canon_inst_ids.get(canon_idx as usize) else {
+                    return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
+                };
                 inst_offsets.push((raw_iid, byte_off));
             }
         }
@@ -2818,7 +3018,9 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
         for (idx, fl) in body.funclets.iter().enumerate() {
             let mut fl_relocs = Vec::with_capacity(fl.relocs.len());
             for r in &fl.relocs {
-                let symbol = resolve(&r.target)?;
+                let Some(symbol) = resolve(&r.target) else {
+                    return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
+                };
                 fl_relocs.push(ObjRelocation {
                     offset: r.offset,
                     symbol,
@@ -2826,7 +3028,9 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
                     addend: r.addend,
                 });
             }
-            let fl_unwind = Self::rebuild_unwind(&fl.unwind, &resolve)?;
+            let Some(fl_unwind) = Self::rebuild_unwind(&fl.unwind, &resolve) else {
+                return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
+            };
             let name = if fl.is_catch {
                 format!("?catch${idx}@0@{safe_fn_name}")
             } else {
@@ -2845,7 +3049,7 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
 
         self.local_hits.fetch_add(1, AtomicOrdering::Relaxed);
         GLOBAL_MONO_STATS.hits.fetch_add(1, AtomicOrdering::Relaxed);
-        Some((
+        wz_x86_64::MonoLookup::Hit((
             wz_x86_64::CompiledFunction {
                 func: func.id,
                 bytes: body.code_bytes,
@@ -2864,8 +3068,9 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
         func: &wz_ir::Function,
         compiled: &wz_x86_64::CompiledFunction,
         funclets: &[wz_x86_64::CompiledFunclet],
+        miss_token: Box<dyn std::any::Any>,
     ) {
-        let Some(canon) = self.canonicalize(sym_ctx, func) else {
+        let Ok(canon) = miss_token.downcast::<mono_cache::CanonicalFunction>() else {
             return;
         };
         let Some(&self_sym) = sym_ctx.func_syms.get(func.id.index()) else {
@@ -2987,6 +3192,215 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
     }
 }
 
+impl WzMonoBodyHook<'_> {
+    fn canonicalize_arm64(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> Option<mono_cache::CanonicalFunction> {
+        if func.insts.len() < self.min_insts {
+            return None;
+        }
+        let debug_mode = if sym_ctx.emit_debug {
+            DebugInfoMode::LineTablesOnly
+        } else {
+            DebugInfoMode::None
+        };
+        let ctx = MonoCacheContext {
+            compiler_fingerprint: &self.info.build_id,
+            target: self.target,
+            cpu_tune: &self.info.cpu_tune,
+            opt_level: self.opt_level,
+            reloc_model: &self.info.reloc_model,
+            unwind_model: &self.info.unwind_model,
+            debug_mode,
+            source_span_hash: None,
+            post_opt: true,
+            patchable_min_prefix: sym_ctx.patchable_min_prefix,
+            pic: sym_ctx.pic,
+            extern_data: sym_ctx.extern_data,
+            fn_align_override: None,
+        };
+        mono_cache::canonicalize_defined_function(sym_ctx.module, func, &ctx)
+    }
+
+    fn resolve_target_arm64(
+        target: &RelocTarget,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func_id: wz_ir::FuncId,
+        bindings: &[mono_cache::ConcreteSymbol],
+    ) -> Option<ObjSymbolId> {
+        match target {
+            RelocTarget::None | RelocTarget::ConstPool(_) | RelocTarget::Funclet(_) => None,
+            RelocTarget::SelfFunc | RelocTarget::SelfParent => {
+                sym_ctx.func_syms.get(func_id.index()).map(|s| ObjSymbolId(s.0))
+            }
+            RelocTarget::ExtRef(ord) => match bindings.get(*ord as usize)?.kind {
+                ConcreteSymbolKind::Func(fid) => {
+                    sym_ctx.func_syms.get(fid.index()).map(|s| ObjSymbolId(s.0))
+                }
+                ConcreteSymbolKind::Data(did) => {
+                    sym_ctx.data_syms.get(did.index()).map(|s| ObjSymbolId(s.0))
+                }
+            },
+            RelocTarget::RuntimeHelper(name) => sym_ctx
+                .helpers
+                .iter()
+                .find(|h| h.name == name.as_str())
+                .map(|h| ObjSymbolId(h.sym.0)),
+        }
+    }
+}
+
+impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
+    fn lookup(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> wz_arm64::MonoLookup<wz_arm64::CompiledFunction> {
+        let Some(canon) = self.canonicalize_arm64(sym_ctx, func) else {
+            self.local_skips.fetch_add(1, AtomicOrdering::Relaxed);
+            GLOBAL_MONO_STATS.skips.fetch_add(1, AtomicOrdering::Relaxed);
+            return wz_arm64::MonoLookup::Miss(None);
+        };
+        let Some(body) = mono_cache::lookup_mono_body(self.cache, &canon.cache_key) else {
+            self.local_misses.fetch_add(1, AtomicOrdering::Relaxed);
+            GLOBAL_MONO_STATS.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
+        };
+        if !body.funclets.is_empty() {
+            return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
+        }
+
+        let resolve =
+            |t: &RelocTarget| Self::resolve_target_arm64(t, sym_ctx, func.id, &canon.bindings);
+
+        let mut relocs = Vec::with_capacity(body.relocs.len());
+        for r in &body.relocs {
+            let Some(symbol) = resolve(&r.target) else {
+                return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
+            };
+            relocs.push(ObjRelocation {
+                offset: r.offset,
+                symbol,
+                kind: wire_to_reloc_kind(r.kind),
+                addend: r.addend,
+            });
+        }
+        let Some(unwind) = Self::rebuild_unwind(&body.unwind, &resolve) else {
+            return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
+        };
+
+        let mut inst_offsets = Vec::with_capacity(body.inst_offsets.len());
+        if sym_ctx.emit_debug {
+            for &(canon_idx, byte_off) in &body.inst_offsets {
+                let Some(&raw_iid) = canon.canon_inst_ids.get(canon_idx as usize) else {
+                    return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
+                };
+                inst_offsets.push((raw_iid, byte_off));
+            }
+        }
+
+        self.local_hits.fetch_add(1, AtomicOrdering::Relaxed);
+        GLOBAL_MONO_STATS.hits.fetch_add(1, AtomicOrdering::Relaxed);
+        wz_arm64::MonoLookup::Hit(wz_arm64::CompiledFunction {
+            func: func.id,
+            bytes: body.code_bytes,
+            relocs,
+            align: body.align,
+            unwind,
+            inst_offsets,
+        })
+    }
+
+    fn store(
+        &self,
+        sym_ctx: &wz_arm64::MonoSymContext<'_>,
+        func: &wz_ir::Function,
+        compiled: &wz_arm64::CompiledFunction,
+        miss_token: Box<dyn std::any::Any>,
+    ) {
+        let Ok(canon) = miss_token.downcast::<mono_cache::CanonicalFunction>() else {
+            return;
+        };
+        let Some(&self_sym) = sym_ctx.func_syms.get(func.id.index()) else {
+            return;
+        };
+
+        let empty_funclets: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut ext_sym_to_ord: FxHashMap<u32, u32> = FxHashMap::default();
+        for (ord, b) in canon.bindings.iter().enumerate() {
+            let sym_opt = match b.kind {
+                ConcreteSymbolKind::Func(fid) if fid == func.id => None,
+                ConcreteSymbolKind::Func(fid) => sym_ctx.func_syms.get(fid.index()),
+                ConcreteSymbolKind::Data(did) => sym_ctx.data_syms.get(did.index()),
+            };
+            if let Some(s) = sym_opt {
+                ext_sym_to_ord.entry(s.0).or_insert(ord as u32);
+            }
+        }
+        let mut helper_sym_to_name: FxHashMap<u32, &'static str> = FxHashMap::default();
+        for h in sym_ctx.helpers {
+            helper_sym_to_name.entry(h.sym.0).or_insert(h.name);
+        }
+
+        let classify_parent = |sym: ObjSymbolId| {
+            Self::classify_sym(
+                sym,
+                wz_x86_64::SymRef(self_sym.0),
+                false,
+                &empty_funclets,
+                &ext_sym_to_ord,
+                &helper_sym_to_name,
+            )
+        };
+
+        let mut relocs = Vec::with_capacity(compiled.relocs.len());
+        for r in &compiled.relocs {
+            let Some(target) = classify_parent(r.symbol) else {
+                return;
+            };
+            relocs.push(RelocTemplate {
+                offset: r.offset,
+                kind: reloc_kind_to_wire(r.kind),
+                target,
+                addend: r.addend,
+            });
+        }
+        let Some(unwind) = Self::extract_unwind(&compiled.unwind, &classify_parent) else {
+            return;
+        };
+
+        let mut inst_offsets = Vec::new();
+        if sym_ctx.emit_debug {
+            let mut raw_to_canon: FxHashMap<u32, u32> = FxHashMap::default();
+            for (cidx, &raw) in canon.canon_inst_ids.iter().enumerate() {
+                raw_to_canon.insert(raw, cidx as u32);
+            }
+            inst_offsets.reserve(compiled.inst_offsets.len());
+            for &(raw_iid, byte_off) in &compiled.inst_offsets {
+                let Some(&cidx) = raw_to_canon.get(&raw_iid) else {
+                    return;
+                };
+                inst_offsets.push((cidx, byte_off));
+            }
+        }
+
+        let body = CachedMachineBody {
+            code_bytes: compiled.bytes.clone(),
+            align: compiled.align,
+            relocs,
+            unwind,
+            funclets: Vec::new(),
+            inst_offsets,
+        };
+        if mono_cache::store_mono_body(self.cache, &canon.cache_key, &body).is_ok() {
+            self.local_stores.fetch_add(1, AtomicOrdering::Relaxed);
+            GLOBAL_MONO_STATS.stores.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
 impl X86_64Emitter {
     /// Whether `target` is supported (`x86_64` Windows MSVC, Linux ELF64, or Intel macOS Mach-O).
     pub fn supports(target: &TargetSpec) -> bool {
@@ -3061,6 +3475,7 @@ impl X86_64Emitter {
                 info,
                 target: *target,
                 opt_level: opts.opt_level,
+                min_insts: mono_cache_min_insts(opts.opt_level),
                 local_hits: AtomicU64::new(0),
                 local_misses: AtomicU64::new(0),
                 local_stores: AtomicU64::new(0),
@@ -3471,9 +3886,94 @@ fn active_object_cache() -> Option<Arc<ContentCache>> {
         .and_then(|g| g.as_ref().map(Arc::clone))
 }
 
+/// Set by `whizzlerd-v2` on startup so resident workers batch disk `WFC6` snapshot
+/// publishes instead of rewriting the cumulative snapshot after every single small crate.
+static DAEMON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks whether this process is a long-lived `whizzlerd-v2` worker daemon.
+pub fn set_daemon_mode(on: bool) {
+    DAEMON_MODE.store(on, AtomicOrdering::Relaxed);
+}
+
 /// Publishes staged `WFC6_NS_MONO_BODY` entries to the configured directory/file store when
-/// new entries have been written since the last publish.
+/// new entries have been written since the last publish. Resident daemon workers keep entries
+/// hot in RAM and batch disk publishes (every 4096 new entries, or immediately if `latest` does
+/// not exist yet) to avoid O(K²) lock-contended snapshot rewrites on large multi-crate builds.
 pub fn publish_mono_cache() {
+    let Some(cache) = active_content_cache() else {
+        return;
+    };
+    let dirty = cache.dirty_puts();
+    if dirty == 0 {
+        return;
+    }
+    if DAEMON_MODE.load(AtomicOrdering::Relaxed)
+        && cache.is_dir_backed()
+        && cache.has_latest_pointer()
+        && dirty < 4096
+    {
+        return;
+    }
+    if cache.is_dir_backed() || cache.snapshot_path().is_some() {
+        let _ = cache.publish_namespace(WFC6_NS_MONO_BODY);
+    }
+}
+
+/// Callback invoked inside [`WzCodegenBackend::codegen_crate`] immediately after
+/// `rustc_codegen_ssa::base::codegen_crate` has encoded/emitted `.rmeta` and dispatched
+/// CGU compilation to background threads, while `TyCtxt` is still live.
+type PostCodegenTcxHook = Box<dyn for<'tcx> FnOnce(TyCtxt<'tcx>) + Send>;
+
+static POST_CODEGEN_TCX_HOOK: Mutex<Option<PostCodegenTcxHook>> = Mutex::new(None);
+
+/// RAII guard that unconditionally clears any unconsumed post-`codegen_crate` hook on
+/// entry and drop (covering analysis errors, early stops, metadata-only builds, and panics).
+pub struct PostCodegenHookGuard {
+    _private: (),
+}
+
+impl PostCodegenHookGuard {
+    /// Arms a guard for the current compile invocation, clearing any stale hook first.
+    pub fn new() -> Self {
+        clear_post_codegen_tcx_hook();
+        Self { _private: () }
+    }
+}
+
+impl Default for PostCodegenHookGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PostCodegenHookGuard {
+    fn drop(&mut self) {
+        clear_post_codegen_tcx_hook();
+    }
+}
+
+/// Registers a one-shot hook to run inside [`WzCodegenBackend::codegen_crate`] after
+/// `.rmeta` emission and CGU dispatch, while `TyCtxt` is still live.
+pub fn set_post_codegen_tcx_hook<F>(hook: F)
+where
+    F: for<'tcx> FnOnce(TyCtxt<'tcx>) + Send + 'static,
+{
+    *POST_CODEGEN_TCX_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+/// Clears any pending post-`codegen_crate` hook without running it.
+pub fn clear_post_codegen_tcx_hook() {
+    let _ = POST_CODEGEN_TCX_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
+/// Unconditionally flushes any dirty staged `WFC6_NS_MONO_BODY` entries to disk (called on
+/// `whizzlerd-v2` graceful shutdown).
+pub fn publish_mono_cache_force() {
     let Some(cache) = active_content_cache() else {
         return;
     };
@@ -4211,6 +4711,15 @@ fn hash_debug_unit_info(h: &mut blake3::Hasher, dbg: &DebugUnitInfo) {
         hash_u32(h, il.loc.0);
     }
 
+    let by_func = dbg.inst_locs_by_func();
+    hash_u64(h, by_func.len() as u64);
+    for entries in by_func {
+        hash_u64(h, entries.len() as u64);
+        for &loc in entries {
+            hash_u32(h, loc.0);
+        }
+    }
+
     hash_u64(h, dbg.vars.len() as u64);
     if !dbg.vars.is_empty() {
         for v in &dbg.vars {
@@ -4668,6 +5177,10 @@ impl WzTargetMachine {
             sess.lto(),
             rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat
         );
+        let is_proc_macro = sess
+            .opts
+            .crate_types
+            .contains(&rustc_structures::CrateType::ProcMacro);
         self.lto_mode = env.lto_mode;
         self.lazy_rlib =
             exec_emitter && is_pure_rlib && env.lazy_libs && ((opt_on && lto_active) || env.dev_lazy);
@@ -4676,6 +5189,7 @@ impl WzTargetMachine {
             && ((opt_on && lto_active) || env.dev_lazy || cross_crate_lto);
         self.defer_local_codegen = exec_emitter
             && !is_pure_rlib
+            && !is_proc_macro
             && should_link
             && !explicit_obj
             && !save_temps
@@ -4690,7 +5204,10 @@ impl WzTargetMachine {
         let object_options = ObjectOptions {
             fold_identical: opt_level.optimize_for_size(),
             fold_rodata: opt_level.is_optimized(),
-            cold_section_split: opt_level.is_optimized(),
+            cold_section_split: matches!(
+                opt_level,
+                OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
+            ),
             emit_per_symbol_comdats: true,
             debug_format: if self.emit_debug {
                 DebugFormat::Auto
@@ -4820,6 +5337,51 @@ impl WzTargetMachine {
         }
         Ok(())
     }
+
+    /// Runs the early half of post-LTO optimization (through final `InlinePass`).
+    pub fn optimize_module_post_lto_early_with_threads(
+        &self,
+        module: &mut WzModule,
+        opt_level: OptLevel,
+        threads: usize,
+    ) -> Result<(), String> {
+        let cache = if opt_level == OptLevel::None {
+            None
+        } else {
+            active_content_cache()
+        };
+        module.pre_lto_only = false;
+        self.optimizer.optimize_post_lto_early_with_threads(
+            &mut module.ir,
+            opt_level,
+            cache.as_deref(),
+            threads.max(1),
+        )?;
+        if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
+            module.debug.invalidate_ir_anchors();
+        }
+        Ok(())
+    }
+
+    /// Runs the late half of post-LTO optimization (`HeapOpt` through `SinkColdDefs`).
+    pub fn optimize_module_post_lto_late_with_threads(
+        &self,
+        module: &mut WzModule,
+        opt_level: OptLevel,
+        threads: usize,
+    ) -> Result<(), String> {
+        let cache = if opt_level == OptLevel::None {
+            None
+        } else {
+            active_content_cache()
+        };
+        self.optimizer.optimize_post_lto_late_with_threads(
+            &mut module.ir,
+            opt_level,
+            cache.as_deref(),
+            threads.max(1),
+        )
+    }
 }
 
 /// Top-level Clean-Room Whizzler v2 `rustc_codegen_ssa` backend.
@@ -4898,7 +5460,9 @@ impl CodegenBackend for WzCodegenBackend {
         let env = WzBackendEnv::from_process_env()
             .unwrap_or_else(|e| sess.dcx().fatal(format!("wz-mir: {e}")));
         let target = target_spec_from_rustc(&sess.target);
-        if target.arch != Arch::AArch64 || opt_level_from_rustc(sess.opts.optimize) != OptLevel::None
+        if is_mono_cache_enabled()
+            && (target.arch != Arch::AArch64
+                || opt_level_from_rustc(sess.opts.optimize) != OptLevel::None)
         {
             sync_content_cache_dir(env.cache_dir.as_deref());
         }
@@ -4939,7 +5503,11 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
-        Box::new(CachingMetadataLoader::global())
+        if DAEMON_MODE.load(AtomicOrdering::Relaxed) {
+            Box::new(CachingMetadataLoader::global())
+        } else {
+            Box::new(DefaultMetadataLoader)
+        }
     }
 
     fn provide(&self, providers: &mut Providers) {
@@ -4956,7 +5524,15 @@ impl CodegenBackend for WzCodegenBackend {
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
         BACKEND_START_US.with(|c| c.set(crate::timings::epoch_micros()));
-        Box::new(codegen_crate(self.clone(), tcx))
+        let ongoing = codegen_crate(self.clone(), tcx);
+        let hook = POST_CODEGEN_TCX_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f(tcx);
+        }
+        Box::new(ongoing)
     }
 
     fn join_codegen(
@@ -5053,7 +5629,12 @@ impl CodegenBackend for WzCodegenBackend {
                         crate_info.is_no_builtins.insert(cnum);
                     }
                 }
-            } else {
+            } else if (self.env.lto_mode.is_some() || self.env.dev_lazy)
+                && (self.env.dev_lazy
+                    || !crate_info
+                        .crate_types
+                        .contains(&rustc_structures::CrateType::ProcMacro))
+            {
                 let tm = self.make_target_machine(sess);
                 if let Err(e) = materialize_cross_crate_lto(
                     sess,
@@ -5225,15 +5806,24 @@ fn module_codegen(
     let cgu = tcx.codegen_unit(cgu_name);
     let cgu_items = cgu.items_in_deterministic_order(tcx);
 
-    let mut cx = WzCodegenCx::new(tcx, cgu_name.to_string());
-    if !backend.emitter.0.consumes_debug_vars()
+    let record_ir_dbg_anchors =
+        opt_level_from_rustc(tcx.sess.opts.optimize) == OptLevel::None
+            || backend.optimizer.0.preserves_inst_ids();
+    let target = target_spec_from_sess(tcx.sess);
+    let line_tables_only = !default_emitter_for(&target, Arc::clone(&backend.emitter.0))
+        .consumes_debug_vars()
         || !matches!(
             tcx.sess.opts.debuginfo,
             DebugInfo::Full | DebugInfo::Limited
-        )
-    {
-        cx.set_debug_line_tables_only(true);
-    }
+        );
+    let record_var_dbg = record_ir_dbg_anchors && !line_tables_only;
+    let mut cx = WzCodegenCx::new_with_dbg_mode(
+        tcx,
+        cgu_name.to_string(),
+        record_ir_dbg_anchors,
+        record_var_dbg,
+    );
+    cx.set_debug_line_tables_only(line_tables_only);
 
     for &(mono_item, data) in &cgu_items {
         predefine_mono_item(&mut cx, mono_item, data);
@@ -5431,7 +6021,8 @@ fn emit_module_artifacts(
         let eff_wzir = if let Some(b) = wzir_bytes {
             Some(b)
         } else if artifact_kind != ObjectArtifactKind::NativeOnly {
-            match encode_wzlt_bundle_full(module, true) {
+            let is_thin_summary = artifact_kind != ObjectArtifactKind::LazyStubWithWzir;
+            match encode_wzlt_bundle_full(module, is_thin_summary) {
                 Ok(b) => {
                     computed_wzir = Some(b);
                     computed_wzir.as_deref()
@@ -5444,8 +6035,16 @@ fn emit_module_artifacts(
 
         // Whole-object `WFC6` tier (in-RAM): kept separate from `<depot>/ed1/mono` so large
         // `.obj` files never evict or slow publication of compact `WFC6_NS_MONO_BODY` entries.
-        let build_id = compiler_build_id(tm.settings.rustc_version);
         let obj_cache = active_object_cache();
+        let need_mono = artifact_kind != ObjectArtifactKind::LazyStubWithWzir
+            && is_mono_cache_enabled()
+            && active_content_cache().is_some()
+            && (module.ir.target.arch != Arch::AArch64 || tm.opt_level != OptLevel::None);
+        let build_id = if obj_cache.is_some() || need_mono {
+            compiler_build_id(tm.settings.rustc_version)
+        } else {
+            None
+        };
         let cache_key = obj_cache.as_ref().and_then(|_| {
             build_id.map(|bid| {
                 object_cache_key_with_kind(
@@ -5464,19 +6063,23 @@ fn emit_module_artifacts(
             (Some(c), Some(k)) => c.get(WFC6_NS_OBJECT, k),
             _ => None,
         };
-        let mono_info = build_id.map(|bid| {
-            let unwind_model = if module.ir.target.os == Os::Windows {
-                "win64_seh"
-            } else {
-                "eh_frame"
-            };
-            MonoEmitInfo {
-                build_id: bid,
-                cpu_tune: tm.settings.target_cpu.clone(),
-                reloc_model: tm.settings.reloc_model.clone(),
-                unwind_model: unwind_model.to_owned(),
-            }
-        });
+        let mono_info = if need_mono {
+            build_id.map(|bid| {
+                let unwind_model = match module.ir.target.os {
+                    Os::Windows => "win64_seh",
+                    Os::MacOs => "macho_compact",
+                    _ => "eh_frame",
+                };
+                MonoEmitInfo {
+                    build_id: bid,
+                    cpu_tune: tm.settings.target_cpu.clone(),
+                    reloc_model: tm.settings.reloc_model.clone(),
+                    unwind_model: unwind_model.to_owned(),
+                }
+            })
+        } else {
+            None
+        };
 
         let write_res = if let Some(hit) = cached {
             fs::write(&path, hit.as_bytes())
@@ -5606,7 +6209,7 @@ fn scan_rlib_archive(
     let mut all_wzir_lazy = true;
     let mut raw_wzir_members: Vec<(String, Vec<u8>)> = Vec::new();
     let mut wzir_modules = Vec::new();
-    let mut native_members = Vec::new();
+    let mut native_slices: Vec<(String, &[u8])> = Vec::new();
     let mut native_undefs = Vec::new();
 
     for member in members {
@@ -5636,13 +6239,23 @@ fn scan_rlib_archive(
             {
                 native_undefs.extend(undefs);
             }
-            native_members.push((member.name, member.bytes.to_vec()));
+            native_slices.push((member.name, member.bytes));
         }
     }
 
     if !has_wzir {
         all_wzir_lazy = false;
     }
+    // Only heap-copy non-`.wzir` archive members when this `.rlib` will actually be
+    // rebuilt into a native-only archive (eager `.rlib` absorbed by cross-crate LTO).
+    let native_members = if has_wzir && !all_wzir_lazy && parse_wzir {
+        native_slices
+            .into_iter()
+            .map(|(n, b)| (n, b.to_vec()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if parse_wzir || all_wzir_lazy {
         for (member_name, wzir_bytes) in raw_wzir_members {
             let (ir, mut meta) = decode_wzlt_bundle_full(&wzir_bytes).map_err(|e| {
@@ -5846,7 +6459,20 @@ fn materialize_cross_crate_lto(
         local_objs.push((idx, bytes, wzir, is_lazy));
     }
 
-    // 2. Scan linked `.rlib` archives in parallel (when there are many crates).
+    // 2. Scan linked non-sysroot `.rlib` archives in parallel (prebuilt sysroot `.rlib`s
+    //    under `lib/rustlib/` never carry `.wzir`, and their runtime hook references are
+    //    already rooted by `add_standard_runtime_roots`).
+    let is_prebuilt_sysroot_rlib = |path: &std::path::Path| -> bool {
+        let mut saw_lib = false;
+        for comp in path.components() {
+            let s = comp.as_os_str().to_string_lossy();
+            if s.eq_ignore_ascii_case("rustlib") && saw_lib {
+                return true;
+            }
+            saw_lib = s.eq_ignore_ascii_case("lib");
+        }
+        false
+    };
     let rlib_jobs: Vec<(rustc_hir::def_id::CrateNum, String, PathBuf)> = crate_info
         .used_crates
         .iter()
@@ -5857,6 +6483,9 @@ fn materialize_cross_crate_lto(
                 .rlib
                 .as_ref()?
                 .clone();
+            if is_prebuilt_sysroot_rlib(&path) {
+                return None;
+            }
             let name = format!("c{}", cnum.as_u32());
             Some((cnum, name, path))
         })
@@ -5944,9 +6573,13 @@ fn materialize_cross_crate_lto(
 
     // Unconditionally preserve all crate-type exports (including `cdylib`/`dylib`/`staticlib`
     // re-exports of upstream `#[no_mangle]`/`#[export_name]` items) and LTO exports.
+    let n_lto_exp = crate_info.exported_symbols_for_lto.len();
     external_roots.extend(crate_info.exported_symbols_for_lto.iter().cloned());
+    let mut n_exports = 0usize;
+    let mut n_linked = 0usize;
     for &ct in &crate_info.crate_types {
         if let Some(exports) = crate_info.exported_symbols.get(&ct) {
+            n_exports += exports.len();
             for sym in exports {
                 external_roots.insert(sym.name.clone());
                 if let Some(ref ln) = sym.link_name {
@@ -5955,6 +6588,7 @@ fn materialize_cross_crate_lto(
             }
         }
         if let Some(linked) = crate_info.linked_symbols.get(&ct) {
+            n_linked += linked.len();
             for (name, _) in linked {
                 external_roots.insert(name.clone());
             }
@@ -5967,10 +6601,14 @@ fn materialize_cross_crate_lto(
             .iter()
             .all(|ct| *ct == rustc_structures::CrateType::Executable);
     let is_rust_mangled = |name: &str| {
-        name.starts_with("_RN")
-            || name.starts_with("_ZN")
-            || name.starts_with("__RN")
-            || name.starts_with("__ZN")
+        let s = name.strip_prefix('\x01').unwrap_or(name);
+        let s = s.strip_prefix("__").or_else(|| s.strip_prefix('_')).unwrap_or("");
+        s.starts_with("ZN")
+            || (s.starts_with('R')
+                && matches!(
+                    s.as_bytes().get(1),
+                    Some(b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' | b'B' | b'0'..=b'9')
+                ))
     };
 
     if is_pure_exe {
@@ -6026,7 +6664,9 @@ fn materialize_cross_crate_lto(
         }
     }
 
+    let mut n_native_undefs = 0usize;
     for mut arch in scanned {
+        n_native_undefs += arch.native_undefs.len();
         external_roots.extend(arch.native_undefs.drain(..));
         let absorb = arch.has_wzir && (arch.all_wzir_lazy || absorb_eager);
         if absorb {
@@ -6060,14 +6700,74 @@ fn materialize_cross_crate_lto(
     let t_reach = std::time::Instant::now();
     let input_mods = lto_inputs.len();
     let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
-    let reachable = select_reachable_modules(lto_inputs, &external_roots);
+    let mut reachable = select_reachable_modules(lto_inputs, &external_roots);
     let total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
     let mode = lto_mode_opt.unwrap_or(WzLtoMode::Auto);
     let opts = tm.emit_options(tm.opt_level);
     let reach_ms = t_reach.elapsed().as_millis();
+    // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
+    // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
+    // parallel strictly over the live reachable subset before partitioning and ThinLTO
+    // import planning so `module_inst_weight` and `count_import_insts` see clean SSA IR.
+    if !reachable.is_empty() && tm.opt_level != OptLevel::None {
+        let pre_threads = num_cpus.clamp(1, 16).min(reachable.len());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let opt_ref = tm.optimizer.as_ref();
+        let level = tm.opt_level;
+        // Sort largest modules first so work-stealing eliminates straggler tails.
+        let mut order: Vec<usize> = (0..reachable.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(reachable[i].ir.functions.len()));
+        // Partition mutable slices into individually owned slots via a Mutex queue.
+        let mut slots: Vec<Option<crate::lto::LtoInputModule>> =
+            reachable.into_iter().map(Some).collect();
+        let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> = Mutex::new(
+            order
+                .into_iter()
+                .rev()
+                .filter_map(|i| slots[i].take().map(|m| (i, m)))
+                .collect(),
+        );
+        let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
+            Mutex::new(Vec::with_capacity(slots.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..pre_threads {
+                scope.spawn(|| {
+                    loop {
+                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            break;
+                        }
+                        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                        let Some((orig_i, mut im)) = next else {
+                            break;
+                        };
+                        if let Err(e) =
+                            opt_ref.optimize_pre_lto_with_threads(&mut im.ir, level, None, 1)
+                        {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(format!(
+                                    "LTO pre-canonicalization failed for `{}`: {e}",
+                                    im.meta.module_name
+                                ));
+                            }
+                            break;
+                        }
+                        gc_dead_module_items(&mut im.ir, &mut im.meta, None);
+                        done.lock().unwrap_or_else(|e| e.into_inner()).push((orig_i, im));
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        let mut finished = done.into_inner().unwrap_or_else(|e| e.into_inner());
+        finished.sort_by_key(|(i, _)| *i);
+        reachable = finished.into_iter().map(|(_, im)| im).collect();
+    }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} roots={} reach_ms={reach_ms}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
         reachable.len(),
         external_roots.len(),
     ));
@@ -6079,7 +6779,7 @@ fn materialize_cross_crate_lto(
         // Debug lazy materialization: keep local CGUs untouched and emit reachable lazy
         // upstream code in balanced parallel partitions without optimization.
         let target_parts = (total_live_funcs / 250).clamp(1, num_cpus.clamp(1, 16));
-        let parts = partition_modules_balanced(reachable, target_parts)?;
+        let parts = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         emit_partitions_parallel(&krate, "wz_lazy_p", tm, &opts, outputs, parts, None, None)?
     } else if (mode == WzLtoMode::Fat && total_live_funcs <= 6000)
         || (mode == WzLtoMode::Auto && total_live_funcs <= 4000)
@@ -6093,16 +6793,29 @@ fn materialize_cross_crate_lto(
         let mut wz_mod = WzModule::from_ir(format!("{krate}.wz_lto_p0"), merged_ir);
         let saved_name = wz_mod.name.clone();
         merged_meta.apply_to(&mut wz_mod);
-        tm.optimize_module(&mut wz_mod, tm.opt_level)
-            .map_err(|e| format!("FatLTO optimization failed: {e}"))?;
+        let fat_threads = num_cpus.clamp(1, 16);
+        tm.optimize_module_post_lto_early_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
+            .map_err(|e| format!("FatLTO early optimization failed: {e}"))?;
         demote_available_externally_in_place(&mut wz_mod.ir);
+        let mut mid_meta = WzModuleMeta::from_module(&wz_mod);
+        gc_dead_module_items(&mut wz_mod.ir, &mut mid_meta, Some(&external_roots));
+        mid_meta.apply_to(&mut wz_mod);
+        tm.optimize_module_post_lto_late_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
+            .map_err(|e| format!("FatLTO late optimization failed: {e}"))?;
         let mut post_meta = WzModuleMeta::from_module(&wz_mod);
         gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
         post_meta.apply_to(&mut wz_mod);
 
         let obj_bytes = tm
             .emitter
-            .emit_wz_object(&wz_mod, &wz_mod.ir.target, &opts)
+            .emit_wz_object_with_mono_and_threads(
+                &wz_mod,
+                &wz_mod.ir.target,
+                &opts,
+                None,
+                None,
+                fat_threads,
+            )
             .map_err(|e| format!("FatLTO emission failed: {e}"))?;
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
         fs::write(&path, &obj_bytes)
@@ -6119,9 +6832,10 @@ fn materialize_cross_crate_lto(
         }]
     } else {
         // Large reachable graph under Auto/Thin: cross-crate partitioned ThinLTO in parallel!
-        let target_parts = (total_live_funcs / 400).clamp(2, num_cpus.clamp(2, 16));
+        // Over-partition (~2x cores) with largest-first work-stealing to eliminate straggler tails.
+        let target_parts = (total_live_funcs / 250).clamp(2, (num_cpus * 2).clamp(4, 24));
         let t_part = std::time::Instant::now();
-        let partitions = partition_modules_balanced(reachable, target_parts)?;
+        let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();
         let cross_refs = compute_cross_partition_refs(&partitions);
         let summaries: Vec<ModuleSymbolSummary> = partitions
@@ -6197,7 +6911,7 @@ fn emit_partitions_parallel(
     tm: &WzTargetMachine,
     opts: &EmitOptions,
     outputs: &OutputFilenames,
-    partitions: Vec<(IrModule, WzModuleMeta)>,
+    mut partitions: Vec<(IrModule, WzModuleMeta)>,
     thin_ctx: Option<(&WzThinData, &HashSet<String>, &HashSet<String>)>,
     exact_roots_post_dce: Option<&HashSet<String>>,
 ) -> Result<Vec<CompiledModule>, String> {
@@ -6205,167 +6919,162 @@ fn emit_partitions_parallel(
     if n == 0 {
         return Ok(Vec::new());
     }
-
-    let emit_one = |idx: usize,
-                    mut ir: IrModule,
-                    mut meta: WzModuleMeta,
-                    siblings: Option<&[(IrModule, WzModuleMeta)]>|
-     -> Result<CompiledModule, String> {
-        let part_name = format!("{krate}.{prefix}{idx}");
-        let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
-        if let Some((thin_data, roots, cross_refs)) = thin_ctx {
-            internalize_partition_module(
-                &mut ir,
-                &meta,
-                roots,
-                &thin_data.keep_external,
-                cross_refs,
-            );
-            if let Some(parts_ref) = siblings
-                && let Some(plan) = thin_data.import_plans.get(idx)
+    // Phase A: perform cross-partition ThinLTO imports in-place via `split_at_mut`,
+    // avoiding a full deep-clone of all ~35k functions and cutting peak LTO RSS in half.
+    if let Some((thin_data, _, _)) = thin_ctx {
+        for idx in 0..n {
+            if let Some(plan) = thin_data.import_plans.get(idx)
                 && !plan.is_empty()
             {
-                import_thin_functions(
-                    &mut ir,
-                    &mut meta.extern_data,
-                    idx,
-                    plan,
-                    |src_idx| parts_ref.get(src_idx).map(|(sir, sm)| (sir, &sm.extern_data)),
-                );
+                let (left, rest) = partitions.split_at_mut(idx);
+                let (cur, right) = rest.split_first_mut().expect("valid partition index");
+                let (ref mut dst_ir, ref mut dst_meta) = *cur;
+                import_thin_functions(dst_ir, &mut dst_meta.extern_data, idx, plan, |src_idx| {
+                    if src_idx < idx {
+                        left.get(src_idx).map(|(sir, sm)| (sir, &sm.extern_data))
+                    } else if src_idx > idx {
+                        right
+                            .get(src_idx - idx - 1)
+                            .map(|(sir, sm)| (sir, &sm.extern_data))
+                    } else {
+                        None
+                    }
+                });
             }
         }
-        let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
-        meta.apply_to(&mut wz_mod);
-        if tm.opt_level != OptLevel::None {
-            tm.optimize_module(&mut wz_mod, tm.opt_level)
-                .map_err(|e| format!("partition `{part_name}` optimization failed: {e}"))?;
-            demote_available_externally_in_place(&mut wz_mod.ir);
-            let mut post_meta = WzModuleMeta::from_module(&wz_mod);
-            gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, exact_roots_post_dce);
-            post_meta.apply_to(&mut wz_mod);
-        } else {
-            demote_available_externally_in_place(&mut wz_mod.ir);
-        }
-        let obj_bytes = tm
-            .emitter
-            .emit_wz_object(&wz_mod, &wz_mod.ir.target, opts)
-            .map_err(|e| format!("partition `{part_name}` emission failed: {e}"))?;
-        drop(wz_mod);
-        fs::write(&out_path, &obj_bytes).map_err(|e| {
-            format!(
-                "failed to write partition object `{}`: {e}",
-                out_path.display()
-            )
-        })?;
-        Ok(CompiledModule {
-            name: part_name,
-            kind: ModuleKind::Regular,
-            object: Some(out_path),
-            dwarf_object: None,
-            bytecode: None,
-            assembly: None,
-            llvm_ir: None,
-            global_asm_object: None,
-        })
-    };
+    }
 
-    // Lease cross-process codegen tokens so concurrent link steps (e.g. parallel
-    // `cargo test --no-run` binaries) stay bounded without oversubscribing cores.
+    // Phase B: schedule owned partitions largest-first onto a dynamic work-stealing pool
+    // leased through cross-process codegen tokens so heavy partitions start immediately
+    // at t=0 without oversubscribing concurrent link steps.
+    let mut work_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = partitions
+        .into_iter()
+        .enumerate()
+        .map(|(orig_idx, (ir, meta))| {
+            let weight = module_inst_weight(&ir);
+            (weight, orig_idx, ir, meta)
+        })
+        .collect();
+    work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
     let lease = if n > 1 {
         Some(wz_runtime::codegen_threads::acquire_module_threads(1))
     } else {
         None
     };
-    let workers = lease.as_ref().map_or(1, |l| l.threads()).min(n).max(1);
+    let worker_count = lease
+        .as_ref()
+        .map_or(1, |l| l.threads())
+        .min(16)
+        .min(n)
+        .max(1);
 
-    // Only ThinLTO with cross-partition import plans reads sibling partitions; the
-    // `-O0` dev-lazy path (`thin_ctx.is_none()`) and import-free ThinLTO consume
-    // partitions directly with zero `(IrModule, WzModuleMeta)` clones.
-    let needs_sibling_reads = thin_ctx
-        .is_some_and(|(thin_data, _, _)| thin_data.import_plans.iter().any(|p| !p.is_empty()));
+    let pending = Mutex::new(
+        work_items
+            .into_iter()
+            .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
+            .collect::<VecDeque<_>>(),
+    );
+    let completed: Mutex<Vec<(usize, Result<CompiledModule, String>)>> =
+        Mutex::new(Vec::with_capacity(n));
 
-    let mut indexed_results: Vec<(usize, Result<CompiledModule, String>)> = if !needs_sibling_reads
-    {
-        if workers == 1 {
-            partitions
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (ir, meta))| (idx, emit_one(idx, ir, meta, None)))
-                .collect()
-        } else {
-            let queue = std::sync::Mutex::new(partitions.into_iter().enumerate());
-            let emit_ref = &emit_one;
-            let queue_ref = &queue;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let next = {
-                                let mut guard = queue_ref
-                                    .lock()
-                                    .expect("partition queue mutex poisoned");
-                                guard.next()
-                            };
-                            let Some((idx, (ir, meta))) = next else {
-                                break;
-                            };
-                            local.push((idx, emit_ref(idx, ir, meta, None)));
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let next_item = pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    let Some((orig_idx, mut ir, meta)) = next_item else {
+                        break;
+                    };
+                    let part_name = format!("{krate}.{prefix}{orig_idx}");
+                    let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
+                    let res = (|| -> Result<CompiledModule, String> {
+                        if let Some((thin_data, roots, cross_refs)) = thin_ctx {
+                            internalize_partition_module(
+                                &mut ir,
+                                &meta,
+                                roots,
+                                &thin_data.keep_external,
+                                cross_refs,
+                            );
                         }
-                        local
-                    }));
-                }
-                let mut all = Vec::with_capacity(n);
-                for h in handles {
-                    all.extend(h.join().expect("LTO partition worker panicked"));
-                }
-                all
-            })
-        }
-    } else {
-        let parts_ref: &[(IrModule, WzModuleMeta)] = &partitions;
-        if workers == 1 {
-            (0..n)
-                .map(|idx| {
-                    let (ir, meta) = parts_ref[idx].clone();
-                    (idx, emit_one(idx, ir, meta, Some(parts_ref)))
-                })
-                .collect()
-        } else {
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let next_ref = &next_idx;
-            let emit_ref = &emit_one;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= n {
-                                break;
-                            }
-                            let (ir, meta) = parts_ref[idx].clone();
-                            local.push((idx, emit_ref(idx, ir, meta, Some(parts_ref))));
+                        let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
+                        meta.apply_to(&mut wz_mod);
+                        if tm.opt_level != OptLevel::None {
+                            tm.optimize_module_post_lto_early_with_threads(
+                                &mut wz_mod,
+                                tm.opt_level,
+                                1,
+                            )
+                            .map_err(|e| {
+                                format!("partition `{part_name}` early optimization failed: {e}")
+                            })?;
+                            demote_available_externally_in_place(&mut wz_mod.ir);
+                            let mut mid_meta = WzModuleMeta::from_module(&wz_mod);
+                            gc_dead_module_items(
+                                &mut wz_mod.ir,
+                                &mut mid_meta,
+                                exact_roots_post_dce,
+                            );
+                            mid_meta.apply_to(&mut wz_mod);
+                            tm.optimize_module_post_lto_late_with_threads(
+                                &mut wz_mod,
+                                tm.opt_level,
+                                1,
+                            )
+                            .map_err(|e| {
+                                format!("partition `{part_name}` late optimization failed: {e}")
+                            })?;
+                            let mut post_meta = WzModuleMeta::from_module(&wz_mod);
+                            gc_dead_module_items(
+                                &mut wz_mod.ir,
+                                &mut post_meta,
+                                exact_roots_post_dce,
+                            );
+                            post_meta.apply_to(&mut wz_mod);
+                        } else {
+                            demote_available_externally_in_place(&mut wz_mod.ir);
                         }
-                        local
-                    }));
+                        let obj_bytes = tm
+                            .emitter
+                            .emit_wz_object(&wz_mod, &wz_mod.ir.target, opts)
+                            .map_err(|e| format!("partition `{part_name}` emission failed: {e}"))?;
+                        drop(wz_mod);
+                        fs::write(&out_path, &obj_bytes).map_err(|e| {
+                            format!(
+                                "failed to write partition object `{}`: {e}",
+                                out_path.display()
+                            )
+                        })?;
+                        Ok(CompiledModule {
+                            name: part_name,
+                            kind: ModuleKind::Regular,
+                            object: Some(out_path),
+                            dwarf_object: None,
+                            bytecode: None,
+                            assembly: None,
+                            llvm_ir: None,
+                            global_asm_object: None,
+                        })
+                    })();
+                    completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((orig_idx, res));
                 }
-                let mut all = Vec::with_capacity(n);
-                for h in handles {
-                    all.extend(h.join().expect("LTO partition worker panicked"));
-                }
-                all
-            })
+            });
         }
-    };
+    });
 
     drop(lease);
-    indexed_results.sort_by_key(|(idx, _)| *idx);
+    let mut pairs = completed.into_inner().unwrap_or_else(|e| e.into_inner());
+    pairs.sort_by_key(|(orig_idx, _)| *orig_idx);
     let mut out = Vec::with_capacity(n);
-    for (_, r) in indexed_results {
-        out.push(r?);
+    for (_, res) in pairs {
+        out.push(res?);
     }
     Ok(out)
 }
@@ -6415,7 +7124,7 @@ fn acquire_opt_lease(
     opt_level: OptLevel,
     cgu_count: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
-    if opt_level != OptLevel::None && module_parallel_eligible(module, 32, 2048) {
+    if opt_level != OptLevel::None && module_parallel_eligible(module, 32, 6144) {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
             cgu_count,
         ))
@@ -6430,7 +7139,7 @@ fn acquire_codegen_lease(
     cgu_count: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
     if matches!(config.emit_obj, EmitObj::ObjectCode(_))
-        && module_parallel_eligible(module, 16, 1024)
+        && module_parallel_eligible(module, 24, 4096)
     {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
             cgu_count,
@@ -6463,13 +7172,22 @@ impl WriteBackendMethods for WzCodegenBackend {
     ) {
         let tm = module_target_machine(&module.module_llvm, shared_emitter);
         let opt_level = config_opt_level(config);
+        let is_lazy_stub = module.kind == ModuleKind::Regular
+            && module.module_llvm.ir.global_asm.is_empty()
+            && (tm.lazy_rlib || tm.defer_local_codegen);
+        if is_lazy_stub {
+            // Defer pre-LTO canonicalization until link-time reachability discards dead
+            // upstream functions, avoiding wasted optimizer passes on unreachable `.rlib` code.
+            module.module_llvm.pre_lto_only = true;
+            return;
+        }
         let lease = acquire_opt_lease(&module.module_llvm.ir, opt_level, tm.codegen_units);
         let threads = lease.as_ref().map_or(1, |l| l.threads());
         let use_pre_lto = opt_level != OptLevel::None
             && (tm.is_lto
                 || (module.kind == ModuleKind::Regular
                     && module.module_llvm.ir.global_asm.is_empty()
-                    && (tm.lazy_rlib || tm.embed_wzir || tm.defer_local_codegen)));
+                    && tm.embed_wzir));
         let res = if use_pre_lto {
             tm.optimize_module_pre_lto_with_threads(&mut module.module_llvm, opt_level, threads)
         } else {
@@ -6846,12 +7564,20 @@ impl WriteBackendMethods for WzCodegenBackend {
             let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
             tm_factory(dcx.handle(), TargetMachineFactoryConfig::new(cgcx, &name))
         });
+        let opt_level = config_opt_level(&cgcx.module_config);
+        let keep_debug = opt_level == OptLevel::None || tm.optimizer.preserves_inst_ids();
         let (mut ir, mut meta, live_debug) = match &thin.shared.modules[thin.idx] {
             SerializedModule::Local(buf) => match buf.to_ir_and_meta() {
                 Ok((m, meta)) => (
                     m,
                     meta,
-                    buf.live_module().map(|live| live.debug.clone()),
+                    buf.live_module().map(|live| {
+                        if keep_debug {
+                            live.debug.clone()
+                        } else {
+                            DebugUnitInfo::default()
+                        }
+                    }),
                 ),
                 Err(e) => emit_shared_fatal(
                     shared_emitter,
@@ -7459,6 +8185,23 @@ mod tests {
         );
         assert_ne!(k0a, k_inst, "key must be sensitive to debug.inst_locs");
 
+        // Changing dense `inst_locs_by_func` alone (line-tables-only mode) changes the key.
+        let mut m_dense = m0.clone();
+        m_dense
+            .debug
+            .record_inst_loc_indexed(wz_ir::FuncId::new(0), wz_ir::InstId::new(2), l0);
+        let k_dense = object_cache_key_with_kind(
+            &[7; 32],
+            &st,
+            &target,
+            &Arm64Emitter,
+            &opts_dbg,
+            &m_dense,
+            ObjectArtifactKind::NativeOnly,
+            None,
+        );
+        assert_ne!(k0a, k_dense, "key must be sensitive to debug.inst_locs_by_func");
+
         // Changing `line_tables_only` changes the key.
         let mut m_lto = m0.clone();
         m_lto.debug.line_tables_only = true;
@@ -7747,6 +8490,7 @@ mod tests {
             info: &info,
             target: win_target,
             opt_level: OptLevel::None,
+            min_insts: 0,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -7859,6 +8603,7 @@ mod tests {
             info: &info,
             target: win_target,
             opt_level: OptLevel::None,
+            min_insts: 0,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -8069,5 +8814,117 @@ mod tests {
         assert_eq!((entries2[0].code_offset, entries2[0].line), (0, 10));
         assert_eq!((entries2[1].code_offset, entries2[1].line), (4, 20));
         assert_eq!((entries2[2].code_offset, entries2[2].line), (12, 30));
+
+        // Dense per-function indexed fast path matches sorted and unsorted offset semantics.
+        let mut dense_dbg = DebugUnitInfo::default();
+        let df0 = dense_dbg.intern_file("src/lib.rs");
+        let dl_a = dense_dbg.add_loc(DebugSourceLoc {
+            file_id: df0,
+            line: 10,
+            col: 1,
+            scope: WzDebugScope::default(),
+            inlined_at: None,
+            discriminator: 0,
+        });
+        let dl_b = dense_dbg.add_loc(DebugSourceLoc {
+            file_id: df0,
+            line: 20,
+            col: 5,
+            scope: WzDebugScope::default(),
+            inlined_at: None,
+            discriminator: 0,
+        });
+        dense_dbg.record_inst_loc_indexed(fn0, InstId::from_usize(0), dl_a);
+        dense_dbg.record_inst_loc_indexed(fn0, InstId::from_usize(1), dl_a);
+        dense_dbg.record_inst_loc_indexed(fn0, InstId::from_usize(3), dl_b);
+        let empty_index = ModuleInstLocIndex::build(&dense_dbg, 2);
+        let dense_sorted = build_line_entries_for_func(
+            &dense_dbg,
+            &empty_index,
+            &file_id_map,
+            fn0,
+            16,
+            &[(0, 0), (1, 4), (2, 8), (3, 12)],
+        );
+        // Inst 2 has no recorded loc (gap), inst 1 duplicates dl_a -> only (0, 10) and (12, 20).
+        assert_eq!(dense_sorted.len(), 2);
+        assert_eq!((dense_sorted[0].code_offset, dense_sorted[0].line), (0, 10));
+        assert_eq!((dense_sorted[1].code_offset, dense_sorted[1].line), (12, 20));
+
+        // Out-of-order offsets must retain both surrounding occurrences of dl_a around dl_b.
+        let dense_unsorted = build_line_entries_for_func(
+            &dense_dbg,
+            &empty_index,
+            &file_id_map,
+            fn0,
+            16,
+            &[(0, 0), (1, 12), (3, 4)],
+        );
+        assert_eq!(dense_unsorted.len(), 3);
+        assert_eq!((dense_unsorted[0].code_offset, dense_unsorted[0].line), (0, 10));
+        assert_eq!((dense_unsorted[1].code_offset, dense_unsorted[1].line), (4, 20));
+        assert_eq!((dense_unsorted[2].code_offset, dense_unsorted[2].line), (12, 10));
+    }
+
+    #[test]
+    fn mono_cache_skips_tiny_o0_functions_below_min_insts() {
+        use wz_ir::{CallingConv, ModuleBuilder, Signature, TypeId};
+
+        let win_target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+        let mut mb = ModuleBuilder::new(win_target);
+        let tiny = mb.declare_function_sig("tiny_getter", sig);
+        {
+            let mut fb = mb.build_function(tiny);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let x = fb.param(0);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let cache = ContentCache::in_memory(1024 * 1024);
+        let info = MonoEmitInfo {
+            build_id: [0x77; 32],
+            cpu_tune: "generic".to_owned(),
+            reloc_model: "pic".to_owned(),
+            unwind_model: "win64_seh".to_owned(),
+        };
+        let hook = WzMonoBodyHook {
+            cache: &cache,
+            info: &info,
+            target: win_target,
+            opt_level: OptLevel::None,
+            min_insts: MONO_CACHE_O0_MIN_INSTS,
+            local_hits: AtomicU64::new(0),
+            local_misses: AtomicU64::new(0),
+            local_stores: AtomicU64::new(0),
+            local_skips: AtomicU64::new(0),
+        };
+        let func_syms: Vec<wz_x86_64::SymRef> = (0..m.func_index.len())
+            .map(|i| wz_x86_64::SymRef(1 + i as u32))
+            .collect();
+        let data_syms: Vec<wz_x86_64::SymRef> = Vec::new();
+        let extern_data: Vec<bool> = Vec::new();
+        let ctx = wz_x86_64::ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &data_syms,
+            extern_data: &extern_data,
+            first_free_sym: 100,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            patchable_min_prefix: 0,
+        };
+        let _ = wz_x86_64::compile_module_with_mono_cache(
+            &m,
+            &ctx,
+            Some(&hook as &dyn wz_x86_64::MonoBodyHook),
+        )
+        .unwrap();
+        assert_eq!(hook.local_skips.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(hook.local_misses.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(hook.local_stores.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(mono_cache_min_insts(OptLevel::Default), 0);
     }
 }

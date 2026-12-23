@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, DataId, DataObject, DataReloc, DataSection, EhAux,
-    EhClause, FuncAlias, FuncEntry, FuncId, Function, GlobalRef, InstFlags, Linkage, Module,
-    Opcode, Visibility,
+    EhClause, FuncAlias, FuncEntry, FuncId, Function, FunctionMeta, GlobalRef, InstFlags, Linkage,
+    Module, Opcode, Signature, Visibility,
 };
 use wz_target::{CallingConv, OptLevel};
 
@@ -83,14 +83,15 @@ impl WzThinData {
         }
 
         let (max_always, max_hint, max_normal, max_funcs_per_cgu, max_insts_per_cgu) =
-            if opt_level == OptLevel::Size {
-                (400usize, 140usize, 80usize, 64usize, 3000usize)
-            } else {
-                // In `ThinLocal` and cross-crate partitioned ThinLTO, keep import budgets
-                // aligned with `wz-opt`'s actual inline thresholds so hot cross-crate helpers
-                // inline across partitions without running 49 passes over hundreds of thousands
-                // of un-inlined imported instructions or duplicating huge bodies into `.text`.
-                (600usize, 400usize, 200usize, 192usize, 16000usize)
+            match opt_level {
+                OptLevel::Size => (400usize, 140usize, 80usize, 64usize, 3000usize),
+                OptLevel::Aggressive => (900usize, 450usize, 200usize, 320usize, 20000usize),
+                _ => {
+                    // In `ThinLocal` and cross-crate partitioned ThinLTO at `-O2`, keep import
+                    // budgets aligned with `wz-opt`'s actual inline thresholds so hot cross-crate
+                    // helpers inline across partitions without bloating compile time or `.text`.
+                    (600usize, 400usize, 200usize, 192usize, 16000usize)
+                }
             };
 
         // Pre-index defined functions by name for every in-memory CGU so planning is O(1)/lookup.
@@ -107,7 +108,11 @@ impl WzThinData {
             func_indices.push(map);
         }
 
-        let max_depth = 3usize;
+        let max_depth = if opt_level == OptLevel::Aggressive {
+            4usize
+        } else {
+            3usize
+        };
         for dst_idx in 0..data.summaries.len() {
             // Count direct call sites in `dst_idx` so heavily called cross-CGU helpers
             // (e.g. `Vec::extend_from_slice`, `parse_whitespace`) are imported first.
@@ -858,7 +863,8 @@ pub fn import_thin_functions<'a>(
         return;
     }
 
-    let mut dst_funcs_by_name: HashMap<String, FuncId> = HashMap::with_capacity(dst_ir.func_index.len());
+    let mut dst_funcs_by_name: FxHashMap<String, FuncId> =
+        FxHashMap::with_capacity_and_hasher(dst_ir.func_index.len(), Default::default());
     for (idx, entry) in dst_ir.func_index.iter().enumerate() {
         let name = match *entry {
             FuncEntry::Defined(fi) => &dst_ir.functions[fi as usize].name,
@@ -867,15 +873,15 @@ pub fn import_thin_functions<'a>(
         dst_funcs_by_name.insert(name.clone(), FuncId::from_usize(idx));
     }
 
-    let mut dst_data_by_name: HashMap<String, DataId> =
-        HashMap::with_capacity(dst_ir.data_objects.len());
+    let mut dst_data_by_name: FxHashMap<String, DataId> =
+        FxHashMap::with_capacity_and_hasher(dst_ir.data_objects.len(), Default::default());
     for (idx, d) in dst_ir.data_objects.iter().enumerate() {
         dst_data_by_name.insert(d.name.clone(), DataId::from_usize(idx));
     }
 
-    let mut upgraded_externs: HashSet<u32> = HashSet::new();
-    let mut cloned_rodata: HashMap<(usize, usize), DataId> = HashMap::new();
-    let mut cloned_funcs: HashMap<(usize, usize), FuncId> = HashMap::new();
+    let mut upgraded_externs: FxHashSet<u32> = FxHashSet::default();
+    let mut cloned_rodata: FxHashMap<(usize, usize), DataId> = FxHashMap::default();
+    let mut cloned_funcs: FxHashMap<(usize, usize), FuncId> = FxHashMap::default();
     let mut src_fn_indices: FxHashMap<usize, FxHashMap<&'a str, usize>> = FxHashMap::default();
 
     for (src_idx, func_name) in plan {
@@ -891,6 +897,9 @@ pub fn import_thin_functions<'a>(
             let mut map =
                 FxHashMap::with_capacity_and_hasher(src_ir.functions.len(), Default::default());
             for (fi, f) in src_ir.functions.iter().enumerate() {
+                if f.meta.linkage == Linkage::AvailableExternally {
+                    continue;
+                }
                 map.entry(f.name.as_str()).or_insert(fi);
             }
             map
@@ -1048,7 +1057,7 @@ pub fn import_thin_functions<'a>(
 
 fn resolve_global_func_ref(
     dst_ir: &mut Module,
-    dst_funcs_by_name: &mut HashMap<String, FuncId>,
+    dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
     src_ir: &Module,
     sfid: FuncId,
 ) -> Option<FuncId> {
@@ -1084,10 +1093,10 @@ fn resolve_global_func_ref(
 fn resolve_or_clone_direct_func(
     dst_ir: &mut Module,
     dst_extern_data: &mut FxHashSet<DataId>,
-    dst_funcs_by_name: &mut HashMap<String, FuncId>,
-    dst_data_by_name: &mut HashMap<String, DataId>,
-    cloned_rodata: &mut HashMap<(usize, usize), DataId>,
-    cloned_funcs: &mut HashMap<(usize, usize), FuncId>,
+    dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
+    dst_data_by_name: &mut FxHashMap<String, DataId>,
+    cloned_rodata: &mut FxHashMap<(usize, usize), DataId>,
+    cloned_funcs: &mut FxHashMap<(usize, usize), FuncId>,
     src_ir: &Module,
     src_ext_data: &FxHashSet<DataId>,
     src_idx: usize,
@@ -1325,9 +1334,9 @@ pub fn gc_unreachable_thin_clones(module: &mut Module) {
 fn import_or_clone_data(
     dst_ir: &mut Module,
     dst_extern_data: &mut FxHashSet<DataId>,
-    dst_funcs_by_name: &mut HashMap<String, FuncId>,
-    dst_data_by_name: &mut HashMap<String, DataId>,
-    cloned_rodata: &mut HashMap<(usize, usize), DataId>,
+    dst_funcs_by_name: &mut FxHashMap<String, FuncId>,
+    dst_data_by_name: &mut FxHashMap<String, DataId>,
+    cloned_rodata: &mut FxHashMap<(usize, usize), DataId>,
     src_ir: &Module,
     src_ext_data: &FxHashSet<DataId>,
     src_idx: usize,
@@ -1432,59 +1441,69 @@ fn collect_function_global_refs(func: &Function) -> (Vec<FuncId>, Vec<FuncId>, V
     if let Some(pers) = func.meta.personality {
         push_addr_f(pers);
     }
-    for eh in &func.aux_eh {
-        if let EhAux::LandingPad {
-            personality,
-            clauses,
-            ..
-        } = eh
-        {
-            push_addr_f(*personality);
-            for clause in clauses {
-                match *clause {
-                    EhClause::Catch(GlobalRef::Func(fid)) => push_addr_f(fid),
-                    EhClause::Catch(GlobalRef::Data(did)) => push_d(did),
-                    EhClause::CatchAll => {}
-                    EhClause::Filter(ref gs) => {
-                        for &g in gs {
-                            match g {
-                                GlobalRef::Func(fid) => push_addr_f(fid),
-                                GlobalRef::Data(did) => push_d(did),
+    let mut deferred_direct: Vec<FuncId> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::AddrOfGlobal if inst.ops_len == 1 => {
+                    let raw = func.operand_pool[inst.ops_start as usize];
+                    if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                        push_addr_f(FuncId::new(raw));
+                    } else {
+                        push_d(DataId::new(raw));
+                    }
+                }
+                Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke => {
+                    if let Some(call) = func.aux_calls.get(inst.aux as usize)
+                        && let CallTarget::Direct(fid) = call.target
+                    {
+                        deferred_direct.push(fid);
+                    }
+                }
+                Opcode::LandingPad | Opcode::CatchSwitch => {
+                    if let Some(EhAux::LandingPad {
+                        personality,
+                        clauses,
+                        ..
+                    }) = func.aux_eh.get(inst.aux as usize)
+                    {
+                        push_addr_f(*personality);
+                        for clause in clauses {
+                            match *clause {
+                                EhClause::Catch(GlobalRef::Func(fid)) => push_addr_f(fid),
+                                EhClause::Catch(GlobalRef::Data(did)) => push_d(did),
+                                EhClause::CatchAll => {}
+                                EhClause::Filter(ref gs) => {
+                                    for &g in gs {
+                                        match g {
+                                            GlobalRef::Func(fid) => push_addr_f(fid),
+                                            GlobalRef::Data(did) => push_d(did),
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
-    }
-    for asm in &func.aux_asm {
-        for op in &asm.operands {
-            if let AsmOperandKind::Sym(g) = *op {
-                match g {
-                    GlobalRef::Func(fid) => push_addr_f(fid),
-                    GlobalRef::Data(did) => push_d(did),
+                Opcode::InlineAsm => {
+                    if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                        for op in &asm.operands {
+                            if let AsmOperandKind::Sym(g) = *op {
+                                match g {
+                                    GlobalRef::Func(fid) => push_addr_f(fid),
+                                    GlobalRef::Data(did) => push_d(did),
+                                }
+                            }
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
-    for bi in 0..func.blocks.len() {
-        for iid in func.block_insts(BlockId::from_usize(bi)) {
-            let inst = func.insts[iid.index()];
-            if inst.op == Opcode::AddrOfGlobal && inst.ops_len == 1 {
-                let raw = func.operand_pool[inst.ops_start as usize];
-                if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
-                    push_addr_f(FuncId::new(raw));
-                } else {
-                    push_d(DataId::new(raw));
-                }
-            }
-        }
-    }
-    for call in &func.aux_calls {
-        if let CallTarget::Direct(fid) = call.target
-            && !seen_addr.contains(&fid)
-            && seen_direct.insert(fid)
-        {
+    for fid in deferred_direct {
+        if !seen_addr.contains(&fid) && seen_direct.insert(fid) {
             direct_fids.push(fid);
         }
     }
@@ -1507,6 +1526,7 @@ fn remap_function_globals_sparse(
     f_map: &HashMap<FuncId, FuncId>,
     d_map: &HashMap<DataId, DataId>,
 ) {
+    func.compact_aux_tables();
     if let Some(pers) = func.meta.personality {
         func.meta.personality = Some(f_map[&pers]);
     }
@@ -1939,14 +1959,24 @@ pub fn disambiguate_internal_symbols(inputs: &mut [LtoInputModule]) {
 /// When `internalize_non_roots` is `Some(roots)`, all non-root `External`/`WeakOdr`/
 /// `LinkOnceOdr` functions, aliases, and non-extern data objects are internalized.
 pub fn merge_lto_modules(
+    inputs: Vec<LtoInputModule>,
+    internalize_non_roots: Option<&HashSet<String>>,
+) -> Result<(Module, WzModuleMeta), String> {
+    merge_lto_modules_inner(inputs, internalize_non_roots, false)
+}
+
+fn merge_lto_modules_inner(
     mut inputs: Vec<LtoInputModule>,
     internalize_non_roots: Option<&HashSet<String>>,
+    already_disambiguated: bool,
 ) -> Result<(Module, WzModuleMeta), String> {
     let Some(first) = inputs.first() else {
         return Err("cannot merge empty list of LTO modules".to_owned());
     };
     let target = first.ir.target;
-    disambiguate_internal_symbols(&mut inputs);
+    if !already_disambiguated {
+        disambiguate_internal_symbols(&mut inputs);
+    }
 
     let mut merged = Module::new(target);
     let mut merged_meta = WzModuleMeta::default();
@@ -1958,7 +1988,7 @@ pub fn merge_lto_modules(
     });
     let is_root = |name: &str| exp_roots.as_ref().is_some_and(|roots| roots.contains(name));
 
-    let mut all_used: HashSet<String> = HashSet::new();
+    let mut all_used: FxHashSet<String> = FxHashSet::default();
     for m in &inputs {
         for sym in &m.meta.used_symbols {
             if all_used.insert(sym.clone()) {
@@ -1967,16 +1997,20 @@ pub fn merge_lto_modules(
         }
     }
 
-    let mut merged_funcs_by_name: HashMap<String, FuncId> = HashMap::new();
-    let mut merged_data_by_name: HashMap<String, DataId> = HashMap::new();
+    let total_fn_cap: usize = inputs.iter().map(|m| m.ir.functions.len()).sum();
+    let total_data_cap: usize = inputs.iter().map(|m| m.ir.data_objects.len()).sum();
+    let mut merged_funcs_by_name: FxHashMap<String, FuncId> =
+        FxHashMap::with_capacity_and_hasher(total_fn_cap, Default::default());
+    let mut merged_data_by_name: FxHashMap<String, DataId> =
+        FxHashMap::with_capacity_and_hasher(total_data_cap, Default::default());
 
     // Pass 1: choose canonical defining source per symbol name.
     // Function priority: (is_local_mod, is_strong_external, has_body).
-    let mut defined_func_sources: HashMap<String, (usize, usize, (bool, bool, bool))> =
-        HashMap::new();
+    let mut defined_func_sources: FxHashMap<String, (usize, usize, (bool, bool, bool))> =
+        FxHashMap::with_capacity_and_hasher(total_fn_cap, Default::default());
     // Data priority: (!is_ext, is_local_mod, is_strong_external, non_empty_bytes).
-    let mut defined_data_sources: HashMap<String, (usize, usize, bool, (bool, bool, bool, bool))> =
-        HashMap::new();
+    let mut defined_data_sources: FxHashMap<String, (usize, usize, bool, (bool, bool, bool, bool))> =
+        FxHashMap::with_capacity_and_hasher(total_data_cap, Default::default());
 
     for (m_idx, im) in inputs.iter().enumerate() {
         let m = &im.ir;
@@ -2031,14 +2065,18 @@ pub fn merge_lto_modules(
     }
 
     // Reserve merged FuncIds.
+    merged.functions.reserve(defined_func_sources.len());
     for (m_idx, im) in inputs.iter().enumerate() {
         for (fi, f) in im.ir.functions.iter().enumerate() {
             if defined_func_sources
                 .get(&f.name)
                 .is_some_and(|&(sm, sfi, _)| (sm, sfi) == (m_idx, fi))
             {
-                let new_id =
-                    merged.define_function(f.name.clone(), f.sig.clone(), Some(f.meta.clone()));
+                let new_id = merged.define_function(
+                    String::new(),
+                    Signature::new(Vec::new(), Vec::new(), f.sig.calling_conv),
+                    None,
+                );
                 merged_funcs_by_name.insert(f.name.clone(), new_id);
                 if let Some(sec) = im.meta.fn_link_sections.get(&f.id) {
                     merged_meta.fn_link_sections.insert(new_id, sec.clone());
@@ -2051,7 +2089,7 @@ pub fn merge_lto_modules(
     }
 
     // Register canonical function aliases.
-    let mut alias_sources: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut alias_sources: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     for (m_idx, im) in inputs.iter().enumerate() {
         for (ai, alias) in im.ir.aliases.iter().enumerate() {
             if alias.linkage == Linkage::AvailableExternally
@@ -2069,16 +2107,17 @@ pub fn merge_lto_modules(
         }
     }
 
-    // Reserve merged DataIds.
+    // Reserve merged DataIds, moving `d.bytes` out instead of deep-cloning static payloads.
     let mut merged_data_alias_ids: FxHashSet<DataId> = FxHashSet::default();
-    for (m_idx, im) in inputs.iter().enumerate() {
+    merged.data_objects.reserve(defined_data_sources.len());
+    for (m_idx, im) in inputs.iter_mut().enumerate() {
         let alias_ids: FxHashSet<DataId> = im
             .meta
             .data_aliases
             .iter()
             .map(|&(aid, _, _, _)| aid)
             .collect();
-        for (di, d) in im.ir.data_objects.iter().enumerate() {
+        for (di, d) in im.ir.data_objects.iter_mut().enumerate() {
             if defined_data_sources
                 .get(&d.name)
                 .is_some_and(|&(sm, sdi, _, _)| (sm, sdi) == (m_idx, di))
@@ -2087,26 +2126,35 @@ pub fn merge_lto_modules(
                 let is_ext = defined_data_sources[&d.name].2;
                 let is_alias = !is_ext && alias_ids.contains(&old_did);
                 let new_id = DataId::from_usize(merged.data_objects.len());
-                let mut cloned = d.clone();
-                cloned.id = new_id;
-                cloned.relocs.clear();
+                let mut linkage = d.linkage;
                 if exp_roots.is_some()
                     && !is_ext
-                    && !is_root(&cloned.name)
-                    && !all_used.contains(&cloned.name)
+                    && !is_root(&d.name)
+                    && !all_used.contains(&d.name)
                     && !im
                         .meta
                         .data_link_sections
                         .get(&old_did)
                         .is_some_and(|s| is_root_link_section(s))
                     && matches!(
-                        cloned.linkage,
+                        linkage,
                         Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
                     )
                 {
-                    cloned.linkage = Linkage::Internal;
+                    linkage = Linkage::Internal;
                 }
-                merged.data_objects.push(cloned);
+                let moved = DataObject {
+                    id: new_id,
+                    name: d.name.clone(),
+                    align: d.align,
+                    section: d.section,
+                    linkage,
+                    visibility: d.visibility,
+                    writable: d.writable,
+                    bytes: std::mem::take(&mut d.bytes),
+                    relocs: Vec::new(),
+                };
+                merged.data_objects.push(moved);
                 if is_ext || is_alias {
                     merged_meta.extern_data.insert(new_id);
                 }
@@ -2164,9 +2212,9 @@ pub fn merge_lto_modules(
         data_remaps.push(d_map);
     }
 
-    // Pass 3: populate remapped data relocs, data aliases, function bodies, and function aliases.
-    for (m_idx, im) in inputs.iter().enumerate() {
-        let m = &im.ir;
+    // Pass 3: populate remapped data relocs, data aliases, function bodies (moved in-place), and function aliases.
+    for (m_idx, im) in inputs.iter_mut().enumerate() {
+        let m = &mut im.ir;
         let f_map = &func_remaps[m_idx];
         let d_map = &data_remaps[m_idx];
 
@@ -2225,7 +2273,7 @@ pub fn merge_lto_modules(
                 .push((new_alias, new_target, alias_link, alias_vis));
         }
 
-        for (fi, f) in m.functions.iter().enumerate() {
+        for (fi, f) in m.functions.iter_mut().enumerate() {
             if !defined_func_sources
                 .get(&f.name)
                 .is_some_and(|&(sm, sfi, _)| (sm, sfi) == (m_idx, fi))
@@ -2233,7 +2281,16 @@ pub fn merge_lto_modules(
                 continue;
             }
             let target_fid = merged_funcs_by_name[&f.name];
-            let mut remapped = f.clone();
+            let orig_id = f.id;
+            let mut remapped = std::mem::replace(
+                f,
+                Function::new(
+                    orig_id,
+                    String::new(),
+                    Signature::new(Vec::new(), Vec::new(), CallingConv::C),
+                    FunctionMeta::new(target.features),
+                ),
+            );
             remapped.id = target_fid;
             remap_function_globals(&mut remapped, f_map, d_map);
 
@@ -2243,7 +2300,7 @@ pub fn merge_lto_modules(
                 && !im
                     .meta
                     .fn_link_sections
-                    .get(&f.id)
+                    .get(&orig_id)
                     .is_some_and(|s| is_root_link_section(s))
                 && matches!(
                     remapped.meta.linkage,
@@ -3061,6 +3118,7 @@ fn compact_single_module(
 
     while !work_fns.is_empty() || !work_data.is_empty() {
         while let Some(fi) = work_fns.pop_front() {
+            ir.functions[fi].compact_aux_tables();
             let (direct, addr, dids) = collect_function_global_refs(&ir.functions[fi]);
             for fid in direct.into_iter().chain(addr) {
                 ref_fn_ids.insert(fid);
@@ -3279,10 +3337,16 @@ pub fn compute_cross_partition_refs(partitions: &[(Module, WzModuleMeta)]) -> Ha
     out
 }
 
-fn module_inst_weight(ir: &Module) -> usize {
+#[inline]
+fn fn_inst_weight(inst_count: usize) -> usize {
+    let n = inst_count.max(1);
+    n.saturating_add(n.saturating_mul(n) / 512)
+}
+
+pub(crate) fn module_inst_weight(ir: &Module) -> usize {
     ir.functions
         .iter()
-        .map(|f| f.insts.len().max(1))
+        .map(|f| fn_inst_weight(f.insts.len()))
         .sum::<usize>()
         .max(1)
 }
@@ -3345,13 +3409,13 @@ pub fn split_oversized_modules(
         let k_by_inst = total_insts.div_ceil(max_insts.max(1));
         let k = k_by_fn.max(k_by_inst).clamp(2, 32).min(fn_count);
 
-        // 1. Greedy LPT assignment of functions weighted by instruction count.
+        // 1. Greedy LPT assignment of functions weighted by superlinear cost.
         let mut order: Vec<(usize, usize)> = im
             .ir
             .functions
             .iter()
             .enumerate()
-            .map(|(fi, f)| (fi, f.insts.len().max(1)))
+            .map(|(fi, f)| (fi, fn_inst_weight(f.insts.len())))
             .collect();
         order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -3807,14 +3871,31 @@ pub fn partition_modules_balanced(
     modules: Vec<LtoInputModule>,
     target_parts: usize,
 ) -> Result<Vec<(Module, WzModuleMeta)>, String> {
+    partition_modules_balanced_inner(modules, target_parts, false)
+}
+
+/// Faster counterpart of [`partition_modules_balanced`] for callers whose input modules
+/// were already globally disambiguated (e.g. via [`select_reachable_modules`]).
+pub fn partition_modules_balanced_disambiguated(
+    modules: Vec<LtoInputModule>,
+    target_parts: usize,
+) -> Result<Vec<(Module, WzModuleMeta)>, String> {
+    partition_modules_balanced_inner(modules, target_parts, true)
+}
+
+fn partition_modules_balanced_inner(
+    modules: Vec<LtoInputModule>,
+    target_parts: usize,
+    already_disambiguated: bool,
+) -> Result<Vec<(Module, WzModuleMeta)>, String> {
     if modules.is_empty() {
         return Ok(Vec::new());
     }
     let part_count = target_parts.max(1);
     let total_funcs: usize = modules.iter().map(|m| m.ir.functions.len()).sum();
     let total_insts: usize = modules.iter().map(|m| module_inst_weight(&m.ir)).sum();
-    let split_max_funcs = (total_funcs / (part_count * 2)).clamp(250, 1200);
-    let split_max_insts = (total_insts / (part_count * 2)).clamp(8000, 40000);
+    let split_max_funcs = (total_funcs / (part_count * 2)).clamp(200, 1000);
+    let split_max_insts = (total_insts / (part_count * 2)).clamp(6000, 32000);
     let mut modules = if part_count > 1 {
         split_oversized_modules(modules, split_max_funcs, split_max_insts)
     } else {
@@ -3830,8 +3911,9 @@ pub fn partition_modules_balanced(
             .then_with(|| a.meta.module_name.cmp(&b.meta.module_name))
     });
 
-    // Group contiguous same-crate modules into crate buckets capped at ~1 partition share.
-    let bucket_inst_cap = (total_insts / part_count).max(8000);
+    // Group contiguous same-crate modules into crate buckets capped at ~0.5 partition share
+    // so oversized-split chunks distribute evenly instead of re-clumping into one straggler.
+    let bucket_inst_cap = (total_insts / (part_count * 2)).max(4000);
     let mut buckets: Vec<(usize, Vec<LtoInputModule>)> = Vec::new();
     for m in modules {
         let weight = module_inst_weight(&m.ir);
@@ -3861,12 +3943,35 @@ pub fn partition_modules_balanced(
         bins[lightest].1.extend(b_mods);
     }
 
-    let mut out = Vec::with_capacity(actual_parts);
-    for (_, group) in bins {
-        if group.is_empty() {
-            continue;
+    let non_empty: Vec<Vec<LtoInputModule>> = bins
+        .into_iter()
+        .map(|(_, group)| group)
+        .filter(|g| !g.is_empty())
+        .collect();
+    if non_empty.len() <= 1 {
+        let mut out = Vec::with_capacity(non_empty.len());
+        for group in non_empty {
+            out.push(merge_lto_modules_inner(group, None, already_disambiguated)?);
         }
-        out.push(merge_lto_modules(group, None)?);
+        return Ok(out);
+    }
+
+    // Merge disjoint partition bins concurrently in deterministic bin order.
+    let results: Vec<Result<(Module, WzModuleMeta), String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(non_empty.len());
+        for group in non_empty {
+            handles.push(scope.spawn(move || {
+                merge_lto_modules_inner(group, None, already_disambiguated)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("LTO partition merge worker panicked"))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(results.len());
+    for res in results {
+        out.push(res?);
     }
     Ok(out)
 }

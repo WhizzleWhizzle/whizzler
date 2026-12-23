@@ -292,8 +292,7 @@ pub enum ConstDef {
     },
     Vec {
         ty: TypeId,
-        bytes: [u8; 64],
-        len: u8,
+        payload: Box<([u8; 64], u8)>,
     },
     Struct {
         ty: WzType,

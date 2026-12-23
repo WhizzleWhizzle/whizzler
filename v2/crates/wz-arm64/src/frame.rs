@@ -87,6 +87,15 @@ impl Default for FrameLayout {
 
 impl FrameLayout {
     pub fn compute(l: &Lowered, alloc: &AllocOutput, os: Os) -> Self {
+        Self::compute_with_opt(l, alloc, os, wz_target::OptLevel::Default)
+    }
+
+    pub fn compute_with_opt(
+        l: &Lowered,
+        alloc: &AllocOutput,
+        os: Os,
+        opt_level: wz_target::OptLevel,
+    ) -> Self {
         let cs = alloc.clobbered_callee_saved;
         let gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
             .iter()
@@ -167,7 +176,8 @@ impl FrameLayout {
             shrink_wrap: None,
         };
 
-        if !layout.frameless
+        if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
+            && !layout.frameless
             && os != Os::Windows
             && !l.force_fp
             && layout.realign == 0

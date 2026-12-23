@@ -7,14 +7,18 @@ use wz_ir::{
     InstId, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
 };
 
+use crate::analysis::alias::{
+    alias_decomposed_with_param_safe, alias_with_module_and_param_safe, compute_noalias_param_safe,
+    ptr_base_safe_noalias_param,
+};
 use crate::analysis::{
-    AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, alias_with_module,
-    classify_inst_effect, compute_escape_map, ptr_base_noescape_slot, ptr_base_slot,
+    AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, PtrDecomp,
+    classify_inst_effect, compute_escape_map, decompose_ptr, ptr_base_noescape_slot, ptr_base_slot,
     ptr_is_heap_alloc,
 };
 use crate::passes::util::{
-    const_int_of, insert_const_int_before, mask_bits, remove_phi_incoming, sign_extend_bits,
-    unlink_inst_clean,
+    batch_unlink_insts_clean, const_int_of, insert_const_int_before, mask_bits,
+    remove_phi_incoming, sign_extend_bits,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -105,11 +109,11 @@ impl FunctionPass for GvnPass {
         // remainder to `x - q * C`.
         let hoisted_div = hoist_same_block_div_before_rem(func);
 
-        let dom = analyses.dom_tree(func).clone();
-        let cfg_info = analyses.cfg(func).clone();
-        let effects = analyses.module_effects();
+        let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
         let escapes = compute_escape_map(func, effects);
+        let param_safe = compute_noalias_param_safe(func, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
 
         let mut expr_table: FxHashMap<ExprKey, ValueId> = FxHashMap::default();
         let mut undo_log: Vec<ExprKey> = Vec::new();
@@ -228,8 +232,8 @@ impl FunctionPass for GvnPass {
                         if inst.op == Opcode::Phi {
                             if let Some(unique) = trivial_phi_value(
                                 func,
-                                &cfg_info,
-                                &dom,
+                                cfg_info,
+                                dom,
                                 bb,
                                 &inst,
                                 &replacements,
@@ -303,17 +307,28 @@ impl FunctionPass for GvnPass {
                                 {
                                     let ptr = resolve_val(&replacements, ValueId::new(ptr_raw));
                                     let size_u64 = u64::from(size);
+                                    if !mem_state.is_empty() {
+                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
+                                    }
                                     if let Some(found) = mem_state.iter().rev().find(|e| {
                                         e.ty == res_ty
                                             && ((e.ptr == ptr && e.size == size_u64)
-                                                || alias_with_module(
-                                                    func, module, &escapes, ptr, size_u64, e.ptr,
+                                                || alias_cached(
+                                                    func,
+                                                    module,
+                                                    &escapes,
+                                                    &param_safe,
+                                                    &decomp_cache,
+                                                    ptr,
+                                                    size_u64,
+                                                    e.ptr,
                                                     e.size,
                                                 ) == AliasResult::MustAlias)
                                     }) {
                                         replacements[inst.result.index()] = Some(found.val);
                                         dead_insts.push(inst_id);
                                     } else {
+                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
                                         if mem_state.len() >= MAX_MEM_STATE {
                                             mem_state.drain(..MAX_MEM_STATE / 4);
                                         }
@@ -340,10 +355,18 @@ impl FunctionPass for GvnPass {
                                         && let Some(size) = val_ty.byte_size(ptr_bytes)
                                     {
                                         let size_u64 = u64::from(size);
+                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
                                         mem_state.retain(|e| {
                                             e.ptr != ptr
-                                                && alias_with_module(
-                                                    func, module, &escapes, ptr, size_u64, e.ptr,
+                                                && alias_cached(
+                                                    func,
+                                                    module,
+                                                    &escapes,
+                                                    &param_safe,
+                                                    &decomp_cache,
+                                                    ptr,
+                                                    size_u64,
+                                                    e.ptr,
                                                     e.size,
                                                 ) == AliasResult::NoAlias
                                         });
@@ -382,11 +405,18 @@ impl FunctionPass for GvnPass {
                                         Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
                                     ) {
                                         // Extern fresh allocations cannot modify non-escaping
-                                        // stack slots or distinct live heap allocations (globals
-                                        // are conservatively cleared for custom global allocators).
+                                        // stack slots, distinct live heap allocations, or
+                                        // non-captured `NO_ALIAS` parameters (globals are
+                                        // conservatively cleared for custom global allocators).
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
                                                 || ptr_is_heap_alloc(func, module, e.ptr)
+                                                || ptr_base_safe_noalias_param(
+                                                    func,
+                                                    &param_safe,
+                                                    e.ptr,
+                                                )
+                                                .is_some()
                                         });
                                     } else if matches!(
                                         sum.alloc_kind,
@@ -397,12 +427,28 @@ impl FunctionPass for GvnPass {
                                         let freed_ptr = ops
                                             .get(arg0_idx)
                                             .map(|&w| resolve_val(&replacements, ValueId::new(w)));
+                                        if let Some(fp) = freed_ptr {
+                                            ensure_decomp(&mut decomp_cache, func, module, fp);
+                                        }
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
-                                                || (ptr_is_heap_alloc(func, module, e.ptr)
+                                                || ((ptr_is_heap_alloc(func, module, e.ptr)
+                                                    || ptr_base_safe_noalias_param(
+                                                        func,
+                                                        &param_safe,
+                                                        e.ptr,
+                                                    )
+                                                    .is_some())
                                                     && freed_ptr.is_some_and(|fp| {
-                                                        alias_with_module(
-                                                            func, module, &escapes, fp, 0, e.ptr,
+                                                        alias_cached(
+                                                            func,
+                                                            module,
+                                                            &escapes,
+                                                            &param_safe,
+                                                            &decomp_cache,
+                                                            fp,
+                                                            0,
+                                                            e.ptr,
                                                             e.size,
                                                         ) == AliasResult::NoAlias
                                                     }))
@@ -414,40 +460,69 @@ impl FunctionPass for GvnPass {
                                         } else {
                                             ops
                                         };
+                                        if !mem_state.is_empty() {
+                                            for &w in args {
+                                                let av = resolve_val(&replacements, ValueId::new(w));
+                                                if func.value_type(av) == Some(TypeId::PTR) {
+                                                    ensure_decomp(&mut decomp_cache, func, module, av);
+                                                }
+                                            }
+                                        }
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
-                                                || (ptr_base_slot(func, e.ptr).is_some_and(|s| {
+                                                || ((ptr_base_slot(func, e.ptr).is_some_and(|s| {
                                                     escapes.get(s.index()).copied()
                                                         == Some(EscapeKind::ArgEscape)
-                                                }) && args.iter().enumerate().all(|(idx, &w)| {
-                                                    let av = resolve_val(
-                                                        &replacements,
-                                                        ValueId::new(w),
-                                                    );
-                                                    if func.value_type(av) != Some(TypeId::PTR) {
-                                                        return true;
-                                                    }
-                                                    match sum
-                                                        .param_write_end
-                                                        .get(idx)
-                                                        .copied()
-                                                        .flatten()
-                                                    {
-                                                        Some(0) => true,
-                                                        Some(w_end) => {
-                                                            alias_with_module(
-                                                                func, module, &escapes, e.ptr,
-                                                                e.size, av, w_end,
-                                                            ) == AliasResult::NoAlias
+                                                }) || ptr_base_safe_noalias_param(
+                                                    func,
+                                                    &param_safe,
+                                                    e.ptr,
+                                                )
+                                                .is_some())
+                                                    && args.iter().enumerate().all(|(idx, &w)| {
+                                                        let av = resolve_val(
+                                                            &replacements,
+                                                            ValueId::new(w),
+                                                        );
+                                                        if func.value_type(av) != Some(TypeId::PTR)
+                                                        {
+                                                            return true;
                                                         }
-                                                        None => {
-                                                            alias_with_module(
-                                                                func, module, &escapes, e.ptr,
-                                                                e.size, av, 0,
-                                                            ) == AliasResult::NoAlias
+                                                        match sum
+                                                            .param_write_end
+                                                            .get(idx)
+                                                            .copied()
+                                                            .flatten()
+                                                        {
+                                                            Some(0) => true,
+                                                            Some(w_end) => {
+                                                                alias_cached(
+                                                                    func,
+                                                                    module,
+                                                                    &escapes,
+                                                                    &param_safe,
+                                                                    &decomp_cache,
+                                                                    e.ptr,
+                                                                    e.size,
+                                                                    av,
+                                                                    w_end,
+                                                                ) == AliasResult::NoAlias
+                                                            }
+                                                            None => {
+                                                                alias_cached(
+                                                                    func,
+                                                                    module,
+                                                                    &escapes,
+                                                                    &param_safe,
+                                                                    &decomp_cache,
+                                                                    e.ptr,
+                                                                    e.size,
+                                                                    av,
+                                                                    0,
+                                                                ) == AliasResult::NoAlias
+                                                            }
                                                         }
-                                                    }
-                                                }))
+                                                    }))
                                         });
                                     }
                                 } else {
@@ -457,20 +532,41 @@ impl FunctionPass for GvnPass {
                                     } else {
                                         ops
                                     };
+                                    if !mem_state.is_empty() {
+                                        for &w in args {
+                                            let av = resolve_val(&replacements, ValueId::new(w));
+                                            if func.value_type(av) == Some(TypeId::PTR) {
+                                                ensure_decomp(&mut decomp_cache, func, module, av);
+                                            }
+                                        }
+                                    }
                                     mem_state.retain(|e| {
                                         ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
-                                            || (ptr_base_slot(func, e.ptr).is_some_and(|s| {
+                                            || ((ptr_base_slot(func, e.ptr).is_some_and(|s| {
                                                 escapes.get(s.index()).copied()
                                                     == Some(EscapeKind::ArgEscape)
-                                            }) && args.iter().all(|&w| {
-                                                let av =
-                                                    resolve_val(&replacements, ValueId::new(w));
-                                                func.value_type(av) != Some(TypeId::PTR)
-                                                    || alias_with_module(
-                                                        func, module, &escapes, e.ptr, e.size, av,
-                                                        0,
-                                                    ) == AliasResult::NoAlias
-                                            }))
+                                            }) || ptr_base_safe_noalias_param(
+                                                func,
+                                                &param_safe,
+                                                e.ptr,
+                                            )
+                                            .is_some())
+                                                && args.iter().all(|&w| {
+                                                    let av =
+                                                        resolve_val(&replacements, ValueId::new(w));
+                                                    func.value_type(av) != Some(TypeId::PTR)
+                                                        || alias_cached(
+                                                            func,
+                                                            module,
+                                                            &escapes,
+                                                            &param_safe,
+                                                            &decomp_cache,
+                                                            e.ptr,
+                                                            e.size,
+                                                            av,
+                                                            0,
+                                                        ) == AliasResult::NoAlias
+                                                }))
                                     });
                                 }
                                 continue;
@@ -489,9 +585,20 @@ impl FunctionPass for GvnPass {
                                     let dst = resolve_val(&replacements, ValueId::new(ops[0]));
                                     let len = const_int_of(func, ValueId::new(ops[2]))
                                         .map_or(0, |(c, _)| u64::try_from(c).unwrap_or(0));
+                                    if !mem_state.is_empty() {
+                                        ensure_decomp(&mut decomp_cache, func, module, dst);
+                                    }
                                     mem_state.retain(|e| {
-                                        alias_with_module(
-                                            func, module, &escapes, dst, len, e.ptr, e.size,
+                                        alias_cached(
+                                            func,
+                                            module,
+                                            &escapes,
+                                            &param_safe,
+                                            &decomp_cache,
+                                            dst,
+                                            len,
+                                            e.ptr,
+                                            e.size,
                                         ) == AliasResult::NoAlias
                                     });
                                 }
@@ -731,9 +838,7 @@ impl FunctionPass for GvnPass {
         // Apply all canonical replacements safely (never modifying raw align/slot/block words).
         if !dead_insts.is_empty() {
             apply_replacements(func, &replacements);
-            for iid in dead_insts {
-                unlink_inst_clean(func, iid);
-            }
+            batch_unlink_insts_clean(func, &dead_insts);
         }
 
         if !branches_to_fold.is_empty() {
@@ -766,6 +871,42 @@ impl FunctionPass for GvnPass {
 /// non-pow2 constant `C`, and `C != -1` for signed): moves the pure `div(x, C)`
 /// immediately before `rem(x, C)` so the dominator walk shares the quotient and rewrites
 /// `rem(x, C)` to `x - q * C`.
+#[inline]
+fn ensure_decomp(
+    cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    func: &Function,
+    module: Option<&Module>,
+    ptr: ValueId,
+) {
+    if ptr.is_valid() {
+        cache
+            .entry(ptr)
+            .or_insert_with(|| decompose_ptr(func, module, ptr));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn alias_cached(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    cache: &FxHashMap<ValueId, PtrDecomp>,
+    p1: ValueId,
+    sz1: u64,
+    p2: ValueId,
+    sz2: u64,
+) -> AliasResult {
+    if p1.is_valid()
+        && p2.is_valid()
+        && let (Some(d1), Some(d2)) = (cache.get(&p1), cache.get(&p2))
+    {
+        return alias_decomposed_with_param_safe(func, escapes, param_safe, d1, sz1, d2, sz2);
+    }
+    alias_with_module_and_param_safe(func, module, escapes, param_safe, p1, sz1, p2, sz2)
+}
+
 fn hoist_same_block_div_before_rem(func: &mut Function) -> bool {
     let mut moved_any = false;
     for bi in 0..func.blocks.len() {
@@ -1896,6 +2037,147 @@ mod tests {
                     "EXACT flag must be cleared on UDiv shared with URem"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gvn_noalias_param_preserves_across_disjoint_call_and_invalidates_if_escaped() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: unescaped NO_ALIAS param preserves stored/loaded value across both a
+        // disjoint call and a bounded `param_write_end` call on the same param.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let write_lo = mb.declare_function(
+                "write_first_8",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(write_lo);
+                let p = fb.param(0);
+                let v = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                fb.store(p, v, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(write_lo)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let mut_other = mb.declare_extern(
+                "ext_mut_other",
+                wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+
+            let fid = mb.declare_function(
+                "gvn_noalias_param_disjoint",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let p_state = fb.param(0);
+                let p_other = fb.param(1);
+                let v = fb.param(2);
+                fb.add_value_flags(p_state, ValueFlags::NO_ALIAS);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let p_hi = fb.ptr_offset(p_state, c8);
+                let before = fb.load(p_hi, TypeId::I64, 8);
+                fb.call(mut_other, &[p_other], TypeId::VOID, None, None);
+                fb.call(write_lo, &[p_state, v], TypeId::VOID, None, None);
+                let after = fb.load(p_hi, TypeId::I64, 8);
+                let sum = fb.add(before, after);
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let loads = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(
+                loads, 1,
+                "second load from non-captured NO_ALIAS param should forward past disjoint & prefix-write calls"
+            );
+        }
+
+        // Negative: stored/escaped NO_ALIAS param must NOT forward across a call reading the escape sink.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let mut_indirect = mb.declare_function(
+                "mut_through_sink",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(mut_indirect);
+                let sink = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p = fb.load(sink, TypeId::PTR, 8);
+                let c99 = fb.const_int(TypeId::I64, 99);
+                fb.store(p, c99, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+
+            let fid = mb.declare_function(
+                "gvn_noalias_param_escaped",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let p_state = fb.param(0);
+                let sink = fb.param(1);
+                fb.add_value_flags(p_state, ValueFlags::NO_ALIAS);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c7 = fb.const_int(TypeId::I64, 7);
+                fb.store(p_state, c7, 8);
+                fb.store(sink, p_state, 8);
+                fb.call(mut_indirect, &[sink], TypeId::VOID, None, None);
+                let reloaded = fb.load(p_state, TypeId::I64, 8);
+                fb.ret(&[reloaded]);
+                fb.finish();
+            }
+
+            let m = mb.finish();
+            let mut after = m.clone();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let mut interp = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let p_buf = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+            let sink_buf = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+            let out = interp
+                .run(fid, &[InterpValue::Ptr(p_buf), InterpValue::Ptr(sink_buf)])
+                .unwrap();
+            assert_eq!(
+                out.status,
+                wz_ir::InterpStatus::Returned(vec![InterpValue::i64(99)]),
+                "escaped NO_ALIAS param must reload 99 after indirect mutation, never forward stale 7"
+            );
         }
     }
 }

@@ -151,8 +151,13 @@ pub struct DebugUnitInfo {
     pub vtable_debug_names: Vec<String>,
     /// Per-instruction source locations, in emission order.
     pub inst_locs: Vec<DebugInstLoc>,
-    /// When `true`, only line-table data (`files`, `locs`, `inst_locs`) is collected;
-    /// variable declarations, bindings, scopes, and vtable debug names are skipped.
+    /// Per-function dense `InstId -> WzDebugLoc` table (indexed by `FuncId::index()`
+    /// then `InstId::index()`, with `WzDebugLoc(0)` meaning unanchored) so recording
+    /// during lowering avoids per-instruction `FxHashMap` hashing and line-table
+    /// emission looks up each `InstId` in O(1) without binary search.
+    inst_locs_by_func: Vec<Vec<WzDebugLoc>>,
+    /// When `true`, only line-table data (`files`, `locs`, `inst_locs` / `inst_locs_by_func`)
+    /// is collected; variable declarations, bindings, scopes, and vtable debug names are skipped.
     pub line_tables_only: bool,
     /// O(1) lookup table for [`Self::intern_file`].
     file_index: FxHashMap<String, u32>,
@@ -161,6 +166,8 @@ pub struct DebugUnitInfo {
     source_file_cache: FxHashMap<StableSourceFileId, u32>,
     /// O(1) memoization of `(scope, inlined_at, span.lo().0)` -> [`WzDebugLoc`].
     loc_cache: FxHashMap<(WzDebugScope, Option<WzDebugLoc>, u32), WzDebugLoc>,
+    /// Fast line-table-only memoization of `span.lo().0` -> [`WzDebugLoc`].
+    line_loc_cache: FxHashMap<u32, WzDebugLoc>,
     /// Variable binding events, in emission order.
     pub var_bindings: Vec<DebugVarBinding>,
     /// Set when an IR transformation that does not preserve `InstId`/`ValueId`
@@ -181,7 +188,10 @@ impl DebugUnitInfo {
 
     /// Returns `true` if no per-instruction or variable information was recorded.
     pub fn is_empty(&self) -> bool {
-        self.inst_locs.is_empty() && self.vars.is_empty() && self.var_bindings.is_empty()
+        self.inst_locs.is_empty()
+            && self.inst_locs_by_func.is_empty()
+            && self.vars.is_empty()
+            && self.var_bindings.is_empty()
     }
 
     /// Resolves a [`WzDebugLoc`] handle to its recorded source location.
@@ -198,11 +208,72 @@ impl DebugUnitInfo {
     #[inline]
     pub fn record_inst_loc(&mut self, func: FuncId, inst: InstId, loc: WzDebugLoc) {
         self.inst_locs.push(DebugInstLoc { func, inst, loc });
+        self.record_inst_loc_indexed(func, inst, loc);
     }
 
-    /// Returns `(InstId, source location)` pairs recorded for `func`, in emission order
-    /// (computed lazily from `inst_locs` so lowering avoids maintaining a duplicate map).
+    /// Records the source location of one emitted IR instruction into the dense
+    /// per-function table only (skipping the redundant flat `inst_locs` mirror for
+    /// line-table emitters).
+    #[inline]
+    pub(crate) fn record_inst_loc_indexed(&mut self, func: FuncId, inst: InstId, loc: WzDebugLoc) {
+        if loc.0 == 0 {
+            if let Some(entries) = self.inst_locs_by_func.get_mut(func.index())
+                && let Some(slot) = entries.get_mut(inst.index())
+            {
+                *slot = WzDebugLoc::default();
+            }
+            return;
+        }
+        let fidx = func.index();
+        if fidx >= self.inst_locs_by_func.len() {
+            self.inst_locs_by_func.resize_with(fidx + 1, Vec::new);
+        }
+        let entries = &mut self.inst_locs_by_func[fidx];
+        let iidx = inst.index();
+        if iidx == entries.len() {
+            entries.push(loc);
+        } else if iidx < entries.len() {
+            entries[iidx] = loc;
+        } else {
+            entries.resize(iidx, WzDebugLoc::default());
+            entries.push(loc);
+        }
+    }
+
+    /// Returns the dense per-function `InstId -> WzDebugLoc` slice when indexed
+    /// (empty sentinel `WzDebugLoc(0)` means no location recorded for that `InstId`).
+    #[inline]
+    pub(crate) fn inst_locs_for(&self, func: FuncId) -> Option<&[WzDebugLoc]> {
+        self.inst_locs_by_func
+            .get(func.index())
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    /// Exposes the dense per-function table for content-addressed debug cache hashing.
+    #[inline]
+    pub(crate) fn inst_locs_by_func(&self) -> &[Vec<WzDebugLoc>] {
+        &self.inst_locs_by_func
+    }
+
+    /// Returns `(InstId, source location)` pairs recorded for `func`, in `InstId` order
+    /// (the input a machine backend needs to build its line table).
     pub fn line_table_for(&self, func: FuncId) -> Vec<(InstId, DebugSourceLoc)> {
+        if !self.inst_locs_by_func.is_empty() {
+            return self
+                .inst_locs_by_func
+                .get(func.index())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &loc)| {
+                            self.loc(loc).map(|l| (InstId::from_usize(idx), *l))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         self.inst_locs
             .iter()
             .filter(|e| e.func == func)
@@ -217,8 +288,12 @@ impl DebugUnitInfo {
 
     /// Drops all IR-anchored records after a renumbering IR transformation.
     pub fn invalidate_ir_anchors(&mut self) {
-        if !self.inst_locs.is_empty() || !self.var_bindings.is_empty() {
+        if !self.inst_locs.is_empty()
+            || !self.inst_locs_by_func.is_empty()
+            || !self.var_bindings.is_empty()
+        {
             self.inst_locs.clear();
+            self.inst_locs_by_func.clear();
             self.var_bindings.clear();
             for v in &mut self.vars {
                 v.slot = None;
@@ -301,6 +376,17 @@ impl<'tcx> DebugInfoCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
     }
 }
 
+impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
+    fn intern_source_file(&mut self, sf: &SourceFile) -> u32 {
+        if let Some(&id) = self.cx.dbg_file_id_cache.borrow().get(&sf.stable_id) {
+            return id;
+        }
+        let id = self.cx.state.borrow_mut().debug.intern_source_file(sf);
+        self.cx.dbg_file_id_cache.borrow_mut().insert(sf.stable_id, id);
+        id
+    }
+}
+
 impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
     fn dbg_scope_fn(
         &mut self,
@@ -352,6 +438,12 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         loc: Self::DILocation,
         discriminator: u32,
     ) -> Option<Self::DILocation> {
+        if !self.cx.record_ir_dbg_anchors {
+            return Some(WzDebugLoc::default());
+        }
+        if self.cx.debug_line_tables_only() {
+            return Some(loc);
+        }
         let mut st = self.cx.state.borrow_mut();
         let idx = loc.0.checked_sub(1)? as usize;
         let mut cloned = *st.debug.locs.get(idx)?;
@@ -365,6 +457,30 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         inlined_at: Option<Self::DILocation>,
         span: Span,
     ) -> Self::DILocation {
+        if !self.cx.record_ir_dbg_anchors {
+            return WzDebugLoc::default();
+        }
+        if self.cx.debug_line_tables_only() {
+            let pos = span.lo();
+            if let Some(&cached) = self.cx.state.borrow().debug.line_loc_cache.get(&pos.0) {
+                return cached;
+            }
+            let (file_id, line) = match self.cx.tcx.sess.source_map().lookup_line(pos) {
+                Ok(fl) => (self.intern_source_file(&fl.sf), fl.line as u32 + 1),
+                Err(sf) => (self.intern_source_file(&sf), 1),
+            };
+            let mut st = self.cx.state.borrow_mut();
+            let id = st.debug.add_loc(DebugSourceLoc {
+                file_id,
+                line,
+                col: 0,
+                scope: WzDebugScope::default(),
+                inlined_at: None,
+                discriminator: 0,
+            });
+            st.debug.line_loc_cache.insert(pos.0, id);
+            return id;
+        }
         let key = (scope, inlined_at, span.lo().0);
         if let Some(&cached) = self.cx.state.borrow().debug.loc_cache.get(&key) {
             return cached;
@@ -420,7 +536,17 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             VariableKind::ArgumentVariable(idx) => (true, idx as u32),
             VariableKind::LocalVariable => (false, 0),
         };
-        let type_name = rustc_middle::ty::print::with_no_trimmed_paths!(variable_type.to_string());
+        let type_name = if let Some(cached) = self.cx.dbg_type_name_cache.borrow().get(&variable_type)
+        {
+            cached.clone()
+        } else {
+            let s = rustc_middle::ty::print::with_no_trimmed_paths!(variable_type.to_string());
+            self.cx
+                .dbg_type_name_cache
+                .borrow_mut()
+                .insert(variable_type, s.clone());
+            s
+        };
         let layout = self.cx.spanned_layout_of(variable_type, span);
         let (type_size, type_align) = (layout.size.bytes(), layout.align.bytes());
         let mut st = self.cx.state.borrow_mut();
@@ -508,7 +634,9 @@ impl<'a, 'tcx> DebugInfoBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn set_dbg_loc(&mut self, dbg_loc: Self::DILocation) {
-        self.cur_dbg_loc = Some(dbg_loc);
+        if self.cx.record_ir_dbg_anchors {
+            self.cur_dbg_loc = Some(dbg_loc);
+        }
     }
 
     fn clear_dbg_loc(&mut self) {
@@ -544,7 +672,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         indirect_offsets: &[Size],
         fragment: &Option<Range<Size>>,
     ) {
-        if self.cx.debug_line_tables_only() {
+        if !self.cx.record_ir_dbg_anchors || self.cx.debug_line_tables_only() {
             return;
         }
         let mut st = self.cx.state.borrow_mut();
@@ -627,5 +755,53 @@ mod tests {
             assert!(!dbg.files[0].path.contains("/workspace/seed"));
             assert_eq!(dbg.source_file_cache.get(&sf.stable_id), Some(&id1));
         });
+    }
+
+    #[test]
+    fn dense_inst_locs_preserves_exact_anchors_and_unanchored_gaps() {
+        use super::{DebugSourceLoc, WzDebugLoc};
+        use crate::repr::WzDebugScope;
+        use wz_ir::{FuncId, InstId};
+
+        let mut dbg = DebugUnitInfo::default();
+        let f0 = dbg.intern_file("src/lib.rs");
+        let loc_a = dbg.add_loc(DebugSourceLoc {
+            file_id: f0,
+            line: 10,
+            col: 1,
+            scope: WzDebugScope::default(),
+            inlined_at: None,
+            discriminator: 0,
+        });
+        let loc_b = dbg.add_loc(DebugSourceLoc {
+            file_id: f0,
+            line: 20,
+            col: 2,
+            scope: WzDebugScope::default(),
+            inlined_at: None,
+            discriminator: 0,
+        });
+        let fn0 = FuncId::from_usize(0);
+        let fn1 = FuncId::from_usize(1);
+
+        // Record inst 0 and inst 3 with an unanchored gap at insts 1..3 (e.g. hoisted const /
+        // LifetimeStart / clear_dbg_loc) and an overwrite on inst 3.
+        dbg.record_inst_loc_indexed(fn0, InstId::from_usize(0), loc_a);
+        dbg.record_inst_loc_indexed(fn0, InstId::from_usize(3), loc_a);
+        dbg.record_inst_loc_indexed(fn0, InstId::from_usize(3), loc_b);
+
+        let slice = dbg.inst_locs_for(fn0).expect("fn0 indexed");
+        assert_eq!(slice.len(), 4);
+        assert_eq!(slice[0], loc_a);
+        assert_eq!(slice[1], WzDebugLoc::default());
+        assert_eq!(slice[2], WzDebugLoc::default());
+        assert_eq!(slice[3], loc_b);
+        assert!(dbg.inst_locs_for(fn1).is_none());
+
+        let table = dbg.line_table_for(fn0);
+        assert_eq!(table.len(), 2);
+        assert_eq!((table[0].0, table[0].1.line), (InstId::from_usize(0), 10));
+        assert_eq!((table[1].0, table[1].1.line), (InstId::from_usize(3), 20));
+        assert!(dbg.line_table_for(fn1).is_empty());
     }
 }

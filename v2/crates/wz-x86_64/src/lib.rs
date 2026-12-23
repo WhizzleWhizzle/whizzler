@@ -167,6 +167,13 @@ pub struct MonoSymContext<'a> {
     pub patchable_min_prefix: usize,
 }
 
+/// Outcome of [`MonoBodyHook::lookup`]: either a cache hit or an optional opaque miss token
+/// carrying precomputed canonicalization state into [`MonoBodyHook::store`].
+pub enum MonoLookup<T> {
+    Hit(T),
+    Miss(Option<Box<dyn std::any::Any>>),
+}
+
 /// Optional per-function post-optimization machine-code body cache hook.
 ///
 /// Implemented by `wz-mir` on top of `wz_opt::passes::mono_cache` and
@@ -181,16 +188,17 @@ pub trait MonoBodyHook: Sync {
         ctx: &MonoSymContext<'_>,
         func: &wz_ir::Function,
         alloc_sym: &mut dyn FnMut() -> SymRef,
-    ) -> Option<(CompiledFunction, Vec<CompiledFunclet>)>;
+    ) -> MonoLookup<(CompiledFunction, Vec<CompiledFunclet>)>;
 
     /// Extracts and stores a freshly compiled `(CompiledFunction, Vec<CompiledFunclet>)` template
-    /// for `func`.
+    /// for `func` using the opaque token returned by [`Self::lookup`] on miss.
     fn store(
         &self,
         ctx: &MonoSymContext<'_>,
         func: &wz_ir::Function,
         compiled: &CompiledFunction,
         funclets: &[CompiledFunclet],
+        miss_token: Box<dyn std::any::Any>,
     );
 }
 
@@ -300,10 +308,10 @@ pub fn compile_module_with_mono_cache_and_threads(
                 legalized = Some(owned);
             }
             let eff_f = legalized.as_ref().unwrap_or(f);
-            if let Some(hook) = mono_cache {
+            let miss_token = if let Some(hook) = mono_cache {
                 let base_sym = mi.peek_next_sym();
                 let mut allocated = 0u32;
-                let hit = {
+                let res = {
                     let sym_ctx = MonoSymContext {
                         module,
                         func_syms: &mi.func_syms,
@@ -321,19 +329,24 @@ pub fn compile_module_with_mono_cache_and_threads(
                     };
                     hook.lookup(&sym_ctx, eff_f, &mut alloc_sym)
                 };
-                if let Some((mut cf, mut fls)) = hit {
-                    mi.advance_next_sym(allocated);
-                    cf.func = eff_f.id;
-                    functions.push(cf);
-                    funclets.append(&mut fls);
-                    continue;
+                match res {
+                    MonoLookup::Hit((mut cf, mut fls)) => {
+                        mi.advance_next_sym(allocated);
+                        cf.func = eff_f.id;
+                        functions.push(cf);
+                        funclets.append(&mut fls);
+                        continue;
+                    }
+                    MonoLookup::Miss(tok) => tok,
                 }
-            }
+            } else {
+                None
+            };
             if seh::uses_msvc_seh(&mi, eff_f) {
                 let (cf, mut fls) =
                     seh::compile_seh_function(&mut mi, eff_f, ctx, &ra_opts, &mut alloc)
                         .map_err(|e| e.in_function(&f.name))?;
-                if let Some(hook) = mono_cache {
+                if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
                     let sym_ctx = MonoSymContext {
                         module,
                         func_syms: &mi.func_syms,
@@ -344,14 +357,14 @@ pub fn compile_module_with_mono_cache_and_threads(
                         emit_debug: ctx.emit_debug,
                         patchable_min_prefix: ctx.patchable_min_prefix,
                     };
-                    hook.store(&sym_ctx, eff_f, &cf, &fls);
+                    hook.store(&sym_ctx, eff_f, &cf, &fls, tok);
                 }
                 functions.push(cf);
                 funclets.append(&mut fls);
             } else {
                 let cf = compile_one(&mi, eff_f, ctx, &ra_opts, &mut alloc)
                     .map_err(|e| e.in_function(&f.name))?;
-                if let Some(hook) = mono_cache {
+                if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
                     let sym_ctx = MonoSymContext {
                         module,
                         func_syms: &mi.func_syms,
@@ -362,7 +375,7 @@ pub fn compile_module_with_mono_cache_and_threads(
                         emit_debug: ctx.emit_debug,
                         patchable_min_prefix: ctx.patchable_min_prefix,
                     };
-                    hook.store(&sym_ctx, eff_f, &cf, &[]);
+                    hook.store(&sym_ctx, eff_f, &cf, &[], tok);
                 }
                 functions.push(cf);
             }
@@ -387,10 +400,10 @@ pub fn compile_module_with_mono_cache_and_threads(
                         legalized = Some(owned);
                     }
                     let eff_f = legalized.as_ref().unwrap_or(f);
-                    if let Some(hook) = mono_cache {
+                    let miss_token = if let Some(hook) = mono_cache {
                         let base_sym = mi.peek_next_sym();
                         let mut allocated = 0u32;
-                        let hit = {
+                        let res = {
                             let sym_ctx = MonoSymContext {
                                 module,
                                 func_syms: &mi.func_syms,
@@ -408,16 +421,21 @@ pub fn compile_module_with_mono_cache_and_threads(
                             };
                             hook.lookup(&sym_ctx, eff_f, &mut alloc_sym)
                         };
-                        if let Some((mut cf, mut fls)) = hit {
-                            mi.advance_next_sym(allocated);
-                            cf.func = eff_f.id;
-                            funclets.append(&mut fls);
-                            return Ok(cf);
+                        match res {
+                            MonoLookup::Hit((mut cf, mut fls)) => {
+                                mi.advance_next_sym(allocated);
+                                cf.func = eff_f.id;
+                                funclets.append(&mut fls);
+                                return Ok(cf);
+                            }
+                            MonoLookup::Miss(tok) => tok,
                         }
-                    }
+                    } else {
+                        None
+                    };
                     let (cf, mut fls) =
                         seh::compile_seh_function(&mut mi, eff_f, ctx, &ra_opts, &mut alloc)?;
-                    if let Some(hook) = mono_cache {
+                    if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
                         let sym_ctx = MonoSymContext {
                             module,
                             func_syms: &mi.func_syms,
@@ -428,7 +446,7 @@ pub fn compile_module_with_mono_cache_and_threads(
                             emit_debug: ctx.emit_debug,
                             patchable_min_prefix: ctx.patchable_min_prefix,
                         };
-                        hook.store(&sym_ctx, eff_f, &cf, &fls);
+                        hook.store(&sym_ctx, eff_f, &cf, &fls, tok);
                     }
                     funclets.append(&mut fls);
                     Ok(cf)
@@ -592,7 +610,7 @@ fn compile_non_seh_one(
         legalized = Some(owned);
     }
     let eff_f = legalized.as_ref().unwrap_or(f);
-    if let Some(hook) = mono_cache {
+    let miss_token = if let Some(hook) = mono_cache {
         let sym_ctx = MonoSymContext {
             module: mi.module,
             func_syms: &mi.func_syms,
@@ -608,16 +626,19 @@ fn compile_non_seh_one(
             allocated = allocated.saturating_add(1);
             SymRef(0)
         };
-        if let Some((mut cf, fls)) = hook.lookup(&sym_ctx, eff_f, &mut alloc_sym)
-            && allocated == 0
-            && fls.is_empty()
-        {
-            cf.func = eff_f.id;
-            return Ok(cf);
+        match hook.lookup(&sym_ctx, eff_f, &mut alloc_sym) {
+            MonoLookup::Hit((mut cf, fls)) if allocated == 0 && fls.is_empty() => {
+                cf.func = eff_f.id;
+                return Ok(cf);
+            }
+            MonoLookup::Hit(_) => None,
+            MonoLookup::Miss(tok) => tok,
         }
-    }
+    } else {
+        None
+    };
     let cf = compile_one(mi, eff_f, ctx, ra_opts, alloc)?;
-    if let Some(hook) = mono_cache {
+    if let (Some(hook), Some(tok)) = (mono_cache, miss_token) {
         let sym_ctx = MonoSymContext {
             module: mi.module,
             func_syms: &mi.func_syms,
@@ -628,7 +649,7 @@ fn compile_non_seh_one(
             emit_debug: ctx.emit_debug,
             patchable_min_prefix: ctx.patchable_min_prefix,
         };
-        hook.store(&sym_ctx, eff_f, &cf, &[]);
+        hook.store(&sym_ctx, eff_f, &cf, &[], tok);
     }
     Ok(cf)
 }

@@ -42,6 +42,13 @@ impl FunctionPass for FillMemsetPass {
         if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
+        let has_store = (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi))
+                .any(|iid| func.insts[iid.index()].op == Opcode::Store)
+        });
+        if !has_store {
+            return Ok(PreservedAnalyses::ALL);
+        }
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let ptr_bits = (ptr_bytes * 8) as u8;

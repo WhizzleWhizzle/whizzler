@@ -363,16 +363,21 @@ pub fn encode_wzlt_bundle_with_meta(
     })
     .to_string()
     .into_bytes();
-    let sym_summary =
-        ModuleSymbolSummary::from_ir_with_used(&meta.module_name, ir, &meta.used_symbols)
-            .to_json_bytes();
-
     let flags = if is_thin { WZLT_FLAG_THIN_LTO } else { 0 };
     let mut builder = LtoEnvelopeBuilder::with_flags(flags);
     builder
         .add_record(RecordKind::WzirBitcode, 0, wzir_bytes)
-        .add_record(RecordKind::TargetMeta, 0, target_meta)
-        .add_record(RecordKind::ModuleSummary, 0, sym_summary);
+        .add_record(RecordKind::TargetMeta, 0, target_meta);
+    // Only emit JSON `ModuleSummary` for ThinLocal/ThinLTO bitcode where `prepare_thin`
+    // indexes summaries without decoding IR. Lazy `.rlib` bundles (`!is_thin`) are read
+    // via `decode_wzlt_bundle_full` directly, and `decode_wzlt_summary` already falls back
+    // to decoding IR if ever invoked on a non-thin bundle.
+    if is_thin {
+        let sym_summary =
+            ModuleSymbolSummary::from_ir_with_used(&meta.module_name, ir, &meta.used_symbols)
+                .to_json_bytes();
+        builder.add_record(RecordKind::ModuleSummary, 0, sym_summary);
+    }
     builder
         .encode()
         .map_err(|e| format!("failed to encode WZLT v1 envelope: {e}"))

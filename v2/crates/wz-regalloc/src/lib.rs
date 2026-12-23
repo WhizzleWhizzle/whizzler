@@ -105,6 +105,60 @@ pub fn allocate<F: MachineFunc>(func: &F, env: &MachineEnv) -> Result<AllocOutpu
     Ok(out)
 }
 
+/// Validated, precomputed register environment reusable across all functions in a module.
+#[derive(Clone, Debug)]
+pub struct PreparedEnv {
+    env: MachineEnv,
+    info: env::EnvInfo,
+}
+
+impl PreparedEnv {
+    /// Validates `env` once and precomputes per-register lookup tables.
+    pub fn new(env: MachineEnv) -> Result<Self, RegallocError> {
+        env.validate()?;
+        let info = env::EnvInfo::new(&env);
+        Ok(Self { env, info })
+    }
+
+    /// Underlying [`MachineEnv`].
+    #[inline]
+    pub fn env(&self) -> &MachineEnv {
+        &self.env
+    }
+}
+
+/// Allocates registers for `func` into `out` using a pre-validated [`PreparedEnv`],
+/// avoiding redundant per-function `env.validate()` and `EnvInfo::new()` allocations.
+pub fn allocate_into_prepared<F: MachineFunc>(
+    func: &F,
+    prepared: &PreparedEnv,
+    opts: &RegallocOptions,
+    out: &mut AllocOutput,
+) -> Result<(), RegallocError> {
+    let verify_now = opts.verify || verify_enabled();
+    let handled = (opts.fast_path && fast_path::try_allocate(func, &prepared.env, out))
+        || (opts.fast_o0 && {
+            if opts.validate_input || verify_now {
+                func::validate(func, &prepared.env)?;
+            }
+            o0_alloc::try_allocate(func, &prepared.env, verify_now, out)
+        });
+    if !handled {
+        allocate_full_with_info(
+            func,
+            &prepared.env,
+            &prepared.info,
+            opts.validate_input || verify_now,
+            opts.fast_o0,
+            out,
+        )?;
+    }
+    if verify_now {
+        verify(func, &prepared.env, out)?;
+    }
+    Ok(())
+}
+
 /// Allocates registers for `func` into `out`, reusing its buffers.
 pub fn allocate_into<F: MachineFunc>(
     func: &F,
@@ -122,7 +176,15 @@ pub fn allocate_into<F: MachineFunc>(
             o0_alloc::try_allocate(func, env, do_verify, out)
         });
     if !handled {
-        allocate_full_validated(func, env, opts.validate_input || opts.verify, out)?;
+        let info = env::EnvInfo::new(env);
+        allocate_full_with_info(
+            func,
+            env,
+            &info,
+            opts.validate_input || do_verify,
+            opts.fast_o0,
+            out,
+        )?;
     }
     if do_verify {
         verify(func, env, out)?;
@@ -140,24 +202,26 @@ pub fn try_fast_path<F: MachineFunc>(func: &F, env: &MachineEnv, out: &mut Alloc
 /// Runs only the full allocator (§3), without verification.
 pub fn allocate_full<F: MachineFunc>(func: &F, env: &MachineEnv, out: &mut AllocOutput) -> Result<(), RegallocError> {
     env.validate()?;
-    allocate_full_validated(func, env, true, out)
+    let info = env::EnvInfo::new(env);
+    allocate_full_with_info(func, env, &info, true, false, out)
 }
 
-fn allocate_full_validated<F: MachineFunc>(
+fn allocate_full_with_info<F: MachineFunc>(
     func: &F,
     env: &MachineEnv,
-    validate_input: bool,
+    info: &env::EnvInfo,
+    validate_func: bool,
+    fast_o0: bool,
     out: &mut AllocOutput,
 ) -> Result<(), RegallocError> {
-    if validate_input || cfg!(debug_assertions) || verify_regalloc_env() {
+    if validate_func || cfg!(debug_assertions) || verify_regalloc_env() {
         func::validate(func, env)?;
     }
-    let info = env::EnvInfo::new(env);
-    let a = analysis::analyze(func, &info)?;
-    let mut al = alloc::Allocator::new(&a, &info)?;
+    let a = analysis::analyze(func, info)?;
+    let mut al = alloc::Allocator::new_with_options(&a, info, fast_o0)?;
     al.run()?;
     out.clear();
-    resolve::resolve(env, &info, &a, &al, out)?;
+    resolve::resolve(env, info, &a, &al, fast_o0, out)?;
     out.clobbered_callee_saved = resolve::clobbered_callee_saved(func, info.callee_saved, out);
     out.stats = al.stats;
     Ok(())

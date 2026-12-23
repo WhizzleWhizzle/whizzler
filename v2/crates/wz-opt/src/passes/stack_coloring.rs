@@ -58,12 +58,58 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_info = analyses.cfg(func).clone();
+        // Fast pre-scan: coloring requires at least 2 slots with explicit LifetimeStart
+        // and LifetimeEnd markers. Skip CfgInfo/escape/origin analyses when fewer exist.
+        let num_slots = func.slots.len();
+        let mut saw_start = vec![false; num_slots];
+        let mut saw_end = vec![false; num_slots];
+        let mut eligible_pairs = 0usize;
+        'prescan: for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                match inst.op {
+                    Opcode::LifetimeStart => {
+                        if let Some(&raw) = func.inst_raw_operands(&inst).first() {
+                            let s = SlotId::new(raw).index();
+                            if s < num_slots && !saw_start[s] {
+                                saw_start[s] = true;
+                                if saw_end[s] {
+                                    eligible_pairs += 1;
+                                    if eligible_pairs >= 2 {
+                                        break 'prescan;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::LifetimeEnd => {
+                        if let Some(&raw) = func.inst_raw_operands(&inst).first() {
+                            let s = SlotId::new(raw).index();
+                            if s < num_slots && !saw_end[s] {
+                                saw_end[s] = true;
+                                if saw_start[s] {
+                                    eligible_pairs += 1;
+                                    if eligible_pairs >= 2 {
+                                        break 'prescan;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if eligible_pairs < 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let cfg_info = analyses.cfg(func);
         if cfg_info.rpo().is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let changed = color_stack_slots(func, &cfg_info);
+        let changed = color_stack_slots(func, cfg_info);
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)

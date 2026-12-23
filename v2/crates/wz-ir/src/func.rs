@@ -557,6 +557,154 @@ impl Function {
         self.inst_links[id.index()] = InstLink::default();
     }
 
+    /// Prunes unreferenced entries from `aux_calls`, `aux_eh`, and `aux_asm` (such as
+    /// calls eliminated by inlining or dead-code removal), scrubs dead unlinked slots so
+    /// `wz-ir` codec validation remains valid, and rewrites live `inst.aux` indices in place.
+    pub fn compact_aux_tables(&mut self) {
+        let n_calls = self.aux_calls.len();
+        let n_eh = self.aux_eh.len();
+        let n_asm = self.aux_asm.len();
+        if n_calls == 0 && n_eh == 0 && n_asm == 0 {
+            return;
+        }
+        let mut call_used = vec![false; n_calls];
+        let mut eh_used = vec![false; n_eh];
+        let mut asm_used = vec![false; n_asm];
+        let mut live_calls = 0usize;
+        let mut live_eh = 0usize;
+        let mut live_asm = 0usize;
+
+        for bi in 0..self.blocks.len() {
+            for iid in self.block_insts(BlockId::from_usize(bi)) {
+                let inst = self.insts[iid.index()];
+                let aux = inst.aux as usize;
+                match inst.op {
+                    Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke => {
+                        if aux < n_calls && !call_used[aux] {
+                            call_used[aux] = true;
+                            live_calls += 1;
+                        }
+                    }
+                    Opcode::LandingPad | Opcode::CatchSwitch => {
+                        if aux < n_eh && !eh_used[aux] {
+                            eh_used[aux] = true;
+                            live_eh += 1;
+                        }
+                    }
+                    Opcode::InlineAsm if aux < n_asm && !asm_used[aux] => {
+                        asm_used[aux] = true;
+                        live_asm += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if live_calls == n_calls && live_eh == n_eh && live_asm == n_asm {
+            return;
+        }
+
+        // Scrub unlinked slots referencing compacted aux tables or globals so codec
+        // validation over `self.insts` never observes out-of-bounds aux indices.
+        for (idx, link) in self.inst_links.iter().enumerate() {
+            if link.block.is_invalid() {
+                let inst = &mut self.insts[idx];
+                if matches!(
+                    inst.op,
+                    Opcode::Call
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::Invoke
+                        | Opcode::LandingPad
+                        | Opcode::CatchSwitch
+                        | Opcode::InlineAsm
+                        | Opcode::AddrOfGlobal
+                ) {
+                    inst.op = if inst.result.is_valid() {
+                        Opcode::ConstUndef
+                    } else {
+                        Opcode::Unreachable
+                    };
+                    inst.flags = InstFlags::NONE;
+                    inst.ops_start = 0;
+                    inst.ops_len = 0;
+                    inst.aux = 0;
+                }
+            }
+        }
+
+        let mut call_map = vec![0u16; n_calls];
+        if live_calls < n_calls {
+            let mut dst = 0usize;
+            for src in 0..n_calls {
+                if call_used[src] {
+                    call_map[src] = dst as u16;
+                    if dst != src {
+                        self.aux_calls.swap(dst, src);
+                    }
+                    dst += 1;
+                }
+            }
+            self.aux_calls.truncate(dst);
+        }
+
+        let mut eh_map = vec![0u16; n_eh];
+        if live_eh < n_eh {
+            let mut dst = 0usize;
+            for src in 0..n_eh {
+                if eh_used[src] {
+                    eh_map[src] = dst as u16;
+                    if dst != src {
+                        self.aux_eh.swap(dst, src);
+                    }
+                    dst += 1;
+                }
+            }
+            self.aux_eh.truncate(dst);
+        }
+
+        let mut asm_map = vec![0u16; n_asm];
+        if live_asm < n_asm {
+            let mut dst = 0usize;
+            for src in 0..n_asm {
+                if asm_used[src] {
+                    asm_map[src] = dst as u16;
+                    if dst != src {
+                        self.aux_asm.swap(dst, src);
+                    }
+                    dst += 1;
+                }
+            }
+            self.aux_asm.truncate(dst);
+        }
+
+        for bi in 0..self.blocks.len() {
+            let mut cur = self.blocks[bi].first_inst;
+            let mut remaining = self.insts.len();
+            while cur.is_valid() && remaining > 0 {
+                remaining -= 1;
+                let idx = cur.index();
+                let next = self.inst_links[idx].next;
+                let inst = &mut self.insts[idx];
+                match inst.op {
+                    Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke
+                        if live_calls < n_calls =>
+                    {
+                        inst.aux = call_map[inst.aux as usize];
+                    }
+                    Opcode::LandingPad | Opcode::CatchSwitch if live_eh < n_eh => {
+                        inst.aux = eh_map[inst.aux as usize];
+                    }
+                    Opcode::InlineAsm if live_asm < n_asm => {
+                        inst.aux = asm_map[inst.aux as usize];
+                    }
+                    _ => {}
+                }
+                cur = next;
+            }
+        }
+    }
+
     /// Iterates over instructions in `bb` from `first_inst` to `last_inst`.
     ///
     /// Bounded by `self.insts.len()` so corrupted cyclic links never loop infinitely.

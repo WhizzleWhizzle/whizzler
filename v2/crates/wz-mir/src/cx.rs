@@ -60,8 +60,6 @@ pub struct WzModule {
     pub data_aliases: Vec<(DataId, DataId, Linkage, Visibility)>,
     /// Symbols marked `#[used]` / `#[used(linker)]`.
     pub used_symbols: Vec<String>,
-    /// Lowered ABI descriptors per function (used by downstream emitters & LTO).
-    pub fn_sig_meta: FxHashMap<FuncId, WzFnSigDef>,
     /// Optimizer/emitter pipeline and session codegen settings of the backend that
     /// produced this module. `WriteBackendMethods::{optimize, codegen}` are associated
     /// functions without `&self`, so the backend's own pipeline travels with the module
@@ -89,7 +87,6 @@ impl WzModule {
             fn_aligns: FxHashMap::default(),
             data_aliases: Vec::new(),
             used_symbols: Vec::new(),
-            fn_sig_meta: FxHashMap::default(),
             target_machine: None,
             pre_lto_only: false,
         }
@@ -110,7 +107,7 @@ pub enum HoistedConstKey {
     Zero(TypeId),
     Undef(TypeId),
     Poison(TypeId),
-    Vec(TypeId, [u8; 64], u8),
+    Vec(TypeId, Box<([u8; 64], u8)>),
     IntToPtr(u128),
     GlobalAddr(GlobalRef, i64),
 }
@@ -133,15 +130,32 @@ pub struct FuncBuildState {
     pub dead_sink_bb: Option<BlockId>,
     /// Optional hidden `sret` pointer parameter for `RetAbi::MultiCastSret`.
     pub synthetic_sret_param: Option<ValueId>,
+    /// Expected boolean outcome hints recorded by `likely` / `unlikely` / `expect`
+    /// (`true` => likely true `2000:1`, `false` => likely false `1:2000`), consumed
+    /// when emitting `Opcode::Branch` in `WzBuilder::cond_br` / hinted 1-case `switch`.
+    pub branch_hints: FxHashMap<ValueId, bool>,
+}
+
+/// Returns `true` when IR-interpreter / IR-dump testing is active and stack slots must
+/// be defensively zero-initialized so `wz_ir::Interpreter` never traps on uninitialized
+/// Rust struct/enum padding reads. Native machine targets match LLVM and leave stack
+/// slots uninitialized unless explicitly written.
+#[inline]
+pub fn zero_init_stack_slots_enabled() -> bool {
+    std::env::var_os("WHIZZLER_V2_EMITTER").is_some_and(|v| v == "ir-only")
+        || std::env::var_os("WZ_MIR_DUMP_IR_DIR").is_some()
 }
 
 /// Mutable CGU state protected by `RefCell` inside [`WzCodegenCx`].
 pub struct ModuleState {
     pub name: String,
+    pub sanitized_name: String,
     pub target: TargetSpec,
     pub module: Module,
     pub debug: DebugUnitInfo,
     pub coverage_counters: Vec<CoverageCounterEntry>,
+    /// Whether to defensively zero-initialize every stack slot for `wz_ir::Interpreter`.
+    pub zero_init_slots: bool,
 
     // Interning tables
     pub agg_types: Vec<AggTypeDef>,
@@ -172,12 +186,15 @@ pub struct ModuleState {
 
 impl ModuleState {
     pub fn new(name: String, target: TargetSpec) -> Self {
+        let sanitized_name = sanitize_symbol(&name);
         Self {
             name,
+            sanitized_name,
             target,
             module: Module::new(target),
             debug: DebugUnitInfo::default(),
             coverage_counters: Vec::new(),
+            zero_init_slots: zero_init_stack_slots_enabled(),
             agg_types: Vec::new(),
             agg_type_map: FxHashMap::default(),
             fn_sigs: Vec::new(),
@@ -239,7 +256,7 @@ impl ModuleState {
     pub fn next_anon_name(&mut self, prefix: &str) -> String {
         let n = self.anon_counter;
         self.anon_counter += 1;
-        format!("__wz_{prefix}_{}_{n}", sanitize_symbol(&self.name))
+        format!("__wz_{prefix}_{}_{n}", self.sanitized_name)
     }
 
     /// Computes byte size & alignment of any [`WzType`].
@@ -320,6 +337,7 @@ impl ModuleState {
                     hoisted_consts: FxHashMap::default(),
                     dead_sink_bb: None,
                     synthetic_sret_param,
+                    branch_hints: FxHashMap::default(),
                 },
             );
             self.defined_body_started.insert(func_id);
@@ -460,7 +478,8 @@ impl ModuleState {
                 &[],
                 0,
             ),
-            HoistedConstKey::Vec(ty, bytes, len) => {
+            HoistedConstKey::Vec(ty, ref payload) => {
+                let (bytes, len) = **payload;
                 self.hoist_const_data(func_id, Opcode::ConstVec, ty, ConstData::Vec { bytes, len })
             }
             HoistedConstKey::IntToPtr(addr) => {
@@ -591,10 +610,146 @@ impl ModuleState {
             }
         }
 
-        let mut fn_sig_meta = FxHashMap::default();
-        for (fid, sig_id) in &self.func_sig_map {
-            if let Some(def) = self.fn_sigs.get(sig_id.0 as usize) {
-                fn_sig_meta.insert(*fid, def.clone());
+        // 2. Defensively zero-initialize stack slots only when IR-interpreter / IR-dump
+        //    mode is active (the interpreter traps on uninitialized padding reads; native
+        //    machine backends match LLVM and leave stack slots uninitialized).
+        if self.zero_init_slots {
+            let defined_fids: Vec<FuncId> = self.module.functions.iter().map(|f| f.id).collect();
+            for fid in defined_fids {
+                let Some(entry_jmp) = self.func_build.get(&fid).map(|b| b.entry_jmp) else {
+                    continue;
+                };
+                let slots_to_zero: Vec<(SlotId, u32, u32)> = {
+                    let func = self.module.defined_func(fid).unwrap();
+                    if func.slots.is_empty() || func.blocks.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut has_ls = vec![false; func.slots.len()];
+                        for bb_idx in 0..func.blocks.len() {
+                            let bb = BlockId::from_usize(bb_idx);
+                            for inst_id in func.block_insts(bb) {
+                                let inst = &func.insts[inst_id.index()];
+                                if inst.op == Opcode::LifetimeStart
+                                    && let Some(&raw) = func.inst_raw_operands(inst).first()
+                                {
+                                    let sid = SlotId::new(raw);
+                                    if sid.index() < has_ls.len() {
+                                        has_ls[sid.index()] = true;
+                                    }
+                                }
+                            }
+                        }
+                        func.slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, s)| !has_ls[*idx] && s.size > 0)
+                            .map(|(idx, s)| (SlotId::from_usize(idx), s.size, s.align))
+                            .collect()
+                    }
+                };
+                for (slot, sz, align) in slots_to_zero {
+                    let ptr_v = self.materialize_slot_addr(fid, slot);
+                    let zero_b =
+                        self.materialize_hoisted_const(fid, HoistedConstKey::Int(TypeId::I8, 0));
+                    let len_v = self.materialize_hoisted_const(
+                        fid,
+                        HoistedConstKey::Int(TypeId::I64, u128::from(sz)),
+                    );
+                    let f = self.module.defined_func_mut(fid).unwrap();
+                    let (ops_start, ops_len) =
+                        f.push_operands(&[ptr_v.raw(), zero_b.raw(), len_v.raw(), align]);
+                    f.insert_inst_before(
+                        entry_jmp,
+                        Inst {
+                            op: Opcode::Memset,
+                            flags: InstFlags::NONE,
+                            result: ValueId::INVALID,
+                            ops_start,
+                            ops_len,
+                            aux: 0,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Collapse trivial 2-block straight-line `bb0 -> Jump(bb1)` functions into a
+        //    single entry block `bb0` so `-O0` builds hit `wz-regalloc`'s zero-heap 1-block
+        //    fast path directly and avoid an unnecessary block jump.
+        for func in &mut self.module.functions {
+            if func.blocks.len() != 2
+                || !func.regions.is_empty()
+                || !func.branch_weights.is_empty()
+            {
+                continue;
+            }
+            let bb0 = BlockId::new(0);
+            let bb1 = BlockId::new(1);
+            let last0 = func.blocks[0].last_inst;
+            let first1 = func.blocks[1].first_inst;
+            let last1 = func.blocks[1].last_inst;
+            if last0.is_invalid() || first1.is_invalid() || last1.is_invalid() {
+                continue;
+            }
+            let term0 = func.insts[last0.index()];
+            if term0.op != Opcode::Jump
+                || func.inst_raw_operands(&term0).first().copied() != Some(bb1.raw())
+            {
+                continue;
+            }
+            let first1_op = func.insts[first1.index()].op;
+            if first1_op == Opcode::Phi || first1_op.is_eh_pad() {
+                continue;
+            }
+            let term1_op = func.insts[last1.index()].op;
+            if !matches!(
+                term1_op,
+                Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall | Opcode::Resume
+            ) {
+                continue;
+            }
+            // Detach `last0` (`Jump(bb1)`) from `bb0`.
+            let prev0 = func.inst_links[last0.index()].prev;
+            if prev0.is_valid() {
+                func.inst_links[prev0.index()].next = InstId::INVALID;
+                func.blocks[0].last_inst = prev0;
+            } else {
+                func.blocks[0].first_inst = InstId::INVALID;
+                func.blocks[0].last_inst = InstId::INVALID;
+            }
+            func.inst_links[last0.index()] = wz_ir::InstLink::default();
+            func.insts[last0.index()] = Inst {
+                op: Opcode::Unreachable,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: 0,
+                ops_len: 0,
+                aux: 0,
+            };
+            // Splice `bb1`'s linked list onto the tail of `bb0`.
+            let mut cur = first1;
+            while cur.is_valid() {
+                func.inst_links[cur.index()].block = bb0;
+                cur = func.inst_links[cur.index()].next;
+            }
+            let tail0 = func.blocks[0].last_inst;
+            if tail0.is_valid() {
+                func.inst_links[tail0.index()].next = first1;
+                func.inst_links[first1.index()].prev = tail0;
+                func.blocks[0].last_inst = last1;
+            } else {
+                func.blocks[0].first_inst = first1;
+                func.blocks[0].last_inst = last1;
+            }
+            func.blocks.pop();
+            func.recompute_cfg();
+            if !self.debug.var_bindings.is_empty() {
+                let fid = func.id;
+                for b in &mut self.debug.var_bindings {
+                    if b.func == fid && b.block == bb1 {
+                        b.block = bb0;
+                    }
+                }
             }
         }
 
@@ -609,7 +764,6 @@ impl ModuleState {
             fn_aligns: self.fn_aligns,
             data_aliases: self.data_aliases,
             used_symbols: self.used_symbols,
-            fn_sig_meta,
             target_machine: None,
             pre_lto_only: false,
         }
@@ -627,38 +781,76 @@ pub struct WzCodegenCx<'tcx> {
     /// When `Some`, records every `Instance` requested via `get_fn` (used by driver
     /// delta compilation to discover newly referenced helpers, generics, and vtable shims).
     pub recorded_fn_instances: RefCell<Option<Vec<Instance<'tcx>>>>,
-    /// When `true`, debuginfo lowering only records files, locations, and per-instruction
-    /// anchors (`DebugUnitInfo::line_tables_only`), skipping variable/scope/vtable/binding
-    /// metadata that line-tables-only machine backends do not consume.
-    debug_line_tables_only: Cell<bool>,
+    /// Per-CGU cache for formatted debug variable type names (`Ty -> String`).
+    pub dbg_type_name_cache: RefCell<RustcFxHashMap<Ty<'tcx>, String>>,
+    /// Per-CGU cache from `SourceFile::stable_id` to interned `DebugFileRecord::id`.
+    pub dbg_file_id_cache: RefCell<RustcFxHashMap<rustc_span::StableSourceFileId, u32>>,
+    /// Per-CGU cache from `Instance` to `FuncId` so repeated `get_fn` calls avoid
+    /// recomputing `tcx.symbol_name(instance)`.
+    pub fn_by_instance: RefCell<RustcFxHashMap<Instance<'tcx>, FuncId>>,
+    /// Per-CGU cache from `AllocId` to `GlobalRef` so repeated constant references skip
+    /// `tcx.global_alloc` + BLAKE3 hashing.
+    pub alloc_id_cache:
+        RefCell<RustcFxHashMap<rustc_middle::mir::interpret::AllocId, GlobalRef>>,
+    /// Whether to record IR-anchored debuginfo (`inst_locs` / `inst_locs_by_func`) during
+    /// lowering. False on optimized builds whose optimizer invalidates IR instruction ids.
+    pub record_ir_dbg_anchors: bool,
+    /// Whether to record per-variable debuginfo (`DebugVarRecord`, `DebugVarBinding`,
+    /// lexical scopes, vtable debug names, and flat `inst_locs`). Mapped cleanly with
+    /// [`Self::set_debug_line_tables_only`] / [`Self::debug_line_tables_only`].
+    pub record_var_dbg: Cell<bool>,
 }
 
 impl<'tcx> WzCodegenCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, cgu_name: String) -> Self {
+        Self::new_with_dbg_mode(tcx, cgu_name, true, true)
+    }
+
+    pub fn new_with_dbg_anchors(
+        tcx: TyCtxt<'tcx>,
+        cgu_name: String,
+        record_ir_dbg_anchors: bool,
+    ) -> Self {
+        Self::new_with_dbg_mode(tcx, cgu_name, record_ir_dbg_anchors, record_ir_dbg_anchors)
+    }
+
+    pub fn new_with_dbg_mode(
+        tcx: TyCtxt<'tcx>,
+        cgu_name: String,
+        record_ir_dbg_anchors: bool,
+        record_var_dbg: bool,
+    ) -> Self {
         let target = target_spec_from_sess(tcx.sess);
+        let mut state = ModuleState::new(cgu_name, target);
+        state.debug.line_tables_only = !record_var_dbg;
         Self {
             tcx,
             target,
-            state: RefCell::new(ModuleState::new(cgu_name, target)),
+            state: RefCell::new(state),
             vtable_cache: RefCell::new(RustcFxHashMap::default()),
             eh_personality_cache: RefCell::new(None),
             recorded_fn_instances: RefCell::new(None),
-            debug_line_tables_only: Cell::new(false),
+            dbg_type_name_cache: RefCell::new(RustcFxHashMap::default()),
+            dbg_file_id_cache: RefCell::new(RustcFxHashMap::default()),
+            fn_by_instance: RefCell::new(RustcFxHashMap::default()),
+            alloc_id_cache: RefCell::new(RustcFxHashMap::default()),
+            record_ir_dbg_anchors,
+            record_var_dbg: Cell::new(record_var_dbg),
         }
     }
 
     /// Configures whether debuginfo lowering skips variable/type/binding/vtable records
-    /// and collects only line tables (`files`, `locs`, `inst_locs`).
+    /// and collects only line tables (`files`, `locs`, `inst_locs` / `inst_locs_by_func`).
     #[inline]
     pub fn set_debug_line_tables_only(&self, line_tables_only: bool) {
-        self.debug_line_tables_only.set(line_tables_only);
+        self.record_var_dbg.set(!line_tables_only);
         self.state.borrow_mut().debug.line_tables_only = line_tables_only;
     }
 
     /// Returns `true` when debuginfo lowering is in line-tables-only mode.
     #[inline]
     pub fn debug_line_tables_only(&self) -> bool {
-        self.debug_line_tables_only.get()
+        !self.record_var_dbg.get()
     }
 
     /// Enables recording of all `Instance`s passed to `get_fn`.
@@ -743,7 +935,8 @@ impl<'tcx> WzCodegenCx<'tcx> {
     pub fn try_read_const_u32_vec(&self, cid: ConstId, lanes: u32) -> Option<Vec<u32>> {
         let def = self.state.borrow().consts[cid.0 as usize].clone();
         match def {
-            ConstDef::Vec { bytes, len, .. } => {
+            ConstDef::Vec { payload, .. } => {
+                let (bytes, len) = *payload;
                 let needed = (lanes as usize) * 4;
                 if (len as usize) < needed {
                     return None;
@@ -1394,14 +1587,25 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         if let Some(list) = self.recorded_fn_instances.borrow_mut().as_mut() {
             list.push(instance);
         }
+        if let Some(&fid) = self.fn_by_instance.borrow().get(&instance) {
+            return fid;
+        }
         let symbol_name = self.normalize_symbol_name(self.tcx.symbol_name(instance).name);
         if let Some(&fid) = self.state.borrow().func_by_name.get(symbol_name) {
+            self.fn_by_instance.borrow_mut().insert(instance, fid);
             return fid;
         }
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
         let sig_id = self.state.borrow_mut().intern_fn_sig(sig_def);
-        self.declare_extern_by_name(symbol_name, sig_id, Linkage::External, Visibility::Default)
+        let fid = self.declare_extern_by_name(
+            symbol_name,
+            sig_id,
+            Linkage::External,
+            Visibility::Default,
+        );
+        self.fn_by_instance.borrow_mut().insert(instance, fid);
+        fid
     }
 
     fn get_fn_addr(

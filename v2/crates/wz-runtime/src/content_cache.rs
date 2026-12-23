@@ -864,7 +864,7 @@ impl ContentCache {
                 return false;
             }
         }
-        let Ok(new_snap) = Wfc6Snapshot::open(&dir.join(&name)) else {
+        let Ok(new_snap) = open_dir_snapshot(&dir.join(&name)) else {
             return false;
         };
         let new_arc = Arc::new(new_snap);
@@ -877,6 +877,13 @@ impl ContentCache {
             *active = Some(name);
         }
         true
+    }
+
+    /// Returns `true` when this directory-backed cache already has a published `latest` pointer.
+    pub fn has_latest_pointer(&self) -> bool {
+        self.store_dir
+            .as_deref()
+            .is_some_and(|dir| dir.join(LATEST_POINTER_NAME).is_file())
     }
 
     /// Returns a cloned `Arc` handle to the currently active immutable `Wfc6Snapshot`, if any.
@@ -959,8 +966,20 @@ impl ContentCache {
         };
         let base_snapshot: Option<Arc<Wfc6Snapshot>> = cur_name
             .as_deref()
-            .and_then(|name| Wfc6Snapshot::open(&dir.join(name)).ok())
-            .map(Arc::new)
+            .and_then(|name| {
+                // Reuse the already-mapped snapshot if its generation matches `latest`.
+                let same_active = self
+                    .active_gen_file
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    == Some(name);
+                if same_active {
+                    self.snapshot()
+                } else {
+                    open_dir_snapshot(&dir.join(name)).ok().map(Arc::new)
+                }
+            })
             .or_else(|| self.snapshot());
 
         let (retained, evicted) =
@@ -972,7 +991,7 @@ impl ContentCache {
 
         write_latest_pointer_atomic(dir, next_gen, &gen_name)?;
 
-        let new_snap = Arc::new(Wfc6Snapshot::open(&gen_path)?);
+        let new_snap = Arc::new(Wfc6Snapshot::open_trusted_without_checksum(&gen_path)?);
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             *guard = Some(new_snap);
@@ -1167,9 +1186,20 @@ fn read_latest_pointer(dir: &Path) -> Option<(u64, String)> {
     Some((generation, name.to_owned()))
 }
 
+fn open_dir_snapshot(path: &Path) -> Result<Wfc6Snapshot, ContentCacheError> {
+    let verify = crate::conductor::env_registry::flag_is_on(
+        std::env::var_os("WHIZZLER_STORE_VERIFY").as_deref(),
+    );
+    if verify {
+        Wfc6Snapshot::open(path)
+    } else {
+        Wfc6Snapshot::open_trusted_without_checksum(path)
+    }
+}
+
 fn load_latest_dir_snapshot(dir: &Path) -> Option<(u64, String, Wfc6Snapshot)> {
     let (generation, name) = read_latest_pointer(dir)?;
-    let snap = Wfc6Snapshot::open(&dir.join(&name)).ok()?;
+    let snap = open_dir_snapshot(&dir.join(&name)).ok()?;
     Some((generation, name, snap))
 }
 
@@ -1177,11 +1207,8 @@ fn write_latest_pointer_atomic(dir: &Path, generation: u64, gen_name: &str) -> i
     let target = dir.join(LATEST_POINTER_NAME);
     let content = format!("{generation} {gen_name}\n");
     let (tmp_path, mut tmp_file) = create_unique_temp_sibling(dir, &target)?;
-    let write_res = (|| -> io::Result<()> {
-        tmp_file.write_all(content.as_bytes())?;
-        tmp_file.sync_all()?;
-        Ok(())
-    })();
+    // Rebuildable content cache: atomic rename prevents torn reads without per-crate fsync.
+    let write_res = tmp_file.write_all(content.as_bytes());
     drop(tmp_file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
@@ -1301,11 +1328,8 @@ fn write_wfc6_generation(
         ))
     })()?;
 
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(&buf)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    // Rebuildable content cache: atomic generation file + latest pointer rename avoid fsync stalls.
+    let write_res = file.write_all(&buf);
     drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&gen_path);

@@ -531,7 +531,8 @@ impl BuildErrand<'_> {
         };
         let fast_edit_eligible = (matches!(sub.as_str(), "build" | "b")
             || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
-            && !self.flags.uncached;
+            && !self.flags.uncached
+            && crate::hotedit::fast_edit_applies(&plan);
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
         let hot_shape = |plan: &BuildPlan| match (&flag_files, &tree_top) {
@@ -719,7 +720,10 @@ impl BuildErrand<'_> {
         }
         // Fast edit's listing runs first: Cargo re-uplifts every executable even when
         // nothing is rebuilt, and the whole-tree recorder snapshots the outputs it checks.
-        if code == RunCode::OK && fast_edit_eligible {
+        // On synchronous cast recording (or spawn fallback), capture one Cargo JSON
+        // listing and one `build_env_names` pass and feed both consumers; on the async
+        // path keep both detached workers (`spawn_cast_recorder` and `note_build_async`).
+        let hot_cue_post = if code == RunCode::OK && fast_edit_eligible {
             let cue = crate::hotedit::HotCue { shape: hot_shape(&plan), started: hot_cue.started };
             let unchanged_noop = hot_outcome == HotOutcome::Unchanged
                 && ledger.attempts == 0
@@ -737,10 +741,10 @@ impl BuildErrand<'_> {
                 && refresh_candidate
                     .take()
                     .is_some_and(|candidate| crate::hotedit::refresh_stamps_only(&plan, &cue, candidate));
-            if !unchanged_noop && !delta_only_refreshed {
-                crate::hotedit::note_build_async(ctx, &plan, &cue);
-            }
-        }
+            (!unchanged_noop && !delta_only_refreshed).then_some(cue)
+        } else {
+            None
+        };
         if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
@@ -755,9 +759,55 @@ impl BuildErrand<'_> {
                 cwd: ctx.cwd.clone(),
             };
             let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
-            if synchronous || depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err() {
-                record_cast_now(depot, found, &lister, &plan.env, voice);
+            let hot_sync = cfg!(test)
+                || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
+                || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref());
+            if synchronous || (!hot_sync && depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err()) {
+                let hot_pending = hot_cue_post
+                    .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
+                if found.is_suppressed() {
+                    if let Some((cue, prepared)) = hot_pending
+                        && let Some(listing) = crate::hotedit::list_gears(ctx, &plan)
+                    {
+                        crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, None);
+                    }
+                    let _ = depot.record_cast(found, &[]);
+                } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                    if let Some((cue, prepared)) = hot_pending {
+                        let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
+                        crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, env_names.as_ref());
+                        let _ = depot.record_cast_with_env_names(found, &listing, env_names.as_ref());
+                    } else {
+                        let _ = depot.record_cast(found, &listing);
+                    }
+                }
+            } else if hot_sync {
+                let mut hot_listing = None;
+                let mut hot_env_names = None;
+                let hot_pending = hot_cue_post
+                    .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
+                if let Some((cue, prepared)) = hot_pending
+                    && let Some(listing) = crate::hotedit::list_gears(ctx, &plan)
+                {
+                    let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
+                    crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, env_names.as_ref());
+                    hot_listing = Some(listing);
+                    hot_env_names = env_names;
+                }
+                if depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err() {
+                    if found.is_suppressed() {
+                        let _ = depot.record_cast(found, &[]);
+                    } else if let Some(listing) = hot_listing {
+                        let _ = depot.record_cast_with_env_names(found, &listing, hot_env_names.as_ref());
+                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                        let _ = depot.record_cast(found, &listing);
+                    }
+                }
+            } else if let Some(cue) = hot_cue_post {
+                crate::hotedit::note_build_async(ctx, &plan, &cue);
             }
+        } else if let Some(cue) = hot_cue_post {
+            crate::hotedit::note_build_async(ctx, &plan, &cue);
         }
         if yard_is_scratch {
             let _ = std::fs::remove_dir_all(&yard);
@@ -799,20 +849,18 @@ fn run_lister_cmd(lister: &Lister, env: &ConductorEnv) -> std::io::Result<std::p
     crate::toolfacts::run::run_bounded(&mut cmd, LISTING_WAIT)
 }
 
-/// Records the whole-tree restore entry in this process (`WHIZZLER_REPLAY_SYNC`, or the
-/// detached recorder could not start).
-fn record_cast_now(
-    depot: &Depot,
+/// Runs the listing command for a synchronous whole-tree cast recording, including
+/// the single `.git/index` fallback retry when a mid-build Git probe invalidated
+/// Cargo's freshness check on an otherwise clean HEAD tree.
+fn capture_cast_listing(
     plan: &whizzler_depot::CastPlan,
     lister: &Lister,
     env: &ConductorEnv,
     voice: &crate::voice::Voice,
-) {
+) -> Option<Vec<u8>> {
     let tracing = flag_is_on(env.get(names::REPLAY_TRACE));
     match run_lister_cmd(lister, env) {
-        Ok(out) if out.status.success() => {
-            let _ = depot.record_cast(plan, &out.stdout);
-        }
+        Ok(out) if out.status.success() => Some(out.stdout),
         Ok(out) => {
             let why = format_lister_exit(out.status, &out.stderr);
             if whizzler_depot::listing_reports_compile(&out.stderr) && plan.index_mtime_changed() {
@@ -824,18 +872,18 @@ fn record_cast_now(
                         let retry_lister = lister.without_listing_only();
                         match run_lister_cmd(&retry_lister, env) {
                             Ok(retry) if retry.status.success() => match plan.verify_clean_head_tree() {
-                                Ok(tree_after) if tree_after == tree_before => {
-                                    let _ = depot.record_cast(plan, &retry.stdout);
-                                }
+                                Ok(tree_after) if tree_after == tree_before => Some(retry.stdout),
                                 Ok(_) => {
                                     if tracing {
                                         voice.note("depot cast: recorder: listing failed (tree changed during .git/index fallback listing)");
                                     }
+                                    None
                                 }
                                 Err(err) => {
                                     if tracing {
                                         voice.note(&format!("depot cast: recorder: listing failed (fallback verification failed: {err})"));
                                     }
+                                    None
                                 }
                             },
                             Ok(retry) => {
@@ -845,11 +893,13 @@ fn record_cast_now(
                                         format_lister_exit(retry.status, &retry.stderr)
                                     ));
                                 }
+                                None
                             }
                             Err(e) => {
                                 if tracing {
                                     voice.note(&format!("depot cast: recorder: listing failed (retry after .git/index change: {e})"));
                                 }
+                                None
                             }
                         }
                     }
@@ -857,16 +907,21 @@ fn record_cast_now(
                         if tracing {
                             voice.note(&format!("depot cast: recorder: listing failed ({why}; fallback skipped: {err})"));
                         }
+                        None
                     }
                 }
-            } else if tracing {
-                voice.note(&format!("depot cast: recorder: listing failed ({why})"));
+            } else {
+                if tracing {
+                    voice.note(&format!("depot cast: recorder: listing failed ({why})"));
+                }
+                None
             }
         }
         Err(e) => {
             if tracing {
                 voice.note(&format!("depot cast: recorder: listing failed ({e})"));
             }
+            None
         }
     }
 }

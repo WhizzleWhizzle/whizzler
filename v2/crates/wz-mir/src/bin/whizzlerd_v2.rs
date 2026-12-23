@@ -78,7 +78,8 @@ use rustc_codegen_whizzler_v2::pruning_loader::{
     PrunedPathsSink, make_speculative_pruning_file_loader,
 };
 use rustc_codegen_whizzler_v2::driver::{
-    WzBackendEnv, publish_mono_cache, scope_incremental_dir, set_canonical_backend_image,
+    PostCodegenHookGuard, WzBackendEnv, clear_post_codegen_tcx_hook, publish_mono_cache_force,
+    scope_incremental_dir, set_canonical_backend_image, set_daemon_mode, set_post_codegen_tcx_hook,
     sync_content_cache_dir,
 };
 use rustc_codegen_whizzler_v2::{
@@ -218,8 +219,22 @@ fn host_default_worker_rss_mb() -> (u64, u64) {
 fn current_rss_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `proc_taskinfo` is a plain C struct; `proc_pidinfo` writes at most `size`
-        // bytes into it and returns the exact byte count written on success.
+        // Prefer `ri_phys_footprint` via `proc_pid_rusage`: unlike `pti_resident_size`, it
+        // excludes freed `MADV_FREE` allocator pages that macOS keeps lazily mapped until
+        // system pressure, avoiding false cache wipes and worker kills mid-build.
+        // SAFETY: `rusage_info_v2` is a plain C struct; `proc_pid_rusage` fills it on return 0.
+        let mut rusage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                (&mut rusage as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+            )
+        };
+        if rc == 0 && rusage.ri_phys_footprint > 0 {
+            return Some(rusage.ri_phys_footprint);
+        }
+        // Fallback to `proc_taskinfo` resident size.
         let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
         let ret = unsafe {
@@ -1225,10 +1240,14 @@ struct DaemonCallbacks<'a> {
     /// Why the attempted delta fell back (reported as `delta_fallback`).
     delta_fallback: Option<DeltaFallbackReason>,
     delta_error: Option<String>,
-    /// Captured baseline ABI fingerprint to persist ONLY if full compilation succeeds,
-    /// with the artifacts it must be bound to.
+    /// Baselines captured inside `WzCodegenBackend::codegen_crate` after `.rmeta` emission
+    /// and CGU dispatch so baseline fingerprinting never blocks Cargo pipelining.
+    captured_baselines: Arc<Mutex<CapturedBaselines>>,
+}
+
+#[derive(Default)]
+struct CapturedBaselines {
     pending_abi_baseline: Option<PendingBaseline>,
-    /// Captured driver-mode (`delta_rlib`) baseline ABI + `whizzler-inputs-v2` record.
     pending_driver_baseline: Option<PendingDriverBaseline>,
 }
 
@@ -1302,7 +1321,7 @@ fn crate_link_outputs(tcx: TyCtxt<'_>) -> Vec<PathBuf> {
 }
 
 impl DaemonCallbacks<'_> {
-    fn stage_abi_baseline<'tcx>(&mut self, tcx: TyCtxt<'tcx>) {
+    fn stage_abi_baseline(&self) {
         let target_dir = self
             .delta_dir
             .clone()
@@ -1316,18 +1335,29 @@ impl DaemonCallbacks<'_> {
                     .as_ref()
                     .and_then(|p| p.parent().map(Path::to_path_buf))
             });
+        let slot = Arc::clone(&self.captured_baselines);
         if let Some(dir) = target_dir {
-            self.pending_abi_baseline = Some(PendingBaseline {
-                dir,
-                fingerprint: compute_crate_abi_fingerprint(tcx),
-                outputs: crate_link_outputs(tcx),
+            set_post_codegen_tcx_hook(move |tcx: TyCtxt<'_>| {
+                let pending = PendingBaseline {
+                    dir,
+                    fingerprint: compute_crate_abi_fingerprint(tcx),
+                    outputs: crate_link_outputs(tcx),
+                };
+                slot.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_abi_baseline = Some(pending);
             });
-        } else if let Some(artifact) = &self.delta_rlib {
-            let (fingerprint, inputs_record) = compute_driver_baseline(tcx);
-            self.pending_driver_baseline = Some(PendingDriverBaseline {
-                artifact: artifact.clone(),
-                fingerprint,
-                inputs_record,
+        } else if let Some(artifact) = self.delta_rlib.clone() {
+            set_post_codegen_tcx_hook(move |tcx: TyCtxt<'_>| {
+                let (fingerprint, inputs_record) = compute_driver_baseline(tcx);
+                let pending = PendingDriverBaseline {
+                    artifact,
+                    fingerprint,
+                    inputs_record,
+                };
+                slot.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_driver_baseline = Some(pending);
             });
         }
     }
@@ -1450,10 +1480,10 @@ impl DaemonCallbacks<'_> {
                  that baseline (fix the directory permissions and retry)",
                 failures.join("; ")
             ));
-            self.pending_abi_baseline = None;
+            clear_post_codegen_tcx_hook();
             return Compilation::Stop;
         }
-        self.stage_abi_baseline(tcx);
+        self.stage_abi_baseline();
         Compilation::Continue
     }
 }
@@ -1469,6 +1499,12 @@ impl Callbacks for DaemonCallbacks<'_> {
         if self.prewarm || self.speculative_pruning {
             // Never write pruned query-cache/dep-graph state into `-C incremental=...`.
             config.opts.incremental = None;
+        } else if config.opts.incremental.is_some() && config.opts.cg.codegen_units.is_none() {
+            // Without an explicit `-C codegen-units`, rustc jumps from 16 to 256 CGUs
+            // whenever `-C incremental` is active, inflating cold object emission, archive
+            // writing, and `ld` input counts while keeping identical 16-CGU layout across
+            // cold and warm incremental sessions.
+            config.opts.cg.codegen_units = Some(16);
         }
         if !self.prewarm {
             if self.speculative_pruning
@@ -2187,8 +2223,7 @@ fn execute_compile_request(
             delta_hit: false,
             delta_fallback: None,
             delta_error: None,
-            pending_abi_baseline: None,
-            pending_driver_baseline: None,
+            captured_baselines: Arc::new(Mutex::new(CapturedBaselines::default())),
         };
 
         #[cfg(any(unix, windows))]
@@ -2199,9 +2234,11 @@ fn execute_compile_request(
         #[cfg(not(any(unix, windows)))]
         let _ = live_sink;
 
+        let _post_codegen_guard = PostCodegenHookGuard::new();
         let exit_status = rustc_driver::catch_with_exit_code(|| {
             rustc_driver::compiler_entrypoint(&rustc_args, &mut callbacks);
         });
+        drop(_post_codegen_guard);
         let exit_code: i32 = if exit_status == std::process::ExitCode::SUCCESS {
             0
         } else {
@@ -2308,10 +2345,20 @@ fn execute_compile_request(
     // already invalidated before codegen (`begin_full_compile`) and a failed bind/save
     // removes it again, so a failure leaves no baseline: the artifacts are still valid
     // and the next delta request falls back to a full compile.
+    let (pending_abi_baseline, pending_driver_baseline) = {
+        let mut guard = callbacks
+            .captured_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            guard.pending_abi_baseline.take(),
+            guard.pending_driver_baseline.take(),
+        )
+    };
     let mut warning: Option<String> = None;
     if ok
         && !callbacks.delta_hit
-        && let Some(pending) = callbacks.pending_abi_baseline.take()
+        && let Some(pending) = pending_abi_baseline
         && let Err(e) = pending.persist()
     {
         let msg = format!(
@@ -2323,7 +2370,7 @@ fn execute_compile_request(
     }
     if ok
         && !callbacks.delta_hit
-        && let Some(pending) = callbacks.pending_driver_baseline.take()
+        && let Some(pending) = pending_driver_baseline
         && let Err(e) = pending.persist()
     {
         let msg = format!(
@@ -2332,10 +2379,6 @@ fn execute_compile_request(
         );
         eprintln!("whizzlerd-v2: warning: {msg}");
         warning = Some(msg);
-    }
-
-    if ok && !callbacks.delta_hit && !req.prewarm && !skip_arm64_o0_mono_cache {
-        publish_mono_cache();
     }
 
     let mut resp = serde_json::Map::new();
@@ -3134,6 +3177,7 @@ fn run_accept_loop<S>(
     shared: &Arc<DaemonShared>,
     idle_timeout: Duration,
     mut accept: impl FnMut() -> io::Result<(S, ConnCloser)>,
+    mut wait_ready: impl FnMut(),
 ) where
     S: Read + Write + Send + 'static,
 {
@@ -3153,7 +3197,7 @@ fn run_accept_loop<S>(
                 if shared.should_idle_exit(idle_timeout) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                wait_ready();
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -3171,6 +3215,7 @@ fn run_accept_loop<S>(
             .lock()
             .unwrap_or_else(|e| e.into_inner()),
     );
+    publish_mono_cache_force();
     let deadline = Instant::now() + RESPONSE_DRAIN_TIMEOUT;
     while shared.responses_in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -3378,22 +3423,42 @@ fn run_unix_daemon(cfg: CliConfig) -> io::Result<()> {
         }
     };
 
+    set_daemon_mode(true);
     let shared = Arc::new(DaemonShared::new(token));
     let _parent_watchdog = spawn_parent_watchdog(cfg.parent_pid, Arc::clone(&shared));
     // Announce readiness on stdout for callers (Unix `launch_worker`, `poolmap::trial_launch`).
     let _ = writeln!(io::stdout(), "READY");
     let _ = io::stdout().flush();
-    run_accept_loop(&shared, cfg.idle_timeout, || {
-        let (stream, _) = listener.accept()?;
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
-        let handle = stream.try_clone()?;
-        let close: ConnCloser = Box::new(move || {
-            let _ = handle.shutdown(std::net::Shutdown::Both);
-        });
-        Ok((stream, close))
-    });
+    use std::os::unix::io::AsRawFd;
+    let listen_fd = listener.as_raw_fd();
+    run_accept_loop(
+        &shared,
+        cfg.idle_timeout,
+        || {
+            let (stream, _) = listener.accept()?;
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+            stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+            let handle = stream.try_clone()?;
+            let close: ConnCloser = Box::new(move || {
+                let _ = handle.shutdown(std::net::Shutdown::Both);
+            });
+            Ok((stream, close))
+        },
+        || {
+            // Zero-latency event-driven wait on the listening socket (50 ms cap for
+            // signal / AUTH-deadline / idle checks).
+            let mut pfd = libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single-element stack struct referencing `listen_fd`.
+            unsafe {
+                libc::poll(&mut pfd, 1, 50);
+            }
+        },
+    );
 
     if let Some((dev, ino)) = sock_inode {
         remove_path_if_same_inode(&cfg.socket_path, dev, ino);
@@ -3453,22 +3518,30 @@ fn run_windows_daemon(cfg: CliConfig) -> io::Result<()> {
         }
     }
 
+    set_daemon_mode(true);
     let shared = Arc::new(DaemonShared::new(token));
     let _parent_watchdog = spawn_parent_watchdog(cfg.parent_pid, Arc::clone(&shared));
     // Announce readiness on stdout for callers (Unix `launch_worker`, `poolmap::trial_launch`).
     let _ = writeln!(io::stdout(), "READY");
     let _ = io::stdout().flush();
-    run_accept_loop(&shared, cfg.idle_timeout, || {
-        let (stream, _) = listener.accept()?;
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
-        let handle = stream.try_clone()?;
-        let close: ConnCloser = Box::new(move || {
-            let _ = handle.shutdown(std::net::Shutdown::Both);
-        });
-        Ok((stream, close))
-    });
+    run_accept_loop(
+        &shared,
+        cfg.idle_timeout,
+        || {
+            let (stream, _) = listener.accept()?;
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+            stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+            let handle = stream.try_clone()?;
+            let close: ConnCloser = Box::new(move || {
+                let _ = handle.shutdown(std::net::Shutdown::Both);
+            });
+            Ok((stream, close))
+        },
+        || {
+            std::thread::sleep(Duration::from_millis(2));
+        },
+    );
 
     if fs::read_to_string(&cfg.socket_path).ok().as_deref() == Some(expected_rendezvous_line.as_str()) {
         let _ = fs::remove_file(&cfg.socket_path);

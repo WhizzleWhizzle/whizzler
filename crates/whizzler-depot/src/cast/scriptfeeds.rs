@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::Value;
 
@@ -35,19 +36,37 @@ const FRAMEWORK_KIND: &str = "framework";
 pub(crate) struct FeedScope<'a> {
     pub checkout_top: &'a Path,
     pub yard: &'a Path,
-    /// `CARGO_HOME`'s registry and git checkouts, rustup toolchains.
-    pub skip_roots: &'a [PathBuf],
+    /// Precomputed covered roots (checkout_top, yard, skip_roots) both as given and canonical.
+    covered: Vec<PathBuf>,
 }
 
-impl FeedScope<'_> {
+impl<'a> FeedScope<'a> {
+    pub(crate) fn new(checkout_top: &'a Path, yard: &'a Path, skip_roots: &'a [PathBuf]) -> Self {
+        let mut covered = Vec::with_capacity((2 + skip_roots.len()) * 2);
+        for root in [checkout_top, yard].into_iter().chain(skip_roots.iter().map(PathBuf::as_path)) {
+            let owned = root.to_path_buf();
+            if !covered.contains(&owned) {
+                covered.push(owned);
+            }
+        }
+        let extra: Vec<PathBuf> = covered.iter().filter_map(|c| std::fs::canonicalize(c).ok()).collect();
+        for root in extra {
+            if !covered.contains(&root) {
+                covered.push(root);
+            }
+        }
+        Self { checkout_top, yard, covered }
+    }
+
     /// `true` when `path` lies outside every covered root (as given and canonical).
     fn outside(&self, path: &Path) -> bool {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut covered: Vec<PathBuf> = vec![self.checkout_top.to_path_buf(), self.yard.to_path_buf()];
-        covered.extend(self.skip_roots.iter().cloned());
-        let extra: Vec<PathBuf> = covered.iter().filter_map(|c| std::fs::canonicalize(c).ok()).collect();
-        covered.extend(extra);
-        !covered.iter().any(|root| path.starts_with(root) || canonical.starts_with(root))
+        if self.covered.iter().any(|root| path.starts_with(root)) {
+            return false;
+        }
+        match std::fs::canonicalize(path) {
+            Ok(canonical) => !self.covered.iter().any(|root| canonical.starts_with(root)),
+            Err(_) => true,
+        }
     }
 }
 
@@ -267,10 +286,18 @@ fn path_text(path: &Path) -> Result<String, String> {
 type ListedScripts = (HashMap<String, PathBuf>, BTreeSet<(String, PathBuf)>);
 
 fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
+    let manifest_finder = memchr::memmem::Finder::new(b"manifest_path");
+    let script_finder = memchr::memmem::Finder::new(SCRIPT_EXECUTED_REASON.as_bytes());
     let mut packages: HashMap<String, PathBuf> = HashMap::new();
     let mut scripts: BTreeSet<(String, PathBuf)> = BTreeSet::new();
     for line in listing.split(|b| *b == b'\n') {
-        let Ok(message) = serde_json::from_slice::<Value>(line.trim_ascii()) else { continue };
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty()
+            || (manifest_finder.find(trimmed).is_none() && script_finder.find(trimmed).is_none())
+        {
+            continue;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(trimmed) else { continue };
         let id = message.get("package_id").and_then(Value::as_str).unwrap_or_default().to_string();
         if let Some(manifest) = message.get("manifest_path").and_then(Value::as_str)
             && let Some(dir) = Path::new(manifest).parent()
@@ -289,6 +316,18 @@ fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
         }
     }
     Ok((packages, scripts))
+}
+
+type ParsedScripts = (HashMap<String, PathBuf>, Vec<(String, PathBuf, ScriptAsks)>);
+
+fn parse_listed_scripts(listing: &[u8]) -> Result<ParsedScripts, String> {
+    let (packages, scripts) = scripts_in_listing(listing)?;
+    let mut parsed = Vec::with_capacity(scripts.len());
+    for (id, output) in scripts {
+        let asks = read_script_file(&output)?;
+        parsed.push((id, output, asks));
+    }
+    Ok((packages, parsed))
 }
 
 fn read_script_file(output: &Path) -> Result<ScriptAsks, String> {
@@ -311,13 +350,36 @@ pub struct ScriptWatch {
     pub env_names: Vec<String>,
 }
 
-/// Every executed build script of `listing` with what Cargo watches for it.
-pub fn script_watches(listing: &[u8]) -> Result<Vec<ScriptWatch>, String> {
-    let (packages, scripts) = scripts_in_listing(listing)?;
-    let mut out = Vec::new();
-    for (id, output) in scripts {
-        let asks = read_script_file(&output)?;
-        let package_dir = packages.get(&id).cloned().ok_or_else(|| format!("the package of {} is unknown", output.display()))?;
+pub type ScriptWatchesWithFeeds = (Vec<ScriptWatch>, Result<Vec<PathBuf>, String>);
+
+impl ScriptWatch {
+    /// Parses the executed build scripts in `listing` once and returns both their
+    /// watch sets and their outside feed paths (without hashing those feeds).
+    pub fn collect_with_feeds(
+        listing: &[u8],
+        tree_top: &Path,
+        yard: &Path,
+        skip_roots: &[PathBuf],
+    ) -> Result<ScriptWatchesWithFeeds, String> {
+        let (packages, parsed) = parse_listed_scripts(listing)?;
+        let watches = watches_from_parsed(&packages, &parsed)?;
+        let scope = FeedScope::new(tree_top, yard, skip_roots);
+        let feeds = feed_paths_from_parsed(&packages, &parsed, &scope)
+            .map(|paths| paths.into_iter().collect());
+        Ok((watches, feeds))
+    }
+}
+
+fn watches_from_parsed(
+    packages: &HashMap<String, PathBuf>,
+    parsed: &[(String, PathBuf, ScriptAsks)],
+) -> Result<Vec<ScriptWatch>, String> {
+    let mut out = Vec::with_capacity(parsed.len());
+    for (id, output, asks) in parsed {
+        let package_dir = packages
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("the package of {} is unknown", output.display()))?;
         let watched = if asks.watched.is_empty() && asks.env_names.is_empty() {
             None
         } else {
@@ -326,29 +388,43 @@ pub fn script_watches(listing: &[u8]) -> Result<Vec<ScriptWatch>, String> {
                     .iter()
                     .map(|given| {
                         let path = Path::new(given);
-                        lexical_normalise(&if path.is_absolute() { path.to_path_buf() } else { package_dir.join(path) })
+                        lexical_normalise(&if path.is_absolute() {
+                            path.to_path_buf()
+                        } else {
+                            package_dir.join(path)
+                        })
                     })
                     .collect(),
             )
         };
-        out.push(ScriptWatch { package_dir, watched, env_names: asks.env_names });
+        out.push(ScriptWatch {
+            package_dir,
+            watched,
+            env_names: asks.env_names.clone(),
+        });
     }
     Ok(out)
 }
 
-pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<SeenInput>, String> {
-    let (packages, scripts) = scripts_in_listing(listing)?;
-    let mut parsed: Vec<(String, PathBuf, ScriptAsks)> = Vec::with_capacity(scripts.len());
+/// Every executed build script of `listing` with what Cargo watches for it.
+pub fn script_watches(listing: &[u8]) -> Result<Vec<ScriptWatch>, String> {
+    let (packages, parsed) = parse_listed_scripts(listing)?;
+    watches_from_parsed(&packages, &parsed)
+}
+
+fn feed_paths_from_parsed(
+    packages: &HashMap<String, PathBuf>,
+    parsed: &[(String, PathBuf, ScriptAsks)],
+    scope: &FeedScope<'_>,
+) -> Result<BTreeSet<PathBuf>, String> {
     let mut all_libs: BTreeSet<LinkedLib> = BTreeSet::new();
-    for (id, output) in scripts {
-        let asks = read_script_file(&output)?;
+    for (_, _, asks) in parsed {
         all_libs.extend(asks.libs.iter().cloned());
-        parsed.push((id, output, asks));
     }
     let volatile_git = volatile_git_paths(scope.checkout_top);
-    let mut found: BTreeMap<String, SeenPrint> = BTreeMap::new();
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
     for (id, output, asks) in parsed {
-        let package = packages.get(&id);
+        let package = packages.get(id);
         let resolve = |given: &str| -> Result<PathBuf, String> {
             let path = Path::new(given);
             if path.is_absolute() {
@@ -356,15 +432,6 @@ pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<
             }
             let base = package.ok_or_else(|| format!("the package of {} is unknown", output.display()))?;
             Ok(lexical_normalise(&base.join(path)))
-        };
-        let take = |path: &Path, found: &mut BTreeMap<String, SeenPrint>| -> Result<(), String> {
-            match print_of(path, scope.yard)? {
-                SeenPrint::Gone => Err(format!("{} does not exist", path.display())),
-                print => {
-                    found.insert(path_text(path)?, print);
-                    Ok(())
-                }
-            }
         };
         for given in &asks.link_paths {
             let path = resolve(given)?;
@@ -376,10 +443,16 @@ pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<
                 continue;
             }
             // Directories (run paths, search paths) are not link inputs themselves.
-            if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-                continue;
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("{} does not exist", path.display()));
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
             }
-            take(&path, &mut found)?;
+            let _ = path_text(&path)?;
+            paths.insert(path);
         }
         for given in &asks.watched {
             let path = resolve(given)?;
@@ -390,7 +463,15 @@ pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<
             if matches_volatile_git(&path, &volatile_git) || matches_volatile_git(&canonical, &volatile_git) {
                 continue;
             }
-            take(&path, &mut found)?;
+            match std::fs::metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!("{} does not exist", path.display()));
+                }
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+            let _ = path_text(&path)?;
+            paths.insert(path);
         }
         for (kind, given) in &asks.search {
             let dir = resolve(given)?;
@@ -406,7 +487,8 @@ pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<
                 for leaf in library_files(lib) {
                     let file = dir.join(leaf);
                     if std::fs::metadata(&file).is_ok_and(|m| m.is_file()) {
-                        take(&file, &mut found)?;
+                        let _ = path_text(&file)?;
+                        paths.insert(file);
                         resolved_any = true;
                     }
                 }
@@ -416,7 +498,78 @@ pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<
             }
         }
     }
+    Ok(paths)
+}
+
+/// Discovers and validates outside feed paths named by build scripts without hashing them.
+pub(crate) fn collect_script_feed_paths(listing: &[u8], scope: &FeedScope<'_>) -> Result<BTreeSet<PathBuf>, String> {
+    let (packages, parsed) = parse_listed_scripts(listing)?;
+    feed_paths_from_parsed(&packages, &parsed, scope)
+}
+
+/// Fingerprints each distinct feed path (in parallel when there are multiple paths).
+pub(crate) fn fingerprint_script_feeds(paths: &BTreeSet<PathBuf>, yard: &Path) -> Result<Vec<SeenInput>, String> {
+    let fingerprint_one = |path: &Path| -> Result<(String, SeenPrint), String> {
+        let key = path_text(path)?;
+        match print_of(path, yard)? {
+            SeenPrint::Gone => Err(format!("{} does not exist", path.display())),
+            print => Ok((key, print)),
+        }
+    };
+    let mut found: BTreeMap<String, SeenPrint> = BTreeMap::new();
+    if paths.len() <= 1 {
+        for path in paths {
+            let (key, print) = fingerprint_one(path)?;
+            found.insert(key, print);
+        }
+    } else {
+        let items: Vec<&PathBuf> = paths.iter().collect();
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(items.len());
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let mut results: Vec<_> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    while !aborted.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= items.len() {
+                            break;
+                        }
+                        let res = fingerprint_one(items[i]);
+                        if res.is_err() {
+                            aborted.store(true, Ordering::Relaxed);
+                        }
+                        local.push((i, res));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(items.len());
+            for handle in handles {
+                let local = handle
+                    .join()
+                    .map_err(|_| "script feed fingerprint worker panicked".to_string())?;
+                all.extend(local);
+            }
+            Ok::<_, String>(all)
+        })?;
+        results.sort_by_key(|(idx, _)| *idx);
+        for (_, res) in results {
+            let (key, print) = res?;
+            found.insert(key, print);
+        }
+    }
     Ok(found.into_iter().map(|(path, print)| SeenInput { path, print }).collect())
+}
+
+pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<SeenInput>, String> {
+    let paths = collect_script_feed_paths(listing, scope)?;
+    fingerprint_script_feeds(&paths, scope.yard)
 }
 
 #[cfg(test)]
@@ -460,7 +613,7 @@ mod tests {
         ];
         std::fs::write(&output, lines.join("\n")).unwrap();
         std::fs::write(tree.join("build.rs"), b"fn main() {}").unwrap();
-        let scope = FeedScope { checkout_top: &tree, yard: &yard, skip_roots: &[] };
+        let scope = FeedScope::new(&tree, &yard, &[]);
         let feeds = script_feeds(&listing(&tree, &out_dir), &scope).unwrap();
         let paths: Vec<&str> = feeds.iter().map(|f| f.path.as_str()).collect();
         let want = [ext.join("bs.bin"), ext.join("lib/libfoo.a"), ext.join("watched")];
@@ -500,7 +653,7 @@ mod tests {
         std::fs::write(root.join("bs.bin"), b"x").unwrap();
         let line = format!("cargo::rustc-link-arg=-Wl,-sectcreate,__DATA,__x,{}\n", root.join("bs.bin").display());
         std::fs::write(out_dir.parent().unwrap().join("run/stdout"), line).unwrap();
-        let scope = FeedScope { checkout_top: &tree, yard: &yard, skip_roots: &[] };
+        let scope = FeedScope::new(&tree, &yard, &[]);
         let feeds = script_feeds(&listing(&tree, &out_dir), &scope).unwrap();
         assert_eq!(feeds.len(), 1);
         assert_eq!(feeds[0].path, root.join("bs.bin").to_str().unwrap());
@@ -585,7 +738,7 @@ mod tests {
             }));
         }
         let listing = listing_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n").into_bytes();
-        let scope = FeedScope { checkout_top: &work, yard: &target, skip_roots: &[] };
+        let scope = FeedScope::new(&work, &target, &[]);
         let feeds = script_feeds(&listing, &scope).unwrap();
         let paths: Vec<&str> = feeds.iter().map(|f| f.path.as_str()).collect();
         let want = [
@@ -656,7 +809,7 @@ mod tests {
             ],
         );
         std::fs::create_dir_all(&script_out).unwrap();
-        let got: BTreeSet<String> = script_feeds(&listing(&repo, &script_out), &FeedScope { checkout_top: &repo, yard: &target, skip_roots: &[] })
+        let got: BTreeSet<String> = script_feeds(&listing(&repo, &script_out), &FeedScope::new(&repo, &target, &[]))
             .expect("linked worktree volatile files skipped")
             .into_iter()
             .map(|entry| entry.path)

@@ -234,9 +234,10 @@ pub enum MKind {
     /// When `overlap && len > 16`, trailing early-clobber FP `Q` registers (`ops[2..]`)
     /// buffer all source bytes before any store executes.
     InlineCopy { len: u32, overlap: bool },
-    /// Runtime-length inline fast-path `memcpy` (`len <= 16` handled inline with overlapping
-    /// loads/stores, `len > 16` falls back to `bl sym`).
-    /// Operands: fixed uses `x0` (dst), `x1` (src), `x2` (len) + `CallClobberSet`.
+    /// Runtime-length inline small `memcpy` (`<= 32` bytes fast path with NEON `16..=32`
+    /// and branchless `1..=3` overlapping loads/stores, `> 32` falls back to `bl sym`).
+    /// Operands: fixed uses `ops[0]` = `dst` (`x0`), `ops[1]` = `src` (`x1`), `ops[2]` = `len` (`x2`),
+    /// plus `CallClobberSet` (clobbers caller-saved GPR/FP regs and `x30` on slow path).
     InlineCopyDyn { sym: SymRef },
     /// Inline fill of `len` bytes at `ops[0]` with the byte in `ops[1]` (or `byte`).
     InlineFill { len: u32, byte: Option<u8> },
@@ -631,19 +632,61 @@ impl MachineFunc for VCode {
     }
 }
 
-/// Builder for one instruction's operand list; hands out placeholders.
-#[derive(Default)]
+/// Stack-buffered builder for one instruction's operand list; avoids heap allocation
+/// for instructions with `<= 8` register operands (99.9% of AArch64 instructions).
 pub struct OpList {
-    pub ops: Vec<Operand>,
+    inline: [Operand; 8],
+    inline_len: u8,
+    overflow: Vec<Operand>,
     pub clobbers: Option<PRegSet>,
 }
 
+const DUMMY_OP: Operand = Operand::Use(VReg(0), Constraint::AnyReg);
+
+impl Default for OpList {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inline: [DUMMY_OP; 8],
+            inline_len: 0,
+            overflow: Vec::new(),
+            clobbers: None,
+        }
+    }
+}
+
 impl OpList {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len as usize + self.overflow.len()
+    }
+
+    #[inline]
+    fn push_raw(&mut self, op: Operand) {
+        if (self.inline_len as usize) < 8 && self.overflow.is_empty() {
+            self.inline[self.inline_len as usize] = op;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(op);
+        }
+    }
+
     fn push(&mut self, op: Operand) -> u8 {
-        let k = self.ops.len();
+        let k = self.len();
         assert!(k <= 30, "too many register operands on one instruction");
-        self.ops.push(op);
+        self.push_raw(op);
         k as u8
+    }
+    /// Appends all operands (and any call clobber set) directly into `dst`.
+    #[inline]
+    pub fn extend_into(self, dst: &mut Vec<Operand>) {
+        dst.extend_from_slice(&self.inline[..self.inline_len as usize]);
+        if !self.overflow.is_empty() {
+            dst.extend_from_slice(&self.overflow);
+        }
+        if let Some(c) = self.clobbers {
+            dst.push(Operand::CallClobberSet(c));
+        }
     }
     /// Placeholder GPR for a use of `v`.
     pub fn ug(&mut self, v: VReg) -> Gpr {
@@ -663,12 +706,15 @@ impl OpList {
     }
     /// Use operand, deduplicated for repeated plain uses of the same vreg.
     fn use_idx(&mut self, v: VReg) -> u8 {
-        if let Some(k) = self
-            .ops
-            .iter()
-            .position(|o| matches!(o, Operand::Use(u, Constraint::AnyReg) if *u == v))
-        {
-            return k as u8;
+        for (k, o) in self.inline[..self.inline_len as usize].iter().enumerate() {
+            if matches!(o, Operand::Use(u, Constraint::AnyReg) if *u == v) {
+                return k as u8;
+            }
+        }
+        for (k, o) in self.overflow.iter().enumerate() {
+            if matches!(o, Operand::Use(u, Constraint::AnyReg) if *u == v) {
+                return (self.inline_len as usize + k) as u8;
+            }
         }
         self.push(Operand::Use(v, Constraint::AnyReg))
     }
@@ -677,9 +723,9 @@ impl OpList {
     }
     /// Appends an operand without the 31-placeholder limit (for `InlineAsm` / calls).
     pub fn push_unbounded(&mut self, op: Operand) -> u16 {
-        let k = self.ops.len();
+        let k = self.len();
         assert!(k < usize::from(u16::MAX), "too many operands on one instruction");
-        self.ops.push(op);
+        self.push_raw(op);
         k as u16
     }
 }

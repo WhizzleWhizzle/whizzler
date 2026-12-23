@@ -19,8 +19,7 @@ use rustc_span::Span;
 use wz_ir::{
     AsmData, AsmOperandKind, AsmOptions, AtomicOrder, CallData, CallTarget, CallingConv,
     DataReloc, DataRelocKind, DataSection, EhAux, EhClause, GlobalRef, ICmpPred, InstFlags,
-    Linkage, Opcode,
-    Signature, TrapCode, TypeId, ValueId,
+    Linkage, Opcode, Signature, TrapCode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::builder::WzBuilder;
@@ -1475,8 +1474,34 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
     fn assume(&mut self, _val: WzValue) {}
 
     fn expect(&mut self, cond: WzValue, expected: bool) -> WzValue {
-        if let WzValue::Ssa { val, .. } = cond {
-            self.expected_hints.push((val, expected));
+        if let WzValue::Ssa { func, val, .. } = cond
+            && func == self.func
+        {
+            let mut st = self.cx.state.borrow_mut();
+            let is_const = st
+                .module
+                .defined_func(self.func)
+                .and_then(|f| {
+                    let meta = f.value_meta(val)?;
+                    if meta.flags.contains(ValueFlags::IS_PARAM) {
+                        return Some(false);
+                    }
+                    f.insts.get(meta.def as usize).map(|i| {
+                        matches!(
+                            i.op,
+                            Opcode::ConstInt
+                                | Opcode::ConstZero
+                                | Opcode::ConstUndef
+                                | Opcode::ConstPoison
+                        )
+                    })
+                })
+                .unwrap_or(true);
+            if !is_const
+                && let Some(fb) = st.func_build.get_mut(&self.func)
+            {
+                fb.branch_hints.insert(val, expected);
+            }
         }
         cond
     }

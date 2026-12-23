@@ -115,8 +115,8 @@ impl TargetCostModel {
             (OptLevel::Default, Tier::Hot) => 220,
             // Under -O3 with cold_tier, ColdTier blocks demote to -Os budgets!
             (OptLevel::Aggressive, Tier::Cold) => 20,
-            (OptLevel::Aggressive, Tier::Default) => 280,
-            (OptLevel::Aggressive, Tier::Hot) => 450,
+            (OptLevel::Aggressive, Tier::Default) => 320,
+            (OptLevel::Aggressive, Tier::Hot) => 550,
         };
         if base > max_budget {
             max_budget
@@ -139,6 +139,10 @@ pub struct OptPipelineConfig {
     pub cold_tier_enabled: bool,
     /// Upper clamp on inline cost threshold.
     pub max_inline_budget: u32,
+    /// Allow `SroaMem2RegPass` to scalarize in-bounds stack-slot `Memcpy`s without
+    /// proving every source byte (including struct/enum padding) was previously initialized.
+    /// Kept `false` by default for strict IR-interpreter parity; enabled for native codegen.
+    pub allow_uninit_memcpy_scalarize: bool,
     /// Intra-module worker thread count for independent function passes (`1` = sequential).
     pub threads: usize,
 }
@@ -152,7 +156,7 @@ impl OptPipelineConfig {
             OptLevel::Size => 28,
             OptLevel::Less => 35,
             OptLevel::Default => 220,
-            OptLevel::Aggressive => 550,
+            OptLevel::Aggressive => 650,
         };
         Self {
             level,
@@ -161,6 +165,7 @@ impl OptPipelineConfig {
             enable_mono_cache: level != OptLevel::None,
             cold_tier_enabled: matches!(level, OptLevel::Aggressive | OptLevel::Default),
             max_inline_budget,
+            allow_uninit_memcpy_scalarize: false,
             threads: 1,
         }
     }
@@ -188,7 +193,10 @@ impl PreservedAnalyses {
     pub const CALL_GRAPH: Self = Self(1 << 6);
     pub const EFFECTS: Self = Self(1 << 7);
     pub const COLD_TIER: Self = Self(1 << 8);
-    pub const ALL: Self = Self(0x1FF);
+    /// Signals that a `ModulePass` already invalidated every individual `FunctionAnalysisCache`
+    /// it mutated, so `AnalysisCache::invalidate_module` must preserve untouched functions' caches.
+    pub const FUNC_CACHES_MANAGED: Self = Self(1 << 9);
+    pub const ALL: Self = Self(0x3FF);
 
     /// Preserves all CFG-shape analyses (valid when a pass only edits non-terminator instructions).
     pub const CFG_ONLY: Self = Self(
@@ -316,8 +324,45 @@ impl FunctionAnalysisCache {
         self.heap_opt_summary = summary;
     }
 
+    #[inline]
+    pub fn clear_module_effects(&mut self) {
+        self.module_effects = None;
+        self.cold_or_noreturn = None;
+        self.func_sigs = None;
+        self.readonly_funcs = None;
+        self.heap_opt_summary = None;
+    }
+
     pub fn cfg(&mut self, func: &Function) -> &CfgInfo {
         self.cfg.get_or_insert_with(|| CfgInfo::compute(func))
+    }
+
+    /// Returns `(&CfgInfo, &DomTree)` via split borrows with zero cloning.
+    pub fn cfg_and_dom(&mut self, func: &Function) -> (&CfgInfo, &DomTree) {
+        let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        let dom = self.dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        (&*cfg, &*dom)
+    }
+
+    /// Returns `(&CfgInfo, &DomTree, &LoopForest)` via split borrows with zero cloning.
+    pub fn cfg_dom_loops(&mut self, func: &Function) -> (&CfgInfo, &DomTree, &LoopForest) {
+        let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        let dom = self.dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        let loops = self
+            .loops
+            .get_or_insert_with(|| LoopForest::compute(func, cfg, dom));
+        (&*cfg, &*dom, &*loops)
+    }
+
+    /// Returns `(&CfgInfo, &DomTree, Option<&FxHashMap<FuncId, FnEffectSummary>>)` via
+    /// split borrows with zero cloning.
+    pub fn cfg_dom_effects(
+        &mut self,
+        func: &Function,
+    ) -> (&CfgInfo, &DomTree, Option<&FxHashMap<FuncId, FnEffectSummary>>) {
+        let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        let dom = self.dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        (&*cfg, &*dom, self.module_effects.as_deref())
     }
 
     pub fn dom_tree(&mut self, func: &Function) -> &DomTree {
@@ -406,14 +451,67 @@ impl AnalysisCache {
     }
 
     pub fn invalidate_module(&mut self, preserved: PreservedAnalyses) {
-        for fc in self.funcs.values_mut() {
-            fc.invalidate(preserved);
+        if preserved.contains(PreservedAnalyses::FUNC_CACHES_MANAGED) {
+            if !preserved.contains(PreservedAnalyses::EFFECTS) {
+                for fc in self.funcs.values_mut() {
+                    fc.clear_module_effects();
+                }
+            }
+        } else {
+            for fc in self.funcs.values_mut() {
+                fc.invalidate(preserved);
+            }
         }
         if !preserved.contains(PreservedAnalyses::CALL_GRAPH) {
             self.call_graph = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
+        }
+    }
+
+    /// Copies a cached [`FnEffectSummary`] from `from` to a newly specialized clone `to`
+    /// so `ConstSpecializePass` preserves `EFFECTS` without recomputing module effects.
+    pub fn copy_effect_summary(&mut self, from: FuncId, to: FuncId) {
+        if let Some(ref mut effects_arc) = self.effects
+            && let Some(sum) = effects_arc.get(&from).cloned()
+        {
+            Arc::make_mut(effects_arc).insert(to, sum);
+        }
+    }
+
+    /// Updates cached `readnone` bits conservatively when a pass introduces immutable
+    /// `.rodata` loads (which remain `readonly`) in `modified_fids`, preserving `EFFECTS`.
+    pub fn mark_rodata_read_non_readnone(&mut self, modified_fids: &[FuncId]) {
+        if modified_fids.is_empty() {
+            return;
+        }
+        let Some(ref mut effects_arc) = self.effects else {
+            return;
+        };
+        let map = Arc::make_mut(effects_arc);
+        if let Some(ref cg) = self.call_graph {
+            let mut rev: FxHashMap<FuncId, Vec<FuncId>> = FxHashMap::default();
+            for (&caller, sites) in &cg.edges {
+                for site in sites {
+                    rev.entry(site.callee).or_default().push(caller);
+                }
+            }
+            let mut stack: Vec<FuncId> = modified_fids.to_vec();
+            while let Some(fid) = stack.pop() {
+                if let Some(sum) = map.get_mut(&fid)
+                    && sum.readnone
+                {
+                    sum.readnone = false;
+                    if let Some(callers) = rev.get(&fid) {
+                        stack.extend_from_slice(callers);
+                    }
+                }
+            }
+        } else {
+            for sum in map.values_mut() {
+                sum.readnone = false;
+            }
         }
     }
 
@@ -513,23 +611,17 @@ impl OptPipeline {
     /// Creates the canonical pipeline for `(level, target)` (`06-wz-opt.md` §1.3).
     pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
-            CfgSimplifyPass, DseAdcePass, GvnPass, InlinePass, InstCombinePass, SinkColdDefsPass,
-            SroaMem2RegPass, StackColoringPass,
+            CfgSimplifyPass, DseAdcePass, GvnPass, InlinePass, InstCombinePass, SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
         match level {
             OptLevel::None => {}
             OptLevel::Less => {
-                // Fast compile core (-O1)
+                // Fast compile core (-O1, also used for host proc-macros)
                 pipe.add_function_pass(CfgSimplifyPass);
                 pipe.add_function_pass(SroaMem2RegPass);
                 pipe.add_function_pass(InstCombinePass);
-                pipe.add_function_pass(DseAdcePass);
-                pipe.add_module_pass(InlinePass);
-                pipe.add_function_pass(StackColoringPass);
-                pipe.add_function_pass(SinkColdDefsPass);
-                pipe.add_function_pass(CfgSimplifyPass);
                 pipe.add_function_pass(DseAdcePass);
             }
             OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
@@ -539,8 +631,12 @@ impl OptPipeline {
                 pipe.add_function_pass(InstCombinePass);
                 pipe.add_function_pass(GvnPass);
                 pipe.add_function_pass(DseAdcePass);
-                // Interprocedural bottom-up SCC inliner (Round 1)
-                pipe.add_module_pass(InlinePass);
+                // Interprocedural bottom-up SCC inliner (Round 1); only functions modified
+                // by inlining need immediate re-SROA / re-InstCombine before TailRec/SCCP.
+                pipe.add_module_then_cleanup(
+                    InlinePass,
+                    vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
+                );
                 Self::add_post_lto_stages(&mut pipe, level, target);
             }
         }
@@ -552,59 +648,87 @@ impl OptPipeline {
     /// round-1 inline pass while retaining `TailRec`, `ConstSpecialize`, cross-CGU
     /// round-2 `Inline`, `HeapOpt`, the full main optimization loop, and late passes.
     pub fn for_post_lto(level: OptLevel, target: TargetSpec) -> Self {
-        use crate::passes::{CfgSimplifyPass, GvnPass, InlinePass, InstCombinePass};
-
         match level {
             OptLevel::None | OptLevel::Less => Self::for_level(level, target),
             OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
                 let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
-                // `for_pre_lto` already ran early canonicalization (`CfgSimplify`, `Sroa`,
-                // `InstCombine`, `DseAdce`) and intra-CGU inlining. Run `GvnPass` to fold
-                // post-inline redundant loads/checks, then one post-import `InlinePass` so
-                // cross-CGU ThinLTO/FatLTO imports inline before `ConstSpecializePass`.
-                pipe.add_function_pass(GvnPass);
-                pipe.add_module_then_cleanup(
-                    InlinePass,
-                    vec![
-                        Box::new(InstCombinePass),
-                        Box::new(GvnPass),
-                        Box::new(CfgSimplifyPass),
-                    ],
-                );
-                Self::add_post_lto_stages(&mut pipe, level, target);
+                Self::add_post_lto_early_stages(&mut pipe, level);
+                Self::add_post_lto_late_stages(&mut pipe, level, target);
                 pipe
             }
         }
     }
 
-    fn add_post_lto_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
+    /// Early half of [`Self::for_post_lto`]: everything through `ConstSpecialize` and the
+    /// final `InlinePass` round. Callers with cross-CGU metadata (e.g. LTO partitions) can
+    /// demote `AvailableExternally` imports and GC dead internalized functions between
+    /// [`Self::for_post_lto_early`] and [`Self::for_post_lto_late`], avoiding 17 late passes
+    /// on discarded functions.
+    pub fn for_post_lto_early(level: OptLevel, target: TargetSpec) -> Self {
+        match level {
+            OptLevel::None | OptLevel::Less => Self::for_level(level, target),
+            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
+                let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
+                Self::add_post_lto_early_stages(&mut pipe, level);
+                pipe
+            }
+        }
+    }
+
+    /// Late half of [`Self::for_post_lto`]: `HeapOpt`, main loop/scalar/vector passes,
+    /// `SwitchLut`, `BisimulationIcf`, `StackColoring`, and `SinkColdDefs`.
+    pub fn for_post_lto_late(level: OptLevel, target: TargetSpec) -> Self {
+        match level {
+            OptLevel::None | OptLevel::Less => Self::empty(OptPipelineConfig::for_level(level, target)),
+            OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize => {
+                let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
+                Self::add_post_lto_late_stages(&mut pipe, level, target);
+                pipe
+            }
+        }
+    }
+
+    fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
         use crate::passes::{
-            BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
-            ColdSlotPromotePass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
-            HeapOptPass, InlinePass, InstCombinePass, LicmPass, LoopRotatePass,
-            MultiversionX86Pass, NarrowLoopArrayPass,
-            NarrowCopiesPass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
-            SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchLutPass, TailRecPass,
+            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
+            InlinePass, InstCombinePass, SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
-        pipe.add_function_pass(TailRecPass);
-        pipe.add_function_pass(SroaMem2RegPass);
-        pipe.add_function_pass(InstCombinePass);
-        pipe.add_function_pass(SccpPass);
+        // `for_pre_lto` already ran early canonicalization (`CfgSimplify`, `Sroa`,
+        // `InstCombine`, `DseAdce`) and intra-CGU inlining. Dirty-gate post-GVN,
+        // post-import-inline, and post-SCCP cleanups so untouched functions skip
+        // redundant full-module canonicalization sweeps while touched functions
+        // receive the exact same cleanup cascade.
         pipe.add_function_then_cleanup(
-            CfgSimplifyPass,
+            GvnPass,
             vec![
+                Box::new(InstCombinePass),
+                Box::new(CfgSimplifyPass),
+                Box::new(DseAdcePass),
+            ],
+        );
+        pipe.add_module_then_cleanup(
+            InlinePass,
+            vec![
+                Box::new(SroaMem2RegPass),
+                Box::new(InstCombinePass),
+                Box::new(GvnPass),
+                Box::new(SccpPass),
+                Box::new(CfgSimplifyPass),
+                Box::new(DseAdcePass),
+            ],
+        );
+        pipe.add_function_pass(TailRecPass);
+        pipe.add_function_then_cleanup(
+            SccpPass,
+            vec![
+                Box::new(CfgSimplifyPass),
                 Box::new(DseAdcePass),
                 Box::new(SroaMem2RegPass),
                 Box::new(InstCombinePass),
                 Box::new(CfgSimplifyPass),
             ],
         );
-        pipe.add_function_pass(DseAdcePass);
-        // Second inlining round catches multi-layer iterator/closure adapters
-        // and cross-CGU ThinLTO/FatLTO imports that simplified below budget.
-        // Under -O3, first specialize internal callees on constant integer arguments
-        // and simplify/lower fills so specialized helpers shrink before round-2 inlining.
         if level == OptLevel::Aggressive {
             pipe.add_module_then_cleanup(
                 ConstSpecializePass,
@@ -637,6 +761,71 @@ impl OptPipeline {
                 ],
             );
         }
+    }
+
+    fn add_post_lto_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
+        use crate::passes::{
+            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
+            InlinePass, InstCombinePass, SccpPass, SroaMem2RegPass, TailRecPass,
+        };
+
+        pipe.add_function_pass(TailRecPass);
+        pipe.add_function_pass(SccpPass);
+        pipe.add_function_then_cleanup(
+            CfgSimplifyPass,
+            vec![
+                Box::new(DseAdcePass),
+                Box::new(SroaMem2RegPass),
+                Box::new(InstCombinePass),
+                Box::new(CfgSimplifyPass),
+            ],
+        );
+        pipe.add_function_pass(DseAdcePass);
+        if level == OptLevel::Aggressive {
+            pipe.add_module_then_cleanup(
+                ConstSpecializePass,
+                vec![
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                    Box::new(SroaMem2RegPass),
+                    Box::new(SccpPass),
+                    Box::new(GvnPass),
+                    Box::new(InstCombinePass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                    Box::new(FillMemsetPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                ],
+            );
+        }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_then_cleanup(
+                InlinePass,
+                vec![
+                    Box::new(SroaMem2RegPass),
+                    Box::new(InstCombinePass),
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                    Box::new(SroaMem2RegPass),
+                ],
+            );
+        }
+        Self::add_post_lto_late_stages(pipe, level, target);
+    }
+
+    fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
+        use crate::passes::{
+            BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
+            ColdSlotPromotePass, DseAdcePass, FillMemsetPass, GvnPass, HeapOptPass,
+            InstCombinePass, LicmPass, LoopRotatePass, MultiversionX86Pass, NarrowCopiesPass,
+            NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
+            SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass, SwitchLutPass,
+            TailRecPass,
+        };
+
         if level == OptLevel::Aggressive {
             pipe.add_function_then_cleanup(
                 HeapOptPass,
@@ -652,12 +841,6 @@ impl OptPipeline {
             pipe.add_function_pass(TailRecPass);
         }
         // Main function optimization loop + Tier C specs (loop passes check allow_loop_expansion)
-        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_function_then_cleanup(
-                LoopRotatePass,
-                vec![Box::new(CfgSimplifyPass)],
-            );
-        }
         pipe.add_function_pass(ReassocPass);
         pipe.add_function_pass(GvnPass);
         if matches!(level, OptLevel::Aggressive) {
@@ -688,6 +871,21 @@ impl OptPipeline {
         }
         pipe.add_function_pass(ByteReductionsPass);
         pipe.add_function_pass(ScanUnrollPass);
+        pipe.add_function_pass(SwitchBitTestPass);
+        // Rotate remaining unvectorized top-tested scalar loops AFTER SIMD vectorizers
+        // (PrefixScan, FillMemset, ByteReductions, ScanUnroll) so top-tested SIMD shapes
+        // stay intact while scalar loops still get bottom-tested backedges and LICM/GVN.
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_then_cleanup(
+                LoopRotatePass,
+                vec![
+                    Box::new(CfgSimplifyPass),
+                    Box::new(LicmPass),
+                    Box::new(InstCombinePass),
+                    Box::new(GvnPass),
+                ],
+            );
+        }
         pipe.add_function_pass(CfgSimplifyPass);
         pipe.add_function_pass(DseAdcePass);
         if level == OptLevel::Aggressive {
@@ -725,12 +923,14 @@ impl OptPipeline {
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);
+        pipe.add_function_pass(MaterializeColdBlocksPass);
     }
 
-    /// Lean pre-LTO canonicalization pipeline for CGUs that will subsequently pass
-    /// through ThinLTO / FatLTO. Canonicalizes IR and runs one cheap bottom-up inline
-    /// pass so ThinLTO sees accurate post-SROA function sizes without running the full
-    /// 31–49 stage backend optimization pipeline twice per CGU.
+    /// Pre-LTO canonicalization and intra-module inlining pipeline run strictly over
+    /// live reachable modules (after `select_reachable_modules` for lazy `.rlib`s, or
+    /// per-CGU for explicit `-Clto=thin`). Inlines small intra-module helpers before
+    /// partitioning so cross-partition boundaries stay clean without wasting work on
+    /// unreachable `.rlib` functions.
     pub fn for_pre_lto(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
             CfgSimplifyPass, DseAdcePass, InlinePass, InstCombinePass, SroaMem2RegPass,
@@ -744,14 +944,12 @@ impl OptPipeline {
         pipe.add_function_pass(SroaMem2RegPass);
         pipe.add_function_pass(InstCombinePass);
         pipe.add_function_pass(DseAdcePass);
-        pipe.add_module_then_cleanup(
-            InlinePass,
-            vec![
-                Box::new(SroaMem2RegPass),
-                Box::new(InstCombinePass),
-                Box::new(DseAdcePass),
-            ],
-        );
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_then_cleanup(
+                InlinePass,
+                vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
+            );
+        }
         pipe
     }
 
@@ -1094,7 +1292,53 @@ fn pass_needs_module_effects(name: &str) -> bool {
 
 #[inline]
 fn pass_needs_cold_or_noreturn(name: &str) -> bool {
-    matches!(name, "byte-reductions" | "prefix-scan" | "scan-unroll")
+    matches!(
+        name,
+        "byte-reductions" | "prefix-scan" | "scan-unroll" | "materialize-cold-blocks"
+    )
+}
+
+/// Late pass that materializes `ColdTierMap` cold classifications onto `func.blocks[b].cold`
+/// so native backend CFG layout (`wz-arm64` / `wz-x86`) sinks panic/error/unlikely blocks
+/// out of hot fallthrough paths.
+struct MaterializeColdBlocksPass;
+
+impl FunctionPass for MaterializeColdBlocksPass {
+    fn name(&self) -> &'static str {
+        "materialize-cold-blocks"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        module: Option<&Module>,
+        cfg: &OptPipelineConfig,
+        analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if !cfg.cold_tier_enabled
+            || !cfg.level.is_optimized()
+            || func.meta.cold
+            || func.blocks.len() <= 1
+        {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let tiers = analyses.cold_tiers(func, module).tiers.clone();
+        let mut changed = false;
+        for (bi, &tier) in tiers.iter().enumerate().skip(1) {
+            if tier == Tier::Cold && !func.blocks[bi].cold {
+                func.blocks[bi].cold = true;
+                changed = true;
+            }
+        }
+        if changed {
+            Ok(PreservedAnalyses::CFG_ONLY
+                .union(PreservedAnalyses::CALL_GRAPH)
+                .union(PreservedAnalyses::EFFECTS)
+                .union(PreservedAnalyses::COLD_TIER))
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
 }
 
 #[inline]
@@ -2254,5 +2498,62 @@ mod tests {
             });
             assert!(has_gvn_cleanup, "{pass_name} must dirty-gate GvnPass under -O3");
         }
+    }
+
+    #[test]
+    fn materialize_cold_blocks_marks_unlikely_and_panic_blocks_cold() {
+        use wz_ir::{ICmpPred, Signature};
+
+        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(arm64);
+        let panic_fn = mb.declare_extern(
+            "core::panicking::panic",
+            Signature::new(Vec::new(), Vec::new(), CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "hot_and_cold",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (entry, cold_bb, hot_bb);
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            entry = fb.create_block();
+            cold_bb = fb.create_block();
+            hot_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let is_bad = fb.icmp(ICmpPred::Eq, x, zero);
+            fb.set_branch_weight(entry, 1, 2000);
+            fb.branch(is_bad, cold_bb, hot_bb);
+
+            fb.switch_to_block(cold_bb);
+            let _ = fb.call(panic_fn, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(hot_bb);
+            let one = fb.const_int(TypeId::I64, 1);
+            let out = fb.add(x, one);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        assert!(!m.defined_func(fid).unwrap().blocks[cold_bb.index()].cold);
+
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, arm64));
+        pipe.add_function_pass(MaterializeColdBlocksPass);
+        pipe.run_module(&mut m, None).unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        assert!(!f.blocks[entry.index()].cold, "entry block must remain hot");
+        assert!(!f.blocks[hot_bb.index()].cold, "hot path block must remain non-cold");
+        assert!(
+            f.blocks[cold_bb.index()].cold,
+            "cold panic/unlikely block must be materialized onto Block::cold"
+        );
     }
 }

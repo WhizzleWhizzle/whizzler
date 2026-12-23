@@ -232,12 +232,23 @@ pub struct AsmOutput {
     /// Resolved `(ir_raw, byte_offset)` pairs recorded via [`Assembler::mark_debug_inst`].
     pub debug_offsets: Vec<(u32, u32)>,
     labels: Vec<Option<u32>>,
+    item_offs: Vec<u32>,
 }
 
 impl AsmOutput {
     /// Final byte offset of a bound label.
     pub fn label_offset(&self, label: Label) -> Option<u32> {
         self.labels.get(label.0 as usize).copied().flatten()
+    }
+
+    /// Final byte offset at the start of item index `idx` (recorded via
+    /// [`Assembler::current_item_index`]), or `code.len()` if `idx` is at/past the end.
+    #[inline]
+    pub fn item_offset(&self, idx: usize) -> u32 {
+        self.item_offs
+            .get(idx)
+            .copied()
+            .unwrap_or(self.code.len() as u32)
     }
 
     /// Relocations converted to `wz_obj` form.
@@ -284,6 +295,13 @@ impl Assembler {
         self.labels += 1;
         self.bound.push(false);
         l
+    }
+
+    /// Returns the index of the next item to be appended (resolved after [`Self::finish`]
+    /// via [`AsmOutput::item_offset`], avoiding `Item::Bind` allocations for debug anchors).
+    #[inline]
+    pub fn current_item_index(&self) -> usize {
+        self.items.len()
     }
 
     /// Binds `label` to the current position.
@@ -830,9 +848,14 @@ impl Assembler {
         }
 
         // Iterative fixed-point relaxation (monotone: only ever relaxes).
+        // When `total < 32 KiB`, even the shortest branch (`Tbz`, ±32 KiB) is guaranteed
+        // in-range, so the first layout pass is already the fixed point.
         let mut total;
         loop {
             total = self.layout(&relaxed, &mut label_offs, &mut entry_offs, &mut item_offs);
+            if total < 32 * 1024 {
+                break;
+            }
             let mut changed = false;
             for (i, item) in self.items.iter().enumerate() {
                 if let Item::Branch { kind, target } = item
@@ -976,7 +999,13 @@ impl Assembler {
             da_idx += 1;
         }
         debug_assert_eq!(code.len() as u32, total);
-        relocs.sort_by_key(|r| (r.offset, r.kind));
+        if relocs.len() > 1
+            && !relocs
+                .windows(2)
+                .all(|w| (w[0].offset, w[0].kind) <= (w[1].offset, w[1].kind))
+        {
+            relocs.sort_by_key(|r| (r.offset, r.kind));
+        }
         Ok(AsmOutput {
             code,
             relocs,
@@ -985,6 +1014,7 @@ impl Assembler {
             pool_islands: self.pool_islands,
             debug_offsets,
             labels: label_offs,
+            item_offs,
         })
     }
 

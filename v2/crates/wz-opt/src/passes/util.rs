@@ -788,16 +788,24 @@ pub fn remove_phi_incoming(func: &mut Function, bb: BlockId, pred: BlockId) {
     while cur.is_valid() && func.insts[cur.index()].op == Opcode::Phi {
         let next = func.inst_links[cur.index()].next;
         let inst = func.insts[cur.index()];
-        new_words.clear();
-        func.for_each_phi_incoming(&inst, |p, v| {
-            if p != pred {
-                new_words.push(p.raw());
-                new_words.push(v.raw());
+        let mut saw_pred = false;
+        func.for_each_phi_incoming(&inst, |p, _| {
+            if p == pred {
+                saw_pred = true;
             }
         });
-        let (ops_start, ops_len) = func.push_operands(&new_words);
-        func.insts[cur.index()].ops_start = ops_start;
-        func.insts[cur.index()].ops_len = ops_len;
+        if saw_pred {
+            new_words.clear();
+            func.for_each_phi_incoming(&inst, |p, v| {
+                if p != pred {
+                    new_words.push(p.raw());
+                    new_words.push(v.raw());
+                }
+            });
+            let (ops_start, ops_len) = func.push_operands(&new_words);
+            func.insts[cur.index()].ops_start = ops_start;
+            func.insts[cur.index()].ops_len = ops_len;
+        }
         cur = next;
     }
 }

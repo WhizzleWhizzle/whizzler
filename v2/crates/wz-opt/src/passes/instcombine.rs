@@ -420,12 +420,10 @@ impl FunctionPass for InstCombinePass {
         }
 
         let single_rpo = [BlockId::new(0)];
-        let rpo_buf: Vec<BlockId>;
         let rpo: &[BlockId] = if func.blocks.len() == 1 {
             &single_rpo
         } else {
-            rpo_buf = analyses.cfg(func).rpo().to_vec();
-            &rpo_buf
+            analyses.cfg(func).rpo()
         };
         let mut any_changed = false;
         let mut kb_storage = KnownBits::default();
@@ -1331,13 +1329,6 @@ fn try_combine_inst(
             }
             None
         }
-        Opcode::Bitcast if !ops.is_empty() => {
-            let src = ValueId::new(ops[0]);
-            if func.value_type(src) == Some(res_ty) {
-                return Some(Action::ReplaceWithValue(src));
-            }
-            None
-        }
         Opcode::ExtractResult if matches!(inst.aux, 0 | 1) && res_ty.is_int() && !ops.is_empty() => {
             let pair = ValueId::new(ops[0]);
             let pair_inst = defining_inst(func, pair)?;
@@ -1390,14 +1381,14 @@ fn try_combine_inst(
                         });
                     }
                 }
-                Opcode::SubOverflow => {
-                    if const_int_of(func, rhs).map(|(c, _)| c) == Some(0) {
-                        return Some(if inst.aux == 0 {
-                            Action::ReplaceWithValue(lhs)
-                        } else {
-                            Action::ReplaceWithConst(TypeId::I1, 0)
-                        });
-                    }
+                Opcode::SubOverflow
+                    if const_int_of(func, rhs).map(|(c, _)| c) == Some(0) =>
+                {
+                    return Some(if inst.aux == 0 {
+                        Action::ReplaceWithValue(lhs)
+                    } else {
+                        Action::ReplaceWithConst(TypeId::I1, 0)
+                    });
                 }
                 _ => {}
             }

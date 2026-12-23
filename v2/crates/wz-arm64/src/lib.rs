@@ -39,7 +39,7 @@ use wz_patcher::jit_patch_bundle::{
     JitData, JitDataRelocation, JitFunction, JitFunctionRelocation, JitRelocationKind,
     JitRelocationTarget, build_jit_patch_bundle,
 };
-use wz_target::{Arch, ObjectFormat, Os};
+use wz_target::{Arch, ObjectFormat, OptLevel, Os};
 
 use crate::enc::SymRef;
 
@@ -161,9 +161,66 @@ pub struct CompiledModule {
     pub outlined_functions: Vec<OutlinedFunction>,
 }
 
-/// Compiles every defined function of `module` to AArch64 machine code on a single thread.
+pub use isel::Helper as HelperEntry;
+
+/// Read-only symbol and compilation metadata passed to [`MonoBodyHook`] per function.
+pub struct MonoSymContext<'a> {
+    pub module: &'a Module,
+    pub func_syms: &'a [SymRef],
+    pub data_syms: &'a [SymRef],
+    pub extern_data: &'a [bool],
+    pub helpers: &'a [HelperEntry],
+    pub pic: bool,
+    pub emit_debug: bool,
+    pub patchable_min_prefix: usize,
+}
+
+/// Outcome of [`MonoBodyHook::lookup`]: either a cache hit or an optional opaque miss token
+/// carrying precomputed canonicalization state into [`MonoBodyHook::store`].
+pub enum MonoLookup<T> {
+    Hit(T),
+    Miss(Option<Box<dyn std::any::Any>>),
+}
+
+/// Optional per-function post-optimization machine-code body cache hook.
+///
+/// Implemented by `wz-mir` on top of `wz_opt::passes::mono_cache` and
+/// `wz_runtime::ContentCache`. When `None` is passed to
+/// [`compile_module_with_opt_mono_cache_and_threads`], zero canonicalization or cache overhead
+/// is incurred.
+pub trait MonoBodyHook: Sync {
+    /// Attempts to retrieve and rebind a cached [`CompiledFunction`] for `func`.
+    fn lookup(
+        &self,
+        ctx: &MonoSymContext<'_>,
+        func: &wz_ir::Function,
+    ) -> MonoLookup<CompiledFunction>;
+
+    /// Extracts and stores a freshly compiled [`CompiledFunction`] template for `func`
+    /// using the opaque token returned by [`Self::lookup`] on miss.
+    fn store(
+        &self,
+        ctx: &MonoSymContext<'_>,
+        func: &wz_ir::Function,
+        compiled: &CompiledFunction,
+        miss_token: Box<dyn std::any::Any>,
+    );
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code on a single thread
+/// using default optimization settings.
 pub fn compile_module(module: &Module, ctx: &ModuleCtx<'_>) -> Result<CompiledModule, CodegenError> {
-    compile_module_with_threads(module, ctx, 1)
+    compile_module_with_opt_mono_cache_and_threads(module, ctx, OptLevel::Default, None, 1)
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` on a
+/// single thread.
+pub fn compile_module_with_opt(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_and_threads(module, ctx, opt_level, None, 1)
 }
 
 /// Compiles every defined function of `module` to AArch64 machine code using up to `threads`
@@ -171,6 +228,31 @@ pub fn compile_module(module: &Module, ctx: &ModuleCtx<'_>) -> Result<CompiledMo
 pub fn compile_module_with_threads(
     module: &Module,
     ctx: &ModuleCtx<'_>,
+    threads: usize,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_and_threads(module, ctx, OptLevel::Default, None, threads)
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` using
+/// up to `threads` worker threads while guaranteeing bit-identical output.
+/// At `OptLevel::None`, skips backend DAG fusion, dominator/loop-depth analysis,
+/// shrink-wrapping, and post-index peephole passes for fast `-O0` compilation.
+pub fn compile_module_with_opt_and_threads(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    threads: usize,
+) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_and_threads(module, ctx, opt_level, None, threads)
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
+/// optional per-function post-optimization [`MonoBodyHook`] and up to `threads` worker threads.
+pub fn compile_module_with_opt_mono_cache_and_threads(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    mono_cache: Option<&dyn MonoBodyHook>,
     threads: usize,
 ) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::AArch64
@@ -188,7 +270,21 @@ pub fn compile_module_with_threads(
         return Err(CodegenError::unsupported("module-level global_asm"));
     }
     let mi = isel::ModuleInfo::new(module, ctx);
-    let env = regs::env_for_os(module.target.os);
+    let prepared_env = wz_regalloc::PreparedEnv::new(regs::env_for_os(module.target.os))
+        .map_err(|e| CodegenError::new(format!("wz-arm64: invalid regalloc env: {e}")))?;
+    // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
+    // receives full per-function `OutlineFuncMeta`.
+    let active_hook = if ctx.outline_size_opt { None } else { mono_cache };
+    let sym_ctx = MonoSymContext {
+        module,
+        func_syms: mi.func_syms,
+        data_syms: mi.data_syms,
+        extern_data: mi.extern_data,
+        helpers: &mi.helpers,
+        pic: ctx.pic,
+        emit_debug: ctx.emit_debug,
+        patchable_min_prefix: ctx.patchable_min_prefix,
+    };
     let fn_count = module.functions.len();
     let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
     let use_parallel = threads > 1 && fn_count >= 16 && total_insts >= 1024;
@@ -196,11 +292,33 @@ pub fn compile_module_with_threads(
     let mut functions = Vec::with_capacity(fn_count);
     let mut outline_metas = Vec::with_capacity(fn_count);
 
+    let compile_or_cached =
+        |f: &wz_ir::Function,
+         alloc: &mut wz_regalloc::AllocOutput|
+         -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
+            let miss_token = if let Some(hook) = active_hook {
+                match hook.lookup(&sym_ctx, f) {
+                    MonoLookup::Hit(mut cf) => {
+                        cf.func = f.id;
+                        return Ok((cf, outline::OutlineFuncMeta::default()));
+                    }
+                    MonoLookup::Miss(tok) => tok,
+                }
+            } else {
+                None
+            };
+            let (cf, meta) = compile_one(&mi, &prepared_env, f, ctx, opt_level, alloc)
+                .map_err(|e| e.in_function(&f.name))?;
+            if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
+                hook.store(&sym_ctx, f, &cf, tok);
+            }
+            Ok((cf, meta))
+        };
+
     if !use_parallel {
         let mut alloc = wz_regalloc::AllocOutput::default();
         for f in &module.functions {
-            let (cf, meta) =
-                compile_one(&mi, &env, f, ctx, &mut alloc).map_err(|e| e.in_function(&f.name))?;
+            let (cf, meta) = compile_or_cached(f, &mut alloc)?;
             functions.push(cf);
             outline_metas.push(meta);
         }
@@ -210,10 +328,9 @@ pub fn compile_module_with_threads(
         work_order.sort_by_key(|&fi| (Reverse(module.functions[fi].insts.len()), fi));
         let next_idx = AtomicUsize::new(0);
 
-        let mi_ref = &mi;
-        let env_ref = &env;
         let work_ref = &work_order;
         let next_ref = &next_idx;
+        let compile_ref = &compile_or_cached;
 
         type WorkerBatch =
             Vec<(usize, Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError>)>;
@@ -230,8 +347,7 @@ pub fn compile_module_with_threads(
                         }
                         let fi = work_ref[pos];
                         let f = &module.functions[fi];
-                        let res = compile_one(mi_ref, env_ref, f, ctx, &mut alloc)
-                            .map_err(|e| e.in_function(&f.name));
+                        let res = compile_ref(f, &mut alloc);
                         local.push((fi, res));
                     }
                     local
@@ -247,8 +363,7 @@ pub fn compile_module_with_threads(
                 }
                 let fi = work_ref[pos];
                 let f = &module.functions[fi];
-                let res = compile_one(mi_ref, env_ref, f, ctx, &mut alloc)
-                    .map_err(|e| e.in_function(&f.name));
+                let res = compile_ref(f, &mut alloc);
                 local.push((fi, res));
             }
 
@@ -287,7 +402,18 @@ pub fn compile_module_with_threads(
         Vec::new()
     };
 
-    let unwind_uses_sym = |u: &UnwindRecord, sym_id: u32| -> bool {
+    let mut used_helper_mask = 0u64;
+    let helper_base = ctx.first_free_sym;
+    let helper_end = mi.next_free_sym;
+    let mark_sym = |mask: &mut u64, sym_id: u32| {
+        if sym_id >= helper_base && sym_id < helper_end {
+            let bit = (sym_id - helper_base) as usize;
+            if bit < 64 {
+                *mask |= 1u64 << bit;
+            }
+        }
+    };
+    let mark_unwind = |mask: &mut u64, u: &UnwindRecord| {
         match u {
             UnwindRecord::DwarfCfi {
                 personality, lsda, ..
@@ -295,27 +421,43 @@ pub fn compile_module_with_threads(
             | UnwindRecord::MachoCompact {
                 personality, lsda, ..
             } => {
-                personality.is_some_and(|p| p.0 == sym_id)
-                    || lsda
-                        .as_ref()
-                        .is_some_and(|l| l.type_table.iter().flatten().any(|s| s.0 == sym_id))
+                if let Some(p) = personality {
+                    mark_sym(mask, p.0);
+                }
+                if let Some(l) = lsda {
+                    for s in l.type_table.iter().flatten() {
+                        mark_sym(mask, s.0);
+                    }
+                }
             }
             UnwindRecord::WinArm64Unwind { handler, .. }
-            | UnwindRecord::Win64Unwind { handler, .. } => handler.is_some_and(|h| h.0 == sym_id),
+            | UnwindRecord::Win64Unwind { handler, .. } => {
+                if let Some(h) = handler {
+                    mark_sym(mask, h.0);
+                }
+            }
         }
     };
+    for f in &functions {
+        for r in &f.relocs {
+            mark_sym(&mut used_helper_mask, r.symbol.0);
+        }
+        mark_unwind(&mut used_helper_mask, &f.unwind);
+    }
+    for o in &outlined_functions {
+        for r in &o.relocs {
+            mark_sym(&mut used_helper_mask, r.symbol.0);
+        }
+        mark_unwind(&mut used_helper_mask, &o.unwind);
+    }
     let mut helper_externs = Vec::new();
     for h in mi.helpers.iter() {
         if h.declared_by_module {
             continue;
         }
-        let used_in_funcs = functions.iter().any(|f: &CompiledFunction| {
-            f.relocs.iter().any(|r| r.symbol.0 == h.sym.0) || unwind_uses_sym(&f.unwind, h.sym.0)
-        });
-        let used_in_outlined = outlined_functions.iter().any(|o| {
-            o.relocs.iter().any(|r| r.symbol.0 == h.sym.0) || unwind_uses_sym(&o.unwind, h.sym.0)
-        });
-        if used_in_funcs || used_in_outlined {
+        let bit = h.sym.0.checked_sub(helper_base).map(|d| d as usize);
+        let used = bit.is_some_and(|b| b < 64 && (used_helper_mask & (1u64 << b)) != 0);
+        if used {
             helper_externs.push(HelperExtern {
                 sym: h.sym,
                 name: h.name.to_owned(),
@@ -490,31 +632,33 @@ pub fn compile_module_to_jit_bundle(
 
 fn compile_one(
     mi: &isel::ModuleInfo<'_>,
-    env: &wz_regalloc::MachineEnv,
+    env: &wz_regalloc::PreparedEnv,
     f: &wz_ir::Function,
     ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
     alloc: &mut wz_regalloc::AllocOutput,
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
-    let is_o0 = ctx.patchable_min_prefix > 0;
-    let lowered = isel::lower_function_with_opts(mi, f, is_o0)?;
+    let lowered = isel::lower_function_with_opt(mi, f, opt_level)?;
+    let is_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less) || ctx.patchable_min_prefix > 0;
     let opts = wz_regalloc::RegallocOptions {
         fast_path: true,
         fast_o0: is_o0,
         verify: ctx.verify_regalloc,
         validate_input: ctx.verify_regalloc,
     };
-    wz_regalloc::allocate_into(&lowered.vcode, env, &opts, alloc)
+    wz_regalloc::allocate_into_prepared(&lowered.vcode, env, &opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
-    let layout = frame::FrameLayout::compute(&lowered, alloc, os);
-    let emitted = emit::emit_function(
+    let layout = frame::FrameLayout::compute_with_opt(&lowered, alloc, os, opt_level);
+    let emitted = emit::emit_function_with_opt(
         mi,
         &lowered,
         alloc,
         &layout,
         ctx.emit_debug,
         ctx.patchable_min_prefix,
+        opt_level,
     )?;
 
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()

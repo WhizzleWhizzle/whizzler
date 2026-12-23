@@ -80,6 +80,9 @@ impl HeapOptSummary {
     /// Precomputes all interprocedural predicates needed by [`HeapOptPass`].
     pub fn compute(module: &Module) -> Self {
         let mut summary = Self::default();
+        if module.functions.iter().all(|f| f.aux_calls.is_empty()) {
+            return summary;
+        }
         let mut drop_candidates: Vec<FuncId> = Vec::new();
 
         for func in &module.functions {
@@ -430,9 +433,9 @@ impl FunctionPass for HeapOptPass {
         // 1. Dead-Vec scalarization (before loop transforms so dead `path` alloc/dealloc/reverse
         //    vanish and simplify the enclosing loop's unwind/dealloc structure).
         if can_dead_vec && scalarize_dead_vec_slots(func, module, summary_ref) {
-            func.recompute_cfg();
-            prune_dead_blocks_and_eh_pads(func);
-            func.recompute_cfg();
+            if prune_dead_blocks_and_eh_pads(func).is_none() {
+                func.recompute_cfg();
+            }
             any_changed = true;
         }
 
@@ -447,9 +450,9 @@ impl FunctionPass for HeapOptPass {
             let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
             let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
             if fold_reverse_index_bounds(func, cfg_info, dom) {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 cached_cfg = None;
                 cached_dom = None;
                 cached_loops = None;
@@ -473,9 +476,9 @@ impl FunctionPass for HeapOptPass {
                     loops,
                 )
             {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 cached_cfg = None;
                 cached_dom = None;
                 cached_loops = None;
@@ -499,9 +502,9 @@ impl FunctionPass for HeapOptPass {
                     loops,
                 )
             {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 any_changed = true;
             }
         }
@@ -512,8 +515,9 @@ impl FunctionPass for HeapOptPass {
         //    cold calls so `SroaMem2RegPass` promotes all hot accesses to SSA registers.
         if can_cold_slot && promote_cold_call_slots(func, module, summary_ref, true) {
             func.recompute_cfg();
-            prune_dead_blocks_and_eh_pads(func);
-            func.recompute_cfg();
+            if prune_dead_blocks_and_eh_pads(func).is_some() {
+                func.recompute_cfg();
+            }
             any_changed = true;
         }
 

@@ -3,13 +3,14 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, EhAux, FuncId, Function, Inst, InstFlags, InstId,
-    InstLink, Linkage, Module, Opcode, ParamKind, SlotId, SwitchData, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, EhAux, FuncEntry, FuncId, Function, Inst, InstFlags,
+    InstId, InstLink, Linkage, Module, Opcode, ParamKind, SlotId, SwitchData, TypeId, ValueFlags,
+    ValueId,
 };
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
 
-use crate::analysis::{CallGraph, CfgInfo, Tier};
+use crate::analysis::{CallGraph, Tier};
 use crate::passes::util::{
     batch_replace_uses, const_int_of, for_each_inst_value_use, rename_phi_pred,
     replace_all_uses_with, unlink_inst_clean,
@@ -60,6 +61,7 @@ impl ModulePass for InlinePass {
         }
 
         let mut any_inlined = false;
+        let mut callee_summaries: FxHashMap<FuncId, CalleeSummary> = FxHashMap::default();
 
         // Bottom-up topological SCC order: callees are processed before callers.
         for scc in &cg.sccs {
@@ -71,19 +73,157 @@ impl ModulePass for InlinePass {
                     analyses,
                     &scc_of,
                     &total_callers,
+                    &mut callee_summaries,
                 );
                 if inlined_here {
+                    if let Some(caller) = module.defined_func_mut(caller_id) {
+                        caller.compact_aux_tables();
+                    }
+                    callee_summaries.remove(&caller_id);
                     any_inlined = true;
                 }
             }
         }
 
         if any_inlined {
-            Ok(PreservedAnalyses::NONE)
+            // Inlining replaces `Call(callee)` with `callee`'s body, so existing function
+            // effect summaries remain sound upper bounds; modified callers' per-function
+            // caches were invalidated individually in `inline_into_caller`.
+            Ok(PreservedAnalyses::EFFECTS.union(PreservedAnalyses::FUNC_CACHES_MANAGED))
         } else {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct CalleeSummary {
+    basic_ok: bool,
+    has_may_unwind_asm: bool,
+    has_invalid_resume: bool,
+    has_itanium_eh: bool,
+    has_resume: bool,
+    has_seh: bool,
+    live_insts: usize,
+    /// Lazily populated cost instruction count (incorporates `ColdTierMap` under -O2/-O3).
+    cost_insts: Option<usize>,
+}
+
+fn summarize_callee(callee: &Function) -> CalleeSummary {
+    let fail = CalleeSummary {
+        basic_ok: false,
+        has_may_unwind_asm: false,
+        has_invalid_resume: false,
+        has_itanium_eh: false,
+        has_resume: false,
+        has_seh: false,
+        live_insts: 0,
+        cost_insts: None,
+    };
+    if callee.blocks.is_empty()
+        || callee.meta.no_inline
+        || callee.sig.variadic
+        || matches!(
+            callee.meta.linkage,
+            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+        )
+        || callee.meta.calling_conv == CallingConv::Naked
+        || callee.sig.returns.len() > 2
+    {
+        return fail;
+    }
+    for (idx, attr) in callee.sig.param_attrs.iter().enumerate() {
+        if let ParamKind::ByVal { size, align } = attr.kind
+            && (size == 0
+                || align == 0
+                || !align.is_power_of_two()
+                || callee.sig.params.get(idx) != Some(&TypeId::PTR))
+        {
+            return fail;
+        }
+    }
+
+    let mut has_may_unwind_asm = false;
+    let mut has_itanium_eh = false;
+    let mut has_resume = false;
+    let mut has_seh = false;
+    let mut live_insts = 0usize;
+
+    for bi in 0..callee.blocks.len() {
+        for iid in callee.block_insts(BlockId::from_usize(bi)) {
+            live_insts += 1;
+            let inst = callee.insts[iid.index()];
+            match inst.op {
+                Opcode::CatchSwitch
+                | Opcode::CatchPad
+                | Opcode::CleanupPad
+                | Opcode::CatchRet
+                | Opcode::CleanupRet => {
+                    has_seh = true;
+                }
+                Opcode::LandingPad => {
+                    has_itanium_eh = true;
+                }
+                Opcode::Invoke | Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
+                    if callee
+                        .aux_calls
+                        .get(inst.aux as usize)
+                        .is_some_and(|cd| cd.funclet.is_some())
+                    {
+                        has_seh = true;
+                    }
+                }
+                Opcode::Resume => {
+                    let ops = callee.inst_raw_operands(&inst);
+                    if ops.len() != 1
+                        || callee.value_type(ValueId::new(ops[0])) != Some(TypeId::PTR)
+                    {
+                        return CalleeSummary {
+                            basic_ok: false,
+                            has_invalid_resume: true,
+                            ..fail
+                        };
+                    }
+                    has_itanium_eh = true;
+                    has_resume = true;
+                }
+                Opcode::InlineAsm
+                    if callee
+                        .aux_asm
+                        .get(inst.aux as usize)
+                        .is_some_and(|a| a.options.may_unwind) =>
+                {
+                    has_may_unwind_asm = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    CalleeSummary {
+        basic_ok: true,
+        has_may_unwind_asm,
+        has_invalid_resume: false,
+        has_itanium_eh,
+        has_resume,
+        has_seh,
+        live_insts,
+        cost_insts: None,
+    }
+}
+
+fn get_callee_summary(
+    module: &Module,
+    callee_id: FuncId,
+    cache: &mut FxHashMap<FuncId, CalleeSummary>,
+) -> Option<CalleeSummary> {
+    if let Some(&s) = cache.get(&callee_id) {
+        return Some(s);
+    }
+    let callee = module.defined_func(callee_id)?;
+    let s = summarize_callee(callee);
+    cache.insert(callee_id, s);
+    Some(s)
 }
 
 fn inline_into_caller(
@@ -93,6 +233,7 @@ fn inline_into_caller(
     analyses: &mut AnalysisCache,
     scc_of: &FxHashMap<FuncId, usize>,
     total_callers: &FxHashMap<FuncId, usize>,
+    callee_summaries: &mut FxHashMap<FuncId, CalleeSummary>,
 ) -> bool {
     // Reuse caller's cached ColdTierMap / CfgInfo and collect candidate direct Call instructions.
     let (mut block_tiers, call_insts): (Vec<Tier>, Vec<InstId>) = {
@@ -103,14 +244,17 @@ fn inline_into_caller(
             return false;
         }
         // Fast check: skip 5 heavy CFG/Dom/PostDom/Loop/ColdTier analyses when the
-        // caller has no direct call targeting a defined non-self callee in this module.
+        // caller has no direct call targeting an eligible defined non-self callee.
         let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
         let caller_scc = scc_of.get(&caller_id);
         let has_inlinable_target = caller.aux_calls.iter().any(|cd| {
-            matches!(cd.target, CallTarget::Direct(cid)
-                if cid != caller_id
-                    && (allow_same_scc || scc_of.get(&cid) != caller_scc)
-                    && module.defined_func(cid).is_some())
+            let CallTarget::Direct(cid) = cd.target else {
+                return false;
+            };
+            if cid == caller_id || (!allow_same_scc && scc_of.get(&cid) == caller_scc) {
+                return false;
+            }
+            get_callee_summary(module, cid, callee_summaries).is_some_and(|s| s.basic_ok)
         });
         if !has_inlinable_target {
             return false;
@@ -145,6 +289,8 @@ fn inline_into_caller(
     let mut inlined_same_scc: FxHashSet<FuncId> = FxHashSet::default();
     let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
     let mut changed = false;
+    let mut caller_has_seh_cache: Option<bool> = None;
+    let mut caller_has_itanium_eh_cache: Option<bool> = None;
 
     for call_iid in call_insts {
         if added_insts >= max_caller_inlined {
@@ -192,10 +338,25 @@ fn inline_into_caller(
             if is_same_scc && (!allow_same_scc || inlined_same_scc.contains(&callee_id)) {
                 continue;
             }
+            let Some(summary) = get_callee_summary(module, callee_id, callee_summaries) else {
+                continue;
+            };
+            if !summary.basic_ok {
+                continue;
+            }
             let Some(callee) = module.defined_func(callee_id) else {
                 continue;
             };
-            if !is_callee_inlinable(caller, callee, &call_inst, invoke_targets, caller_pad) {
+            if !is_callee_inlinable_with_summary(
+                caller,
+                callee,
+                &summary,
+                &call_inst,
+                invoke_targets,
+                caller_pad,
+                &mut caller_has_seh_cache,
+                &mut caller_has_itanium_eh_cache,
+            ) {
                 continue;
             }
 
@@ -211,7 +372,7 @@ fn inline_into_caller(
                 Tier::Default
             };
 
-            let callee_inst_count = count_live_insts(callee);
+            let callee_inst_count = summary.live_insts;
             if added_insts + callee_inst_count > max_caller_inlined {
                 continue;
             }
@@ -237,36 +398,52 @@ fn inline_into_caller(
                     // duplication and enables cross-function scalarization / allocation reuse.
                     threshold = threshold.max(1600);
                 } else if cfg.level == OptLevel::Aggressive
-                    && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
                     && callee_inst_count <= 700
-                    && matches!(callee.meta.linkage, Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                    && matches!(
+                        callee.meta.linkage,
+                        Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::AvailableExternally
+                    )
                 {
-                    threshold = threshold.max(800);
+                    if call_site_tier == Tier::Hot {
+                        threshold = threshold.max(1000);
+                    } else if call_site_tier == Tier::Default {
+                        threshold = threshold.max(800);
+                    }
                 }
-                let cost_insts = if crate::optimize_for_size(cfg.level) {
-                    callee_inst_count
+                let cost_insts = if let Some(cached) = summary.cost_insts {
+                    cached as u32
                 } else {
-                    let discount_cold = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
-                    let callee_tiers = if discount_cold {
-                        Some(
-                            analyses
-                                .func_cache(callee_id)
-                                .cold_tiers(callee, Some(module))
-                                .tiers
-                                .as_slice(),
-                        )
+                    let c = if crate::optimize_for_size(cfg.level) {
+                        callee_inst_count
                     } else {
-                        None
+                        let discount_cold =
+                            matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+                        let callee_tiers = if discount_cold {
+                            Some(
+                                analyses
+                                    .func_cache(callee_id)
+                                    .cold_tiers(callee, Some(module))
+                                    .tiers
+                                    .as_slice(),
+                            )
+                        } else {
+                            None
+                        };
+                        count_cost_insts(callee, discount_cold, callee_tiers)
                     };
-                    count_cost_insts(callee, discount_cold, callee_tiers)
-                } as u32;
+                    if let Some(entry) = callee_summaries.get_mut(&callee_id) {
+                        entry.cost_insts = Some(c);
+                    }
+                    c as u32
+                };
                 let cost = compute_inline_cost(
                     caller,
                     callee,
                     &call_inst,
                     cost_insts,
                     caller_site_count,
+                    cfg.level,
                 );
                 if cost > threshold {
                     continue;
@@ -289,6 +466,8 @@ fn inline_into_caller(
                 call_bb,
                 call_site_tier,
                 callee_inst_count,
+                summary.has_seh,
+                summary.has_itanium_eh,
                 pair_extracts,
                 invoke_targets,
                 caller_pad,
@@ -301,6 +480,8 @@ fn inline_into_caller(
             call_bb,
             call_site_tier,
             callee_inst_count,
+            callee_has_seh,
+            callee_has_itanium_eh,
             pair_extracts,
             invoke_targets,
             caller_pad,
@@ -314,8 +495,21 @@ fn inline_into_caller(
             same_scc_added_insts += callee_inst_count;
         }
 
-        let callee_snapshot = module.defined_func(callee_id).unwrap().clone();
-        let caller = module.defined_func_mut(caller_id).unwrap();
+        let (FuncEntry::Defined(caller_fi), FuncEntry::Defined(callee_fi)) = (
+            module.func_index[caller_id.index()],
+            module.func_index[callee_id.index()],
+        ) else {
+            continue;
+        };
+        let (ci, ei) = (caller_fi as usize, callee_fi as usize);
+        debug_assert_ne!(ci, ei);
+        let (caller, callee) = if ci < ei {
+            let (left, right) = module.functions.split_at_mut(ei);
+            (&mut left[ci], &right[0])
+        } else {
+            let (left, right) = module.functions.split_at_mut(ci);
+            (&mut right[0], &left[ei])
+        };
         let ptr_int_ty = if cfg.target.target.pointer_bytes() == 4 {
             TypeId::I32
         } else {
@@ -324,7 +518,7 @@ fn inline_into_caller(
 
         inline_call_site(
             caller,
-            &callee_snapshot,
+            callee,
             call_bb,
             call_iid,
             call_site_tier,
@@ -335,15 +529,20 @@ fn inline_into_caller(
             ptr_int_ty,
         );
 
+        if callee_has_seh {
+            caller_has_seh_cache = Some(true);
+        }
+        if callee_has_itanium_eh {
+            caller_has_itanium_eh_cache = Some(true);
+        }
         added_insts += callee_inst_count;
         changed = true;
     }
 
     if changed && let Some(caller) = module.defined_func_mut(caller_id) {
-        caller.recompute_cfg();
-        prune_unreachable_blocks(caller);
-        crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(caller);
-        caller.recompute_cfg();
+        if crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(caller).is_none() {
+            caller.recompute_cfg();
+        }
         analyses.func_cache(caller_id).invalidate(PreservedAnalyses::NONE);
     }
 
@@ -525,27 +724,25 @@ fn inspect_cleanup_landingpad(
     None
 }
 
-fn is_callee_inlinable(
+#[allow(clippy::too_many_arguments)]
+fn is_callee_inlinable_with_summary(
     caller: &Function,
     callee: &Function,
+    summary: &CalleeSummary,
     call_inst: &Inst,
     invoke_targets: Option<(BlockId, BlockId)>,
     caller_pad: Option<ValueId>,
+    caller_has_seh_cache: &mut Option<bool>,
+    caller_has_itanium_eh_cache: &mut Option<bool>,
 ) -> bool {
     let is_invoke_site = invoke_targets.is_some();
-    if callee.blocks.is_empty() || callee.meta.no_inline || callee.sig.variadic {
+    if !summary.basic_ok
+        || summary.has_invalid_resume
+        || (is_invoke_site && summary.has_may_unwind_asm)
+    {
         return false;
     }
     if callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline {
-        return false;
-    }
-    if matches!(
-        callee.meta.linkage,
-        Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
-    ) {
-        return false;
-    }
-    if callee.meta.calling_conv == CallingConv::Naked {
         return false;
     }
     if !callee
@@ -554,19 +751,6 @@ fn is_callee_inlinable(
         .is_subset_of(&caller.meta.target_features)
     {
         return false;
-    }
-    if callee.sig.returns.len() > 2 {
-        return false;
-    }
-    for (idx, attr) in callee.sig.param_attrs.iter().enumerate() {
-        if let ParamKind::ByVal { size, align } = attr.kind
-            && (size == 0
-                || align == 0
-                || !align.is_power_of_two()
-                || callee.sig.params.get(idx) != Some(&TypeId::PTR))
-        {
-            return false;
-        }
     }
 
     // Prevent u16 aux table overflow on large callers.
@@ -591,79 +775,13 @@ fn is_callee_inlinable(
         }
     }
 
-    // Classify callee EH usage:
-    // - Always reject TailCall and `InlineAsm { may_unwind }` at an `Invoke` site.
-    // - Inside a caller SEH funclet (`caller_pad.is_some()`), allow EH-free callees (attaching
-    //   `caller_pad` to cloned calls/invokes). Keep SEH callees gated inside caller pads because
-    //   `wz-x86_64/src/seh.rs` rejects nested SEH pads inside `CatchPad` and non-terminate nested
-    //   pads inside `CleanupPad`.
-    // - At a root `Call` or `Invoke` site (`caller_pad.is_none()`), allow Win64 SEH callees
-    //   (rejecting mixing with Itanium EH, and requiring a root SEH unwind target at `Invoke`).
-    // - Itanium EH callees keep their existing compatibility checks (no SEH caller, matching
-    //   personality, pure cleanup landing pad when callee has `Resume`).
-    let mut callee_has_itanium_eh = false;
-    let mut callee_has_resume = false;
-    let mut callee_has_seh = false;
-    for bi in 0..callee.blocks.len() {
-        for iid in callee.block_insts(BlockId::from_usize(bi)) {
-            let inst = callee.insts[iid.index()];
-            match inst.op {
-                Opcode::TailCall => return false,
-                Opcode::CatchSwitch
-                | Opcode::CatchPad
-                | Opcode::CleanupPad
-                | Opcode::CatchRet
-                | Opcode::CleanupRet => {
-                    callee_has_seh = true;
-                }
-                Opcode::Invoke | Opcode::LandingPad => {
-                    if inst.op == Opcode::LandingPad {
-                        callee_has_itanium_eh = true;
-                    } else if callee
-                        .aux_calls
-                        .get(inst.aux as usize)
-                        .is_some_and(|cd| cd.funclet.is_some())
-                    {
-                        callee_has_seh = true;
-                    }
-                    // Note: an `Invoke` with `funclet: None` can belong to either Itanium EH or
-                    // Win64 SEH; its target pad kind (`LandingPad` vs `CatchSwitch`/`CleanupPad`)
-                    // is checked when scanning those pad opcodes.
-                }
-                Opcode::Resume => {
-                    let ops = callee.inst_raw_operands(&inst);
-                    if ops.len() != 1
-                        || callee.value_type(ValueId::new(ops[0])) != Some(TypeId::PTR)
-                    {
-                        return false;
-                    }
-                    callee_has_itanium_eh = true;
-                    callee_has_resume = true;
-                }
-                Opcode::InlineAsm
-                    if is_invoke_site
-                        && callee
-                            .aux_asm
-                            .get(inst.aux as usize)
-                            .is_some_and(|a| a.options.may_unwind) =>
-                {
-                    return false;
-                }
-                Opcode::Call | Opcode::IndirectCall
-                    if callee
-                        .aux_calls
-                        .get(inst.aux as usize)
-                        .is_some_and(|cd| cd.funclet.is_some()) =>
-                {
-                    callee_has_seh = true;
-                }
-                _ => {}
-            }
+    if summary.has_seh {
+        if caller_pad.is_some() || summary.has_itanium_eh {
+            return false;
         }
-    }
-
-    if callee_has_seh {
-        if caller_pad.is_some() || callee_has_itanium_eh || func_has_itanium_eh(caller) {
+        let caller_has_itanium =
+            *caller_has_itanium_eh_cache.get_or_insert_with(|| func_has_itanium_eh(caller));
+        if caller_has_itanium {
             return false;
         }
         if let (Some(cp), Some(ep)) = (caller.meta.personality, callee.meta.personality)
@@ -678,8 +796,12 @@ fn is_callee_inlinable(
         }
     }
 
-    if callee_has_itanium_eh {
-        if caller_pad.is_some() || func_has_seh(caller) {
+    if summary.has_itanium_eh {
+        if caller_pad.is_some() {
+            return false;
+        }
+        let caller_has_seh = *caller_has_seh_cache.get_or_insert_with(|| func_has_seh(caller));
+        if caller_has_seh {
             return false;
         }
         if let (Some(cp), Some(ep)) = (caller.meta.personality, callee.meta.personality)
@@ -688,7 +810,7 @@ fn is_callee_inlinable(
             return false;
         }
         if let Some((_, unwind_bb)) = invoke_targets
-            && callee_has_resume
+            && summary.has_resume
             && inspect_cleanup_landingpad(caller, unwind_bb).is_none()
         {
             return false;
@@ -696,12 +818,6 @@ fn is_callee_inlinable(
     }
 
     true
-}
-
-fn count_live_insts(func: &Function) -> usize {
-    (0..func.blocks.len())
-        .map(|bi| func.block_insts(BlockId::from_usize(bi)).count())
-        .sum()
 }
 
 /// Counts substantive IR instructions for the inline cost model, excluding
@@ -748,6 +864,7 @@ fn compute_inline_cost(
     call_inst: &Inst,
     callee_inst_count: u32,
     caller_site_count: usize,
+    level: OptLevel,
 ) -> u32 {
     let base = callee_inst_count.saturating_mul(4);
 
@@ -757,20 +874,22 @@ fn compute_inline_cost(
         let v = ValueId::new(raw_arg);
         if const_int_of(caller, v).is_some() {
             const_arg_bonus = const_arg_bonus.saturating_add(8);
-        } else if let Some(meta) = caller.value_meta(v)
-            && !meta.flags.contains(ValueFlags::IS_PARAM)
-            && caller
-                .insts
-                .get(meta.def as usize)
-                .is_some_and(|i| i.op == Opcode::AddrOfSlot)
-        {
-            // Passing a local StackSlot (e.g. `sret` or `&mut local`) exposes it to SROA/mem2reg.
+        } else if crate::analysis::ptr_base_slot(caller, v).is_some() {
+            // Passing a local StackSlot or field pointer derived via `PtrOffset`
+            // (e.g. `sret`, `&mut local`, or `&mut self.buf`) exposes it to SROA/mem2reg.
             slot_arg_bonus = slot_arg_bonus.saturating_add(16).min(32);
         }
     }
 
     let single_caller_bonus: u32 = if caller_site_count == 1
-        && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+        && matches!(
+            callee.meta.linkage,
+            Linkage::Internal
+                | Linkage::Private
+                | Linkage::AvailableExternally
+                | Linkage::LinkOnceOdr
+                | Linkage::WeakOdr
+        )
     {
         24
     } else if caller_site_count == 1 {
@@ -779,7 +898,11 @@ fn compute_inline_cost(
         0
     };
 
-    let hint_bonus: u32 = if callee.meta.inline_hint { 40 } else { 0 };
+    let hint_bonus: u32 = if callee.meta.inline_hint {
+        if level == OptLevel::Aggressive { 120 } else { 40 }
+    } else {
+        0
+    };
 
     base.saturating_sub(const_arg_bonus)
         .saturating_sub(slot_arg_bonus)
@@ -1074,6 +1197,167 @@ fn inline_call_site(
                     .collect();
                 ret_edges.push((cur_dst_bb, ret_vals));
                 append_jump(caller, cur_dst_bb, cont_bb);
+                continue;
+            }
+
+            if cinst.op == Opcode::TailCall {
+                let ops = callee.inst_raw_operands(&cinst);
+                let mut cd = callee.aux_calls[cinst.aux as usize].clone();
+                cd.funclet = caller_pad;
+                let is_direct = matches!(cd.target, CallTarget::Direct(_));
+                let call_idx = caller.aux_calls.len() as u16;
+                caller.aux_calls.push(cd);
+
+                let call_res_ty = callee.sig.call_result_type();
+                let new_res = if let Some(rt) = call_res_ty {
+                    caller.alloc_value(0, rt, ValueFlags::NONE)
+                } else {
+                    ValueId::INVALID
+                };
+
+                if let Some(u_bb) = unwind_dest {
+                    let is_pair = callee.sig.returns.len() == 2;
+                    let normal_target = if is_pair {
+                        let split_bb = caller.create_block();
+                        caller.blocks[split_bb.index()].cold =
+                            caller.blocks[cur_dst_bb.index()].cold;
+                        caller.blocks[split_bb.index()].region =
+                            caller.blocks[cur_dst_bb.index()].region;
+                        let cur_tier = block_tiers
+                            .get(cur_dst_bb.index())
+                            .copied()
+                            .unwrap_or(call_site_tier);
+                        ensure_tier_slot(block_tiers, split_bb, cur_tier);
+                        split_bb
+                    } else {
+                        cont_bb
+                    };
+
+                    let mut words = Vec::with_capacity(ops.len() + 2);
+                    words.push(normal_target.raw());
+                    words.push(u_bb.raw());
+                    for &w in ops {
+                        words.push(val_map[ValueId::new(w).index()].raw());
+                    }
+                    let (ops_start, ops_len) = caller.push_operands(&words);
+                    let invoke_inst = Inst {
+                        op: Opcode::Invoke,
+                        flags: cinst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux: call_idx,
+                    };
+                    let new_iid = caller.append_inst(cur_dst_bb, invoke_inst);
+                    if new_res.is_valid() {
+                        caller.values[new_res.index()].def = new_iid.raw();
+                    }
+                    unwind_sources.push(cur_dst_bb);
+
+                    if is_pair {
+                        let r0 = caller.alloc_value(0, callee.sig.returns[0], ValueFlags::NONE);
+                        let (e0_s, e0_l) = caller.push_operands(&[new_res.raw()]);
+                        let e0_iid = caller.append_inst(
+                            normal_target,
+                            Inst {
+                                op: Opcode::ExtractResult,
+                                flags: InstFlags::NONE,
+                                result: r0,
+                                ops_start: e0_s,
+                                ops_len: e0_l,
+                                aux: 0,
+                            },
+                        );
+                        caller.values[r0.index()].def = e0_iid.raw();
+
+                        let r1 = caller.alloc_value(0, callee.sig.returns[1], ValueFlags::NONE);
+                        let (e1_s, e1_l) = caller.push_operands(&[new_res.raw()]);
+                        let e1_iid = caller.append_inst(
+                            normal_target,
+                            Inst {
+                                op: Opcode::ExtractResult,
+                                flags: InstFlags::NONE,
+                                result: r1,
+                                ops_start: e1_s,
+                                ops_len: e1_l,
+                                aux: 1,
+                            },
+                        );
+                        caller.values[r1.index()].def = e1_iid.raw();
+
+                        ret_edges.push((normal_target, vec![r0, r1]));
+                        append_jump(caller, normal_target, cont_bb);
+                        cur_dst_bb = normal_target;
+                    } else if callee.sig.returns.len() == 1 {
+                        ret_edges.push((cur_dst_bb, vec![new_res]));
+                    } else {
+                        ret_edges.push((cur_dst_bb, Vec::new()));
+                    }
+                } else {
+                    let words: Vec<u32> = ops
+                        .iter()
+                        .map(|&w| val_map[ValueId::new(w).index()].raw())
+                        .collect();
+                    let (ops_start, ops_len) = caller.push_operands(&words);
+                    let lowered_call = Inst {
+                        op: if is_direct {
+                            Opcode::Call
+                        } else {
+                            Opcode::IndirectCall
+                        },
+                        flags: cinst.flags,
+                        result: new_res,
+                        ops_start,
+                        ops_len,
+                        aux: call_idx,
+                    };
+                    let new_iid = caller.append_inst(cur_dst_bb, lowered_call);
+                    if new_res.is_valid() {
+                        caller.values[new_res.index()].def = new_iid.raw();
+                    }
+
+                    let ret_vals = match callee.sig.returns.len() {
+                        0 => Vec::new(),
+                        1 => vec![new_res],
+                        2 => {
+                            let r0 =
+                                caller.alloc_value(0, callee.sig.returns[0], ValueFlags::NONE);
+                            let (e0_s, e0_l) = caller.push_operands(&[new_res.raw()]);
+                            let e0_iid = caller.append_inst(
+                                cur_dst_bb,
+                                Inst {
+                                    op: Opcode::ExtractResult,
+                                    flags: InstFlags::NONE,
+                                    result: r0,
+                                    ops_start: e0_s,
+                                    ops_len: e0_l,
+                                    aux: 0,
+                                },
+                            );
+                            caller.values[r0.index()].def = e0_iid.raw();
+
+                            let r1 =
+                                caller.alloc_value(0, callee.sig.returns[1], ValueFlags::NONE);
+                            let (e1_s, e1_l) = caller.push_operands(&[new_res.raw()]);
+                            let e1_iid = caller.append_inst(
+                                cur_dst_bb,
+                                Inst {
+                                    op: Opcode::ExtractResult,
+                                    flags: InstFlags::NONE,
+                                    result: r1,
+                                    ops_start: e1_s,
+                                    ops_len: e1_l,
+                                    aux: 1,
+                                },
+                            );
+                            caller.values[r1.index()].def = e1_iid.raw();
+                            vec![r0, r1]
+                        }
+                        _ => unreachable!("is_callee_inlinable rejects returns.len() > 2"),
+                    };
+                    ret_edges.push((cur_dst_bb, ret_vals));
+                    append_jump(caller, cur_dst_bb, cont_bb);
+                }
                 continue;
             }
 
@@ -1759,11 +2043,12 @@ fn rewrite_phi_pred_multi(
 /// Replaces unreachable blocks (such as dead `LandingPad` blocks whose last `Invoke` was
 /// inlined as a leaf) with a bare `Unreachable` terminator and strips their incoming edges
 /// from reachable Phis so EH verifier invariants always hold.
+#[allow(dead_code)]
 fn prune_unreachable_blocks(func: &mut Function) {
     if func.blocks.is_empty() {
         return;
     }
-    let cfg = CfgInfo::compute(func);
+    let cfg = crate::analysis::CfgInfo::compute(func);
     let mut any_dead = false;
     for bi in 1..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
@@ -2934,5 +3219,209 @@ mod tests {
             callees.contains(&cold_err),
             "`#[cold]` callee `cold_err_handler` must NOT be inlined into non-cold caller"
         );
+    }
+
+    #[test]
+    fn inline_callee_with_tail_call_into_call_and_invoke_callers() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let personality = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+
+        // Leaf target that stays un-inlined (`no_inline`) so we verify TailCall -> Call/Invoke.
+        let leaf_scalar = mb.declare_function(
+            "leaf_scalar",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(leaf_scalar);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let res = fb.add(x, c10);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        mb.module_mut()
+            .defined_func_mut(leaf_scalar)
+            .unwrap()
+            .meta
+            .no_inline = true;
+
+        let leaf_pair = mb.declare_function(
+            "leaf_pair",
+            vec![TypeId::I64],
+            vec![TypeId::I64, TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(leaf_pair);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let a = fb.add(x, c1);
+            let b = fb.add(x, c2);
+            fb.ret(&[a, b]);
+            fb.finish();
+        }
+        mb.module_mut()
+            .defined_func_mut(leaf_pair)
+            .unwrap()
+            .meta
+            .no_inline = true;
+
+        // Callee mixing Return and TailCall for scalar return.
+        let tail_scalar = mb.declare_function(
+            "tail_scalar_callee",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(tail_scalar);
+            let x = fb.param(0);
+            let take_tail = fb.param(1);
+            let b0 = fb.create_block();
+            let b_tail = fb.create_block();
+            let b_ret = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.branch(take_tail, b_tail, b_ret);
+            fb.switch_to_block(b_tail);
+            let c5 = fb.const_int(TypeId::I64, 5);
+            let arg = fb.add(x, c5);
+            fb.tail_call(leaf_scalar, &[arg], None);
+            fb.switch_to_block(b_ret);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+
+        // Callee with pair-returning TailCall.
+        let tail_pair = mb.declare_function(
+            "tail_pair_callee",
+            vec![TypeId::I64],
+            vec![TypeId::I64, TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(tail_pair);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.tail_call(leaf_pair, &[x], None);
+            fb.finish();
+        }
+
+        let pair_ty = TypeId::pair(TypeId::I64, TypeId::I64).unwrap();
+
+        // Caller 1: normal `Call` sites to both tail-calling callees.
+        let call_caller = mb.declare_function(
+            "call_site_caller",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(call_caller);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let s = fb
+                .call(tail_scalar, &[x, flag], TypeId::I64, None, None)
+                .unwrap();
+            let p = fb
+                .call(tail_pair, &[s], pair_ty, None, None)
+                .unwrap();
+            let p0 = fb.extract_result(p, 0);
+            let p1 = fb.extract_result(p, 1);
+            let sum = fb.add(p0, p1);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        // Caller 2: `Invoke` sites to both tail-calling callees.
+        let mut imeta = FunctionMeta::new(target.features);
+        imeta.personality = Some(personality);
+        let invoke_caller = mb.declare_function_with_meta(
+            "invoke_site_caller",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            ),
+            imeta,
+        );
+        {
+            let mut fb = mb.build_function(invoke_caller);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            let b0 = fb.create_block();
+            let b_n1 = fb.create_block();
+            let b_n2 = fb.create_block();
+            let b_lp = fb.create_block();
+            fb.switch_to_block(b0);
+            let s = fb
+                .invoke(tail_scalar, &[x, flag], TypeId::I64, b_n1, b_lp, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_n1);
+            let p = fb
+                .invoke(tail_pair, &[s], pair_ty, b_n2, b_lp, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_n2);
+            let p0 = fb.extract_result(p, 0);
+            let p1 = fb.extract_result(p, 1);
+            let sum = fb.add(p0, p1);
+            fb.ret(&[sum]);
+            fb.switch_to_block(b_lp);
+            let (_, exn) = fb.landingpad(TypeId::I64, personality, true, vec![]);
+            fb.resume(exn);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        verify_module(&before).expect("pre-inline TailCall module must verify");
+
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).expect("post-inline TailCall module must verify");
+
+        for caller_fid in [call_caller, invoke_caller] {
+            let cf = after.defined_func(caller_fid).unwrap();
+            for bi in 0..cf.blocks.len() {
+                for iid in cf.block_insts(BlockId::from_usize(bi)) {
+                    let inst = cf.insts[iid.index()];
+                    if matches!(inst.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall)
+                        && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                    {
+                        assert!(
+                            cid != tail_scalar && cid != tail_pair,
+                            "TailCall callee {cid} should have been inlined into {caller_fid}"
+                        );
+                    }
+                }
+            }
+            for (x_val, flag_val) in [(7i64, true), (7, false), (-3, true)] {
+                diff_check_module(
+                    &before,
+                    &after,
+                    caller_fid,
+                    &[InterpValue::i64(x_val), InterpValue::bool_val(flag_val)],
+                    InterpConfig::default(),
+                )
+                .expect("inlined TailCall must preserve exact runtime semantics");
+            }
+        }
     }
 }

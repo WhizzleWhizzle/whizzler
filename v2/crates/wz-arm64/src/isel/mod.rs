@@ -153,6 +153,28 @@ impl<'a> ModuleInfo<'a> {
             Os::MacOs => "__chkstk_darwin",
             Os::Windows | Os::Linux => "__chkstk",
         };
+        let mut found: [Option<wz_ir::FuncId>; HELPER_NAMES.len()] = [None; HELPER_NAMES.len()];
+        let mut match_helper = |name: &str, fid: wz_ir::FuncId| {
+            for (idx, &default_name) in HELPER_NAMES.iter().enumerate() {
+                if found[idx].is_none() {
+                    let wanted = if idx == HelperId::Chkstk as usize {
+                        chkstk_name
+                    } else {
+                        default_name
+                    };
+                    if name == wanted {
+                        found[idx] = Some(fid);
+                        break;
+                    }
+                }
+            }
+        };
+        for f in &m.functions {
+            match_helper(&f.name, f.id);
+        }
+        for ext in &m.extern_funcs {
+            match_helper(&ext.name, ext.id);
+        }
         let helpers = HELPER_NAMES
             .iter()
             .enumerate()
@@ -162,7 +184,7 @@ impl<'a> ModuleInfo<'a> {
                 } else {
                     default_name
                 };
-                match m.find_func_by_name(name) {
+                match found[idx] {
                     Some(fid) => Helper {
                         name,
                         sym: ctx.func_syms[fid.index()],
@@ -203,8 +225,11 @@ impl<'a> ModuleInfo<'a> {
 #[derive(Clone, Debug)]
 enum ValState {
     Unset,
+    Reg1(VReg),
     Regs(Vec<VReg>),
-    /// Constant parts (bit patterns), materialized per use.
+    /// Single-part constant (bit pattern), materialized per use with zero heap allocation.
+    Const1(Part, u64),
+    /// Multi-part constant (bit patterns), materialized per use.
     Const(Vec<(Part, u64)>),
     /// Stack slot address, materialized lazily per using block at `-O0`.
     FrameAddr(u32),
@@ -260,17 +285,36 @@ pub(crate) struct Lower<'a> {
     /// Whether 128-bit vector values exist (calls then also clobber `v8..=v15`,
     /// whose upper halves are not preserved by AAPCS64).
     pub has_v128: bool,
+    /// Active backend optimization level.
+    pub opt_level: wz_target::OptLevel,
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn lower_function(mi: &ModuleInfo<'_>, f: &Function) -> Result<Lowered, CodegenError> {
-    lower_function_with_opts(mi, f, false)
+    lower_function_with_opt(mi, f, wz_target::OptLevel::Default)
 }
 
+#[allow(dead_code)]
 pub fn lower_function_with_opts(
     mi: &ModuleInfo<'_>,
     f: &Function,
     is_o0: bool,
+) -> Result<Lowered, CodegenError> {
+    lower_function_with_opt(
+        mi,
+        f,
+        if is_o0 {
+            wz_target::OptLevel::None
+        } else {
+            wz_target::OptLevel::Default
+        },
+    )
+}
+
+pub fn lower_function_with_opt(
+    mi: &ModuleInfo<'_>,
+    f: &Function,
+    opt_level: wz_target::OptLevel,
 ) -> Result<Lowered, CodegenError> {
     abi::check_cc(f.sig.calling_conv)?;
     if f.sig.variadic {
@@ -286,20 +330,22 @@ pub fn lower_function_with_opts(
             }
         }
     };
-    let cfg = cfg::build_with_opts(f, is_o0)?;
+    let fast_o0 = matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less);
+    let cfg = cfg::build_with_opt(f, opt_level)?;
     let ret_regs = abi::plan_rets(&f.sig.returns)?;
+    let nv = if fast_o0 { 0 } else { f.values.len() };
     let mut l = Lower {
         mi,
         f,
         cfg,
         vc: VCode::default(),
-        is_o0,
+        is_o0: fast_o0,
         block_remat_cache: Vec::new(),
         vals: vec![ValState::Unset; f.values.len()],
-        uses: vec![0; f.values.len()],
-        fused: vec![false; f.values.len()],
-        reg_off_mem_only: vec![false; f.values.len()],
-        low_bits_only: vec![false; f.values.len()],
+        uses: vec![0; nv],
+        fused: vec![false; nv],
+        reg_off_mem_only: vec![false; nv],
+        low_bits_only: vec![false; nv],
         hoisted_imms_plan: Vec::new(),
         hoisted_imms: HashMap::new(),
         frame_objs: f
@@ -323,11 +369,16 @@ pub fn lower_function_with_opts(
         cur_ir_inst: None,
         multi_results: HashMap::new(),
         has_v128: false,
+        opt_level,
     };
     l.has_v128 = function_has_v128(f);
-    l.count_uses();
+    if !fast_o0 {
+        l.count_uses();
+    }
     l.lower_all()?;
-    l.vc.eliminate_dead_insts_with_limit(is_o0);
+    if !fast_o0 {
+        l.vc.eliminate_dead_insts();
+    }
     let has_calls = l.vc.insts.iter().any(|vi| vi.is_call);
     let has_inline_asm = l
         .vc
@@ -453,7 +504,13 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if matches!(inst.op, Opcode::And | Opcode::Or)
+                        if inst.op == Opcode::Or
+                            && let Some(bm) = self.match_or_bitmask_inst(bb, inst)
+                        {
+                            for fv in bm.fused {
+                                self.fused[fv.index()] = true;
+                            }
+                        } else if matches!(inst.op, Opcode::And | Opcode::Or)
                             && let Some(cc) = self.match_ccmp_inst(bb, inst)
                         {
                             self.fused[cc.c1.index()] = true;
@@ -933,6 +990,11 @@ impl<'a> Lower<'a> {
             {
                 self.fused[cond.index()] = true;
             }
+        } else if let Some(bm) = self.match_or_bitmask_inst(bb, def) {
+            self.fused[cond.index()] = true;
+            for fv in bm.fused {
+                self.fused[fv.index()] = true;
+            }
         } else if let Some(cc) = self.match_ccmp_inst(bb, def) {
             self.fused[cond.index()] = true;
             self.fused[cc.c1.index()] = true;
@@ -1049,10 +1111,7 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn emit(&mut self, kind: MKind, o: OpList) {
         let start = self.vc.ops.len() as u32;
-        self.vc.ops.extend(o.ops);
-        if let Some(c) = o.clobbers {
-            self.vc.ops.push(Operand::CallClobberSet(c));
-        }
+        o.extend_into(&mut self.vc.ops);
         let len = self.vc.ops.len() as u32 - start;
         let is_call = matches!(
             kind,
@@ -1151,13 +1210,18 @@ impl<'a> Lower<'a> {
     /// Registers holding `v` (materializing constants at the current point, or reusing
     /// a loop-hoisted rematerializable `VReg` when planned).
     pub(crate) fn regs(&mut self, v: ValueId) -> Result<Vec<VReg>, CodegenError> {
-        match self.vals.get(v.index()).cloned() {
-            Some(ValState::Regs(r)) => Ok(r),
-            Some(ValState::Const(parts)) => Ok(parts
-                .into_iter()
-                .map(|(p, bits)| self.part_const(p, bits))
-                .collect()),
-            Some(ValState::FrameAddr(slot)) => {
+        match self.vals.get(v.index()) {
+            Some(&ValState::Reg1(r)) => Ok(vec![r]),
+            Some(ValState::Regs(r)) => Ok(r.clone()),
+            Some(&ValState::Const1(p, bits)) => Ok(vec![self.part_const(p, bits)]),
+            Some(ValState::Const(parts)) => {
+                let parts = parts.clone();
+                Ok(parts
+                    .into_iter()
+                    .map(|(p, bits)| self.part_const(p, bits))
+                    .collect())
+            }
+            Some(&ValState::FrameAddr(slot)) => {
                 if let Some(&(_, r)) = self.block_remat_cache.iter().find(|&&(id, _)| id == v) {
                     return Ok(vec![r]);
                 }
@@ -1165,7 +1229,7 @@ impl<'a> Lower<'a> {
                 self.block_remat_cache.push((v, r));
                 Ok(vec![r])
             }
-            Some(ValState::SymAddr { sym, got }) => {
+            Some(&ValState::SymAddr { sym, got }) => {
                 if let Some(&(_, r)) = self.block_remat_cache.iter().find(|&&(id, _)| id == v) {
                     return Ok(vec![r]);
                 }
@@ -1177,6 +1241,11 @@ impl<'a> Lower<'a> {
                 // Forward reference (only possible through phis of not-yet-lowered
                 // blocks): allocate the registers now; the definition fills them.
                 let parts = type_parts(self.ty(v))?;
+                if parts.len() == 1 {
+                    let r = self.new_part(parts[0]);
+                    self.vals[v.index()] = ValState::Reg1(r);
+                    return Ok(vec![r]);
+                }
                 let r: Vec<VReg> = parts.into_iter().map(|p| self.new_part(p)).collect();
                 self.vals[v.index()] = ValState::Regs(r.clone());
                 Ok(r)
@@ -1185,17 +1254,60 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The single register of a scalar value.
+    /// The single register of a scalar value (zero heap allocation on the fast path).
     pub(crate) fn reg(&mut self, v: ValueId) -> Result<VReg, CodegenError> {
-        let r = self.regs(v)?;
-        r.first()
-            .copied()
-            .ok_or_else(|| CodegenError::new(format!("wz-arm64: value {v:?} has no register")))
+        match self.vals.get(v.index()) {
+            Some(&ValState::Reg1(r)) => Ok(r),
+            Some(&ValState::Const1(p, bits)) => Ok(self.part_const(p, bits)),
+            Some(&ValState::FrameAddr(slot)) => {
+                if let Some(&(_, r)) = self.block_remat_cache.iter().find(|&&(id, _)| id == v) {
+                    return Ok(r);
+                }
+                let r = self.frame_addr(slot, 0);
+                self.block_remat_cache.push((v, r));
+                Ok(r)
+            }
+            Some(&ValState::SymAddr { sym, got }) => {
+                if let Some(&(_, r)) = self.block_remat_cache.iter().find(|&&(id, _)| id == v) {
+                    return Ok(r);
+                }
+                let r = self.sym_addr(sym, 0, got);
+                self.block_remat_cache.push((v, r));
+                Ok(r)
+            }
+            Some(ValState::Regs(r)) => r
+                .first()
+                .copied()
+                .ok_or_else(|| CodegenError::new(format!("wz-arm64: value {v:?} has no register"))),
+            Some(ValState::Const(parts)) => {
+                let Some(&(p, bits)) = parts.first() else {
+                    return Err(CodegenError::new(format!("wz-arm64: value {v:?} has no register")));
+                };
+                Ok(self.part_const(p, bits))
+            }
+            Some(ValState::Unset) => {
+                let parts = type_parts(self.ty(v))?;
+                if parts.len() == 1 {
+                    let r = self.new_part(parts[0]);
+                    self.vals[v.index()] = ValState::Reg1(r);
+                    return Ok(r);
+                }
+                let r: Vec<VReg> = parts.into_iter().map(|p| self.new_part(p)).collect();
+                let first = r.first().copied();
+                self.vals[v.index()] = ValState::Regs(r);
+                first.ok_or_else(|| CodegenError::new(format!("wz-arm64: value {v:?} has no register")))
+            }
+            None => Err(CodegenError::new(format!("wz-arm64: invalid value {v:?}"))),
+        }
     }
 
     /// Integer constant value of `v` (masked to its width), if known.
     pub(crate) fn const_int(&self, v: ValueId) -> Option<u128> {
         match self.vals.get(v.index())? {
+            ValState::Const1(Part::Gpr, lo) => {
+                int_bits(self.ty(v))?;
+                Some(u128::from(*lo))
+            }
             ValState::Const(parts) => {
                 let ty = self.ty(v);
                 int_bits(ty)?;
@@ -1211,7 +1323,17 @@ impl<'a> Lower<'a> {
 
     /// Defines `v` as living in `regs`.
     pub(crate) fn set(&mut self, v: ValueId, regs: Vec<VReg>) {
+        if regs.len() == 1 {
+            self.set1(v, regs[0]);
+            return;
+        }
         match std::mem::replace(&mut self.vals[v.index()], ValState::Unset) {
+            ValState::Reg1(existing) => {
+                if let Some(&s) = regs.first() {
+                    self.mov(existing, s);
+                }
+                self.vals[v.index()] = ValState::Reg1(existing);
+            }
             ValState::Regs(existing) => {
                 for (d, s) in existing.iter().zip(regs) {
                     self.mov(*d, s);
@@ -1223,24 +1345,56 @@ impl<'a> Lower<'a> {
     }
 
     pub(crate) fn set1(&mut self, v: ValueId, r: VReg) {
-        self.set(v, vec![r]);
+        match self.vals[v.index()] {
+            ValState::Reg1(existing) => self.mov(existing, r),
+            ValState::Regs(ref existing) => {
+                if let Some(&d) = existing.first() {
+                    self.mov(d, r);
+                }
+            }
+            _ => self.vals[v.index()] = ValState::Reg1(r),
+        }
     }
 
     /// Defines `v` as a constant of its type with raw bits `bits`.
     fn set_const(&mut self, v: ValueId, bits: u128) -> Result<(), CodegenError> {
         let ty = self.ty(v);
         let parts = type_parts(ty)?;
-        let vals: Vec<(Part, u64)> = match parts.as_slice() {
+        let single: Option<(Part, u64)> = match parts.as_slice() {
             [Part::Gpr] => {
                 let w = int_bits(ty).unwrap_or(64);
-                vec![(Part::Gpr, (bits & mask128(w)) as u64)]
+                Some((Part::Gpr, (bits & mask128(w)) as u64))
             }
+            [Part::Fp(FpSize::H)] => Some((Part::Fp(FpSize::H), u64::from(bits as u16))),
+            [Part::Fp(FpSize::S)] => Some((Part::Fp(FpSize::S), u64::from(bits as u32))),
+            [Part::Fp(s)] => Some((Part::Fp(*s), bits as u64)),
+            [p] if bits == 0 => Some((*p, 0)),
+            _ => None,
+        };
+        if let Some((p, b)) = single {
+            match self.vals[v.index()] {
+                ValState::Reg1(d) => {
+                    let s = self.part_const(p, b);
+                    self.mov(d, s);
+                    return Ok(());
+                }
+                ValState::Regs(ref existing) => {
+                    if let Some(&d) = existing.first() {
+                        let s = self.part_const(p, b);
+                        self.mov(d, s);
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    self.vals[v.index()] = ValState::Const1(p, b);
+                    return Ok(());
+                }
+            }
+        }
+        let vals: Vec<(Part, u64)> = match parts.as_slice() {
             [Part::Gpr, Part::Gpr] if ty == TypeId::I128 => {
                 vec![(Part::Gpr, bits as u64), (Part::Gpr, (bits >> 64) as u64)]
             }
-            [Part::Fp(FpSize::H)] => vec![(Part::Fp(FpSize::H), u64::from(bits as u16))],
-            [Part::Fp(FpSize::S)] => vec![(Part::Fp(FpSize::S), u64::from(bits as u32))],
-            [Part::Fp(s)] => vec![(Part::Fp(*s), bits as u64)],
             ps => {
                 if bits != 0 {
                     return Err(CodegenError::unsupported(&format!("constant of type {ty}")));
@@ -1391,11 +1545,27 @@ impl<'a> Lower<'a> {
 
     /// Defines `dst` as the same value as `src`.
     pub(crate) fn alias(&mut self, dst: ValueId, src: ValueId) -> Result<(), CodegenError> {
-        match self.vals[src.index()].clone() {
-            s @ (ValState::Const(_) | ValState::FrameAddr(_) | ValState::SymAddr { .. })
+        match &self.vals[src.index()] {
+            &ValState::Const1(p, b) if matches!(self.vals[dst.index()], ValState::Unset) => {
+                self.vals[dst.index()] = ValState::Const1(p, b);
+                return Ok(());
+            }
+            &ValState::Reg1(r) => {
+                self.set1(dst, r);
+                return Ok(());
+            }
+            s @ (ValState::FrameAddr(_) | ValState::SymAddr { .. })
                 if matches!(self.vals[dst.index()], ValState::Unset) =>
             {
-                self.vals[dst.index()] = s;
+                let cloned = s.clone();
+                self.vals[dst.index()] = cloned;
+                return Ok(());
+            }
+            _ => {}
+        }
+        match self.vals[src.index()].clone() {
+            ValState::Const(parts) if matches!(self.vals[dst.index()], ValState::Unset) => {
+                self.vals[dst.index()] = ValState::Const(parts);
                 Ok(())
             }
             _ => {
@@ -1459,13 +1629,33 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------------- instructions
 
+    #[inline]
+    pub(crate) fn is_fused(&self, v: ValueId) -> bool {
+        self.fused.get(v.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn is_reg_off_mem_only(&self, v: ValueId) -> bool {
+        self.reg_off_mem_only.get(v.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn is_low_bits_only(&self, v: ValueId) -> bool {
+        self.low_bits_only.get(v.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn use_count(&self, v: ValueId) -> u32 {
+        self.uses.get(v.index()).copied().unwrap_or(2)
+    }
+
     fn lower_inst(&mut self, iid: InstId, inst: &Inst) -> Result<(), CodegenError> {
         let f = self.f;
         let ops = f.inst_raw_operands(inst);
         let res = inst.result;
         let v = |k: usize| ValueId::new(ops[k]);
         let pure_unused = res.is_valid() && self.uses.get(res.index()) == Some(&0) && is_pure(inst.op);
-        if pure_unused || (res.is_valid() && self.fused[res.index()]) {
+        if pure_unused || (res.is_valid() && self.is_fused(res)) {
             return Ok(());
         }
         let _ = iid;
@@ -1800,10 +1990,9 @@ impl<'a> Lower<'a> {
                 let (la, lb) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
                 let (src, mask) = if let Some(m) = self.ir_const_int(lb) {
                     (la, m)
-                } else if let Some(m) = self.ir_const_int(la) {
-                    (lb, m)
                 } else {
-                    return None;
+                    let m = self.ir_const_int(la)?;
+                    (lb, m)
                 };
                 if mask == 0 || !mask.is_power_of_two() {
                     return None;
@@ -1835,7 +2024,7 @@ impl<'a> Lower<'a> {
             return self.lower_edge_jump(then_b);
         }
         let (tm, em) = (self.edge(then_b), self.edge(else_b));
-        if self.fused[cond.index()] {
+        if self.is_fused(cond) {
             let def = self.def_inst(cond).expect("fused branch condition");
             if def.op == Opcode::ICmp {
                 let bb = self.cur_ir();
@@ -1952,10 +2141,16 @@ impl<'a> Lower<'a> {
             return self.lower_edge_jump(default);
         }
         let regs = self.regs(scrut)?;
-        // Dense tables with 0..=3 peeled sparse outliers (matching wz-x86_64).
-        if bits <= 64 && mcases.len() >= 4 {
+        // Dense tables with 0..=3 peeled sparse outliers (matching wz-x86_64) and
+        // relaxed byte-dispatch density at `-O2`/`-O3`.
+        let single_non_default = mcases.iter().all(|&(_, t)| t == mcases[0].1);
+        let full_range = mcases[mcases.len() - 1].0 - mcases[0].0;
+        let single_target_direct =
+            single_non_default && (full_range <= 63 || mcases.len() as u128 == full_range + 1);
+        if bits <= 64 && mcases.len() >= 4 && !single_target_direct {
             let n = mcases.len();
             let full_span = mcases[n - 1].0 - mcases[0].0 + 1;
+            let opt_speed = self.opt_level.is_optimized() && !self.opt_level.optimize_for_size();
             let mut best: Option<(usize, usize, u128)> = None;
             for peel in 0..=3usize {
                 if n < 4 + peel {
@@ -1970,8 +2165,15 @@ impl<'a> Lower<'a> {
                     if span == 0 || span > 4096 {
                         continue;
                     }
-                    // Core density >= 40% (or small slack matching previous heuristic).
-                    if (core.len() as u128) * 100 < span * 40 && span > 3 * core.len() as u128 + 8 {
+                    let dense = if opt_speed {
+                        (span <= 256 && core.len() >= 8)
+                            || (core.len() as u128) * 100 >= span * 40
+                            || span <= 4 * core.len() as u128 + 16
+                    } else {
+                        (core.len() as u128) * 100 >= span * 40
+                            || span <= 3 * core.len() as u128 + 8
+                    };
+                    if !dense {
                         continue;
                     }
                     // Peeled outliers must shrink span by >= 2x.
@@ -1993,16 +2195,34 @@ impl<'a> Lower<'a> {
                 for &(k, b) in &mcases[n - right..] {
                     outliers.push((k as u64, b));
                 }
+                // Every `wz-arm64` producer canonically zero-extends `i1..=i32` values into
+                // all 64 bits of their GPR, so 64-bit `sub` + unsigned `cmp` bounds check is
+                // exact without redundant subword masking.
                 let idx = if min == 0 {
                     regs[0]
                 } else {
                     let d = self.new_g();
                     let s = regs[0];
-                    if min < 4096 {
-                        self.real(|o| A64Inst::add_imm(crate::enc::AddSubOp::Sub, Size::X, o.dg(d), o.ug(s), min as u16));
+                    if let Some((imm12, lsl12)) = int::addsub_imm(min as u64) {
+                        self.real(|o| A64Inst::AddSubImm {
+                            op: crate::enc::AddSubOp::Sub,
+                            size: Size::X,
+                            rd: o.dg(d),
+                            rn: o.ug(s),
+                            imm12,
+                            lsl12,
+                        });
                     } else {
                         let k = self.iconst(min as u64);
-                        self.real(|o| A64Inst::add_reg(crate::enc::AddSubOp::Sub, Size::X, o.dg(d), o.ug(s), o.ug(k)));
+                        self.real(|o| {
+                            A64Inst::add_reg(
+                                crate::enc::AddSubOp::Sub,
+                                Size::X,
+                                o.dg(d),
+                                o.ug(s),
+                                o.ug(k),
+                            )
+                        });
                     }
                     d
                 };
@@ -2424,7 +2644,7 @@ fn for_each_value_operand(f: &Function, inst: &Inst, mut cb: impl FnMut(ValueId)
         | Opcode::LifetimeEnd
         | Opcode::Fence => {}
         Opcode::Phi => {
-            for c in ops.chunks_exact(2) {
+            for c in ops.as_chunks::<2>().0 {
                 cb(ValueId::new(c[1]));
             }
         }
@@ -2531,14 +2751,54 @@ pub(crate) type EdgeMap = HashMap<(u32, u32), u32>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enc::{A64Inst, AddSubOp, AddrMode, CondSelOp, LogicImmOp, RegExtend};
+    use crate::enc::{
+        A64Inst, AddSubOp, AddrMode, CcmpRhs, Cond, CondCmpOp, CondSelOp, DataProc2Op, LogicImmOp,
+        RegExtend, Shift,
+    };
     use crate::vcode::MKind;
-    use crate::{ModuleCtx, compile_module};
+    use crate::{ModuleCtx, compile_module, compile_module_with_opt};
     use wz_ir::{
         AtomicOrder, FCmpPred, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module,
         Signature, TypeId, verify_module,
     };
-    use wz_target::{CallingConv, TargetSpec};
+    use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    fn compile_and_lower_with_opt(
+        m: &Module,
+        opt_level: OptLevel,
+    ) -> (Lowered, Vec<u32>, Vec<wz_obj::Relocation>) {
+        verify_module(m).expect("test IR must verify");
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let data_syms: Vec<SymRef> =
+            ((m.func_index.len() as u32)..((m.func_index.len() + m.data_objects.len()) as u32))
+                .map(SymRef)
+                .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &data_syms,
+            extern_data: &[],
+            first_free_sym: (m.func_index.len() + m.data_objects.len()) as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], opt_level)
+            .expect("lower_function_with_opt");
+        let compiled =
+            compile_module_with_opt(m, &ctx, opt_level).expect("compile_module_with_opt");
+        let words = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        (lowered, words, compiled.functions[0].relocs.clone())
+    }
 
     fn compile_and_lower(m: &Module) -> (Lowered, Vec<u32>) {
         verify_module(m).expect("test IR must verify");
@@ -3258,7 +3518,6 @@ mod tests {
         let mut callee_sig = Signature::new(vec![], vec![TypeId::I8], CallingConv::Aapcs64);
         callee_sig.ret_attrs = vec![wz_ir::RetAttrs {
             ext: wz_ir::AbiExt::Zext,
-            ..Default::default()
         }];
         let callee_fid = m.declare_extern_func("get_u8_zext", callee_sig);
 
@@ -3611,10 +3870,399 @@ mod tests {
         // Ensure peephole did not fuse the two adjacent volatile 8-byte loads/stores into ldp/stp x
         // (ignoring prologue/epilogue sp-based stp/ldp: check non-SP Rn != 31).
         let non_sp_ldp_stp = compiled.iter().any(|&w| {
-            let is_pair_x = (w & 0xFF80_0000) == 0xA900_0000 || (w & 0xFF80_0000) == 0xA940_0000;
+            let is_pair_x = (w & 0xFFC0_0000) == 0xA900_0000 || (w & 0xFFC0_0000) == 0xA940_0000;
             let rn = (w >> 5) & 0x1F;
             is_pair_x && rn != 31
         });
         assert!(!non_sp_ldp_stp, "adjacent volatile 8-byte copies must not fuse into ldp/stp");
+    }
+
+    #[test]
+    fn switch_jump_table_density_relaxation_for_byte_token_dispatch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::Aapcs64);
+        let fid = m.define_function("json_tok_dispatch", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let def_bb = f.create_block();
+            let keys: [u128; 16] = [
+                9, 10, 13, 32, 34, 44, 45, 48, 58, 91, 93, 102, 110, 116, 123, 125,
+            ];
+            let mut arms = Vec::with_capacity(keys.len());
+            for _ in &keys {
+                arms.push(f.create_block());
+            }
+            let scrut = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let cases: Vec<(u128, BlockId)> =
+                keys.iter().copied().zip(arms.iter().copied()).collect();
+            fb.switch(scrut, def_bb, cases);
+            for (idx, &arm) in arms.iter().enumerate() {
+                fb.switch_to_block(arm);
+                let v = fb.const_int(TypeId::I64, (idx + 1) as u128);
+                fb.ret(&[v]);
+            }
+            fb.switch_to_block(def_bb);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+        }
+
+        let (lowered_o2, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+        assert!(
+            lowered_o2.vcode.insts.iter().any(|vi| matches!(
+                &vi.kind,
+                MKind::JumpTable { targets, .. } if targets.len() == 117
+            )),
+            "byte dispatch [9..=125] with 16 cases must emit JumpTable at -O2"
+        );
+
+        let (lowered_o0, _, _) = compile_and_lower_with_opt(&m, OptLevel::None);
+        assert!(
+            lowered_o0
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+            "-O0 must retain the tighter jump-table threshold and emit SwitchChain"
+        );
+    }
+
+    #[test]
+    fn switch_chain_emits_bitmask_cluster_range_collapse_and_bsearch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // Part A: JSON whitespace switch {9, 10, 13, 32} -> single target => 64-bit bitmask.
+        {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::Aapcs64);
+            let fid = m.define_function("ws_switch", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let ws_bb = f.create_block();
+                let other_bb = f.create_block();
+                let scrut = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                fb.switch(
+                    scrut,
+                    other_bb,
+                    vec![(9, ws_bb), (10, ws_bb), (13, ws_bb), (32, ws_bb)],
+                );
+                fb.switch_to_block(ws_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+                fb.switch_to_block(other_bb);
+                let zero = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[zero]);
+            }
+            let (lowered, words) = compile_and_lower(&m);
+            assert!(
+                lowered
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                "single-target whitespace switch must use SwitchChain bitmask, not JumpTable"
+            );
+            let expected_lsrv = crate::enc::encode(&A64Inst::shift_reg(
+                Shift::Lsr,
+                Size::X,
+                Gpr::IP0,
+                Gpr::IP0,
+                Gpr::IP1,
+            ));
+            assert!(
+                words.contains(&expected_lsrv),
+                "expected `lsr x16, x16, x17` for 64-bit switch bitmask"
+            );
+            assert!(
+                words.iter().any(|&w| (w & 0xFEF8_001F) == 0x3600_0010),
+                "expected `tbz`/`tbnz x16, #0, ...` for 64-bit switch bitmask"
+            );
+        }
+
+        // Part B: Sparse 64-bit switch with a collapsed range + >=6 disjoint ranges => binary search.
+        {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+            let fid = m.define_function("bsearch_switch", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let def_bb = f.create_block();
+                let arms: Vec<BlockId> = (0..8).map(|_| f.create_block()).collect();
+                let scrut = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cases = vec![
+                    (100, arms[0]),
+                    (101, arms[0]),
+                    (102, arms[0]),
+                    (5_000, arms[1]),
+                    (10_000, arms[2]),
+                    (20_000, arms[3]),
+                    (40_000, arms[4]),
+                    (80_000, arms[5]),
+                    (160_000, arms[6]),
+                    (320_000, arms[7]),
+                ];
+                fb.switch(scrut, def_bb, cases);
+                for (idx, &arm) in arms.iter().enumerate() {
+                    fb.switch_to_block(arm);
+                    let v = fb.const_int(TypeId::I64, (idx + 1) as u128);
+                    fb.ret(&[v]);
+                }
+                fb.switch_to_block(def_bb);
+                let z = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[z]);
+            }
+            let (lowered, words) = compile_and_lower(&m);
+            assert!(
+                lowered
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                "sparse switch must emit SwitchChain"
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|&w| (w & 0xFF00_001F) == (0x5400_0000 | Cond::Lo.enc())),
+                "expected `b.lo` instructions for balanced binary search"
+            );
+            assert!(
+                words
+                    .iter()
+                    .any(|&w| (w & 0xFF00_001F) == (0x5400_0000 | Cond::Ls.enc())),
+                "expected `b.ls` for collapsed contiguous range 100..=102"
+            );
+        }
+    }
+
+    #[test]
+    fn or_chain_icmp_eq_lowers_to_branchless_bitmask_and_ccmp() {
+        fn build_ws_or_chain(fb: &mut FunctionBuilder<'_>, x: ValueId) -> ValueId {
+            let mut acc: Option<ValueId> = None;
+            for byte in [9u128, 10, 13, 32] {
+                let k = fb.const_int(TypeId::I8, byte);
+                let eq = fb.icmp(ICmpPred::Eq, x, k);
+                acc = Some(match acc {
+                    None => eq,
+                    Some(prev) => fb.binop(Opcode::Or, InstFlags::NONE, prev, eq),
+                });
+            }
+            acc.unwrap()
+        }
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // Part A: standalone `Or`-chain for whitespace `9, 10, 13, 32` returning `i1`.
+        {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I1], CallingConv::Aapcs64);
+            let fid = m.define_function("is_ws_or_chain", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let bb = f.create_block();
+                let x = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(bb);
+                let res = build_ws_or_chain(&mut fb, x);
+                fb.ret(&[res]);
+            }
+            let (lowered, _) = compile_and_lower(&m);
+            let has_lsrv = lowered.vcode.insts.iter().any(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::DataProc2 {
+                        op: DataProc2Op::Lsrv,
+                        size: Size::X,
+                        ..
+                    })
+                )
+            });
+            let has_and1 = lowered.vcode.insts.iter().any(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::LogicalImm {
+                        op: LogicImmOp::And,
+                        size: Size::W,
+                        ..
+                    })
+                )
+            });
+            let has_ccmp = lowered.vcode.insts.iter().any(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::CondCompare {
+                        op: CondCmpOp::Ccmp,
+                        size: Size::W,
+                        rhs: CcmpRhs::Imm(0),
+                        nzcv: 0b0100,
+                        cond: Cond::Ls,
+                        ..
+                    })
+                )
+            });
+            let has_mask_const = lowered.vcode.insts.iter().any(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Const { bits } if bits == (1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23))
+                )
+            });
+            assert!(has_lsrv, "expected `lsrv` for Or-chain bitmask: {:?}", lowered.vcode.insts);
+            assert!(has_and1, "expected `and #1` for Or-chain bitmask: {:?}", lowered.vcode.insts);
+            assert!(has_ccmp, "expected `ccmp w, #0, #4, ls`: {:?}", lowered.vcode.insts);
+            assert!(has_mask_const, "expected whitespace bitmask 0x0080_0013");
+
+            let min_k = 9u32;
+            let span = 23u32;
+            let mask: u64 = 1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23);
+            let eval = |x: u8| -> bool {
+                let diff = u32::from(x).wrapping_sub(min_k);
+                let bit = (mask >> (diff & 63)) & 1;
+                let cond_ls = diff <= span;
+                let z = if cond_ls { bit == 0 } else { true };
+                !z
+            };
+            for x in [0u8, 8, 9, 10, 11, 12, 13, 14, 31, 32, 33, 73, 74, 77, 96, 255] {
+                let expected = matches!(x, 9 | 10 | 13 | 32);
+                assert_eq!(eval(x), expected, "boundary mismatch for x={x}");
+            }
+        }
+
+        // Part B: `Or`-chain fused directly into a `Branch` (zero `cset`, zero `tst`).
+        {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::Aapcs64);
+            let fid = m.define_function("branch_ws_or_chain", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let yes_bb = f.create_block();
+                let no_bb = f.create_block();
+                let x = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cond = build_ws_or_chain(&mut fb, x);
+                fb.branch(cond, yes_bb, no_bb);
+
+                fb.switch_to_block(yes_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+
+                fb.switch_to_block(no_bb);
+                let zero = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[zero]);
+            }
+            let (lowered, _) = compile_and_lower(&m);
+            assert!(
+                lowered
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::BrFlags { cond: Cond::Ne, .. })),
+                "Or-chain feeding Branch must fuse directly into BrFlags(Ne)"
+            );
+            assert!(
+                !lowered.vcode.insts.iter().any(|vi| matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::CondSelect {
+                        op: CondSelOp::Csinc,
+                        ..
+                    })
+                )),
+                "fused Or-chain branch must not emit cset"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_copy_dyn_for_hot_dynamic_memcpy_and_call_fallbacks() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        let build_copy = |overlap: bool, cold_block: bool| -> Module {
+            let mut m = Module::new(target);
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I1],
+                vec![],
+                CallingConv::Aapcs64,
+            );
+            let fid = m.define_function("dyn_copy", sig, Some(FunctionMeta::new(target.features)));
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let copy_bb = f.create_block();
+            let done_bb = f.create_block();
+            if cold_block {
+                f.blocks[copy_bb.index()].cold = true;
+            }
+            let [dst, src, len, cond] = [f.params[0], f.params[1], f.params[2], f.params[3]];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, copy_bb, done_bb);
+            fb.switch_to_block(copy_bb);
+            if overlap {
+                fb.memmove(dst, src, len, 1, false);
+            } else {
+                fb.memcpy(dst, src, len, 1, false);
+            }
+            fb.jump(done_bb);
+            fb.switch_to_block(done_bb);
+            fb.ret(&[]);
+            m
+        };
+
+        let m_hot = build_copy(false, false);
+        let (lowered_hot, _words, relocs_hot) = compile_and_lower_with_opt(&m_hot, OptLevel::Default);
+        assert!(lowered_hot.has_calls, "InlineCopyDyn must set has_calls=true so LR is saved");
+        assert!(
+            lowered_hot
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. }) && vi.is_call),
+            "hot dynamic memcpy at -O2 must emit InlineCopyDyn with is_call=true"
+        );
+        assert!(
+            !relocs_hot.is_empty(),
+            "InlineCopyDyn slow path must emit a bl memcpy relocation"
+        );
+
+        let m_cold = build_copy(false, true);
+        let (lowered_cold, _, _) = compile_and_lower_with_opt(&m_cold, OptLevel::Default);
+        assert!(
+            !lowered_cold
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. })),
+            "cold block memcpy must not emit InlineCopyDyn"
+        );
+
+        let (lowered_o0, _, _) = compile_and_lower_with_opt(&m_hot, OptLevel::None);
+        assert!(
+            !lowered_o0
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. })),
+            "-O0 memcpy must not emit InlineCopyDyn"
+        );
+
+        let m_move = build_copy(true, false);
+        let (lowered_move, _, _) = compile_and_lower_with_opt(&m_move, OptLevel::Default);
+        assert!(
+            !lowered_move
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. })),
+            "dynamic memmove must not emit InlineCopyDyn"
+        );
     }
 }

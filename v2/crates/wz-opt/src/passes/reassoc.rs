@@ -56,21 +56,78 @@ impl FunctionPass for ReassocPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Fast structural pre-scan: 98%+ of functions have neither a scalar integer `Or`
+        // nor any 2-deep same-block associative chain; avoid computing/cloning CfgInfo & LoopForest.
+        let mut has_or = false;
+        let mut has_assoc_chain = false;
+        'scan: for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            for iid in func.block_insts(bb) {
+                let inst = &func.insts[iid.index()];
+                let op = inst.op;
+                if op == Opcode::Or
+                    && inst.result.is_valid()
+                    && func
+                        .value_type(inst.result)
+                        .is_some_and(|t| t.int_bits().is_some())
+                {
+                    has_or = true;
+                }
+                if !has_assoc_chain
+                    && (matches!(
+                        op,
+                        Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor
+                    ) || (matches!(op, Opcode::FAdd | Opcode::FMul)
+                        && inst.flags.contains(InstFlags::FM_REASSOC)))
+                {
+                    let ops = func.inst_raw_operands(inst);
+                    if ops.len() >= 2 {
+                        for &raw in &ops[..2] {
+                            let v = ValueId::new(raw);
+                            if let Some(meta) = func.value_meta(v)
+                                && !meta.flags.contains(ValueFlags::IS_PARAM)
+                                && (meta.def as usize) < func.insts.len()
+                                && func.inst_links[meta.def as usize].block == bb
+                            {
+                                let child = &func.insts[meta.def as usize];
+                                if child.op == op
+                                    && (!matches!(op, Opcode::FAdd | Opcode::FMul)
+                                        || child.flags.contains(InstFlags::FM_REASSOC))
+                                {
+                                    has_assoc_chain = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_or && has_assoc_chain {
+                    break 'scan;
+                }
+            }
+        }
+        if !has_or && !has_assoc_chain {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
         let cfg_info = analyses.cfg(func).clone();
         if cfg_info.rpo().is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
-        let loops = analyses.loop_forest(func).clone();
 
         let mut changed = false;
 
         // Run Disjoint-OR-to-Add first so newly created `Add` ops feed into Huffman reassociation.
-        if run_disjoint_or_to_add(func, &cfg_info) {
+        let or_changed = has_or && run_disjoint_or_to_add(func, &cfg_info);
+        if or_changed {
             changed = true;
         }
 
-        if run_huffman_reassociation(func, &cfg_info, &loops) {
-            changed = true;
+        if has_assoc_chain || or_changed {
+            let loops = analyses.loop_forest(func).clone();
+            if run_huffman_reassociation(func, &cfg_info, &loops) {
+                changed = true;
+            }
         }
 
         if changed {

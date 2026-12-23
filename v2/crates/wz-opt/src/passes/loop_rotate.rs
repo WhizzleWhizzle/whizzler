@@ -282,9 +282,9 @@ fn try_rotate_loop(
             let inst = func.insts[iid.index()];
             if inst.op == Opcode::Phi {
                 let ops = func.inst_raw_operands(&inst);
-                for pair in ops.chunks_exact(2) {
-                    let pred_bb = BlockId::new(pair[0]);
-                    let v = ValueId::new(pair[1]);
+                for &[p_raw, v_raw] in ops.as_chunks::<2>().0 {
+                    let pred_bb = BlockId::new(p_raw);
+                    let v = ValueId::new(v_raw);
                     if hdr_non_phi_vals.contains(&v) {
                         return false;
                     }
@@ -348,8 +348,7 @@ fn try_rotate_loop(
             let new_res = if src_inst.result.is_valid() {
                 let ty = func.value_type(src_inst.result).unwrap();
                 let next_id = func.insts.len() as u32;
-                let nv = func.alloc_value(next_id, ty, ValueFlags::NONE);
-                nv
+                func.alloc_value(next_id, ty, ValueFlags::NONE)
             } else {
                 ValueId::INVALID
             };
@@ -440,9 +439,9 @@ fn try_rotate_loop(
         let inst = func.insts[phi_iid.index()];
         let orig_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
         let mut new_ops = Vec::with_capacity(orig_ops.len() + 2);
-        for pair in orig_ops.chunks_exact(2) {
-            let pred = BlockId::new(pair[0]);
-            let val = ValueId::new(pair[1]);
+        for &[p_raw, v_raw] in orig_ops.as_chunks::<2>().0 {
+            let pred = BlockId::new(p_raw);
+            let val = ValueId::new(v_raw);
             if pred == header {
                 let vp = map_p.get(&val).copied().unwrap_or(val);
                 let vl = map_l.get(&val).copied().unwrap_or(val);
@@ -451,8 +450,8 @@ fn try_rotate_loop(
                 new_ops.push(latch.raw());
                 new_ops.push(vl.raw());
             } else {
-                new_ops.push(pair[0]);
-                new_ops.push(pair[1]);
+                new_ops.push(p_raw);
+                new_ops.push(v_raw);
             }
         }
         let (ops_start, ops_len) = func.push_operands(&new_ops);
@@ -507,7 +506,7 @@ fn try_rotate_loop(
                     let orig_ops = func.inst_raw_operands(&inst);
                     let mut new_ops = orig_ops.to_vec();
                     let mut touched = false;
-                    for pair in new_ops.chunks_exact_mut(2) {
+                    for pair in new_ops.as_chunks_mut::<2>().0 {
                         let pred_bb = BlockId::new(pair[0]);
                         if !loop_set.contains(&pred_bb)
                             && let Some(&rep) = exit_remap.get(&ValueId::new(pair[1]))

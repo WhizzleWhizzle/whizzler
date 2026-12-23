@@ -401,9 +401,9 @@ impl Depot {
             return Ok(receipt(ObjectForm::Squeezed, Duplication::Copied, true));
         }
         // 3. Write a new object.
-        let capability = self.clone_capability(path, &src_meta);
+        let known_cap = self.known_clone_capability(&src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
-        if !plugin && packing_enabled() && packable && capability != CloneCapability::Works {
+        if !plugin && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.ingest_packed(path, expected, size);
         }
         let staging = self.dock_path("ingest")?;
@@ -415,13 +415,26 @@ impl Depot {
         }
         let method = match method {
             Some(m) => m,
-            None => match self.copy_into_dock(path, &staging, capability) {
-                Ok(m) => m,
-                Err(e) => {
+            None => {
+                let (cap, cloned) = match known_cap {
+                    Some(cap) => (cap, false),
+                    None => self.probe_or_clone_into_dock(path, &src_meta, &staging),
+                };
+                if cloned {
+                    Duplication::Cloned
+                } else if !plugin && packing_enabled() && packable && cap != CloneCapability::Works {
                     let _ = std::fs::remove_file(&staging);
-                    return Err(DepotError::io("stage", path, e));
+                    return self.ingest_packed(path, expected, size);
+                } else {
+                    match self.copy_into_dock(path, &staging, cap) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&staging);
+                            return Err(DepotError::io("stage", path, e));
+                        }
+                    }
                 }
-            },
+            }
         };
         let verified = digest_file(&staging);
         match verified {
@@ -477,6 +490,26 @@ impl Depot {
         Ok(PutReceipt { key: *expected, size, form: ObjectForm::Squeezed, method: Duplication::Copied, reused })
     }
 
+    fn absorb_packed_digest(&self, path: &Path, executable: bool, forbidden: &[&[u8]]) -> DepotResult<Option<PutReceipt>> {
+        let mut file = open_unfollowed(path).map_err(|e| match e {
+            #[cfg(unix)]
+            e if e.raw_os_error() == Some(libc::ELOOP) => DepotError::integrity(path, IntegrityFault::NotRegular),
+            e => DepotError::io("open", path, e),
+        })?;
+        let meta = file.metadata().map_err(|e| DepotError::io("inspect", path, e))?;
+        if !meta.is_file() {
+            return Err(DepotError::integrity(path, IntegrityFault::NotRegular));
+        }
+        let raw = read_capped(&mut file, meta.len()).map_err(|e| DepotError::io("read", path, e))?;
+        if !forbidden.is_empty() {
+            let mut scanner = NeedleScanner::new(forbidden);
+            if scanner.feed(&raw) {
+                return Ok(None);
+            }
+        }
+        self.ingest_bytes_digest(&raw, executable, true).map(Some)
+    }
+
     fn absorb_path_digest(&self, path: &Path, forbidden: &[&[u8]]) -> DepotResult<Option<PutReceipt>> {
         let src_meta = std::fs::symlink_metadata(path).map_err(|e| DepotError::io("inspect", path, e))?;
         if !src_meta.is_file() {
@@ -484,28 +517,12 @@ impl Depot {
         }
         let size = src_meta.len();
         let executable = has_exec_bit(&src_meta);
-        let capability = self.clone_capability(path, &src_meta);
+        let known_cap = self.known_clone_capability(&src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
 
         // Packed path: read once, check needles, hash once, reuse or LZ4-pack.
-        if packing_enabled() && packable && capability != CloneCapability::Works {
-            let mut file = open_unfollowed(path).map_err(|e| match e {
-                #[cfg(unix)]
-                e if e.raw_os_error() == Some(libc::ELOOP) => DepotError::integrity(path, IntegrityFault::NotRegular),
-                e => DepotError::io("open", path, e),
-            })?;
-            let meta = file.metadata().map_err(|e| DepotError::io("inspect", path, e))?;
-            if !meta.is_file() {
-                return Err(DepotError::integrity(path, IntegrityFault::NotRegular));
-            }
-            let raw = read_capped(&mut file, meta.len()).map_err(|e| DepotError::io("read", path, e))?;
-            if !forbidden.is_empty() {
-                let mut scanner = NeedleScanner::new(forbidden);
-                if scanner.feed(&raw) {
-                    return Ok(None);
-                }
-            }
-            return self.ingest_bytes_digest(&raw, executable, true).map(Some);
+        if packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+            return self.absorb_packed_digest(path, executable, forbidden);
         }
 
         let staging = self.dock_path("ingest")?;
@@ -513,18 +530,29 @@ impl Depot {
         let mut linked_method = None;
         if wants_hard_link(leaf, executable) && std::fs::hard_link(path, &staging).is_ok() {
             linked_method = Some(Duplication::HardLinked);
-        } else if capability == CloneCapability::Works {
-            match reflink_or_fail(path, &staging) {
-                Ok(()) => linked_method = Some(Duplication::Cloned),
-                Err(e) => {
-                    if is_cross_device(&e) {
-                        note_exdev(self);
+        } else {
+            let (capability, cloned) = match known_cap {
+                Some(cap) => (cap, false),
+                None => self.probe_or_clone_into_dock(path, &src_meta, &staging),
+            };
+            if cloned {
+                linked_method = Some(Duplication::Cloned);
+            } else if packing_enabled() && packable && capability != CloneCapability::Works {
+                let _ = std::fs::remove_file(&staging);
+                return self.absorb_packed_digest(path, executable, forbidden);
+            } else if capability == CloneCapability::Works {
+                match reflink_or_fail(path, &staging) {
+                    Ok(()) => linked_method = Some(Duplication::Cloned),
+                    Err(e) => {
+                        if is_cross_device(&e) {
+                            note_exdev(self);
+                        }
+                        let _ = std::fs::remove_file(&staging);
                     }
-                    let _ = std::fs::remove_file(&staging);
                 }
+            } else if capability == CloneCapability::CrossDevice {
+                note_exdev(self);
             }
-        } else if capability == CloneCapability::CrossDevice {
-            note_exdev(self);
         }
 
         let (key, actual_size, method) = if let Some(method) = linked_method {
@@ -731,39 +759,145 @@ impl Depot {
         result
     }
 
-    /// Clone capability for files from `src`'s device into this depot (memoised).
-    fn clone_capability(&self, src: &Path, src_meta: &Metadata) -> CloneCapability {
+    /// Cast-specific bare object publication: avoids a second full-file read/re-hash
+    /// when `dest` already exists with matching `size` and `verify_reads()` is off.
+    ///
+    /// On Unix `AlreadyExists` with `!verify_reads()` and regular `dest` of `size` bytes:
+    /// - `nlink == 1 && cloned`: atomically renames the freshly cloned `staging` over `dest`;
+    /// - `nlink == 1 && !cloned`: refreshes `dest`'s mtime in place;
+    /// - `nlink > 1`: leaves `dest` untouched so hard-linked live artifacts keep their timestamps.
+    ///
+    /// Falls back to `check_bare` when `verify_reads()` is enabled or `dest` does not match `size`.
+    pub(crate) fn publish_cast_staged(&self, staging: &Path, key: &HexKey, size: u64, cloned: bool) -> DepotResult<bool> {
+        let dest = sharded_path(&self.base(), AREA_BARE, key);
+        let result = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::hard_link(staging, &dest) {
+                    Ok(()) => return Ok(false),
+                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(DepotError::io("publish", &dest, e)),
+                    Err(_) => {}
+                }
+                if !self.verify_reads()
+                    && let Ok(meta) = std::fs::symlink_metadata(&dest)
+                    && meta.is_file()
+                    && meta.len() == size
+                {
+                    if meta.nlink() == 1 {
+                        if cloned {
+                            return std::fs::rename(staging, &dest)
+                                .map(|()| {
+                                    let _ = refresh_mtime_if_unshared(&dest);
+                                    true
+                                })
+                                .map_err(|e| DepotError::io("replace", &dest, e));
+                        }
+                        let _ = refresh_mtime_if_unshared(&dest);
+                    }
+                    return Ok(true);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = cloned;
+                match std::fs::symlink_metadata(&dest) {
+                    Err(_) => match std::fs::rename(staging, &dest) {
+                        Ok(()) => return Ok(false),
+                        Err(e) => {
+                            if !self.verify_reads()
+                                && let Ok(meta) = std::fs::symlink_metadata(&dest)
+                                && meta.is_file()
+                                && meta.len() == size
+                            {
+                                let _ = refresh_mtime_if_unshared(&dest);
+                                return Ok(true);
+                            }
+                            return Err(DepotError::io("publish", &dest, e));
+                        }
+                    },
+                    Ok(meta) if !self.verify_reads() && meta.is_file() && meta.len() == size => {
+                        let _ = refresh_mtime_if_unshared(&dest);
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if self.check_bare(key, Some(size)).is_ok() {
+                let _ = refresh_mtime_if_unshared(&dest);
+                return Ok(true);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = chmod_path(&dest, 0o644);
+                let _ = std::fs::remove_file(&dest);
+            }
+            std::fs::rename(staging, &dest).map(|_| false).map_err(|e| DepotError::io("replace", &dest, e))
+        })();
+        let _ = std::fs::remove_file(staging);
+        result
+    }
+
+    /// Memoised clone capability when already known without probing the filesystem.
+    fn known_clone_capability(&self, src_meta: &Metadata) -> Option<CloneCapability> {
         if clones_switched_off() {
-            return CloneCapability::Unsupported;
+            return Some(CloneCapability::Unsupported);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let Some(depot_dev) = crate::fsguard::device_of_nearest(&self.base()) else {
-                return CloneCapability::Unsupported;
+                return Some(CloneCapability::Unsupported);
             };
             let pair = (src_meta.dev(), depot_dev);
             if pair.0 != pair.1 {
                 self.inner.clone_memo.remember(pair, CloneCapability::CrossDevice);
-                return CloneCapability::CrossDevice;
+                return Some(CloneCapability::CrossDevice);
             }
-            if let Some(known) = self.inner.clone_memo.recall(pair) {
-                return known;
-            }
-            let Ok(probe) = self.dock_path("cowtest") else { return CloneCapability::Unsupported };
-            let found = match reflink_or_fail(src, &probe) {
-                Ok(()) => CloneCapability::Works,
-                Err(e) if is_cross_device(&e) => CloneCapability::CrossDevice,
-                Err(_) => CloneCapability::Unsupported,
-            };
-            let _ = std::fs::remove_file(&probe);
-            self.inner.clone_memo.remember(pair, found);
-            found
+            self.inner.clone_memo.recall(pair)
         }
         #[cfg(not(unix))]
         {
-            let _ = (src, src_meta);
-            CloneCapability::Unsupported
+            let _ = src_meta;
+            Some(CloneCapability::Unsupported)
+        }
+    }
+
+    /// Probes same-device reflink support by attempting the real staging clone directly
+    /// into `staging`, memoising the outcome and avoiding a throwaway `cowtest` file.
+    /// Returns `(capability, staged_via_clone)`.
+    fn probe_or_clone_into_dock(&self, src: &Path, src_meta: &Metadata, staging: &Path) -> (CloneCapability, bool) {
+        if let Some(known) = self.known_clone_capability(src_meta) {
+            return (known, false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Some(depot_dev) = crate::fsguard::device_of_nearest(&self.base()) else {
+                return (CloneCapability::Unsupported, false);
+            };
+            let pair = (src_meta.dev(), depot_dev);
+            match reflink_or_fail(src, staging) {
+                Ok(()) => {
+                    self.inner.clone_memo.remember(pair, CloneCapability::Works);
+                    (CloneCapability::Works, true)
+                }
+                Err(e) if is_cross_device(&e) => {
+                    let _ = std::fs::remove_file(staging);
+                    self.inner.clone_memo.remember(pair, CloneCapability::CrossDevice);
+                    (CloneCapability::CrossDevice, false)
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(staging);
+                    self.inner.clone_memo.remember(pair, CloneCapability::Unsupported);
+                    (CloneCapability::Unsupported, false)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (src, src_meta, staging);
+            (CloneCapability::Unsupported, false)
         }
     }
 
@@ -1249,6 +1383,59 @@ mod tests {
         std::fs::write(&staging, payload).unwrap();
         assert!(depot.publish_staged(&staging, &key, AREA_BARE).unwrap());
         assert_eq!(InodeStamp::at(&live).unwrap(), before, "publish_staged must not mutate hard-linked sibling");
+
+        // 5. publish_cast_staged reuse (both cloned and copied paths preserve hard-linked sibling)
+        for cloned in [false, true] {
+            let staging = depot.dock_path("castcopy").unwrap();
+            std::fs::write(&staging, payload).unwrap();
+            assert!(depot.publish_cast_staged(&staging, &key, payload.len() as u64, cloned).unwrap());
+            assert_eq!(InodeStamp::at(&live).unwrap(), before, "publish_cast_staged(cloned={cloned}) must not mutate hard-linked sibling");
+        }
+        assert!(dock_is_empty(&depot));
+    }
+
+    #[test]
+    fn hoard_publish_cast_staged_handles_unshared_mismatch_and_verify_reads() {
+        let (_root, depot) = scratch_depot("hoard-cast-staged");
+        let payload = b"cast-staged-object-bytes";
+        let key = hash_of_bytes(payload);
+        let size = payload.len() as u64;
+        depot.ready_dir(&[AREA_BARE, key.shard()]).unwrap();
+        let bare = depot.bare_path(&key);
+
+        // Fresh publish.
+        let s1 = depot.dock_path("castcopy").unwrap();
+        std::fs::write(&s1, payload).unwrap();
+        assert!(!depot.publish_cast_staged(&s1, &key, size, false).unwrap());
+        assert_eq!(std::fs::read(&bare).unwrap(), payload);
+
+        // Existing unshared object: copied & cloned both succeed without leaving staging behind.
+        for cloned in [false, true] {
+            let s = depot.dock_path("castcopy").unwrap();
+            std::fs::write(&s, payload).unwrap();
+            assert!(depot.publish_cast_staged(&s, &key, size, cloned).unwrap());
+            assert_eq!(std::fs::read(&bare).unwrap(), payload);
+        }
+
+        // Size mismatch triggers fallback check_bare and heals the damaged slot.
+        chmod_path(&bare, 0o644).unwrap();
+        std::fs::write(&bare, b"short").unwrap();
+        let s_heal_size = depot.dock_path("castcopy").unwrap();
+        std::fs::write(&s_heal_size, payload).unwrap();
+        assert!(!depot.publish_cast_staged(&s_heal_size, &key, size, false).unwrap());
+        assert_eq!(std::fs::read(&bare).unwrap(), payload);
+
+        // Same-size corruption is caught and healed when verify_reads is enabled.
+        let verified = depot.clone().with_options(crate::layout::DepotOptions {
+            verify_reads: Some(true),
+            ..Default::default()
+        });
+        chmod_path(&bare, 0o644).unwrap();
+        std::fs::write(&bare, vec![b'X'; payload.len()]).unwrap();
+        let s_heal_hash = verified.dock_path("castcopy").unwrap();
+        std::fs::write(&s_heal_hash, payload).unwrap();
+        assert!(!verified.publish_cast_staged(&s_heal_hash, &key, size, true).unwrap());
+        assert_eq!(std::fs::read(&bare).unwrap(), payload);
         assert!(dock_is_empty(&depot));
     }
 }

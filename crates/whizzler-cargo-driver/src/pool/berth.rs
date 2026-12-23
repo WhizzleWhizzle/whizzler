@@ -69,8 +69,23 @@ pub struct BerthHold {
     _file: File,
 }
 
-/// Takes the first free berth of `order`; `None` when every berth is busy.
+/// Takes the first free berth of `order`, preferring already-warm berths (with an
+/// existing badge file, trying the crate's affinity berth first) before claiming a
+/// cold berth. Returns `None` when every berth is busy.
 pub fn take_berth(home: &Path, lane: Lane, order: &[u8]) -> Option<BerthHold> {
+    // Pass 1: reuse an already-warm idle worker (affinity berth first) to avoid
+    // cold-spawning extra daemons during parallel builds in a fresh depot.
+    for &berth in order {
+        let files = berth_files(home, lane, berth);
+        if !files.badge.is_file() {
+            continue;
+        }
+        let Ok(file) = open_hold(&files.hold) else { continue };
+        if file.try_lock().is_ok() {
+            return Some(BerthHold { files, _file: file });
+        }
+    }
+    // Pass 2: all warm berths are busy (or none exist yet); claim a cold berth.
     for &berth in order {
         let files = berth_files(home, lane, berth);
         let Ok(file) = open_hold(&files.hold) else { continue };

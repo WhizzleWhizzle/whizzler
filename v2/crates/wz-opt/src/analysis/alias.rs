@@ -296,6 +296,7 @@ pub(crate) struct EscapeAndOrigins {
     pub(crate) exact_slot: Vec<Option<SlotId>>,
     /// Live linked instructions in deterministic block order (populated when `func.slots` is non-empty).
     pub(crate) live_insts: Vec<InstId>,
+    pub(crate) saw_addr_of_slot: bool,
     pub(crate) saw_memset: bool,
     pub(crate) saw_copy: bool,
     pub(crate) has_noescape_candidate_write: bool,
@@ -326,6 +327,17 @@ pub fn compute_escape_map(
     compute_escape_map_inner::<false>(func, effects).escapes
 }
 
+/// Computes per-[`SlotId`] escape classification together with live linked instructions
+/// and whether any `AddrOfSlot` instruction was observed (avoiding redundant full-function
+/// scans in `sroa-mem2reg` when all slots were already promoted).
+pub(crate) fn compute_escape_map_with_live(
+    func: &Function,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> (Vec<EscapeKind>, Vec<InstId>, bool) {
+    let res = compute_escape_map_inner::<false>(func, effects);
+    (res.escapes, res.live_insts, res.saw_addr_of_slot)
+}
+
 /// Computes per-[`SlotId`] escape classification and per-value slot origin bitsets
 /// in a single fused pass.
 pub(crate) fn compute_escape_map_and_origins(
@@ -347,6 +359,7 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
             may_be_non_slot: Vec::new(),
             exact_slot: Vec::new(),
             live_insts: Vec::new(),
+            saw_addr_of_slot: false,
             saw_memset: false,
             saw_copy: false,
             has_noescape_candidate_write: false,
@@ -453,6 +466,7 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
             may_be_non_slot,
             exact_slot,
             live_insts,
+            saw_addr_of_slot: false,
             saw_memset: false,
             saw_copy: false,
             has_noescape_candidate_write: false,
@@ -811,6 +825,7 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
         may_be_non_slot,
         exact_slot,
         live_insts,
+        saw_addr_of_slot: true,
         saw_memset,
         saw_copy,
         has_noescape_candidate_write,
@@ -863,6 +878,223 @@ pub fn ptr_base_noescape_slot(
     }
 }
 
+/// Returns `Some(param_idx)` if `ptr` decomposes cleanly to a function parameter (zero-alloc chase).
+pub(crate) fn ptr_base_param(func: &Function, mut ptr: ValueId) -> Option<u32> {
+    for _ in 0..32 {
+        let meta = func.value_meta(ptr)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return Some(meta.def);
+        }
+        let &inst = func.insts.get(meta.def as usize)?;
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::PtrOffset => {
+                if ops.len() < 2 {
+                    return None;
+                }
+                ptr = ValueId::new(ops[0]);
+            }
+            Opcode::Bitcast => {
+                let &src_raw = ops.first()?;
+                let src = ValueId::new(src_raw);
+                if func.value_type(src) == Some(TypeId::PTR) {
+                    ptr = src;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `Some(param_idx)` if `ptr` decomposes cleanly to a `NO_ALIAS` pointer parameter
+/// whose entry in `param_safe` proves it is never stored into memory or captured in `func`.
+pub(crate) fn ptr_base_safe_noalias_param(
+    func: &Function,
+    param_safe: &[bool],
+    ptr: ValueId,
+) -> Option<u32> {
+    let p = ptr_base_param(func, ptr)?;
+    if param_safe.get(p as usize).copied() == Some(true) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Computes a per-parameter safety mask indexed by `param_idx`, where `out[p] == true` iff:
+/// 1. Parameter `p` has pointer type and carries `ValueFlags::NO_ALIAS` (or `ParamKind::SRet`); and
+/// 2. Neither parameter `p` nor any pointer derived from it (`PtrOffset`, PTR `Bitcast`, PTR
+///    `Select`, PTR `Phi`) is ever stored into memory, converted to an integer / non-pointer,
+///    returned, passed to `InlineAsm`, or passed to any call whose effect summary does not
+///    prove `nocapture` on that argument.
+pub(crate) fn compute_noalias_param_safe(
+    func: &Function,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> Vec<bool> {
+    let num_params = func.params.len();
+    if num_params == 0 || func.blocks.is_empty() {
+        return vec![false; num_params];
+    }
+    let mut safe = vec![false; num_params];
+    let mut any_candidate = false;
+    for (p_idx, &p_vid) in func.params.iter().enumerate() {
+        if p_vid.is_valid()
+            && func.value_type(p_vid) == Some(TypeId::PTR)
+            && param_is_noalias(func, p_idx as u32)
+        {
+            safe[p_idx] = true;
+            any_candidate = true;
+        }
+    }
+    if !any_candidate {
+        return safe;
+    }
+
+    let all_blocks: Vec<BlockId> = (0..func.blocks.len()).map(BlockId::from_usize).collect();
+    let param_flow = compute_param_flow(func, &all_blocks);
+
+    let mark_captured = |safe: &mut [bool], v: ValueId| {
+        if !v.is_valid() || param_flow.is_empty_for(v) {
+            return;
+        }
+        param_flow.for_each(v, |p_idx| {
+            if p_idx < safe.len() {
+                safe[p_idx] = false;
+            }
+        });
+    };
+
+    for &bb in &all_blocks {
+        for inst_id in func.block_insts(bb) {
+            let inst = func.insts[inst_id.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal
+                | Opcode::Fence
+                | Opcode::LandingPad
+                | Opcode::CatchPad
+                | Opcode::CleanupPad
+                | Opcode::PtrOffset
+                | Opcode::Phi
+                | Opcode::Select
+                | Opcode::Load
+                | Opcode::AtomicLoad
+                | Opcode::VecMaskedLoad
+                | Opcode::Memcpy
+                | Opcode::Memmove
+                | Opcode::Memset
+                | Opcode::ICmp
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+                | Opcode::Jump
+                | Opcode::Branch
+                | Opcode::Switch
+                | Opcode::Unreachable
+                | Opcode::Trap
+                | Opcode::CatchSwitch
+                | Opcode::CatchRet
+                | Opcode::CleanupRet => {}
+                Opcode::Bitcast => {
+                    if func.value_type(inst.result) != Some(TypeId::PTR)
+                        && let Some(&src_raw) = ops.first()
+                    {
+                        mark_captured(&mut safe, ValueId::new(src_raw));
+                    }
+                }
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                    if let Some(&val_raw) = ops.get(1) {
+                        mark_captured(&mut safe, ValueId::new(val_raw));
+                    }
+                }
+                Opcode::VecMaskedStore => {
+                    if let Some(&val_raw) = ops.get(2) {
+                        mark_captured(&mut safe, ValueId::new(val_raw));
+                    }
+                }
+                Opcode::AtomicCmpXchg => {
+                    if let Some(&exp_raw) = ops.get(1) {
+                        mark_captured(&mut safe, ValueId::new(exp_raw));
+                    }
+                    if let Some(&des_raw) = ops.get(2) {
+                        mark_captured(&mut safe, ValueId::new(des_raw));
+                    }
+                }
+                Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
+                    let call_data = func.aux_calls.get(inst.aux as usize);
+                    match (inst.op, call_data.map(|c| &c.target)) {
+                        (Opcode::Call, Some(CallTarget::Direct(callee))) => {
+                            let csum = effects.and_then(|m| m.get(callee));
+                            for (arg_idx, &arg_raw) in ops.iter().enumerate() {
+                                if csum.and_then(|s| s.nocapture_params.get(arg_idx))
+                                    != Some(&true)
+                                {
+                                    mark_captured(&mut safe, ValueId::new(arg_raw));
+                                }
+                            }
+                        }
+                        (Opcode::Invoke, Some(CallTarget::Direct(callee))) => {
+                            let csum = effects.and_then(|m| m.get(callee));
+                            for (arg_idx, &arg_raw) in ops.iter().skip(2).enumerate() {
+                                if csum.and_then(|s| s.nocapture_params.get(arg_idx))
+                                    != Some(&true)
+                                {
+                                    mark_captured(&mut safe, ValueId::new(arg_raw));
+                                }
+                            }
+                        }
+                        (Opcode::Invoke, _) => {
+                            for &arg_raw in ops.iter().skip(2) {
+                                mark_captured(&mut safe, ValueId::new(arg_raw));
+                            }
+                        }
+                        _ => {
+                            for &arg_raw in ops {
+                                mark_captured(&mut safe, ValueId::new(arg_raw));
+                            }
+                        }
+                    }
+                }
+                Opcode::InlineAsm => {
+                    if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                        for op in &asm.operands {
+                            match *op {
+                                AsmOperandKind::In { value, .. }
+                                | AsmOperandKind::InOut {
+                                    in_value: value, ..
+                                }
+                                | AsmOperandKind::InLateOut {
+                                    in_value: value, ..
+                                } => {
+                                    mark_captured(&mut safe, value);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                // Return, PtrToInt, Resume, and any other instruction conservatively capture.
+                _ => {
+                    for &raw in ops {
+                        mark_captured(&mut safe, ValueId::new(raw));
+                    }
+                }
+            }
+        }
+    }
+
+    safe
+}
+
 /// Returns `true` if `ptr` decomposes cleanly to any local `StackSlot`.
 pub fn ptr_is_stack_slot(func: &Function, ptr: ValueId) -> bool {
     ptr_base_slot(func, ptr).is_some()
@@ -905,6 +1137,27 @@ pub fn alias_with_module(
     alias_decomposed(func, escapes, &d1, size1, &d2, size2)
 }
 
+/// Queries aliasing with precomputed `NO_ALIAS` non-captured parameter safety flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alias_with_module_and_param_safe(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    p1: ValueId,
+    size1: u64,
+    p2: ValueId,
+    size2: u64,
+) -> AliasResult {
+    if p1 == p2 {
+        return AliasResult::MustAlias;
+    }
+
+    let d1 = decompose_ptr(func, module, p1);
+    let d2 = decompose_ptr(func, module, p2);
+    alias_decomposed_inner(func, escapes, Some(param_safe), &d1, size1, &d2, size2)
+}
+
 /// Queries aliasing given pre-decomposed pointers `d1` and `d2` (for callers that memoize
 /// [`PtrDecomp`] per SSA value).
 pub(crate) fn alias_decomposed(
@@ -915,16 +1168,42 @@ pub(crate) fn alias_decomposed(
     d2: &PtrDecomp,
     size2: u64,
 ) -> AliasResult {
+    alias_decomposed_inner(func, escapes, None, d1, size1, d2, size2)
+}
 
+/// Queries aliasing given pre-decomposed pointers `d1` and `d2` plus precomputed `NO_ALIAS`
+/// non-captured parameter safety flags.
+pub(crate) fn alias_decomposed_with_param_safe(
+    func: &Function,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    d1: &PtrDecomp,
+    size1: u64,
+    d2: &PtrDecomp,
+    size2: u64,
+) -> AliasResult {
+    alias_decomposed_inner(func, escapes, Some(param_safe), d1, size1, d2, size2)
+}
+
+fn alias_decomposed_inner(
+    func: &Function,
+    escapes: &[EscapeKind],
+    param_safe: Option<&[bool]>,
+    d1: &PtrDecomp,
+    size1: u64,
+    d2: &PtrDecomp,
+    size2: u64,
+) -> AliasResult {
     if d1.base == d2.base {
         if d1.exact_terms && d2.exact_terms && d1.terms == d2.terms {
-            if d1.const_off == d2.const_off {
+            // Wrap-safe mod-2^64 comparison: offsets congruent mod 2^64 must alias.
+            let delta = d2.const_off.wrapping_sub(d1.const_off) as u64;
+            if delta == 0 {
                 return AliasResult::MustAlias;
             }
             if size1 > 0 && size2 > 0 {
                 // Wrap-safe mod-2^64 disjointness check: [0, size1) and [delta, delta + size2)
                 // are disjoint modulo 2^64 iff delta >= size1 and delta + size2 <= 2^64.
-                let delta = d2.const_off.wrapping_sub(d1.const_off) as u64;
                 let d = u128::from(delta);
                 let s1 = u128::from(size1);
                 let s2 = u128::from(size2);
@@ -1014,11 +1293,23 @@ pub(crate) fn alias_decomposed(
         ) => AliasResult::NoAlias,
         (BaseObj::HeapAlloc(_), BaseObj::Value(_))
         | (BaseObj::Value(_), BaseObj::HeapAlloc(_)) => AliasResult::MayAlias,
-        // An opaque `BaseObj::Value` (e.g., `Select`, `Phi`, `IntToPtr`, `Call`, `Load`) may
-        // derive from any `NO_ALIAS` parameter or value; conservatively return `MayAlias`.
-        (BaseObj::Value(_), BaseObj::Value(_))
-        | (BaseObj::Value(_), BaseObj::Param(_))
-        | (BaseObj::Param(_), BaseObj::Value(_)) => AliasResult::MayAlias,
+        // A `NO_ALIAS` parameter that is never stored into memory or captured inside `func`
+        // cannot alias a pointer loaded directly from memory (`Load` / `AtomicLoad`);
+        // `Select`, `Phi`, `Call`, `IntToPtr`, and depth-truncated chains remain `MayAlias`.
+        (BaseObj::Param(p), BaseObj::Value(v)) | (BaseObj::Value(v), BaseObj::Param(p)) => {
+            if is_load_defined_ptr(func, v)
+                && param_is_noalias(func, p)
+                && match param_safe {
+                    Some(mask) => mask.get(p as usize).copied() == Some(true),
+                    None => param_never_stored_or_captured(func, p, None),
+                }
+            {
+                AliasResult::NoAlias
+            } else {
+                AliasResult::MayAlias
+            }
+        }
+        (BaseObj::Value(_), BaseObj::Value(_)) => AliasResult::MayAlias,
         (BaseObj::Value(v), BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_))
         | (BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_), BaseObj::Value(v)) => {
             if is_non_local_opaque_ptr(func, v) && value_is_noalias(func, v) {
@@ -1297,15 +1588,17 @@ pub fn compute_module_effects(
                     alloc_kind: Some(kind),
                 }
             }
-            None => FnEffectSummary {
-                readnone: false,
-                readonly: false,
-                nounwind: false,
-                willreturn: false,
-                nocapture_params: vec![false; ext.sig.params.len()],
-                param_write_end: vec![None; ext.sig.params.len()],
-                alloc_kind: None,
-            },
+            None => classify_readonly_c_libcall(ext.name.as_str(), &ext.sig).unwrap_or_else(|| {
+                FnEffectSummary {
+                    readnone: false,
+                    readonly: false,
+                    nounwind: false,
+                    willreturn: false,
+                    nocapture_params: vec![false; ext.sig.params.len()],
+                    param_write_end: vec![None; ext.sig.params.len()],
+                    alloc_kind: None,
+                }
+            }),
         };
         summaries.insert(ext.id, summary);
     }
@@ -1537,9 +1830,24 @@ pub(crate) fn decompose_ptr(
                 let base_ptr = ValueId::new(ops[0]);
                 let off_val = ValueId::new(ops[1]);
                 let mut budget = 32u32;
-                let exact =
-                    decompose_offset(func, off_val, 1, &mut const_off, &mut terms, 0, &mut budget);
-                exact_terms &= exact && const_off_in_i64(const_off);
+                let mut step_const: i128 = 0;
+                let exact = decompose_offset(
+                    func,
+                    off_val,
+                    1,
+                    &mut step_const,
+                    &mut terms,
+                    0,
+                    &mut budget,
+                );
+                if let Some(sum) = const_off.checked_add(step_const)
+                    && const_off_in_i64(sum)
+                {
+                    const_off = sum;
+                    exact_terms &= exact;
+                } else {
+                    exact_terms = false;
+                }
                 ptr = base_ptr;
             }
             Opcode::Call | Opcode::Invoke => {
@@ -1621,12 +1929,22 @@ fn decompose_offset(
         return false;
     };
     let width = meta.ty.int_bits().unwrap_or(64);
-    let safe_arith = inst.flags.contains(InstFlags::NSW);
+    let wrap64 = width == 64;
+    // 64-bit pointer offsets wrap modulo 2^64, so 64-bit Add/Sub/Mul/Shl/Neg are exact
+    // ring operations in Z / 2^64 Z even without NSW. Narrower integer offsets are
+    // sign-extended by `PtrOffset`, so they still require NSW.
+    let safe_arith = inst.flags.contains(InstFlags::NSW) || wrap64;
     let ops = func.inst_raw_operands(&inst);
 
     match inst.op {
         Opcode::ConstInt => {
             if let Some(ConstData::Int(bits)) = func.aux_consts.get(inst.ops_start as usize) {
+                if wrap64 {
+                    let c = *bits as i64;
+                    let prod = c.wrapping_mul(scale as i64);
+                    *const_off = (*const_off as i64).wrapping_add(prod) as i128;
+                    return true;
+                }
                 let c = sext_bits(*bits, width);
                 if let Some(prod) = c.checked_mul(scale)
                     && let Some(sum) = const_off.checked_add(prod)
@@ -1659,12 +1977,17 @@ fn decompose_offset(
                 depth + 1,
                 budget,
             );
-            a && b && const_off_in_i64(*const_off)
+            a && b && (wrap64 || const_off_in_i64(*const_off))
         }
         Opcode::Sub if safe_arith && ops.len() >= 2 => {
-            let Some(neg_scale) = scale.checked_neg() else {
-                terms.push((val, scale));
-                return false;
+            let neg_scale = if wrap64 {
+                (scale as i64).wrapping_neg() as i128
+            } else {
+                let Some(ns) = scale.checked_neg() else {
+                    terms.push((val, scale));
+                    return false;
+                };
+                ns
             };
             let a = decompose_offset(
                 func,
@@ -1684,11 +2007,47 @@ fn decompose_offset(
                 depth + 1,
                 budget,
             );
-            a && b && const_off_in_i64(*const_off)
+            a && b && (wrap64 || const_off_in_i64(*const_off))
+        }
+        Opcode::Neg if safe_arith && !ops.is_empty() => {
+            let neg_scale = if wrap64 {
+                (scale as i64).wrapping_neg() as i128
+            } else {
+                let Some(ns) = scale.checked_neg() else {
+                    terms.push((val, scale));
+                    return false;
+                };
+                ns
+            };
+            decompose_offset(
+                func,
+                ValueId::new(ops[0]),
+                neg_scale,
+                const_off,
+                terms,
+                depth + 1,
+                budget,
+            ) && (wrap64 || const_off_in_i64(*const_off))
         }
         Opcode::Mul if safe_arith && ops.len() >= 2 => {
             let v0 = ValueId::new(ops[0]);
             let v1 = ValueId::new(ops[1]);
+            if wrap64 {
+                if let Some((bits, _)) = const_int_bits(func, v1) {
+                    let new_scale = (scale as i64).wrapping_mul(bits as i64) as i128;
+                    return decompose_offset(
+                        func, v0, new_scale, const_off, terms, depth + 1, budget,
+                    );
+                }
+                if let Some((bits, _)) = const_int_bits(func, v0) {
+                    let new_scale = (scale as i64).wrapping_mul(bits as i64) as i128;
+                    return decompose_offset(
+                        func, v1, new_scale, const_off, terms, depth + 1, budget,
+                    );
+                }
+                terms.push((val, scale));
+                return true;
+            }
             if let Some(c) = const_int_signed(func, v1)
                 && let Some(new_scale) = scale.checked_mul(c)
             {
@@ -1708,9 +2067,19 @@ fn decompose_offset(
             if let Some(c) = const_int_signed(func, v1)
                 && c >= 0
                 && (c as u32) < u32::from(width)
-                && let Some(new_scale) = scale.checked_mul(1i128 << (c as u32))
             {
-                return decompose_offset(func, v0, new_scale, const_off, terms, depth + 1, budget);
+                if wrap64 {
+                    let factor = (1u64 << (c as u32)) as i64;
+                    let new_scale = (scale as i64).wrapping_mul(factor) as i128;
+                    return decompose_offset(
+                        func, v0, new_scale, const_off, terms, depth + 1, budget,
+                    );
+                }
+                if let Some(new_scale) = scale.checked_mul(1i128 << (c as u32)) {
+                    return decompose_offset(
+                        func, v0, new_scale, const_off, terms, depth + 1, budget,
+                    );
+                }
             }
             terms.push((val, scale));
             true
@@ -1718,6 +2087,11 @@ fn decompose_offset(
         Opcode::SExt if !ops.is_empty() => {
             let src = ValueId::new(ops[0]);
             if let Some(c) = const_int_signed(func, src) {
+                if wrap64 {
+                    let prod = (c as i64).wrapping_mul(scale as i64);
+                    *const_off = (*const_off as i64).wrapping_add(prod) as i128;
+                    return true;
+                }
                 if let Some(prod) = c.checked_mul(scale)
                     && let Some(sum) = const_off.checked_add(prod)
                     && const_off_in_i64(sum)
@@ -1741,6 +2115,11 @@ fn decompose_offset(
                 } else {
                     bits & ((1u128 << src_w) - 1)
                 };
+                if wrap64 {
+                    let prod = (masked as i64).wrapping_mul(scale as i64);
+                    *const_off = (*const_off as i64).wrapping_add(prod) as i128;
+                    return true;
+                }
                 if let Ok(c) = i128::try_from(masked)
                     && let Some(prod) = c.checked_mul(scale)
                     && let Some(sum) = const_off.checked_add(prod)
@@ -1773,23 +2152,20 @@ fn normalize_terms(terms: &mut Vec<(ValueId, i128)>) -> bool {
     }
     terms.sort_unstable_by_key(|&(v, _)| v);
     let mut write = 0usize;
-    let mut ok = true;
     for read in 0..terms.len() {
         let (v, c) = terms[read];
+        let c_mod = c as i64;
         if write > 0 && terms[write - 1].0 == v {
-            if let Some(sum) = terms[write - 1].1.checked_add(c) {
-                terms[write - 1].1 = sum;
-            } else {
-                ok = false;
-            }
+            let sum = (terms[write - 1].1 as i64).wrapping_add(c_mod);
+            terms[write - 1].1 = i128::from(sum);
         } else {
-            terms[write] = (v, c);
+            terms[write] = (v, i128::from(c_mod));
             write += 1;
         }
     }
     terms.truncate(write);
     terms.retain(|&(_, c)| c != 0);
-    ok
+    true
 }
 
 fn diff_terms_gcd(t1: &[(ValueId, i128)], t2: &[(ValueId, i128)]) -> Option<i128> {
@@ -1868,7 +2244,7 @@ fn sext_bits(bits: u128, width: u8) -> i128 {
     }
 }
 
-fn param_is_noalias(func: &Function, param_idx: u32) -> bool {
+pub(crate) fn param_is_noalias(func: &Function, param_idx: u32) -> bool {
     if func
         .sig
         .param_attrs
@@ -1882,9 +2258,134 @@ fn param_is_noalias(func: &Function, param_idx: u32) -> bool {
         .is_some_and(|&vid| value_is_noalias(func, vid))
 }
 
+/// Returns `true` iff `param_idx` is a `NO_ALIAS` pointer parameter that is never stored into
+/// memory, converted to a non-pointer, returned, passed to `InlineAsm`, or passed to a call
+/// not proven `nocapture` under `effects`.
+pub(crate) fn param_never_stored_or_captured(
+    func: &Function,
+    param_idx: u32,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> bool {
+    compute_noalias_param_safe(func, effects)
+        .get(param_idx as usize)
+        .copied()
+        .unwrap_or(false)
+}
+
 fn value_is_noalias(func: &Function, v: ValueId) -> bool {
     func.value_meta(v)
         .is_some_and(|m| m.flags.contains(ValueFlags::NO_ALIAS))
+}
+
+fn is_load_defined_ptr(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    matches!(
+        func.insts.get(meta.def as usize).map(|i| i.op),
+        Some(Opcode::Load | Opcode::AtomicLoad)
+    )
+}
+
+/// Summarizes well-known C standard read-only memory/string library calls.
+/// `memchr`/`memrchr` return a pointer into parameter 0, so parameter 0 is conservatively
+/// marked captured (`nocapture_params[0] = false`) while keeping `readonly = true`.
+fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnEffectSummary> {
+    if sig.variadic {
+        return None;
+    }
+    let canon = name.strip_prefix('_').unwrap_or(name);
+    let is_int = |ty: TypeId| ty.int_bits().is_some();
+    let returns_ptr_from_arg0 = match canon {
+        "memcmp" | "bcmp" => {
+            if sig.params.len() != 3
+                || sig.params[0] != TypeId::PTR
+                || sig.params[1] != TypeId::PTR
+                || !is_int(sig.params[2])
+                || sig.returns.len() != 1
+                || !is_int(sig.returns[0])
+            {
+                return None;
+            }
+            false
+        }
+        "memchr" | "memrchr" => {
+            if sig.params.len() != 3
+                || sig.params[0] != TypeId::PTR
+                || !is_int(sig.params[1])
+                || !is_int(sig.params[2])
+                || sig.returns.as_slice() != [TypeId::PTR]
+            {
+                return None;
+            }
+            true
+        }
+        "strlen" => {
+            if sig.params.len() != 1
+                || sig.params[0] != TypeId::PTR
+                || sig.returns.len() != 1
+                || !is_int(sig.returns[0])
+            {
+                return None;
+            }
+            false
+        }
+        "strnlen" => {
+            if sig.params.len() != 2
+                || sig.params[0] != TypeId::PTR
+                || !is_int(sig.params[1])
+                || sig.returns.len() != 1
+                || !is_int(sig.returns[0])
+            {
+                return None;
+            }
+            false
+        }
+        "strcmp" => {
+            if sig.params.len() != 2
+                || sig.params[0] != TypeId::PTR
+                || sig.params[1] != TypeId::PTR
+                || sig.returns.len() != 1
+                || !is_int(sig.returns[0])
+            {
+                return None;
+            }
+            false
+        }
+        "strncmp" => {
+            if sig.params.len() != 3
+                || sig.params[0] != TypeId::PTR
+                || sig.params[1] != TypeId::PTR
+                || !is_int(sig.params[2])
+                || sig.returns.len() != 1
+                || !is_int(sig.returns[0])
+            {
+                return None;
+            }
+            false
+        }
+        _ => return None,
+    };
+
+    let n = sig.params.len();
+    let mut nocapture_params = vec![true; n];
+    let mut param_write_end = vec![Some(0); n];
+    if returns_ptr_from_arg0 && n > 0 {
+        nocapture_params[0] = false;
+        param_write_end[0] = None;
+    }
+    Some(FnEffectSummary {
+        readnone: false,
+        readonly: true,
+        nounwind: true,
+        willreturn: true,
+        nocapture_params,
+        param_write_end,
+        alloc_kind: None,
+    })
 }
 
 /// Returns `true` when `v` is directly produced by an external/memory-yielding opcode
@@ -3163,5 +3664,243 @@ mod tests {
         assert!(!big_s.nocapture_params[69]);
         assert_eq!(big_s.param_write_end[68], Some(8));
         assert_eq!(big_s.param_write_end[69], None);
+    }
+
+    #[test]
+    fn noalias_param_vs_load_respects_capture_and_store_soundness() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let nocap_helper = mb.declare_function(
+            "nocap_reader",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(nocap_helper);
+            let p = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let v = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+
+        // Case 1: unescaped NO_ALIAS param vs Load -> NoAlias (even when passed to nocap_helper
+        // with effects, and without any calls even without effects).
+        let f_clean = mb.declare_function(
+            "clean_noalias_load",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (clean_p, clean_loaded, clean_sel);
+        {
+            let mut fb = mb.build_function(f_clean);
+            clean_p = fb.param(0);
+            let other = fb.param(1);
+            fb.add_value_flags(clean_p, ValueFlags::NO_ALIAS);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            clean_loaded = fb.load(clean_p, TypeId::PTR, 8);
+            let c1 = fb.const_int(TypeId::I1, 1);
+            clean_sel = fb.select(c1, clean_p, other);
+            let v = fb.load(clean_loaded, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+
+        // Case 2: NO_ALIAS param stored into local slot -> Load may alias param!
+        let f_stored = mb.declare_function(
+            "stored_noalias_load",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (stored_p, stored_loaded);
+        {
+            let mut fb = mb.build_function(f_stored);
+            stored_p = fb.param(0);
+            fb.add_value_flags(stored_p, ValueFlags::NO_ALIAS);
+            let slot = fb.create_slot(8, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let sp = fb.addr_of_slot(slot);
+            fb.store(sp, stored_p, 8);
+            stored_loaded = fb.load(sp, TypeId::PTR, 8);
+            let v = fb.load(stored_loaded, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+
+        // Case 3: NO_ALIAS param passed to nocapture helper -> safe with effects, conservative without.
+        let f_call = mb.declare_function(
+            "nocap_call_noalias_load",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (call_p, call_loaded);
+        {
+            let mut fb = mb.build_function(f_call);
+            call_p = fb.param(0);
+            fb.add_value_flags(call_p, ValueFlags::NO_ALIAS);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let _ = fb.call(nocap_helper, &[call_p], TypeId::I64, None, None);
+            call_loaded = fb.load(call_p, TypeId::PTR, 8);
+            let v = fb.load(call_loaded, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let cg = CallGraph::compute(&module);
+        let effects = compute_module_effects(&module, &cg);
+
+        let fc = module.defined_func(f_clean).unwrap();
+        let esc_c = compute_escape_map(fc, Some(&effects));
+        assert_eq!(alias(fc, &esc_c, clean_p, 8, clean_loaded, 8), AliasResult::NoAlias);
+        assert_eq!(alias(fc, &esc_c, clean_loaded, 8, clean_p, 8), AliasResult::NoAlias);
+        assert_eq!(alias(fc, &esc_c, clean_p, 8, clean_sel, 8), AliasResult::MayAlias);
+
+        let fs = module.defined_func(f_stored).unwrap();
+        let esc_s = compute_escape_map(fs, Some(&effects));
+        assert_eq!(alias(fs, &esc_s, stored_p, 8, stored_loaded, 8), AliasResult::MayAlias);
+
+        let fk = module.defined_func(f_call).unwrap();
+        let esc_k = compute_escape_map(fk, Some(&effects));
+        assert_eq!(alias(fk, &esc_k, call_p, 8, call_loaded, 8), AliasResult::MayAlias);
+        let ps_k = compute_noalias_param_safe(fk, Some(&effects));
+        assert_eq!(
+            alias_with_module_and_param_safe(fk, Some(&module), &esc_k, &ps_k, call_p, 8, call_loaded, 8),
+            AliasResult::NoAlias
+        );
+    }
+
+    #[test]
+    fn decompose_offset_64bit_wrapping_is_exact_mod_2_64() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let fid = mb.declare_function(
+            "wrap64_offset_alias",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (p_x, p_wrap_zero, p_x_plus_1, p_scaled_0, p_scaled_1);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let x = fb.param(1);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+
+            let half = fb.const_int(TypeId::I64, 1u128 << 63);
+            let t1 = fb.binop(wz_ir::Opcode::Add, InstFlags::NONE, x, half);
+            let t2 = fb.binop(wz_ir::Opcode::Add, InstFlags::NONE, t1, half);
+            p_x = fb.ptr_offset(base, x);
+            p_wrap_zero = fb.ptr_offset(base, t2);
+
+            let one = fb.const_int(TypeId::I64, 1);
+            let three = fb.const_int(TypeId::I64, 3);
+            let x_plus_1 = fb.binop(wz_ir::Opcode::Add, InstFlags::NONE, x, one);
+            p_x_plus_1 = fb.ptr_offset(base, x_plus_1);
+            let off0 = fb.binop(wz_ir::Opcode::Shl, InstFlags::NONE, x, three);
+            let off1 = fb.binop(wz_ir::Opcode::Shl, InstFlags::NONE, x_plus_1, three);
+            p_scaled_0 = fb.ptr_offset(base, off0);
+            p_scaled_1 = fb.ptr_offset(base, off1);
+
+            let v = fb.load(p_x, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let func = module.defined_func(fid).unwrap();
+        let escapes = compute_escape_map(func, None);
+
+        // `(x + (1<<63)) + (1<<63)` wraps cleanly to `x` mod 2^64 => MustAlias (never NoAlias!).
+        assert_eq!(alias(func, &escapes, p_x, 8, p_wrap_zero, 8), AliasResult::MustAlias);
+        // `base + x` vs `base + (x + 1)` with size 1 => NoAlias; with size 2 => MayAlias.
+        assert_eq!(alias(func, &escapes, p_x, 1, p_x_plus_1, 1), AliasResult::NoAlias);
+        assert_eq!(alias(func, &escapes, p_x, 2, p_x_plus_1, 1), AliasResult::MayAlias);
+        // `base + (x << 3)` vs `base + ((x + 1) << 3)` (Rust slice indexing without NSW) => NoAlias.
+        assert_eq!(alias(func, &escapes, p_scaled_0, 8, p_scaled_1, 8), AliasResult::NoAlias);
+    }
+
+    #[test]
+    fn readonly_c_libcall_effect_summaries() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let memcmp_fn = mb.declare_extern(
+            "_memcmp",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let strlen_fn = mb.declare_extern(
+            "strlen",
+            Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::C),
+        );
+        let memchr_fn = mb.declare_extern(
+            "memchr",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I32, TypeId::I64],
+                vec![TypeId::PTR],
+                CallingConv::C,
+            ),
+        );
+        let unknown_fn = mb.declare_extern(
+            "custom_ext",
+            Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::C),
+        );
+
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let cg = CallGraph::compute(&module);
+        let effects = compute_module_effects(&module, &cg);
+
+        assert_eq!(
+            effects[&memcmp_fn],
+            FnEffectSummary {
+                readnone: false,
+                readonly: true,
+                nounwind: true,
+                willreturn: true,
+                nocapture_params: vec![true, true, true],
+                param_write_end: vec![Some(0), Some(0), Some(0)],
+                alloc_kind: None,
+            }
+        );
+        assert_eq!(
+            effects[&strlen_fn],
+            FnEffectSummary {
+                readnone: false,
+                readonly: true,
+                nounwind: true,
+                willreturn: true,
+                nocapture_params: vec![true],
+                param_write_end: vec![Some(0)],
+                alloc_kind: None,
+            }
+        );
+        // `memchr` returns a pointer derived from arg 0, so arg 0 must remain captured while
+        // the call is still summarized as `readonly + nounwind + willreturn`.
+        assert_eq!(
+            effects[&memchr_fn],
+            FnEffectSummary {
+                readnone: false,
+                readonly: true,
+                nounwind: true,
+                willreturn: true,
+                nocapture_params: vec![false, true, true],
+                param_write_end: vec![None, Some(0), Some(0)],
+                alloc_kind: None,
+            }
+        );
+        assert!(!effects[&unknown_fn].readonly);
+        assert!(!effects[&unknown_fn].nounwind);
+        assert!(!effects[&unknown_fn].willreturn);
     }
 }

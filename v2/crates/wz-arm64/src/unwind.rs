@@ -35,7 +35,7 @@ pub const FRAME_D14_D15: u32 = 0x0000_0800;
 pub fn compact_encoding(layout: &FrameLayout) -> u32 {
     if layout.frameless {
         let units = layout.locals_size / 16;
-        if layout.locals_size % 16 == 0 && units <= 0x0fff {
+        if layout.locals_size.is_multiple_of(16) && units <= 0x0fff {
             return UNWIND_ARM64_MODE_FRAMELESS | ((units as u32) << 12);
         }
         return UNWIND_ARM64_MODE_DWARF;
@@ -692,10 +692,12 @@ mod tests {
 
     #[test]
     fn macho_record_uses_compact_unwind_with_lsda_for_framed_and_frameless() {
-        let mut framed = FrameLayout::default();
-        framed.gpr_pairs = vec![(19, 20), (21, 22)];
-        framed.csr_size = 32;
-        framed.locals_size = 64;
+        let framed = FrameLayout {
+            gpr_pairs: vec![(19, 20), (21, 22)],
+            csr_size: 32,
+            locals_size: 64,
+            ..Default::default()
+        };
 
         let rec = macho_record_with_shrink(
             &framed,
@@ -722,9 +724,11 @@ mod tests {
             other => panic!("expected MachoCompact, got {other:?}"),
         }
 
-        let mut frameless = FrameLayout::default();
-        frameless.frameless = true;
-        frameless.locals_size = 48;
+        let frameless = FrameLayout {
+            frameless: true,
+            locals_size: 48,
+            ..Default::default()
+        };
         let rec_fl = macho_record_with_shrink(
             &frameless,
             None,
@@ -752,8 +756,10 @@ mod tests {
 
     #[test]
     fn macho_record_falls_back_to_dwarf_when_forced_shrink_wrapped_or_huge_frameless() {
-        let mut framed = FrameLayout::default();
-        framed.locals_size = 32;
+        let framed = FrameLayout {
+            locals_size: 32,
+            ..Default::default()
+        };
         let forced = macho_record_with_shrink(
             &framed,
             None,
@@ -770,11 +776,13 @@ mod tests {
             }
         ));
 
-        let mut sw = FrameLayout::default();
-        sw.shrink_wrap = Some(ShrinkWrapPlan {
-            ret_bb: 1,
-            slow_bb: 2,
-        });
+        let sw = FrameLayout {
+            shrink_wrap: Some(ShrinkWrapPlan {
+                ret_bb: 1,
+                slow_bb: 2,
+            }),
+            ..Default::default()
+        };
         let sw_rec = macho_record_with_shrink(&sw, None, false, None, None);
         assert!(matches!(
             sw_rec,
@@ -785,9 +793,11 @@ mod tests {
             }
         ));
 
-        let mut huge_fl = FrameLayout::default();
-        huge_fl.frameless = true;
-        huge_fl.locals_size = 0x1000 * 16; // exceeds 12-bit 16B-unit field
+        let huge_fl = FrameLayout {
+            frameless: true,
+            locals_size: 0x1000 * 16, // exceeds 12-bit 16B-unit field
+            ..Default::default()
+        };
         let huge_rec = macho_record_with_shrink(&huge_fl, None, false, None, None);
         assert!(matches!(
             huge_rec,

@@ -739,6 +739,7 @@ fn val_strictly_dominates_block(
 }
 
 /// Returns `true` if a branch edge governing `pred -> dst_bb` proves `val == want_const`.
+#[allow(clippy::too_many_arguments)]
 fn edge_proves_val_eq_const(
     func: &Function,
     cfg_info: &CfgInfo,

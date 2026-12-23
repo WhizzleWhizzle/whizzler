@@ -7,14 +7,14 @@
 
 use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
 use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PReg, RegClass, RematKind};
-use wz_target::{ObjectFormat, Os};
+use wz_target::{ObjectFormat, OptLevel, Os};
 
 use crate::CodegenError;
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp, LogicImmOp,
-    LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, Size, SymAccess, SymRef, VArr, VReg,
-    fp_imm8_from_f32, fp_imm8_from_f64, materialize_imm64,
+    LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, Shift, Size, SymAccess, SymRef, VArr,
+    VReg, fp_imm8_from_f32, fp_imm8_from_f64, materialize_imm64,
 };
 use crate::frame::FrameLayout;
 use crate::isel::{HelperId, Lowered, ModuleInfo};
@@ -53,6 +53,13 @@ struct PostIndexPlan {
     skip_inst: Vec<bool>,
 }
 
+#[derive(Clone, Copy)]
+struct SwitchRange {
+    lo: u64,
+    hi: u64,
+    target: MBlock,
+}
+
 struct Emitter<'a> {
     a: Assembler,
     vc: &'a VCode,
@@ -69,6 +76,7 @@ struct Emitter<'a> {
     has_jump_table: bool,
 }
 
+#[allow(dead_code)]
 pub fn emit_function(
     mi: &ModuleInfo<'_>,
     l: &Lowered,
@@ -77,8 +85,29 @@ pub fn emit_function(
     emit_debug: bool,
     patchable_min_prefix: usize,
 ) -> Result<EmitOutput, CodegenError> {
+    emit_function_with_opt(
+        mi,
+        l,
+        alloc,
+        layout,
+        emit_debug,
+        patchable_min_prefix,
+        OptLevel::Default,
+    )
+}
+
+pub fn emit_function_with_opt(
+    mi: &ModuleInfo<'_>,
+    l: &Lowered,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    emit_debug: bool,
+    patchable_min_prefix: usize,
+    opt_level: OptLevel,
+) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
-    let pi_plan = if patchable_min_prefix > 0 {
+    let skip_opts = matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0;
+    let pi_plan = if skip_opts {
         PostIndexPlan {
             post_index: Vec::new(),
             skip_inst: Vec::new(),
@@ -219,7 +248,7 @@ pub fn emit_function(
         e.a.emit(A64Inst::Nop);
     }
 
-    if patchable_min_prefix == 0 {
+    if !skip_opts {
         e.a.peephole_pair_ldst();
     }
 
@@ -989,41 +1018,26 @@ impl Emitter<'_> {
             }
             MKind::SwitchChain { bits, cases, default } => {
                 let lo = gpr(self.op_reg(i, 0));
-                let hi = if *bits > 64 { Some(gpr(self.op_reg(i, 1))) } else { None };
-                let size = if *bits <= 32 { Size::W } else { Size::X };
-                if hi.is_none() && cases.len() >= 6 {
-                    // Binary search tree for sparse switches (`>= 6` sorted unsigned cases).
-                    let default_lbl = self.labels[*default as usize];
-                    self.emit_switch_bst(lo, size, cases, default_lbl);
-                } else {
+                if *bits > 64 {
+                    let h = gpr(self.op_reg(i, 1));
                     for &(k, t) in cases {
-                        match hi {
-                            None => {
-                                let k = k as u64;
-                                if k < 4096 {
-                                    self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
-                                } else {
-                                    self.imm(X17, k);
-                                    self.a.emit(A64Inst::cmp(size, lo, X17));
-                                }
-                            }
-                            Some(h) => {
-                                self.imm(X17, k as u64);
-                                self.imm(X16, (k >> 64) as u64);
-                                self.a.emit(A64Inst::cmp(Size::X, lo, X17));
-                                self.a.emit(A64Inst::CondCompare {
-                                    op: CondCmpOp::Ccmp,
-                                    size: Size::X,
-                                    rn: h,
-                                    rhs: CcmpRhs::Reg(X16),
-                                    nzcv: 0,
-                                    cond: Cond::Eq,
-                                });
-                            }
-                        }
+                        self.imm(X17, k as u64);
+                        self.imm(X16, (k >> 64) as u64);
+                        self.a.emit(A64Inst::cmp(Size::X, lo, X17));
+                        self.a.emit(A64Inst::CondCompare {
+                            op: CondCmpOp::Ccmp,
+                            size: Size::X,
+                            rn: h,
+                            rhs: CcmpRhs::Reg(X16),
+                            nzcv: 0,
+                            cond: Cond::Eq,
+                        });
                         self.a.b_cond(Cond::Eq, self.labels[t as usize]);
                     }
                     self.jump(b, *default);
+                } else {
+                    let size = if *bits <= 32 { Size::W } else { Size::X };
+                    self.emit_switch_chain_u64(b, size, lo, cases, *default);
                 }
             }
             MKind::Trap { imm } => self.a.emit(A64Inst::Brk { imm: *imm }),
@@ -1033,7 +1047,11 @@ impl Emitter<'_> {
                 self.inline_copy(i, d, s, *len, *overlap);
             }
             MKind::InlineCopyDyn { sym } => {
-                self.inline_copy_dyn(*sym);
+                let dst = gpr(self.op_reg(i, 0));
+                let src = gpr(self.op_reg(i, 1));
+                let len = gpr(self.op_reg(i, 2));
+                debug_assert_eq!((dst, src, len), (Gpr::new(0), Gpr::new(1), Gpr::new(2)));
+                self.inline_copy_dyn(dst, src, len, *sym);
             }
             MKind::InlineFill { len, byte } => {
                 let d = gpr(self.op_reg(i, 0));
@@ -1687,63 +1705,128 @@ impl Emitter<'_> {
         }
     }
 
-    /// Runtime-length inline fast-path `memcpy`: handles `len <= 16` inline using
-    /// compact overlapping loads/stores (all loads precede all stores), falling back to
-    /// `bl sym` when `len > 16` (where libc SIMD `_platform_memmove` is faster).
+    /// Runtime-length inline fast-path `memcpy`: handles `len <= 32` inline using
+    /// overlapping NEON/scalar loads before stores (and branchless 3-byte copy for `1..=3`),
+    /// falling back to `bl sym` when `len > 32`.
     /// Inputs are pinned to `x0 = dst`, `x1 = src`, `x2 = len`; all caller-saved
-    /// registers are clobbered.
-    fn inline_copy_dyn(&mut self, sym: SymRef) {
-        let d = Gpr::new(0);
-        let s = Gpr::new(1);
-        let n = Gpr::new(2);
+    /// registers (`x0..=x18`, `x30`, `v0..=v7`, `v16..=v31`) are clobbered by `CallClobberSet`.
+    fn inline_copy_dyn(&mut self, dst: Gpr, src: Gpr, len: Gpr, sym: SymRef) {
+        let q0 = VReg::new(0);
+        let q1 = VReg::new(1);
         let t3 = Gpr::new(3);
         let t4 = Gpr::new(4);
         let t5 = Gpr::new(5);
 
         let done = self.a.new_label();
         let slow = self.a.new_label();
+        let lt16 = self.a.new_label();
         let lt8 = self.a.new_label();
         let lt4 = self.a.new_label();
 
-        self.a.cbz(Size::X, n, done);
-        self.a.emit(A64Inst::cmp_imm(Size::X, n, 16));
+        self.a.cbz(Size::X, len, done);
+        self.a.emit(A64Inst::cmp_imm(Size::X, len, 32));
         self.a.b_cond(Cond::Hi, slow);
 
-        self.a.emit(A64Inst::cmp_imm(Size::X, n, 8));
+        // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
+        self.a.emit(A64Inst::cmp_imm(Size::X, len, 16));
+        self.a.b_cond(Cond::Lo, lt16);
+        self.a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::Q,
+            rt: q0,
+            rn: src,
+            mode: AddrMode::Scaled(0),
+        });
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
+        self.a.emit(A64Inst::LoadStoreFp {
+            load: true,
+            size: FpMemSize::Q,
+            rt: q1,
+            rn: X16,
+            mode: AddrMode::Unscaled(-16),
+        });
+        self.a.emit(A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: q0,
+            rn: dst,
+            mode: AddrMode::Scaled(0),
+        });
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
+        self.a.emit(A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: q1,
+            rn: X17,
+            mode: AddrMode::Unscaled(-16),
+        });
+        self.a.b(done);
+
+        // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
+        self.a.bind(lt16);
+        self.a.emit(A64Inst::cmp_imm(Size::X, len, 8));
         self.a.b_cond(Cond::Lo, lt8);
-
-        // 8 <= len <= 16: two overlapping 8-byte loads/stores.
-        self.a.emit(A64Inst::ldst(LdStOp::LdrX, t3, s, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, s, n));
-        self.a.emit(A64Inst::ldst(LdStOp::LdrX, t4, X16, AddrMode::Unscaled(-8)));
-        self.a.emit(A64Inst::ldst(LdStOp::StrX, t3, d, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
-        self.a.emit(A64Inst::ldst(LdStOp::StrX, t4, X17, AddrMode::Unscaled(-8)));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::LdrX,
+            X17,
+            X17,
+            AddrMode::Unscaled(-8),
+        ));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::StrX,
+            X17,
+            X16,
+            AddrMode::Unscaled(-8),
+        ));
         self.a.b(done);
 
-        // 1 <= len <= 7
+        // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
         self.a.bind(lt8);
-        self.a.emit(A64Inst::cmp_imm(Size::X, n, 4));
+        self.a.emit(A64Inst::cmp_imm(Size::X, len, 4));
         self.a.b_cond(Cond::Lo, lt4);
-
-        // 4 <= len <= 7: two overlapping 4-byte loads/stores.
-        self.a.emit(A64Inst::ldst(LdStOp::LdrW, t3, s, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, s, n));
-        self.a.emit(A64Inst::ldst(LdStOp::LdrW, t4, X16, AddrMode::Unscaled(-4)));
-        self.a.emit(A64Inst::ldst(LdStOp::StrW, t3, d, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
-        self.a.emit(A64Inst::ldst(LdStOp::StrW, t4, X17, AddrMode::Unscaled(-4)));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::LdrW,
+            X17,
+            X17,
+            AddrMode::Unscaled(-4),
+        ));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
+        self.a
+            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::StrW,
+            X17,
+            X16,
+            AddrMode::Unscaled(-4),
+        ));
         self.a.b(done);
 
-        // 1 <= len <= 3: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
+        // 1..=3 bytes: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
         self.a.bind(lt4);
-        self.a.emit(A64Inst::ldst(LdStOp::Ldrb, t3, s, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::lsr_imm(Size::X, X16, n, 1));
-        self.a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, n, 1));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::Ldrb, t3, src, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::lsr_imm(Size::X, X16, len, 1));
+        self.a
+            .emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, len, 1));
         self.a.emit(A64Inst::ldst(
             LdStOp::Ldrb,
             t4,
-            s,
+            src,
             AddrMode::Reg {
                 rm: X16,
                 extend: RegExtend::Lsl,
@@ -1753,18 +1836,19 @@ impl Emitter<'_> {
         self.a.emit(A64Inst::ldst(
             LdStOp::Ldrb,
             t5,
-            s,
+            src,
             AddrMode::Reg {
                 rm: X17,
                 extend: RegExtend::Lsl,
                 shifted: false,
             },
         ));
-        self.a.emit(A64Inst::ldst(LdStOp::Strb, t3, d, AddrMode::Scaled(0)));
+        self.a
+            .emit(A64Inst::ldst(LdStOp::Strb, t3, dst, AddrMode::Scaled(0)));
         self.a.emit(A64Inst::ldst(
             LdStOp::Strb,
             t4,
-            d,
+            dst,
             AddrMode::Reg {
                 rm: X16,
                 extend: RegExtend::Lsl,
@@ -1774,7 +1858,7 @@ impl Emitter<'_> {
         self.a.emit(A64Inst::ldst(
             LdStOp::Strb,
             t5,
-            d,
+            dst,
             AddrMode::Reg {
                 rm: X17,
                 extend: RegExtend::Lsl,
@@ -1783,7 +1867,7 @@ impl Emitter<'_> {
         ));
         self.a.b(done);
 
-        // len > 16: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
+        // len > 32: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
         self.a.bind(slow);
         self.a.bl_sym(sym, 0);
 
@@ -1813,37 +1897,277 @@ impl Emitter<'_> {
         }
     }
 
-    /// Emits an `O(log N)` binary search tree for sorted unsigned `<= 64`-bit switch cases.
-    fn emit_switch_bst(&mut self, lo: Gpr, size: Size, cases: &[(u128, MBlock)], default_lbl: Label) {
-        if cases.len() <= 3 {
-            for &(k, t) in cases {
-                let k = k as u64;
-                if k < 4096 {
-                    self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
-                } else {
-                    self.imm(X17, k);
-                    self.a.emit(A64Inst::cmp(size, lo, X17));
-                }
-                self.a.b_cond(Cond::Eq, self.labels[t as usize]);
+    fn emit_cmp_u64(&mut self, size: Size, rn: Gpr, k: u64, scratch: Gpr) {
+        debug_assert_ne!(rn, scratch);
+        if k < 4096 {
+            self.a.emit(A64Inst::cmp_imm(size, rn, k as u16));
+        } else if k & 0xfff == 0 && (k >> 12) < 4096 {
+            self.a.emit(A64Inst::AddSubImm {
+                op: AddSubOp::Subs,
+                size,
+                rd: Gpr::ZR,
+                rn,
+                imm12: (k >> 12) as u16,
+                lsl12: true,
+            });
+        } else {
+            self.imm(scratch, k);
+            self.a.emit(A64Inst::cmp(size, rn, scratch));
+        }
+    }
+
+    fn emit_sub_u64(&mut self, size: Size, dst: Gpr, src: Gpr, k: u64) {
+        debug_assert_ne!(dst, src);
+        if k < 4096 {
+            self.a
+                .emit(A64Inst::add_imm(AddSubOp::Sub, size, dst, src, k as u16));
+        } else if k & 0xfff == 0 && (k >> 12) < 4096 {
+            self.a.emit(A64Inst::AddSubImm {
+                op: AddSubOp::Sub,
+                size,
+                rd: dst,
+                rn: src,
+                imm12: (k >> 12) as u16,
+                lsl12: true,
+            });
+        } else {
+            self.imm(dst, k);
+            self.a.emit(A64Inst::add_reg(AddSubOp::Sub, size, dst, src, dst));
+        }
+    }
+
+    fn emit_switch_range(&mut self, size: Size, lo: Gpr, r: SwitchRange) {
+        let tgt = self.labels[r.target as usize];
+        if r.lo == r.hi {
+            self.emit_cmp_u64(size, lo, r.lo, X17);
+            self.a.b_cond(Cond::Eq, tgt);
+        } else if r.lo == 0 {
+            self.emit_cmp_u64(size, lo, r.hi, X17);
+            self.a.b_cond(Cond::Ls, tgt);
+        } else {
+            let span = r.hi - r.lo;
+            self.emit_sub_u64(size, X17, lo, r.lo);
+            self.emit_cmp_u64(size, X17, span, X16);
+            self.a.b_cond(Cond::Ls, tgt);
+        }
+    }
+
+    fn emit_switch_linear(
+        &mut self,
+        b: usize,
+        size: Size,
+        lo: Gpr,
+        ranges: &[SwitchRange],
+        default: MBlock,
+        is_tail: bool,
+    ) {
+        if ranges.is_empty() {
+            if is_tail {
+                self.jump(b, default);
+            } else {
+                self.a.b(self.labels[default as usize]);
             }
-            self.a.b(default_lbl);
             return;
         }
-        let mid = cases.len() / 2;
-        let (mid_k, mid_t) = cases[mid];
-        let right_lbl = self.a.new_label();
-        let k = mid_k as u64;
-        if k < 4096 {
-            self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
-        } else {
-            self.imm(X17, k);
-            self.a.emit(A64Inst::cmp(size, lo, X17));
+        for &r in &ranges[..ranges.len() - 1] {
+            self.emit_switch_range(size, lo, r);
         }
-        self.a.b_cond(Cond::Eq, self.labels[mid_t as usize]);
-        self.a.b_cond(Cond::Hi, right_lbl);
-        self.emit_switch_bst(lo, size, &cases[..mid], default_lbl);
-        self.a.bind(right_lbl);
-        self.emit_switch_bst(lo, size, &cases[mid + 1..], default_lbl);
+        let last = *ranges.last().unwrap();
+        if is_tail && self.next_is(b, last.target) && !self.next_is(b, default) {
+            let def_lbl = self.labels[default as usize];
+            if last.lo == last.hi {
+                self.emit_cmp_u64(size, lo, last.lo, X17);
+                self.a.b_cond(Cond::Ne, def_lbl);
+            } else if last.lo == 0 {
+                self.emit_cmp_u64(size, lo, last.hi, X17);
+                self.a.b_cond(Cond::Hi, def_lbl);
+            } else {
+                let span = last.hi - last.lo;
+                self.emit_sub_u64(size, X17, lo, last.lo);
+                self.emit_cmp_u64(size, X17, span, X16);
+                self.a.b_cond(Cond::Hi, def_lbl);
+            }
+        } else {
+            self.emit_switch_range(size, lo, last);
+            if is_tail {
+                self.jump(b, default);
+            } else {
+                self.a.b(self.labels[default as usize]);
+            }
+        }
+    }
+
+    fn emit_switch_bsearch(
+        &mut self,
+        b: usize,
+        size: Size,
+        lo: Gpr,
+        ranges: &[SwitchRange],
+        default: MBlock,
+        is_tail: bool,
+    ) {
+        if ranges.len() <= 3 {
+            self.emit_switch_linear(b, size, lo, ranges, default, is_tail);
+            return;
+        }
+        let mid = ranges.len() / 2;
+        let pivot = ranges[mid];
+        let left = &ranges[..mid];
+        let right = &ranges[mid + 1..];
+        let left_lbl = self.a.new_label();
+
+        self.emit_cmp_u64(size, lo, pivot.lo, X17);
+        self.a.b_cond(Cond::Lo, left_lbl);
+        if pivot.lo == pivot.hi {
+            self.a.b_cond(Cond::Eq, self.labels[pivot.target as usize]);
+        } else {
+            self.emit_cmp_u64(size, lo, pivot.hi, X17);
+            self.a.b_cond(Cond::Ls, self.labels[pivot.target as usize]);
+        }
+        self.emit_switch_bsearch(b, size, lo, right, default, false);
+        self.a.bind(left_lbl);
+        self.emit_switch_bsearch(b, size, lo, left, default, is_tail);
+    }
+
+    fn emit_switch_chain_u64(
+        &mut self,
+        b: usize,
+        size: Size,
+        lo: Gpr,
+        cases: &[(u128, MBlock)],
+        default: MBlock,
+    ) {
+        let def_resolved = self.resolved_target[default as usize];
+        let mut sorted: Vec<(u64, usize, MBlock)> = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, &(k, t))| (k as u64, idx, t))
+            .collect();
+        sorted.sort_unstable_by_key(|&(k, idx, _)| (k, idx));
+        sorted.dedup_by_key(|e| e.0);
+        sorted.retain(|&(_, _, t)| self.resolved_target[t as usize] != def_resolved);
+        if sorted.is_empty() {
+            self.jump(b, default);
+            return;
+        }
+
+        // Collapse contiguous keys sharing the same target into unsigned ranges.
+        let mut ranges: Vec<SwitchRange> = Vec::with_capacity(sorted.len());
+        for &(k, _, t) in &sorted {
+            let tr = self.resolved_target[t as usize];
+            if let Some(last) = ranges.last_mut()
+                && self.resolved_target[last.target as usize] == tr
+                && last.hi.checked_add(1) == Some(k)
+            {
+                last.hi = k;
+            } else {
+                ranges.push(SwitchRange { lo: k, hi: k, target: t });
+            }
+        }
+
+        // Extract single-target 64-bit bitmask clusters (`>= 3` ranges sharing one target
+        // within a 64-value span `max - min <= 63`).
+        loop {
+            let mut by_target: Vec<(usize, usize)> = ranges
+                .iter()
+                .enumerate()
+                .map(|(ri, r)| (self.resolved_target[r.target as usize], ri))
+                .collect();
+            by_target.sort_unstable();
+
+            let mut best: Option<(usize, u64, Vec<usize>)> = None;
+            for group in by_target.chunk_by(|a, b| a.0 == b.0) {
+                if group.len() < 3 {
+                    continue;
+                }
+                let mut lo_pos = 0usize;
+                for (hi_pos, &(_, right_idx)) in group.iter().enumerate() {
+                    let hi_bound = ranges[right_idx].hi;
+                    while hi_bound - ranges[group[lo_pos].1].lo > 63 {
+                        lo_pos += 1;
+                    }
+                    let span_cnt = hi_pos + 1 - lo_pos;
+                    if span_cnt < 3 {
+                        continue;
+                    }
+                    let key_total: u64 = group[lo_pos..=hi_pos]
+                        .iter()
+                        .map(|&(_, ri)| ranges[ri].hi - ranges[ri].lo + 1)
+                        .sum();
+                    if best
+                        .as_ref()
+                        .is_none_or(|&(bc, bk, _)| (span_cnt, key_total) > (bc, bk))
+                    {
+                        let chosen_idxs = group[lo_pos..=hi_pos].iter().map(|&(_, ri)| ri).collect();
+                        best = Some((span_cnt, key_total, chosen_idxs));
+                    }
+                }
+            }
+
+            let Some((_, _, chosen)) = best else {
+                break;
+            };
+            let min = ranges[chosen[0]].lo;
+            let max = ranges[*chosen.last().unwrap()].hi;
+            let span = max - min;
+            let target = ranges[chosen[0]].target;
+            let mut mask = 0u64;
+            for &ri in &chosen {
+                let r = ranges[ri];
+                let shift = (r.lo - min) as u32;
+                let width = (r.hi - r.lo + 1) as u32;
+                let bits = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                mask |= bits << shift;
+            }
+            let is_last = chosen.len() == ranges.len();
+
+            let diff = if min == 0 {
+                lo
+            } else {
+                self.emit_sub_u64(size, X17, lo, min);
+                X17
+            };
+            self.a.emit(A64Inst::cmp_imm(size, diff, span as u16));
+            if is_last {
+                let def_lbl = self.labels[default as usize];
+                let tgt_lbl = self.labels[target as usize];
+                self.a.b_cond(Cond::Hi, def_lbl);
+                self.imm(X16, mask);
+                self.a
+                    .emit(A64Inst::shift_reg(Shift::Lsr, Size::X, X16, X16, diff));
+                if self.next_is(b, target) && !self.next_is(b, default) {
+                    self.a.tbz(X16, 0, def_lbl);
+                } else {
+                    self.a.tbnz(X16, 0, tgt_lbl);
+                    self.jump(b, default);
+                }
+                return;
+            }
+            let skip_lbl = self.a.new_label();
+            let tgt_lbl = self.labels[target as usize];
+            self.a.b_cond(Cond::Hi, skip_lbl);
+            self.imm(X16, mask);
+            self.a
+                .emit(A64Inst::shift_reg(Shift::Lsr, Size::X, X16, X16, diff));
+            self.a.tbnz(X16, 0, tgt_lbl);
+            self.a.bind(skip_lbl);
+            let mut remove = vec![false; ranges.len()];
+            for ri in chosen {
+                remove[ri] = true;
+            }
+            let mut idx = 0usize;
+            ranges.retain(|_| {
+                let keep = !remove[idx];
+                idx += 1;
+                keep
+            });
+        }
+
+        if ranges.len() >= 6 {
+            self.emit_switch_bsearch(b, size, lo, &ranges, default, true);
+        } else {
+            self.emit_switch_linear(b, size, lo, &ranges, default, true);
+        }
     }
 
     /// Small in-range offset addressing (no scratch register).

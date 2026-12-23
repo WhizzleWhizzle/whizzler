@@ -43,7 +43,7 @@ libmimalloc-sys = { version = "0.1.49", features = ["override", "extended"] }
 rpath = true
 
 [profile.release]
-codegen-units = 16
+codegen-units = 1
 incremental = false
 lto = "thin"
 rpath = true

@@ -78,6 +78,13 @@ impl FunctionPass for PrefixScanPass {
         {
             return Ok(PreservedAnalyses::ALL);
         }
+        let has_select = (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi))
+                .any(|iid| func.insts[iid.index()].op == Opcode::Select)
+        });
+        if !has_select {
+            return Ok(PreservedAnalyses::ALL);
+        }
         if analyses.loop_forest(func).loops.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }

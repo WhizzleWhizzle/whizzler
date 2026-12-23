@@ -8,7 +8,7 @@ use wz_ir::{
     RegionId, RegionKind, ValueFlags, ValueId,
 };
 
-use crate::analysis::{CfgInfo, DomTree, EffectKind, classify_inst_effect};
+use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
     insert_const_int_before, remove_phi_incoming, rename_phi_pred, sign_extend_bits,
@@ -37,32 +37,41 @@ impl FunctionPass for CfgSimplifyPass {
         }
 
         let mut any_changed = false;
+        let mut cfg_shape_changed = false;
         let mut last_round_changed = false;
         let mut cfg_dirty = false;
         let mut pruned_any = false;
+        // Retain CfgInfo and DomTree across rounds whenever only CFG-preserving sub-passes
+        // (`simplify_trivial_phis`, `fold_dominated_ult_bounds_checks`) mutate `func`.
+        let mut shared_cfg: Option<CfgInfo> = None;
+        let mut shared_dom: Option<DomTree> = None;
 
-        for _ in 0..16 {
+        for round in 0..16 {
             let mut round_changed = false;
 
-            if lower_switches_to_bit_tests(func) {
+            if lower_switches_to_bit_tests(func, true) {
                 round_changed = true;
             }
 
             if fold_trivial_terminators(func) {
+                shared_cfg = None;
+                shared_dom = None;
                 cfg_dirty = true;
+                cfg_shape_changed = true;
                 round_changed = true;
             }
 
-            if func.blocks.len() > 1 && prune_unreachable_blocks_no_eh_scrub(func) {
+            if (round == 0 || cfg_dirty)
+                && func.blocks.len() > 1
+                && prune_unreachable_blocks_no_eh_scrub(func)
+            {
+                shared_cfg = None;
+                shared_dom = None;
                 cfg_dirty = false;
+                cfg_shape_changed = true;
                 pruned_any = true;
                 round_changed = true;
             }
-
-            // Share CfgInfo and lazily computed DomTree across all CFG sub-passes within
-            // this round, invalidating only when a sub-pass actually mutates `func`.
-            let mut shared_cfg: Option<CfgInfo> = None;
-            let mut shared_dom: Option<DomTree> = None;
 
             if func.blocks.len() > 1 {
                 if simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom) {
@@ -73,6 +82,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
             }
@@ -81,6 +91,7 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_cfg = None;
                 shared_dom = None;
                 cfg_dirty = true;
+                cfg_shape_changed = true;
                 round_changed = true;
             }
 
@@ -89,6 +100,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -96,6 +108,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -105,6 +118,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -114,6 +128,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -135,25 +150,31 @@ impl FunctionPass for CfgSimplifyPass {
         // Final cleanup pass only when the loop hit its round cap after a mutation that
         // could have left newly orphaned blocks.
         if last_round_changed
+            && cfg_dirty
             && func.blocks.len() > 1
             && prune_unreachable_blocks_no_eh_scrub(func)
         {
             cfg_dirty = false;
+            cfg_shape_changed = true;
             pruned_any = true;
             any_changed = true;
         }
         if pruned_any && func.meta.personality.is_some() {
             clear_stale_personality_if_eh_free(func);
         }
-        scrub_stale_branch_weights(func);
+        if cfg_shape_changed && !func.branch_weights.is_empty() {
+            scrub_stale_branch_weights(func);
+        }
 
         if cfg_dirty {
             func.recompute_cfg();
         }
-        if any_changed {
-            Ok(PreservedAnalyses::NONE)
-        } else {
+        if !any_changed {
             Ok(PreservedAnalyses::ALL)
+        } else if !cfg_shape_changed {
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
+        } else {
+            Ok(PreservedAnalyses::NONE)
         }
     }
 }
@@ -333,11 +354,46 @@ fn fold_trivial_terminators(func: &mut Function) -> bool {
     changed
 }
 
+/// Late pass that lowers any remaining unvectorized 2-outcome `Switch` terminators
+/// (including `i8` switches inside loops that `ByteReductionsPass` / `ScanUnrollPass`
+/// did not vectorize) into a poison-free 64-bit bitmask test + `Branch`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SwitchBitTestPass;
+
+impl FunctionPass for SwitchBitTestPass {
+    fn name(&self) -> &'static str {
+        "switch-bit-test"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        _module: Option<&Module>,
+        cfg_opt: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if !cfg_opt.level.is_optimized() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        if lower_switches_to_bit_tests(func, false) {
+            Ok(PreservedAnalyses::CFG_ONLY)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
 /// Lowers 2-outcome `Switch` terminators with `>= 3` cases spanning `<= 64` values
 /// (e.g., byte character classes for JSON whitespace/escape/delimiters or regex tables)
 /// into a single poison-free 64-bit bitmask test + `Branch`.
-fn lower_switches_to_bit_tests(func: &mut Function) -> bool {
+///
+/// When `skip_loop_byte_switches` is true (during early `CfgSimplifyPass`), `i8`
+/// switches inside natural loops are preserved in canonical `Switch` form so
+/// `ByteReductionsPass` and `ScanUnrollPass` can vectorize them to NEON/SSE/AVX2;
+/// `SwitchBitTestPass` lowers any remaining unvectorized loop byte switches afterward.
+fn lower_switches_to_bit_tests(func: &mut Function, skip_loop_byte_switches: bool) -> bool {
     let mut changed = false;
+    let mut loop_blocks: Option<FxHashSet<BlockId>> = None;
     let num_blocks = func.blocks.len();
 
     for bi in 0..num_blocks {
@@ -364,6 +420,21 @@ fn lower_switches_to_bit_tests(func: &mut Function) -> bool {
         };
         if !(8..=64).contains(&bits) {
             continue;
+        }
+        if skip_loop_byte_switches && bits == 8 {
+            let in_loop = loop_blocks.get_or_insert_with(|| {
+                let cfg = CfgInfo::compute(func);
+                let dom = DomTree::compute(func, &cfg);
+                let loops = LoopForest::compute(func, &cfg, &dom);
+                let mut set = FxHashSet::default();
+                for lp in &loops.loops {
+                    set.extend(lp.blocks.iter().copied());
+                }
+                set
+            });
+            if in_loop.contains(&bb) {
+                continue;
+            }
         }
         let Some(sw) = func.aux_switches.get(inst.aux as usize) else {
             continue;
@@ -926,16 +997,28 @@ fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
             func.inst_links[cur.index()].block = new_bb;
             let inst = func.insts[cur.index()];
             if inst.op == Opcode::Phi {
-                new_words.clear();
-                func.for_each_phi_incoming(&inst, |pred, val| {
-                    if pred.is_valid() && pred.index() < old_n && keep[pred.index()] {
-                        new_words.push(remap[pred.index()].raw());
-                        new_words.push(val.raw());
+                let mut changed_phi = false;
+                func.for_each_phi_incoming(&inst, |pred, _| {
+                    if !pred.is_valid()
+                        || pred.index() >= old_n
+                        || !keep[pred.index()]
+                        || remap[pred.index()] != pred
+                    {
+                        changed_phi = true;
                     }
                 });
-                let (ops_start, ops_len) = func.push_operands(&new_words);
-                func.insts[cur.index()].ops_start = ops_start;
-                func.insts[cur.index()].ops_len = ops_len;
+                if changed_phi {
+                    new_words.clear();
+                    func.for_each_phi_incoming(&inst, |pred, val| {
+                        if pred.is_valid() && pred.index() < old_n && keep[pred.index()] {
+                            new_words.push(remap[pred.index()].raw());
+                            new_words.push(val.raw());
+                        }
+                    });
+                    let (ops_start, ops_len) = func.push_operands(&new_words);
+                    func.insts[cur.index()].ops_start = ops_start;
+                    func.insts[cur.index()].ops_len = ops_len;
+                }
             }
             cur = next;
         }
@@ -1986,7 +2069,8 @@ fn thread_correlated_branches(
 
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
 
-    // Only scan for external uses targeting candidate merge blocks.
+    // Lazily scan for external uses targeting candidate merge blocks ONLY once a
+    // `(m, pred, target)` threadable edge actually matches `determine_threaded_target`.
     let mut is_cand = vec![false; num_blocks];
     let mut any_reach = false;
     for &m in &candidate_merges {
@@ -1999,37 +2083,18 @@ fn thread_correlated_branches(
         return false;
     }
 
-    let mut defines_external_value = vec![false; num_blocks];
-    for bi in 0..num_blocks {
-        let use_bb = BlockId::from_usize(bi);
-        let mut iid = func.blocks[bi].first_inst;
-        while iid.is_valid() {
-            let next = func.inst_links[iid.index()].next;
-            let inst = func.insts[iid.index()];
-            for_each_inst_value_use(func, &inst, |v| {
-                if let Some(meta) = func.value_meta(v)
-                    && !meta.flags.contains(ValueFlags::IS_PARAM)
-                {
-                    let def_iid = InstId::new(meta.def);
-                    if def_iid.index() < func.inst_links.len() {
-                        let def_bb = func.inst_links[def_iid.index()].block;
-                        if def_bb.is_valid()
-                            && def_bb != use_bb
-                            && def_bb.index() < num_blocks
-                            && is_cand[def_bb.index()]
-                        {
-                            defines_external_value[def_bb.index()] = true;
-                        }
-                    }
-                }
-            });
-            iid = next;
-        }
-    }
+    let mut defines_external_value: Option<Vec<bool>> = None;
+    let mut touched_blocks: Vec<bool> = vec![false; num_blocks];
+    let mut threaded_any = false;
 
     for &m in &candidate_merges {
         let mi = m.index();
-        if !is_cand[mi] || defines_external_value[mi] {
+        if !is_cand[mi] || touched_blocks[mi] {
+            continue;
+        }
+        if let Some(ext) = defines_external_value.as_ref()
+            && ext[mi]
+        {
             continue;
         }
         let m_last = func.blocks[mi].last_inst;
@@ -2040,7 +2105,7 @@ fn thread_correlated_branches(
         let f_bb = BlockId::new(m_ops[2]);
 
         for &pred in cfg.preds(m) {
-            if pred == m || !cfg.is_reachable(pred) {
+            if pred == m || !cfg.is_reachable(pred) || touched_blocks[pred.index()] {
                 continue;
             }
             let p_last = func.blocks[pred.index()].last_inst;
@@ -2076,8 +2141,45 @@ fn thread_correlated_branches(
             let Some(target) = target else {
                 continue;
             };
-            if target == BlockId::new(0) || block_has_eh_pad(func, target) {
+            if target == BlockId::new(0)
+                || touched_blocks[target.index()]
+                || block_has_eh_pad(func, target)
+            {
                 continue;
+            }
+
+            let ext = defines_external_value.get_or_insert_with(|| {
+                let mut ext = vec![false; num_blocks];
+                for bi in 0..num_blocks {
+                    let use_bb = BlockId::from_usize(bi);
+                    let mut iid = func.blocks[bi].first_inst;
+                    while iid.is_valid() {
+                        let next = func.inst_links[iid.index()].next;
+                        let inst = func.insts[iid.index()];
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if let Some(meta) = func.value_meta(v)
+                                && !meta.flags.contains(ValueFlags::IS_PARAM)
+                            {
+                                let def_iid = InstId::new(meta.def);
+                                if def_iid.index() < func.inst_links.len() {
+                                    let def_bb = func.inst_links[def_iid.index()].block;
+                                    if def_bb.is_valid()
+                                        && def_bb != use_bb
+                                        && def_bb.index() < num_blocks
+                                        && is_cand[def_bb.index()]
+                                    {
+                                        ext[def_bb.index()] = true;
+                                    }
+                                }
+                            }
+                        });
+                        iid = next;
+                    }
+                }
+                ext
+            });
+            if ext[mi] {
+                break;
             }
 
             // Verify all Phis in `target` can safely receive an incoming edge from `pred`.
@@ -2138,11 +2240,15 @@ fn thread_correlated_branches(
                 func.insts[t_phi_id.index()].ops_len = ops_len;
             }
 
-            return true;
+            touched_blocks[mi] = true;
+            touched_blocks[pred.index()] = true;
+            touched_blocks[target.index()] = true;
+            threaded_any = true;
+            break;
         }
     }
 
-    false
+    threaded_any
 }
 
 /// Threads a correlated `Option<&T>` null-check diamond (`src -> {p_null, p_nonnull} -> m -> {exit_null, exit_nonnull}`),
@@ -2812,7 +2918,6 @@ fn thread_null_check_diamond(
     if candidate_merges.is_empty() {
         return false;
     }
-
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
 
     for &m in &candidate_merges {

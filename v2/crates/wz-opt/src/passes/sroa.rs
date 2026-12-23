@@ -16,7 +16,7 @@ use wz_ir::{
     TypeId, ValueFlags, ValueId,
 };
 
-use crate::analysis::{EscapeKind, compute_escape_map};
+use crate::analysis::{EscapeKind, compute_escape_map_with_live};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, first_non_phi_inst,
     for_each_inst_value_use, insert_const_int_before, sign_extend_bits,
@@ -46,47 +46,69 @@ impl FunctionPass for SroaMem2RegPass {
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut changed = false;
 
-        let mut escapes = compute_escape_map(func, None);
-        if !escapes.contains(&EscapeKind::NoEscape) {
+        let (mut escapes, mut live_insts, saw_addr) = compute_escape_map_with_live(func, None);
+        if !saw_addr || !escapes.contains(&EscapeKind::NoEscape) {
             return Ok(PreservedAnalyses::ALL);
         }
-        let mut live_insts = collect_live_insts(func);
         let mut traced = trace_slot_pointers(func, &live_insts, &escapes);
+        if traced.0.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
+        }
 
         let has_memcpy = live_insts
             .iter()
             .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
         if has_memcpy
-            && scalarize_noescape_slot_memcpys(func, ptr_bytes, analyses, &live_insts, &traced.0, &traced.1)
+            && scalarize_noescape_slot_memcpys(
+                func,
+                ptr_bytes,
+                cfg.allow_uninit_memcpy_scalarize,
+                analyses,
+                &live_insts,
+                &traced.0,
+                &traced.1,
+            )
         {
             changed = true;
-            escapes = compute_escape_map(func, None);
-            if !escapes.contains(&EscapeKind::NoEscape) {
+            let (e2, l2, sa2) = compute_escape_map_with_live(func, None);
+            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
                     .union(PreservedAnalyses::EFFECTS));
             }
-            live_insts = collect_live_insts(func);
+            escapes = e2;
+            live_insts = l2;
             traced = trace_slot_pointers(func, &live_insts, &escapes);
+            if traced.0.is_empty() {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
+            }
         }
 
         let has_small_noescape = func
             .slots
             .iter()
             .enumerate()
-            .any(|(i, s)| s.size > 0 && s.size <= 16 && escapes[i] == EscapeKind::NoEscape);
+            .any(|(i, s)| s.size > 0 && s.size <= 16 && !traced.1[i]);
         if has_small_noescape
             && fold_const_init_slot_loads(func, ptr_bytes, &live_insts, &traced.0, &traced.1)
         {
             changed = true;
-            escapes = compute_escape_map(func, None);
-            if !escapes.contains(&EscapeKind::NoEscape) {
+            let (e2, l2, sa2) = compute_escape_map_with_live(func, None);
+            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
                     .union(PreservedAnalyses::EFFECTS));
             }
-            live_insts = collect_live_insts(func);
+            escapes = e2;
+            live_insts = l2;
             traced = trace_slot_pointers(func, &live_insts, &escapes);
+            if traced.0.is_empty() {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
+            }
         }
 
         let is_little_endian = matches!(
@@ -254,6 +276,7 @@ const MAX_SCALARIZE_MEMCPY_BYTES: u32 = 64;
 fn scalarize_noescape_slot_memcpys(
     func: &mut Function,
     ptr_bytes: u32,
+    allow_uninit_memcpy_scalarize: bool,
     analyses: &mut FunctionAnalysisCache,
     live_insts: &[InstId],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
@@ -409,9 +432,39 @@ fn scalarize_noescape_slot_memcpys(
         }
     }
 
-    let rpo = analyses.cfg(func).rpo().to_vec();
-    let cfg_info = analyses.cfg(func).clone();
-    let dom = analyses.dom_tree(func).clone();
+    // Fast pre-check: avoid computing CfgInfo and DomTree unless at least one
+    // Memcpy touches a non-disqualified in-bounds NoEscape slot.
+    let has_eligible_memcpy = live_insts.iter().any(|&iid| {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Memcpy || inst.flags.contains(InstFlags::VOLATILE) {
+            return false;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        if ops.len() < 4 {
+            return false;
+        }
+        let Some((len_bits, _)) = const_int_of(func, ValueId::new(ops[2])) else {
+            return false;
+        };
+        let Ok(len) = u32::try_from(len_bits) else {
+            return false;
+        };
+        if len > MAX_SCALARIZE_MEMCPY_BYTES {
+            return false;
+        }
+        let dst_ok = ptr_map
+            .get(&ValueId::new(ops[0]))
+            .is_some_and(|di| !sroa_dq[di.slot.index()]);
+        let src_ok = ptr_map
+            .get(&ValueId::new(ops[1]))
+            .is_some_and(|si| !sroa_dq[si.slot.index()]);
+        dst_ok || src_ok
+    });
+    if !has_eligible_memcpy {
+        return false;
+    }
+
+    let (cfg_info, dom) = analyses.cfg_and_dom(func);
 
     // Compute per-slot union of all bytes ever written in the function (for slots <= 64B)
     // and track whether any slot has a `LifetimeStart`/`LifetimeEnd` outside `bb0`.
@@ -479,7 +532,7 @@ fn scalarize_noescape_slot_memcpys(
     }
 
     let mut dead_memcpys: Vec<InstId> = Vec::new();
-    for bb in rpo {
+    for &bb in cfg_info.rpo() {
         let bb_insts: Vec<InstId> = func.block_insts(bb).collect();
         for iid in bb_insts {
             if func.inst_links[iid.index()].block.is_invalid() {
@@ -554,7 +607,7 @@ fn scalarize_noescape_slot_memcpys(
                 let must_mask = if slot_has_non_entry_lifetime[si.slot.index()] {
                     slot_bytes_cfg_init_mask(
                         func,
-                        &cfg_info,
+                        cfg_info,
                         ptr_map,
                         si.slot,
                         si.offset as u32,
@@ -565,7 +618,7 @@ fn scalarize_noescape_slot_memcpys(
                 } else {
                     let dom_m = slot_bytes_dom_init_mask(
                         func,
-                        &dom,
+                        dom,
                         ptr_map,
                         si.slot,
                         si.offset as u32,
@@ -576,7 +629,7 @@ fn scalarize_noescape_slot_memcpys(
                     if (ever_in_range & !dom_m) != 0 {
                         slot_bytes_cfg_init_mask(
                             func,
-                            &cfg_info,
+                            cfg_info,
                             ptr_map,
                             si.slot,
                             si.offset as u32,
@@ -589,9 +642,16 @@ fn scalarize_noescape_slot_memcpys(
                     }
                 };
                 if (ever_in_range & !must_mask) != 0 {
-                    continue;
+                    if allow_uninit_memcpy_scalarize {
+                        // Native machine targets copy in-bounds stack bytes identically with
+                        // scalar loads/stores; keep skipping bytes never written anywhere.
+                        must_mask | ever_in_range
+                    } else {
+                        continue;
+                    }
+                } else {
+                    must_mask
                 }
-                must_mask
             } else {
                 full_mask
             };
@@ -697,6 +757,7 @@ fn mark_byte_range(mask: &mut u64, base_off: u32, len: u32, off: i128, sz: u32) 
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn apply_init_inst(
     func: &Function,
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
@@ -2326,19 +2387,29 @@ fn run_mem2reg(
     }
 
     let has_any_promotable = (0..num_slots).any(|s_idx| {
-        !disqualified[s_idx]
-            && slot_ty[s_idx].is_some()
-            && (!slot_loads[s_idx].is_empty()
-                || !slot_stores[s_idx].is_empty()
-                || !slot_zero_memsets[s_idx].is_empty())
+        if disqualified[s_idx] {
+            return false;
+        }
+        let Some(ty) = slot_ty[s_idx] else {
+            return false;
+        };
+        if !slot_zero_memsets[s_idx].is_empty() {
+            let Some(ty_sz) = ty.byte_size(ptr_bytes) else {
+                return false;
+            };
+            if slot_zero_memsets[s_idx].iter().any(|&(_, len)| len < ty_sz) {
+                return false;
+            }
+        }
+        !slot_loads[s_idx].is_empty()
+            || !slot_stores[s_idx].is_empty()
+            || !slot_zero_memsets[s_idx].is_empty()
     });
     if !has_any_promotable {
         return false;
     }
 
-    let cfg = analyses.cfg(func).clone();
-    let dom = analyses.dom_tree(func);
-    let df = dom.dom_frontiers(&cfg);
+    let (cfg, dom) = analyses.cfg_and_dom(func);
 
     let num_blocks = func.blocks.len();
     // Gather all promotable slots.
@@ -2440,6 +2511,15 @@ fn run_mem2reg(
     }
 
     let num_promo = promoted.len();
+    let needs_phis = num_blocks > 1
+        && promoted
+            .iter()
+            .any(|ps| ps.has_loads && !ps.def_blocks.is_empty());
+    let df = if needs_phis {
+        Some(dom.dom_frontiers(cfg))
+    } else {
+        None
+    };
 
     // Step 1: Insert minimal Phi nodes at iterated dominance frontiers using hoisted stamp arrays.
     let mut new_phis_in_block: Vec<Vec<(InstId, usize)>> = vec![Vec::new(); num_blocks];
@@ -2450,51 +2530,53 @@ fn run_mem2reg(
     let mut in_wl_stamp = vec![0u32; num_blocks];
     let mut worklist: Vec<BlockId> = Vec::new();
 
-    for (p_idx, ps) in promoted.iter().enumerate() {
-        if !ps.has_loads {
-            continue;
-        }
-        let stamp = (p_idx + 1) as u32;
-        worklist.clear();
-
-        for &b in &ps.def_blocks {
-            if in_wl_stamp[b.index()] != stamp {
-                in_wl_stamp[b.index()] = stamp;
-                worklist.push(b);
+    if let Some(df) = df.as_ref() {
+        for (p_idx, ps) in promoted.iter().enumerate() {
+            if !ps.has_loads {
+                continue;
             }
-        }
+            let stamp = (p_idx + 1) as u32;
+            worklist.clear();
 
-        while let Some(b) = worklist.pop() {
-            for &y in &df[b.index()] {
-                let yi = y.index();
-                if y == BlockId::new(0) || has_phi_stamp[yi] == stamp {
-                    continue;
+            for &b in &ps.def_blocks {
+                if in_wl_stamp[b.index()] != stamp {
+                    in_wl_stamp[b.index()] = stamp;
+                    worklist.push(b);
                 }
-                let first = func.blocks[yi].first_inst;
-                if first.is_invalid() {
-                    continue;
-                }
-                has_phi_stamp[yi] = stamp;
-                block_has_work[yi] = true;
-                let next_inst_id = func.insts.len() as u32;
-                let phi_val = func.alloc_value(next_inst_id, ps.ty, ValueFlags::NONE);
-                let phi_inst = Inst {
-                    op: Opcode::Phi,
-                    flags: InstFlags::NONE,
-                    result: phi_val,
-                    ops_start: 0,
-                    ops_len: 0,
-                    aux: 0,
-                };
-                let phi_id = func.insert_inst_before(first, phi_inst);
-                new_phis_in_block[yi].push((phi_id, p_idx));
-                phi_to_promo.insert(phi_id, p_idx);
-                phi_incomings.insert(phi_id, Vec::new());
-                all_new_phis.push((y, phi_id, p_idx));
+            }
 
-                if in_wl_stamp[yi] != stamp {
-                    in_wl_stamp[yi] = stamp;
-                    worklist.push(y);
+            while let Some(b) = worklist.pop() {
+                for &y in &df[b.index()] {
+                    let yi = y.index();
+                    if y == BlockId::new(0) || has_phi_stamp[yi] == stamp {
+                        continue;
+                    }
+                    let first = func.blocks[yi].first_inst;
+                    if first.is_invalid() {
+                        continue;
+                    }
+                    has_phi_stamp[yi] = stamp;
+                    block_has_work[yi] = true;
+                    let next_inst_id = func.insts.len() as u32;
+                    let phi_val = func.alloc_value(next_inst_id, ps.ty, ValueFlags::NONE);
+                    let phi_inst = Inst {
+                        op: Opcode::Phi,
+                        flags: InstFlags::NONE,
+                        result: phi_val,
+                        ops_start: 0,
+                        ops_len: 0,
+                        aux: 0,
+                    };
+                    let phi_id = func.insert_inst_before(first, phi_inst);
+                    new_phis_in_block[yi].push((phi_id, p_idx));
+                    phi_to_promo.insert(phi_id, p_idx);
+                    phi_incomings.insert(phi_id, Vec::new());
+                    all_new_phis.push((y, phi_id, p_idx));
+
+                    if in_wl_stamp[yi] != stamp {
+                        in_wl_stamp[yi] = stamp;
+                        worklist.push(y);
+                    }
                 }
             }
         }
