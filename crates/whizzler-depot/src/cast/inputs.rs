@@ -1,10 +1,11 @@
 //! Directory fingerprints (D3.6, shared by casts and yields), and the cast's unseen
 //! inputs and environment inputs (§11.8.6).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use wz_runtime::conductor::sha256::Sha256;
 
@@ -17,14 +18,21 @@ const DIRPRINT_TAG: &str = "whizzler-dirprint/k1";
 const SEEN_TREE_CAP: TreeCap = TreeCap { entries: 20_000, bytes: 1 << 30, files_only: false };
 const DEP_INFO_EXT: &str = "d";
 const PDB_EXT: &str = "pdb";
+const DSYM_EXT: &str = "dSYM";
 const INCREMENTAL_DIR: &str = "incremental";
+const FINGERPRINT_DIR: &str = ".fingerprint";
+const DELTA_DIR: &str = ".whizzler-delta";
+const SPLICE_DIR: &str = ".wz-splice";
+const BUILD_DIR: &str = "build";
+const OUT_DIR: &str = "out";
 const BUILD_OUTPUT_LEAF: &str = "output";
 const RUN_DIR: &str = "run";
 const RUN_STDOUT_LEAF: &str = "stdout";
-const ENV_DEP_PREFIX: &str = "# env-dep:";
-const RERUN_ENV_PREFIXES: [&str; 2] = ["cargo:rerun-if-env-changed=", "cargo::rerun-if-env-changed="];
+const ENV_DEP_BYTES: &[u8] = b"# env-dep:";
+const RERUN_ENV_NEEDLE: &[u8] = b"rerun-if-env-changed=";
 const UNWATCHED_ENV_PREFIXES: [&str; 2] = ["CARGO_", "__WHIZZLER_"];
 const DEP_INFO_LIMIT_BYTES: u64 = 64 << 20;
+const PARALLEL_SCAN_MIN: usize = 16;
 const DOT_GIT: &str = ".git";
 
 /// Why unseen inputs could not be gathered.
@@ -281,14 +289,17 @@ pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenSc
             }
             abs
         };
+        if inside_any(&abs, &[scope.yard, &yard_canonical]) || inside_any(&abs, &skip_roots) {
+            continue;
+        }
+        if matches_volatile_git(&abs, &volatile_git) {
+            continue;
+        }
         let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if inside_any(&abs, &[scope.yard, &yard_canonical]) || inside_any(&canonical, &[scope.yard, &yard_canonical]) {
+        if inside_any(&canonical, &[scope.yard, &yard_canonical]) || inside_any(&canonical, &skip_roots) {
             continue;
         }
-        if inside_any(&abs, &skip_roots) || inside_any(&canonical, &skip_roots) {
-            continue;
-        }
-        if matches_volatile_git(&abs, &volatile_git) || matches_volatile_git(&canonical, &volatile_git) {
+        if matches_volatile_git(&canonical, &volatile_git) {
             continue;
         }
         let rel = canonical
@@ -317,22 +328,97 @@ pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenSc
     Ok(seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect())
 }
 
+fn scan_env_file(
+    path: &Path,
+    is_dep_info: bool,
+    env_dep_finder: &memchr::memmem::Finder<'_>,
+    rerun_finder: &memchr::memmem::Finder<'_>,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let bytes = open_unfollowed(path)
+        .and_then(|mut f| read_capped(&mut f, DEP_INFO_LIMIT_BYTES))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_dep_info {
+        for pos in env_dep_finder.find_iter(&bytes) {
+            if pos > 0 && bytes[pos - 1] != b'\n' {
+                continue;
+            }
+            let after = &bytes[pos + ENV_DEP_BYTES.len()..];
+            let eol = memchr::memchr(b'\n', after).unwrap_or(after.len());
+            let line = after[..eol].strip_suffix(b"\r").unwrap_or(&after[..eol]);
+            let raw_name = match memchr::memchr(b'=', line) {
+                Some(eq) => &line[..eq],
+                None => line,
+            };
+            let decoded = String::from_utf8_lossy(raw_name);
+            let name = decoded.trim();
+            if !name.is_empty() && !UNWATCHED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                out.insert(name.to_string());
+            }
+        }
+    } else {
+        for pos in rerun_finder.find_iter(&bytes) {
+            let has_prefix = (pos >= 6
+                && &bytes[pos - 6..pos] == b"cargo:"
+                && (pos == 6 || bytes[pos - 7] == b'\n'))
+                || (pos >= 7
+                    && &bytes[pos - 7..pos] == b"cargo::"
+                    && (pos == 7 || bytes[pos - 8] == b'\n'));
+            if !has_prefix {
+                continue;
+            }
+            let after = &bytes[pos + RERUN_ENV_NEEDLE.len()..];
+            let eol = memchr::memchr(b'\n', after).unwrap_or(after.len());
+            let raw_name = after[..eol].strip_suffix(b"\r").unwrap_or(&after[..eol]);
+            let decoded = String::from_utf8_lossy(raw_name);
+            let name = decoded.trim();
+            if !name.is_empty() && !UNWATCHED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every environment variable a build read (§11.8.6): `# env-dep:` lines of dep-info
 /// files and `rerun-if-env-changed` lines of build-script outputs, below the profile
-/// directory except `incremental/`. `CARGO_*` and `__WHIZZLER_*` names are left out.
+/// directory except `incremental/`, `.fingerprint/`, `.whizzler-delta/`, `.wz-splice/`,
+/// `*.dSYM` bundles, and nested subdirectories under `build/.../out/`. `CARGO_*` and
+/// `__WHIZZLER_*` names are left out.
 pub(crate) fn gather_env_names(shelf: &Path) -> Result<BTreeSet<String>, String> {
-    let mut names = BTreeSet::new();
-    let mut stack = vec![(shelf.to_path_buf(), true)];
-    while let Some((dir, top)) = stack.pop() {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    // `(dir, top, build_depth, in_build_out)`
+    let mut stack = vec![(shelf.to_path_buf(), true, 0u8, false)];
+    while let Some((dir, top, build_depth, in_build_out)) = stack.pop() {
         let listing = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for entry in listing {
             let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
             let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
             let name = entry.file_name();
             if kind.is_dir() {
-                if !(top && name == INCREMENTAL_DIR) {
-                    stack.push((entry.path(), false));
+                if top
+                    && (name == INCREMENTAL_DIR
+                        || name == FINGERPRINT_DIR
+                        || name == DELTA_DIR
+                        || name == SPLICE_DIR)
+                {
+                    continue;
                 }
+                if Path::new(&name).extension().is_some_and(|e| e == DSYM_EXT) {
+                    continue;
+                }
+                if in_build_out {
+                    continue;
+                }
+                let next_build_depth = if top && name == BUILD_DIR {
+                    1
+                } else if build_depth > 0 {
+                    build_depth.saturating_add(1)
+                } else {
+                    0
+                };
+                let next_in_build_out = build_depth >= 2 && name == OUT_DIR;
+                stack.push((entry.path(), false, next_build_depth, next_in_build_out));
                 continue;
             }
             if !kind.is_file() {
@@ -345,24 +431,65 @@ pub(crate) fn gather_env_names(shelf: &Path) -> Result<BTreeSet<String>, String>
             if !is_dep_info && !is_output {
                 continue;
             }
-            let bytes = open_unfollowed(&path)
-                .and_then(|mut f| read_capped(&mut f, DEP_INFO_LIMIT_BYTES))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let text = String::from_utf8_lossy(&bytes);
-            for line in text.lines() {
-                let found = if is_dep_info {
-                    line.strip_prefix(ENV_DEP_PREFIX).map(|rest| rest.split('=').next().unwrap_or(rest))
-                } else {
-                    RERUN_ENV_PREFIXES.iter().find_map(|p| line.strip_prefix(p))
-                };
-                if let Some(name) = found.map(str::trim)
-                    && !name.is_empty()
-                    && !UNWATCHED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
-                {
-                    names.insert(name.to_string());
+            candidates.push((path, is_dep_info));
+        }
+    }
+    let env_dep_finder = memchr::memmem::Finder::new(ENV_DEP_BYTES);
+    let rerun_finder = memchr::memmem::Finder::new(RERUN_ENV_NEEDLE);
+    let mut names = BTreeSet::new();
+    if candidates.len() < PARALLEL_SCAN_MIN {
+        for (path, is_dep_info) in &candidates {
+            scan_env_file(path, *is_dep_info, &env_dep_finder, &rerun_finder, &mut names)?;
+        }
+        return Ok(names);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(candidates.len());
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let outcomes: Vec<Result<BTreeSet<String>, (usize, String)>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = BTreeSet::new();
+                while !aborted.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= candidates.len() {
+                        break;
+                    }
+                    let (path, is_dep_info) = &candidates[i];
+                    if let Err(err) = scan_env_file(path, *is_dep_info, &env_dep_finder, &rerun_finder, &mut local) {
+                        aborted.store(true, Ordering::Relaxed);
+                        return Err((i, err));
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        let mut all = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let outcome = handle
+                .join()
+                .map_err(|_| "env scan worker panicked".to_string())?;
+            all.push(outcome);
+        }
+        Ok::<_, String>(all)
+    })?;
+    let mut first_err: Option<(usize, String)> = None;
+    for outcome in outcomes {
+        match outcome {
+            Ok(local) => names.extend(local),
+            Err(err) => {
+                if first_err.as_ref().is_none_or(|(idx, _)| err.0 < *idx) {
+                    first_err = Some(err);
                 }
             }
         }
+    }
+    if let Some((_, err)) = first_err {
+        return Err(err);
     }
     Ok(names)
 }
@@ -409,6 +536,7 @@ pub(crate) fn fingerprint_tree(
     cap: TreeCap,
 ) -> Result<HexKey, PrintFault> {
     let mut entries: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
+    let mut files: Vec<(Vec<u8>, &'static str, PathBuf)> = Vec::new();
     let mut counted = 0u64;
     let mut bytes = 0u64;
     let mut stack: Vec<(std::path::PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
@@ -425,31 +553,85 @@ pub(crate) fn fingerprint_tree(
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
             let file_type = meta.file_type();
-            let (kind, value) = if file_type.is_symlink() {
+            if file_type.is_symlink() {
                 let target = std::fs::read_link(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
                 counted += 1;
-                ("l", target.to_string_lossy().into_owned())
+                if counted > cap.entries {
+                    return Err(PrintFault::OverCap);
+                }
+                entries.push((rel_bytes(&rel_dir, &name), "l", target.to_string_lossy().into_owned()));
             } else if file_type.is_dir() {
                 if !cap.files_only {
                     counted += 1;
+                    if counted > cap.entries {
+                        return Err(PrintFault::OverCap);
+                    }
                 }
                 stack.push((path, rel.clone()));
-                ("d", String::new())
+                entries.push((rel_bytes(&rel_dir, &name), "d", String::new()));
             } else if file_type.is_file() {
                 counted += 1;
+                if counted > cap.entries {
+                    return Err(PrintFault::OverCap);
+                }
                 bytes = bytes.saturating_add(meta.len());
                 if bytes > cap.bytes {
                     return Err(PrintFault::OverCap);
                 }
-                let (sha, _) = digest_file(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
-                (if has_exec_bit(&meta) { "x" } else { "f" }, sha.to_string())
+                let kind = if has_exec_bit(&meta) { "x" } else { "f" };
+                files.push((rel_bytes(&rel_dir, &name), kind, path));
             } else {
                 return Err(PrintFault::Unreadable(format!("{} is not a regular file", path.display())));
-            };
-            if counted > cap.entries {
-                return Err(PrintFault::OverCap);
             }
-            entries.push((rel_bytes(&rel_dir, &name), kind, value));
+        }
+    }
+    if files.len() < PARALLEL_SCAN_MIN {
+        for (rel, kind, path) in files {
+            let (sha, _) = digest_file(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+            entries.push((rel, kind, sha.to_string()));
+        }
+    } else {
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(files.len());
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let mut results: Vec<_> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    while !aborted.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= files.len() {
+                            break;
+                        }
+                        let (rel, kind, path) = &files[i];
+                        let res = digest_file(path)
+                            .map(|(sha, _)| (rel.clone(), *kind, sha.to_string()))
+                            .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())));
+                        if res.is_err() {
+                            aborted.store(true, Ordering::Relaxed);
+                        }
+                        local.push((i, res));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(files.len());
+            for handle in handles {
+                let local = handle
+                    .join()
+                    .map_err(|_| PrintFault::Unreadable("fingerprint_tree worker panicked".to_string()))?;
+                all.extend(local);
+            }
+            Ok::<_, PrintFault>(all)
+        })?;
+        results.sort_by_key(|(idx, _)| *idx);
+        for (_, res) in results {
+            entries.push(res?);
         }
     }
     entries.sort();
@@ -512,10 +694,58 @@ mod tests {
                 ("build/old-1/output", b"cargo:rerun-if-env-changed=OLD_VAR\n"),
                 ("build/new/0123/run/stdout", b"cargo::rerun-if-env-changed=NEW_VAR\n"),
                 ("build/new/0123/stdout", b"cargo::rerun-if-env-changed=NOT_A_SCRIPT\n"),
+                ("build/new/0123/out/app-0123.d", b"app: main.rs\n# env-dep:OUT_DEP=1\n"),
             ],
         );
-        let names = gather_env_names(&shelf).unwrap();
-        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["NEW_VAR", "OLD_VAR"]);
+        assert_eq!(
+            gather_env_names(&shelf).unwrap().into_iter().collect::<Vec<_>>(),
+            ["NEW_VAR", "OLD_VAR", "OUT_DEP"]
+        );
+        let _ = std::fs::remove_dir_all(&shelf);
+    }
+
+    #[test]
+    fn gather_env_names_prunes_metadata_dirs_and_nested_out_subdirs() {
+        let shelf = scratch_dir("envnames-pruned");
+        let keep = shelf.join("build/out/9999/run/stdout");
+        std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, b"cargo:rerun-if-env-changed=PKG_NAMED_OUT\n").unwrap();
+        for rel in [
+            "build/new/0123/out/nested/sub.d",
+            ".fingerprint/pkg/dep.d",
+            ".whizzler-delta/x.d",
+            ".wz-splice/x.d",
+            "deps/app.dSYM/Contents/x.d",
+        ] {
+            let p = shelf.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"# env-dep:IGNORED_VAR=1\n").unwrap();
+        }
+        assert_eq!(
+            gather_env_names(&shelf).unwrap().into_iter().collect::<Vec<_>>(),
+            ["PKG_NAMED_OUT"]
+        );
+        let _ = std::fs::remove_dir_all(&shelf);
+    }
+
+    #[test]
+    fn gather_env_names_and_dirprint_parallel_paths_match_deterministically() {
+        let shelf = scratch_dir("envnames-parallel");
+        let mut expected = Vec::new();
+        for i in 0..24 {
+            let var = format!("PAR_VAR_{i:02}");
+            let body = format!("out: src.rs\r\n# env-dep:{var}=val\r\n# env-dep:CARGO_SKIP=1\r\n");
+            let file = shelf.join(format!("deps/unit_{i:02}.d"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+            expected.push(var);
+        }
+        let names: Vec<String> = gather_env_names(&shelf).unwrap().into_iter().collect();
+        assert_eq!(names, expected);
+
+        let first = fingerprint_tree(&shelf, &no_skip, WIDE).unwrap();
+        let second = fingerprint_tree(&shelf, &no_skip, WIDE).unwrap();
+        assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&shelf);
     }
 

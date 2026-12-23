@@ -9,7 +9,12 @@ homepage.workspace = true
 
 [dependencies]
 blake3.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

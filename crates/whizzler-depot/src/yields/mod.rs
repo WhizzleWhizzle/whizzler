@@ -9,7 +9,7 @@ mod snapshot;
 mod watch;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What [`wrap_build_script`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,9 +27,20 @@ pub fn wrap_build_script(exe: &Path, depot_root: &Path) -> ShimOutcome {
     }
 }
 
-/// True when `path` is a build-script shim (recognised by its exact header).
+/// True when `path` is a build-script shim (recognised by its exact header or symlink sidecar).
 pub fn wears_shim(path: &Path) -> bool {
     shim::wears_shim(path)
+}
+
+/// Reads `(real_inner_exe, depot_root)` for a symlink build-script shim at `path`.
+pub fn read_build_script_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    shim::read_symlink_shim(path)
+}
+
+/// Replaces a macOS symlink build-script shim with a regular `#!/bin/sh` shim carrying
+/// `real`'s compile mtime so Cargo's `stat`-based freshness checks remain stable.
+pub fn materialize_build_script_shim(path: &Path, real: &Path, root: &Path) {
+    shim::materialize_symlink_shim(path, real, root);
 }
 
 /// `--whizzler-build-script <real> <root> [args…]`: `args` is everything after the
@@ -279,7 +290,7 @@ mod run {
         let items = capture(scene, &staging.join(OUTDIR_LEAF))?;
         let write = |leaf: &str, bytes: &[u8]| -> Result<(), Refusal> {
             let mut file = mint_owner_file(&staging.join(leaf)).map_err(|_| Refusal::Unreadable)?;
-            file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|_| Refusal::Unreadable)
+            file.write_all(bytes).map_err(|_| Refusal::Unreadable)
         };
         write(PRINTOUT_LEAF, printout.as_bytes())?;
         let card = YieldCard {

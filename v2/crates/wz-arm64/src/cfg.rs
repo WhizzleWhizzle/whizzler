@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use wz_ir::{BlockId, Function, Opcode};
+use wz_target::OptLevel;
 
 use crate::CodegenError;
 
@@ -31,6 +32,43 @@ pub struct MachCfg {
     pub edge_target: HashMap<(u32, u32), u32>,
     /// Reachable IR predecessors of each IR block.
     pub ir_preds: Vec<Vec<BlockId>>,
+    /// Immediate dominator of each machine block (empty at `-O0`/`-O1`).
+    pub idom: Vec<u32>,
+}
+
+impl MachCfg {
+    /// Returns `true` if machine block `a` dominates machine block `b`.
+    pub fn dominates(&self, a: u32, mut b: u32) -> bool {
+        if self.idom.is_empty() {
+            return a == 0 || a == b;
+        }
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = self.idom[b as usize];
+        }
+    }
+
+    /// Returns the deepest common dominator of machine blocks `a` and `b`
+    /// (requires valid RPO ordering where `idom[x] < x` for all `x > 0`).
+    pub fn common_dominator(&self, mut a: u32, mut b: u32) -> u32 {
+        if self.idom.is_empty() {
+            return 0;
+        }
+        while a != b {
+            while a > b {
+                a = self.idom[a as usize];
+            }
+            while b > a {
+                b = self.idom[b as usize];
+            }
+        }
+        a
+    }
 }
 
 /// Unique IR successors of `bb` in terminator order.
@@ -67,10 +105,22 @@ pub fn ir_succs(f: &Function, bb: BlockId) -> Result<Vec<BlockId>, CodegenError>
 }
 
 pub fn build(f: &Function) -> Result<MachCfg, CodegenError> {
-    build_with_opts(f, false)
+    build_with_opt(f, OptLevel::Default)
 }
 
 pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenError> {
+    build_with_opt(
+        f,
+        if fast_o0 {
+            OptLevel::None
+        } else {
+            OptLevel::Default
+        },
+    )
+}
+
+pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, CodegenError> {
+    let fast_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let n = f.blocks.len();
     if n == 0 {
         return Err(CodegenError::new("function has no blocks".into()));
@@ -261,8 +311,8 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
         })
         .collect();
     for i in 0..blocks.len() {
-        let ss = blocks[i].succs.clone();
-        for s in ss {
+        for si in 0..blocks[i].succs.len() {
+            let s = blocks[i].succs[si];
             blocks[s as usize].preds.push(i as u32);
         }
     }
@@ -282,6 +332,7 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
             ir_to_m,
             edge_target,
             ir_preds,
+            idom: Vec::new(),
         });
     }
     let mut idom = dominators(&blocks);
@@ -289,114 +340,6 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
 
     let mcount = blocks.len();
     let mut remap: Vec<u32> = (0..mcount as u32).collect();
-
-    // Loop-contiguous RPO + branch-weight hot fallthrough ordering:
-    // Visit cold, lower-loop-depth (loop-exit), and lower-weight (unlikely) successors
-    // first in DFS so post-order reversal places same-loop bodies contiguously right
-    // after their header and places likely branch targets immediately after the branch.
-    if mcount > 2 {
-        // Precompute `(then_mblock, else_mblock, tw, fw)` for machine blocks with branch weights.
-        let mut mblock_bw: HashMap<usize, (usize, usize, u32, u32)> = HashMap::new();
-        if !bw_by_ir.is_empty() {
-            for (mb, blk) in blocks.iter().enumerate() {
-                if let Some(ir_b) = blk.ir
-                    && let Some(&(tw, fw)) = bw_by_ir.get(&ir_b.raw())
-                {
-                    let last = f.blocks[ir_b.index()].last_inst;
-                    if last.is_valid() {
-                        let inst = &f.insts[last.index()];
-                        if inst.op == Opcode::Branch {
-                            let ops = f.inst_raw_operands(inst);
-                            if ops.len() >= 3 {
-                                let t_raw = ops[1];
-                                let e_raw = ops[2];
-                                if let (Some(&tn), Some(&en)) = (
-                                    edge_node.get(&(ir_b.raw(), t_raw)),
-                                    edge_node.get(&(ir_b.raw(), e_raw)),
-                                ) {
-                                    let tm = order[tn] as usize;
-                                    let em = order[en] as usize;
-                                    if tm != em {
-                                        mblock_bw.insert(mb, (tm, em, tw, fw));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut lvis = vec![false; mcount];
-        let mut lpost: Vec<usize> = Vec::with_capacity(mcount);
-        let mut lst: Vec<(usize, Vec<usize>, usize)> = Vec::with_capacity(mcount);
-        let sorted_succs = |b: usize, blks: &[MBlockInfo]| -> Vec<usize> {
-            let mut ss: Vec<usize> = blks[b].succs.iter().map(|&s| s as usize).collect();
-            let bw = mblock_bw.get(&b).copied();
-            ss.sort_by_key(|&s| {
-                let w = match bw {
-                    Some((tm, em, tw, fw)) => {
-                        if s == tm {
-                            tw
-                        } else if s == em {
-                            fw
-                        } else {
-                            0
-                        }
-                    }
-                    None => 0,
-                };
-                (!blks[s].cold, blks[s].loop_depth, w)
-            });
-            ss
-        };
-        lvis[0] = true;
-        lst.push((0, sorted_succs(0, &blocks), 0));
-        while let Some(&mut (b, ref ss, ref mut idx)) = lst.last_mut() {
-            if *idx < ss.len() {
-                let s = ss[*idx];
-                *idx += 1;
-                if !lvis[s] {
-                    lvis[s] = true;
-                    lst.push((s, sorted_succs(s, &blocks), 0));
-                }
-            } else {
-                lpost.push(b);
-                lst.pop();
-            }
-        }
-        lpost.reverse();
-        if lpost.len() == mcount {
-            let mut lremap = vec![0u32; mcount];
-            for (new_idx, &old_idx) in lpost.iter().enumerate() {
-                lremap[old_idx] = new_idx as u32;
-            }
-            let mut new_blocks: Vec<MBlockInfo> = lpost
-                .iter()
-                .map(|&old_idx| {
-                    let mut blk = blocks[old_idx].clone();
-                    for s in &mut blk.succs {
-                        *s = lremap[*s as usize];
-                    }
-                    blk.preds.clear();
-                    blk.loop_depth = 0;
-                    blk
-                })
-                .collect();
-            for i in 0..mcount {
-                let ss = new_blocks[i].succs.clone();
-                for s in ss {
-                    new_blocks[s as usize].preds.push(i as u32);
-                }
-            }
-            for r in &mut remap {
-                *r = lremap[*r as usize];
-            }
-            blocks = new_blocks;
-            idom = dominators(&blocks);
-            compute_loop_depth_with_idom(&mut blocks, &idom);
-        }
-    }
 
     // Sink cold blocks that do not dominate any hot block to the end of the function,
     // while keeping any cold predecessor needed to preserve valid RPO (every non-entry block
@@ -436,39 +379,165 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
             }
         }
     }
-    let any_sinkable = (1..mcount).any(|b| !keep_early[b]);
-    if any_sinkable {
-        let mut sink_remap = vec![0u32; mcount];
-        let mut new_blocks = Vec::with_capacity(mcount);
-        for b in 0..mcount {
-            if keep_early[b] {
-                sink_remap[b] = new_blocks.len() as u32;
-                new_blocks.push(blocks[b].clone());
-            }
+
+    // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
+    let mut edge_weights: HashMap<(u32, u32), u32> = HashMap::new();
+    for b in 0..n {
+        if !reach[b] {
+            continue;
         }
-        for b in 1..mcount {
-            if !keep_early[b] {
-                sink_remap[b] = new_blocks.len() as u32;
-                new_blocks.push(blocks[b].clone());
+        let bb = BlockId::from_usize(b);
+        let last = f.blocks[b].last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let inst = &f.insts[last.index()];
+        let ops = f.inst_raw_operands(inst);
+        let u = order[b];
+        match inst.op {
+            Opcode::Branch if ops.len() >= 3 => {
+                if let Some(&(tw, fw)) = bw_by_ir.get(&bb.raw()) {
+                    let tm = order[edge_node[&(b as u32, ops[1])]];
+                    let em = order[edge_node[&(b as u32, ops[2])]];
+                    if tm != em {
+                        edge_weights.insert((u, tm), tw);
+                        edge_weights.insert((u, em), fw);
+                    }
+                }
             }
+            Opcode::Invoke if ops.len() >= 2 => {
+                let nm = order[edge_node[&(b as u32, ops[0])]];
+                let um = order[edge_node[&(b as u32, ops[1])]];
+                if nm != um {
+                    edge_weights.insert((u, nm), 1_000_000);
+                    edge_weights.insert((u, um), 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Weight- and cold-aware greedy hot-trace layout over `keep_early` blocks, followed
+    // by all sinkable cold blocks in RPO order at the tail.
+    //
+    // Every placed block satisfies:
+    //   (1) `placed[idom[b]]` (dominator strictly precedes dominated), and
+    //   (2) at least one predecessor `p` of `b` is already placed (valid RPO).
+    // Because `keep_early` is closed under `idom` and every non-entry `keep_early` block
+    // has a strictly earlier `keep_early` predecessor in the initial RPO, the smallest
+    // unplaced `keep_early` block is always ready — so the loop can never deadlock.
+    let early_count = keep_early.iter().filter(|&&k| k).count();
+    let mut placed = vec![false; mcount];
+    let mut new_order: Vec<usize> = Vec::with_capacity(mcount);
+    placed[0] = true;
+    new_order.push(0);
+    let mut cur = 0usize;
+
+    while new_order.len() < early_count {
+        let cur_depth = blocks[cur].loop_depth;
+        let is_ready = |b: usize, placed: &[bool]| -> bool {
+            keep_early[b]
+                && !placed[b]
+                && placed[idom[b] as usize]
+                && blocks[b].preds.iter().any(|&p| placed[p as usize])
+        };
+
+        let has_ready_in_cur_loop = cur_depth > 0
+            && (1..mcount).any(|b| blocks[b].loop_depth >= cur_depth && is_ready(b, &placed));
+
+        // 1. Try to extend the current hot trace through a ready successor of `cur`.
+        let next_on_trace = blocks[cur]
+            .succs
+            .iter()
+            .map(|&s| s as usize)
+            .filter(|&s| is_ready(s, &placed))
+            .filter(|&s| !(has_ready_in_cur_loop && blocks[s].loop_depth < cur_depth))
+            .max_by_key(|&s| {
+                let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
+                let in_loop = cur_depth > 0 && blocks[s].loop_depth >= cur_depth;
+                (
+                    !blocks[s].cold,
+                    w,
+                    in_loop,
+                    blocks[s].loop_depth,
+                    std::cmp::Reverse(s),
+                )
+            });
+
+        let chosen = if let Some(s) = next_on_trace {
+            s
+        } else {
+            // 2. Trace ended: pick the highest-priority ready seed in `keep_early`,
+            //    staying within the current loop nesting depth while work remains.
+            (1..mcount)
+                .filter(|&b| is_ready(b, &placed))
+                .max_by_key(|&b| {
+                    let stay_in_loop = cur_depth > 0 && blocks[b].loop_depth >= cur_depth;
+                    let max_in_w = blocks[b]
+                        .preds
+                        .iter()
+                        .filter(|&&p| placed[p as usize])
+                        .filter_map(|&p| edge_weights.get(&(p, b as u32)).copied())
+                        .max()
+                        .unwrap_or(0);
+                    (
+                        stay_in_loop,
+                        !blocks[b].cold,
+                        max_in_w,
+                        std::cmp::Reverse(b),
+                    )
+                })
+                .expect("keep_early always has a ready unplaced block")
+        };
+
+        placed[chosen] = true;
+        new_order.push(chosen);
+        cur = chosen;
+    }
+
+    // Append all sinkable cold blocks at the tail in initial RPO order.
+    for (b, &keep) in keep_early.iter().enumerate().skip(1) {
+        if !keep {
+            new_order.push(b);
+        }
+    }
+
+    let order_changed = new_order.iter().enumerate().any(|(i, &old)| i != old);
+    if order_changed {
+        let mut moved: Vec<Option<MBlockInfo>> = blocks.into_iter().map(Some).collect();
+        let mut new_blocks = Vec::with_capacity(mcount);
+        for (new_idx, old_b) in new_order.into_iter().enumerate() {
+            remap[old_b] = new_idx as u32;
+            new_blocks.push(moved[old_b].take().unwrap());
         }
         for blk in &mut new_blocks {
             for s in &mut blk.succs {
-                *s = sink_remap[*s as usize];
+                *s = remap[*s as usize];
             }
             blk.preds.clear();
         }
         for i in 0..new_blocks.len() {
-            let ss = new_blocks[i].succs.clone();
-            for s in ss {
+            for si in 0..new_blocks[i].succs.len() {
+                let s = new_blocks[i].succs[si];
                 new_blocks[s as usize].preds.push(i as u32);
             }
         }
-        for r in &mut remap {
-            *r = sink_remap[*r as usize];
+        debug_assert!(
+            (1..new_blocks.len())
+                .all(|b| new_blocks[b].preds.iter().any(|&p| (p as usize) < b)),
+            "hot-trace CFG layout must preserve valid RPO"
+        );
+        let mut new_idom = vec![0u32; mcount];
+        for (old_b, &parent) in idom.iter().enumerate() {
+            new_idom[remap[old_b] as usize] = remap[parent as usize];
         }
+        idom = new_idom;
         blocks = new_blocks;
     }
+    debug_assert!(
+        (1..blocks.len()).all(|b| idom[b] < b as u32),
+        "idom must strictly precede dominated blocks in RPO"
+    );
 
     let mut ir_to_m = vec![None; n];
     for b in 0..n {
@@ -485,6 +554,7 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
         ir_to_m,
         edge_target,
         ir_preds,
+        idom,
     })
 }
 
@@ -540,30 +610,46 @@ fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
 
 fn compute_loop_depth_with_idom(blocks: &mut [MBlockInfo], idom: &[u32]) {
     let n = blocks.len();
-    // Natural loops keyed by header; nested loops increase depth.
-    let mut bodies: HashMap<u32, Vec<bool>> = HashMap::new();
+    // Collect backedges grouped by natural loop header `h`, then walk each header's
+    // loop body once using a flat generation stamp array (O(1) allocations total).
+    let mut backedges: Vec<(u32, u32)> = Vec::new();
     for u in 0..n as u32 {
-        for &h in &blocks[u as usize].succs.clone() {
+        for &h in &blocks[u as usize].succs {
             if dominates(idom, h, u) {
-                let body = bodies.entry(h).or_insert_with(|| vec![false; n]);
-                body[h as usize] = true;
-                let mut work = vec![u];
-                while let Some(x) = work.pop() {
-                    if body[x as usize] {
-                        continue;
-                    }
-                    body[x as usize] = true;
-                    for &p in &blocks[x as usize].preds {
-                        work.push(p);
-                    }
-                }
+                backedges.push((h, u));
             }
         }
     }
-    for body in bodies.values() {
-        for (i, &inb) in body.iter().enumerate() {
-            if inb {
-                blocks[i].loop_depth += 1;
+    if backedges.is_empty() {
+        return;
+    }
+    backedges.sort_unstable_by_key(|&(h, _)| h);
+    let mut seen = vec![0u32; n];
+    let mut work: Vec<u32> = Vec::new();
+    let mut stamp = 0u32;
+    let mut idx = 0;
+    while idx < backedges.len() {
+        let h = backedges[idx].0;
+        stamp += 1;
+        seen[h as usize] = stamp;
+        blocks[h as usize].loop_depth += 1;
+        work.clear();
+        while idx < backedges.len() && backedges[idx].0 == h {
+            let u = backedges[idx].1;
+            if seen[u as usize] != stamp {
+                seen[u as usize] = stamp;
+                blocks[u as usize].loop_depth += 1;
+                work.push(u);
+            }
+            idx += 1;
+        }
+        while let Some(x) = work.pop() {
+            for &p in &blocks[x as usize].preds {
+                if seen[p as usize] != stamp {
+                    seen[p as usize] = stamp;
+                    blocks[p as usize].loop_depth += 1;
+                    work.push(p);
+                }
             }
         }
     }
@@ -616,5 +702,117 @@ mod tests {
         assert_eq!(m_likely, 1, "likely branch target must be immediate fallthrough (block 1)");
         assert!(cfg.blocks[m_unlikely as usize].cold, "< 1% branch target must be inferred cold");
         assert!(m_unlikely > m_likely, "cold block must be sunk after hot block");
+    }
+
+    #[test]
+    fn hot_trace_places_heavier_branch_arm_and_merge_first() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("weighted_diamond", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let unlikely_then = f.create_block();
+        let hot_else = f.create_block();
+        let merge = f.create_block();
+        let [cond, x] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, unlikely_then, hot_else);
+
+            fb.switch_to_block(unlikely_then);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let y1 = fb.binop(Opcode::Add, InstFlags::NONE, x, c1);
+            fb.jump(merge);
+
+            fb.switch_to_block(hot_else);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let y2 = fb.binop(Opcode::Add, InstFlags::NONE, x, c2);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(unlikely_then, y1), (hot_else, y2)]);
+            fb.ret(&[res]);
+        }
+        // Else arm is 100x hotter than then arm.
+        f.set_branch_weight(entry, 1, 100);
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_entry = cfg.ir_to_m[entry.index()].unwrap();
+        let m_hot = cfg.ir_to_m[hot_else.index()].unwrap();
+        let m_merge = cfg.ir_to_m[merge.index()].unwrap();
+        let m_cold_arm = cfg.ir_to_m[unlikely_then.index()].unwrap();
+        assert_eq!(m_entry, 0);
+        assert_eq!(m_hot, 1, "hot else arm must immediately follow entry");
+        assert_eq!(m_merge, 2, "merge must immediately follow hot arm");
+        assert_eq!(m_cold_arm, 3, "unlikely arm must be placed out of line");
+        for (b, blk) in cfg.blocks.iter().enumerate().skip(1) {
+            assert!(
+                blk.preds.iter().any(|&p| (p as usize) < b),
+                "block {b} must retain an earlier predecessor"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_trace_keeps_loop_contiguous_and_sinks_cold_block_to_tail() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let fid = m.define_function("hot_loop_cold_err", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let hdr = f.create_block();
+        let cold_err = f.create_block();
+        let body = f.create_block();
+        let exit = f.create_block();
+        f.blocks[cold_err.index()].cold = true;
+        let n = f.params[0];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (phi_inst, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let bad = fb.icmp(ICmpPred::Slt, i, zero);
+            fb.branch(bad, cold_err, body);
+
+            fb.switch_to_block(cold_err);
+            fb.unreachable();
+
+            fb.switch_to_block(body);
+            let one = fb.const_int(TypeId::I64, 1);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[next_i]);
+            fb.add_phi_incoming(phi_inst, body, next_i);
+        }
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_body = cfg.ir_to_m[body.index()].unwrap();
+        let m_exit = cfg.ir_to_m[exit.index()].unwrap();
+        let m_cold = cfg.ir_to_m[cold_err.index()].unwrap();
+        assert_eq!(m_hdr, 1, "loop header must follow entry");
+        assert_eq!(m_body, 2, "hot loop body must immediately follow header");
+        assert!(m_exit < m_cold, "cold trap must sink strictly after all hot blocks");
+        assert_eq!(
+            m_cold as usize,
+            cfg.blocks.len() - 1,
+            "cold block must be at tail"
+        );
     }
 }

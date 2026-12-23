@@ -53,23 +53,61 @@ impl ModulePass for BisimulationIcfPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Phase 1: Structural canonicalization & BLAKE3 hash partitioning.
+        // Phase 0: Cheap structural pre-bucket (O(N), zero allocations per unique function).
+        // Two functions can only have identical canonical IR if they share the exact
+        // parameter/return arity, variadic flag, block count, slot count, and live inst count.
+        let is_coff = module.target.object_format() == ObjectFormat::Coff;
+        type PreKey<'a> = (&'a [wz_ir::TypeId], &'a [wz_ir::TypeId], bool, usize, usize, u32, u32);
+        fn pre_key(func: &Function) -> PreKey<'_> {
+            let succs: u32 = func.blocks.iter().map(|b| u32::from(b.succ_len)).sum();
+            let preds: u32 = func.blocks.iter().map(|b| u32::from(b.pred_len)).sum();
+            (
+                func.sig.params.as_slice(),
+                func.sig.returns.as_slice(),
+                func.sig.variadic,
+                func.blocks.len(),
+                func.slots.len(),
+                succs,
+                preds,
+            )
+        }
+        let mut pre_counts: FxHashMap<PreKey<'_>, u32> =
+            FxHashMap::with_capacity_and_hasher(module.functions.len(), Default::default());
+        let mut eligible_count = 0usize;
+        for func in &module.functions {
+            if is_icf_eligible(func, is_coff) {
+                *pre_counts.entry(pre_key(func)).or_insert(0) += 1;
+                eligible_count += 1;
+            }
+        }
+        if eligible_count < 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let candidates: Vec<usize> = module
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, func)| {
+                (is_icf_eligible(func, is_coff) && pre_counts[&pre_key(func)] >= 2).then_some(fi)
+            })
+            .collect();
+        if candidates.len() < 2 {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        // Phase 1: Structural canonicalization & BLAKE3 hash partitioning (candidates only).
         let mut canon_by_fid: FxHashMap<FuncId, CanonicalFunc> = FxHashMap::default();
         let mut hash_buckets: FxHashMap<[u8; 32], Vec<FuncId>> = FxHashMap::default();
         let mut hash_bucket_order: Vec<[u8; 32]> = Vec::new();
 
-        let is_coff = module.target.object_format() == ObjectFormat::Coff;
-        let fn_count = module.functions.len();
-        if cfg.threads > 1 && fn_count >= 32 {
-            let workers = cfg.threads.min(fn_count / 8).max(1);
-            let chunk_size = fn_count.div_ceil(workers);
+        let cand_count = candidates.len();
+        if cfg.threads > 1 && cand_count >= 32 {
+            let workers = cfg.threads.min(cand_count / 8).max(1);
+            let chunk_size = cand_count.div_ceil(workers);
             let module_ref: &Module = &*module;
             let chunk_results: Vec<Vec<(FuncId, [u8; 32], CanonicalFunc)>> =
                 std::thread::scope(|scope| {
-                    let mut chunks: Vec<&[Function]> = module_ref
-                        .functions
-                        .chunks(chunk_size)
-                        .collect();
+                    let mut chunks: Vec<&[usize]> = candidates.chunks(chunk_size).collect();
                     let first_chunk = if chunks.is_empty() {
                         &[][..]
                     } else {
@@ -79,10 +117,8 @@ impl ModulePass for BisimulationIcfPass {
                     for chunk in chunks {
                         handles.push(scope.spawn(move || {
                             let mut local = Vec::with_capacity(chunk.len());
-                            for func in chunk {
-                                if !is_icf_eligible(func, is_coff) {
-                                    continue;
-                                }
+                            for &fi in chunk {
+                                let func = &module_ref.functions[fi];
                                 let canon = canonicalize_function(module_ref, func);
                                 let hash = *blake3::hash(&canon.static_body).as_bytes();
                                 local.push((func.id, hash, canon));
@@ -92,10 +128,8 @@ impl ModulePass for BisimulationIcfPass {
                     }
                     let mut all = Vec::with_capacity(handles.len() + 1);
                     let mut first_local = Vec::with_capacity(first_chunk.len());
-                    for func in first_chunk {
-                        if !is_icf_eligible(func, is_coff) {
-                            continue;
-                        }
+                    for &fi in first_chunk {
+                        let func = &module_ref.functions[fi];
                         let canon = canonicalize_function(module_ref, func);
                         let hash = *blake3::hash(&canon.static_body).as_bytes();
                         first_local.push((func.id, hash, canon));
@@ -118,10 +152,8 @@ impl ModulePass for BisimulationIcfPass {
                 }
             }
         } else {
-            for func in &module.functions {
-                if !is_icf_eligible(func, is_coff) {
-                    continue;
-                }
+            for &fi in &candidates {
+                let func = &module.functions[fi];
                 let canon = canonicalize_function(module, func);
                 let hash = *blake3::hash(&canon.static_body).as_bytes();
                 let entry = hash_buckets.entry(hash).or_insert_with(|| {

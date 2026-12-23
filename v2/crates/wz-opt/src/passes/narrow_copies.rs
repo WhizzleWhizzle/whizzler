@@ -60,6 +60,7 @@ impl FunctionPass for NarrowCopiesPass {
         }
 
         // Fast pre-scan: narrow-copies only targets non-volatile Memcpy or wide Load+Store pairs.
+        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let has_candidate = (0..func.blocks.len()).any(|bi| {
             func.block_insts(BlockId::from_usize(bi)).any(|iid| {
                 let inst = func.insts[iid.index()];
@@ -70,11 +71,19 @@ impl FunctionPass for NarrowCopiesPass {
                     Opcode::Memcpy => true,
                     Opcode::Store => {
                         let ops = func.inst_raw_operands(&inst);
-                        ops.len() >= 3
+                        if ops.len() < 3 {
+                            return false;
+                        }
+                        let val = ValueId::new(ops[1]);
+                        let Some(meta) = func.value_meta(val) else {
+                            return false;
+                        };
+                        !meta.flags.contains(wz_ir::ValueFlags::IS_PARAM)
                             && func
-                                .value_type(ValueId::new(ops[1]))
-                                .and_then(|t| t.byte_size(cfg.target.target.pointer_bytes() as u32))
-                                .is_some_and(|sz| sz >= 4)
+                                .insts
+                                .get(meta.def as usize)
+                                .is_some_and(|def| def.op == Opcode::Load)
+                            && meta.ty.byte_size(ptr_bytes).is_some_and(|sz| sz >= 4)
                     }
                     _ => false,
                 }
@@ -84,13 +93,12 @@ impl FunctionPass for NarrowCopiesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_info = analyses.cfg(func).clone();
+        let cfg_info = analyses.cfg(func);
         if cfg_info.rpo().is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let changed = run_narrow_copies(func, module, &cfg_info, ptr_bytes);
+        let changed = run_narrow_copies(func, module, cfg_info, ptr_bytes);
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)

@@ -3,6 +3,7 @@
 //! common dominating use block when doing so reduces live register pressure
 //! across hot loops without adding work to unconditional loop spines.
 
+use rustc_hash::FxHashMap;
 use wz_ir::{
     AsmOperandKind, BlockId, EhAux, Function, Inst, InstId, InstLink, Module, Opcode, ValueFlags,
     ValueId,
@@ -34,16 +35,30 @@ impl FunctionPass for SinkColdDefsPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg = analyses.cfg(func).clone();
-        let dom = analyses.dom_tree(func).clone();
-        let loops = analyses.loop_forest(func).clone();
+        // Fast pre-scan: skip CfgInfo/DomTree/LoopForest computation when no sinkable
+        // address materialization exists in the function.
+        let has_candidate = (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = &func.insts[iid.index()];
+                inst.result.is_valid()
+                    && matches!(
+                        inst.op,
+                        Opcode::AddrOfGlobal | Opcode::AddrOfSlot | Opcode::PtrOffset
+                    )
+            })
+        });
+        if !has_candidate {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
 
         let mut any_changed = false;
 
         // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
         // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
         for _ in 0..4 {
-            if !sink_one_round(func, &cfg, &dom, &loops) {
+            if !sink_one_round(func, cfg, dom, loops) {
                 break;
             }
             any_changed = true;
@@ -63,12 +78,37 @@ fn sink_one_round(
     dom: &DomTree,
     loops: &LoopForest,
 ) -> bool {
-    // 1. Collect all use blocks for every value in reachable blocks.
-    //    For `Phi [pred: val]`, record `pred` (the edge source) so the sunk def
-    //    dominates the incoming edge cleanly.
-    let n_vals = func.values.len();
-    let mut use_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); n_vals];
+    // 1. Collect candidate definitions first (reverse RPO + reverse block order via `prev`
+    //    links) so we only track use blocks for candidate values (zero `n_vals`-sized vecs).
+    let mut candidates: Vec<InstId> = Vec::new();
+    let mut use_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+    for &bb in cfg.rpo().iter().rev() {
+        let mut iid = func.blocks[bb.index()].last_inst;
+        while iid.is_valid() {
+            let prev = func.inst_links[iid.index()].prev;
+            let inst = &func.insts[iid.index()];
+            if inst.result.is_valid() {
+                let sinkable = match inst.op {
+                    Opcode::AddrOfGlobal | Opcode::AddrOfSlot => true,
+                    Opcode::PtrOffset => {
+                        let ops = func.inst_raw_operands(inst);
+                        ops.len() >= 2 && const_int_of(func, ValueId::new(ops[1])).is_some()
+                    }
+                    _ => false,
+                };
+                if sinkable {
+                    candidates.push(iid);
+                    use_blocks.entry(inst.result).or_default();
+                }
+            }
+            iid = prev;
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
 
+    // 2. Collect all use blocks for candidate values in reachable blocks (zero Vec allocs per inst).
     for &bb in cfg.rpo() {
         for iid in func.block_insts(bb) {
             let inst = &func.insts[iid.index()];
@@ -78,8 +118,10 @@ fn sink_one_round(
                 while i + 1 < ops.len() {
                     let pred = BlockId::new(ops[i]);
                     let val = ValueId::new(ops[i + 1]);
-                    if cfg.is_reachable(pred) && val.is_valid() && val.index() < n_vals {
-                        use_blocks[val.index()].push(pred);
+                    if cfg.is_reachable(pred)
+                        && let Some(ubs) = use_blocks.get_mut(&val)
+                    {
+                        ubs.push(pred);
                     }
                     i += 2;
                 }
@@ -90,46 +132,23 @@ fn sink_one_round(
                 // EH pads must remain the first non-Phi instruction in `bb`, so any
                 // operand they use must be defined in a strict dominator of `bb`.
                 let req_bb = dom.idom(bb).unwrap_or(bb);
-                for v in safe_inst_uses(func, inst) {
-                    if v.is_valid() && v.index() < n_vals {
-                        use_blocks[v.index()].push(req_bb);
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(req_bb);
                     }
-                }
+                });
             } else {
-                for v in safe_inst_uses(func, inst) {
-                    if v.is_valid() && v.index() < n_vals {
-                        use_blocks[v.index()].push(bb);
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(bb);
                     }
-                }
-            }
-        }
-    }
-
-    // 2. Collect candidate definitions in reverse RPO + reverse block order (dependents
-    //    before producers) so chains sink cleanly in minimal rounds.
-    let mut candidates: Vec<InstId> = Vec::new();
-    for &bb in cfg.rpo().iter().rev() {
-        let block_insts: Vec<InstId> = func.block_insts(bb).collect();
-        for &iid in block_insts.iter().rev() {
-            let inst = &func.insts[iid.index()];
-            if !inst.result.is_valid() {
-                continue;
-            }
-            let sinkable = match inst.op {
-                Opcode::AddrOfGlobal | Opcode::AddrOfSlot => true,
-                Opcode::PtrOffset => {
-                    let ops = func.inst_raw_operands(inst);
-                    ops.len() >= 2 && const_int_of(func, ValueId::new(ops[1])).is_some()
-                }
-                _ => false,
-            };
-            if sinkable && !use_blocks[inst.result.index()].is_empty() {
-                candidates.push(iid);
+                });
             }
         }
     }
 
     let mut moved_any = false;
+    let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
     for iid in candidates {
         let def_bb = func.inst_links[iid.index()].block;
         if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
@@ -137,7 +156,9 @@ fn sink_one_round(
         }
         let inst = func.insts[iid.index()];
         let res = inst.result;
-        let ublocks = &use_blocks[res.index()];
+        let Some(ublocks) = use_blocks.get(&res) else {
+            continue;
+        };
         if ublocks.is_empty() {
             continue;
         }
@@ -173,8 +194,9 @@ fn sink_one_round(
         }
 
         // Verify every value operand of `iid` dominates the insertion point in `lca`.
-        let operands = safe_inst_uses(func, &inst);
-        let operands_ok = operands.iter().all(|&op| {
+        op_buf.clear();
+        for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
+        let operands_ok = op_buf.iter().all(|&op| {
             let Some(meta) = func.value_meta(op) else {
                 return false;
             };
@@ -198,9 +220,9 @@ fn sink_one_round(
 
         move_inst_before(func, iid, insert_before);
         // Update operand use-block tracking so producers can sink into `lca` immediately.
-        for op in operands {
-            if op.is_valid() && op.index() < n_vals {
-                for ub in &mut use_blocks[op.index()] {
+        for &op in &op_buf {
+            if let Some(ubs) = use_blocks.get_mut(&op) {
+                for ub in ubs {
                     if *ub == def_bb {
                         *ub = lca;
                         break;
@@ -274,7 +296,7 @@ fn find_insert_point(func: &Function, bb: BlockId, val: ValueId) -> Option<InstI
                 continue;
             }
             Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad => {
-                if safe_inst_uses(func, inst).contains(&val) {
+                if inst_uses_val(func, inst, val) {
                     // Cannot insert before an EH pad, so `val` cannot be sunk into `bb`.
                     return None;
                 }
@@ -288,7 +310,7 @@ fn find_insert_point(func: &Function, bb: BlockId, val: ValueId) -> Option<InstI
                 if first_valid.is_none() {
                     first_valid = Some(iid);
                 }
-                if safe_inst_uses(func, inst).contains(&val) {
+                if inst_uses_val(func, inst, val) {
                     return Some(iid);
                 }
             }
@@ -335,9 +357,19 @@ fn move_inst_before(func: &mut Function, inst_id: InstId, before: InstId) {
     }
 }
 
-fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
+#[inline]
+fn inst_uses_val(func: &Function, inst: &Inst, target: ValueId) -> bool {
+    let mut found = false;
+    for_each_safe_inst_use(func, inst, |v| {
+        if v == target {
+            found = true;
+        }
+    });
+    found
+}
+
+fn for_each_safe_inst_use(func: &Function, inst: &Inst, mut f: impl FnMut(ValueId)) {
     let ops = func.inst_raw_operands(inst);
-    let mut out = Vec::new();
     match inst.op {
         Opcode::ConstInt
         | Opcode::ConstFloat
@@ -354,44 +386,44 @@ fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
         | Opcode::Trap => {}
         Opcode::Branch | Opcode::Switch => {
             if let Some(&w) = ops.first() {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
         Opcode::Phi => {
             let mut i = 1;
             while i < ops.len() {
-                out.push(ValueId::new(ops[i]));
+                f(ValueId::new(ops[i]));
                 i += 2;
             }
         }
         Opcode::Invoke => {
             for &w in ops.iter().skip(2) {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
             if let Some(cd) = func.aux_calls.get(inst.aux as usize)
                 && let Some(tok) = cd.funclet
             {
-                out.push(tok);
+                f(tok);
             }
         }
         Opcode::Call | Opcode::TailCall | Opcode::IndirectCall => {
             for &w in ops {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
             if let Some(cd) = func.aux_calls.get(inst.aux as usize)
                 && let Some(tok) = cd.funclet
             {
-                out.push(tok);
+                f(tok);
             }
         }
         Opcode::Load | Opcode::AtomicLoad => {
             if let Some(&w) = ops.first() {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
         Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
             for &w in ops.iter().take(2) {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
         Opcode::Memcpy
@@ -401,7 +433,7 @@ fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore => {
             for &w in ops.iter().take(3) {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
         Opcode::LandingPad => {}
@@ -411,12 +443,12 @@ fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
                 ..
             }) = func.aux_eh.get(inst.aux as usize)
             {
-                out.push(*p);
+                f(*p);
             }
         }
         Opcode::CatchRet | Opcode::CleanupRet => {
             if let Some(&w) = ops.first() {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
         Opcode::InlineAsm => {
@@ -429,7 +461,7 @@ fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
                         }
                         | AsmOperandKind::InLateOut {
                             in_value: value, ..
-                        } => out.push(value),
+                        } => f(value),
                         _ => {}
                     }
                 }
@@ -437,11 +469,10 @@ fn safe_inst_uses(func: &Function, inst: &Inst) -> Vec<ValueId> {
         }
         _ => {
             for &w in ops {
-                out.push(ValueId::new(w));
+                f(ValueId::new(w));
             }
         }
     }
-    out
 }
 
 #[cfg(test)]

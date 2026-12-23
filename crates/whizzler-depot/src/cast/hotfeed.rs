@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::inputs::{dep_info_paths, frozen_prefixes, gather_env_names};
 use super::key::{cargo_config_files, config_arg_contents, portable_key, registry_class, shaping_env, ExeIdentity, RigProfile, KeyFacts};
-use super::scriptfeeds::{script_feeds, FeedScope};
+use super::scriptfeeds::{collect_script_feed_paths, FeedScope};
 use super::{env_of, ENV_CARGO_HOME, LOCK_LEAF};
 use crate::fsguard::{open_unfollowed, read_capped};
 
@@ -143,9 +143,14 @@ fn dep_info_beside(executable: Option<&Path>, filenames: &[PathBuf]) -> Option<P
 
 /// Every unit Cargo's listing names, in listing order.
 pub fn listed_units(listing: &[u8]) -> Vec<ListedUnit> {
+    let artifact_finder = memchr::memmem::Finder::new(ARTIFACT_REASON.as_bytes());
     let mut out = Vec::new();
     for line in listing.split(|b| *b == b'\n') {
-        let Ok(message) = serde_json::from_slice::<Value>(line.trim_ascii()) else { continue };
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() || artifact_finder.find(trimmed).is_none() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(trimmed) else { continue };
         if message.get("reason").and_then(Value::as_str) != Some(ARTIFACT_REASON) {
             continue;
         }
@@ -166,7 +171,11 @@ pub fn listed_units(listing: &[u8]) -> Vec<ListedUnit> {
             .map(|a| a.iter().filter_map(Value::as_str).map(PathBuf::from).collect())
             .unwrap_or_default();
         let executable = message.get("executable").and_then(Value::as_str).map(PathBuf::from);
-        let dep_info = dep_info_beside(executable.as_deref(), &filenames);
+        let dep_info = if local {
+            dep_info_beside(executable.as_deref(), &filenames)
+        } else {
+            None
+        };
         out.push(ListedUnit { role: role_of(&kinds, test), name, package_dir, local, filenames, executable, dep_info });
     }
     out
@@ -192,10 +201,10 @@ pub fn frozen_roots(handed_env: &[(OsString, OsString)]) -> Vec<PathBuf> {
 }
 
 /// The files outside the work tree that build scripts name (link inputs, watched
-/// paths, resolved libraries), as whole-tree restore pins them.
+/// paths, resolved libraries), discovered without hashing them.
 pub fn script_link_feeds(listing: &[u8], tree_top: &Path, yard: &Path, skip_roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let scope = FeedScope { checkout_top: tree_top, yard, skip_roots };
-    Ok(script_feeds(listing, &scope)?.into_iter().map(|input| PathBuf::from(input.path)).collect())
+    let scope = FeedScope::new(tree_top, yard, skip_roots);
+    Ok(collect_script_feed_paths(listing, &scope)?.into_iter().collect())
 }
 
 #[cfg(test)]

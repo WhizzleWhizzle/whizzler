@@ -180,6 +180,21 @@ pub(crate) fn pack(items: &[PackItem], stack_align: u32) -> (Vec<u32>, u32, u32)
     (offs, align_up(top, stack_align.max(1)), max_align)
 }
 
+/// Linear bump spill-slot layout for `-O0` compilation (zero B-tree/heap allocations).
+pub(crate) fn pack_bump(items: &[PackItem], stack_align: u32) -> (Vec<u32>, u32, u32) {
+    let mut offs = Vec::with_capacity(items.len());
+    let mut top = 0u32;
+    let mut max_align = 1u32;
+    for it in items {
+        let align = it.align.max(1);
+        max_align = max_align.max(align);
+        let a = align_up(top, align);
+        offs.push(a);
+        top = a + it.size;
+    }
+    (offs, align_up(top, stack_align.max(1)), max_align)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

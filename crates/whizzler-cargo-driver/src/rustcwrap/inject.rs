@@ -99,7 +99,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     {
         push(&mut dress, format!("-Zthreads={n}"), false);
     }
-    if plugin_unit && place.host_side && line.opt_level().is_none() {
+    if plugin_unit && place.host_side && !line.is_setup_script() && line.opt_level().is_none() {
         let opt = handoff.macro_opt.as_deref().unwrap_or(HOST_MACRO_OPT_DEFAULT);
         push(&mut dress, format!("-Copt-level={opt}"), true);
     }

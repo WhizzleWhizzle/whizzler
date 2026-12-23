@@ -500,3 +500,47 @@ fn out_of_registers_is_reported() {
         other => panic!("expected OutOfRegisters, got {other:?}"),
     }
 }
+
+#[test]
+fn fast_o0_high_pressure_verifies_and_simulates() {
+    let mut t = TFunc::new();
+    let b0 = t.block(0);
+    let b1 = t.block(1);
+    let b_latch = t.block(1);
+    let b2 = t.block(0);
+    let vs: Vec<VReg> = (0..40).map(|_| t.vreg(Gpr64)).collect();
+    for &v in &vs {
+        t.inst(b0, vec![Def(v, AnyReg)]);
+    }
+    t.inst(b0, vec![]);
+    let phi = t.vreg(Gpr64);
+    let next = t.vreg(Gpr64);
+    t.inst(b1, vec![Use(phi, AnyReg), Use(vs[0], AnyReg), Use(vs[19], AnyReg), Def(next, AnyReg)]);
+    let ret = t.vreg(Gpr64);
+    t.call(b1, vec![Use(vs[3], Fixed(P(0))), Def(ret, Fixed(P(0)))]);
+    t.inst(b1, vec![]);
+    t.inst(b_latch, vec![]);
+    for &v in &vs {
+        t.inst(b2, vec![Use(v, AnyReg)]);
+    }
+    t.inst(b2, vec![Use(next, AnyReg)]);
+    t.edge(b0, b1);
+    t.edge(b1, b_latch);
+    t.edge(b_latch, b1);
+    t.edge(b1, b2);
+    t.phi(b1, phi, &[vs[0], next]);
+    let f = t.finish();
+    let opts = RegallocOptions {
+        fast_path: false,
+        verify: true,
+        validate_input: true,
+        fast_o0: true,
+    };
+    for env in all_envs() {
+        let mut out = AllocOutput::default();
+        wz_regalloc::allocate_into(&f, &env, &opts, &mut out).unwrap_or_else(|e| panic!("{e}"));
+        for s in 0..4 {
+            common::simulate(&f, &env, &out, s, 1000).unwrap();
+        }
+    }
+}

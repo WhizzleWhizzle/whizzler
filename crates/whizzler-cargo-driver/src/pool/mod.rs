@@ -228,7 +228,9 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
         let reached = match known {
             Some(line) => Ok(line),
             None => {
-                retire_worker(files);
+                if files.rendezvous.exists() || files.badge.exists() {
+                    retire_worker(files);
+                }
                 summon_worker(job, files, whizzlerd, &mark, count)
             }
         };

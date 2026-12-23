@@ -235,6 +235,10 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         Umax => Some((1, 0b01100, false)),
         Smin => Some((0, 0b01101, false)),
         Umin => Some((1, 0b01101, false)),
+        Smaxp => Some((0, 0b10100, false)),
+        Umaxp => Some((1, 0b10100, false)),
+        Sminp => Some((0, 0b10101, false)),
+        Uminp => Some((1, 0b10101, false)),
         Addp => Some((0, 0b10111, true)),
         _ => None,
     };

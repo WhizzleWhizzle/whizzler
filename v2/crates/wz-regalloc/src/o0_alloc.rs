@@ -1058,12 +1058,12 @@ fn run<F: MachineFunc>(
         out.block_entry_start.resize(nb + 1, 0);
     } else {
         let live = liveness::compute(f);
-        for bi in 0..nb {
+        for (bi, head) in live.live_head.iter().enumerate().take(nb) {
             out.block_entry_start.push(out.block_entry_locs.len() as u32);
             if bi == 0 {
                 continue;
             }
-            for v_idx in live.live_head[bi].iter() {
+            for v_idx in head.iter() {
                 if is_remat[v_idx] {
                     out.block_entry_locs.push((VReg(v_idx as u32), Loc::Remat));
                 } else {

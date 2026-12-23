@@ -75,11 +75,15 @@ pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
     }
 }
 
-/// Hands a successful plugin unit to fast edit, and records non-plugin compiles so the
-/// front end never mistakes a `Direct`/`PassThrough` build for a zero-compile or delta-only run.
+/// Hands a successful dev plugin unit to fast edit (skipped for optimized release units),
+/// and records non-plugin compiles so the front end never mistakes a `Direct`/`PassThrough`
+/// build for a zero-compile or delta-only run.
 pub fn note_for_hotedit(job: &UnitJob<'_>, outputs: &[PathBuf]) {
     if !job.plugin_unit {
         crate::hotedit::record_unit_activity(crate::hotedit::UnitActivity::Full);
+        return;
+    }
+    if job.line.opt_level().is_some_and(|o| o != "0") {
         return;
     }
     let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();

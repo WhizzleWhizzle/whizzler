@@ -8,10 +8,10 @@ use wz_ir::{
     RegionId, RegionKind, ValueFlags, ValueId,
 };
 
-use crate::analysis::{CfgInfo, DomTree, EffectKind, classify_inst_effect};
+use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
-    insert_const_int_before, remove_phi_incoming, rename_phi_pred, sign_extend_bits,
+    insert_const_int_before, mask_bits, remove_phi_incoming, rename_phi_pred, sign_extend_bits,
     unlink_inst_clean,
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
@@ -37,32 +37,41 @@ impl FunctionPass for CfgSimplifyPass {
         }
 
         let mut any_changed = false;
+        let mut cfg_shape_changed = false;
         let mut last_round_changed = false;
         let mut cfg_dirty = false;
         let mut pruned_any = false;
+        // Retain CfgInfo and DomTree across rounds whenever only CFG-preserving sub-passes
+        // (`simplify_trivial_phis`, `fold_dominated_ult_bounds_checks`) mutate `func`.
+        let mut shared_cfg: Option<CfgInfo> = None;
+        let mut shared_dom: Option<DomTree> = None;
 
-        for _ in 0..16 {
+        for round in 0..16 {
             let mut round_changed = false;
 
-            if lower_switches_to_bit_tests(func) {
+            if lower_switches_to_bit_tests(func, true) {
                 round_changed = true;
             }
 
             if fold_trivial_terminators(func) {
+                shared_cfg = None;
+                shared_dom = None;
                 cfg_dirty = true;
+                cfg_shape_changed = true;
                 round_changed = true;
             }
 
-            if func.blocks.len() > 1 && prune_unreachable_blocks_no_eh_scrub(func) {
+            if (round == 0 || cfg_dirty)
+                && func.blocks.len() > 1
+                && prune_unreachable_blocks_no_eh_scrub(func)
+            {
+                shared_cfg = None;
+                shared_dom = None;
                 cfg_dirty = false;
+                cfg_shape_changed = true;
                 pruned_any = true;
                 round_changed = true;
             }
-
-            // Share CfgInfo and lazily computed DomTree across all CFG sub-passes within
-            // this round, invalidating only when a sub-pass actually mutates `func`.
-            let mut shared_cfg: Option<CfgInfo> = None;
-            let mut shared_dom: Option<DomTree> = None;
 
             if func.blocks.len() > 1 {
                 if simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom) {
@@ -73,6 +82,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
             }
@@ -81,6 +91,7 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_cfg = None;
                 shared_dom = None;
                 cfg_dirty = true;
+                cfg_shape_changed = true;
                 round_changed = true;
             }
 
@@ -89,22 +100,25 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
-                if thread_correlated_branches(func, &mut shared_cfg, &mut shared_dom) {
+                if thread_full_phi_merge_branches(func, &mut shared_cfg, &mut shared_dom) {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
                 if func.blocks.len() > 2
-                    && thread_full_phi_merge_branches(func, &mut shared_cfg, &mut shared_dom)
+                    && thread_correlated_branches(func, &mut shared_cfg, &mut shared_dom)
                 {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -114,6 +128,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     cfg_dirty = true;
+                    cfg_shape_changed = true;
                     round_changed = true;
                 }
 
@@ -135,25 +150,31 @@ impl FunctionPass for CfgSimplifyPass {
         // Final cleanup pass only when the loop hit its round cap after a mutation that
         // could have left newly orphaned blocks.
         if last_round_changed
+            && cfg_dirty
             && func.blocks.len() > 1
             && prune_unreachable_blocks_no_eh_scrub(func)
         {
             cfg_dirty = false;
+            cfg_shape_changed = true;
             pruned_any = true;
             any_changed = true;
         }
         if pruned_any && func.meta.personality.is_some() {
             clear_stale_personality_if_eh_free(func);
         }
-        scrub_stale_branch_weights(func);
+        if cfg_shape_changed && !func.branch_weights.is_empty() {
+            scrub_stale_branch_weights(func);
+        }
 
         if cfg_dirty {
             func.recompute_cfg();
         }
-        if any_changed {
-            Ok(PreservedAnalyses::NONE)
-        } else {
+        if !any_changed {
             Ok(PreservedAnalyses::ALL)
+        } else if !cfg_shape_changed {
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
+        } else {
+            Ok(PreservedAnalyses::NONE)
         }
     }
 }
@@ -333,11 +354,46 @@ fn fold_trivial_terminators(func: &mut Function) -> bool {
     changed
 }
 
+/// Late pass that lowers any remaining unvectorized 2-outcome `Switch` terminators
+/// (including `i8` switches inside loops that `ByteReductionsPass` / `ScanUnrollPass`
+/// did not vectorize) into a poison-free 64-bit bitmask test + `Branch`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SwitchBitTestPass;
+
+impl FunctionPass for SwitchBitTestPass {
+    fn name(&self) -> &'static str {
+        "switch-bit-test"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        _module: Option<&Module>,
+        cfg_opt: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if !cfg_opt.level.is_optimized() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        if lower_switches_to_bit_tests(func, false) {
+            Ok(PreservedAnalyses::CFG_ONLY)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
 /// Lowers 2-outcome `Switch` terminators with `>= 3` cases spanning `<= 64` values
 /// (e.g., byte character classes for JSON whitespace/escape/delimiters or regex tables)
 /// into a single poison-free 64-bit bitmask test + `Branch`.
-fn lower_switches_to_bit_tests(func: &mut Function) -> bool {
+///
+/// When `skip_loop_byte_switches` is true (during early `CfgSimplifyPass`), `i8`
+/// switches inside natural loops are preserved in canonical `Switch` form so
+/// `ByteReductionsPass` and `ScanUnrollPass` can vectorize them to NEON/SSE/AVX2;
+/// `SwitchBitTestPass` lowers any remaining unvectorized loop byte switches afterward.
+fn lower_switches_to_bit_tests(func: &mut Function, skip_loop_byte_switches: bool) -> bool {
     let mut changed = false;
+    let mut loop_blocks: Option<FxHashSet<BlockId>> = None;
     let num_blocks = func.blocks.len();
 
     for bi in 0..num_blocks {
@@ -364,6 +420,21 @@ fn lower_switches_to_bit_tests(func: &mut Function) -> bool {
         };
         if !(8..=64).contains(&bits) {
             continue;
+        }
+        if skip_loop_byte_switches && bits == 8 {
+            let in_loop = loop_blocks.get_or_insert_with(|| {
+                let cfg = CfgInfo::compute(func);
+                let dom = DomTree::compute(func, &cfg);
+                let loops = LoopForest::compute(func, &cfg, &dom);
+                let mut set = FxHashSet::default();
+                for lp in &loops.loops {
+                    set.extend(lp.blocks.iter().copied());
+                }
+                set
+            });
+            if in_loop.contains(&bb) {
+                continue;
+            }
         }
         let Some(sw) = func.aux_switches.get(inst.aux as usize) else {
             continue;
@@ -926,16 +997,28 @@ fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
             func.inst_links[cur.index()].block = new_bb;
             let inst = func.insts[cur.index()];
             if inst.op == Opcode::Phi {
-                new_words.clear();
-                func.for_each_phi_incoming(&inst, |pred, val| {
-                    if pred.is_valid() && pred.index() < old_n && keep[pred.index()] {
-                        new_words.push(remap[pred.index()].raw());
-                        new_words.push(val.raw());
+                let mut changed_phi = false;
+                func.for_each_phi_incoming(&inst, |pred, _| {
+                    if !pred.is_valid()
+                        || pred.index() >= old_n
+                        || !keep[pred.index()]
+                        || remap[pred.index()] != pred
+                    {
+                        changed_phi = true;
                     }
                 });
-                let (ops_start, ops_len) = func.push_operands(&new_words);
-                func.insts[cur.index()].ops_start = ops_start;
-                func.insts[cur.index()].ops_len = ops_len;
+                if changed_phi {
+                    new_words.clear();
+                    func.for_each_phi_incoming(&inst, |pred, val| {
+                        if pred.is_valid() && pred.index() < old_n && keep[pred.index()] {
+                            new_words.push(remap[pred.index()].raw());
+                            new_words.push(val.raw());
+                        }
+                    });
+                    let (ops_start, ops_len) = func.push_operands(&new_words);
+                    func.insts[cur.index()].ops_start = ops_start;
+                    func.insts[cur.index()].ops_len = ops_len;
+                }
             }
             cur = next;
         }
@@ -1962,17 +2045,39 @@ fn thread_correlated_branches(
             continue;
         }
         let mut pure_ok = true;
+        let mut non_phi_count = 0u32;
         let mut cur = func.blocks[mi].first_inst;
         while cur.is_valid() && cur != m_last {
             let op = func.insts[cur.index()].op;
             if op.is_eh_pad()
                 || !matches!(
                     op,
-                    Opcode::Phi | Opcode::ICmp | Opcode::Trunc | Opcode::ConstInt | Opcode::ConstZero
+                    Opcode::Phi
+                        | Opcode::ICmp
+                        | Opcode::Trunc
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Select
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Not
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::LShr
+                        | Opcode::ConstInt
+                        | Opcode::ConstZero
                 )
             {
                 pure_ok = false;
                 break;
+            }
+            if op != Opcode::Phi {
+                non_phi_count += 1;
+                if non_phi_count > 16 {
+                    pure_ok = false;
+                    break;
+                }
             }
             cur = func.inst_links[cur.index()].next;
         }
@@ -1986,7 +2091,6 @@ fn thread_correlated_branches(
 
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
 
-    // Only scan for external uses targeting candidate merge blocks.
     let mut is_cand = vec![false; num_blocks];
     let mut any_reach = false;
     for &m in &candidate_merges {
@@ -1999,37 +2103,12 @@ fn thread_correlated_branches(
         return false;
     }
 
-    let mut defines_external_value = vec![false; num_blocks];
-    for bi in 0..num_blocks {
-        let use_bb = BlockId::from_usize(bi);
-        let mut iid = func.blocks[bi].first_inst;
-        while iid.is_valid() {
-            let next = func.inst_links[iid.index()].next;
-            let inst = func.insts[iid.index()];
-            for_each_inst_value_use(func, &inst, |v| {
-                if let Some(meta) = func.value_meta(v)
-                    && !meta.flags.contains(ValueFlags::IS_PARAM)
-                {
-                    let def_iid = InstId::new(meta.def);
-                    if def_iid.index() < func.inst_links.len() {
-                        let def_bb = func.inst_links[def_iid.index()].block;
-                        if def_bb.is_valid()
-                            && def_bb != use_bb
-                            && def_bb.index() < num_blocks
-                            && is_cand[def_bb.index()]
-                        {
-                            defines_external_value[def_bb.index()] = true;
-                        }
-                    }
-                }
-            });
-            iid = next;
-        }
-    }
+    let mut touched_blocks: Vec<bool> = vec![false; num_blocks];
+    let mut threaded_any = false;
 
     for &m in &candidate_merges {
         let mi = m.index();
-        if !is_cand[mi] || defines_external_value[mi] {
+        if !is_cand[mi] || touched_blocks[mi] {
             continue;
         }
         let m_last = func.blocks[mi].last_inst;
@@ -2040,7 +2119,7 @@ fn thread_correlated_branches(
         let f_bb = BlockId::new(m_ops[2]);
 
         for &pred in cfg.preds(m) {
-            if pred == m || !cfg.is_reachable(pred) {
+            if pred == m || !cfg.is_reachable(pred) || touched_blocks[pred.index()] {
                 continue;
             }
             let p_last = func.blocks[pred.index()].last_inst;
@@ -2076,22 +2155,160 @@ fn thread_correlated_branches(
             let Some(target) = target else {
                 continue;
             };
-            if target == BlockId::new(0) || block_has_eh_pad(func, target) {
+            if target == BlockId::new(0)
+                || touched_blocks[target.index()]
+                || block_has_eh_pad(func, target)
+            {
                 continue;
             }
 
-            // Verify all Phis in `target` can safely receive an incoming edge from `pred`.
+            // Guard against bypassing an `UndefUse`/`PoisonUse` trap inside `m` along `pred`:
+            // any `Undef`/`Poison` value (direct or via a Phi incoming from `pred`) may only
+            // appear in the unselected arm of a `Select` whose condition folds along `pred`.
+            if !m_body_trap_free_along_pred(func, m, pred) {
+                continue;
+            }
+
+            // Collect values defined in `m` and blocks reachable from `target` without re-entering
+            // `m`. Redirecting `pred -> target` can only break dominance of `m`'s definitions at
+            // sites inside `reach_from_target` (excluding `target`'s Phis along `m`, handled below).
+            let mut m_defs: FxHashSet<ValueId> = FxHashSet::default();
+            for iid in func.block_insts(m) {
+                let res = func.insts[iid.index()].result;
+                if res.is_valid() {
+                    m_defs.insert(res);
+                }
+            }
+            let mut reach_from_target: FxHashSet<BlockId> = FxHashSet::default();
+            let mut work = vec![target];
+            reach_from_target.insert(target);
+            while let Some(cur_b) = work.pop() {
+                for &succ in cfg.succs(cur_b) {
+                    if succ != m && cfg.is_reachable(succ) && reach_from_target.insert(succ) {
+                        work.push(succ);
+                    }
+                }
+            }
+            // Exact loop-header / irreducibility guard:
+            // - Reject threading through a natural loop header `m` (any predecessor of `m` is
+            //   dominated by `m`), which would skip header Phis or corrupt backedge dominance.
+            // - Reject threading an outside predecessor `pred` into a cycle containing `m` and
+            //   `target` (creating a new irreducible entry), while allowing threading a merge
+            //   block `m` inside an enclosing loop when `pred` itself is inside that cycle.
+            let m_in_cycle = cfg
+                .preds(m)
+                .iter()
+                .any(|&mp| reach_from_target.contains(&mp));
+            if m_in_cycle {
+                let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+                let m_is_loop_header = cfg.preds(m).iter().any(|&mp| dom.dominates(m, mp));
+                let creates_outer_entry = !reach_from_target.contains(&pred);
+                if m_is_loop_header || creates_outer_entry {
+                    continue;
+                }
+            }
+
+            // For two-stage merges (e.g. `Result<Option<T>, E>` where `m` defines `phi_err`
+            // and `phi_some`, branches on `phi_err` to single-predecessor `ok_bb`, and `ok_bb`
+            // branches on `phi_some`), live `m` Phis whose uses in `reach_from_target` are all
+            // dominated by `target` can be hoisted into fresh Phis at the top of `target`.
+            let can_hoist_to_target = cfg.preds(target) == [m];
+            let mut hoist_phis: Vec<ValueId> = Vec::new();
+            let mut hoist_phi_set: FxHashSet<ValueId> = FxHashSet::default();
+            let mut ext_dom_ok = true;
+            if !m_defs.is_empty() {
+                'ext_check: for bi in 0..num_blocks {
+                    let use_bb = BlockId::from_usize(bi);
+                    if !cfg.is_reachable(use_bb) {
+                        continue;
+                    }
+                    let mut iid = func.blocks[bi].first_inst;
+                    while iid.is_valid() {
+                        let next = func.inst_links[iid.index()].next;
+                        let inst = func.insts[iid.index()];
+                        if inst.op == Opcode::Phi {
+                            func.for_each_phi_incoming(&inst, |inc_pred, inc_val| {
+                                if !ext_dom_ok || !m_defs.contains(&inc_val) {
+                                    return;
+                                }
+                                if inc_pred == m {
+                                    // Edge `m -> target` is checked via `target_phis` below;
+                                    // `m -> other_succ` retains `m` as immediate predecessor.
+                                    return;
+                                }
+                                if reach_from_target.contains(&inc_pred) {
+                                    let is_m_phi = func.value_meta(inc_val).is_some_and(|meta| {
+                                        !meta.flags.contains(ValueFlags::IS_PARAM)
+                                            && func.insts[meta.def as usize].op == Opcode::Phi
+                                    });
+                                    if use_bb != m && can_hoist_to_target && is_m_phi {
+                                        let dom = shared_dom
+                                            .get_or_insert_with(|| DomTree::compute(func, cfg));
+                                        if dom.dominates(target, inc_pred) {
+                                            if hoist_phi_set.insert(inc_val) {
+                                                hoist_phis.push(inc_val);
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    ext_dom_ok = false;
+                                }
+                            });
+                        } else if use_bb != m && reach_from_target.contains(&use_bb) {
+                            for_each_inst_value_use(func, &inst, |v| {
+                                if !ext_dom_ok || !m_defs.contains(&v) {
+                                    return;
+                                }
+                                let is_m_phi = func.value_meta(v).is_some_and(|meta| {
+                                    !meta.flags.contains(ValueFlags::IS_PARAM)
+                                        && func.insts[meta.def as usize].op == Opcode::Phi
+                                });
+                                if can_hoist_to_target && is_m_phi {
+                                    let dom = shared_dom
+                                        .get_or_insert_with(|| DomTree::compute(func, cfg));
+                                    if dom.dominates(target, use_bb) {
+                                        if hoist_phi_set.insert(v) {
+                                            hoist_phis.push(v);
+                                        }
+                                        return;
+                                    }
+                                }
+                                ext_dom_ok = false;
+                            });
+                        }
+                        if !ext_dom_ok {
+                            break 'ext_check;
+                        }
+                        iid = next;
+                    }
+                }
+            }
+            if !ext_dom_ok {
+                continue;
+            }
+
+            // Verify all Phis in `target` (and any `m` Phis hoisted into `target`) can safely
+            // receive an incoming edge from `pred`.
             let target_phis: Vec<InstId> = func
                 .block_insts(target)
                 .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
                 .collect();
-            if !target_phis.is_empty() && cfg.preds(target).contains(&pred) {
+            if (!target_phis.is_empty() || !hoist_phis.is_empty())
+                && cfg.preds(target).contains(&pred)
+            {
                 continue;
             }
 
-            let mut phi_additions: Vec<(InstId, ValueId)> = Vec::with_capacity(target_phis.len());
+            enum ThreadedPhiVal {
+                Existing(ValueId),
+                Const(wz_ir::TypeId, u128),
+            }
+            let mut phi_additions: Vec<(InstId, ThreadedPhiVal)> =
+                Vec::with_capacity(target_phis.len());
+            let mut hoist_phi_specs: Vec<(ValueId, wz_ir::TypeId, ValueId)> =
+                Vec::with_capacity(hoist_phis.len());
             let mut phis_ok = true;
-            if !target_phis.is_empty() {
+            if !target_phis.is_empty() || !hoist_phis.is_empty() {
                 let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
                 for &t_phi_id in &target_phis {
                     let t_phi = func.insts[t_phi_id.index()];
@@ -2105,11 +2322,60 @@ fn thread_correlated_branches(
                         phis_ok = false;
                         break;
                     };
-                    if !value_dominates_pred_end(func, dom, val_from_m, pred) {
+                    if !m_defs.contains(&val_from_m)
+                        && value_dominates_pred_end(func, dom, val_from_m, pred)
+                    {
+                        phi_additions.push((t_phi_id, ThreadedPhiVal::Existing(val_from_m)));
+                    } else if m_defs.contains(&val_from_m) {
+                        if let Some(resolved) =
+                            resolve_value_along_pred(func, m, pred, val_from_m, 0)
+                            && !m_defs.contains(&resolved)
+                            && value_dominates_pred_end(func, dom, resolved, pred)
+                        {
+                            phi_additions.push((t_phi_id, ThreadedPhiVal::Existing(resolved)));
+                        } else if let Some((bits, _)) =
+                            const_along_pred(func, m, pred, val_from_m, 0)
+                            && let Some(ty) = func.value_type(val_from_m)
+                        {
+                            phi_additions.push((t_phi_id, ThreadedPhiVal::Const(ty, bits)));
+                        } else {
+                            phis_ok = false;
+                            break;
+                        }
+                    } else {
                         phis_ok = false;
                         break;
                     }
-                    phi_additions.push((t_phi_id, val_from_m));
+                }
+                if phis_ok {
+                    for &m_phi_val in &hoist_phis {
+                        let Some(ty) = func.value_type(m_phi_val) else {
+                            phis_ok = false;
+                            break;
+                        };
+                        let Some(meta) = func.value_meta(m_phi_val) else {
+                            phis_ok = false;
+                            break;
+                        };
+                        let m_phi_inst = func.insts[meta.def as usize];
+                        let mut pred_val = None;
+                        func.for_each_phi_incoming(&m_phi_inst, |p, v| {
+                            if pred_val.is_none() && p == pred {
+                                pred_val = Some(v);
+                            }
+                        });
+                        let Some(pred_val) = pred_val else {
+                            phis_ok = false;
+                            break;
+                        };
+                        if m_defs.contains(&pred_val)
+                            || !value_dominates_pred_end(func, dom, pred_val, pred)
+                        {
+                            phis_ok = false;
+                            break;
+                        }
+                        hoist_phi_specs.push((m_phi_val, ty, pred_val));
+                    }
                 }
             }
             if !phis_ok {
@@ -2124,7 +2390,13 @@ fn thread_correlated_branches(
                 PredArm::BranchFalse => func.operand_pool[start + 2] = target.raw(),
             }
             remove_phi_incoming(func, m, pred);
-            for (t_phi_id, val) in phi_additions {
+            for (t_phi_id, phi_val) in phi_additions {
+                let val = match phi_val {
+                    ThreadedPhiVal::Existing(v) => v,
+                    ThreadedPhiVal::Const(ty, bits) => {
+                        insert_const_int_before(func, p_last, ty, bits)
+                    }
+                };
                 let inst = func.insts[t_phi_id.index()];
                 let mut words = Vec::new();
                 func.for_each_phi_incoming(&inst, |p, v| {
@@ -2137,12 +2409,78 @@ fn thread_correlated_branches(
                 func.insts[t_phi_id.index()].ops_start = ops_start;
                 func.insts[t_phi_id.index()].ops_len = ops_len;
             }
+            for (m_phi_val, ty, pred_val) in hoist_phi_specs {
+                let est_iid = func.insts.len() as u32;
+                let new_phi = func.alloc_value(est_iid, ty, ValueFlags::NONE);
+                let (ops_start, ops_len) =
+                    func.push_operands(&[m.raw(), m_phi_val.raw(), pred.raw(), pred_val.raw()]);
+                let anchor = func.blocks[target.index()].first_inst;
+                let new_iid = func.insert_inst_before(
+                    anchor,
+                    Inst {
+                        op: Opcode::Phi,
+                        flags: InstFlags::NONE,
+                        result: new_phi,
+                        ops_start,
+                        ops_len,
+                        aux: 0,
+                    },
+                );
+                func.values[new_phi.index()].def = new_iid.raw();
 
-            return true;
+                for &ubb in &reach_from_target {
+                    if ubb == m {
+                        continue;
+                    }
+                    let iids: Vec<InstId> = func.block_insts(ubb).collect();
+                    for use_iid in iids {
+                        let inst = func.insts[use_iid.index()];
+                        if inst.op != Opcode::Phi {
+                            crate::passes::util::replace_use_in_inst(
+                                func, use_iid, m_phi_val, new_phi,
+                            );
+                        }
+                    }
+                }
+                for bi in 0..num_blocks {
+                    let ubb = BlockId::from_usize(bi);
+                    if ubb == m || !cfg.is_reachable(ubb) {
+                        continue;
+                    }
+                    let mut iid = func.blocks[bi].first_inst;
+                    while iid.is_valid() {
+                        let next = func.inst_links[iid.index()].next;
+                        let inst = func.insts[iid.index()];
+                        if inst.op != Opcode::Phi {
+                            break;
+                        }
+                        let (p_start, p_len) = crate::passes::util::operand_pool_span(func, &inst);
+                        let mut i = 0;
+                        while i + 1 < p_len {
+                            let inc_bb = BlockId::new(func.operand_pool[p_start + i]);
+                            let inc_v = ValueId::new(func.operand_pool[p_start + i + 1]);
+                            if inc_bb != m
+                                && reach_from_target.contains(&inc_bb)
+                                && inc_v == m_phi_val
+                            {
+                                func.operand_pool[p_start + i + 1] = new_phi.raw();
+                            }
+                            i += 2;
+                        }
+                        iid = next;
+                    }
+                }
+            }
+
+            touched_blocks[mi] = true;
+            touched_blocks[pred.index()] = true;
+            touched_blocks[target.index()] = true;
+            threaded_any = true;
+            break;
         }
     }
 
-    false
+    threaded_any
 }
 
 /// Threads a correlated `Option<&T>` null-check diamond (`src -> {p_null, p_nonnull} -> m -> {exit_null, exit_nonnull}`),
@@ -2397,7 +2735,18 @@ fn thread_full_phi_merge_branches(
             if op.is_eh_pad()
                 || !matches!(
                     op,
-                    Opcode::Phi | Opcode::ICmp | Opcode::Trunc | Opcode::ConstInt | Opcode::ConstZero
+                    Opcode::Phi
+                        | Opcode::ICmp
+                        | Opcode::Trunc
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Not
+                        | Opcode::LShr
+                        | Opcode::ConstInt
+                        | Opcode::ConstZero
                 )
             {
                 pure_ok = false;
@@ -2476,6 +2825,9 @@ fn thread_full_phi_merge_branches(
                 }
                 _ => return None,
             };
+            if !m_body_trap_free_along_pred(func, m, pred) {
+                return None;
+            }
             let target = determine_threaded_target(func, m, cond, t_bb, f_bb, pred, &p_term)?;
             Some((kind, target))
         };
@@ -2812,7 +3164,6 @@ fn thread_null_check_diamond(
     if candidate_merges.is_empty() {
         return false;
     }
-
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
 
     for &m in &candidate_merges {
@@ -3179,76 +3530,300 @@ fn determine_threaded_target(
         }
     }
 
-    // Resolve `cond`'s defining instruction if inside `m`.
-    let meta = func.value_meta(cond)?;
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return None;
-    }
-    let cond_iid = InstId::new(meta.def);
-    if func.inst_links.get(cond_iid.index())?.block != m {
-        return None;
-    }
-    let cond_inst = func.insts[cond_iid.index()];
-
-    // Case B: `cond` is a Phi in `m` with constant incoming for `pred`.
-    if cond_inst.op == Opcode::Phi {
-        let mut inc_v = None;
-        func.for_each_phi_incoming(&cond_inst, |p, v| {
-            if inc_v.is_none() && p == pred {
-                inc_v = Some(v);
-            }
-        });
-        let inc_v = inc_v?;
-        let (bits, _) = const_int_of(func, inc_v)?;
-        return Some(if bits != 0 { t_bb } else { f_bb });
-    }
-
-    // Case B2: `cond` is `Trunc(v)` to `i1` in `m` where `v` resolves to a constant along `pred -> m`.
-    if cond_inst.op == Opcode::Trunc {
-        let c_ops = func.inst_raw_operands(&cond_inst);
-        if let Some(&src_raw) = c_ops.first()
-            && let Some((bits, _)) = const_along_pred(func, m, pred, ValueId::new(src_raw))
-        {
-            return Some(if (bits & 1) != 0 { t_bb } else { f_bb });
-        }
-        return None;
-    }
-
-    // Case C: `cond` is `ICmp(pred, lhs, rhs)` in `m` where each operand resolves to a constant
-    // along `pred -> m` (either directly constant or via a Phi in `m`).
-    if cond_inst.op == Opcode::ICmp {
-        let cmp_pred = ICmpPred::from_u16(cond_inst.aux)?;
-        let c_ops = func.inst_raw_operands(&cond_inst);
-        if c_ops.len() < 2 {
-            return None;
-        }
-        let lhs_c = const_along_pred(func, m, pred, ValueId::new(c_ops[0]))?;
-        let rhs_c = const_along_pred(func, m, pred, ValueId::new(c_ops[1]))?;
-        if lhs_c.1 != rhs_c.1 {
-            return None;
-        }
-        let w = lhs_c.1;
-        let sa = sign_extend_bits(lhs_c.0, w);
-        let sb = sign_extend_bits(rhs_c.0, w);
-        let res = match cmp_pred {
-            ICmpPred::Eq => lhs_c.0 == rhs_c.0,
-            ICmpPred::Ne => lhs_c.0 != rhs_c.0,
-            ICmpPred::Ult => lhs_c.0 < rhs_c.0,
-            ICmpPred::Ule => lhs_c.0 <= rhs_c.0,
-            ICmpPred::Ugt => lhs_c.0 > rhs_c.0,
-            ICmpPred::Uge => lhs_c.0 >= rhs_c.0,
-            ICmpPred::Slt => sa < sb,
-            ICmpPred::Sle => sa <= sb,
-            ICmpPred::Sgt => sa > sb,
-            ICmpPred::Sge => sa >= sb,
-        };
-        return Some(if res { t_bb } else { f_bb });
+    // Case B: Evaluate `cond` symbolically along incoming edge `pred -> m` across `Phi`
+    // (including values correlated with `pred`'s own `Branch` terminator), `Select`,
+    // casts (`Trunc`/`ZExt`/`SExt`), bitwise (`And(phi, mask)` etc.), wrapping `Add`/`Sub`,
+    // `LShr`, and `ICmp` defined inside `m`.
+    if let Some((bits, _)) = const_along_pred_with_term(func, m, pred, Some(p_term), cond, 0) {
+        return Some(if (bits & 1) != 0 { t_bb } else { f_bb });
     }
 
     None
 }
 
-fn const_along_pred(func: &Function, m: BlockId, pred: BlockId, v: ValueId) -> Option<(u128, u8)> {
+fn branch_arm_val_for(
+    func: &Function,
+    m: BlockId,
+    p_term: &Inst,
+    v: ValueId,
+    depth: u32,
+) -> Option<(u128, u8)> {
+    if depth > 4 || p_term.op != Opcode::Branch {
+        return None;
+    }
+    let p_ops = func.inst_raw_operands(p_term);
+    if p_ops.len() < 3 {
+        return None;
+    }
+    let bc = ValueId::new(p_ops[0]);
+    let pt = BlockId::new(p_ops[1]);
+    let pf = BlockId::new(p_ops[2]);
+    let arm = if pt == m && pf != m {
+        1u128
+    } else if pf == m && pt != m {
+        0u128
+    } else {
+        return None;
+    };
+    if v == bc {
+        return Some((arm, 1));
+    }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::ZExt if !ops.is_empty() => {
+            let w = meta.ty.int_bits()?;
+            let (b, _) = branch_arm_val_for(func, m, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(b, w), w))
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let w = meta.ty.int_bits()?;
+            let (b, sw) = branch_arm_val_for(func, m, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(sign_extend_bits(b, sw) as u128, w), w))
+        }
+        Opcode::Trunc if !ops.is_empty() => {
+            let w = meta.ty.int_bits()?;
+            let (b, _) = branch_arm_val_for(func, m, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(b, w), w))
+        }
+        Opcode::And if ops.len() >= 2 => {
+            let w = meta.ty.int_bits()?;
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            if let Some((cm, _)) = const_int_of(func, rhs) {
+                let (b, _) = branch_arm_val_for(func, m, p_term, lhs, depth + 1)?;
+                Some((mask_bits(b & cm, w), w))
+            } else if let Some((cm, _)) = const_int_of(func, lhs) {
+                let (b, _) = branch_arm_val_for(func, m, p_term, rhs, depth + 1)?;
+                Some((mask_bits(b & cm, w), w))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_undef_or_poison_val(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    matches!(
+        func.insts.get(meta.def as usize).map(|i| i.op),
+        Some(Opcode::ConstUndef | Opcode::ConstPoison)
+    )
+}
+
+/// Ensures no `Undef`/`Poison` value (direct or via a Phi incoming from `pred`) is consumed by
+/// a non-`Select` instruction (or the selected arm/condition of a `Select`) inside `m`.
+fn m_body_trap_free_along_pred(func: &Function, m: BlockId, pred: BlockId) -> bool {
+    let mut bad_phis: FxHashSet<ValueId> = FxHashSet::default();
+    for iid in func.block_insts(m) {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Phi {
+            break;
+        }
+        let mut inc_bad = false;
+        func.for_each_phi_incoming(&inst, |p, val| {
+            if p == pred && is_undef_or_poison_val(func, val) {
+                inc_bad = true;
+            }
+        });
+        if inc_bad && inst.result.is_valid() {
+            bad_phis.insert(inst.result);
+        }
+    }
+    let is_bad = |v: ValueId| bad_phis.contains(&v) || is_undef_or_poison_val(func, v);
+    let m_last = func.blocks[m.index()].last_inst;
+    for iid in func.block_insts(m) {
+        if iid == m_last {
+            break;
+        }
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            continue;
+        }
+        if inst.op == Opcode::Select {
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 3 {
+                return false;
+            }
+            let c = ValueId::new(ops[0]);
+            let tv = ValueId::new(ops[1]);
+            let fv = ValueId::new(ops[2]);
+            if is_bad(c) {
+                return false;
+            }
+            let t_bad = is_bad(tv);
+            let f_bad = is_bad(fv);
+            if t_bad || f_bad {
+                let Some((cb, _)) = const_along_pred(func, m, pred, c, 0) else {
+                    return false;
+                };
+                if (cb & 1) != 0 && t_bad {
+                    return false;
+                }
+                if (cb & 1) == 0 && f_bad {
+                    return false;
+                }
+            }
+            continue;
+        }
+        let mut uses_bad = false;
+        for_each_inst_value_use(func, &inst, |v| {
+            if is_bad(v) {
+                uses_bad = true;
+            }
+        });
+        if uses_bad {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether evaluating `v` inside `m` along `pred` cannot introduce `Poison`/`Undef`
+/// (used for short-circuiting `0 & unknown` / `1 | unknown` boolean ops).
+fn expr_poison_free_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    v: ValueId,
+    depth: u32,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if const_int_of(func, v).is_some() {
+        return true;
+    }
+    if is_undef_or_poison_val(func, v) {
+        return false;
+    }
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return true;
+    }
+    let def_iid = InstId::new(meta.def);
+    if func.inst_links.get(def_iid.index()).map(|l| l.block) != Some(m) {
+        // Defined outside `m`: already evaluated before entering `m` along `pred`.
+        return true;
+    }
+    let inst = func.insts[def_iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::Phi => {
+            let mut inc_v = None;
+            func.for_each_phi_incoming(&inst, |p, val| {
+                if inc_v.is_none() && p == pred {
+                    inc_v = Some(val);
+                }
+            });
+            inc_v.is_some_and(|val| !is_undef_or_poison_val(func, val))
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let c = ValueId::new(ops[0]);
+            if let Some((cb, _)) = const_along_pred(func, m, pred, c, depth + 1) {
+                let chosen = if (cb & 1) != 0 {
+                    ValueId::new(ops[1])
+                } else {
+                    ValueId::new(ops[2])
+                };
+                expr_poison_free_along_pred(func, m, pred, chosen, depth + 1)
+            } else {
+                expr_poison_free_along_pred(func, m, pred, c, depth + 1)
+                    && expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)
+                    && expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[2]), depth + 1)
+            }
+        }
+        Opcode::Trunc | Opcode::ZExt | Opcode::SExt | Opcode::Not if !ops.is_empty() => {
+            expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)
+        }
+        Opcode::And | Opcode::Or | Opcode::Xor | Opcode::ICmp if ops.len() >= 2 => {
+            expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)
+                && expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)
+        }
+        Opcode::Add | Opcode::Sub if ops.len() >= 2 && inst.flags == InstFlags::NONE => {
+            expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)
+                && expr_poison_free_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn resolve_value_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    v: ValueId,
+    depth: u32,
+) -> Option<ValueId> {
+    if depth > 8 {
+        return None;
+    }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return Some(v);
+    }
+    let def_iid = InstId::new(meta.def);
+    if func.inst_links.get(def_iid.index())?.block != m {
+        return Some(v);
+    }
+    let inst = func.insts[def_iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::Phi => {
+            let mut inc_v = None;
+            func.for_each_phi_incoming(&inst, |p, val| {
+                if inc_v.is_none() && p == pred {
+                    inc_v = Some(val);
+                }
+            });
+            inc_v
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let (cb, _) = const_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let chosen = if (cb & 1) != 0 {
+                ValueId::new(ops[1])
+            } else {
+                ValueId::new(ops[2])
+            };
+            resolve_value_along_pred(func, m, pred, chosen, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn const_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    v: ValueId,
+    depth: u32,
+) -> Option<(u128, u8)> {
+    const_along_pred_with_term(func, m, pred, None, v, depth)
+}
+
+fn const_along_pred_with_term(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    p_term: Option<&Inst>,
+    v: ValueId,
+    depth: u32,
+) -> Option<(u128, u8)> {
+    if depth > 8 {
+        return None;
+    }
     if let Some(c) = const_int_of(func, v) {
         return Some(c);
     }
@@ -3261,16 +3836,188 @@ fn const_along_pred(func: &Function, m: BlockId, pred: BlockId, v: ValueId) -> O
         return None;
     }
     let inst = func.insts[def_iid.index()];
-    if inst.op != Opcode::Phi {
-        return None;
-    }
-    let mut inc_v = None;
-    func.for_each_phi_incoming(&inst, |p, val| {
-        if inc_v.is_none() && p == pred {
-            inc_v = Some(val);
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::Phi => {
+            let mut inc_v = None;
+            func.for_each_phi_incoming(&inst, |p, val| {
+                if inc_v.is_none() && p == pred {
+                    inc_v = Some(val);
+                }
+            });
+            let inc_v = inc_v?;
+            const_int_of(func, inc_v)
+                .or_else(|| p_term.and_then(|pt| branch_arm_val_for(func, m, pt, inc_v, 0)))
         }
-    });
-    const_int_of(func, inc_v?)
+        Opcode::Select if ops.len() >= 3 => {
+            let (cb, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            let chosen = if (cb & 1) != 0 {
+                ValueId::new(ops[1])
+            } else {
+                ValueId::new(ops[2])
+            };
+            const_along_pred_with_term(func, m, pred, p_term, chosen, depth + 1)
+        }
+        Opcode::Trunc if !ops.is_empty() => {
+            let dw = meta.ty.int_bits()?;
+            let (sb, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(sb, dw), dw))
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            let dw = meta.ty.int_bits()?;
+            let (sb, sw) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(mask_bits(sb, sw), dw), dw))
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let dw = meta.ty.int_bits()?;
+            let (sb, sw) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(sign_extend_bits(sb, sw) as u128, dw), dw))
+        }
+        Opcode::Not if !ops.is_empty() => {
+            let w = meta.ty.int_bits()?;
+            let (a, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            Some((mask_bits(!a, w), w))
+        }
+        Opcode::And if ops.len() >= 2 => {
+            let w = meta.ty.int_bits()?;
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            let ca = const_along_pred_with_term(func, m, pred, p_term, lhs, depth + 1);
+            let cb = const_along_pred_with_term(func, m, pred, p_term, rhs, depth + 1);
+            match (ca, cb) {
+                (Some((a, _)), Some((b, _))) => Some((mask_bits(a & b, w), w)),
+                (Some((0, _)), None)
+                    if expr_poison_free_along_pred(func, m, pred, rhs, depth + 1) =>
+                {
+                    Some((0, w))
+                }
+                (None, Some((0, _)))
+                    if expr_poison_free_along_pred(func, m, pred, lhs, depth + 1) =>
+                {
+                    Some((0, w))
+                }
+                _ => None,
+            }
+        }
+        Opcode::Or if ops.len() >= 2 => {
+            let w = meta.ty.int_bits()?;
+            let mask = mask_bits(u128::MAX, w);
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            let ca = const_along_pred_with_term(func, m, pred, p_term, lhs, depth + 1);
+            let cb = const_along_pred_with_term(func, m, pred, p_term, rhs, depth + 1);
+            match (ca, cb) {
+                (Some((a, _)), Some((b, _))) => Some((mask_bits(a | b, w), w)),
+                (Some((a, _)), None)
+                    if mask_bits(a, w) == mask
+                        && expr_poison_free_along_pred(func, m, pred, rhs, depth + 1) =>
+                {
+                    Some((mask, w))
+                }
+                (None, Some((b, _)))
+                    if mask_bits(b, w) == mask
+                        && expr_poison_free_along_pred(func, m, pred, lhs, depth + 1) =>
+                {
+                    Some((mask, w))
+                }
+                _ => None,
+            }
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let w = meta.ty.int_bits()?;
+            let (a, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            let (b, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[1]), depth + 1)?;
+            Some((mask_bits(a ^ b, w), w))
+        }
+        Opcode::LShr if ops.len() >= 2 && inst.flags == InstFlags::NONE => {
+            let w = meta.ty.int_bits()?;
+            let (a, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            let (b, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[1]), depth + 1)?;
+            if b >= u128::from(w) {
+                return None;
+            }
+            Some((mask_bits(mask_bits(a, w) >> (b as u32), w), w))
+        }
+        Opcode::Add | Opcode::Sub if ops.len() >= 2 => {
+            let w = meta.ty.int_bits()?;
+            let (a, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            let (b, _) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[1]), depth + 1)?;
+            let ua = mask_bits(a, w);
+            let ub = mask_bits(b, w);
+            let res = if inst.op == Opcode::Add {
+                mask_bits(ua.wrapping_add(ub), w)
+            } else {
+                mask_bits(ua.wrapping_sub(ub), w)
+            };
+            if inst.flags.contains(InstFlags::NUW) {
+                let overflow = if inst.op == Opcode::Add {
+                    if w == 128 {
+                        ua.checked_add(ub).is_none()
+                    } else {
+                        ua + ub > mask_bits(u128::MAX, w)
+                    }
+                } else {
+                    ua < ub
+                };
+                if overflow {
+                    return None;
+                }
+            }
+            if inst.flags.contains(InstFlags::NSW) {
+                let sa = sign_extend_bits(ua, w);
+                let sb = sign_extend_bits(ub, w);
+                let sr = sign_extend_bits(res, w);
+                let ok = if inst.op == Opcode::Add {
+                    sa.checked_add(sb) == Some(sr)
+                } else {
+                    sa.checked_sub(sb) == Some(sr)
+                };
+                if !ok {
+                    return None;
+                }
+            }
+            Some((res, w))
+        }
+        Opcode::ICmp if ops.len() >= 2 && meta.ty == wz_ir::TypeId::I1 => {
+            let cmp_pred = ICmpPred::from_u16(inst.aux)?;
+            let (a, wa) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
+            let (b, wb) =
+                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[1]), depth + 1)?;
+            if wa != wb {
+                return None;
+            }
+            let ua = mask_bits(a, wa);
+            let ub = mask_bits(b, wa);
+            let sa = sign_extend_bits(ua, wa);
+            let sb = sign_extend_bits(ub, wa);
+            let res = match cmp_pred {
+                ICmpPred::Eq => ua == ub,
+                ICmpPred::Ne => ua != ub,
+                ICmpPred::Ult => ua < ub,
+                ICmpPred::Ule => ua <= ub,
+                ICmpPred::Ugt => ua > ub,
+                ICmpPred::Uge => ua >= ub,
+                ICmpPred::Slt => sa < sb,
+                ICmpPred::Sle => sa <= sb,
+                ICmpPred::Sgt => sa > sb,
+                ICmpPred::Sge => sa >= sb,
+            };
+            Some((u128::from(res), 1))
+        }
+        _ => None,
+    }
 }
 
 fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
@@ -4022,5 +4769,376 @@ mod tests {
             .block_insts(BlockId::new(0))
             .any(|iid| f.insts[iid.index()].op == Opcode::LShr);
         assert!(has_lshr, "bit-test lowering must emit LShr on 64-bit mask");
+    }
+
+    #[test]
+    fn cfg_simplify_threads_option_u8_select_peek_diamond_parse_decimal() {
+        // Models `serde_json::de::Deserializer::parse_decimal`:
+        // loop checking `idx < len`, `pred_some` loads `b = ptr[idx]`, `pred_none` yields `(0, undef)`,
+        // merge `M` computes `val = select(phi_disc, phi_val, 0)`, `digit = val - 0x30`,
+        // `is_digit = digit <=u 9`, branching to `digit_bb` (which uses `digit`!) vs `exit_bb`.
+        // Threading `pred_none -> exit_bb` collapses `M`'s Phis to constants so `Select` vanishes!
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let digits_buf = mb.add_data(
+            "DEC_DIGITS",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"12345x".to_vec(),
+        );
+        let kernel = mb.declare_function(
+            "parse_decimal_peek",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let ptr = fb.param(0);
+            let len = fb.param(1);
+
+            let entry = fb.create_block();
+            let loop_hdr = fb.create_block();
+            let pred_some = fb.create_block();
+            let pred_none = fb.create_block();
+            let merge_m = fb.create_block();
+            let digit_bb = fb.create_block();
+            let exit_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let z64 = fb.const_zero(TypeId::I64);
+            let one64 = fb.const_int(TypeId::I64, 1);
+            let ten64 = fb.const_int(TypeId::I64, 10);
+            let c1_1 = fb.const_int(TypeId::I1, 1);
+            let c0_1 = fb.const_zero(TypeId::I1);
+            let c0_8 = fb.const_zero(TypeId::I8);
+            let undef_8 = fb.const_undef(TypeId::I8);
+            let c30_8 = fb.const_int(TypeId::I8, 0x30);
+            let c9_8 = fb.const_int(TypeId::I8, 9);
+            fb.jump(loop_hdr);
+
+            fb.switch_to_block(loop_hdr);
+            let (idx_id, idx) = fb.phi(TypeId::I64, &[(entry, z64)]);
+            let (acc_id, acc) = fb.phi(TypeId::I64, &[(entry, z64)]);
+            let has = fb.icmp(ICmpPred::Ult, idx, len);
+            fb.branch(has, pred_some, pred_none);
+
+            fb.switch_to_block(pred_some);
+            let p = fb.ptr_offset(ptr, idx);
+            let b = fb.load(p, TypeId::I8, 1);
+            fb.jump(merge_m);
+
+            fb.switch_to_block(pred_none);
+            fb.jump(merge_m);
+
+            fb.switch_to_block(merge_m);
+            let (_, phi_disc) = fb.phi(TypeId::I1, &[(pred_some, c1_1), (pred_none, c0_1)]);
+            let (_, phi_val) = fb.phi(TypeId::I8, &[(pred_some, b), (pred_none, undef_8)]);
+            let val = fb.select(phi_disc, phi_val, c0_8);
+            let digit = fb.binop(Opcode::Sub, InstFlags::NONE, val, c30_8);
+            let is_digit = fb.icmp(ICmpPred::Ule, digit, c9_8);
+            fb.branch(is_digit, digit_bb, exit_bb);
+
+            fb.switch_to_block(digit_bb);
+            let d64 = fb.cast(Opcode::ZExt, digit, TypeId::I64);
+            let acc10 = fb.mul(acc, ten64);
+            let acc_next = fb.add(acc10, d64);
+            let idx_next = fb.add(idx, one64);
+            fb.add_phi_incoming(idx_id, digit_bb, idx_next);
+            fb.add_phi_incoming(acc_id, digit_bb, acc_next);
+            fb.jump(loop_hdr);
+
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let driver = mb.declare_function(
+            "driver_parse_dec",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let len = fb.param(0);
+            let base = fb.addr_of_data(digits_buf);
+            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        for test_len in [0i64, 1, 3, 5, 6] {
+            let after = diff_check_pass(
+                &module,
+                &CfgSimplifyPass,
+                driver,
+                &[InterpValue::i64(test_len)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .expect("parse_decimal Option<u8> select diamond threading must preserve semantics");
+
+            let kfn = after.defined_func(kernel).unwrap();
+            // After threading `pred_none -> exit_bb`, `merge_m` merges into `pred_some` and
+            // `phi_disc` simplifies to constant `1`, so zero I1 Phis remain!
+            let has_i1_phi = (0..kfn.blocks.len()).any(|bi| {
+                kfn.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                    let inst = kfn.insts[iid.index()];
+                    inst.op == Opcode::Phi && kfn.value_type(inst.result) == Some(TypeId::I1)
+                })
+            });
+            assert!(
+                !has_i1_phi,
+                "Option<u8> discriminant Phi should collapse after threading pred_none -> exit_bb"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_rejects_loop_header_threading_that_breaks_backedge_phi_dominance() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "loop_hdr_backedge_phi",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let limit = fb.param(0);
+            let pred = fb.create_block();
+            let hdr_m = fb.create_block();
+            let tgt = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(pred);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr_m);
+
+            fb.switch_to_block(hdr_m);
+            let (p_id, p) = fb.phi(TypeId::I64, &[(pred, zero)]);
+            let next = fb.add(p, one);
+            let is_zero = fb.icmp(ICmpPred::Eq, p, zero);
+            fb.branch(is_zero, tgt, exit);
+
+            fb.switch_to_block(tgt);
+            let check = fb.icmp(ICmpPred::Ult, zero, limit);
+            fb.branch(check, latch, exit);
+
+            fb.switch_to_block(latch);
+            fb.add_phi_incoming(p_id, latch, next);
+            fb.jump(hdr_m);
+
+            fb.switch_to_block(exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(hdr_m, p), (tgt, limit)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        for lim in [0i64, 1, 5] {
+            let after = diff_check_pass(
+                &module,
+                &CfgSimplifyPass,
+                fid,
+                &[InterpValue::i64(lim)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .expect("loop header threading must not break backedge Phi dominance");
+            wz_ir::verify_function(&after, fid).expect("post-pass IR must verify");
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_threads_and_mask_merge_inside_enclosing_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "loop_inner_option_and_merge",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (p_zero, merge, cont_bb, done_bb);
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            p_zero = fb.create_block();
+            let p_one = fb.create_block();
+            merge = fb.create_block();
+            cont_bb = fb.create_block();
+            done_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let zero_i8 = fb.const_zero(TypeId::I8);
+            let one_i8 = fb.const_int(TypeId::I8, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, p_zero, p_one);
+
+            fb.switch_to_block(p_zero);
+            fb.jump(merge);
+
+            fb.switch_to_block(p_one);
+            fb.jump(merge);
+
+            // Merge inside enclosing loop testing `ICmp(Ne, And(phi_i8, 1), 0)`.
+            fb.switch_to_block(merge);
+            let (_, tag) = fb.phi(TypeId::I8, &[(p_zero, zero_i8), (p_one, one_i8)]);
+            let masked = fb.binop(Opcode::And, InstFlags::NONE, tag, one_i8);
+            let nz = fb.icmp(ICmpPred::Ne, masked, zero_i8);
+            fb.branch(nz, done_bb, cont_bb);
+
+            fb.switch_to_block(cont_bb);
+            let next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, cont_bb, next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(done_bb);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        for nv in [0i64, 1, 4] {
+            let after = diff_check_pass(
+                &module,
+                &CfgSimplifyPass,
+                fid,
+                &[InterpValue::i64(nv)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .expect("inner-loop merge threading must preserve semantics");
+            wz_ir::verify_function(&after, fid).expect("post-pass IR must verify");
+            let f = after.defined_func(fid).unwrap();
+            let cinfo = CfgInfo::compute(f);
+            let _ = (p_zero, cont_bb, done_bb);
+            assert!(
+                !cinfo.is_reachable(merge),
+                "inner-loop And(phi, 1) merge block must be threaded and pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_threads_result_option_two_stage_merge() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "result_option_two_stage",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (p_err, p_none, p_some, err_bb, some_bb, none_bb);
+        {
+            let mut fb = mb.build_function(fid);
+            let kind = fb.param(0);
+            let payload = fb.param(1);
+            let entry = fb.create_block();
+            p_none = fb.create_block();
+            p_some = fb.create_block();
+            p_err = fb.create_block();
+            let m_res = fb.create_block();
+            let ok_bb = fb.create_block();
+            err_bb = fb.create_block();
+            some_bb = fb.create_block();
+            none_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c0_i8 = fb.const_zero(TypeId::I8);
+            let c1_i8 = fb.const_int(TypeId::I8, 1);
+            let c99 = fb.const_int(TypeId::I64, 99);
+            fb.switch(kind, p_err, vec![(0, p_none), (1, p_some)]);
+
+            fb.switch_to_block(p_none);
+            fb.jump(m_res);
+
+            fb.switch_to_block(p_some);
+            fb.jump(m_res);
+
+            fb.switch_to_block(p_err);
+            fb.jump(m_res);
+
+            // Stage 1 merge: Result<Option<i64>, ()>
+            fb.switch_to_block(m_res);
+            let (_, phi_err) = fb.phi(TypeId::I8, &[(p_none, c0_i8), (p_some, c0_i8), (p_err, c1_i8)]);
+            let (_, phi_some) = fb.phi(TypeId::I8, &[(p_none, c0_i8), (p_some, c1_i8), (p_err, c0_i8)]);
+            let (_, phi_val) = fb.phi(TypeId::I64, &[(p_none, c0), (p_some, payload), (p_err, c0)]);
+            let is_err = fb.icmp(ICmpPred::Ne, phi_err, c0_i8);
+            fb.branch(is_err, err_bb, ok_bb);
+
+            // Stage 2 merge: Option<i64> (single pred `m_res`).
+            fb.switch_to_block(ok_bb);
+            let is_some = fb.icmp(ICmpPred::Ne, phi_some, c0_i8);
+            fb.branch(is_some, some_bb, none_bb);
+
+            fb.switch_to_block(err_bb);
+            fb.ret(&[c99]);
+
+            fb.switch_to_block(some_bb);
+            let out = fb.add(phi_val, c1);
+            fb.ret(&[out]);
+
+            fb.switch_to_block(none_bb);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.add_function_pass(crate::passes::InstCombinePass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        for (k, p) in [(0i64, 42), (1, 42), (2, 42)] {
+            let after_cfg = diff_check_pass(
+                &module,
+                &CfgSimplifyPass,
+                fid,
+                &[InterpValue::i64(k), InterpValue::i64(p)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .expect("Result<Option<T>, E> two-stage threading must preserve semantics");
+            wz_ir::verify_function(&after_cfg, fid).expect("post-pass IR must verify");
+            let _ = (p_err, p_none, p_some, err_bb, some_bb, none_bb);
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                fid,
+                &[InterpValue::i64(k), InterpValue::i64(p)],
+                InterpConfig::default(),
+            )
+            .expect("post-cleanup IR must preserve semantics");
+            wz_ir::verify_function(&after, fid).expect("post-cleanup IR must verify");
+            let f = after.defined_func(fid).unwrap();
+            let cinfo = CfgInfo::compute(f);
+            let has_phi = cinfo.rpo().iter().any(|&b| {
+                f.block_insts(b)
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Phi)
+            });
+            assert!(
+                !has_phi,
+                "both Result and Option tag Phis should collapse completely after 2-stage threading"
+            );
+        }
     }
 }

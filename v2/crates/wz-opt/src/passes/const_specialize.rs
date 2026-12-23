@@ -37,7 +37,7 @@ impl ModulePass for ConstSpecializePass {
         &self,
         module: &mut Module,
         cfg: &OptPipelineConfig,
-        _analyses: &mut AnalysisCache,
+        analyses: &mut AnalysisCache,
         _wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
         if cfg.level != OptLevel::Aggressive || crate::optimize_for_size(cfg.level) {
@@ -173,6 +173,7 @@ impl ModulePass for ConstSpecializePass {
                 );
                 cloned.id = new_fid;
                 *module.defined_func_mut(new_fid).unwrap() = cloned;
+                analyses.copy_effect_summary(callee_id, new_fid);
 
                 clone_map.insert(key, new_fid);
                 clones_per_callee.insert(callee_id, per_callee + 1);
@@ -190,7 +191,11 @@ impl ModulePass for ConstSpecializePass {
         }
 
         if changed {
-            Ok(PreservedAnalyses::NONE)
+            // Specialized clones inherit their original callee's effect summary and callers
+            // only redirect direct call targets, preserving CFG, ColdTier, and Effects.
+            Ok(PreservedAnalyses::CFG_ONLY
+                .union(PreservedAnalyses::COLD_TIER)
+                .union(PreservedAnalyses::EFFECTS))
         } else {
             Ok(PreservedAnalyses::ALL)
         }

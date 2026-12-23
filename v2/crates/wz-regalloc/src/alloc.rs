@@ -2,7 +2,7 @@
 //! loop with eviction, live-range splitting and spilling (spec 05 §3.3).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 
 use crate::analysis::{Analysis, NONE, depth_weight};
 use crate::env::EnvInfo;
@@ -44,15 +44,41 @@ pub(crate) struct Bundle {
     pub state: BState,
 }
 
-/// Per-register interval map: `from -> (to, payload)`, entries pairwise disjoint.
-type RegMap = BTreeMap<u32, (u32, u32)>;
+/// Per-register interval map: sorted, pairwise-disjoint `(from, to, payload)` entries.
+/// Flat `Vec` storage eliminates per-node `BTreeMap` heap allocations across register maps.
+#[derive(Clone, Default)]
+struct RegMap(Vec<(u32, u32, u32)>);
 
-/// Entries of `m` overlapping `[from, to)`, as `(from, to, payload)`, descending.
+impl RegMap {
+    #[inline]
+    fn insert(&mut self, from: u32, to: u32, payload: u32) {
+        let idx = self.0.partition_point(|e| e.0 < from);
+        if idx < self.0.len() && self.0[idx].0 == from {
+            self.0[idx] = (from, to, payload);
+        } else {
+            self.0.insert(idx, (from, to, payload));
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, from: u32) {
+        if let Ok(idx) = self.0.binary_search_by_key(&from, |e| e.0) {
+            self.0.remove(idx);
+        }
+    }
+
+    #[inline]
+    fn has_overlap(&self, from: u32, to: u32) -> bool {
+        let idx = self.0.partition_point(|e| e.1 <= from);
+        idx < self.0.len() && self.0[idx].0 < to
+    }
+}
+
+/// Entries of `m` overlapping `[from, to)`, as `(from, to, payload)`, ascending.
+#[inline]
 fn overlapping(m: &RegMap, from: u32, to: u32) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
-    m.range(..to)
-        .rev()
-        .take_while(move |(_, (t, _))| *t > from)
-        .map(|(&f, &(t, x))| (f, t, x))
+    let start = m.0.partition_point(|e| e.1 <= from);
+    m.0[start..].iter().copied().take_while(move |&(f, _, _)| f < to)
 }
 
 enum Probe {
@@ -90,6 +116,7 @@ pub(crate) struct Allocator<'a> {
     group_reg: Vec<Option<PReg>>,
     /// Soft register affinity between non-coalesced phi/move groups: `(partner_group, weight)`.
     affinity: Vec<Vec<(u32, u64)>>,
+    fast_o0: bool,
     pub num_groups: u32,
     pub stats: AllocStats,
 }
@@ -133,17 +160,27 @@ fn find(parent: &mut [u32], mut x: u32) -> u32 {
 }
 
 impl<'a> Allocator<'a> {
+    #[allow(dead_code)]
     pub fn new(a: &'a Analysis, info: &'a EnvInfo) -> Result<Self, RegallocError> {
+        Self::new_with_options(a, info, false)
+    }
+
+    pub fn new_with_options(
+        a: &'a Analysis,
+        info: &'a EnvInfo,
+        fast_o0: bool,
+    ) -> Result<Self, RegallocError> {
         let mut s = Self {
             a,
             info,
             bundles: Vec::new(),
-            res: vec![BTreeMap::new(); PReg::NUM],
-            bmap: vec![BTreeMap::new(); PReg::NUM],
+            res: vec![RegMap::default(); PReg::NUM],
+            bmap: vec![RegMap::default(); PReg::NUM],
             heap: BinaryHeap::new(),
             dirty_callee: PRegSet::empty(),
             group_reg: Vec::new(),
             affinity: Vec::new(),
+            fast_o0,
             num_groups: 0,
             stats: AllocStats::default(),
         };
@@ -171,7 +208,7 @@ impl<'a> Allocator<'a> {
                 }
             }
             if !dup {
-                self.res[r.reg.index()].insert(r.range.from, (r.range.to, r.owner));
+                self.res[r.reg.index()].insert(r.range.from, r.range.to, r.owner);
             }
         }
         Ok(())
@@ -310,25 +347,27 @@ impl<'a> Allocator<'a> {
         }
         self.num_groups = self.bundles.len() as u32;
         self.group_reg = vec![None; self.bundles.len()];
-        self.affinity = vec![Vec::new(); self.bundles.len()];
-        // Record soft register affinities for non-coalesced phi edges and moves.
-        for &(_, Reverse(w), _, x, y) in &cands {
-            let rx = find(&mut parent, x.0) as usize;
-            let ry = find(&mut parent, y.0) as usize;
-            let gx = root_to_group[rx];
-            let gy = root_to_group[ry];
-            if gx != NONE && gy != NONE && gx != gy {
-                for (src, dst) in [(gx as usize, gy), (gy as usize, gx)] {
-                    if let Some(entry) = self.affinity[src].iter_mut().find(|e| e.0 == dst) {
-                        entry.1 = entry.1.saturating_add(w);
-                    } else {
-                        self.affinity[src].push((dst, w));
+        if !self.fast_o0 {
+            self.affinity = vec![Vec::new(); self.bundles.len()];
+            // Record soft register affinities for non-coalesced phi edges and moves.
+            for &(_, Reverse(w), _, x, y) in &cands {
+                let rx = find(&mut parent, x.0) as usize;
+                let ry = find(&mut parent, y.0) as usize;
+                let gx = root_to_group[rx];
+                let gy = root_to_group[ry];
+                if gx != NONE && gy != NONE && gx != gy {
+                    for (src, dst) in [(gx as usize, gy), (gy as usize, gx)] {
+                        if let Some(entry) = self.affinity[src].iter_mut().find(|e| e.0 == dst) {
+                            entry.1 = entry.1.saturating_add(w);
+                        } else {
+                            self.affinity[src].push((dst, w));
+                        }
                     }
                 }
             }
-        }
-        for aff in &mut self.affinity {
-            aff.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for aff in &mut self.affinity {
+                aff.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
         }
         self.stats.bundles = self.bundles.len() as u32;
         for id in 0..self.bundles.len() as u32 {
@@ -425,9 +464,11 @@ impl<'a> Allocator<'a> {
     fn is_free(&self, id: u32, p: PReg) -> bool {
         let b = &self.bundles[id as usize];
         self.info.aliases[p.index()].iter().all(|&q| {
+            let bm = &self.bmap[q.index()];
+            let rm = &self.res[q.index()];
             b.ranges.iter().all(|r| {
-                overlapping(&self.bmap[q.index()], r.from, r.to).next().is_none()
-                    && overlapping(&self.res[q.index()], r.from, r.to).all(|(_, _, owner)| owner == r.vreg)
+                !bm.has_overlap(r.from, r.to)
+                    && overlapping(rm, r.from, r.to).all(|(_, _, owner)| owner == r.vreg)
             })
         })
     }
@@ -458,26 +499,26 @@ impl<'a> Allocator<'a> {
         })
     }
 
-    fn candidates(&self, id: u32) -> Vec<PReg> {
+    fn candidates_into(&self, id: u32, out: &mut Vec<PReg>) {
+        out.clear();
         let b = &self.bundles[id as usize];
         let c = b.class.index();
         let alloc = self.info.allocatable[c];
-        let mut out: Vec<PReg> = Vec::with_capacity(16);
         let add = |p: PReg, out: &mut Vec<PReg>| {
             if alloc.contains(p) && !out.contains(&p) {
                 out.push(p);
             }
         };
         if let Some(h) = b.hint {
-            add(h, &mut out);
+            add(h, out);
         }
         if let Some(g) = self.group_reg[b.group as usize] {
-            add(g, &mut out);
+            add(g, out);
         }
         if let Some(affs) = self.affinity.get(b.group as usize) {
             for &(partner_group, _) in affs {
                 if let Some(p) = self.group_reg.get(partner_group as usize).and_then(|&x| x) {
-                    add(p, &mut out);
+                    add(p, out);
                 }
             }
         }
@@ -485,18 +526,17 @@ impl<'a> Allocator<'a> {
         let dirty = callee.iter().copied().filter(|p| self.dirty_callee.contains(*p));
         let fresh = callee.iter().copied().filter(|p| !self.dirty_callee.contains(*p));
         if self.crosses_call(id) {
-            dirty.chain(fresh).chain(self.info.caller[c].iter().copied()).for_each(|p| add(p, &mut out));
+            dirty.chain(fresh).chain(self.info.caller[c].iter().copied()).for_each(|p| add(p, out));
         } else {
-            self.info.caller[c].iter().copied().chain(dirty).chain(fresh).for_each(|p| add(p, &mut out));
+            self.info.caller[c].iter().copied().chain(dirty).chain(fresh).for_each(|p| add(p, out));
         }
-        out
     }
 
     fn assign(&mut self, id: u32, p: PReg) {
         let b = &mut self.bundles[id as usize];
         b.state = BState::Reg(p);
         for r in &b.ranges {
-            self.bmap[p.index()].insert(r.from, (r.to, id));
+            self.bmap[p.index()].insert(r.from, r.to, id);
         }
         if self.info.callee_saved.contains(p) {
             self.dirty_callee.insert(p);
@@ -510,7 +550,7 @@ impl<'a> Allocator<'a> {
         let g = b.group as usize;
         if let BState::Reg(p) = b.state {
             for r in &b.ranges {
-                self.bmap[p.index()].remove(&r.from);
+                self.bmap[p.index()].remove(r.from);
             }
             if self.group_reg[g] == Some(p) {
                 self.group_reg[g] = None;
@@ -541,12 +581,13 @@ impl<'a> Allocator<'a> {
         let budget = 16 * (self.bundles.len() as u64 + self.a.block_of_inst.len() as u64) + 4096;
         let mut steps = 0u64;
         let mut conf = Vec::new();
+        let mut cands: Vec<PReg> = Vec::with_capacity(32);
         while let Some((_, id)) = self.heap.pop() {
             if self.bundles[id as usize].state != BState::Unassigned {
                 continue;
             }
             steps += 1;
-            let cands = self.candidates(id);
+            self.candidates_into(id, &mut cands);
             // A split-created live-through hole with zero register-requiring uses should only stay
             // in its group's existing register if free; otherwise leave it on the stack so we never
             // reload dead-in-loop values on every loop iteration or steal regs from hot loop values.
@@ -574,7 +615,7 @@ impl<'a> Allocator<'a> {
                 continue;
             }
             let minimal = self.bundles[id as usize].minimal;
-            if !minimal && steps > budget {
+            if !minimal && (self.fast_o0 || steps > budget) {
                 self.spill(id);
                 continue;
             }
@@ -989,8 +1030,8 @@ impl<'a> Allocator<'a> {
                 continue;
             }
             let busy = self.info.aliases[p.index()].iter().any(|q| {
-                overlapping(&self.res[q.index()], from, to).next().is_some()
-                    || overlapping(&self.bmap[q.index()], from, to).next().is_some()
+                self.res[q.index()].has_overlap(from, to)
+                    || self.bmap[q.index()].has_overlap(from, to)
             });
             if !busy {
                 out.push(p);

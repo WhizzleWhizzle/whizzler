@@ -64,4 +64,7 @@ pub use whereabouts::{
     claim_root, handed_root, home_base, home_base_with, home_depot_path, legacy_settings_file, locate_root,
     locate_root_with, ClaimedRoot, RootChoice, RootOrigin, HOME_DEPOT_LEAF, ROOT_HANDOFF_VAR,
 };
-pub use yields::{run_build_script_shim, wears_shim, wrap_build_script, ShimOutcome};
+pub use yields::{
+    materialize_build_script_shim, read_build_script_shim, run_build_script_shim, wears_shim, wrap_build_script,
+    ShimOutcome,
+};

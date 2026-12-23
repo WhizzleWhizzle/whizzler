@@ -1,17 +1,119 @@
-//! Audited cryptographic hashing wrappers (`blake3` and `sha2::Sha256`), domain-separated
-//! length-prefixed framing, lowercase hex codecs, and constant-time digest matching.
-//!
-//! All cryptographic primitives delegate strictly to the audited `blake3` and `sha2` crates.
+//! Audited cryptographic hashing wrappers (`blake3` and SHA-256 via Apple CommonCrypto on
+//! macOS or `sha2::Sha256` elsewhere), domain-separated length-prefixed framing, lowercase hex
+//! codecs, and constant-time digest matching.
 
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use sha2::{Digest as _, Sha256};
-
 /// 256-bit (32-byte) cryptographic digest shared by BLAKE3 and SHA-256 outputs.
 pub type Digest = [u8; 32];
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone)]
+struct CcSha256Ctx {
+    count: [u32; 2],
+    hash: [u32; 8],
+    wbuf: [u32; 16],
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> std::ffi::c_int;
+    fn CC_SHA256_Update(
+        c: *mut CcSha256Ctx,
+        data: *const std::ffi::c_void,
+        len: u32,
+    ) -> std::ffi::c_int;
+    fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> std::ffi::c_int;
+}
+
+/// Platform SHA-256 engine backed by Apple CommonCrypto (hardware SHA-256) on macOS and
+/// `sha2::Sha256` on all other targets.
+#[derive(Clone)]
+pub(crate) struct Sha256Engine {
+    #[cfg(target_os = "macos")]
+    ctx: CcSha256Ctx,
+    #[cfg(not(target_os = "macos"))]
+    inner: sha2::Sha256,
+}
+
+impl Default for Sha256Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Sha256Engine {
+    pub(crate) fn new() -> Self {
+        let mut ctx = CcSha256Ctx {
+            count: [0; 2],
+            hash: [0; 8],
+            wbuf: [0; 16],
+        };
+        // SAFETY: `ctx` is a valid, aligned `CC_SHA256_CTX` buffer.
+        unsafe {
+            CC_SHA256_Init(&mut ctx);
+        }
+        Self { ctx }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        for chunk in bytes.chunks(u32::MAX as usize) {
+            // SAFETY: `self.ctx` was initialized by `CC_SHA256_Init`, `chunk.as_ptr()` is valid
+            // for `chunk.len()` bytes, and `chunk.len() <= u32::MAX as usize`.
+            unsafe {
+                CC_SHA256_Update(&mut self.ctx, chunk.as_ptr().cast(), chunk.len() as u32);
+            }
+        }
+    }
+
+    pub(crate) fn finalize(&self) -> Digest {
+        self.clone().finalize_into()
+    }
+
+    pub(crate) fn finalize_into(mut self) -> Digest {
+        let mut digest = [0u8; 32];
+        // SAFETY: `self.ctx` is a valid `CC_SHA256_CTX` and `digest` has 32 writable bytes.
+        unsafe {
+            CC_SHA256_Final(digest.as_mut_ptr(), &mut self.ctx);
+        }
+        digest
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Sha256Engine {
+    pub(crate) fn new() -> Self {
+        use sha2::Digest as _;
+        Self {
+            inner: sha2::Sha256::new(),
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        use sha2::Digest as _;
+        self.inner.update(bytes);
+    }
+
+    pub(crate) fn finalize(&self) -> Digest {
+        self.clone().finalize_into()
+    }
+
+    pub(crate) fn finalize_into(self) -> Digest {
+        use sha2::Digest as _;
+        let out = self.inner.finalize();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&out);
+        digest
+    }
+}
 
 const DOMAIN_HEADER_V1: &[u8] = b"WZ_HASH_DOMAIN_V1\0";
 const FIELD_PRESENT_TAG: u8 = 0x01;
@@ -157,11 +259,11 @@ impl Blake3Hasher {
     }
 }
 
-/// Incremental SHA-256 hasher backed strictly by `sha2::Sha256` with domain-separated
-/// `field(...)` framing.
+/// Incremental SHA-256 hasher backed by Apple CommonCrypto on macOS and `sha2::Sha256`
+/// elsewhere, with domain-separated `field(...)` framing.
 #[derive(Clone)]
 pub struct Sha256Hasher {
-    inner: Sha256,
+    inner: Sha256Engine,
 }
 
 impl fmt::Debug for Sha256Hasher {
@@ -180,7 +282,7 @@ impl Sha256Hasher {
     /// Creates a new SHA-256 hasher.
     pub fn new() -> Self {
         Self {
-            inner: Sha256::new(),
+            inner: Sha256Engine::new(),
         }
     }
 
@@ -190,7 +292,7 @@ impl Sha256Hasher {
         hasher.inner.update(DOMAIN_HEADER_V1);
         hasher
             .inner
-            .update((domain.len() as u64).to_le_bytes());
+            .update(&(domain.len() as u64).to_le_bytes());
         hasher.inner.update(domain.as_bytes());
         hasher
     }
@@ -203,10 +305,10 @@ impl Sha256Hasher {
 
     /// Feeds a length-prefixed `(label, value)` pair so boundary collisions are impossible.
     pub fn field(&mut self, label: &str, value: &[u8]) -> &mut Self {
-        self.inner.update([FIELD_PRESENT_TAG]);
-        self.inner.update((label.len() as u64).to_le_bytes());
+        self.inner.update(&[FIELD_PRESENT_TAG]);
+        self.inner.update(&(label.len() as u64).to_le_bytes());
         self.inner.update(label.as_bytes());
-        self.inner.update((value.len() as u64).to_le_bytes());
+        self.inner.update(&(value.len() as u64).to_le_bytes());
         self.inner.update(value);
         self
     }
@@ -241,8 +343,8 @@ impl Sha256Hasher {
         match value {
             Some(bytes) => self.field(label, bytes),
             None => {
-                self.inner.update([FIELD_ABSENT_TAG]);
-                self.inner.update((label.len() as u64).to_le_bytes());
+                self.inner.update(&[FIELD_ABSENT_TAG]);
+                self.inner.update(&(label.len() as u64).to_le_bytes());
                 self.inner.update(label.as_bytes());
                 self
             }
@@ -251,10 +353,7 @@ impl Sha256Hasher {
 
     /// Finalizes the SHA-256 digest without consuming the hasher.
     pub fn finalize(&self) -> Digest {
-        let out = self.inner.clone().finalize();
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&out);
-        digest
+        self.inner.finalize()
     }
 
     /// Finalizes the SHA-256 digest as a 64-character lowercase hexadecimal string.
@@ -293,37 +392,33 @@ pub fn blake3_file(path: &Path) -> io::Result<Digest> {
     blake3_reader(&mut file)
 }
 
-/// Computes the raw SHA-256 digest of `data` using `sha2::Sha256`.
+/// Computes the raw SHA-256 digest of `data`.
 pub fn sha256_bytes(data: &[u8]) -> Digest {
-    let out = Sha256::digest(data);
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(&out);
-    digest
+    let mut engine = Sha256Engine::new();
+    engine.update(data);
+    engine.finalize_into()
 }
 
-/// Computes the lowercase hex SHA-256 digest of `data` using `sha2::Sha256`.
+/// Computes the lowercase hex SHA-256 digest of `data`.
 pub fn sha256_hex(data: &[u8]) -> String {
     hex_of(&sha256_bytes(data))
 }
 
-/// Streams a `Read` source through `sha2::Sha256` using a 64 KiB buffer.
+/// Streams a `Read` source through SHA-256 using a 64 KiB buffer.
 pub fn sha256_reader<R: Read>(reader: &mut R) -> io::Result<Digest> {
-    let mut hasher = Sha256::new();
+    let mut engine = Sha256Engine::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        engine.update(&buf[..n]);
     }
-    let out = hasher.finalize();
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(&out);
-    Ok(digest)
+    Ok(engine.finalize_into())
 }
 
-/// Streams a file from disk through `sha2::Sha256`.
+/// Streams a file from disk through SHA-256.
 pub fn sha256_file(path: &Path) -> io::Result<Digest> {
     let mut file = File::open(path)?;
     sha256_reader(&mut file)
@@ -505,5 +600,92 @@ mod tests {
 
         let mut sha_cursor = io::Cursor::new(&payload);
         assert_eq!(sha256_reader(&mut sha_cursor).unwrap(), sha256_bytes(&payload));
+    }
+
+    #[test]
+    fn sha256_wrappers_match_sha2_bit_for_bit() {
+        use sha2::Digest as _;
+
+        let reference = |bytes: &[u8]| -> Digest {
+            let out = sha2::Sha256::digest(bytes);
+            let mut digest = [0u8; 32];
+            digest.copy_from_slice(&out);
+            digest
+        };
+
+        for len in [0usize, 1, 63, 64, 65, 100 * 1024] {
+            let data: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8).collect();
+            let expected = reference(&data);
+
+            assert_eq!(sha256_bytes(&data), expected, "sha256_bytes len={len}");
+            assert_eq!(sha256_hex(&data), hex_of(&expected), "sha256_hex len={len}");
+
+            let mut h_new = Sha256Hasher::new();
+            h_new.update(&data);
+            assert_eq!(h_new.finalize(), expected, "Sha256Hasher::new len={len}");
+
+            let mut h_def = Sha256Hasher::default();
+            h_def.update(&data);
+            assert_eq!(h_def.finalize(), expected, "Sha256Hasher::default len={len}");
+
+            let mut c_new = crate::conductor::sha256::Sha256::new();
+            c_new.update(&data);
+            assert_eq!(c_new.finish(), expected, "conductor::sha256::Sha256::new len={len}");
+
+            let mut c_def = crate::conductor::sha256::Sha256::default();
+            c_def.update(&data);
+            assert_eq!(c_def.finish(), expected, "conductor::sha256::Sha256::default len={len}");
+        }
+
+        // Multi-chunk streaming across block boundaries and empty chunks.
+        let payload: Vec<u8> = (0..(100 * 1024 + 17)).map(|i| (i % 253) as u8).collect();
+        let expected_stream = reference(&payload);
+        let chunk_sizes = [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 4097, 16384];
+        let mut h_multi = Sha256Hasher::new();
+        let mut c_multi = crate::conductor::sha256::Sha256::new();
+        let mut pos = 0usize;
+        let mut step = 0usize;
+        while pos < payload.len() {
+            let take = chunk_sizes[step % chunk_sizes.len()].min(payload.len() - pos);
+            let slice = &payload[pos..pos + take];
+            h_multi.update(slice);
+            c_multi.update(slice);
+            pos += take;
+            step += 1;
+        }
+        h_multi.update(&[]);
+        c_multi.update(&[]);
+        assert_eq!(h_multi.finalize(), expected_stream);
+        assert_eq!(c_multi.finish(), expected_stream);
+
+        // Cloned-then-updated independence for both `Sha256Hasher` and `conductor::sha256::Sha256`.
+        let prefix = b"prefix-spanning-more-than-one-64-byte-sha256-compression-block-0123456789abcdef";
+        let suffix_a = b"-branch-alpha-payload";
+        let suffix_b = b"-branch-beta-payload-longer-tail-1234567890";
+        let mut combined_a = prefix.to_vec();
+        combined_a.extend_from_slice(suffix_a);
+        let mut combined_b = prefix.to_vec();
+        combined_b.extend_from_slice(suffix_b);
+
+        let mut h_base = Sha256Hasher::new();
+        h_base.update(prefix);
+        let mut h_a = h_base.clone();
+        let mut h_b = h_base.clone();
+        h_a.update(&[]).update(suffix_a);
+        h_b.update(suffix_b);
+        assert_eq!(h_base.finalize(), reference(prefix));
+        assert_eq!(h_a.finalize(), reference(&combined_a));
+        assert_eq!(h_b.finalize(), reference(&combined_b));
+
+        let mut c_base = crate::conductor::sha256::Sha256::new();
+        c_base.update(prefix);
+        let mut c_a = c_base.clone();
+        let mut c_b = c_base.clone();
+        c_a.update(&[]);
+        c_a.update(suffix_a);
+        c_b.update(suffix_b);
+        assert_eq!(c_base.finish(), reference(prefix));
+        assert_eq!(c_a.finish(), reference(&combined_a));
+        assert_eq!(c_b.finish(), reference(&combined_b));
     }
 }

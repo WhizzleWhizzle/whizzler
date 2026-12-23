@@ -1,7 +1,7 @@
 //! The binary's own internal modes (§2.1 row 5): the build-script shim and the
 //! whole-tree recorder run inside the depot; `__stage-base` stages the patchable base.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use crate::seams::RunCode;
@@ -10,6 +10,21 @@ use crate::voice::{Voice, lines};
 /// `--whizzler-build-script <real> <root> [args…]`; `args` is everything after the mode word.
 pub fn run_build_script(args: &[OsString]) -> RunCode {
     RunCode(whizzler_depot::run_build_script_shim(args))
+}
+
+/// Symlinked build-script shim: reads `(real, root)` from `<argv0>.wz-shim` and forwards `rest`.
+pub fn run_build_script_symlink(argv0: &OsStr, rest: &[OsString]) -> RunCode {
+    let shim = Path::new(argv0);
+    let Some((real, root)) = whizzler_depot::read_build_script_shim(shim) else {
+        return RunCode(2);
+    };
+    let mut full = Vec::with_capacity(rest.len() + 2);
+    full.push(real.as_os_str().to_os_string());
+    full.push(root.as_os_str().to_os_string());
+    full.extend_from_slice(rest);
+    let code = whizzler_depot::run_build_script_shim(&full);
+    whizzler_depot::materialize_build_script_shim(shim, &real, &root);
+    RunCode(code)
 }
 
 /// `__record-replay <job>`; `args` is everything after the mode word.

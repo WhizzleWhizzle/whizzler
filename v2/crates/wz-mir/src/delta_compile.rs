@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -216,6 +216,32 @@ fn hash_file(path: &Path) -> Result<(u64, String), String> {
     Ok((size, hex_of(hasher.finalize().as_bytes())))
 }
 
+/// Computes `(size, blake3_hex, fnv1a_64)` for `path` in a single streaming read.
+fn hash_file_blake3_and_fnv1a(path: &Path) -> Result<(u64, String, u64), String> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("failed to open baseline artifact `{}`: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut size: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed to hash baseline artifact `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+        for &byte in chunk {
+            fnv ^= u64::from(byte);
+            fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        size += n as u64;
+    }
+    Ok((size, hex_of(hasher.finalize().as_bytes()), fnv))
+}
+
 /// Deterministic BLAKE3 ABI/signature/layout/inline-body snapshot persisted as
 /// `.wz-delta-abi.json` after a clean full compile and verified fail-closed
 /// before every delta compile.
@@ -346,87 +372,107 @@ impl DeltaAbiFingerprint {
         self.verify_artifacts()
     }
 
-    /// Serializes this fingerprint into deterministic JSON.
+    /// Serializes this fingerprint into deterministic JSON, streaming directly
+    /// without constructing an intermediate `serde_json::Value` DOM.
     pub fn to_json_string(&self) -> Result<String, String> {
-        let mut items_map = serde_json::Map::with_capacity(self.items.len());
-        for (k, v) in &self.items {
-            items_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        #[inline]
+        fn push_json_str(out: &mut Vec<u8>, s: &str) {
+            if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                out.push(b'"');
+                out.extend_from_slice(s.as_bytes());
+                out.push(b'"');
+            } else {
+                // `serde_json::to_writer` into `Vec<u8>` is infallible for `&str` and
+                // guarantees byte-identical RFC 8259 escaping.
+                let _ = serde_json::to_writer(out, s);
+            }
         }
-        let mut body_map = serde_json::Map::with_capacity(self.body_hashes.len());
-        for (k, v) in &self.body_hashes {
-            body_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+
+        fn push_str_map(out: &mut Vec<u8>, map: &BTreeMap<String, String>) {
+            out.push(b'{');
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                push_json_str(out, k);
+                out.push(b':');
+                push_json_str(out, v);
+            }
+            out.push(b'}');
         }
-        let mut root = serde_json::Map::new();
-        root.insert(
-            "schema_version".to_string(),
-            serde_json::Value::from(self.schema_version),
-        );
-        root.insert(
-            "crate_name".to_string(),
-            serde_json::Value::String(self.crate_name.clone()),
-        );
-        root.insert(
-            "target_triple".to_string(),
-            serde_json::Value::String(self.target_triple.clone()),
-        );
-        root.insert(
-            "crate_abi_hash".to_string(),
-            serde_json::Value::String(self.crate_abi_hash.clone()),
-        );
-        root.insert("items".to_string(), serde_json::Value::Object(items_map));
-        root.insert(
-            "body_hashes".to_string(),
-            serde_json::Value::Object(body_map),
-        );
-        let mut inline_map = serde_json::Map::with_capacity(self.inline_dependents.len());
-        for (k, callers) in &self.inline_dependents {
-            inline_map.insert(
-                k.clone(),
-                serde_json::Value::Array(
-                    callers
-                        .iter()
-                        .map(|c| serde_json::Value::String(c.clone()))
-                        .collect(),
-                ),
-            );
+
+        let mut artifact_paths = Vec::with_capacity(self.artifacts.len());
+        for a in &self.artifacts {
+            let path = a.path.to_str().ok_or_else(|| {
+                format!("baseline artifact path `{}` is not UTF-8", a.path.display())
+            })?;
+            artifact_paths.push(path);
         }
-        root.insert(
-            "inline_dependents".to_string(),
-            serde_json::Value::Object(inline_map),
-        );
-        let mut src_map = serde_json::Map::with_capacity(self.source_files.len());
-        for (k, v) in &self.source_files {
-            src_map.insert(k.clone(), serde_json::Value::String(v.clone()));
+
+        let est_cap = 256
+            + self.items.len() * 140
+            + self.body_hashes.len() * 140
+            + self.source_files.len() * 140
+            + self.inline_dependents.len() * 128
+            + self.inline_callee_files.len() * 80
+            + self.artifacts.len() * 160;
+        let mut out = Vec::with_capacity(est_cap);
+
+        // Keys are emitted in exact alphabetical order matching `serde_json::Map` (`BTreeMap`).
+        out.extend_from_slice(b"{\"artifacts\":[");
+        for (idx, (a, path)) in self.artifacts.iter().zip(artifact_paths).enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"blake3\":");
+            push_json_str(&mut out, &a.blake3);
+            out.extend_from_slice(b",\"path\":");
+            push_json_str(&mut out, path);
+            out.extend_from_slice(b",\"size\":");
+            let _ = write!(out, "{}", a.size);
+            out.push(b'}');
         }
-        root.insert(
-            "source_files".to_string(),
-            serde_json::Value::Object(src_map),
-        );
-        root.insert(
-            "inline_callee_files".to_string(),
-            serde_json::Value::Array(
-                self.inline_callee_files
-                    .iter()
-                    .map(|p| serde_json::Value::String(p.clone()))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "source_files_hash".to_string(),
-            serde_json::Value::String(self.source_files_hash.clone()),
-        );
-        let artifacts = self
-            .artifacts
-            .iter()
-            .map(|a| {
-                let path = a.path.to_str().ok_or_else(|| {
-                    format!("baseline artifact path `{}` is not UTF-8", a.path.display())
-                })?;
-                Ok(serde_json::json!({ "path": path, "size": a.size, "blake3": a.blake3 }))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        root.insert("artifacts".to_string(), serde_json::Value::Array(artifacts));
-        serde_json::to_string(&serde_json::Value::Object(root))
+        out.extend_from_slice(b"],\"body_hashes\":");
+        push_str_map(&mut out, &self.body_hashes);
+        out.extend_from_slice(b",\"crate_abi_hash\":");
+        push_json_str(&mut out, &self.crate_abi_hash);
+        out.extend_from_slice(b",\"crate_name\":");
+        push_json_str(&mut out, &self.crate_name);
+        out.extend_from_slice(b",\"inline_callee_files\":[");
+        for (idx, p) in self.inline_callee_files.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            push_json_str(&mut out, p);
+        }
+        out.extend_from_slice(b"],\"inline_dependents\":{");
+        for (idx, (k, callers)) in self.inline_dependents.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            push_json_str(&mut out, k);
+            out.extend_from_slice(b":[");
+            for (cidx, caller) in callers.iter().enumerate() {
+                if cidx > 0 {
+                    out.push(b',');
+                }
+                push_json_str(&mut out, caller);
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(b"},\"items\":");
+        push_str_map(&mut out, &self.items);
+        out.extend_from_slice(b",\"schema_version\":");
+        let _ = write!(out, "{}", self.schema_version);
+        out.extend_from_slice(b",\"source_files\":");
+        push_str_map(&mut out, &self.source_files);
+        out.extend_from_slice(b",\"source_files_hash\":");
+        push_json_str(&mut out, &self.source_files_hash);
+        out.extend_from_slice(b",\"target_triple\":");
+        push_json_str(&mut out, &self.target_triple);
+        out.push(b'}');
+
+        String::from_utf8(out)
             .map_err(|e| format!("failed to serialize delta ABI fingerprint: {e}"))
     }
 
@@ -1658,11 +1704,9 @@ fn compute_crate_abi_fingerprint_inner<'tcx>(
         let key = format!("dep:{raw}");
         let resolved = resolve_session_path(cwd.as_deref(), &path);
         if let Some(reads) = driver_dep_reads.as_deref_mut() {
-            let (digest, stamp, cached) = match fs::read(&resolved) {
-                Ok(bytes) => {
-                    let h = blake3::hash(&bytes).to_hex().to_string();
-                    let sz = bytes.len() as u64;
-                    let fnv_stamp = format!("{:016x}-{}", fnv1a_64(&bytes), bytes.len());
+            let (digest, stamp, cached) = match hash_file_blake3_and_fnv1a(&resolved) {
+                Ok((sz, h, fnv)) => {
+                    let fnv_stamp = format!("{fnv:016x}-{sz}");
                     (
                         format!("{ITEM_CLASS_LAYOUT}:{sz}:{h}"),
                         fnv_stamp,
@@ -3584,6 +3628,179 @@ mod tests {
         fs::write(&blocker, b"file").unwrap();
         invalidate_delta_abi_baseline(&blocker.join("delta"))
             .expect("no sidecar can exist under a regular file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_to_json_string_matches_serde_dom_and_roundtrips() {
+        let mut items = BTreeMap::new();
+        items.insert("crate::a".to_string(), "sig:0123".to_string());
+        items.insert("dep:C:\\win\\file\"1\n.txt".to_string(), "layout:4:abcd".to_string());
+
+        let mut body_hashes = BTreeMap::new();
+        body_hashes.insert("crate::a".to_string(), "deadbeef".to_string());
+
+        let mut inline_dependents = BTreeMap::new();
+        inline_dependents.insert(
+            "crate::inl".to_string(),
+            vec!["crate::c1".to_string(), "crate::c2".to_string()],
+        );
+
+        let mut source_files = BTreeMap::new();
+        source_files.insert("/ws/src/lib.rs".to_string(), "12:aaaa".to_string());
+        source_files.insert("C:\\ws\\src\\sub.rs".to_string(), "99:bbbb".to_string());
+
+        let mut inline_callee_files = BTreeSet::new();
+        inline_callee_files.insert("/ws/src/lib.rs".to_string());
+
+        let crate_name = "demo_crate".to_string();
+        let target_triple = "aarch64-apple-darwin".to_string();
+        let crate_abi_hash = DeltaAbiFingerprint::compute_crate_abi_hash(
+            DELTA_ABI_SCHEMA_VERSION,
+            &crate_name,
+            &target_triple,
+            &items,
+        );
+        let source_files_hash =
+            DeltaAbiFingerprint::compute_source_files_hash(&source_files, &inline_callee_files);
+
+        let fp = DeltaAbiFingerprint {
+            schema_version: DELTA_ABI_SCHEMA_VERSION,
+            crate_name,
+            target_triple,
+            crate_abi_hash,
+            items,
+            body_hashes,
+            inline_dependents,
+            source_files,
+            inline_callee_files,
+            source_files_hash,
+            artifacts: vec![
+                BaselineArtifact {
+                    path: PathBuf::from("/ws/target/libdemo.rlib"),
+                    size: 12345,
+                    blake3: "cafe01".to_string(),
+                },
+                BaselineArtifact {
+                    path: PathBuf::from("C:\\ws\\out\\app\"x.exe"),
+                    size: 67890,
+                    blake3: "babe02".to_string(),
+                },
+            ],
+        };
+
+        let streamed = fp.to_json_string().expect("streamed json");
+
+        // Compare byte-for-byte against a reference `serde_json::Value` DOM build.
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "schema_version".to_string(),
+            serde_json::Value::from(fp.schema_version),
+        );
+        root.insert(
+            "crate_name".to_string(),
+            serde_json::Value::String(fp.crate_name.clone()),
+        );
+        root.insert(
+            "target_triple".to_string(),
+            serde_json::Value::String(fp.target_triple.clone()),
+        );
+        root.insert(
+            "crate_abi_hash".to_string(),
+            serde_json::Value::String(fp.crate_abi_hash.clone()),
+        );
+        root.insert(
+            "items".to_string(),
+            serde_json::Value::Object(
+                fp.items
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "body_hashes".to_string(),
+            serde_json::Value::Object(
+                fp.body_hashes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "inline_dependents".to_string(),
+            serde_json::Value::Object(
+                fp.inline_dependents
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            serde_json::Value::Array(
+                                v.iter()
+                                    .map(|s| serde_json::Value::String(s.clone()))
+                                    .collect(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "source_files".to_string(),
+            serde_json::Value::Object(
+                fp.source_files
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "inline_callee_files".to_string(),
+            serde_json::Value::Array(
+                fp.inline_callee_files
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "source_files_hash".to_string(),
+            serde_json::Value::String(fp.source_files_hash.clone()),
+        );
+        root.insert(
+            "artifacts".to_string(),
+            serde_json::Value::Array(
+                fp.artifacts
+                    .iter()
+                    .map(|a| {
+                        serde_json::json!({
+                            "path": a.path.to_str().unwrap(),
+                            "size": a.size,
+                            "blake3": a.blake3,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+        let expected = serde_json::to_string(&serde_json::Value::Object(root)).unwrap();
+        assert_eq!(streamed, expected);
+
+        let decoded = DeltaAbiFingerprint::from_json_str(&streamed).expect("roundtrip decode");
+        assert_eq!(decoded, fp);
+    }
+
+    #[test]
+    fn hash_file_blake3_and_fnv1a_matches_separate_passes() {
+        let dir = scratch_dir("dual_hash");
+        let file = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        fs::write(&file, &payload).unwrap();
+
+        let (sz1, b1) = hash_file(&file).unwrap();
+        let f1 = fnv1a_64(&payload);
+        let (sz2, b2, f2) = hash_file_blake3_and_fnv1a(&file).unwrap();
+        assert_eq!((sz1, b1, f1), (sz2, b2, f2));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

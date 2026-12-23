@@ -89,7 +89,7 @@ impl FunctionPass for TailRecPass {
         _cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty() {
+        if func.blocks.is_empty() || func.aux_calls.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -753,15 +753,14 @@ fn collect_slot_escaping_blocks(func: &Function, escapes: &[EscapeKind]) -> FxHa
     for bi in 0..func.blocks.len() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             let inst = func.insts[iid.index()];
-            if inst.op == Opcode::AddrOfSlot && inst.result.is_valid() {
-                if let Some(&raw) = func.inst_raw_operands(&inst).first() {
-                    if escapes
-                        .get(raw as usize)
-                        .is_some_and(|&e| e != EscapeKind::NoEscape)
-                    {
-                        derived.insert(inst.result);
-                    }
-                }
+            if inst.op == Opcode::AddrOfSlot
+                && inst.result.is_valid()
+                && let Some(&raw) = func.inst_raw_operands(&inst).first()
+                && escapes
+                    .get(raw as usize)
+                    .is_some_and(|&e| e != EscapeKind::NoEscape)
+            {
+                derived.insert(inst.result);
             }
         }
     }
@@ -790,7 +789,9 @@ fn collect_slot_escaping_blocks(func: &Function, escapes: &[EscapeKind]) -> FxHa
                                 || derived.contains(&ValueId::new(ops[2])))
                     }
                     Opcode::Phi => {
-                        ops.chunks_exact(2)
+                        ops.as_chunks::<2>()
+                            .0
+                            .iter()
                             .any(|pair| derived.contains(&ValueId::new(pair[1])))
                     }
                     _ => false,

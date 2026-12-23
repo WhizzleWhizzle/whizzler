@@ -290,8 +290,9 @@ fn look_at_ccache(home: &Path, env: &ConductorEnv, me: &Path) -> ccache::CcacheV
 
 /// Resolves and caches `xcrun --show-sdk-path` on macOS under `<home>/cache/sdk-pin.v1`
 /// keyed by `DEVELOPER_DIR` (and `/var/db/xcode_select_link` when `DEVELOPER_DIR` is
-/// unset so `xcode-select -s` invalidates immediately). Only invoked lazily inside
-/// `nativecc::run` when a C/C++ compiler wrapper actually runs.
+/// unset so `xcode-select -s` invalidates immediately). Skips reading/writing the cache
+/// when `TOOLCHAINS` is set, falling back to a live `xcrun` lookup. Only invoked lazily
+/// inside `nativecc::run` when a C/C++ compiler wrapper actually runs.
 #[cfg(unix)]
 fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
     if !cfg!(target_os = "macos")
@@ -301,7 +302,7 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
         return;
     }
     let devdir = env.get(names::DEVELOPER_DIR).map(OsString::from).unwrap_or_default();
-    let cache_key = {
+    let cache_key = env.present_value("TOOLCHAINS").is_none().then(|| {
         let mut h = wz_runtime::conductor::sha256::Sha256::new();
         h.field(devdir.as_encoded_bytes());
         if devdir.is_empty() {
@@ -313,15 +314,16 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
             h.field(crate::pool::berth::inode_stamp(link));
         }
         h.hex()
-    };
+    });
     let reprobe = wz_runtime::conductor::env_registry::flag_is_on(env.get(names::REPROBE));
     let cache_path = home.join("cache").join("sdk-pin.v1");
     if !reprobe
+        && let Some(expected_key) = cache_key.as_deref()
         && let Ok(text) = std::fs::read_to_string(&cache_path)
         && let Some((cached_key, cached_sdk)) = text.split_once('\n')
     {
         let cached_sdk = cached_sdk.trim();
-        if cached_key == cache_key && cached_sdk.starts_with('/') && Path::new(cached_sdk).is_dir() {
+        if cached_key == expected_key && cached_sdk.starts_with('/') && Path::new(cached_sdk).is_dir() {
             env.set(names::CC_SDK, cached_sdk);
             env.set(names::CC_DEVDIR, devdir);
             return;
@@ -333,10 +335,12 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
     let Ok(out) = crate::toolfacts::run::run_bounded(&mut cmd, FRONT_PROBE_WAIT) else { return };
     let sdk = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if out.status.success() && sdk.starts_with('/') {
-        let payload = format!("{cache_key}\n{sdk}\n");
-        if let Some(parent) = cache_path.parent() {
-            let _ = whizzler_depot::mint_owner_dirs(parent);
-            let _ = whizzler_depot::swap_in_owner_note(&cache_path, payload.as_bytes());
+        if let Some(cache_key) = cache_key {
+            let payload = format!("{cache_key}\n{sdk}\n");
+            if let Some(parent) = cache_path.parent() {
+                let _ = whizzler_depot::mint_owner_dirs(parent);
+                let _ = whizzler_depot::swap_in_owner_note(&cache_path, payload.as_bytes());
+            }
         }
         env.set(names::CC_SDK, sdk);
         env.set(names::CC_DEVDIR, devdir);

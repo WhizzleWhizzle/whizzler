@@ -15,10 +15,11 @@ mod recorder;
 mod scriptfeeds;
 mod status;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 use wz_runtime::conductor::env_registry::{default_on_flag_is_on, env_flag};
@@ -151,6 +152,11 @@ impl CastPlan {
     /// Config changed during retries (§2.6): never record under this plan.
     pub fn suppress(&mut self) {
         self.suppressed = true;
+    }
+
+    /// Returns `true` when recording was suppressed (e.g. configuration changed during retries).
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed
     }
 
     /// Refreshes `.git/index` stat-cache entries quietly before Cargo starts (non-fatal,
@@ -649,6 +655,17 @@ impl Depot {
 
     /// Synchronous recording: `listing_stdout` is the output of the listing command the binary ran (300 s limit).
     pub fn record_cast(&self, plan: &CastPlan, listing_stdout: &[u8]) -> CastRecording {
+        self.record_cast_with_env_names(plan, listing_stdout, None)
+    }
+
+    /// Synchronous recording reusing `precomputed_env_names` when the caller already
+    /// collected `build_env_names(&plan.shelf)` (for example, shared with fast edit).
+    pub fn record_cast_with_env_names(
+        &self,
+        plan: &CastPlan,
+        listing_stdout: &[u8],
+        precomputed_env_names: Option<&BTreeSet<String>>,
+    ) -> CastRecording {
         let started = Instant::now();
         if plan.suppressed {
             let why = "the configuration changed during the build".to_string();
@@ -664,9 +681,55 @@ impl Depot {
         let lookup = |name: &str| env_of(&plan.cargo_env, name);
         let outcome = (|| {
             let listed = list_artifacts_for(listing_stdout, &scene.shelf, scene.test_mode).map_err(CaptureStop::NotRecorded)?;
-            let gathered = self.gather_for(&scene, &listed, listing_stdout, &lookup, None)?;
-            let stored = self.store_artifacts(&scene, &listed)?;
-            self.publish_cast(&scene, gathered, stored)
+            let skip_roots = frozen_prefixes(&lookup);
+            let rels: Vec<String> = listed.iter().map(|l| l.rel.clone()).collect();
+            let (stored_res, seen_res, env_res, external_res, tree_res) = std::thread::scope(|s| {
+                let stored_h = s.spawn(|| self.store_artifacts(&scene, &listed));
+                let seen_h = s.spawn(|| {
+                    let tracked = tracked_paths(&scene.checkout_top)
+                        .ok_or_else(|| CaptureStop::NotRecorded("git ls-files failed".to_string()))?;
+                    let scope = SeenScope {
+                        checkout_top: &scene.checkout_top,
+                        tree_top: &scene.tree_top,
+                        yard: &scene.yard,
+                        skip_roots: &skip_roots,
+                        tracked: &tracked,
+                        done: None,
+                    };
+                    gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
+                        SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
+                        SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
+                    })
+                });
+                let env_h = s.spawn(|| match precomputed_env_names {
+                    Some(names) => env_inputs(names, &lookup).map_err(CaptureStop::NotRecorded),
+                    None => {
+                        let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
+                        env_inputs(&names, &lookup).map_err(CaptureStop::NotRecorded)
+                    }
+                });
+                let external_h = s.spawn(|| {
+                    let feeds = FeedScope::new(&scene.checkout_top, &scene.yard, &skip_roots);
+                    script_feeds(listing_stdout, &feeds)
+                        .map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")))
+                });
+                let tree_res = tree_of(&scene.checkout_top, &scene.head)
+                    .ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string()));
+                (
+                    join_phase(stored_h, "store_artifacts"),
+                    join_phase(seen_h, "gather_seen"),
+                    join_phase(env_h, "gather_env"),
+                    join_phase(external_h, "script_feeds"),
+                    tree_res,
+                )
+            });
+            // Deterministic error priority: gathered (seen -> env -> external) -> stored -> tree.
+            let seen = seen_res?;
+            let env = env_res?;
+            let external = external_res?;
+            let stored = stored_res?;
+            let tree = tree_res?;
+            self.publish_cast_with_tree(&scene, tree, Gathered { seen, env, external }, stored)
         })();
         match outcome {
             Ok(artifacts) => {
@@ -687,60 +750,125 @@ impl Depot {
         scene: &CaptureScene,
         listed: &[ListedArtifact],
         listing: &[u8],
-        lookup: &dyn Fn(&str) -> Option<OsString>,
+        lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
         done: Option<SystemTime>,
     ) -> Result<Gathered, CaptureStop> {
-        let tracked = tracked_paths(&scene.checkout_top).ok_or_else(|| CaptureStop::NotRecorded("git ls-files failed".to_string()))?;
-        let tracked: HashSet<String> = tracked;
-        let skip_roots = frozen_prefixes(lookup);
+        let skip_roots = frozen_prefixes(&|name| lookup(name));
         let rels: Vec<String> = listed.iter().map(|l| l.rel.clone()).collect();
-        let scope = SeenScope {
-            checkout_top: &scene.checkout_top,
-            tree_top: &scene.tree_top,
-            yard: &scene.yard,
-            skip_roots: &skip_roots,
-            tracked: &tracked,
-            done,
-        };
-        let seen = gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
-            SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
-            SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
-        })?;
-        let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
-        let env = env_inputs(&names, lookup).map_err(CaptureStop::NotRecorded)?;
-        let feeds = FeedScope { checkout_top: &scene.checkout_top, yard: &scene.yard, skip_roots: &skip_roots };
-        let external = script_feeds(listing, &feeds).map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")))?;
+        let (seen_res, env_res, external_res) = std::thread::scope(|s| {
+            let seen_h = s.spawn(|| {
+                let tracked: HashSet<String> = tracked_paths(&scene.checkout_top)
+                    .ok_or_else(|| CaptureStop::NotRecorded("git ls-files failed".to_string()))?;
+                let scope = SeenScope {
+                    checkout_top: &scene.checkout_top,
+                    tree_top: &scene.tree_top,
+                    yard: &scene.yard,
+                    skip_roots: &skip_roots,
+                    tracked: &tracked,
+                    done,
+                };
+                gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
+                    SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
+                    SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
+                })
+            });
+            let env_h = s.spawn(|| {
+                let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
+                env_inputs(&names, &|name| lookup(name)).map_err(CaptureStop::NotRecorded)
+            });
+            let feeds = FeedScope::new(&scene.checkout_top, &scene.yard, &skip_roots);
+            let external_res = script_feeds(listing, &feeds)
+                .map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")));
+            let seen_res = join_phase(seen_h, "gather_seen");
+            let env_res = join_phase(env_h, "gather_env");
+            (seen_res, env_res, external_res)
+        });
+        let seen = seen_res?;
+        let env = env_res?;
+        let external = external_res?;
         Ok(Gathered { seen, env, external })
+    }
+
+    fn store_one_artifact(&self, scene: &CaptureScene, item: &ListedArtifact) -> Result<(CastArtifact, bool), CaptureStop> {
+        let meta = std::fs::symlink_metadata(&item.path)
+            .map_err(|e| CaptureStop::NotRecorded(format!("{}: {e}", item.path.display())))?;
+        if !meta.is_file() {
+            return Err(CaptureStop::NotRecorded(format!("{} is not a regular file", item.path.display())));
+        }
+        let executable = if cfg!(unix) { has_exec_bit(&meta) } else { item.executable };
+        let (key, size, holds_root) = self.stage_object(&item.path, executable, &scene.needles).map_err(CaptureStop::NotRecorded)?;
+        Ok((CastArtifact { rel: item.rel.clone(), key, size, executable }, holds_root))
     }
 
     /// Hashes every artifact into a plain read-only object (§11.8.6 "Objects").
     fn store_artifacts(&self, scene: &CaptureScene, listed: &[ListedArtifact]) -> Result<Stored, CaptureStop> {
+        if listed.len() <= 1 {
+            let mut artifacts = Vec::with_capacity(listed.len());
+            let mut bound = false;
+            for item in listed {
+                let (artifact, holds_root) = self.store_one_artifact(scene, item)?;
+                bound |= holds_root;
+                artifacts.push(artifact);
+            }
+            return Ok(Stored { artifacts, bound });
+        }
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(listed.len());
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let mut results: Vec<_> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    while !aborted.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= listed.len() {
+                            break;
+                        }
+                        let res = self.store_one_artifact(scene, &listed[i]);
+                        if res.is_err() {
+                            aborted.store(true, Ordering::Relaxed);
+                        }
+                        local.push((i, res));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(listed.len());
+            for handle in handles {
+                let local = handle
+                    .join()
+                    .map_err(|_| CaptureStop::NotRecorded("store_artifacts worker panicked".to_string()))?;
+                all.extend(local);
+            }
+            Ok::<_, CaptureStop>(all)
+        })?;
+        results.sort_by_key(|(idx, _)| *idx);
         let mut artifacts = Vec::with_capacity(listed.len());
         let mut bound = false;
-        for item in listed {
-            let meta = std::fs::symlink_metadata(&item.path)
-                .map_err(|e| CaptureStop::NotRecorded(format!("{}: {e}", item.path.display())))?;
-            if !meta.is_file() {
-                return Err(CaptureStop::NotRecorded(format!("{} is not a regular file", item.path.display())));
-            }
-            let executable = if cfg!(unix) { has_exec_bit(&meta) } else { item.executable };
-            let (key, size, holds_root) = self.stage_object(&item.path, executable, &scene.needles).map_err(CaptureStop::NotRecorded)?;
+        for (_, res) in results {
+            let (artifact, holds_root) = res?;
             bound |= holds_root;
-            artifacts.push(CastArtifact { rel: item.rel.clone(), key, size, executable });
+            artifacts.push(artifact);
         }
         Ok(Stored { artifacts, bound })
     }
 
-    /// Copies (or, on macOS, clones) `src` into `dock/castcopy.*` while hashing it and
+    /// Copies (or, on macOS/Linux, clones) `src` into `dock/castcopy.*` while hashing it and
     /// looking for the work-tree root, then publishes it as a bare object.
     fn stage_object(&self, src: &Path, executable: bool, needles: &[Vec<u8>]) -> Result<(HexKey, u64, bool), String> {
         let staging = self.dock_path("castcopy").map_err(|e| e.to_string())?;
-        let staged = (|| -> Result<(HexKey, u64, bool), String> {
+        let staged = (|| -> Result<(HexKey, u64, bool, bool), String> {
             let mut scan = NeedleScan::new(needles);
             let mut hasher = Sha256::new();
             let mut size = 0u64;
             let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-            let cloned = cfg!(target_os = "macos") && !clones_switched_off() && reflink_or_fail(src, &staging).is_ok();
+            let cloned = cfg!(any(target_os = "macos", target_os = "linux"))
+                && !clones_switched_off()
+                && reflink_or_fail(src, &staging).is_ok();
             let fail = |e: std::io::Error| format!("{}: {e}", src.display());
             if cloned {
                 let mut input = open_unfollowed(&staging).map_err(fail)?;
@@ -769,9 +897,9 @@ impl Depot {
                 output.flush().map_err(fail)?;
             }
             chmod_path(&staging, if executable { OBJECT_EXEC_MODE } else { OBJECT_FILE_MODE }).map_err(fail)?;
-            Ok((HexKey::from_digest(&hasher.finish()), size, scan.found))
+            Ok((HexKey::from_digest(&hasher.finish()), size, scan.found, cloned))
         })();
-        let (key, size, holds_root) = match staged {
+        let (key, size, holds_root, cloned) = match staged {
             Ok(done) => done,
             Err(why) => {
                 let _ = std::fs::remove_file(&staging);
@@ -782,7 +910,7 @@ impl Depot {
             let _ = std::fs::remove_file(&staging);
             return Err(e.to_string());
         }
-        self.publish_staged(&staging, &key, AREA_BARE).map_err(|e| e.to_string())?;
+        self.publish_cast_staged(&staging, &key, size, cloned).map_err(|e| e.to_string())?;
         Ok((key, size, holds_root))
     }
 
@@ -790,6 +918,10 @@ impl Depot {
     /// root, otherwise under the portable key; skips silently when the latch is held.
     fn publish_cast(&self, scene: &CaptureScene, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
         let tree = tree_of(&scene.checkout_top, &scene.head).ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string()))?;
+        self.publish_cast_with_tree(scene, tree, gathered, stored)
+    }
+
+    fn publish_cast_with_tree(&self, scene: &CaptureScene, tree: String, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
         let primary_rels: BTreeSet<String> = stored.artifacts.iter().map(|a| a.rel.clone()).collect();
         let record = CastRecord { tree, artifacts: stored.artifacts, seen: gathered.seen, env: gathered.env, external: gathered.external };
         let key = if stored.bound { scene.bound } else { scene.portable };
@@ -835,6 +967,15 @@ impl Depot {
         }
         Ok(())
     }
+}
+
+fn join_phase<T>(
+    handle: std::thread::ScopedJoinHandle<'_, Result<T, CaptureStop>>,
+    label: &str,
+) -> Result<T, CaptureStop> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(CaptureStop::NotRecorded(format!("{label} worker panicked"))))
 }
 
 /// What a capture needs (from a plan or a recorder job).
@@ -898,13 +1039,13 @@ fn real_subdir(shelf: &Path, parts: &[&str], expected_real: &Path) -> Option<Pat
     (std::fs::canonicalize(&cur).ok().as_deref() == Some(expected_real)).then_some(cur)
 }
 
-fn resolve_listed_artifact(
+fn resolve_listed_parent(
     shelf: &Path,
     shelf_real: &Path,
-    parent_real: &Path,
-    leaf: &str,
+    parent: &Path,
     include_test_dirs: bool,
 ) -> Option<(String, PathBuf)> {
+    let parent_real = std::fs::canonicalize(parent).ok()?;
     let rel_parent = parent_real.strip_prefix(shelf_real).ok()?;
     let mut parts: Vec<&str> = Vec::new();
     for comp in rel_parent.components() {
@@ -914,10 +1055,10 @@ fn resolve_listed_artifact(
         }
     }
     match parts.as_slice() {
-        [] => Some((leaf.to_string(), shelf.join(leaf))),
+        [] => Some((String::new(), shelf.to_path_buf())),
         [dir] if *dir == EXAMPLES_DIR || (include_test_dirs && *dir == DEPS_DIR) => {
-            let local_dir = real_subdir(shelf, &[*dir], parent_real)?;
-            Some((format!("{dir}/{leaf}"), local_dir.join(leaf)))
+            let local_dir = real_subdir(shelf, &[*dir], &parent_real)?;
+            Some(((*dir).to_string(), local_dir))
         }
         [build, pkg, hash, out]
             if include_test_dirs
@@ -926,8 +1067,8 @@ fn resolve_listed_artifact(
                 && leaf_is_safe(hash)
                 && *out == OUT_DIR =>
         {
-            let local_dir = real_subdir(shelf, &[build, pkg, hash, out], parent_real)?;
-            Some((format!("{BUILD_DIR}/{pkg}/{hash}/{OUT_DIR}/{leaf}"), local_dir.join(leaf)))
+            let local_dir = real_subdir(shelf, &[build, pkg, hash, out], &parent_real)?;
+            Some((format!("{BUILD_DIR}/{pkg}/{hash}/{OUT_DIR}"), local_dir))
         }
         _ => None,
     }
@@ -950,9 +1091,15 @@ pub(crate) fn list_artifacts(listing: &[u8], shelf: &Path) -> Result<Vec<ListedA
 /// binaries/wrappers), and non-regular entries.
 pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs: bool) -> Result<Vec<ListedArtifact>, String> {
     let shelf_real = std::fs::canonicalize(shelf).map_err(|e| format!("{}: {e}", shelf.display()))?;
+    let artifact_finder = memchr::memmem::Finder::new(ARTIFACT_REASON.as_bytes());
+    let mut parent_cache: HashMap<PathBuf, Option<(String, PathBuf)>> = HashMap::new();
     let mut found: BTreeMap<String, ListedArtifact> = BTreeMap::new();
     for line in listing.split(|b| *b == b'\n') {
-        let Ok(message) = serde_json::from_slice::<serde_json::Value>(line.trim_ascii()) else { continue };
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() || artifact_finder.find(trimmed).is_none() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(trimmed) else { continue };
         if message.get("reason").and_then(|r| r.as_str()) != Some(ARTIFACT_REASON) {
             continue;
         }
@@ -975,10 +1122,22 @@ pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs
             {
                 continue;
             }
-            let Some(parent_real) = path.parent().and_then(|p| std::fs::canonicalize(p).ok()) else { continue };
-            let Some((rel, local)) = resolve_listed_artifact(shelf, &shelf_real, &parent_real, leaf, include_test_dirs) else {
+            let Some(parent) = path.parent() else { continue };
+            let resolved = if let Some(cached) = parent_cache.get(parent) {
+                cached.as_ref()
+            } else {
+                let entry = resolve_listed_parent(shelf, &shelf_real, parent, include_test_dirs);
+                parent_cache.entry(parent.to_path_buf()).or_insert(entry).as_ref()
+            };
+            let Some((rel_prefix, local_dir)) = resolved else {
                 continue;
             };
+            let rel = if rel_prefix.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{rel_prefix}/{leaf}")
+            };
+            let local = local_dir.join(leaf);
             if !artifact_rel_is_safe(&rel) || !std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_file()) {
                 continue;
             }
@@ -992,32 +1151,64 @@ pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs
     Ok(found.into_values().collect())
 }
 
-/// Finds any of several byte strings in a stream, across chunk boundaries.
+/// Zero-allocation streaming multi-needle detector using precompiled `memchr::memmem::Finder`
+/// that catches matches across chunk boundaries.
 pub(super) struct NeedleScan<'a> {
-    needles: &'a [Vec<u8>],
+    finders: Vec<memchr::memmem::Finder<'a>>,
+    overlap: usize,
     tail: Vec<u8>,
-    keep: usize,
+    boundary: Vec<u8>,
     pub(super) found: bool,
 }
 
 impl<'a> NeedleScan<'a> {
     pub(super) fn new(needles: &'a [Vec<u8>]) -> NeedleScan<'a> {
-        let keep = needles.iter().map(Vec::len).max().unwrap_or(1).saturating_sub(1);
-        NeedleScan { needles, tail: Vec::new(), keep, found: false }
+        let finders: Vec<_> = needles
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| memchr::memmem::Finder::new(n.as_slice()))
+            .collect();
+        let max_len = needles.iter().map(Vec::len).max().unwrap_or(0);
+        let overlap = max_len.saturating_sub(1);
+        NeedleScan {
+            finders,
+            overlap,
+            tail: Vec::with_capacity(overlap),
+            boundary: Vec::with_capacity(overlap.saturating_mul(2)),
+            found: false,
+        }
     }
 
     pub(super) fn feed(&mut self, chunk: &[u8]) {
-        if self.found || self.needles.is_empty() {
+        if self.found || self.finders.is_empty() || chunk.is_empty() {
             return;
         }
-        let mut window = std::mem::take(&mut self.tail);
-        window.extend_from_slice(chunk);
-        if self.needles.iter().any(|n| memchr::memmem::find(&window, n).is_some()) {
+        if !self.tail.is_empty() {
+            let take = chunk.len().min(self.overlap);
+            self.boundary.clear();
+            self.boundary.extend_from_slice(&self.tail);
+            self.boundary.extend_from_slice(&chunk[..take]);
+            if self.finders.iter().any(|f| f.find(&self.boundary).is_some()) {
+                self.found = true;
+                return;
+            }
+        }
+        if self.finders.iter().any(|f| f.find(chunk).is_some()) {
             self.found = true;
             return;
         }
-        let start = window.len().saturating_sub(self.keep);
-        self.tail = window.split_off(start);
+        if self.overlap > 0 {
+            if chunk.len() >= self.overlap {
+                self.tail.clear();
+                self.tail.extend_from_slice(&chunk[chunk.len() - self.overlap..]);
+            } else {
+                let total = self.tail.len() + chunk.len();
+                if total > self.overlap {
+                    self.tail.drain(..total - self.overlap);
+                }
+                self.tail.extend_from_slice(chunk);
+            }
+        }
     }
 }
 

@@ -22,7 +22,10 @@ use crate::types::scalar_to_lane;
 impl<'tcx> WzCodegenCx<'tcx> {
     /// Resolves a `rustc` [`AllocId`] to a [`GlobalRef`] (function or static data object).
     pub fn resolve_alloc_id(&self, alloc_id: AllocId) -> GlobalRef {
-        match self.tcx.global_alloc(alloc_id) {
+        if let Some(&gref) = self.alloc_id_cache.borrow().get(&alloc_id) {
+            return gref;
+        }
+        let gref = match self.tcx.global_alloc(alloc_id) {
             GlobalAlloc::Function { instance } => GlobalRef::Func(self.get_fn(instance)),
             GlobalAlloc::Static(def_id) => GlobalRef::Data(self.get_or_declare_static(def_id)),
             GlobalAlloc::Memory(alloc) => {
@@ -41,7 +44,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 let bytes = hash.to_le_bytes().to_vec();
                 GlobalRef::Data(self.intern_rodata_bytes(&bytes, 8, &[], Some("typeid")))
             }
-        }
+        };
+        self.alloc_id_cache.borrow_mut().insert(alloc_id, gref);
+        gref
     }
 
     /// Lowers a `ConstAllocation` (bytes + nested pointer provenances) into `(bytes, relocs, align)`.
@@ -448,8 +453,7 @@ impl<'tcx> ConstCodegenMethods for WzCodegenCx<'tcx> {
             if all_const && cursor == width.bytes() as usize {
                 return self.state.borrow_mut().intern_const(ConstDef::Vec {
                     ty: ir_vec,
-                    bytes: raw,
-                    len: width.bytes() as u8,
+                    payload: Box::new((raw, width.bytes() as u8)),
                 });
             }
         }

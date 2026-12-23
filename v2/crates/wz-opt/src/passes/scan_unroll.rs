@@ -16,16 +16,16 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId,
-    ValueFlags, ValueId,
+    BlockId, ConstData, DataId, DataSection, Function, ICmpPred, Inst, InstFlags, InstId, InstLink,
+    Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::{
     CfgInfo, ColdTierMap, DomTree, EffectKind, LoopInfo, classify_inst_effect,
 };
 use crate::passes::util::{
-    const_int_of, inst_value_uses, mask_bits, operand_pool_span, replace_use_in_inst,
-    sign_extend_bits,
+    const_int_of, inst_value_uses, mask_bits, operand_pool_span, remove_phi_incoming,
+    rename_phi_pred, replace_use_in_inst, sign_extend_bits,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -47,9 +47,16 @@ pub(crate) fn can_vectorize_scan_unroll(
     let loops = analyses.loop_forest(func).clone();
     let cold_tiers = analyses.cold_tiers(func, module).clone();
     loops.loops.iter().rev().any(|lp| {
-        lp.children.is_empty()
-            && analyze_scan_loop(func, &cfg_info, &dom, lp, &cold_tiers, cfg).is_some()
+        (lp.children.is_empty()
+            && analyze_scan_loop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg).is_some())
+            || analyze_fast_skip_subloop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
+                .is_some()
     })
+}
+
+enum LoopTransformPlan {
+    EarlyExitScan(ScanUnrollPlan),
+    FastSkipSubloop(FastSkipPlan),
 }
 
 /// Early-exit 4×W SIMD scan unrolling pass (`06-wz-opt.md` §5.4).
@@ -84,18 +91,22 @@ impl FunctionPass for ScanUnrollPass {
             }
             let cold_tiers = analyses.cold_tiers(func, module).clone();
 
-            let mut next_plan: Option<ScanUnrollPlan> = None;
+            let mut next_plan: Option<LoopTransformPlan> = None;
             for lp in loops.loops.iter().rev() {
-                if !lp.children.is_empty()
-                    || lp.header.index() >= orig_blocks
-                    || claimed.contains(&lp.header)
-                {
+                if lp.header.index() >= orig_blocks || claimed.contains(&lp.header) {
                     continue;
                 }
-                if let Some(plan) =
-                    analyze_scan_loop(func, &cfg_info, &dom, lp, &cold_tiers, cfg)
+                if lp.children.is_empty()
+                    && let Some(plan) =
+                        analyze_scan_loop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
                 {
-                    next_plan = Some(plan);
+                    next_plan = Some(LoopTransformPlan::EarlyExitScan(plan));
+                    break;
+                }
+                if let Some(plan) =
+                    analyze_fast_skip_subloop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
+                {
+                    next_plan = Some(LoopTransformPlan::FastSkipSubloop(plan));
                     break;
                 }
             }
@@ -103,8 +114,16 @@ impl FunctionPass for ScanUnrollPass {
             let Some(plan) = next_plan else {
                 break;
             };
-            claimed.insert(plan.hdr);
-            emit_scan_unrolled(func, &cfg_info, &dom, &plan);
+            match plan {
+                LoopTransformPlan::EarlyExitScan(p) => {
+                    claimed.insert(p.hdr);
+                    emit_scan_unrolled(func, &cfg_info, &dom, &p);
+                }
+                LoopTransformPlan::FastSkipSubloop(p) => {
+                    claimed.insert(p.hdr);
+                    emit_fast_skip_subloop(func, &p);
+                }
+            }
             func.recompute_cfg();
             analyses.invalidate(PreservedAnalyses::NONE);
             changed = true;
@@ -174,6 +193,32 @@ enum ScanIvKind {
     },
 }
 
+#[derive(Clone, Debug)]
+struct Lut256Info {
+    load_val: ValueId,
+    load_ty: TypeId,
+    data_id: DataId,
+    base_off: usize,
+    table: [u8; 256],
+}
+
+#[derive(Copy, Clone, Debug)]
+struct LutReloadInfo {
+    load_val: ValueId,
+    load_ty: TypeId,
+    data_id: DataId,
+    base_off: usize,
+    lut_ext_used: bool,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BodyCastReload {
+    orig_val: ValueId,
+    op: Opcode,
+    dst_ty: TypeId,
+    from_lut: bool,
+}
+
 struct ScanUnrollPlan {
     ph: BlockId,
     hdr: BlockId,
@@ -182,6 +227,64 @@ struct ScanUnrollPlan {
     iv_kind: ScanIvKind,
     iv_ty: TypeId,
     ptr_base: ValueId,
+    const_byte_off: i64,
+    addr_ext: AddrIndexExt,
+    pred: BytePred,
+    vec_width_bytes: u32,
+    vec_ty: TypeId,
+    movemask_ty: TypeId,
+    loaded_byte: ValueId,
+    loaded_byte_ext_used: bool,
+    need_byte_reload: bool,
+    lut_reload: Option<LutReloadInfo>,
+    ext_body_casts: Vec<BodyCastReload>,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum FastBackedgeKind {
+    BodyToHdr,
+    DedicatedLatch(BlockId),
+    CommonLatch(BlockId),
+}
+
+struct FastSkipIdxCounter {
+    idx_phi_id: InstId,
+    idx_phi: ValueId,
+    idx_ty: TypeId,
+    outer_incomings: Vec<(BlockId, ValueId)>,
+    fast_next: Option<ValueId>,
+}
+
+enum FastSkipIvKind {
+    IntIndex {
+        iv_phi_id: InstId,
+        iv_phi: ValueId,
+        iv_ty: TypeId,
+        end_val: ValueId,
+        iv_signed: bool,
+        outer_incomings: Vec<(BlockId, ValueId)>,
+        fast_next: Option<ValueId>,
+    },
+    PtrStep {
+        ptr_phi_id: InstId,
+        ptr_phi: ValueId,
+        ptr_end: ValueId,
+        ptr_outer_incomings: Vec<(BlockId, ValueId)>,
+        ptr_fast_next: Option<ValueId>,
+        idx: Option<FastSkipIdxCounter>,
+    },
+}
+
+struct FastSkipPlan {
+    hdr: BlockId,
+    body: BlockId,
+    loop_exit: BlockId,
+    hcmp_id: InstId,
+    hdr_term_id: InstId,
+    fast_backedge: FastBackedgeKind,
+    iv_kind: FastSkipIvKind,
+    iv_ty: TypeId,
+    ptr_base: Option<ValueId>,
     const_byte_off: i64,
     addr_ext: AddrIndexExt,
     pred: BytePred,
@@ -214,8 +317,10 @@ fn is_loop_invariant(func: &Function, v: ValueId, loop_blocks: &FxHashSet<BlockI
     id.index() < func.inst_links.len() && !loop_blocks.contains(&func.inst_links[id.index()].block)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_scan_loop(
     func: &Function,
+    module: Option<&Module>,
     cfg_info: &CfgInfo,
     dom: &DomTree,
     lp: &LoopInfo,
@@ -407,8 +512,9 @@ fn analyze_scan_loop(
         return None;
     }
 
-    // Verify zero side effects across the entire loop and locate the single non-volatile I8 Load.
-    let mut load_id: Option<InstId> = None;
+    // Verify zero side effects across the entire loop and locate 1 non-volatile I8 stream
+    // Load plus an optional 1 non-volatile I8|I1 256-byte `.rodata` classification LUT Load.
+    let mut body_loads: Vec<InstId> = Vec::with_capacity(2);
     let mut orig_insts: u32 = 0;
     for &bb in &lp.blocks {
         if bb != hdr && func.block_insts(bb).any(|iid| func.insts[iid.index()].op == Opcode::Phi) {
@@ -420,45 +526,51 @@ fn analyze_scan_loop(
             if inst.op == Opcode::Load {
                 if bb != body
                     || inst.flags.contains(InstFlags::VOLATILE)
-                    || load_id.is_some()
-                    || func.value_type(inst.result) != Some(TypeId::I8)
+                    || body_loads.len() >= 2
+                    || !matches!(func.value_type(inst.result), Some(TypeId::I8 | TypeId::I1))
                 {
                     return None;
                 }
-                load_id = Some(iid);
+                body_loads.push(iid);
             } else if classify_inst_effect(func, &inst, None) != EffectKind::Pure {
                 return None;
             }
         }
     }
 
-    let load_inst_id = load_id?;
-    let load_inst = func.insts[load_inst_id.index()];
-    let loaded_byte = load_inst.result;
-    let lops = func.inst_raw_operands(&load_inst);
-    if lops.len() < 2 {
-        return None;
-    }
-    let load_ptr = ValueId::new(lops[0]);
-    let (ptr_base, const_byte_off, addr_ext) = match &iv_kind {
-        ScanIvKind::IntIndex { iv_phi, .. } => {
-            match_byte_addr(func, load_ptr, *iv_phi, &loop_blocks)?
-        }
-        ScanIvKind::PtrStep {
-            ptr_phi, ptr_start, ..
-        } => {
-            let off = match_ptr_plus_const(func, load_ptr, *ptr_phi)?;
-            (*ptr_start, off, AddrIndexExt::None)
+    let match_stream_addr = |load_ptr: ValueId| -> Option<(ValueId, i64, AddrIndexExt)> {
+        match &iv_kind {
+            ScanIvKind::IntIndex { iv_phi, .. } => {
+                match_byte_addr(func, load_ptr, *iv_phi, &loop_blocks)
+            }
+            ScanIvKind::PtrStep {
+                ptr_phi, ptr_start, ..
+            } => {
+                let off = match_ptr_plus_const(func, load_ptr, *ptr_phi)?;
+                Some((*ptr_start, off, AddrIndexExt::None))
+            }
         }
     };
 
-    // Parse pure byte predicate.
-    let raw_byte_pred = match_byte_pred(func, hit_cond, loaded_byte, body, &loop_blocks, 0)?;
-    let pred = if found_on_true {
+    let (loaded_byte, ptr_base, const_byte_off, addr_ext, lut_info) =
+        identify_stream_and_lut_loads(func, module, &body_loads, match_stream_addr)?;
+
+    // Parse pure byte predicate (including optional 256-byte `.rodata` LUT).
+    let raw_byte_pred = match_byte_pred(
+        func,
+        hit_cond,
+        loaded_byte,
+        lut_info.as_ref(),
+        body,
+        &loop_blocks,
+        None,
+        0,
+    )?;
+    let pred = simplify_byte_pred(if found_on_true {
         raw_byte_pred
     } else {
         BytePred::Not(Box::new(raw_byte_pred))
-    };
+    });
 
     // Select target vector width (`W = 32` for AVX2+, `W = 16` for ARM64 / SSE2).
     let (vec_width_bytes, vec_ty, movemask_ty) = if cfg.target.native_vec_bytes >= 32 {
@@ -476,16 +588,17 @@ fn analyze_scan_loop(
     }
 
     // Verify all external uses of loop-defined values:
-    // - Only `iv_phi` may be used outside the loop.
+    // - IV Phis, `loaded_byte`, optional `lut_load`, and single-op `ZExt`/`Trunc` casts of them
+    //   in `body` may be used outside the loop (with cold scalar reloads on rewind paths).
     // - Adding rewind edges into `found_bb` causes `hdr` to stop dominating `found_bb` and
     //   everything reachable from `found_bb`.
     // - `wire_found_exit` updates `found_bb`'s existing Phi incomings from `body`, and ONLY
     //   when `dedicated_found` (`cfg_info.preds(found_bb) == [body]`) does it insert a merge
     //   Phi in `found_bb` and rewrite uses dominated by `found_bb`.
     // - Therefore:
-    //   * When `!dedicated_found`, reject ANY use of `iv_phi` dominated by `found_bb`
+    //   * When `!dedicated_found`, reject ANY use of an allowed value dominated by `found_bb`
     //     (including Phis in other blocks whose incoming predecessor is dominated by `found_bb`!).
-    //   * Always reject any use of `iv_phi` reachable from `found_bb` that is not dominated
+    //   * Always reject any use reachable from `found_bb` that is not dominated
     //     by `found_bb` (except existing `found_bb` Phi incomings from `body`).
     let mut allowed_external: FxHashSet<ValueId> = FxHashSet::default();
     match &iv_kind {
@@ -496,6 +609,39 @@ fn analyze_scan_loop(
             allowed_external.insert(*ptr_phi);
             if let Some((_, idx_phi, _, _)) = idx {
                 allowed_external.insert(*idx_phi);
+            }
+        }
+    }
+    allowed_external.insert(loaded_byte);
+    if let Some(ref lut) = lut_info {
+        allowed_external.insert(lut.load_val);
+    }
+    let mut candidate_body_casts: Vec<BodyCastReload> = Vec::new();
+    for iid in func.block_insts(body) {
+        let inst = func.insts[iid.index()];
+        if matches!(inst.op, Opcode::ZExt | Opcode::Trunc) && inst.result.is_valid() {
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() == 1
+                && let Some(dst_ty) = func.value_type(inst.result)
+            {
+                let src = ValueId::new(ops[0]);
+                if src == loaded_byte {
+                    allowed_external.insert(inst.result);
+                    candidate_body_casts.push(BodyCastReload {
+                        orig_val: inst.result,
+                        op: inst.op,
+                        dst_ty,
+                        from_lut: false,
+                    });
+                } else if lut_info.as_ref().is_some_and(|l| src == l.load_val) {
+                    allowed_external.insert(inst.result);
+                    candidate_body_casts.push(BodyCastReload {
+                        orig_val: inst.result,
+                        op: inst.op,
+                        dst_ty,
+                        from_lut: true,
+                    });
+                }
             }
         }
     }
@@ -520,6 +666,7 @@ fn analyze_scan_loop(
         }
     };
 
+    let mut used_external: FxHashSet<ValueId> = FxHashSet::default();
     for bb_idx in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bb_idx);
         if loop_blocks.contains(&bb) {
@@ -529,8 +676,11 @@ fn analyze_scan_loop(
             let inst = func.insts[iid.index()];
             let uses = inst_value_uses(func, &inst);
             for &u in &uses {
-                if !is_loop_invariant(func, u, &loop_blocks) && !allowed_external.contains(&u) {
-                    return None;
+                if !is_loop_invariant(func, u, &loop_blocks) {
+                    if !allowed_external.contains(&u) {
+                        return None;
+                    }
+                    used_external.insert(u);
                 }
             }
             if !uses.iter().any(|u| allowed_external.contains(u)) {
@@ -551,6 +701,26 @@ fn analyze_scan_loop(
         }
     }
 
+    let ext_body_casts: Vec<BodyCastReload> = candidate_body_casts
+        .into_iter()
+        .filter(|c| used_external.contains(&c.orig_val))
+        .collect();
+    let loaded_byte_ext_used = used_external.contains(&loaded_byte);
+    let lut_reload = lut_info.and_then(|lut| {
+        let lut_ext_used = used_external.contains(&lut.load_val);
+        let need_lut = lut_ext_used || ext_body_casts.iter().any(|c| c.from_lut);
+        need_lut.then_some(LutReloadInfo {
+            load_val: lut.load_val,
+            load_ty: lut.load_ty,
+            data_id: lut.data_id,
+            base_off: lut.base_off,
+            lut_ext_used,
+        })
+    });
+    let need_byte_reload = loaded_byte_ext_used
+        || lut_reload.is_some()
+        || ext_body_casts.iter().any(|c| !c.from_lut);
+
     Some(ScanUnrollPlan {
         ph,
         hdr,
@@ -565,19 +735,963 @@ fn analyze_scan_loop(
         vec_width_bytes,
         vec_ty,
         movemask_ty,
+        loaded_byte,
+        loaded_byte_ext_used,
+        need_byte_reload,
+        lut_reload,
+        ext_body_casts,
     })
 }
 
+type StreamLutMatch = (ValueId, ValueId, i64, AddrIndexExt, Option<Lut256Info>);
+
+/// Identifies the stream `Load(I8)` and optional 256-byte `.rodata` classification LUT `Load`
+/// from 1 or 2 non-volatile loads in `body`.
+fn identify_stream_and_lut_loads(
+    func: &Function,
+    module: Option<&Module>,
+    body_loads: &[InstId],
+    match_stream_addr: impl Fn(ValueId) -> Option<(ValueId, i64, AddrIndexExt)>,
+) -> Option<StreamLutMatch> {
+    let try_pair = |stream_iid: InstId, lut_iid: Option<InstId>| -> Option<StreamLutMatch> {
+        let s_inst = func.insts[stream_iid.index()];
+        if func.value_type(s_inst.result) != Some(TypeId::I8) {
+            return None;
+        }
+        let sops = func.inst_raw_operands(&s_inst);
+        if sops.len() < 2 {
+            return None;
+        }
+        let (ptr_base, const_byte_off, addr_ext) = match_stream_addr(ValueId::new(sops[0]))?;
+        let lut_info = if let Some(l_iid) = lut_iid {
+            let l_inst = func.insts[l_iid.index()];
+            let l_ty = func.value_type(l_inst.result)?;
+            if !matches!(l_ty, TypeId::I8 | TypeId::I1) {
+                return None;
+            }
+            let lops = func.inst_raw_operands(&l_inst);
+            if lops.len() < 2 {
+                return None;
+            }
+            Some(match_rodata_lut256(
+                func,
+                module?,
+                l_inst.result,
+                l_ty,
+                ValueId::new(lops[0]),
+                s_inst.result,
+            )?)
+        } else {
+            None
+        };
+        Some((s_inst.result, ptr_base, const_byte_off, addr_ext, lut_info))
+    };
+
+    match *body_loads {
+        [only] => try_pair(only, None),
+        [a, b] => try_pair(a, Some(b)).or_else(|| try_pair(b, Some(a))),
+        _ => None,
+    }
+}
+
+/// Checks that `val` is a zero-extended byte index tracing to `loaded_byte` through
+/// stacked `ZExt` or `And(_, m)` with `(m & 0xFF) == 0xFF` (strictly rejecting `SExt`).
+fn match_zext_u8_index(func: &Function, mut val: ValueId, loaded_byte: ValueId) -> bool {
+    for _ in 0..6 {
+        if val == loaded_byte {
+            return true;
+        }
+        let Some(id) = defining_inst_id(func, val) else {
+            return false;
+        };
+        let inst = func.insts[id.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::ZExt if ops.len() == 1 => {
+                let src = ValueId::new(ops[0]);
+                if func
+                    .value_type(src)
+                    .and_then(TypeId::int_bits)
+                    .is_none_or(|w| w < 8)
+                {
+                    return false;
+                }
+                val = src;
+            }
+            Opcode::And if ops.len() >= 2 => {
+                let a = ValueId::new(ops[0]);
+                let b = ValueId::new(ops[1]);
+                if const_int_of(func, b).is_some_and(|(m, _)| (m & 0xFF) == 0xFF) {
+                    val = a;
+                } else if const_int_of(func, a).is_some_and(|(m, _)| (m & 0xFF) == 0xFF) {
+                    val = b;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    val == loaded_byte
+}
+
+fn match_rodata_lut256(
+    func: &Function,
+    module: &Module,
+    load_val: ValueId,
+    load_ty: TypeId,
+    mut lut_ptr: ValueId,
+    loaded_byte: ValueId,
+) -> Option<Lut256Info> {
+    let mut total_off: i128 = 0;
+    let mut lut_base: Option<ValueId> = None;
+
+    for _ in 0..3 {
+        let id = defining_inst_id(func, lut_ptr)?;
+        let inst = func.insts[id.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Bitcast if !ops.is_empty() => {
+                lut_ptr = ValueId::new(ops[0]);
+            }
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                let base = ValueId::new(ops[0]);
+                let off = ValueId::new(ops[1]);
+                if let Some((c, w)) = const_int_of(func, off) {
+                    total_off = total_off.checked_add(sign_extend_bits(c, w))?;
+                    lut_ptr = base;
+                } else if match_zext_u8_index(func, off, loaded_byte) {
+                    lut_base = Some(base);
+                    break;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let mut cur = lut_base?;
+    let mut found_data: Option<DataId> = None;
+    for _ in 0..5 {
+        let id = defining_inst_id(func, cur)?;
+        let inst = func.insts[id.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfGlobal if !inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) => {
+                let raw = *ops.first()?;
+                found_data = Some(DataId::new(raw));
+                break;
+            }
+            Opcode::Bitcast if !ops.is_empty() => {
+                cur = ValueId::new(ops[0]);
+            }
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                let (c, w) = const_int_of(func, ValueId::new(ops[1]))?;
+                total_off = total_off.checked_add(sign_extend_bits(c, w))?;
+                cur = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+
+    let data_id = found_data?;
+    let obj = module.data_objects.get(data_id.index())?;
+    if obj.section != DataSection::Rodata
+        || obj.writable
+        || !obj.relocs.is_empty()
+        || !matches!(
+            obj.linkage,
+            Linkage::Internal
+                | Linkage::Private
+                | Linkage::External
+                | Linkage::LinkOnceOdr
+                | Linkage::WeakOdr
+        )
+    {
+        return None;
+    }
+    let base_off = usize::try_from(total_off).ok()?;
+    let end_off = base_off.checked_add(256)?;
+    if end_off > obj.bytes.len() {
+        return None;
+    }
+    let mut table = [0u8; 256];
+    table.copy_from_slice(&obj.bytes[base_off..end_off]);
+    Some(Lut256Info {
+        load_val,
+        load_ty,
+        data_id,
+        base_off,
+        table,
+    })
+}
+
+fn match_lut_load_or_zext(
+    func: &Function,
+    mut v: ValueId,
+    lut_val: ValueId,
+    body_bb: BlockId,
+) -> bool {
+    for _ in 0..4 {
+        if v == lut_val {
+            return true;
+        }
+        let Some(id) = defining_inst_id(func, v) else {
+            return false;
+        };
+        if func.inst_links[id.index()].block != body_bb {
+            return false;
+        }
+        let inst = func.insts[id.index()];
+        let ops = func.inst_raw_operands(&inst);
+        if inst.op == Opcode::ZExt && ops.len() == 1 {
+            v = ValueId::new(ops[0]);
+        } else {
+            return false;
+        }
+    }
+    v == lut_val
+}
+
+fn eval_icmp_bits(pred: ICmpPred, a: u128, b: u128, bits: u8) -> bool {
+    let ua = mask_bits(a, bits);
+    let ub = mask_bits(b, bits);
+    match pred {
+        ICmpPred::Eq => ua == ub,
+        ICmpPred::Ne => ua != ub,
+        ICmpPred::Ult => ua < ub,
+        ICmpPred::Ule => ua <= ub,
+        ICmpPred::Ugt => ua > ub,
+        ICmpPred::Uge => ua >= ub,
+        ICmpPred::Slt => sign_extend_bits(ua, bits) < sign_extend_bits(ub, bits),
+        ICmpPred::Sle => sign_extend_bits(ua, bits) <= sign_extend_bits(ub, bits),
+        ICmpPred::Sgt => sign_extend_bits(ua, bits) > sign_extend_bits(ub, bits),
+        ICmpPred::Sge => sign_extend_bits(ua, bits) >= sign_extend_bits(ub, bits),
+    }
+}
+
+fn simplify_byte_pred(pred: BytePred) -> BytePred {
+    match pred {
+        BytePred::Not(inner) => match simplify_byte_pred(*inner) {
+            BytePred::Not(inner2) => *inner2,
+            BytePred::Cmp { pred: p, lhs, rhs } => BytePred::Cmp {
+                pred: invert_pred(p),
+                lhs,
+                rhs,
+            },
+            other => BytePred::Not(Box::new(other)),
+        },
+        BytePred::BinOp { op, lhs, rhs } => BytePred::BinOp {
+            op,
+            lhs: Box::new(simplify_byte_pred(*lhs)),
+            rhs: Box::new(simplify_byte_pred(*rhs)),
+        },
+        other => other,
+    }
+}
+
+/// Encodes a 256-entry boolean byte predicate into compact contiguous-run NEON comparisons,
+/// picking whichever of `S` or `!S` minimizes total SIMD ops (rejecting empty, full, or `> 4` runs).
+fn encode_lut256_pred(truth: &[bool; 256]) -> Option<BytePred> {
+    let extract_runs = |want: bool| -> Vec<(u8, u8)> {
+        let mut runs = Vec::new();
+        let mut i = 0usize;
+        while i < 256 {
+            if truth[i] == want {
+                let lo = i as u8;
+                while i + 1 < 256 && truth[i + 1] == want {
+                    i += 1;
+                }
+                runs.push((lo, i as u8));
+            }
+            i += 1;
+        }
+        runs
+    };
+
+    let runs_t = extract_runs(true);
+    let runs_f = extract_runs(false);
+    if runs_t.is_empty() || runs_f.is_empty() {
+        return None;
+    }
+
+    let run_cost = |&(lo, hi): &(u8, u8)| -> usize {
+        if lo == hi || lo == 0 || hi == 255 {
+            1
+        } else {
+            2
+        }
+    };
+    let total_cost = |runs: &[(u8, u8)]| -> usize {
+        runs.iter().map(run_cost).sum::<usize>() + runs.len().saturating_sub(1)
+    };
+    let cost_t = total_cost(&runs_t);
+    let cost_f = total_cost(&runs_f) + 1;
+    let (use_not, best_runs) = if cost_t <= cost_f {
+        (false, &runs_t)
+    } else {
+        (true, &runs_f)
+    };
+    if best_runs.len() > 4 {
+        return None;
+    }
+
+    let encode_run = |(lo, hi): (u8, u8)| -> BytePred {
+        if lo == hi {
+            BytePred::Cmp {
+                pred: ICmpPred::Eq,
+                lhs: ByteExpr::LoadedByte,
+                rhs: ByteExpr::ConstByte(lo),
+            }
+        } else if lo == 0 {
+            BytePred::Cmp {
+                pred: ICmpPred::Ult,
+                lhs: ByteExpr::LoadedByte,
+                rhs: ByteExpr::ConstByte(hi + 1),
+            }
+        } else if hi == 255 {
+            BytePred::Cmp {
+                pred: ICmpPred::Uge,
+                lhs: ByteExpr::LoadedByte,
+                rhs: ByteExpr::ConstByte(lo),
+            }
+        } else {
+            BytePred::Cmp {
+                pred: ICmpPred::Ule,
+                lhs: ByteExpr::BinOp {
+                    op: Opcode::Sub,
+                    lhs: Box::new(ByteExpr::LoadedByte),
+                    rhs: Box::new(ByteExpr::ConstByte(lo)),
+                },
+                rhs: ByteExpr::ConstByte(hi - lo),
+            }
+        }
+    };
+
+    let mut iter = best_runs.iter().rev().copied().map(encode_run);
+    let mut acc = iter.next()?;
+    for r in iter {
+        acc = BytePred::BinOp {
+            op: Opcode::Or,
+            lhs: Box::new(r),
+            rhs: Box::new(acc),
+        };
+    }
+    let pred = if use_not {
+        BytePred::Not(Box::new(acc))
+    } else {
+        acc
+    };
+    Some(simplify_byte_pred(pred))
+}
+
+fn is_fast_cycle_invariant(
+    func: &Function,
+    v: ValueId,
+    loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
+) -> bool {
+    is_loop_invariant(func, v, loop_blocks) || extra_inv.is_some_and(|s| s.contains(&v))
+}
+
+/// Analyzes an outer loop whose fast-path cycle scans bytes via a pure byte predicate
+/// (including 256B `.rodata` LUTs) while leaving non-IV Phis invariant, returning a plan
+/// to inject an inner NEON fast-skip sub-loop jumping into `scalar_hdr`.
+#[allow(clippy::too_many_arguments)]
+fn analyze_fast_skip_subloop(
+    func: &Function,
+    module: Option<&Module>,
+    cfg_info: &CfgInfo,
+    _dom: &DomTree,
+    lp: &LoopInfo,
+    cold_tiers: &ColdTierMap,
+    cfg: &OptPipelineConfig,
+) -> Option<FastSkipPlan> {
+    let ph = lp.preheader?;
+    let hdr = lp.header;
+    if hdr == BlockId::new(0) || !block_jumps_to(func, ph, hdr) {
+        return None;
+    }
+    if cfg_info
+        .preds(hdr)
+        .iter()
+        .any(|&p| !cfg_info.is_reachable(p) || (p != ph && !lp.latches.contains(&p)))
+    {
+        return None;
+    }
+    if func
+        .block_insts(hdr)
+        .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+    {
+        return None;
+    }
+
+    let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+
+    // Parse header terminator: `Branch(hcond, body, loop_exit)` (or inverted).
+    let hdr_term_id = func.blocks[hdr.index()].last_inst;
+    if hdr_term_id.is_invalid() {
+        return None;
+    }
+    let hdr_term = func.insts[hdr_term_id.index()];
+    if hdr_term.op != Opcode::Branch {
+        return None;
+    }
+    let htops = func.inst_raw_operands(&hdr_term);
+    if htops.len() < 3 {
+        return None;
+    }
+    let hcond = ValueId::new(htops[0]);
+    let hthen = BlockId::new(htops[1]);
+    let helse = BlockId::new(htops[2]);
+    let (body, loop_exit, cont_on_true) =
+        if loop_blocks.contains(&hthen) && !loop_blocks.contains(&helse) {
+            (hthen, helse, true)
+        } else if loop_blocks.contains(&helse) && !loop_blocks.contains(&hthen) {
+            (helse, hthen, false)
+        } else {
+            return None;
+        };
+    if body == hdr || cfg_info.preds(body) != [hdr] {
+        return None;
+    }
+
+    let hcmp_id = defining_inst_id(func, hcond)?;
+    if func.inst_links[hcmp_id.index()].block != hdr {
+        return None;
+    }
+    let hcmp = func.insts[hcmp_id.index()];
+    if hcmp.op != Opcode::ICmp {
+        return None;
+    }
+    let raw_pred = ICmpPred::from_u16(hcmp.aux)?;
+    let norm_pred = if cont_on_true {
+        raw_pred
+    } else {
+        invert_pred(raw_pred)
+    };
+    let hcops = func.inst_raw_operands(&hcmp);
+    if hcops.len() < 2 {
+        return None;
+    }
+    let hlhs = ValueId::new(hcops[0]);
+    let hrhs = ValueId::new(hcops[1]);
+
+    // Validate `body`: no Phis, no EH pads, pure insts + 1 stream I8 Load + optional 1 LUT Load.
+    let body_term_id = func.blocks[body.index()].last_inst;
+    if body_term_id.is_invalid() {
+        return None;
+    }
+    let body_term = func.insts[body_term_id.index()];
+    if body_term.op != Opcode::Branch {
+        return None;
+    }
+    let btops = func.inst_raw_operands(&body_term);
+    if btops.len() < 3 {
+        return None;
+    }
+    let hit_cond = ValueId::new(btops[0]);
+    let bthen = BlockId::new(btops[1]);
+    let belse = BlockId::new(btops[2]);
+    if bthen == belse {
+        return None;
+    }
+
+    let mut body_loads: Vec<InstId> = Vec::with_capacity(2);
+    for iid in func.block_insts(body) {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi || inst.op.is_eh_pad() {
+            return None;
+        }
+        if inst.op == Opcode::Load {
+            if inst.flags.contains(InstFlags::VOLATILE)
+                || body_loads.len() >= 2
+                || !matches!(func.value_type(inst.result), Some(TypeId::I8 | TypeId::I1))
+            {
+                return None;
+            }
+            body_loads.push(iid);
+        } else if classify_inst_effect(func, &inst, None) != EffectKind::Pure {
+            return None;
+        }
+    }
+    if body_loads.is_empty() {
+        return None;
+    }
+
+    // Collect `hdr` Phis.
+    let header_phis: Vec<InstId> = func
+        .block_insts(hdr)
+        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+        .collect();
+    if header_phis.is_empty() {
+        return None;
+    }
+
+    // Check `hdr` non-Phi/non-term instructions are all pure.
+    let mut hdr_other_insts: Vec<InstId> = Vec::new();
+    for iid in func.block_insts(hdr) {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi || iid == hdr_term_id {
+            continue;
+        }
+        if classify_inst_effect(func, &inst, None) != EffectKind::Pure {
+            return None;
+        }
+        if iid != hcmp_id {
+            hdr_other_insts.push(iid);
+        }
+    }
+
+    // Check size budget once across the whole loop.
+    let orig_insts: u32 = lp
+        .blocks
+        .iter()
+        .map(|&bb| func.block_insts(bb).count() as u32)
+        .fold(0u32, u32::saturating_add);
+    let tier = cold_tiers.tier(hdr);
+    let orig_est_bytes = orig_insts.saturating_mul(cfg.target.avg_inst_bytes);
+    let new_est_bytes =
+        orig_est_bytes.saturating_add(48u32.saturating_mul(cfg.target.avg_inst_bytes));
+    if !allow_loop_expansion(cfg.level, tier, orig_est_bytes, new_est_bytes) {
+        return None;
+    }
+
+    let (vec_width_bytes, vec_ty, movemask_ty) = if cfg.target.native_vec_bytes >= 32 {
+        (32u32, TypeId::V256_I8, TypeId::I32)
+    } else {
+        (16u32, TypeId::V128_I8, TypeId::I16)
+    };
+
+    // Try both orientations of `body`'s branch (`(slow_bb, fast_cont, hit_on_true)`).
+    for (slow_bb, fast_cont, hit_on_true) in [(bthen, belse, true), (belse, bthen, false)] {
+        if slow_bb == hdr {
+            continue;
+        }
+        let fast_backedge = if fast_cont == hdr {
+            if !lp.latches.contains(&body) {
+                continue;
+            }
+            FastBackedgeKind::BodyToHdr
+        } else if loop_blocks.contains(&fast_cont)
+            && fast_cont != body
+            && lp.latches.contains(&fast_cont)
+            && block_jumps_to(func, fast_cont, hdr)
+            && !func
+                .block_insts(fast_cont)
+                .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+        {
+            if cfg_info.preds(fast_cont) == [body] {
+                let dedicated_ok = func.block_insts(fast_cont).all(|iid| {
+                    let inst = func.insts[iid.index()];
+                    inst.op != Opcode::Phi
+                        && classify_inst_effect(func, &inst, None) == EffectKind::Pure
+                });
+                if !dedicated_ok {
+                    continue;
+                }
+                FastBackedgeKind::DedicatedLatch(fast_cont)
+            } else if cfg_info.preds(fast_cont).contains(&body)
+                && cfg_info.preds(fast_cont).len() >= 2
+                && cfg_info
+                    .preds(fast_cont)
+                    .iter()
+                    .all(|&p| cfg_info.is_reachable(p))
+            {
+                // Verify `common_latch` has only Phis + pure insts and no external uses outside `hdr` Phis.
+                let pure_cl = func.block_insts(fast_cont).all(|iid| {
+                    let inst = func.insts[iid.index()];
+                    inst.op == Opcode::Phi
+                        || classify_inst_effect(func, &inst, None) == EffectKind::Pure
+                });
+                if !pure_cl || !latch_defs_only_used_in_hdr_phis(func, fast_cont, hdr) {
+                    continue;
+                }
+                FastBackedgeKind::CommonLatch(fast_cont)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        let hdr_fast_pred = match fast_backedge {
+            FastBackedgeKind::BodyToHdr => body,
+            FastBackedgeKind::DedicatedLatch(fl) => fl,
+            FastBackedgeKind::CommonLatch(cl) => cl,
+        };
+        let common_latch_opt = match fast_backedge {
+            FastBackedgeKind::CommonLatch(cl) => Some(cl),
+            _ => None,
+        };
+
+        // Partition `header_phis` into IV stepping Phi(s) and self-preserving `other_phis`.
+        type PtrCand = (InstId, ValueId, Vec<(BlockId, ValueId)>, Option<ValueId>);
+        type IntCand = (
+            InstId,
+            ValueId,
+            TypeId,
+            Vec<(BlockId, ValueId)>,
+            Option<ValueId>,
+        );
+        let mut other_phi_vals: FxHashSet<ValueId> = FxHashSet::default();
+        let mut ptr_cands: Vec<PtrCand> = Vec::new();
+        let mut int_cands: Vec<IntCand> = Vec::new();
+        let mut partition_ok = true;
+
+        for &pid in &header_phis {
+            let pinst = func.insts[pid.index()];
+            let Some(pty) = func.value_type(pinst.result) else {
+                partition_ok = false;
+                break;
+            };
+            let incs = func.phi_incomings(&pinst);
+            let Some(&(_, raw_fast_inc)) = incs.iter().find(|&&(p, _)| p == hdr_fast_pred) else {
+                partition_ok = false;
+                break;
+            };
+            let resolved_fast = resolve_fast_edge_val(func, raw_fast_inc, common_latch_opt, body);
+            if resolved_fast == pinst.result {
+                other_phi_vals.insert(pinst.result);
+                continue;
+            }
+            let outer_incomings: Vec<(BlockId, ValueId)> = if common_latch_opt.is_some() {
+                incs
+            } else {
+                incs.into_iter()
+                    .filter(|&(p, _)| p != hdr_fast_pred)
+                    .collect()
+            };
+            let fast_next = if common_latch_opt.is_some() {
+                None
+            } else {
+                Some(raw_fast_inc)
+            };
+            if pty == TypeId::PTR
+                && is_ptr_offset_one_on_fast(func, raw_fast_inc, pinst.result, common_latch_opt, body)
+            {
+                ptr_cands.push((pid, pinst.result, outer_incomings, fast_next));
+            } else if matches!(pty, TypeId::I32 | TypeId::I64)
+                && is_add_one_on_fast(func, raw_fast_inc, pinst.result, common_latch_opt, body)
+            {
+                int_cands.push((pid, pinst.result, pty, outer_incomings, fast_next));
+            } else {
+                partition_ok = false;
+                break;
+            }
+        }
+        if !partition_ok {
+            continue;
+        }
+
+        // Non-Phi pure insts remaining in `hdr` (other than `hcmp_id`) must not depend on IV Phis or `hcond`.
+        let mut iv_val_set: FxHashSet<ValueId> = FxHashSet::default();
+        for &(_, v, _, _) in &ptr_cands {
+            iv_val_set.insert(v);
+        }
+        for &(_, v, _, _, _) in &int_cands {
+            iv_val_set.insert(v);
+        }
+        let hdr_pure_ok = hdr_other_insts.iter().all(|&iid| {
+            let inst = func.insts[iid.index()];
+            let uses = inst_value_uses(func, &inst);
+            !uses.iter().any(|u| *u == hcond || iv_val_set.contains(u))
+        });
+        if !hdr_pure_ok {
+            continue;
+        }
+
+        // Values remaining in `hdr` (`other_phis` + non-IV pure insts in `hdr`) are fast-cycle invariant!
+        let mut fast_inv_vals = other_phi_vals;
+        for &iid in &hdr_other_insts {
+            let res = func.insts[iid.index()].result;
+            if res.is_valid() {
+                fast_inv_vals.insert(res);
+            }
+        }
+
+        // Build `FastSkipIvKind` from the partitioned IV Phis and header bounds check.
+        let (iv_kind, iv_ty) = if ptr_cands.is_empty() && int_cands.len() == 1 {
+            let (iv_phi_id, iv_phi, iv_ty, outer_incomings, fast_next) = int_cands.remove(0);
+            let Some((end_val, iv_signed)) = (match norm_pred {
+                ICmpPred::Ult if hlhs == iv_phi => Some((hrhs, false)),
+                ICmpPred::Slt if hlhs == iv_phi => Some((hrhs, true)),
+                ICmpPred::Ugt if hrhs == iv_phi => Some((hlhs, false)),
+                ICmpPred::Sgt if hrhs == iv_phi => Some((hlhs, true)),
+                ICmpPred::Ne if hlhs == iv_phi => Some((hrhs, false)),
+                ICmpPred::Ne if hrhs == iv_phi => Some((hlhs, false)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if !is_fast_cycle_invariant(func, end_val, &loop_blocks, Some(&fast_inv_vals)) {
+                continue;
+            }
+            (
+                FastSkipIvKind::IntIndex {
+                    iv_phi_id,
+                    iv_phi,
+                    iv_ty,
+                    end_val,
+                    iv_signed,
+                    outer_incomings,
+                    fast_next,
+                },
+                iv_ty,
+            )
+        } else if ptr_cands.len() == 1 && int_cands.len() <= 1 {
+            let (ptr_phi_id, ptr_phi, ptr_outer_incomings, ptr_fast_next) = ptr_cands.remove(0);
+            let Some(ptr_end) = (match norm_pred {
+                ICmpPred::Ne | ICmpPred::Ult if hlhs == ptr_phi => Some(hrhs),
+                ICmpPred::Ne | ICmpPred::Ugt if hrhs == ptr_phi => Some(hlhs),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if func.value_type(ptr_end) != Some(TypeId::PTR)
+                || !is_fast_cycle_invariant(func, ptr_end, &loop_blocks, Some(&fast_inv_vals))
+            {
+                continue;
+            }
+            let idx = int_cands
+                .pop()
+                .map(|(idx_phi_id, idx_phi, idx_ty, outer_incomings, fast_next)| {
+                    FastSkipIdxCounter {
+                        idx_phi_id,
+                        idx_phi,
+                        idx_ty,
+                        outer_incomings,
+                        fast_next,
+                    }
+                });
+            (
+                FastSkipIvKind::PtrStep {
+                    ptr_phi_id,
+                    ptr_phi,
+                    ptr_end,
+                    ptr_outer_incomings,
+                    ptr_fast_next,
+                    idx,
+                },
+                TypeId::I64,
+            )
+        } else {
+            continue;
+        };
+
+        // Identify stream `Load(I8)` + optional 256B `.rodata` LUT `Load(I8|I1)` in `body`.
+        let match_stream_addr = |load_ptr: ValueId| -> Option<(ValueId, i64, AddrIndexExt)> {
+            match &iv_kind {
+                FastSkipIvKind::IntIndex {
+                    iv_phi, iv_signed, ..
+                } => {
+                    let (base, off, ext) = match_byte_addr_with_inv(
+                        func,
+                        load_ptr,
+                        *iv_phi,
+                        &loop_blocks,
+                        Some(&fast_inv_vals),
+                    )?;
+                    if (*iv_signed && ext == AddrIndexExt::ZExt64)
+                        || (!*iv_signed && ext == AddrIndexExt::SExt64)
+                    {
+                        return None;
+                    }
+                    Some((base, off, ext))
+                }
+                FastSkipIvKind::PtrStep { ptr_phi, .. } => {
+                    let off = match_ptr_plus_const(func, load_ptr, *ptr_phi)?;
+                    Some((*ptr_phi, off, AddrIndexExt::None))
+                }
+            }
+        };
+        let Some((loaded_byte, raw_ptr_base, const_byte_off, addr_ext, lut_info)) =
+            identify_stream_and_lut_loads(func, module, &body_loads, match_stream_addr)
+        else {
+            continue;
+        };
+
+        // Match pure byte predicate (including 256B `.rodata` LUT).
+        let Some(raw_byte_pred) = match_byte_pred(
+            func,
+            hit_cond,
+            loaded_byte,
+            lut_info.as_ref(),
+            body,
+            &loop_blocks,
+            Some(&fast_inv_vals),
+            0,
+        ) else {
+            continue;
+        };
+        let pred = simplify_byte_pred(if hit_on_true {
+            raw_byte_pred
+        } else {
+            BytePred::Not(Box::new(raw_byte_pred))
+        });
+
+        let ptr_base = match iv_kind {
+            FastSkipIvKind::IntIndex { .. } => Some(raw_ptr_base),
+            FastSkipIvKind::PtrStep { .. } => None,
+        };
+
+        return Some(FastSkipPlan {
+            hdr,
+            body,
+            loop_exit,
+            hcmp_id,
+            hdr_term_id,
+            fast_backedge,
+            iv_kind,
+            iv_ty,
+            ptr_base,
+            const_byte_off,
+            addr_ext,
+            pred,
+            vec_width_bytes,
+            vec_ty,
+            movemask_ty,
+        });
+    }
+
+    None
+}
+
+fn latch_defs_only_used_in_hdr_phis(func: &Function, latch: BlockId, hdr: BlockId) -> bool {
+    let mut defs: FxHashSet<ValueId> = FxHashSet::default();
+    for iid in func.block_insts(latch) {
+        let res = func.insts[iid.index()].result;
+        if res.is_valid() {
+            defs.insert(res);
+        }
+    }
+    if defs.is_empty() {
+        return true;
+    }
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if bb == latch {
+            continue;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if bb == hdr && inst.op == Opcode::Phi {
+                let bad = func
+                    .phi_incomings(&inst)
+                    .into_iter()
+                    .any(|(p, v)| p != latch && defs.contains(&v));
+                if bad {
+                    return false;
+                }
+            } else if inst_value_uses(func, &inst)
+                .into_iter()
+                .any(|v| defs.contains(&v))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn resolve_fast_edge_val(
+    func: &Function,
+    val: ValueId,
+    common_latch: Option<BlockId>,
+    body: BlockId,
+) -> ValueId {
+    let Some(cl) = common_latch else {
+        return val;
+    };
+    let Some(id) = defining_inst_id(func, val) else {
+        return val;
+    };
+    if func.inst_links[id.index()].block != cl {
+        return val;
+    }
+    let inst = func.insts[id.index()];
+    if inst.op != Opcode::Phi {
+        return val;
+    }
+    func.phi_incomings(&inst)
+        .into_iter()
+        .find(|&(p, _)| p == body)
+        .map_or(val, |(_, v)| v)
+}
+
+fn is_add_one_on_fast(
+    func: &Function,
+    raw_val: ValueId,
+    base: ValueId,
+    common_latch: Option<BlockId>,
+    body: BlockId,
+) -> bool {
+    let val = resolve_fast_edge_val(func, raw_val, common_latch, body);
+    let Some(id) = defining_inst_id(func, val) else {
+        return false;
+    };
+    let inst = func.insts[id.index()];
+    if inst.op != Opcode::Add {
+        return false;
+    }
+    let ops = func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return false;
+    }
+    let a = resolve_fast_edge_val(func, ValueId::new(ops[0]), common_latch, body);
+    let b = resolve_fast_edge_val(func, ValueId::new(ops[1]), common_latch, body);
+    (a == base && const_int_of(func, b).is_some_and(|(c, _)| c == 1))
+        || (b == base && const_int_of(func, a).is_some_and(|(c, _)| c == 1))
+}
+
+fn is_ptr_offset_one_on_fast(
+    func: &Function,
+    raw_val: ValueId,
+    base: ValueId,
+    common_latch: Option<BlockId>,
+    body: BlockId,
+) -> bool {
+    let val = resolve_fast_edge_val(func, raw_val, common_latch, body);
+    let Some(id) = defining_inst_id(func, val) else {
+        return false;
+    };
+    let inst = func.insts[id.index()];
+    if inst.op != Opcode::PtrOffset {
+        return false;
+    }
+    let ops = func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return false;
+    }
+    let p = resolve_fast_edge_val(func, ValueId::new(ops[0]), common_latch, body);
+    let off = resolve_fast_edge_val(func, ValueId::new(ops[1]), common_latch, body);
+    p == base && const_int_of(func, off).is_some_and(|(c, _)| c == 1)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn match_byte_pred(
     func: &Function,
     v: ValueId,
     loaded_byte: ValueId,
+    lut: Option<&Lut256Info>,
     body_bb: BlockId,
     loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
     depth: u32,
 ) -> Option<BytePred> {
     if depth > 8 || func.value_type(v) != Some(TypeId::I1) {
         return None;
+    }
+    if let Some(lut) = lut
+        && v == lut.load_val
+        && lut.load_ty == TypeId::I1
+    {
+        let mut truth = [false; 256];
+        for (i, &b) in lut.table.iter().enumerate() {
+            truth[i] = (b & 1) != 0;
+        }
+        return encode_lut256_pred(&truth);
     }
     let id = defining_inst_id(func, v)?;
     if func.inst_links[id.index()].block != body_bb {
@@ -586,14 +1700,57 @@ fn match_byte_pred(
     let inst = func.insts[id.index()];
     let ops = func.inst_raw_operands(&inst);
     match inst.op {
+        Opcode::Trunc if ops.len() == 1 => {
+            let lut = lut?;
+            if ValueId::new(ops[0]) == lut.load_val && lut.load_ty == TypeId::I8 {
+                let mut truth = [false; 256];
+                for (i, &b) in lut.table.iter().enumerate() {
+                    truth[i] = (b & 1) != 0;
+                }
+                encode_lut256_pred(&truth)
+            } else {
+                None
+            }
+        }
         Opcode::ICmp if ops.len() >= 2 => {
             let pred = ICmpPred::from_u16(inst.aux)?;
             let a = ValueId::new(ops[0]);
             let b = ValueId::new(ops[1]);
             let op_ty = func.value_type(a)?;
+            if let Some(lut) = lut
+                && let Some(op_w) = op_ty.int_bits()
+            {
+                let lut_entry_val = |byte_val: u8| -> u128 {
+                    if lut.load_ty == TypeId::I1 {
+                        u128::from(byte_val & 1)
+                    } else {
+                        u128::from(byte_val)
+                    }
+                };
+                if match_lut_load_or_zext(func, a, lut.load_val, body_bb)
+                    && let Some((c, _)) = const_int_of(func, b)
+                {
+                    let mut truth = [false; 256];
+                    for (i, &entry) in lut.table.iter().enumerate() {
+                        truth[i] = eval_icmp_bits(pred, lut_entry_val(entry), c, op_w);
+                    }
+                    return encode_lut256_pred(&truth);
+                }
+                if match_lut_load_or_zext(func, b, lut.load_val, body_bb)
+                    && let Some((c, _)) = const_int_of(func, a)
+                {
+                    let mut truth = [false; 256];
+                    for (i, &entry) in lut.table.iter().enumerate() {
+                        truth[i] = eval_icmp_bits(pred, c, lut_entry_val(entry), op_w);
+                    }
+                    return encode_lut256_pred(&truth);
+                }
+            }
             if op_ty == TypeId::I8 {
-                let lhs = match_byte_expr(func, a, loaded_byte, body_bb, loop_blocks, 0)?;
-                let rhs = match_byte_expr(func, b, loaded_byte, body_bb, loop_blocks, 0)?;
+                let lhs =
+                    match_byte_expr(func, a, loaded_byte, body_bb, loop_blocks, extra_inv, 0)?;
+                let rhs =
+                    match_byte_expr(func, b, loaded_byte, body_bb, loop_blocks, extra_inv, 0)?;
                 Some(BytePred::Cmp { pred, lhs, rhs })
             } else if op_ty.is_int()
                 && matches!(
@@ -606,7 +1763,8 @@ fn match_byte_pred(
                         | ICmpPred::Uge
                 )
             {
-                if let Some(lhs) = match_zext_byte_expr(func, a, loaded_byte, body_bb, loop_blocks)
+                if let Some(lhs) =
+                    match_zext_byte_expr(func, a, loaded_byte, body_bb, loop_blocks, extra_inv)
                     && let Some((c, _)) = const_int_of(func, b)
                     && c <= 255
                 {
@@ -616,7 +1774,8 @@ fn match_byte_pred(
                         rhs: ByteExpr::ConstByte(c as u8),
                     });
                 }
-                if let Some(rhs) = match_zext_byte_expr(func, b, loaded_byte, body_bb, loop_blocks)
+                if let Some(rhs) =
+                    match_zext_byte_expr(func, b, loaded_byte, body_bb, loop_blocks, extra_inv)
                     && let Some((c, _)) = const_int_of(func, a)
                     && c <= 255
                 {
@@ -636,8 +1795,10 @@ fn match_byte_pred(
                 func,
                 ValueId::new(ops[0]),
                 loaded_byte,
+                lut,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             Some(BytePred::Not(Box::new(inner)))
@@ -647,16 +1808,20 @@ fn match_byte_pred(
                 func,
                 ValueId::new(ops[0]),
                 loaded_byte,
+                lut,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             let rhs = match_byte_pred(
                 func,
                 ValueId::new(ops[1]),
                 loaded_byte,
+                lut,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             Some(BytePred::BinOp {
@@ -675,6 +1840,7 @@ fn match_zext_byte_expr(
     loaded_byte: ValueId,
     body_bb: BlockId,
     loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
 ) -> Option<ByteExpr> {
     let id = defining_inst_id(func, v)?;
     let inst = func.insts[id.index()];
@@ -682,15 +1848,17 @@ fn match_zext_byte_expr(
         return None;
     }
     let src = ValueId::new(*func.inst_raw_operands(&inst).first()?);
-    match_byte_expr(func, src, loaded_byte, body_bb, loop_blocks, 0)
+    match_byte_expr(func, src, loaded_byte, body_bb, loop_blocks, extra_inv, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_byte_expr(
     func: &Function,
     v: ValueId,
     loaded_byte: ValueId,
     body_bb: BlockId,
     loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
     depth: u32,
 ) -> Option<ByteExpr> {
     if depth > 8 || func.value_type(v) != Some(TypeId::I8) {
@@ -702,7 +1870,7 @@ fn match_byte_expr(
     if let Some((c, _)) = const_int_of(func, v) {
         return Some(ByteExpr::ConstByte(c as u8));
     }
-    if is_loop_invariant(func, v, loop_blocks) {
+    if is_fast_cycle_invariant(func, v, loop_blocks, extra_inv) {
         return Some(ByteExpr::InvariantByte(v));
     }
     let id = defining_inst_id(func, v)?;
@@ -719,6 +1887,7 @@ fn match_byte_expr(
                 loaded_byte,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             Some(ByteExpr::Not(Box::new(x)))
@@ -730,6 +1899,7 @@ fn match_byte_expr(
                 loaded_byte,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             let rhs = match_byte_expr(
@@ -738,6 +1908,7 @@ fn match_byte_expr(
                 loaded_byte,
                 body_bb,
                 loop_blocks,
+                extra_inv,
                 depth + 1,
             )?;
             Some(ByteExpr::BinOp {
@@ -755,6 +1926,16 @@ fn match_byte_addr(
     ptr: ValueId,
     iv_phi: ValueId,
     loop_blocks: &FxHashSet<BlockId>,
+) -> Option<(ValueId, i64, AddrIndexExt)> {
+    match_byte_addr_with_inv(func, ptr, iv_phi, loop_blocks, None)
+}
+
+fn match_byte_addr_with_inv(
+    func: &Function,
+    ptr: ValueId,
+    iv_phi: ValueId,
+    loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
 ) -> Option<(ValueId, i64, AddrIndexExt)> {
     let mut cur_ptr = ptr;
     let mut extra_off: i64 = 0;
@@ -778,7 +1959,7 @@ fn match_byte_addr(
             continue;
         }
         if let Some((off_c, ext)) = match_iv_plus_const(func, off, iv_phi) {
-            let (root, base_c) = peel_invariant_ptr_const(func, base, loop_blocks)?;
+            let (root, base_c) = peel_invariant_ptr_const(func, base, loop_blocks, extra_inv)?;
             let total = extra_off.checked_add(off_c)?.checked_add(base_c)?;
             return Some((root, total, ext));
         }
@@ -791,6 +1972,7 @@ fn peel_invariant_ptr_const(
     func: &Function,
     mut ptr: ValueId,
     loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
 ) -> Option<(ValueId, i64)> {
     let mut acc: i64 = 0;
     for _ in 0..4 {
@@ -810,7 +1992,7 @@ fn peel_invariant_ptr_const(
         }
         break;
     }
-    if is_loop_invariant(func, ptr, loop_blocks) {
+    if is_fast_cycle_invariant(func, ptr, loop_blocks, extra_inv) {
         Some((ptr, acc))
     } else {
         None
@@ -1181,109 +2363,20 @@ fn emit_scan_unrolled(
     set_phi_incoming_val(em.func, v4_rem_phi, vec4_latch, v4_rem_next);
 
     // 5. Cold deferred rewind (`cold_rewind_entry` .. `cold_rewind_4w_final`).
-    let (cold_rewind_4w_final, match_idx_4w) = if plan.vec_width_bytes == 16 {
-        em.bb = cold_rewind_entry;
-        let k0 = em.vec_movemask(m0, TypeId::I16);
-        let k1 = em.vec_movemask(m1, TypeId::I16);
-        let k2 = em.vec_movemask(m2, TypeId::I16);
-        let k3 = em.vec_movemask(m3, TypeId::I16);
-        let k0_64 = em.cast(Opcode::ZExt, k0, TypeId::I64);
-        let k1_64 = em.cast(Opcode::ZExt, k1, TypeId::I64);
-        let k2_64 = em.cast(Opcode::ZExt, k2, TypeId::I64);
-        let k3_64 = em.cast(Opcode::ZExt, k3, TypeId::I64);
-        let sh16 = em.const_int(TypeId::I64, 16);
-        let sh32 = em.const_int(TypeId::I64, 32);
-        let sh48 = em.const_int(TypeId::I64, 48);
-        let s1 = em.binop(Opcode::Shl, InstFlags::NONE, k1_64, sh16);
-        let s2 = em.binop(Opcode::Shl, InstFlags::NONE, k2_64, sh32);
-        let s3 = em.binop(Opcode::Shl, InstFlags::NONE, k3_64, sh48);
-        let lo = em.binop(Opcode::Or, InstFlags::NONE, k0_64, s1);
-        let hi = em.binop(Opcode::Or, InstFlags::NONE, s2, s3);
-        let k64 = em.binop(Opcode::Or, InstFlags::NONE, lo, hi);
-        let tz64 = em.unop(Opcode::Ctz, InstFlags::NONE, k64);
-        let tz_iv = if plan.iv_ty == TypeId::I64 {
-            tz64
-        } else {
-            em.cast(Opcode::Trunc, tz64, plan.iv_ty)
-        };
-        let idx = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz_iv);
-        (cold_rewind_entry, idx)
-    } else {
-        // `W == 32`: sequential `k0 / k1 / k2 / k3` Ctz branches into a single cold done block.
-        let hit0 = em.func.create_block();
-        let rewind_1 = em.func.create_block();
-        let hit1 = em.func.create_block();
-        let rewind_2 = em.func.create_block();
-        let hit2 = em.func.create_block();
-        let rewind_3 = em.func.create_block();
-        let cold_rewind_done = em.func.create_block();
-        for b in [
-            hit0,
-            rewind_1,
-            hit1,
-            rewind_2,
-            hit2,
-            rewind_3,
-            cold_rewind_done,
-        ] {
-            em.func.blocks[b.index()].cold = true;
-        }
+    let (cold_rewind_4w_final, match_idx_4w) = emit_rewind_4w_idx(
+        &mut em,
+        cold_rewind_entry,
+        v4_idx,
+        m0,
+        m1,
+        m2,
+        m3,
+        zero_mask,
+        plan.vec_width_bytes,
+        plan.iv_ty,
+    );
 
-        em.bb = cold_rewind_entry;
-        let k0 = em.vec_movemask(m0, TypeId::I32);
-        let nz0 = em.icmp(ICmpPred::Ne, k0, zero_mask, TypeId::I1);
-        em.branch(nz0, hit0, rewind_1);
-
-        em.bb = hit0;
-        let tz0 = em.unop(Opcode::Ctz, InstFlags::NONE, k0);
-        let tz0_iv = widen_movemask_to_iv(&mut em, tz0, TypeId::I32, plan.iv_ty);
-        let idx0 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz0_iv);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_1;
-        let k1 = em.vec_movemask(m1, TypeId::I32);
-        let nz1 = em.icmp(ICmpPred::Ne, k1, zero_mask, TypeId::I1);
-        em.branch(nz1, hit1, rewind_2);
-
-        em.bb = hit1;
-        let tz1 = em.unop(Opcode::Ctz, InstFlags::NONE, k1);
-        let tz1_iv = widen_movemask_to_iv(&mut em, tz1, TypeId::I32, plan.iv_ty);
-        let c32 = em.const_int(plan.iv_ty, 32);
-        let off1 = em.binop(Opcode::Add, InstFlags::NONE, tz1_iv, c32);
-        let idx1 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off1);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_2;
-        let k2 = em.vec_movemask(m2, TypeId::I32);
-        let nz2 = em.icmp(ICmpPred::Ne, k2, zero_mask, TypeId::I1);
-        em.branch(nz2, hit2, rewind_3);
-
-        em.bb = hit2;
-        let tz2 = em.unop(Opcode::Ctz, InstFlags::NONE, k2);
-        let tz2_iv = widen_movemask_to_iv(&mut em, tz2, TypeId::I32, plan.iv_ty);
-        let c64 = em.const_int(plan.iv_ty, 64);
-        let off2 = em.binop(Opcode::Add, InstFlags::NONE, tz2_iv, c64);
-        let idx2 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off2);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_3;
-        let k3 = em.vec_movemask(m3, TypeId::I32);
-        let tz3 = em.unop(Opcode::Ctz, InstFlags::NONE, k3);
-        let tz3_iv = widen_movemask_to_iv(&mut em, tz3, TypeId::I32, plan.iv_ty);
-        let c96 = em.const_int(plan.iv_ty, 96);
-        let off3 = em.binop(Opcode::Add, InstFlags::NONE, tz3_iv, c96);
-        let idx3 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off3);
-        em.jump(cold_rewind_done);
-
-        em.bb = cold_rewind_done;
-        let (_, merged_idx) = em.phi(
-            plan.iv_ty,
-            &[(hit0, idx0), (hit1, idx1), (hit2, idx2), (rewind_3, idx3)],
-        );
-        (cold_rewind_done, merged_idx)
-    };
-
-    // Reconstruct final matched value(s) in `cold_rewind_4w_final` before jumping to `found_bb`.
+    // Reconstruct final matched value(s) & optional cold byte/LUT reloads in `cold_rewind_4w_final`.
     em.bb = cold_rewind_4w_final;
     let mut rewind_vals_4w: Vec<(ValueId, TypeId, ValueId)> = Vec::new();
     match plan.iv_kind {
@@ -1309,6 +2402,7 @@ fn emit_scan_unrolled(
             }
         }
     }
+    emit_cold_byte_and_lut_reloads(&mut em, plan, base_ptr, match_idx_4w, &mut rewind_vals_4w);
     em.jump(plan.found_bb);
 
     // 6. `cleanup1w_check` & `cleanup1w_loop`: `1×W` cleanup loop (`remaining >= W`).
@@ -1345,25 +2439,38 @@ fn emit_scan_unrolled(
     let tz1w = em.unop(Opcode::Ctz, InstFlags::NONE, k1w);
     let tz1w_iv = widen_movemask_to_iv(&mut em, tz1w, plan.movemask_ty, plan.iv_ty);
     let match_idx_1w = em.binop(Opcode::Add, InstFlags::NONE, v1_idx, tz1w_iv);
-    let mut rewind_vals_1w: Vec<ValueId> = Vec::new();
+    let mut rewind_vals_1w_typed: Vec<(ValueId, TypeId, ValueId)> = Vec::new();
     match plan.iv_kind {
-        ScanIvKind::IntIndex { .. } => {
-            rewind_vals_1w.push(match_idx_1w);
+        ScanIvKind::IntIndex { iv_phi, iv_ty, .. } => {
+            rewind_vals_1w_typed.push((iv_phi, iv_ty, match_idx_1w));
         }
-        ScanIvKind::PtrStep { ptr_start, idx, .. } => {
+        ScanIvKind::PtrStep {
+            ptr_phi,
+            ptr_start,
+            idx,
+            ..
+        } => {
             let hit_ptr = em.ptr_offset(ptr_start, match_idx_1w);
-            rewind_vals_1w.push(hit_ptr);
-            if let Some((_, _, idx_ty, idx_start)) = idx {
+            rewind_vals_1w_typed.push((ptr_phi, TypeId::PTR, hit_ptr));
+            if let Some((_, idx_phi, idx_ty, idx_start)) = idx {
                 let off_i = if idx_ty == TypeId::I64 {
                     match_idx_1w
                 } else {
                     em.cast(Opcode::Trunc, match_idx_1w, idx_ty)
                 };
                 let hit_idx = em.binop(Opcode::Add, InstFlags::NONE, idx_start, off_i);
-                rewind_vals_1w.push(hit_idx);
+                rewind_vals_1w_typed.push((idx_phi, idx_ty, hit_idx));
             }
         }
     }
+    emit_cold_byte_and_lut_reloads(
+        &mut em,
+        plan,
+        base_ptr,
+        match_idx_1w,
+        &mut rewind_vals_1w_typed,
+    );
+    let rewind_vals_1w: Vec<ValueId> = rewind_vals_1w_typed.into_iter().map(|(_, _, v)| v).collect();
     em.jump(plan.found_bb);
 
     em.bb = cleanup1w_latch;
@@ -1425,6 +2532,594 @@ fn emit_scan_unrolled(
         cold_rewind_4w_final,
         cold_rewind_1w,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rewind_4w_idx(
+    em: &mut BlockEmitter<'_>,
+    cold_rewind_entry: BlockId,
+    v4_idx: ValueId,
+    m0: ValueId,
+    m1: ValueId,
+    m2: ValueId,
+    m3: ValueId,
+    zero_mask: ValueId,
+    vec_width_bytes: u32,
+    iv_ty: TypeId,
+) -> (BlockId, ValueId) {
+    if vec_width_bytes == 16 {
+        em.bb = cold_rewind_entry;
+        let k0 = em.vec_movemask(m0, TypeId::I16);
+        let k1 = em.vec_movemask(m1, TypeId::I16);
+        let k2 = em.vec_movemask(m2, TypeId::I16);
+        let k3 = em.vec_movemask(m3, TypeId::I16);
+        let k0_64 = em.cast(Opcode::ZExt, k0, TypeId::I64);
+        let k1_64 = em.cast(Opcode::ZExt, k1, TypeId::I64);
+        let k2_64 = em.cast(Opcode::ZExt, k2, TypeId::I64);
+        let k3_64 = em.cast(Opcode::ZExt, k3, TypeId::I64);
+        let sh16 = em.const_int(TypeId::I64, 16);
+        let sh32 = em.const_int(TypeId::I64, 32);
+        let sh48 = em.const_int(TypeId::I64, 48);
+        let s1 = em.binop(Opcode::Shl, InstFlags::NONE, k1_64, sh16);
+        let s2 = em.binop(Opcode::Shl, InstFlags::NONE, k2_64, sh32);
+        let s3 = em.binop(Opcode::Shl, InstFlags::NONE, k3_64, sh48);
+        let lo = em.binop(Opcode::Or, InstFlags::NONE, k0_64, s1);
+        let hi = em.binop(Opcode::Or, InstFlags::NONE, s2, s3);
+        let k64 = em.binop(Opcode::Or, InstFlags::NONE, lo, hi);
+        let tz64 = em.unop(Opcode::Ctz, InstFlags::NONE, k64);
+        let tz_iv = if iv_ty == TypeId::I64 {
+            tz64
+        } else {
+            em.cast(Opcode::Trunc, tz64, iv_ty)
+        };
+        let idx = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz_iv);
+        (cold_rewind_entry, idx)
+    } else {
+        let hit0 = em.func.create_block();
+        let rewind_1 = em.func.create_block();
+        let hit1 = em.func.create_block();
+        let rewind_2 = em.func.create_block();
+        let hit2 = em.func.create_block();
+        let rewind_3 = em.func.create_block();
+        let cold_rewind_done = em.func.create_block();
+        for b in [
+            hit0,
+            rewind_1,
+            hit1,
+            rewind_2,
+            hit2,
+            rewind_3,
+            cold_rewind_done,
+        ] {
+            em.func.blocks[b.index()].cold = true;
+        }
+
+        em.bb = cold_rewind_entry;
+        let k0 = em.vec_movemask(m0, TypeId::I32);
+        let nz0 = em.icmp(ICmpPred::Ne, k0, zero_mask, TypeId::I1);
+        em.branch(nz0, hit0, rewind_1);
+
+        em.bb = hit0;
+        let tz0 = em.unop(Opcode::Ctz, InstFlags::NONE, k0);
+        let tz0_iv = widen_movemask_to_iv(em, tz0, TypeId::I32, iv_ty);
+        let idx0 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz0_iv);
+        em.jump(cold_rewind_done);
+
+        em.bb = rewind_1;
+        let k1 = em.vec_movemask(m1, TypeId::I32);
+        let nz1 = em.icmp(ICmpPred::Ne, k1, zero_mask, TypeId::I1);
+        em.branch(nz1, hit1, rewind_2);
+
+        em.bb = hit1;
+        let tz1 = em.unop(Opcode::Ctz, InstFlags::NONE, k1);
+        let tz1_iv = widen_movemask_to_iv(em, tz1, TypeId::I32, iv_ty);
+        let c32 = em.const_int(iv_ty, 32);
+        let off1 = em.binop(Opcode::Add, InstFlags::NONE, tz1_iv, c32);
+        let idx1 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off1);
+        em.jump(cold_rewind_done);
+
+        em.bb = rewind_2;
+        let k2 = em.vec_movemask(m2, TypeId::I32);
+        let nz2 = em.icmp(ICmpPred::Ne, k2, zero_mask, TypeId::I1);
+        em.branch(nz2, hit2, rewind_3);
+
+        em.bb = hit2;
+        let tz2 = em.unop(Opcode::Ctz, InstFlags::NONE, k2);
+        let tz2_iv = widen_movemask_to_iv(em, tz2, TypeId::I32, iv_ty);
+        let c64 = em.const_int(iv_ty, 64);
+        let off2 = em.binop(Opcode::Add, InstFlags::NONE, tz2_iv, c64);
+        let idx2 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off2);
+        em.jump(cold_rewind_done);
+
+        em.bb = rewind_3;
+        let k3 = em.vec_movemask(m3, TypeId::I32);
+        let tz3 = em.unop(Opcode::Ctz, InstFlags::NONE, k3);
+        let tz3_iv = widen_movemask_to_iv(em, tz3, TypeId::I32, iv_ty);
+        let c96 = em.const_int(iv_ty, 96);
+        let off3 = em.binop(Opcode::Add, InstFlags::NONE, tz3_iv, c96);
+        let idx3 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off3);
+        em.jump(cold_rewind_done);
+
+        em.bb = cold_rewind_done;
+        let (_, merged_idx) = em.phi(
+            iv_ty,
+            &[(hit0, idx0), (hit1, idx1), (hit2, idx2), (rewind_3, idx3)],
+        );
+        (cold_rewind_done, merged_idx)
+    }
+}
+
+fn emit_cold_byte_and_lut_reloads(
+    em: &mut BlockEmitter<'_>,
+    plan: &ScanUnrollPlan,
+    base_ptr: ValueId,
+    match_idx: ValueId,
+    out: &mut Vec<(ValueId, TypeId, ValueId)>,
+) {
+    if !plan.need_byte_reload {
+        return;
+    }
+    let idx_ptr = extend_idx(em, match_idx, plan.addr_ext);
+    let r_ptr = em.ptr_offset(base_ptr, idx_ptr);
+    let r_byte = em.load(r_ptr, TypeId::I8, 1);
+    if plan.loaded_byte_ext_used {
+        out.push((plan.loaded_byte, TypeId::I8, r_byte));
+    }
+    let r_lut_opt = plan.lut_reload.map(|lut| {
+        let g_ptr = em.addr_of_data(lut.data_id);
+        let lut_base = if lut.base_off == 0 {
+            g_ptr
+        } else {
+            let off = em.const_int(TypeId::I64, lut.base_off as u128);
+            em.ptr_offset(g_ptr, off)
+        };
+        let b64 = em.cast(Opcode::ZExt, r_byte, TypeId::I64);
+        let lut_elem_ptr = em.ptr_offset(lut_base, b64);
+        let r_lut = em.load(lut_elem_ptr, lut.load_ty, 1);
+        if lut.lut_ext_used {
+            out.push((lut.load_val, lut.load_ty, r_lut));
+        }
+        r_lut
+    });
+    for c in &plan.ext_body_casts {
+        let src = if c.from_lut {
+            r_lut_opt.expect("LUT reload must exist for LUT cast")
+        } else {
+            r_byte
+        };
+        let reloaded = em.cast(c.op, src, c.dst_ty);
+        out.push((c.orig_val, c.dst_ty, reloaded));
+    }
+}
+
+/// Injects an inner NEON fast-skip sub-loop into an outer write loop while keeping `hdr` as
+/// outer header and moving the original IV Phi(s) + bounds branch into `scalar_hdr` with zero
+/// edits inside `body`/`slow_bb`/`slow_latch`/`loop_exit`.
+fn emit_fast_skip_subloop(func: &mut Function, plan: &FastSkipPlan) {
+    let neon_check = func.create_block();
+    let neon_wide = func.create_block();
+    let vec4_loop = func.create_block();
+    let vec4_latch = func.create_block();
+    let post_vec4_check = func.create_block();
+    let rewind_4w_entry = func.create_block();
+    func.blocks[rewind_4w_entry.index()].cold = true;
+    let cleanup1w_loop = func.create_block();
+    let rewind_1w = func.create_block();
+    func.blocks[rewind_1w.index()].cold = true;
+    let cleanup1w_latch = func.create_block();
+    let neon_done = func.create_block();
+    let scalar_hdr = func.create_block();
+
+    // 1. Insert outer IV Phi(s) at the top of `hdr` before moving original IV Phi(s) to `scalar_hdr`.
+    let first_hdr = func.blocks[plan.hdr.index()].first_inst;
+    let (iv_outer, idx_outer) = match &plan.iv_kind {
+        FastSkipIvKind::IntIndex {
+            iv_ty,
+            outer_incomings,
+            ..
+        } => {
+            let (_, v) = insert_phi_before(func, first_hdr, *iv_ty, outer_incomings);
+            (v, None)
+        }
+        FastSkipIvKind::PtrStep {
+            ptr_outer_incomings,
+            idx,
+            ..
+        } => {
+            let (_, p) = insert_phi_before(func, first_hdr, TypeId::PTR, ptr_outer_incomings);
+            let idx_o = idx.as_ref().map(|ic| {
+                insert_phi_before(func, first_hdr, ic.idx_ty, &ic.outer_incomings).1
+            });
+            (p, idx_o)
+        }
+    };
+
+    // Remove fast-backedge incoming from `hdr`'s remaining `other_phis` in Shape A/B.
+    match plan.fast_backedge {
+        FastBackedgeKind::BodyToHdr => remove_phi_incoming(func, plan.hdr, plan.body),
+        FastBackedgeKind::DedicatedLatch(fl) => remove_phi_incoming(func, plan.hdr, fl),
+        FastBackedgeKind::CommonLatch(_) => {}
+    }
+
+    // Move original IV Phi(s), bounds ICmp, and header Branch intact into `scalar_hdr`.
+    match &plan.iv_kind {
+        FastSkipIvKind::IntIndex { iv_phi_id, .. } => {
+            move_inst_to_block_end(func, *iv_phi_id, scalar_hdr);
+        }
+        FastSkipIvKind::PtrStep {
+            ptr_phi_id, idx, ..
+        } => {
+            move_inst_to_block_end(func, *ptr_phi_id, scalar_hdr);
+            if let Some(ic) = idx {
+                move_inst_to_block_end(func, ic.idx_phi_id, scalar_hdr);
+            }
+        }
+    }
+    move_inst_to_block_end(func, plan.hcmp_id, scalar_hdr);
+    move_inst_to_block_end(func, plan.hdr_term_id, scalar_hdr);
+
+    if let Some((tw, fw)) = func.branch_weight(plan.hdr) {
+        func.branch_weights.retain(|&(b, _, _)| b != plan.hdr);
+        func.set_branch_weight(scalar_hdr, tw, fw);
+    }
+    rename_phi_pred(func, plan.loop_exit, plan.hdr, scalar_hdr);
+
+    // 2. Redirect fast backedge to `scalar_hdr` (creating a tiny `fast_latch` for Shape C).
+    let (fast_pred_bb, iv_fast_next, idx_fast_next) = match plan.fast_backedge {
+        FastBackedgeKind::BodyToHdr => {
+            patch_branch_target(func, plan.body, plan.hdr, scalar_hdr);
+            let (iv_n, idx_n) = match &plan.iv_kind {
+                FastSkipIvKind::IntIndex { fast_next, .. } => (fast_next.unwrap(), None),
+                FastSkipIvKind::PtrStep {
+                    ptr_fast_next, idx, ..
+                } => (
+                    ptr_fast_next.unwrap(),
+                    idx.as_ref().map(|ic| ic.fast_next.unwrap()),
+                ),
+            };
+            (plan.body, iv_n, idx_n)
+        }
+        FastBackedgeKind::DedicatedLatch(fl) => {
+            patch_jump_target(func, fl, scalar_hdr);
+            let (iv_n, idx_n) = match &plan.iv_kind {
+                FastSkipIvKind::IntIndex { fast_next, .. } => (fast_next.unwrap(), None),
+                FastSkipIvKind::PtrStep {
+                    ptr_fast_next, idx, ..
+                } => (
+                    ptr_fast_next.unwrap(),
+                    idx.as_ref().map(|ic| ic.fast_next.unwrap()),
+                ),
+            };
+            (fl, iv_n, idx_n)
+        }
+        FastBackedgeKind::CommonLatch(cl) => {
+            let fast_latch = func.create_block();
+            let mut em_fl = BlockEmitter {
+                func,
+                bb: fast_latch,
+            };
+            let (iv_n, idx_n) = match &plan.iv_kind {
+                FastSkipIvKind::IntIndex { iv_phi, iv_ty, .. } => {
+                    let c1 = em_fl.const_int(*iv_ty, 1);
+                    let next = em_fl.binop(Opcode::Add, InstFlags::NONE, *iv_phi, c1);
+                    (next, None)
+                }
+                FastSkipIvKind::PtrStep { ptr_phi, idx, .. } => {
+                    let c1_64 = em_fl.const_int(TypeId::I64, 1);
+                    let p_next = em_fl.ptr_offset(*ptr_phi, c1_64);
+                    let i_next = idx.as_ref().map(|ic| {
+                        let c1 = em_fl.const_int(ic.idx_ty, 1);
+                        em_fl.binop(Opcode::Add, InstFlags::NONE, ic.idx_phi, c1)
+                    });
+                    (p_next, i_next)
+                }
+            };
+            em_fl.jump(scalar_hdr);
+            patch_branch_target(func, plan.body, cl, fast_latch);
+            remove_phi_incoming(func, cl, plan.body);
+            (fast_latch, iv_n, idx_n)
+        }
+    };
+
+    let w = u128::from(plan.vec_width_bytes);
+    let w4 = w * 4;
+
+    // 3. `hdr`: `has_elems -> neon_check : scalar_hdr`.
+    let mut em = BlockEmitter {
+        func,
+        bb: plan.hdr,
+    };
+    let (guard_start, guard_end, cmp_pred) = match &plan.iv_kind {
+        FastSkipIvKind::IntIndex {
+            end_val, iv_signed, ..
+        } => (
+            iv_outer,
+            *end_val,
+            if *iv_signed {
+                ICmpPred::Slt
+            } else {
+                ICmpPred::Ult
+            },
+        ),
+        FastSkipIvKind::PtrStep { ptr_end, .. } => {
+            let s_int = em.cast(Opcode::PtrToInt, iv_outer, TypeId::I64);
+            let e_int = em.cast(Opcode::PtrToInt, *ptr_end, TypeId::I64);
+            (s_int, e_int, ICmpPred::Ult)
+        }
+    };
+    let has_elems = em.icmp(cmp_pred, guard_start, guard_end, TypeId::I1);
+    em.branch(has_elems, neon_check, scalar_hdr);
+
+    // 4. `neon_check`: 2 scalar ops (`rem = end - start; rem >= W ? neon_wide : scalar_hdr`).
+    em.bb = neon_check;
+    let rem = em.binop(Opcode::Sub, InstFlags::NONE, guard_end, guard_start);
+    let c_w = em.const_int(plan.iv_ty, w);
+    let ge_1w = em.icmp(ICmpPred::Uge, rem, c_w, TypeId::I1);
+    em.branch(ge_1w, neon_wide, scalar_hdr);
+
+    // 5. `neon_wide`: materialize NEON constants/splats here (zero V128 live across `slow_bb`!).
+    em.bb = neon_wide;
+    let vec_iv_start = match &plan.iv_kind {
+        FastSkipIvKind::IntIndex { .. } => iv_outer,
+        FastSkipIvKind::PtrStep { .. } => em.const_int(TypeId::I64, 0),
+    };
+    let raw_base = match &plan.iv_kind {
+        FastSkipIvKind::IntIndex { .. } => plan.ptr_base.expect("IntIndex requires ptr_base"),
+        FastSkipIvKind::PtrStep { .. } => iv_outer,
+    };
+    let base_ptr = if plan.const_byte_off == 0 {
+        raw_base
+    } else {
+        let c = em.const_int(TypeId::I64, plan.const_byte_off as i128 as u128);
+        em.ptr_offset(raw_base, c)
+    };
+    let mut env = PredSplatEnv {
+        vec_ty: plan.vec_ty,
+        vec_bytes: plan.vec_width_bytes as u8,
+        const_vecs: FxHashMap::default(),
+        inv_vecs: FxHashMap::default(),
+    };
+    hoist_pred_splats(&mut em, &plan.pred, &mut env);
+
+    let c_4w = em.const_int(plan.iv_ty, w4);
+    let zero_mask = em.const_int(plan.movemask_ty, 0);
+    let off_w = em.const_int(TypeId::I64, w);
+    let off_2w = em.const_int(TypeId::I64, w * 2);
+    let off_3w = em.const_int(TypeId::I64, w * 3);
+    let ge_4w = em.icmp(ICmpPred::Uge, rem, c_4w, TypeId::I1);
+    em.branch(ge_4w, vec4_loop, cleanup1w_loop);
+
+    // 6. `vec4_loop` & `vec4_latch`.
+    em.bb = vec4_loop;
+    let (v4_idx_phi, v4_idx) = em.phi(
+        plan.iv_ty,
+        &[(neon_wide, vec_iv_start), (vec4_latch, vec_iv_start)],
+    );
+    let (v4_rem_phi, v4_rem) = em.phi(
+        plan.iv_ty,
+        &[(neon_wide, rem), (vec4_latch, rem)],
+    );
+    let idx4_ptr = extend_idx(&mut em, v4_idx, plan.addr_ext);
+    let p0 = em.ptr_offset(base_ptr, idx4_ptr);
+    let p1 = em.ptr_offset(p0, off_w);
+    let p2 = em.ptr_offset(p0, off_2w);
+    let p3 = em.ptr_offset(p0, off_3w);
+
+    let v0 = em.load(p0, plan.vec_ty, 1);
+    let v1 = em.load(p1, plan.vec_ty, 1);
+    let v2 = em.load(p2, plan.vec_ty, 1);
+    let v3 = em.load(p3, plan.vec_ty, 1);
+
+    let m0 = emit_pred_vec(&mut em, &plan.pred, v0, &env);
+    let m1 = emit_pred_vec(&mut em, &plan.pred, v1, &env);
+    let m2 = emit_pred_vec(&mut em, &plan.pred, v2, &env);
+    let m3 = emit_pred_vec(&mut em, &plan.pred, v3, &env);
+
+    let or01 = em.binop(Opcode::Or, InstFlags::NONE, m0, m1);
+    let or23 = em.binop(Opcode::Or, InstFlags::NONE, m2, m3);
+    let any = em.binop(Opcode::Or, InstFlags::NONE, or01, or23);
+    let any_mask = em.vec_movemask(any, plan.movemask_ty);
+    let any_nz = em.icmp(ICmpPred::Ne, any_mask, zero_mask, TypeId::I1);
+    em.branch(any_nz, rewind_4w_entry, vec4_latch);
+    em.func.set_branch_weight(vec4_loop, 1, 1000);
+
+    em.bb = vec4_latch;
+    let v4_idx_next = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, c_4w);
+    let v4_rem_next = em.binop(Opcode::Sub, InstFlags::NONE, v4_rem, c_4w);
+    let cont4 = em.icmp(ICmpPred::Uge, v4_rem_next, c_4w, TypeId::I1);
+    em.branch(cont4, vec4_loop, post_vec4_check);
+    set_phi_incoming_val(em.func, v4_idx_phi, vec4_latch, v4_idx_next);
+    set_phi_incoming_val(em.func, v4_rem_phi, vec4_latch, v4_rem_next);
+
+    em.bb = post_vec4_check;
+    let ge_1w_after4 = em.icmp(ICmpPred::Uge, v4_rem_next, c_w, TypeId::I1);
+    em.branch(ge_1w_after4, cleanup1w_loop, neon_done);
+
+    // 7. `rewind_4w` -> reconstruct exact IV at hit and jump to `scalar_hdr`.
+    let (rewind_4w_final, match_idx_4w) = emit_rewind_4w_idx(
+        &mut em,
+        rewind_4w_entry,
+        v4_idx,
+        m0,
+        m1,
+        m2,
+        m3,
+        zero_mask,
+        plan.vec_width_bytes,
+        plan.iv_ty,
+    );
+    em.bb = rewind_4w_final;
+    let (hit4_iv, hit4_idx) = reconstruct_fast_skip_iv(
+        &mut em,
+        &plan.iv_kind,
+        iv_outer,
+        idx_outer,
+        match_idx_4w,
+    );
+    em.jump(scalar_hdr);
+
+    // 8. `cleanup1w_loop`, `rewind_1w`, `cleanup1w_latch`, `neon_done`.
+    em.bb = cleanup1w_loop;
+    let (v1_idx_phi, v1_idx) = em.phi(
+        plan.iv_ty,
+        &[
+            (neon_wide, vec_iv_start),
+            (post_vec4_check, v4_idx_next),
+            (cleanup1w_latch, vec_iv_start),
+        ],
+    );
+    let (v1_rem_phi, v1_rem) = em.phi(
+        plan.iv_ty,
+        &[
+            (neon_wide, rem),
+            (post_vec4_check, v4_rem_next),
+            (cleanup1w_latch, rem),
+        ],
+    );
+    let idx1_ptr = extend_idx(&mut em, v1_idx, plan.addr_ext);
+    let p1w = em.ptr_offset(base_ptr, idx1_ptr);
+    let v1w = em.load(p1w, plan.vec_ty, 1);
+    let m1w = emit_pred_vec(&mut em, &plan.pred, v1w, &env);
+    let k1w = em.vec_movemask(m1w, plan.movemask_ty);
+    let k1w_nz = em.icmp(ICmpPred::Ne, k1w, zero_mask, TypeId::I1);
+    em.branch(k1w_nz, rewind_1w, cleanup1w_latch);
+
+    em.bb = rewind_1w;
+    let tz1w = em.unop(Opcode::Ctz, InstFlags::NONE, k1w);
+    let tz1w_iv = widen_movemask_to_iv(&mut em, tz1w, plan.movemask_ty, plan.iv_ty);
+    let match_idx_1w = em.binop(Opcode::Add, InstFlags::NONE, v1_idx, tz1w_iv);
+    let (hit1_iv, hit1_idx) = reconstruct_fast_skip_iv(
+        &mut em,
+        &plan.iv_kind,
+        iv_outer,
+        idx_outer,
+        match_idx_1w,
+    );
+    em.jump(scalar_hdr);
+
+    em.bb = cleanup1w_latch;
+    let v1_idx_next = em.binop(Opcode::Add, InstFlags::NONE, v1_idx, c_w);
+    let v1_rem_next = em.binop(Opcode::Sub, InstFlags::NONE, v1_rem, c_w);
+    let cont1 = em.icmp(ICmpPred::Uge, v1_rem_next, c_w, TypeId::I1);
+    em.branch(cont1, cleanup1w_loop, neon_done);
+    set_phi_incoming_val(em.func, v1_idx_phi, cleanup1w_latch, v1_idx_next);
+    set_phi_incoming_val(em.func, v1_rem_phi, cleanup1w_latch, v1_rem_next);
+
+    em.bb = neon_done;
+    let (_, done_off) = em.phi(
+        plan.iv_ty,
+        &[(post_vec4_check, v4_idx_next), (cleanup1w_latch, v1_idx_next)],
+    );
+    let (done_iv, done_idx) =
+        reconstruct_fast_skip_iv(&mut em, &plan.iv_kind, iv_outer, idx_outer, done_off);
+    em.jump(scalar_hdr);
+
+    // 9. Update `scalar_hdr`'s moved original IV Phi(s) with all 6 predecessor edges.
+    let main_incomings = [
+        (plan.hdr, iv_outer),
+        (neon_check, iv_outer),
+        (neon_done, done_iv),
+        (rewind_4w_final, hit4_iv),
+        (rewind_1w, hit1_iv),
+        (fast_pred_bb, iv_fast_next),
+    ];
+    match &plan.iv_kind {
+        FastSkipIvKind::IntIndex { iv_phi_id, .. } => {
+            set_phi_incomings(em.func, *iv_phi_id, &main_incomings);
+        }
+        FastSkipIvKind::PtrStep {
+            ptr_phi_id, idx, ..
+        } => {
+            set_phi_incomings(em.func, *ptr_phi_id, &main_incomings);
+            if let Some(ic) = idx {
+                let idx_o = idx_outer.expect("idx_outer must exist for PtrStep with counter");
+                let idx_incomings = [
+                    (plan.hdr, idx_o),
+                    (neon_check, idx_o),
+                    (neon_done, done_idx.unwrap()),
+                    (rewind_4w_final, hit4_idx.unwrap()),
+                    (rewind_1w, hit1_idx.unwrap()),
+                    (fast_pred_bb, idx_fast_next.unwrap()),
+                ];
+                set_phi_incomings(em.func, ic.idx_phi_id, &idx_incomings);
+            }
+        }
+    }
+}
+
+fn reconstruct_fast_skip_iv(
+    em: &mut BlockEmitter<'_>,
+    iv_kind: &FastSkipIvKind,
+    iv_outer: ValueId,
+    idx_outer: Option<ValueId>,
+    off_or_idx: ValueId,
+) -> (ValueId, Option<ValueId>) {
+    match iv_kind {
+        FastSkipIvKind::IntIndex { .. } => (off_or_idx, None),
+        FastSkipIvKind::PtrStep { idx, .. } => {
+            let p = em.ptr_offset(iv_outer, off_or_idx);
+            let i_val = idx.as_ref().map(|ic| {
+                let idx_o = idx_outer.expect("idx_outer must exist for PtrStep with counter");
+                let off_i = if ic.idx_ty == TypeId::I64 {
+                    off_or_idx
+                } else {
+                    em.cast(Opcode::Trunc, off_or_idx, ic.idx_ty)
+                };
+                em.binop(Opcode::Add, InstFlags::NONE, idx_o, off_i)
+            });
+            (p, i_val)
+        }
+    }
+}
+
+fn move_inst_to_block_end(func: &mut Function, id: InstId, dst_bb: BlockId) {
+    func.unlink_inst(id);
+    let prev = func.blocks[dst_bb.index()].last_inst;
+    func.inst_links[id.index()] = InstLink {
+        prev,
+        next: InstId::INVALID,
+        block: dst_bb,
+    };
+    if prev.is_valid() {
+        func.inst_links[prev.index()].next = id;
+    } else {
+        func.blocks[dst_bb.index()].first_inst = id;
+    }
+    func.blocks[dst_bb.index()].last_inst = id;
+}
+
+fn set_phi_incomings(func: &mut Function, phi_id: InstId, incomings: &[(BlockId, ValueId)]) {
+    let mut words = Vec::with_capacity(incomings.len() * 2);
+    for &(b, v) in incomings {
+        words.push(b.raw());
+        words.push(v.raw());
+    }
+    let (ops_start, ops_len) = func.push_operands(&words);
+    func.insts[phi_id.index()].ops_start = ops_start;
+    func.insts[phi_id.index()].ops_len = ops_len;
+}
+
+fn patch_branch_target(func: &mut Function, bb: BlockId, old_tgt: BlockId, new_tgt: BlockId) {
+    let last = func.blocks[bb.index()].last_inst;
+    let inst = func.insts[last.index()];
+    let (start, len) = operand_pool_span(func, &inst);
+    if inst.op == Opcode::Branch && len >= 3 {
+        if func.operand_pool[start + 1] == old_tgt.raw() {
+            func.operand_pool[start + 1] = new_tgt.raw();
+        }
+        if func.operand_pool[start + 2] == old_tgt.raw() {
+            func.operand_pool[start + 2] = new_tgt.raw();
+        }
+    }
+}
+
+fn patch_jump_target(func: &mut Function, bb: BlockId, new_tgt: BlockId) {
+    let last = func.blocks[bb.index()].last_inst;
+    let inst = func.insts[last.index()];
+    let (start, len) = operand_pool_span(func, &inst);
+    if inst.op == Opcode::Jump && len >= 1 {
+        func.operand_pool[start] = new_tgt.raw();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1791,6 +3486,18 @@ impl BlockEmitter<'_> {
             ty,
             ValueFlags::NONE,
             &[ptr.raw(), align],
+            0,
+        )
+        .1
+    }
+
+    fn addr_of_data(&mut self, data_id: DataId) -> ValueId {
+        self.emit_val(
+            Opcode::AddrOfGlobal,
+            InstFlags::NONE,
+            TypeId::PTR,
+            ValueFlags::NONE,
+            &[data_id.raw()],
             0,
         )
         .1
@@ -2517,9 +4224,339 @@ mod tests {
         .unwrap();
         wz_ir::verify_function(&after, kernel).expect("post-pass kernel must verify");
         let kfn = after.defined_func(kernel).unwrap();
-        assert!(
-            !has_vec_movemask(kfn),
-            "non-dedicated found_bb feeding downstream Phi must not vectorize into broken SSA"
+        // `EarlyExitScan` must NOT add direct rewind edges into non-dedicated `found_bb`
+        // (which would break SSA for downstream Phis); `FastSkipSubloop` may safely vectorize
+        // by routing rewinds through `scalar_hdr` while leaving `found_bb` untouched.
+        let found_bb = BlockId::new(4);
+        let after_cfg = CfgInfo::compute(kfn);
+        assert_eq!(
+            after_cfg.preds(found_bb).len(),
+            2,
+            "non-dedicated found_bb must keep only its original 2 predecessors (no direct rewind edges)"
         );
+    }
+
+    /// Generates the 256-byte JSON escape LUT programmatically: non-zero for `0..=31`, `"` (`34`), `\` (`92`).
+    fn build_json_escape_lut() -> Vec<u8> {
+        let mut lut = vec![0u8; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            if i < 32 {
+                *slot = b'u';
+            }
+        }
+        lut[b'"' as usize] = b'"';
+        lut[b'\\' as usize] = b'\\';
+        lut[b'\n' as usize] = b'n';
+        lut[b'\t' as usize] = b't';
+        lut
+    }
+
+    #[test]
+    fn scan_unroll_256b_escape_lut_and_live_byte_lut_in_found_bb() {
+        // Exercises BOTH (a) 256B `.rodata` ESCAPE LUT recognition (`if ESCAPE[b] == 0 { continue; }`)
+        // simplifying to zero `Opcode::Not` ops, AND (b) `loaded_byte`, `lut_load`, and `ZExt(lut_load)`
+        // all live in `found_bb` via cold scalar reloads on 4w/1w rewind paths.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+
+        for pos in [
+            Some((0usize, b'"')),
+            Some((15, b'\\')),
+            Some((16, b'\n')),
+            Some((63, 0x07)),
+            Some((64, b'"')),
+            Some((77, b'\t')),
+            Some((135, b'\\')),
+            None,
+        ] {
+            let mut buf = vec![b'a'; 142];
+            if let Some((idx, ch)) = pos {
+                buf[idx] = ch;
+            }
+            let mut mb = ModuleBuilder::new(target);
+            let data_id = mb.add_data("esc_input", 1, DataSection::Rodata, buf);
+            let lut_id = mb.add_data("JSON_ESCAPE_LUT", 1, DataSection::Rodata, build_json_escape_lut());
+
+            let kernel = mb.declare_function(
+                "find_escape_with_vals",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(kernel);
+                let ptr = fb.param(0);
+                let len = fb.param(1);
+
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                let body = fb.create_block();
+                let latch = fb.create_block();
+                let found_bb = fb.create_block();
+                let not_found_bb = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero64 = fb.const_zero(TypeId::I64);
+                let one64 = fb.const_int(TypeId::I64, 1);
+                let zero8 = fb.const_zero(TypeId::I8);
+                let neg_one = fb.const_int(TypeId::I64, (-1i64) as u64 as u128);
+                let lut_base = fb.addr_of_data(lut_id);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+                let in_bounds = fb.icmp(ICmpPred::Ult, i_phi, len);
+                fb.branch(in_bounds, body, not_found_bb);
+
+                fb.switch_to_block(body);
+                let p = fb.ptr_offset(ptr, i_phi);
+                let b = fb.load(p, TypeId::I8, 1);
+                let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                let lp = fb.ptr_offset(lut_base, b64);
+                let esc = fb.load(lp, TypeId::I8, 1);
+                let esc64 = fb.cast(Opcode::ZExt, esc, TypeId::I64);
+                let is_plain = fb.icmp(ICmpPred::Eq, esc, zero8);
+                fb.branch(is_plain, latch, found_bb);
+
+                fb.switch_to_block(latch);
+                let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one64);
+                fb.add_phi_incoming(i_phi_id, latch, i_next);
+                fb.jump(hdr);
+
+                // Use `i_phi`, `b`, `esc`, and `esc64` directly in `found_bb`!
+                fb.switch_to_block(found_bb);
+                let c256 = fb.const_int(TypeId::I64, 256);
+                let c65536 = fb.const_int(TypeId::I64, 65536);
+                let b_ext = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                let esc_ext = fb.cast(Opcode::ZExt, esc, TypeId::I64);
+                let p1 = fb.mul(i_phi, c65536);
+                let p2 = fb.mul(b_ext, c256);
+                let s1 = fb.add(p1, p2);
+                let s2 = fb.add(s1, esc64);
+                let s3 = fb.add(s2, esc_ext);
+                fb.ret(&[s3]);
+
+                fb.switch_to_block(not_found_bb);
+                fb.ret(&[neg_one]);
+                fb.finish();
+            }
+
+            let driver = mb.declare_function(
+                "driver_esc",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(driver);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let len = fb.param(0);
+                let base = fb.addr_of_data(data_id);
+                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+                fb.ret(&[res]);
+                fb.finish();
+            }
+
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(ScanUnrollPass);
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                driver,
+                &[InterpValue::i64(142)],
+                InterpConfig::default(),
+            )
+            .expect("256B ESCAPE LUT + cold reload scan must preserve exact semantics");
+            let kfn = after.defined_func(kernel).unwrap();
+            assert!(
+                has_vec_movemask(kfn),
+                "expected 256B ESCAPE LUT scan to vectorize"
+            );
+            let has_vec_not = (0..kfn.blocks.len()).any(|bi| {
+                kfn.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                    let inst = kfn.insts[iid.index()];
+                    inst.op == Opcode::Not
+                        && kfn.value_type(inst.result).is_some_and(TypeId::is_vec)
+                })
+            });
+            assert!(
+                !has_vec_not,
+                "simplified ESCAPE LUT predicate must compile with zero vector Not ops"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_unroll_fast_skip_subloop_in_outer_escape_write_loop() {
+        // Models `serde_json::ser::format_escaped_str_contents`:
+        // outer loop over `bytes.iter().enumerate()` (`PtrStep` + parallel `idx` + `start` Phi +
+        // `common_latch`) accumulating a hash of unescaped chunk spans & escape tags on every hit,
+        // tested across lengths 0, 5, 16, 31, 64, 150 with zero, one, and multiple escapes!
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+
+        let cases: &[(usize, &[usize])] = &[
+            (0, &[]),
+            (5, &[]),
+            (5, &[2]),
+            (16, &[]),
+            (16, &[0, 15]),
+            (31, &[17]),
+            (64, &[]),
+            (64, &[3, 32, 63]),
+            (150, &[]),
+            (150, &[0, 19, 64, 65, 128, 149]),
+        ];
+
+        for &(len, escape_positions) in cases {
+            let mut buf = vec![b'x'; len];
+            for (k, &pos) in escape_positions.iter().enumerate() {
+                buf[pos] = match k % 3 {
+                    0 => b'"',
+                    1 => b'\\',
+                    _ => b'\n',
+                };
+            }
+
+            let mut mb = ModuleBuilder::new(target);
+            let data_id = mb.add_data("ser_input", 1, DataSection::Rodata, buf);
+            let lut_id = mb.add_data("SER_ESCAPE_LUT", 1, DataSection::Rodata, build_json_escape_lut());
+
+            // Side-effecting helper called from `slow_bb` (models `writer.write_all` + escape emit).
+            let on_escape = mb.declare_function(
+                "on_escape_chunk",
+                vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I8],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(on_escape);
+                let acc = fb.param(0);
+                let start = fb.param(1);
+                let idx = fb.param(2);
+                let esc = fb.param(3);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c131 = fb.const_int(TypeId::I64, 131);
+                let span = fb.sub(idx, start);
+                let e64 = fb.cast(Opcode::ZExt, esc, TypeId::I64);
+                let m = fb.mul(acc, c131);
+                let s1 = fb.add(m, span);
+                let s2 = fb.add(s1, idx);
+                let out = fb.add(s2, e64);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+
+            let kernel = mb.declare_function(
+                "format_escaped_contents_model",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(kernel);
+                let ptr_start = fb.param(0);
+                let len_arg = fb.param(1);
+
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                let body = fb.create_block();
+                let slow_bb = fb.create_block();
+                let common_latch = fb.create_block();
+                let loop_exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero64 = fb.const_zero(TypeId::I64);
+                let one64 = fb.const_int(TypeId::I64, 1);
+                let zero8 = fb.const_zero(TypeId::I8);
+                let ptr_end = fb.ptr_offset(ptr_start, len_arg);
+                let lut_base = fb.addr_of_data(lut_id);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (ptr_phi_id, ptr_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
+                let (idx_phi_id, idx_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+                let (start_phi_id, start_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+                let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+                let has_more = fb.icmp(ICmpPred::Ne, ptr_phi, ptr_end);
+                fb.branch(has_more, body, loop_exit);
+
+                fb.switch_to_block(body);
+                let b = fb.load(ptr_phi, TypeId::I8, 1);
+                let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                let lp = fb.ptr_offset(lut_base, b64);
+                let esc = fb.load(lp, TypeId::I8, 1);
+                let is_plain = fb.icmp(ICmpPred::Eq, esc, zero8);
+                fb.branch(is_plain, common_latch, slow_bb);
+
+                fb.switch_to_block(slow_bb);
+                let acc_slow = fb
+                    .call(on_escape, &[acc_phi, start_phi, idx_phi, esc], TypeId::I64, None, None)
+                    .unwrap();
+                let start_slow = fb.add(idx_phi, one64);
+                fb.jump(common_latch);
+
+                fb.switch_to_block(common_latch);
+                let (_, start_next) =
+                    fb.phi(TypeId::I64, &[(body, start_phi), (slow_bb, start_slow)]);
+                let (_, acc_next) = fb.phi(TypeId::I64, &[(body, acc_phi), (slow_bb, acc_slow)]);
+                let ptr_next = fb.ptr_offset(ptr_phi, one64);
+                let idx_next = fb.add(idx_phi, one64);
+                fb.add_phi_incoming(ptr_phi_id, common_latch, ptr_next);
+                fb.add_phi_incoming(idx_phi_id, common_latch, idx_next);
+                fb.add_phi_incoming(start_phi_id, common_latch, start_next);
+                fb.add_phi_incoming(acc_phi_id, common_latch, acc_next);
+                fb.jump(hdr);
+
+                fb.switch_to_block(loop_exit);
+                let tail_rem = fb.sub(len_arg, start_phi);
+                let final_acc = fb.add(acc_phi, tail_rem);
+                fb.ret(&[final_acc]);
+                fb.finish();
+            }
+
+            let driver = mb.declare_function(
+                "driver_ser",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(driver);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let l = fb.param(0);
+                let base = fb.addr_of_data(data_id);
+                let res = fb.call(kernel, &[base, l], TypeId::I64, None, None).unwrap();
+                fb.ret(&[res]);
+                fb.finish();
+            }
+
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(ScanUnrollPass);
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                driver,
+                &[InterpValue::i64(len as i64)],
+                InterpConfig::default(),
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "fast-skip sub-loop failed diff_check_pass for len={len}, escapes={escape_positions:?}: {e}"
+                )
+            });
+            let kfn = after.defined_func(kernel).unwrap();
+            assert!(
+                has_vec_movemask(kfn),
+                "expected outer escape write loop (len={len}) to inject NEON fast-skip sub-loop"
+            );
+        }
     }
 }

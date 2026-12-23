@@ -244,6 +244,24 @@ fn rank_of(kind: u8) -> Option<u8> {
 }
 
 impl UnitRecord {
+    fn payload_is_valid(payload: &Payload) -> bool {
+        match payload {
+            Payload::Empty | Payload::Object { .. } => true,
+            Payload::Inline { raw_len, packed, .. } => {
+                (*raw_len as usize) <= INLINE_RAW_LIMIT_BYTES && packed.len() <= INLINE_PACKED_LIMIT_BYTES
+            }
+        }
+    }
+
+    /// Validates the invariants [`Self::decode`] enforces beyond wire framing/seal,
+    /// avoiding a redundant full decode and second SHA-256 on every [`Depot::write_unit`].
+    fn is_valid_for_write(&self) -> bool {
+        self.outputs.iter().all(|o| rel_path_is_safe(&o.rel_path))
+            && self.depinfo.as_ref().is_none_or(|(_, p)| Self::payload_is_valid(p))
+            && Self::payload_is_valid(&self.stderr)
+            && Self::payload_is_valid(&self.stdout)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(UNIT_MAGIC);
@@ -470,12 +488,12 @@ impl Depot {
     }
 
     fn write_unit_flushed(&self, primary: &HexKey, variant: &HexKey, rec: &UnitRecord, flush: bool) -> DepotResult<WriteOutcome> {
+        if !rec.is_valid_for_write() {
+            return Err(DepotError::BadName(format!("unit entry {}: an output path is unsafe", rec.label)));
+        }
         let bytes = rec.encode();
         if bytes.len() as u64 > UNIT_RECORD_LIMIT_BYTES {
             return Err(DepotError::TooLarge { what: "unit entry", limit: UNIT_RECORD_LIMIT_BYTES });
-        }
-        if UnitRecord::decode(&bytes).is_none() {
-            return Err(DepotError::BadName(format!("unit entry {}: an output path is unsafe", rec.label)));
         }
         let _latch = match self.try_latch(LatchKind::Unit, &format!("{primary}-{variant}")) {
             Ok(latch) => latch,

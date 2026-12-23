@@ -169,12 +169,32 @@ impl Lower<'_> {
 
     fn vumov(&mut self, elem: ElemSize, a: VReg, index: u8) -> VReg {
         let d = self.new_g();
-        self.real(|o| A64Inst::VecUmov {
-            elem,
-            rd: o.dg(d),
-            rn: o.uv(a),
-            index,
-        });
+        match (elem, index) {
+            (ElemSize::D, 0) => {
+                self.real(|o| A64Inst::FmovToGpr {
+                    size: FpSize::D,
+                    int_size: Size::X,
+                    rd: o.dg(d),
+                    rn: o.uv(a),
+                });
+            }
+            (ElemSize::S, 0) => {
+                self.real(|o| A64Inst::FmovToGpr {
+                    size: FpSize::S,
+                    int_size: Size::W,
+                    rd: o.dg(d),
+                    rn: o.uv(a),
+                });
+            }
+            _ => {
+                self.real(|o| A64Inst::VecUmov {
+                    elem,
+                    rd: o.dg(d),
+                    rn: o.uv(a),
+                    index,
+                });
+            }
+        }
         d
     }
 

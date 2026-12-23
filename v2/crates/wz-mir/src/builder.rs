@@ -26,8 +26,8 @@ use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, PanicStrategy, Target};
 use wz_ir::{
-    AsmData, AsmOperandKind, AsmOptions, AtomicOrder, BlockId, CallData, CallTarget, EhAux,
-    EhClause, FuncId, GlobalRef, ICmpPred, Inst, InstFlags, InstId, Opcode, ShuffleMask,
+    AsmData, AsmOperandKind, AsmOptions, AtomicOrder, BlockId, CallData, CallTarget, ConstData,
+    EhAux, EhClause, FuncId, GlobalRef, ICmpPred, Inst, InstFlags, InstId, Opcode, ShuffleMask,
     Signature, StackSlot, SwitchData, TypeId, ValueFlags, ValueId,
 };
 use wz_target::{Arch, Os};
@@ -49,8 +49,6 @@ pub struct WzBuilder<'a, 'tcx> {
     pub block: BlockId,
     pub cur_span: Span,
     pub cur_dbg_loc: Option<WzDebugLoc>,
-    /// Branch-prediction hints recorded by `expect(cond, expected)` in this builder.
-    pub expected_hints: Vec<(ValueId, bool)>,
 }
 
 impl<'a, 'tcx> Deref for WzBuilder<'a, 'tcx> {
@@ -133,17 +131,25 @@ impl<'a, 'tcx> StaticBuilderMethods for WzBuilder<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
-    /// Returns a writable [`BlockId`]: if `self.block` already ends with a terminator,
-    /// redirects trailing dead instructions to a detached unreachable block so no block
+    /// Resolves the current writable block under an already-held `ModuleState` borrow,
+    /// redirecting trailing dead instructions to a detached unreachable block so no block
     /// ever violates `wz-ir`'s terminator-last invariant.
-    pub fn writable_block(&mut self) -> BlockId {
-        let mut st = self.cx.state.borrow_mut();
-        let func = st.module.defined_func_mut(self.func).expect("defined func");
-        let last = func.blocks[self.block.index()].last_inst;
-        if last.is_valid() && func.insts[last.index()].op.is_terminator() {
-            let need_new = match st.func_build[&self.func].dead_sink_bb {
+    #[inline]
+    fn writable_block_in(
+        st: &mut crate::cx::ModuleState,
+        func_id: FuncId,
+        block: &mut BlockId,
+    ) -> BlockId {
+        let cur_bb = *block;
+        let is_terminated = {
+            let func = st.module.defined_func(func_id).expect("defined func");
+            let last = func.blocks[cur_bb.index()].last_inst;
+            last.is_valid() && func.insts[last.index()].op.is_terminator()
+        };
+        if is_terminated {
+            let need_new = match st.func_build[&func_id].dead_sink_bb {
                 Some(sink) => {
-                    let f = st.module.defined_func(self.func).unwrap();
+                    let f = st.module.defined_func(func_id).unwrap();
                     let l = f.blocks[sink.index()].last_inst;
                     l.is_valid() && f.insts[l.index()].op.is_terminator()
                 }
@@ -152,14 +158,109 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             if need_new {
                 let sink = st
                     .module
-                    .defined_func_mut(self.func)
+                    .defined_func_mut(func_id)
                     .unwrap()
                     .create_block();
-                st.func_build.get_mut(&self.func).unwrap().dead_sink_bb = Some(sink);
+                st.func_build.get_mut(&func_id).unwrap().dead_sink_bb = Some(sink);
+                *block = sink;
+            } else {
+                *block = st.func_build[&func_id].dead_sink_bb.unwrap();
             }
-            self.block = st.func_build[&self.func].dead_sink_bb.unwrap();
         }
-        self.block
+        *block
+    }
+
+    /// Looks up a `likely`/`unlikely`/`expect` boolean outcome hint attached to `start`
+    /// (peeling direct `Trunc`/`ZExt`/`Bitcast`/`Not`, boolean `Xor(_, 1)`, and `ICmp`
+    /// comparisons against `0`/`1`). Returns `Some(true)` if `start` is expected to evaluate
+    /// true/nonzero (`2000:1`) or `Some(false)` if expected false/zero (`1:2000`).
+    fn lookup_branch_hint(&self, start: ValueId) -> Option<bool> {
+        let st = self.cx.state.borrow();
+        let fb = st.func_build.get(&self.func)?;
+        if fb.branch_hints.is_empty() {
+            return None;
+        }
+        let func = st.module.defined_func(self.func)?;
+        let const_int_val = |v: ValueId| -> Option<u128> {
+            let meta = func.value_meta(v)?;
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let inst = func.insts.get(meta.def as usize)?;
+            match inst.op {
+                Opcode::ConstZero => Some(0),
+                Opcode::ConstInt => match func.aux_consts.get(inst.ops_start as usize)? {
+                    ConstData::Int(bits) => Some(*bits),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+
+        let mut cur = start;
+        let mut invert = false;
+        for _ in 0..8 {
+            if let Some(&expected) = fb.branch_hints.get(&cur) {
+                return Some(expected ^ invert);
+            }
+            let meta = func.value_meta(cur)?;
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let inst = func.insts.get(meta.def as usize)?;
+            let ops = func.inst_raw_operands(inst);
+            match inst.op {
+                Opcode::Trunc | Opcode::ZExt | Opcode::Bitcast => {
+                    cur = ValueId::new(*ops.first()?);
+                }
+                Opcode::Not if meta.ty == TypeId::I1 => {
+                    invert = !invert;
+                    cur = ValueId::new(*ops.first()?);
+                }
+                Opcode::Xor if ops.len() >= 2 => {
+                    let a = ValueId::new(ops[0]);
+                    let b = ValueId::new(ops[1]);
+                    if const_int_val(b) == Some(1) {
+                        invert = !invert;
+                        cur = a;
+                    } else if const_int_val(a) == Some(1) {
+                        invert = !invert;
+                        cur = b;
+                    } else {
+                        return None;
+                    }
+                }
+                Opcode::ICmp if ops.len() >= 2 => {
+                    let pred = ICmpPred::from_u16(inst.aux)?;
+                    let a = ValueId::new(ops[0]);
+                    let b = ValueId::new(ops[1]);
+                    let (var, imm) = if let Some(c) = const_int_val(b) {
+                        (a, c)
+                    } else if let Some(c) = const_int_val(a) {
+                        (b, c)
+                    } else {
+                        return None;
+                    };
+                    match (pred, imm) {
+                        (ICmpPred::Ne, 0) | (ICmpPred::Eq, 1) => {
+                            cur = var;
+                        }
+                        (ICmpPred::Eq, 0) | (ICmpPred::Ne, 1) => {
+                            invert = !invert;
+                            cur = var;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub fn writable_block(&mut self) -> BlockId {
+        let mut st = self.cx.state.borrow_mut();
+        Self::writable_block_in(&mut st, self.func, &mut self.block)
     }
 
     /// Returns `true` if `v` is an interned compile-time `undef` / `poison` constant.
@@ -219,6 +320,24 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         self.materialize_ir(v)
     }
 
+    /// Records the current debug location (if any) for `inst` under an already-held
+    /// `ModuleState` borrow. Every anchored `InstId` is recorded into the dense per-function
+    /// table so exact `InstId -> WzDebugLoc` lookup in line-table emission never drops
+    /// anchors after non-emitting IR instructions or inherits across unanchored gaps.
+    #[inline]
+    fn record_inst_dbg_loc_in(&self, st: &mut crate::cx::ModuleState, inst: InstId) {
+        if self.cx.record_ir_dbg_anchors
+            && let Some(loc) = self.cur_dbg_loc
+            && loc.0 != 0
+        {
+            if !self.cx.debug_line_tables_only() {
+                st.debug.record_inst_loc(self.func, inst, loc);
+            } else {
+                st.debug.record_inst_loc_indexed(self.func, inst, loc);
+            }
+        }
+    }
+
     /// Emits a value-producing `wz-ir` instruction into the current writable block.
     pub fn emit_val(
         &mut self,
@@ -229,8 +348,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         words: &[u32],
         aux: u16,
     ) -> (InstId, ValueId) {
-        let bb = self.writable_block();
         let mut st = self.cx.state.borrow_mut();
+        let bb = Self::writable_block_in(&mut st, self.func, &mut self.block);
         let func = st.module.defined_func_mut(self.func).expect("defined func");
         let inst_id = InstId::from_usize(func.insts.len());
         let val_id = func.alloc_value(inst_id.raw(), ty, val_flags);
@@ -247,16 +366,14 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             },
         );
         debug_assert_eq!(actual, inst_id);
-        if let Some(loc) = self.cur_dbg_loc {
-            st.debug.record_inst_loc(self.func, actual, loc);
-        }
+        self.record_inst_dbg_loc_in(&mut st, actual);
         (actual, val_id)
     }
 
     /// Emits a void `wz-ir` instruction into the current writable block.
     pub fn emit_void(&mut self, op: Opcode, flags: InstFlags, words: &[u32], aux: u16) -> InstId {
-        let bb = self.writable_block();
         let mut st = self.cx.state.borrow_mut();
+        let bb = Self::writable_block_in(&mut st, self.func, &mut self.block);
         let func = st.module.defined_func_mut(self.func).expect("defined func");
         let (ops_start, ops_len) = func.push_operands(words);
         let inst = func.append_inst(
@@ -270,8 +387,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 aux,
             },
         );
-        if let Some(loc) = self.cur_dbg_loc {
-            st.debug.record_inst_loc(self.func, inst, loc);
+        if !matches!(op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+            self.record_inst_dbg_loc_in(&mut st, inst);
         }
         inst
     }
@@ -528,11 +645,11 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                             HoistedConstKey::GlobalAddr(gref, offset),
                         )
                     }
-                    ConstDef::Vec { ty, bytes, len } => self
+                    ConstDef::Vec { ty, payload } => self
                         .cx
                         .state
                         .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Vec(ty, bytes, len)),
+                        .materialize_hoisted_const(self.func, HoistedConstKey::Vec(ty, payload)),
                     ConstDef::Zero(other) | ConstDef::Undef(other) | ConstDef::Poison(other) => {
                         let ir = self.cx.flatten_type_to_ir(other);
                         self.cx
@@ -1587,7 +1704,6 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             block: llbb.block,
             cur_span: rustc_span::DUMMY_SP,
             cur_dbg_loc: None,
-            expected_hints: Vec::new(),
         }
     }
 
@@ -1722,30 +1838,21 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         then_llbb: Self::BasicBlock,
         else_llbb: Self::BasicBlock,
     ) {
-        let raw_ssa = match cond {
-            WzValue::Ssa { val, .. } => Some(val),
-            _ => None,
-        };
         let c = self.materialize_ir(cond);
         let c = self.coerce_ir_value(c, TypeId::I1);
-        let hint = self.expected_hints.iter().rev().find_map(|&(v, exp)| {
-            if v == c || raw_ssa == Some(v) {
-                Some(exp)
-            } else {
-                None
-            }
-        });
+        let hint = self.lookup_branch_hint(c);
+        let bb = self.writable_block();
         self.emit_void(
             Opcode::Branch,
             InstFlags::NONE,
             &[c.raw(), then_llbb.block.raw(), else_llbb.block.raw()],
             0,
         );
-        if let Some(expected) = hint {
-            let (tw, fw) = if expected { (2000, 1) } else { (1, 2000) };
+        if let Some(expected_true) = hint {
+            let (tw, fw) = if expected_true { (2000, 1) } else { (1, 2000) };
             let mut st = self.cx.state.borrow_mut();
             if let Some(f) = st.module.defined_func_mut(self.func) {
-                f.set_branch_weight(self.block, tw, fw);
+                f.set_branch_weight(bb, tw, fw);
             }
         }
     }
@@ -1770,6 +1877,50 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             if seen.insert(masked) {
                 case_vec.push((masked, bb.block));
             }
+        }
+        if case_vec.len() == 1
+            && case_vec[0].0 <= 1
+            && scrut_ty.int_bits().is_some_and(|w| w <= 64)
+            && let Some(expected_true) = self.lookup_branch_hint(scrut)
+        {
+            let (case_val, case_bb) = case_vec[0];
+            let cmp = if scrut_ty == TypeId::I1 {
+                if case_val == 1 {
+                    scrut
+                } else {
+                    let c0 = self.hoist_const_int(TypeId::I1, 0);
+                    self.emit_inst(
+                        Opcode::ICmp,
+                        TypeId::I1,
+                        &[scrut.raw(), c0.raw()],
+                        ICmpPred::Eq as u16,
+                        InstFlags::NONE,
+                    )
+                }
+            } else {
+                let k = self.hoist_const_int(scrut_ty, case_val as u64);
+                self.emit_inst(
+                    Opcode::ICmp,
+                    TypeId::I1,
+                    &[scrut.raw(), k.raw()],
+                    ICmpPred::Eq as u16,
+                    InstFlags::NONE,
+                )
+            };
+            let bb = self.writable_block();
+            self.emit_void(
+                Opcode::Branch,
+                InstFlags::NONE,
+                &[cmp.raw(), case_bb.raw(), else_llbb.block.raw()],
+                0,
+            );
+            let case_expected = (case_val != 0) == expected_true;
+            let (tw, fw) = if case_expected { (2000, 1) } else { (1, 2000) };
+            let mut st = self.cx.state.borrow_mut();
+            if let Some(f) = st.module.defined_func_mut(self.func) {
+                f.set_branch_weight(bb, tw, fw);
+            }
+            return;
         }
         let aux = {
             let mut st = self.cx.state.borrow_mut();
@@ -2427,6 +2578,17 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         let sz = src_sz.max(dst_sz).max(1);
         let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
         let tmp = self.alloca(Size::from_bytes(sz), al);
+        if src_sz < dst_sz {
+            let ptr_v = self.materialize_ir(tmp);
+            let zero_b = self.hoist_const_int(TypeId::I8, 0);
+            let len_v = self.hoist_const_int(TypeId::I64, sz);
+            self.emit_void(
+                Opcode::Memset,
+                InstFlags::NONE,
+                &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
+                0,
+            );
+        }
         self.store(val, tmp, al);
         self.load(dest_ty, tmp, al)
     }
@@ -2521,8 +2683,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                     bytes[..len].fill(0xFF);
                     return self.cx.state.borrow_mut().intern_const(ConstDef::Vec {
                         ty: mask_vty,
-                        bytes,
-                        len: len as u8,
+                        payload: Box::new((bytes, len as u8)),
                     });
                 }
                 if let Some((elem_ty, count)) = self.cx.vector_element_type_and_length(lhs_ty) {
@@ -3677,9 +3838,21 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn set_invariant_load(&mut self, _load: Self::Value) {}
 
-    fn lifetime_start(&mut self, ptr: Self::Value, _size: Size) {
-        if let WzValue::SlotAddr { slot, .. } = ptr {
+    fn lifetime_start(&mut self, ptr: Self::Value, size: Size) {
+        if let WzValue::SlotAddr { slot, align, .. } = ptr {
             self.emit_void(Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
+            let sz = size.bytes();
+            if sz > 0 && self.cx.state.borrow().zero_init_slots {
+                let ptr_v = self.materialize_ir(ptr);
+                let zero_b = self.hoist_const_int(TypeId::I8, 0);
+                let len_v = self.hoist_const_int(TypeId::I64, sz);
+                self.emit_void(
+                    Opcode::Memset,
+                    InstFlags::NONE,
+                    &[ptr_v.raw(), zero_b.raw(), len_v.raw(), align.bytes()],
+                    0,
+                );
+            }
         }
     }
 
@@ -4039,6 +4212,17 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         let sz = src_sz.max(dst_sz).max(1);
         let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
         let slot = self.alloca(Size::from_bytes(sz), al);
+        if src_sz < dst_sz {
+            let ptr_v = self.materialize_ir(slot);
+            let zero_b = self.hoist_const_int(TypeId::I8, 0);
+            let len_v = self.hoist_const_int(TypeId::I64, sz);
+            self.emit_void(
+                Opcode::Memset,
+                InstFlags::NONE,
+                &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
+                0,
+            );
+        }
         self.store_value_with_flags(v, slot, al, InstFlags::NONE);
         let loaded = self.load_with_flags(WzType::Ir(dst_ty), slot, al, InstFlags::NONE);
         self.materialize_ir(loaded)
@@ -4108,6 +4292,17 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let sz = src_sz.max(dst_sz).max(1);
                 let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
                 let slot = self.alloca(Size::from_bytes(sz), al);
+                if src_sz < dst_sz {
+                    let ptr_v = self.materialize_ir(slot);
+                    let zero_b = self.hoist_const_int(TypeId::I8, 0);
+                    let len_v = self.hoist_const_int(TypeId::I64, sz);
+                    self.emit_void(
+                        Opcode::Memset,
+                        InstFlags::NONE,
+                        &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
+                        0,
+                    );
+                }
                 let src_val = self.ssa(vid, src_ty);
                 self.store_value_with_flags(src_val, slot, al, InstFlags::NONE);
                 self.load_with_flags(target_ty, slot, al, InstFlags::NONE)
@@ -4118,6 +4313,17 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let sz = src_sz.max(dst_sz).max(1);
                 let al = Align::from_bytes(u64::from(src_al.max(dst_al))).unwrap_or(Align::EIGHT);
                 let slot = self.alloca(Size::from_bytes(sz), al);
+                if src_sz < dst_sz {
+                    let ptr_v = self.materialize_ir(slot);
+                    let zero_b = self.hoist_const_int(TypeId::I8, 0);
+                    let len_v = self.hoist_const_int(TypeId::I64, sz);
+                    self.emit_void(
+                        Opcode::Memset,
+                        InstFlags::NONE,
+                        &[ptr_v.raw(), zero_b.raw(), len_v.raw(), al.bytes() as u32],
+                        0,
+                    );
+                }
                 let src_val = self.ssa(vid, src_ty);
                 self.store_value_with_flags(src_val, slot, al, InstFlags::NONE);
                 self.load_with_flags(target_ty, slot, al, InstFlags::NONE)

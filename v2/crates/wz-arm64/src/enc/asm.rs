@@ -232,12 +232,23 @@ pub struct AsmOutput {
     /// Resolved `(ir_raw, byte_offset)` pairs recorded via [`Assembler::mark_debug_inst`].
     pub debug_offsets: Vec<(u32, u32)>,
     labels: Vec<Option<u32>>,
+    item_offs: Vec<u32>,
 }
 
 impl AsmOutput {
     /// Final byte offset of a bound label.
     pub fn label_offset(&self, label: Label) -> Option<u32> {
         self.labels.get(label.0 as usize).copied().flatten()
+    }
+
+    /// Final byte offset at the start of item index `idx` (recorded via
+    /// [`Assembler::current_item_index`]), or `code.len()` if `idx` is at/past the end.
+    #[inline]
+    pub fn item_offset(&self, idx: usize) -> u32 {
+        self.item_offs
+            .get(idx)
+            .copied()
+            .unwrap_or(self.code.len() as u32)
     }
 
     /// Relocations converted to `wz_obj` form.
@@ -284,6 +295,13 @@ impl Assembler {
         self.labels += 1;
         self.bound.push(false);
         l
+    }
+
+    /// Returns the index of the next item to be appended (resolved after [`Self::finish`]
+    /// via [`AsmOutput::item_offset`], avoiding `Item::Bind` allocations for debug anchors).
+    #[inline]
+    pub fn current_item_index(&self) -> usize {
+        self.items.len()
     }
 
     /// Binds `label` to the current position.
@@ -830,9 +848,14 @@ impl Assembler {
         }
 
         // Iterative fixed-point relaxation (monotone: only ever relaxes).
+        // When `total < 32 KiB`, even the shortest branch (`Tbz`, ±32 KiB) is guaranteed
+        // in-range, so the first layout pass is already the fixed point.
         let mut total;
         loop {
             total = self.layout(&relaxed, &mut label_offs, &mut entry_offs, &mut item_offs);
+            if total < 32 * 1024 {
+                break;
+            }
             let mut changed = false;
             for (i, item) in self.items.iter().enumerate() {
                 if let Item::Branch { kind, target } = item
@@ -976,7 +999,13 @@ impl Assembler {
             da_idx += 1;
         }
         debug_assert_eq!(code.len() as u32, total);
-        relocs.sort_by_key(|r| (r.offset, r.kind));
+        if relocs.len() > 1
+            && !relocs
+                .windows(2)
+                .all(|w| (w[0].offset, w[0].kind) <= (w[1].offset, w[1].kind))
+        {
+            relocs.sort_by_key(|r| (r.offset, r.kind));
+        }
         Ok(AsmOutput {
             code,
             relocs,
@@ -985,6 +1014,7 @@ impl Assembler {
             pool_islands: self.pool_islands,
             debug_offsets,
             labels: label_offs,
+            item_offs,
         })
     }
 
@@ -1175,6 +1205,118 @@ impl Assembler {
             i += 1;
         }
         if !fused_any {
+            return;
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
+    /// Post-regalloc peephole pass that removes redundant `mov wR, wR` (`orr wR, wzr, wR`)
+    /// immediately following an `Item::Word` instruction that already guarantees bits `63..32`
+    /// of `xR` are zero (any 32-bit GPR write such as `umov w`, `fmov w`, `ldrb`/`ldrh`/`ldr w`,
+    /// `ldp w`, 32-bit ALU/bitfield/csel/data-proc, or 64-bit `clz`/`cls xR, xN`).
+    /// Never crosses labels, branches, relocations, or `PinnedWord` items.
+    pub fn peephole_redundant_zext_w(&mut self) {
+        if self.items.len() < 2 {
+            return;
+        }
+        #[inline]
+        fn is_mov_w_self(w: u32) -> Option<u8> {
+            // `orr wR, wzr, wR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
+            if (w & 0xFFE0_FFE0) != 0x2A00_03E0 {
+                return None;
+            }
+            let rd = (w & 0x1F) as u8;
+            let rm = ((w >> 16) & 0x1F) as u8;
+            (rd == rm && rd != 31).then_some(rd)
+        }
+        #[inline]
+        fn writes_zero_ext_32(w: u32, target: u8) -> bool {
+            let rd = (w & 0x1F) as u8;
+            // `ldp wD1, wD2, ...` (offset/pre/post) writes both rt and rt2 zero-extended.
+            if (w & 0xFE40_0000) == 0x2840_0000 {
+                let rt2 = ((w >> 10) & 0x1F) as u8;
+                return rd == target || rt2 == target;
+            }
+            if rd != target {
+                return false;
+            }
+            // 32-bit `AddSubImm` (add/adds/sub/subs wD, wN, #imm12{, lsl #12})
+            (w & 0x9F80_0000) == 0x1100_0000
+                // 32-bit `AddSubShifted`
+                || (w & 0x9F20_0000) == 0x0B00_0000
+                // 32-bit `LogicalShifted`
+                || (w & 0x9F00_0000) == 0x0A00_0000
+                // 32-bit `LogicalImm`
+                || (w & 0x9F80_0000) == 0x1200_0000
+                // 32-bit `MovWide` (movz/movn/movk wD)
+                || (w & 0x9F80_0000) == 0x1280_0000
+                // 32-bit `Bitfield` (sbfm/bfm/ubfm wD)
+                || (w & 0x9FC0_0000) == 0x1300_0000
+                // 32-bit `Extr`
+                || (w & 0x9FC0_0000) == 0x1380_0000
+                // 32-bit `CondSelect` (csel/csinc/csinv/csneg wD, incl. cset/cinc)
+                || (w & 0xBFE0_0800) == 0x1A80_0000
+                // 32-bit `DataProc3` (madd/msub wD)
+                || (w & 0xFFE0_0000) == 0x1B00_0000
+                // 32-bit `DataProc2` (udiv/sdiv/lslv/lsrv/asrv/rorv/crc32{b,h,w} wD)
+                || (w & 0xFFE0_0000) == 0x1AC0_0000
+                // 32-bit `DataProc1` (rbit/rev16/rev/clz/cls wD)
+                || (w & 0xFFE0_0000) == 0x5AC0_0000
+                // 64-bit `clz xD, xN` / `cls xD, xN` (result in 0..=64 -> upper 32 bits are 0)
+                || (w & 0xFFFF_FC00) == 0xDAC0_1000
+                || (w & 0xFFFF_FC00) == 0xDAC0_1400
+                // `ldrb` / `ldrh` / `ldr wD` (scaled, unscaled, pre/post, reg-offset)
+                || ((w & 0x3EC0_0000) == 0x3840_0000 && (w >> 30) != 3)
+                // `umov wD, vN.<b|h|s>[idx]` (Q == 0)
+                || (w & 0xFFE0_FC00) == 0x0E00_3C00
+                // `fmov wD, sN` / `fmov wD, hN`
+                || (w & 0xFFFF_FC00) == 0x1E26_0000
+                || (w & 0xFFFF_FC00) == 0x1EE6_0000
+        }
+
+        let n = self.items.len();
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let mut dropped_any = false;
+        let mut prev_word: Option<u32> = None;
+
+        for (i, item) in self.items.iter().enumerate() {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            if let Item::Word(w) = *item {
+                if let Some(target) = is_mov_w_self(w)
+                    && let Some(prev) = prev_word
+                    && writes_zero_ext_32(prev, target)
+                {
+                    dropped_any = true;
+                    // Keep `prev_word` unchanged so back-to-back redundant `mov wR, wR` also drop.
+                    continue;
+                }
+                prev_word = Some(w);
+            } else {
+                prev_word = None;
+            }
+            new_items.push(item.clone());
+        }
+
+        if !dropped_any {
             return;
         }
         if has_anchors {
@@ -1442,5 +1584,59 @@ mod debug_anchor_tests {
             vec![(11, 0), (20, 8), (30, target_off)],
             "debug anchors must track post-relaxation byte offsets"
         );
+    }
+
+    #[test]
+    fn peephole_elides_redundant_mov_w_self_only_when_upper_bits_zeroed() {
+        use crate::enc::inst::DataProc1Op;
+        use crate::enc::regs::{ElemSize, FpSize, VReg};
+
+        let mut a = Assembler::new();
+        let r9 = Gpr::new(9);
+        // 1. `clz x9, x9; mov w9, w9` -> elided (result in 0..=64)
+        a.emit(A64Inst::DataProc1 {
+            op: DataProc1Op::Clz,
+            size: Size::X,
+            rd: r9,
+            rn: r9,
+        });
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+        // 2. `umov w9, v16.b[0]; mov w9, w9` -> elided
+        a.emit(A64Inst::VecUmov {
+            elem: ElemSize::B,
+            rd: r9,
+            rn: VReg::new(16),
+            index: 0,
+        });
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+        // 3. `fmov w9, s0; mov w9, w9` -> elided
+        a.emit(A64Inst::FmovToGpr {
+            size: FpSize::S,
+            int_size: Size::W,
+            rd: r9,
+            rn: VReg::new(0),
+        });
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+        // 4. `ldr x9, [x0]; mov w9, w9` -> MUST KEEP (64-bit load may have nonzero upper bits)
+        a.emit(A64Inst::ldst(LdStOp::LdrX, r9, Gpr::new(0), AddrMode::Scaled(0)));
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+        // 5. `add x9, x0, #1; mov w9, w9` -> MUST KEEP (64-bit add)
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, r9, Gpr::new(0), 1));
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+        // 6. `umov w9, v16.b[0]; label:; mov w9, w9` -> MUST KEEP across label
+        let lbl = a.new_label();
+        a.emit(A64Inst::VecUmov {
+            elem: ElemSize::B,
+            rd: r9,
+            rn: VReg::new(16),
+            index: 0,
+        });
+        a.bind(lbl);
+        a.emit(A64Inst::mov(Size::W, r9, r9));
+
+        a.peephole_redundant_zext_w();
+        let out = a.finish().expect("assemble");
+        // Kept: 3 elided pairs (3 insts) + 3 kept pairs (6 insts) = 9 insts (36 bytes)
+        assert_eq!(out.code.len(), 36, "expected exactly 3 redundant mov w9, w9 elided");
     }
 }

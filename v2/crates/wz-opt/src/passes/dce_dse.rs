@@ -542,8 +542,8 @@ fn ensure_decomp(
     Some(decomp.base)
 }
 
-#[inline]
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn alias_cached(
     func: &Function,
     module: Option<&Module>,

@@ -9,7 +9,7 @@ use crate::CodegenError;
 use crate::abi::Part;
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AtomicOp, CcmpRhs, Cond, CondCmpOp, Extend, FpMemSize, FpSize,
-    LdStOp, MemSize, RegExtend, Size,
+    Gpr, LdStOp, MemSize, RegExtend, Shift, Size,
 };
 use crate::regs::px;
 use crate::vcode::{MBase, MKind, MemOp, OpList, def_fixed, use_fixed};
@@ -166,6 +166,26 @@ impl Lower<'_> {
                 base: addr.base,
                 off: addr.off + extra,
                 volatile,
+                zero: false,
+            },
+            o,
+        );
+    }
+
+    /// Emits an integer store of `wzr`/`xzr` at `addr + extra` without allocating a register.
+    pub(crate) fn mem_zero(&mut self, op: LdStOp, addr: &Addr, extra: i64, volatile: bool) {
+        let mut o = OpList::default();
+        if let Some(r) = addr.reg {
+            o.raw(Operand::Use(r, Constraint::AnyReg));
+        }
+        self.emit(
+            MKind::Mem {
+                load: false,
+                op: MemOp::Int(op),
+                base: addr.base,
+                off: addr.off + extra,
+                volatile,
+                zero: true,
             },
             o,
         );
@@ -202,7 +222,7 @@ impl Lower<'_> {
     ) -> Option<(ValueId, RegExtend, bool)> {
         let off_bits = int_bits(self.ty(off_v)).unwrap_or(64);
         if off_bits == 32 {
-            if self.fused[off_v.index()] {
+            if self.is_fused(off_v) {
                 return None;
             }
             if !same_block && matches!(self.vals[off_v.index()], super::ValState::Unset) {
@@ -214,8 +234,12 @@ impl Lower<'_> {
             return None;
         }
         let can_use_inner = |inner: ValueId| -> bool {
-            !self.fused[inner.index()]
-                && (same_block || matches!(self.vals[inner.index()], super::ValState::Regs(_)))
+            !self.is_fused(inner)
+                && (same_block
+                    || matches!(
+                        self.vals[inner.index()],
+                        super::ValState::Reg1(_) | super::ValState::Regs(_)
+                    ))
         };
         let log2 = access_bytes.trailing_zeros();
         if let Some(odef) = self.def_inst(off_v) {
@@ -242,9 +266,9 @@ impl Lower<'_> {
                 Opcode::Shl if log2 > 0 => {
                     let idx_v = ValueId::new(oops[0]);
                     let sh_v = ValueId::new(oops[1]);
-                    if self.const_int(sh_v) == Some(u128::from(log2)) {
+                    if self.ir_const_int(sh_v) == Some(u128::from(log2)) {
                         let (inner, ext) = unwrap_ext32(idx_v);
-                        if (in_ptr_bb && !self.fused[inner.index()]
+                        if (in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner)
@@ -256,16 +280,16 @@ impl Lower<'_> {
                 Opcode::Mul if log2 > 0 => {
                     let a = ValueId::new(oops[0]);
                     let b = ValueId::new(oops[1]);
-                    let cand = if self.const_int(b) == Some(u128::from(access_bytes)) {
+                    let cand = if self.ir_const_int(b) == Some(u128::from(access_bytes)) {
                         Some(a)
-                    } else if self.const_int(a) == Some(u128::from(access_bytes)) {
+                    } else if self.ir_const_int(a) == Some(u128::from(access_bytes)) {
                         Some(b)
                     } else {
                         None
                     };
                     if let Some(idx_v) = cand {
                         let (inner, ext) = unwrap_ext32(idx_v);
-                        if (in_ptr_bb && !self.fused[inner.index()]
+                        if (in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner)
@@ -277,7 +301,7 @@ impl Lower<'_> {
                 Opcode::ZExt | Opcode::SExt => {
                     let inner = ValueId::new(oops[0]);
                     if int_bits(self.ty(inner)) == Some(32)
-                        && ((in_ptr_bb && !self.fused[inner.index()]
+                        && ((in_ptr_bb && !self.is_fused(inner)
                             && (same_block
                                 || !matches!(self.vals[inner.index()], super::ValState::Unset)))
                             || can_use_inner(inner))
@@ -293,7 +317,7 @@ impl Lower<'_> {
                 _ => {}
             }
         }
-        if self.fused[off_v.index()] {
+        if self.is_fused(off_v) {
             return None;
         }
         if !same_block && matches!(self.vals[off_v.index()], super::ValState::Unset) {
@@ -327,7 +351,7 @@ impl Lower<'_> {
             }
         }
         let same_block = self.in_block(ptr, bb);
-        if !same_block && !self.reg_off_mem_only[ptr.index()] {
+        if !same_block && !self.is_reg_off_mem_only(ptr) {
             return Ok(None);
         }
         let Some(def) = self.def_inst(ptr) else {
@@ -344,7 +368,7 @@ impl Lower<'_> {
             if self.const_offset(b_v).is_some() {
                 return Ok(None);
             }
-            if self.fused[a_v.index()] {
+            if self.is_fused(a_v) {
                 return Ok(None);
             }
             if !same_block && matches!(self.vals[a_v.index()], super::ValState::Unset) {
@@ -362,14 +386,14 @@ impl Lower<'_> {
 
         // `Opcode::Add` (64-bit pointer arithmetic): neither operand may be constant.
         if int_bits(self.ty(ptr)) != Some(64)
-            || self.const_int(a_v).is_some()
-            || self.const_int(b_v).is_some()
+            || self.ir_const_int(a_v).is_some()
+            || self.ir_const_int(b_v).is_some()
         {
             return Ok(None);
         }
         // Prefer whichever side is a scaled/extended index.
         let try_pair = |base_v: ValueId, off_v: ValueId| -> Option<(ValueId, ValueId, RegExtend, bool)> {
-            if self.fused[base_v.index()] {
+            if self.is_fused(base_v) {
                 return None;
             }
             if !same_block && matches!(self.vals[base_v.index()], super::ValState::Unset) {
@@ -447,6 +471,30 @@ impl Lower<'_> {
         }
     }
 
+    fn emit_reg_offset_store_zero(
+        &mut self,
+        op: LdStOp,
+        base: VReg,
+        idx: VReg,
+        extend: RegExtend,
+        shifted: bool,
+    ) {
+        self.real(|o| {
+            let rn = o.ug(base);
+            let rm = o.ug(idx);
+            A64Inst::ldst(
+                op,
+                Gpr::ZR,
+                rn,
+                AddrMode::Reg {
+                    rm,
+                    extend,
+                    shifted,
+                },
+            )
+        });
+    }
+
     pub(crate) fn lower_load(&mut self, ptr: ValueId, res: ValueId, volatile: bool) -> Result<(), CodegenError> {
         let ty = self.ty(res);
         if ty == TypeId::I128 {
@@ -493,8 +541,26 @@ impl Lower<'_> {
 
     pub(crate) fn lower_store(&mut self, ptr: ValueId, val: ValueId, volatile: bool) -> Result<(), CodegenError> {
         let ty = self.ty(val);
-        let regs = self.regs(val)?;
         if ty == TypeId::I128 {
+            if let Some(c) = self.const_int(val) {
+                let addr = self.addr_of(ptr)?;
+                let lo = c as u64;
+                let hi = (c >> 64) as u64;
+                if lo == 0 {
+                    self.mem_zero(LdStOp::StrX, &addr, 0, volatile);
+                } else {
+                    let r = self.iconst(lo);
+                    self.mem_with_volatile(false, MemOp::Int(LdStOp::StrX), r, &addr, 0, volatile);
+                }
+                if hi == 0 {
+                    self.mem_zero(LdStOp::StrX, &addr, 8, volatile);
+                } else {
+                    let r = self.iconst(hi);
+                    self.mem_with_volatile(false, MemOp::Int(LdStOp::StrX), r, &addr, 8, volatile);
+                }
+                return Ok(());
+            }
+            let regs = self.regs(val)?;
             let addr = self.addr_of(ptr)?;
             self.mem_with_volatile(false, MemOp::Int(LdStOp::StrX), regs[0], &addr, 0, volatile);
             self.mem_with_volatile(false, MemOp::Int(LdStOp::StrX), regs[1], &addr, 8, volatile);
@@ -504,6 +570,7 @@ impl Lower<'_> {
             && matches!(width, VecWidth::V256 | VecWidth::V512)
             && lane != LaneType::F16
         {
+            let regs = self.regs(val)?;
             let addr = self.addr_of(ptr)?;
             let chunks = (width.bytes() / 16) as usize;
             for (c, &r) in regs.iter().take(chunks).enumerate() {
@@ -512,6 +579,20 @@ impl Lower<'_> {
             return Ok(());
         }
         let op = scalar_memop(ty, false)?;
+        if let MemOp::Int(ldst_op) = op
+            && self.const_int(val) == Some(0)
+        {
+            if !volatile
+                && let Some((base, idx, extend, shifted)) = self.try_reg_offset_addr(ptr, op.bytes())?
+            {
+                self.emit_reg_offset_store_zero(ldst_op, base, idx, extend, shifted);
+            } else {
+                let addr = self.addr_of(ptr)?;
+                self.mem_zero(ldst_op, &addr, 0, volatile);
+            }
+            return Ok(());
+        }
+        let regs = self.regs(val)?;
         if !volatile
             && let Some((base, idx, extend, shifted)) = self.try_reg_offset_addr(ptr, op.bytes())?
         {
@@ -521,6 +602,38 @@ impl Lower<'_> {
             self.mem_with_volatile(false, op, regs[0], &addr, 0, volatile);
         }
         Ok(())
+    }
+
+    /// Matches a single-use same-block `Shl(idx, ConstInt(k))` (`i64`, `1 <= k < 64`)
+    /// used as the offset operand of `PtrOffset(base, off)`.
+    pub(crate) fn match_ptr_offset_shift(
+        &self,
+        bb: wz_ir::BlockId,
+        off: ValueId,
+    ) -> Option<(ValueId, u8, ValueId)> {
+        if int_bits(self.ty(off)) != Some(64) {
+            return None;
+        }
+        if self.use_count(off) != 1 || !self.in_block(off, bb) {
+            return None;
+        }
+        let def = self.def_inst(off)?;
+        if def.op != Opcode::Shl {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(def);
+        if ops.len() != 2 {
+            return None;
+        }
+        let idx = ValueId::new(ops[0]);
+        if self.is_fused(idx) {
+            return None;
+        }
+        let k_raw = self.ir_const_int(ValueId::new(ops[1]))?;
+        if k_raw == 0 || k_raw >= 64 {
+            return None;
+        }
+        Some((idx, k_raw as u8, off))
     }
 
     pub(crate) fn lower_ptr_offset(&mut self, base: ValueId, off: ValueId, res: ValueId) -> Result<(), CodegenError> {
@@ -544,6 +657,17 @@ impl Lower<'_> {
                 let k = self.iconst(c as u64);
                 self.real(|o| A64Inst::add_reg(AddSubOp::Add, Size::X, o.dg(d), o.ug(rb), o.ug(k)));
             }
+        } else if let Some((idx, k, _)) = self.match_ptr_offset_shift(self.cur_ir(), off) {
+            let ridx = self.reg(idx)?;
+            self.real(|o| A64Inst::AddSubShifted {
+                op: AddSubOp::Add,
+                size: Size::X,
+                rd: o.dg(d),
+                rn: o.ug(rb),
+                rm: o.ug(ridx),
+                shift: Shift::Lsl,
+                amount: k,
+            });
         } else {
             let ro = self.reg(off)?;
             let bits = int_bits(self.ty(off)).unwrap_or(64);
@@ -574,6 +698,9 @@ impl Lower<'_> {
         volatile: bool,
     ) -> Result<(), CodegenError> {
         let opt_speed = matches!(
+            self.opt_level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && matches!(
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
         );
@@ -647,11 +774,12 @@ impl Lower<'_> {
         let l = self.reg(len)?;
         let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
-        if !overlap && !volatile && opt_speed && !is_cold {
+        if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
+            let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
-            o.raw(use_fixed(d, px(0)));
-            o.raw(use_fixed(s, px(1)));
-            o.raw(use_fixed(l, px(2)));
+            for (v, p) in args {
+                o.raw(use_fixed(v, p));
+            }
             o.clobbers = Some(self.call_clobber_set());
             self.emit(MKind::InlineCopyDyn { sym }, o);
             return Ok(());

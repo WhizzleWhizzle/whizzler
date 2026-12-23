@@ -423,18 +423,54 @@ pub(crate) fn recorder_command(program: &Path, job: &Path, cargo_env: &[(OsStrin
     cmd
 }
 
+/// Collects open, inheritable descriptors in `3..cap` before `fork` so `pre_exec`
+/// avoids sweeping up to 65,536 closed descriptors via `fcntl`. Returns `None` if
+/// `/dev/fd` (macOS) or `/proc/self/fd` (Linux) is unavailable.
+#[cfg(unix)]
+fn collect_inheritable_fds(cap: libc::c_int) -> Option<Vec<libc::c_int>> {
+    #[cfg(target_os = "macos")]
+    let fd_dir = "/dev/fd";
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let fd_dir = "/dev/fd";
+
+    let entries = std::fs::read_dir(fd_dir).ok()?;
+    let mut fds = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Ok(fd) = name.parse::<libc::c_int>() else { continue };
+        if fd >= 3 && fd < cap {
+            // SAFETY: `fcntl(F_GETFD)` on any descriptor number is safe; closed fds return -1.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                fds.push(fd);
+            }
+        }
+    }
+    Some(fds)
+}
+
 /// Makes the child outlive the build: its own session, and no inherited descriptors
 /// beyond the standard three.
 #[cfg(unix)]
 fn cut_loose(cmd: &mut Command) {
     let cap = fd_sweep_cap();
+    let open_fds = collect_inheritable_fds(cap);
     // SAFETY: the closure runs between fork and exec and calls only async-signal-safe
-    // functions (setsid, fcntl).
+    // functions (setsid, fcntl) without heap allocation.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(cmd, move || match libc::setsid() {
             -1 => Err(std::io::Error::last_os_error()),
             _ => {
-                (3..cap).for_each(close_on_exec);
+                match &open_fds {
+                    Some(fds) => {
+                        for &fd in fds {
+                            close_on_exec(fd);
+                        }
+                    }
+                    None => (3..cap).for_each(close_on_exec),
+                }
                 Ok(())
             }
         });
@@ -1028,6 +1064,7 @@ pub(crate) fn run_listing(lister: &Lister) -> Result<Vec<u8>, ListingFailure> {
         .take()
         .map(|err| std::thread::spawn(move || read_tail_capped(err, LISTING_STDERR_CAP_BYTES)));
     let deadline = Instant::now() + LISTING_LIMIT;
+    let mut poll = Duration::from_millis(1);
     let status = loop {
         match child.try_wait().map_err(|e| ListingFailure::other(e.to_string()))? {
             Some(status) => break status,
@@ -1036,7 +1073,10 @@ pub(crate) fn run_listing(lister: &Lister) -> Result<Vec<u8>, ListingFailure> {
                 let _ = child.wait();
                 return Err(ListingFailure::other("it took longer than 300 s".to_string()));
             }
-            None => std::thread::sleep(LISTING_POLL),
+            None => {
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(LISTING_POLL);
+            }
         }
     };
     let out = reader
@@ -1071,7 +1111,11 @@ fn shelf_matches_snapshot(scene: &CaptureScene, expected: &[ShelfFile]) -> Resul
 impl Depot {
     /// Steps 4–10 of §11.8.8 "Running", with `run_listing` executing off the build's
     /// critical path after verifying that `HEAD`, work tree, and `target/` are unchanged.
-    pub(crate) fn record_job(&self, job: &CastJob, lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<usize, CaptureStop> {
+    pub(crate) fn record_job(
+        &self,
+        job: &CastJob,
+        lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
+    ) -> Result<usize, CaptureStop> {
         let scene = job.scene();
         still_same(&scene)?;
         shelf_matches_snapshot(&scene, &job.seen)?;
@@ -1147,7 +1191,7 @@ impl Depot {
         listing: &[u8],
         span: ListingSpan,
         allow_index_refresh: bool,
-        lookup: &dyn Fn(&str) -> Option<OsString>,
+        lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
     ) -> Result<usize, CaptureStop> {
         if !allow_index_refresh && !listing_is_fresh(listing) {
             return Err(CaptureStop::Aborted("outputs"));
@@ -1174,10 +1218,39 @@ impl Depot {
         if !outputs_still(listed, stamps) || stored.artifacts.len() != listed.len() {
             return Err(CaptureStop::Aborted("outputs"));
         }
-        for artifact in &stored.artifacts {
-            if self.check_bare(&artifact.key, Some(artifact.size)).is_err() {
-                return Err(CaptureStop::Aborted("outputs"));
+        if stored.artifacts.len() <= 1 {
+            for artifact in &stored.artifacts {
+                if self.check_bare(&artifact.key, Some(artifact.size)).is_err() {
+                    return Err(CaptureStop::Aborted("outputs"));
+                }
             }
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .min(stored.artifacts.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= stored.artifacts.len() {
+                            break;
+                        }
+                        let artifact = &stored.artifacts[i];
+                        if self.check_bare(&artifact.key, Some(artifact.size)).is_err() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CaptureStop::Aborted("outputs"));
         }
         Ok(())
     }

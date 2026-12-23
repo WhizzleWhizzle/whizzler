@@ -5,14 +5,16 @@
 
 use std::ffi::OsStr;
 
-/// Audited SHA-256 streaming wrapper (`sha2::Sha256`) with length-prefixed `field(...)` framing.
+/// Audited SHA-256 streaming wrapper (Apple CommonCrypto on macOS, `sha2::Sha256` elsewhere)
+/// with length-prefixed `field(...)` framing.
 pub mod sha256 {
-    use sha2::Digest as _;
+    use crate::hash::Sha256Engine;
 
-    /// Incremental SHA-256 digest state backed by `sha2::Sha256`.
+    /// Incremental SHA-256 digest state backed by CommonCrypto on macOS and `sha2::Sha256`
+    /// elsewhere.
     #[derive(Clone, Default)]
     pub struct Sha256 {
-        state: sha2::Sha256,
+        state: Sha256Engine,
     }
 
     impl Sha256 {
@@ -29,15 +31,12 @@ pub mod sha256 {
         pub fn field(&mut self, value: impl AsRef<[u8]>) {
             let slice = value.as_ref();
             let prefix = (slice.len() as u64).to_le_bytes();
-            self.state.update(prefix);
+            self.state.update(&prefix);
             self.state.update(slice);
         }
 
         pub fn finish(self) -> [u8; 32] {
-            let digest = self.state.finalize();
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&digest);
-            out
+            self.state.finalize_into()
         }
 
         pub fn hex(self) -> String {

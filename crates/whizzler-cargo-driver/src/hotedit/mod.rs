@@ -259,6 +259,59 @@ fn forget_baseline(artifact: &Path, exe: bool) {
     }
 }
 
+fn hash_source_file(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finish())
+}
+
+/// Builds a [`SourceStamp`] from an already-fetched `std::fs::Metadata` and `modified`
+/// time so callers checking mtime avoid a redundant `stat` syscall. When `prior` matches
+/// all Unix inode fields and already carries a `content_hash`, reuses it without re-reading.
+fn source_stamp_from_meta(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    modified: SystemTime,
+    prior: Option<SourceStamp>,
+) -> Option<SourceStamp> {
+    let len = meta.len();
+    let mod_ns = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let (dev, ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u128::try_from(meta.ctime()).unwrap_or(0);
+        let nsecs = u128::try_from(meta.ctime_nsec()).unwrap_or(0);
+        (meta.dev(), meta.ino(), secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+    if let Some(prev) = prior {
+        let has_inode_meta = prev.dev != 0 || prev.ino != 0 || prev.ctime_ns != 0;
+        if has_inode_meta
+            && len == prev.len
+            && mod_ns == prev.mod_ns
+            && dev == prev.dev
+            && ino == prev.ino
+            && ctime_ns == prev.ctime_ns
+            && prev.content_hash.is_some()
+        {
+            return Some(prev);
+        }
+    }
+    let content_hash = hash_source_file(path);
+    Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
+}
+
+/// Records one unit's baseline recipe after its full compile finishes.
 fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTime) -> Option<()> {
     let abi = sidecar(&unit.artifact, "whizzler-abi");
     let abi_stamp = inode_stamp(&abi);
@@ -269,12 +322,13 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
     let mut base_stamps = std::collections::BTreeMap::new();
     for input in inputs {
         let path = facts.cwd.join(&input);
-        let stamp = SourceStamp::of(&path)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified = meta.modified().ok()?;
         // A source saved during the compile may not be what the baseline saw.
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
         if modified > started {
             return None;
         }
+        let stamp = source_stamp_from_meta(&path, &meta, modified, None)?;
         base_stamps.insert(path, stamp);
     }
     if !unit.exe {
@@ -474,24 +528,61 @@ fn wait_for_pending_hot_state(delta_dir: &Path) {
     }
 }
 
-/// Records a finished `build` or `test --no-run` for the next fast edit: a no-op listing
-/// of the same build names every unit; each local unit's dep-info names its sources (§3.10).
-pub fn note_build(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
+/// Verified preconditions for recording a finished build in fast-edit state.
+pub(crate) struct PreparedNoteBuild {
+    delta_dir: PathBuf,
+    shape: String,
+    recipes: Vec<Recipe>,
+}
+
+/// Clears any stale `hot-state.json` (and any pending detached marker) and checks
+/// whether fast edit should record this finished build, loading `recipes` once for
+/// reuse by [`note_build_with_listing`].
+pub(crate) fn prepare_note_build(plan: &BuildPlan, cue: &HotCue) -> Option<PreparedNoteBuild> {
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
     let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
     let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
     if !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
-        return;
+        return None;
     }
-    let Some(shape) = cue.shape.clone() else { return };
-    if !Recipe::read_all(&delta_dir).iter().any(|r| r.exe) {
-        return;
+    let shape = cue.shape.clone()?;
+    let recipes = Recipe::read_all(&delta_dir);
+    if !recipes.iter().any(|r| r.exe) {
+        return None;
     }
+    Some(PreparedNoteBuild { delta_dir, shape, recipes })
+}
+
+/// Records a finished build using an already-captured Cargo JSON listing (and
+/// optionally precomputed `build_env_names`), avoiding a duplicate Cargo listing.
+pub(crate) fn note_build_with_listing(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    prepared: PreparedNoteBuild,
+    listing_stdout: &[u8],
+    precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
+) {
+    if let Some(state) = gather_state_with(
+        ctx,
+        plan,
+        prepared.shape,
+        listing_stdout,
+        cue.started,
+        &prepared.recipes,
+        precomputed_env_names,
+    ) {
+        let _ = state.write(&prepared.delta_dir);
+    }
+}
+
+/// Records a finished `build` or `test --no-run` for the next fast edit: a no-op listing
+/// of the same build names every unit; each local unit's dep-info names its sources (§3.10).
+pub fn note_build(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
+    let Some(prepared) = prepare_note_build(plan, cue) else { return };
     let Some(listing) = list_gears(ctx, plan) else { return };
-    if let Some(state) = gather_state(ctx, plan, shape, &listing, cue.started) {
-        let _ = state.write(&delta_dir);
-    }
+    note_build_with_listing(ctx, plan, cue, prepared, &listing, None);
 }
 
 /// Detached variant of [`note_build`]: writes a tokenized `<delta_dir>/hot-state.pending`
@@ -711,7 +802,8 @@ pub fn run_note_build_job(job_path: &Path) {
     if !pending_marker_matches(&pending, &token) {
         return;
     }
-    if let Some(state) = gather_state(&ctx, &plan, shape, &listing, started)
+    let recipes = Recipe::read_all(&delta_dir);
+    if let Some(state) = gather_state_with(&ctx, &plan, shape, &listing, started, &recipes, None)
         && pending_marker_matches(&pending, &token)
     {
         let _ = state.write(&delta_dir);
@@ -720,7 +812,7 @@ pub fn run_note_build_job(job_path: &Path) {
 
 /// Runs the build again as a listing (`--message-format=json`); it never compiles: a
 /// stale unit fails it instead (`__WHIZZLER_LISTING`).
-fn list_gears(ctx: &Ctx, plan: &BuildPlan) -> Option<Vec<u8>> {
+pub(crate) fn list_gears(ctx: &Ctx, plan: &BuildPlan) -> Option<Vec<u8>> {
     let split = plan.cargo_words.iter().position(|w| w == "--").unwrap_or(plan.cargo_words.len());
     let (head, tail) = plan.cargo_words.split_at(split);
     if head.iter().any(|w| w.to_string_lossy().starts_with("--message-format")) {
@@ -740,21 +832,37 @@ fn list_gears(ctx: &Ctx, plan: &BuildPlan) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// The hot-state of a listed build, or `None` when any part cannot be pinned down.
+#[cfg(test)]
 fn gather_state(ctx: &Ctx, plan: &BuildPlan, shape: String, listing: &[u8], started: SystemTime) -> Option<HotState> {
+    let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let recipes = Recipe::read_all(&delta_dir);
+    gather_state_with(ctx, plan, shape, listing, started, &recipes, None)
+}
+
+/// The hot-state of a listed build, or `None` when any part cannot be pinned down.
+fn gather_state_with(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    shape: String,
+    listing: &[u8],
+    started: SystemTime,
+    recipes: &[Recipe],
+    precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
+) -> Option<HotState> {
     use whizzler_depot::UnitRole;
     let tree_top = plan.env.present_value(names::TREE_TOP).map(PathBuf::from)?;
     let handed = plan.env.pairs();
     let frozen = whizzler_depot::frozen_roots(&handed);
     let yard = canonical_or_same(&plan.yard);
     let outside = |p: &Path| {
+        if p.starts_with(&plan.yard) || p.starts_with(&yard) || frozen.iter().any(|f| p.starts_with(f)) {
+            return true;
+        }
         let canonical = canonical_or_same(p);
-        [p, canonical.as_path()].iter().any(|q| q.starts_with(&plan.yard) || q.starts_with(&yard) || frozen.iter().any(|f| q.starts_with(f)))
+        canonical.starts_with(&plan.yard) || canonical.starts_with(&yard) || frozen.iter().any(|f| canonical.starts_with(f))
     };
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let recipes = Recipe::read_all(&delta_dir);
-    let mut recorded_bins = SpliceTicket::read_all(&delta_dir);
-    recorded_bins.extend(leaf::recorded_bins(&delta_dir));
+    let recorded_bins = SpliceTicket::read_all(&delta_dir);
     let mut sources: Vec<(PathBuf, Option<SourceStamp>)> = Vec::new();
     let mut index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     let mut gears = Vec::new();
@@ -803,39 +911,58 @@ fn gather_state(ctx: &Ctx, plan: &BuildPlan, shape: String, listing: &[u8], star
             if outside(&path) {
                 continue;
             }
-            let at = *index.entry(path.clone()).or_insert_with(|| {
-                sources.push((path.clone(), SourceStamp::of(&path)));
-                sources.len() - 1
-            });
+            let at = match index.get(&path) {
+                Some(&at) => at,
+                None => {
+                    // Single metadata lookup checks both mid-build modification and SourceStamp.
+                    let meta = std::fs::metadata(&path).ok()?;
+                    let modified = meta.modified().ok()?;
+                    if modified >= started {
+                        return None;
+                    }
+                    let stamp = source_stamp_from_meta(&path, &meta, modified, None);
+                    let at = sources.len();
+                    sources.push((path.clone(), stamp));
+                    index.insert(path, at);
+                    at
+                }
+            };
             inputs.push(at);
         }
         inputs.sort_unstable();
         inputs.dedup();
         gears.push(HotGear { role, name: unit.name, outputs, inputs });
     }
-    // A source saved during the build may not be what the build compiled.
-    for (path, _) in &sources {
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-        if modified >= started {
-            return None;
-        }
-    }
     let mut pinned: Vec<PathBuf> = vec![tree_top.join("Cargo.lock")];
     pinned.extend(manifests);
     let mut open_packages = Vec::new();
-    for watch in whizzler_depot::script_watches(listing).ok()? {
+    let (watches, feeds) = whizzler_depot::ScriptWatch::collect_with_feeds(listing, &tree_top, &plan.yard, &frozen).ok()?;
+    for watch in watches {
         match watch.watched {
             Some(paths) => pinned.extend(paths),
             None if !outside(&watch.package_dir) => open_packages.push(watch.package_dir),
             None => {}
         }
     }
-    if let Ok(feeds) = whizzler_depot::script_link_feeds(listing, &tree_top, &plan.yard, &frozen) {
+    if let Ok(feeds) = feeds {
         pinned.extend(feeds);
     }
     pinned.sort();
     pinned.dedup();
-    let names = whizzler_depot::build_env_names(&plan.shelf).ok()?;
+    let env_seen = match precomputed_env_names {
+        Some(names) => names
+            .iter()
+            .map(|n| (n.clone(), plan.env.text(n).map(str::to_string)))
+            .collect(),
+        None => whizzler_depot::build_env_names(&plan.shelf)
+            .ok()?
+            .into_iter()
+            .map(|n| {
+                let value = plan.env.text(&n).map(str::to_string);
+                (n, value)
+            })
+            .collect(),
+    };
     Some(HotState {
         shape,
         cwd: ctx.cwd.clone(),
@@ -847,10 +974,7 @@ fn gather_state(ctx: &Ctx, plan: &BuildPlan, shape: String, listing: &[u8], star
         }).collect(),
         gears,
         open_packages,
-        env_seen: names.into_iter().map(|n| {
-            let value = plan.env.text(&n).map(str::to_string);
-            (n, value)
-        }).collect(),
+        env_seen,
     })
 }
 
@@ -861,7 +985,7 @@ pub fn exe_recipes(shelf: &Path) -> Vec<Recipe> {
 
 /// The build is one fast edit could stand in for: dev (or test for `test --no-run`)
 /// profile, host target, a supported host.
-fn fast_edit_applies(plan: &BuildPlan) -> bool {
+pub(crate) fn fast_edit_applies(plan: &BuildPlan) -> bool {
     let profile_ok = match plan.subcommand.as_str() {
         "test" | "t" => matches!(plan.profile.as_str(), "test" | "dev"),
         _ => plan.profile == "dev",
@@ -1166,9 +1290,7 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     // an executable (patched); anything else is Cargo's.
     // A recipe that is empty, truncated or unreadable is not read: no baseline.
     let recipes: Vec<Recipe> = Recipe::read_all(delta_dir);
-    let splice_tickets: Vec<SpliceTicket> = SpliceTicket::read_all(delta_dir);
-    let leaf_tickets: Vec<SpliceTicket> = leaf::recorded_bins(delta_dir);
-    let recorded_bins: Vec<SpliceTicket> = splice_tickets.iter().cloned().chain(leaf_tickets.iter().cloned()).collect();
+    let recorded_bins: Vec<SpliceTicket> = SpliceTicket::read_all(delta_dir);
     let mut canon_cache: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
     let mut canon = |p: &Path| -> PathBuf {
         if let Some(hit) = canon_cache.get(p) {
@@ -1301,10 +1423,10 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     }
 
     // Every dirty crate's baseline must be the one its recipe recorded, and linked.
-    let mut bins = match route {
-        PatchRoute::Splice => splice_tickets,
-        PatchRoute::Leaf => leaf_tickets,
-    };
+    let mut bins = recorded_bins;
+    if route == PatchRoute::Leaf {
+        bins.retain(|b| b.prev_bin.extension().is_some_and(|e| e == leaf::SNAPSHOT_EXT));
+    }
     // Test harnesses and build scripts are not published by `build`; Cargo relinks them
     // (with a full compile of the dirty crate) the next time they are built.
     bins.retain(|bin| {
@@ -1818,7 +1940,14 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
         return false;
     }
     for (path, stamp) in &mut state.sources {
-        let now = SourceStamp::of(path);
+        let (now, modified) = match std::fs::metadata(&*path) {
+            Ok(meta) => {
+                let modified = meta.modified().ok();
+                let stamp_now = modified.and_then(|m| source_stamp_from_meta(path, &meta, m, *stamp));
+                (stamp_now, modified)
+            }
+            Err(_) => (None, None),
+        };
         if stamp.is_some() != now.is_some() {
             return false;
         }
@@ -1830,13 +1959,8 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
                 return false;
             }
         }
-        if now.is_some() {
-            let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-                return false;
-            };
-            if modified >= post_cue.started {
-                return false;
-            }
+        if now.is_some() && modified.is_none_or(|m| m >= post_cue.started) {
+            return false;
         }
         *stamp = now;
     }

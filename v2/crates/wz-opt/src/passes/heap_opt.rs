@@ -80,6 +80,9 @@ impl HeapOptSummary {
     /// Precomputes all interprocedural predicates needed by [`HeapOptPass`].
     pub fn compute(module: &Module) -> Self {
         let mut summary = Self::default();
+        if module.functions.iter().all(|f| f.aux_calls.is_empty()) {
+            return summary;
+        }
         let mut drop_candidates: Vec<FuncId> = Vec::new();
 
         for func in &module.functions {
@@ -430,9 +433,9 @@ impl FunctionPass for HeapOptPass {
         // 1. Dead-Vec scalarization (before loop transforms so dead `path` alloc/dealloc/reverse
         //    vanish and simplify the enclosing loop's unwind/dealloc structure).
         if can_dead_vec && scalarize_dead_vec_slots(func, module, summary_ref) {
-            func.recompute_cfg();
-            prune_dead_blocks_and_eh_pads(func);
-            func.recompute_cfg();
+            if prune_dead_blocks_and_eh_pads(func).is_none() {
+                func.recompute_cfg();
+            }
             any_changed = true;
         }
 
@@ -447,9 +450,9 @@ impl FunctionPass for HeapOptPass {
             let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
             let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
             if fold_reverse_index_bounds(func, cfg_info, dom) {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 cached_cfg = None;
                 cached_dom = None;
                 cached_loops = None;
@@ -473,9 +476,9 @@ impl FunctionPass for HeapOptPass {
                     loops,
                 )
             {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 cached_cfg = None;
                 cached_dom = None;
                 cached_loops = None;
@@ -499,9 +502,9 @@ impl FunctionPass for HeapOptPass {
                     loops,
                 )
             {
-                func.recompute_cfg();
-                prune_dead_blocks_and_eh_pads(func);
-                func.recompute_cfg();
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
                 any_changed = true;
             }
         }
@@ -512,8 +515,9 @@ impl FunctionPass for HeapOptPass {
         //    cold calls so `SroaMem2RegPass` promotes all hot accesses to SSA registers.
         if can_cold_slot && promote_cold_call_slots(func, module, summary_ref, true) {
             func.recompute_cfg();
-            prune_dead_blocks_and_eh_pads(func);
-            func.recompute_cfg();
+            if prune_dead_blocks_and_eh_pads(func).is_some() {
+                func.recompute_cfg();
+            }
             any_changed = true;
         }
 
@@ -4736,16 +4740,13 @@ fn is_dealloc_only_slot_store(
                 continue;
             }
             let ops = func.inst_raw_operands(&inst);
-            if inst.op == Opcode::AddrOfSlot
+            let is_slot_ptr = (inst.op == Opcode::AddrOfSlot
                 && !ops.is_empty()
-                && SlotId::new(ops[0]) == slot
-            {
-                slot_ptrs.insert(inst.result);
-                progress = true;
-            } else if matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
-                && !ops.is_empty()
-                && slot_ptrs.contains(&ValueId::new(ops[0]))
-            {
+                && SlotId::new(ops[0]) == slot)
+                || (matches!(inst.op, Opcode::PtrOffset | Opcode::Bitcast)
+                    && !ops.is_empty()
+                    && slot_ptrs.contains(&ValueId::new(ops[0])));
+            if is_slot_ptr {
                 slot_ptrs.insert(inst.result);
                 progress = true;
             }
@@ -5705,18 +5706,18 @@ fn try_narrow_loop_i64_alloc(
                         }
                     }
                     Opcode::Branch if words.len() >= 3 => {
-                        for k in 1..=2 {
-                            let t = BlockId::new(words[k]);
+                        for w in &mut words[1..=2] {
+                            let t = BlockId::new(*w);
                             if let Some(&ct) = bb_map.get(&t) {
-                                words[k] = ct.raw();
+                                *w = ct.raw();
                             }
                         }
                     }
                     Opcode::Invoke if words.len() >= 2 => {
-                        for k in 0..=1 {
-                            let t = BlockId::new(words[k]);
+                        for w in &mut words[0..=1] {
+                            let t = BlockId::new(*w);
                             if let Some(&ct) = bb_map.get(&t) {
-                                words[k] = ct.raw();
+                                *w = ct.raw();
                             }
                         }
                     }
@@ -5989,7 +5990,7 @@ fn try_narrow_loop_i64_alloc(
     }
 
     // (c) Rewrite every `elem_ptr` `PtrOffset(base, idx * 8)` -> `PtrOffset(base, Shl_nuw(idx, 2))`.
-    for (_orig_ep, (po_oiid, idx_opt)) in &elem_ptrs {
+    for (po_oiid, idx_opt) in elem_ptrs.values() {
         let Some(orig_idx) = *idx_opt else {
             continue;
         };
@@ -6028,7 +6029,7 @@ fn try_narrow_loop_i64_alloc(
         let sops = func.inst_raw_operands(&func.insts[st_ciid.index()]).to_vec();
         let dst_p = sops[0];
         let val64 = ValueId::new(sops[1]);
-        let align = sops.get(2).copied().unwrap_or(8).min(4).max(1);
+        let align = sops.get(2).copied().unwrap_or(8).clamp(1, 4);
         let val32 = insert_unary_before(func, st_ciid, Opcode::Trunc, TypeId::I32, val64);
         let (os, ol) = func.push_operands(&[dst_p, val32.raw(), align]);
         func.insts[st_ciid.index()].ops_start = os;
@@ -6043,7 +6044,7 @@ fn try_narrow_loop_i64_alloc(
         let old_res = func.insts[ld_ciid.index()].result;
         let lops = func.inst_raw_operands(&func.insts[ld_ciid.index()]).to_vec();
         let ptr_w = lops[0];
-        let align = lops.get(1).copied().unwrap_or(8).min(4).max(1);
+        let align = lops.get(1).copied().unwrap_or(8).clamp(1, 4);
 
         let ld32_val = func.alloc_value(ld_ciid.raw(), TypeId::I32, ValueFlags::NONE);
         let (los, lol) = func.push_operands(&[ptr_w, align]);

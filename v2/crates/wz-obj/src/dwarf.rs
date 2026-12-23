@@ -1264,11 +1264,11 @@ mod tests {
         }
     }
 
+    type DecodedLineRow = (u64, u32, i64, u32, bool);
+
     /// Minimal DWARF v4/v5 line number program decoder returning `(pc, file, line, col, is_stmt)`
     /// rows for each sequence, plus `(min_inst_len, special_opcode_count, const_add_pc_count)`.
-    fn decode_line_program(
-        bytes: &[u8],
-    ) -> (Vec<(u64, u32, i64, u32, bool)>, u8, usize, usize) {
+    fn decode_line_program(bytes: &[u8]) -> (Vec<DecodedLineRow>, u8, usize, usize) {
         let unit_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
         assert_eq!(unit_len + 4, bytes.len());
         let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());

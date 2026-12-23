@@ -559,12 +559,61 @@ pub fn restore_hit(depot: &Depot, found: &FoundUnit, job: &UnitJob<'_>) -> Resul
     Ok(restored)
 }
 
+/// Conservative fast path for non-linking Cargo `lib`/`rlib` units with a unique
+/// `-C extra-filename` suffix and standard `--emit` values (`dep-info`, `metadata`, `link`):
+/// probes the exact expected `lib<stem>.rlib` / `lib<stem>.rmeta` paths via `symlink_metadata`
+/// instead of scanning potentially thousands of files in `target/<profile>/deps/`.
+/// Returns `None` on any unusual flag or missing/stale file so `reap_outputs` falls back
+/// to a full `read_dir` scan.
+fn try_reap_known_rlib_outputs(
+    line: &crate::rustcwrap::invocation::RustcLine,
+    out_dir: &Path,
+    stem: &str,
+    since: SystemTime,
+) -> Option<Vec<PathBuf>> {
+    if !line.only_rlib()
+        || line.test_harness
+        || line.extra_filename().is_empty()
+        || line.emits.is_empty()
+        || !line.emits.iter().all(|e| matches!(e.as_str(), "dep-info" | "metadata" | "link"))
+        || line.has_knob("save-temps")
+        || line.has_knob("split-debuginfo")
+        || line.has_unstable("self-profile")
+        || line.has_unstable("dump-mir")
+        || line.has_unstable("save-analysis")
+        || line.has_unstable("emit-stack-sizes")
+    {
+        return None;
+    }
+    let mut expected = Vec::with_capacity(2);
+    if line.emits.iter().any(|e| e == "link") {
+        expected.push(out_dir.join(format!("lib{stem}.rlib")));
+    }
+    if line.emits.iter().any(|e| e == "metadata") {
+        expected.push(out_dir.join(format!("lib{stem}.rmeta")));
+    }
+    if expected.is_empty() {
+        return None;
+    }
+    for path in &expected {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.modified().is_ok_and(|m| m < since) {
+            return None;
+        }
+    }
+    expected.sort();
+    Some(expected)
+}
+
 /// The files of this compile in its output directory (`[lib]<crate><extra>[.…]`, new enough).
 pub fn reap_outputs(job: &UnitJob<'_>, started: SystemTime) -> Result<Vec<PathBuf>, String> {
     let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
     let stem = job.line.artifact_stem().ok_or("no crate name")?;
-    let lib_stem = format!("lib{stem}");
     let since = started.checked_sub(OUTPUT_CLOCK_SLACK).unwrap_or(started);
+    if let Some(found) = try_reap_known_rlib_outputs(job.line, out_dir, &stem, since) {
+        return Ok(found);
+    }
+    let lib_stem = format!("lib{stem}");
     let mut found = Vec::new();
     for entry in std::fs::read_dir(out_dir).map_err(|e| format!("cannot list {}: {e}", out_dir.display()))? {
         let Ok(entry) = entry else { continue };
@@ -1107,5 +1156,42 @@ mod tests {
 
         crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b2), false);
         assert!(bench_c.with_job(key_unit).is_err(), "linking crate C must reject incomplete dependency wzid");
+    }
+
+    #[test]
+    fn reap_outputs_fast_path_for_rlib_and_fallback_for_linked_dirs() {
+        let mut bench = UnitBench::new("reap-fast");
+        let out_dir = bench.dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let started = SystemTime::now();
+        bench.write("out/libx-1a.rlib", b"rlib");
+        bench.write("out/libx-1a.rmeta", b"rmeta");
+        bench.write("out/x-1a.d", b"depinfo");
+        bench.write("out/libother-9z.rlib", b"unrelated");
+
+        // Replace out-dir with absolute path and add -C extra-filename=-1a.
+        for w in &mut bench.words {
+            if *w == "out" {
+                *w = out_dir.display().to_string();
+            }
+        }
+        bench.words.extend(["-C".into(), "extra-filename=-1a".into()]);
+        let reaped = bench.with_job(|job| reap_outputs(job, started)).unwrap();
+        assert_eq!(reaped, vec![out_dir.join("libx-1a.rlib"), out_dir.join("libx-1a.rmeta")]);
+
+        // Missing expected rmeta falls back to read_dir and still returns the rlib.
+        std::fs::remove_file(out_dir.join("libx-1a.rmeta")).unwrap();
+        let reaped_fallback = bench.with_job(|job| reap_outputs(job, started)).unwrap();
+        assert_eq!(reaped_fallback, vec![out_dir.join("libx-1a.rlib")]);
+
+        // Linking bin target always uses read_dir and catches `.dSYM` directories.
+        for w in &mut bench.words {
+            if *w == "lib" {
+                *w = "bin".into();
+            }
+        }
+        bench.write("out/x-1a", b"bin");
+        std::fs::create_dir_all(out_dir.join("x-1a.dSYM")).unwrap();
+        assert!(bench.with_job(|job| reap_outputs(job, started)).is_err());
     }
 }

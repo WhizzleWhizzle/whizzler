@@ -68,6 +68,7 @@ fn route(argv: Vec<OsString>) -> RunCode {
         Role::CompilerIdentity => nativecc::run_identity_probe(words.collect()),
         Role::RustdocWrapper => doctool::run(words.collect()),
         Role::BuildScriptShim => selfmodes::run_build_script(&words.skip(1).collect::<Vec<_>>()),
+        Role::BuildScriptSymlink => selfmodes::run_build_script_symlink(&argv0, &words.collect::<Vec<_>>()),
         Role::CastRecorder => selfmodes::record_cast_job(&words.skip(1).collect::<Vec<_>>()),
         Role::StageBase => selfmodes::stage_base(words.skip(1).collect()),
         Role::NoteHotedit => selfmodes::note_hotedit(&words.skip(1).collect::<Vec<_>>()),
