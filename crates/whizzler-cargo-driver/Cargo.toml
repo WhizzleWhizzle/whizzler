@@ -1,0 +1,35 @@
+# The `whizzler` binary (package `whizzler-conductor`): Cargo front end, rustc /
+# rustdoc / linker / C-compiler wrapper roles, and the utility commands.
+# Clean-room rewrite (TS-1360); layout per design D1.2 and D4.
+
+[package]
+name = "whizzler-conductor"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+description = "The whizzler binary: a drop-in accelerator for Cargo"
+build = "build.rs"
+
+[lib]
+name = "whizzler_conductor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "whizzler"
+path = "src/main.rs"
+
+[dependencies]
+whizzler-depot = { workspace = true }
+wz-runtime = { workspace = true }
+wz-patcher = { workspace = true }
+serde_json = { workspace = true }
+memchr = { workspace = true, features = ["std"] }
+toml_edit = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+blake3 = { workspace = true }

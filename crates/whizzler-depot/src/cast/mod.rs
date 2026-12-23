@@ -1,0 +1,1714 @@
+//! Whole-tree restore (§11.8): plan before Cargo, try instead of Cargo, record after
+//! a successful build, and the detached recorder.
+
+pub(crate) mod codec;
+pub(crate) mod companion;
+mod gitdir;
+mod hotfeed;
+#[cfg(unix)]
+mod gitsha1;
+#[cfg(unix)]
+mod index;
+pub(crate) mod inputs;
+mod key;
+mod recorder;
+mod scriptfeeds;
+mod status;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use wz_runtime::conductor::env_registry::{default_on_flag_is_on, env_flag};
+use wz_runtime::conductor::sha256::Sha256;
+
+pub use recorder::{listing_reports_compile, listing_stderr_excerpt, run_cast_recorder, LISTING_ONLY_ENV};
+pub use hotfeed::{build_env_names, dep_info_inputs, frozen_roots, hot_shape_print, listed_units, script_link_feeds, HotShapeFacts, ListedUnit, UnitRole};
+pub use scriptfeeds::{script_watches, ScriptWatch};
+
+use self::codec::{
+    artifact_rel_is_safe, leaf_is_safe, CastArtifact, CastRecord, SeenInput, BUILD_DIR, CAST_RECORD_LIMIT_BYTES,
+    DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
+};
+use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
+use self::inputs::{env_inputs, gather_env_names, gather_seen, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop};
+use self::scriptfeeds::{script_feeds, FeedScope};
+use self::key::{bound_key, cargo_config_files, config_arg_contents, portable_key, registry_class, shaping_env, ExeIdentity, RigProfile, KeyFacts};
+use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
+use crate::fault::DepotError;
+use crate::fsguard::{has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped, refresh_mtime, chmod_path};
+use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
+use crate::latch::LatchKind;
+use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS};
+use crate::notices::{
+    cast_not_applicable, cast_not_recorded, cast_planned_by_index, cast_planned_by_status, cast_recorded, cast_refused_env,
+    cast_refused_input, cast_refused_object, cast_refused_symlink, say_cast_restored, say_cast_trace,
+};
+
+const ENV_REPLAY: &str = "WHIZZLER_REPLAY";
+pub(crate) const ENV_REPLAY_TRACE: &str = "WHIZZLER_REPLAY_TRACE";
+const ENV_TIMINGS_LOG: &str = "WHIZZLER_TIMINGS_LOG";
+const ENV_CARGO_HOME: &str = "CARGO_HOME";
+const TARGET_DIR_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
+const HEAD_MARK_LEAF: &str = ".wz-cast-head";
+const LOCK_LEAF: &str = "Cargo.lock";
+const DEFAULT_YARD_LEAF: &str = "target";
+const BUILD_WORDS: [&str; 2] = ["build", "b"];
+const TEST_WORDS: [&str; 2] = ["test", "t"];
+const NO_RUN_WORD: &str = "--no-run";
+const DOC_WORD: &str = "--doc";
+const REFUSED_WORDS: [&str; 6] = ["--help", "-h", "--verbose", "-v", "-vv", "-Z"];
+const REFUSED_PREFIXES: [&str; 9] = [
+    "--artifact-dir", "--build-plan", "--manifest-path", "--message-format", "--out-dir", "--timings", "--unit-graph", "-Z",
+    "--target-dir",
+];
+const LISTING_FORMAT_WORD: &str = "--message-format=json-render-diagnostics";
+const LISTING_FORMAT_PREFIX: &str = "--message-format";
+const QUIET_WORDS: [&str; 2] = ["--quiet", "-q"];
+const WORDS_END: &str = "--";
+const ARTIFACT_REASON: &str = "compiler-artifact";
+const CUSTOM_BUILD_KIND: &str = "custom-build";
+const DEP_INFO_EXT: &str = "d";
+const RESTORED_EXEC_MODE: u32 = 0o755;
+const RESTORED_FILE_MODE: u32 = 0o644;
+const OBJECT_EXEC_MODE: u32 = 0o555;
+const OBJECT_FILE_MODE: u32 = 0o444;
+const INDEX_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Facts only Cargo knows, supplied by the binary.
+pub trait CargoFacts {
+    /// Does a Cargo config reachable from `dir` set a target directory?
+    fn config_moves_yard(&self, dir: &Path) -> bool;
+    /// The canonical workspace root of `dir`.
+    fn tree_top(&self, dir: &Path) -> Option<PathBuf>;
+}
+
+/// Everything planning needs (§11.8.1).
+pub struct CastRequest<'a> {
+    pub cargo_words: &'a [OsString],      // original order, whizzler flags removed
+    pub subcommand: &'a str,
+    pub profile: &'a str,
+    pub targets: &'a [String],
+    pub quiet: bool,
+    pub uncached: bool,
+    pub timings_active: bool,
+    pub compiler_banner: &'a str,          // `rustc -vV` text
+    pub setup_print: &'a str,              // §3.9.3
+    pub handed_env: &'a [(OsString, OsString)], // the complete environment Cargo will receive (ConductorEnv::pairs); ruling a
+    /// Files the build's compiler flags name (RUSTFLAGS and friends, `@argfiles`, config
+    /// `rustflags`), as (spelling, content SHA). Keyed like the unit key keys them.
+    pub flag_files: &'a [(String, String)],
+    pub cwd: &'a Path,
+    pub facts: &'a dyn CargoFacts,
+}
+
+/// A record found while planning.
+#[derive(Clone, Debug)]
+struct FoundCast {
+    key: HexKey,
+    path: PathBuf,
+    record: CastRecord,
+}
+
+/// The outcome of planning: keys, directories, `HEAD`, the found record (if any)
+/// and whether recording is suppressed.
+#[derive(Clone, Debug)]
+pub struct CastPlan {
+    portable: HexKey,
+    bound: HexKey,
+    checkout_top: PathBuf,
+    checkout_given: PathBuf,
+    tree_top: PathBuf,
+    yard: PathBuf,
+    shelf: PathBuf,
+    profile: String,
+    test_mode: bool,
+    head: String,
+    git_dir: PathBuf,
+    pre_build_index_mtime: Option<SystemTime>,
+    found: Option<FoundCast>,
+    suppressed: bool,
+    cargo_env: Vec<(OsString, OsString)>,
+}
+
+impl CastPlan {
+    /// The profile directory.
+    pub fn shelf(&self) -> &Path {
+        &self.shelf
+    }
+
+    /// The target directory.
+    pub fn yard(&self) -> &Path {
+        &self.yard
+    }
+
+    pub fn holds_record(&self) -> bool {
+        self.found.is_some()
+    }
+
+    /// Config changed during retries (§2.6): never record under this plan.
+    pub fn suppress(&mut self) {
+        self.suppressed = true;
+    }
+
+    /// Refreshes `.git/index` stat-cache entries quietly before Cargo starts (non-fatal,
+    /// bounded timeout) and snapshots `<git_dir>/index`'s mtime so a mid-build rewrite by
+    /// tools such as `git describe --dirty` can be detected during post-build listing.
+    pub fn refresh_git_index(&mut self) {
+        let _ = gitdir::refresh_index(&self.checkout_top, INDEX_REFRESH_TIMEOUT);
+        self.pre_build_index_mtime = gitdir::index_mtime(&self.git_dir);
+    }
+
+    /// Snapshots `<git_dir>/index`'s mtime via a single `stat` without spawning `git`.
+    /// Used on cold builds where `GIT_OPTIONAL_LOCKS=0` already prevents read-only Git
+    /// probes from rewriting the index.
+    pub fn snapshot_git_index_mtime(&mut self) {
+        self.pre_build_index_mtime = gitdir::index_mtime(&self.git_dir);
+    }
+
+    /// True when `<git_dir>/index` existed before Cargo ran and its mtime changed.
+    pub fn index_mtime_changed(&self) -> bool {
+        matches!(
+            (self.pre_build_index_mtime, gitdir::index_mtime(&self.git_dir)),
+            (Some(before), Some(after)) if after != before
+        )
+    }
+
+    /// Verifies that `HEAD` is unchanged and the work tree is still clean, returning
+    /// `HEAD`'s tree object id.
+    pub fn verify_clean_head_tree(&self) -> Result<String, String> {
+        let head = discover(&self.checkout_top).and_then(|place| read_head(&place));
+        if head.as_deref() != Some(self.head.as_str()) {
+            return Err("HEAD changed".to_string());
+        }
+        if status::tree_is_clean(&self.checkout_top, &self.yard) != Some(true) {
+            return Err("the work tree is dirty".to_string());
+        }
+        tree_of(&self.checkout_top, &self.head).ok_or_else(|| "the tree id cannot be read".to_string())
+    }
+
+    /// The listing re-run: build args + `--message-format=json-render-diagnostics` + `--quiet`, each added only if absent (§12.8).
+    pub fn lister_words(&self, invocation_words: &[OsString]) -> Vec<OsString> {
+        let split = invocation_words.iter().position(|w| w == WORDS_END).unwrap_or(invocation_words.len());
+        let (head, tail) = invocation_words.split_at(split);
+        let mut out = head.to_vec();
+        if !head.iter().any(|w| w.to_str().is_some_and(|s| s.starts_with(LISTING_FORMAT_PREFIX))) {
+            out.push(OsString::from(LISTING_FORMAT_WORD));
+        }
+        if !head.iter().any(|w| QUIET_WORDS.iter().any(|q| w == q)) {
+            out.push(OsString::from(QUIET_WORDS[0]));
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn capture_scene(&self) -> CaptureScene {
+        CaptureScene {
+            portable: self.portable,
+            bound: self.bound,
+            needles: root_needles(&self.checkout_top, &self.checkout_given),
+            checkout_top: self.checkout_top.clone(),
+            tree_top: self.tree_top.clone(),
+            yard: self.yard.clone(),
+            shelf: self.shelf.clone(),
+            test_mode: self.test_mode,
+            head: self.head.clone(),
+        }
+    }
+}
+
+pub enum CastTry {
+    Restored { artifacts: usize, hot_state_restored: bool },
+    NotRestored,
+}
+
+pub enum CastRecording {
+    Recorded { artifacts: usize },
+    NotRecorded(String),
+}
+
+/// The listing command: re-run by the build's own process before it exits, never by
+/// the detached recorder.
+pub struct Lister {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// The complete environment of the listing child: the environment the build's Cargo
+    /// received, role markers included, so the listing is a true no-op. The recorder
+    /// process itself never carries the markers (§12.7).
+    /// Empty means "inherit the caller's environment".
+    pub base_env: Vec<(OsString, OsString)>,
+    /// Changes applied on top of `base_env` (`None` removes the variable).
+    pub env: Vec<(OsString, Option<OsString>)>,
+    pub cwd: PathBuf,
+}
+
+impl Lister {
+    /// Returns a copy of this listing command with `__WHIZZLER_LISTING` explicitly removed.
+    pub fn without_listing_only(&self) -> Lister {
+        let mut env: Vec<(OsString, Option<OsString>)> = self
+            .env
+            .iter()
+            .filter(|(name, _)| !name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(LISTING_ONLY_ENV)))
+            .cloned()
+            .collect();
+        env.push((OsString::from(LISTING_ONLY_ENV), None));
+        Lister {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            base_env: self.base_env.clone(),
+            env,
+            cwd: self.cwd.clone(),
+        }
+    }
+}
+
+/// Is cast tracing on (`WHIZZLER_REPLAY_TRACE`)?
+pub(crate) fn trace_on() -> bool {
+    env_flag(ENV_REPLAY_TRACE)
+}
+
+fn trace(text: &str) {
+    if trace_on() {
+        say_cast_trace(text);
+    }
+}
+
+/// A value from a Cargo environment (the last setting wins; names are
+/// case-insensitive on Windows).
+pub(crate) fn env_of(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    env.iter()
+        .rev()
+        .find(|(n, _)| if cfg!(windows) { n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) } else { n == name })
+        .map(|(_, v)| v.clone())
+}
+
+/// `dev`/`test` → `debug`, `bench` → `release`, anything else → itself.
+fn profile_folder(profile: &str) -> &str {
+    match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        other => other,
+    }
+}
+
+/// The work-tree root as it may appear inside artifacts (canonical and as given).
+fn root_needles(canonical: &Path, given: &Path) -> Vec<Vec<u8>> {
+    let mut needles = Vec::new();
+    let mut push = |bytes: Vec<u8>| {
+        if !bytes.is_empty() && !needles.contains(&bytes) {
+            needles.push(bytes);
+        }
+    };
+    push(key::os_bytes(canonical.as_os_str()));
+    push(key::os_bytes(given.as_os_str()));
+    #[cfg(windows)]
+    {
+        // Rust PE binaries embed UTF-8 paths without the `\\?\` verbatim prefix.
+        for path in [canonical, given] {
+            if let Some(text) = path.to_str() {
+                push(text.as_bytes().to_vec());
+                if let Some(stripped) = text.strip_prefix(r"\\?\") {
+                    push(stripped.as_bytes().to_vec());
+                }
+            }
+        }
+    }
+    needles
+}
+
+fn is_test_subcommand(subcommand: &str) -> bool {
+    TEST_WORDS.contains(&subcommand)
+}
+
+fn subcommand_allowed(subcommand: &str, cargo_words: &[OsString]) -> Result<(), String> {
+    if BUILD_WORDS.contains(&subcommand) {
+        return Ok(());
+    }
+    if is_test_subcommand(subcommand) {
+        if cargo_words.iter().any(|w| w == WORDS_END) {
+            return Err("test-runner arguments (`--`) are used".to_string());
+        }
+        if !cargo_words.iter().any(|w| w == NO_RUN_WORD) {
+            return Err(format!("`{subcommand}` without `{NO_RUN_WORD}` runs tests"));
+        }
+        if cargo_words.iter().any(|w| w == DOC_WORD) {
+            return Err(format!("`{DOC_WORD}` is used"));
+        }
+        return Ok(());
+    }
+    Err(format!("`{subcommand}` is not a build"))
+}
+
+fn word_is_refused(word: &OsStr) -> Option<String> {
+    let text = word.to_string_lossy();
+    let refused = REFUSED_WORDS.contains(&text.as_ref()) || REFUSED_PREFIXES.iter().any(|p| text.starts_with(p));
+    refused.then(|| format!("{text} is used"))
+}
+
+fn write_head_mark(shelf: &Path, head: &str) {
+    let _ = std::fs::create_dir_all(shelf);
+    let _ = std::fs::write(shelf.join(HEAD_MARK_LEAF), format!("{head}\n"));
+}
+
+fn head_mark_matches(shelf: &Path, head: &str) -> bool {
+    std::fs::read_to_string(shelf.join(HEAD_MARK_LEAF)).is_ok_and(|text| text == format!("{head}\n"))
+}
+
+/// How cleanliness was decided.
+enum Cleanliness {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    ByIndex { hashed: usize },
+    ByStatus { ms: u128 },
+    /// No cast record exists in the depot yet: skip pre-build `git status` and let
+    /// post-build recording verify cleanliness.
+    Deferred,
+}
+
+impl Depot {
+    pub fn plan_cast(&self, req: &CastRequest<'_>) -> Option<CastPlan> {
+        let started = Instant::now();
+        match self.plan_inner(req) {
+            Ok((plan, how)) => {
+                let ms = started.elapsed().as_millis();
+                trace(&match how {
+                    Cleanliness::ByIndex { hashed } => cast_planned_by_index(ms, hashed),
+                    Cleanliness::ByStatus { ms: status_ms } => cast_planned_by_status(ms, status_ms),
+                    Cleanliness::Deferred => format!("planned in {ms} ms (no cached cast; cleanliness deferred to recorder)"),
+                });
+                Some(plan)
+            }
+            Err(why) => {
+                trace(&cast_not_applicable(&why));
+                None
+            }
+        }
+    }
+
+    fn plan_inner(&self, req: &CastRequest<'_>) -> Result<(CastPlan, Cleanliness), String> {
+        let env = req.handed_env;
+        if !default_on_flag_is_on(env_of(env, ENV_REPLAY).as_deref()) {
+            return Err(format!("{ENV_REPLAY} is off"));
+        }
+        if req.uncached {
+            return Err("the build is uncached".to_string());
+        }
+        if req.timings_active || env_of(env, ENV_TIMINGS_LOG).is_some_and(|v| !v.is_empty()) {
+            return Err("a timing log is active".to_string());
+        }
+        subcommand_allowed(req.subcommand, req.cargo_words)?;
+        if let Some(why) = req.cargo_words.iter().find_map(|w| word_is_refused(w)) {
+            return Err(why);
+        }
+        if req.targets.len() > 1 {
+            return Err("more than one --target".to_string());
+        }
+        if req.facts.config_moves_yard(req.cwd) {
+            return Err("a Cargo config sets the target directory".to_string());
+        }
+        // Safer choice: Git redirected away from the discovered repository is never trusted.
+        if let Some(var) = GIT_REDIRECT_VARS.iter().find(|v| env_of(env, v).is_some() || std::env::var_os(v).is_some()) {
+            return Err(format!("{var} is set"));
+        }
+        self.ensure_claimed().map_err(|e| format!("the depot is not ready ({e})"))?;
+        let cwd = std::fs::canonicalize(req.cwd).map_err(|e| format!("the working directory cannot be resolved ({e})"))?;
+        let tree_top = req.facts.tree_top(&cwd).ok_or("there is no workspace root")?;
+        let lock_bytes = std::fs::read(tree_top.join(LOCK_LEAF)).map_err(|_| "there is no readable Cargo.lock".to_string())?;
+        let place = discover(&cwd).ok_or("there is no Git work tree")?;
+        let head = read_head(&place).ok_or("HEAD cannot be resolved")?;
+        let checkout_top = std::fs::canonicalize(&place.checkout_top).map_err(|_| "the work tree cannot be resolved")?;
+        let checkout_given = discover(req.cwd).map(|p| p.checkout_top).unwrap_or_else(|| checkout_top.clone());
+        let rel_cwd = cwd.strip_prefix(&checkout_top).map_err(|_| "the working directory is outside the work tree")?;
+        let rel_cwd = rel_cwd.to_str().ok_or("a path is not valid UTF-8")?.replace('\\', "/");
+
+        let yard = match TARGET_DIR_VARS.iter().find_map(|v| env_of(env, v).filter(|x| !x.is_empty())) {
+            Some(dir) => crate::fsguard::lexical_normalise(&cwd.join(dir)),
+            None => tree_top.join(DEFAULT_YARD_LEAF),
+        };
+        let yard = std::fs::canonicalize(&yard).unwrap_or(yard);
+        let mut shelf = yard.clone();
+        if let Some(target) = req.targets.first() {
+            shelf.push(target);
+        }
+        shelf.push(profile_folder(req.profile));
+        let real_root = self.real_root();
+        let paths = [&cwd, &tree_top, &checkout_top, &checkout_given, &yard, &shelf, &real_root];
+        if paths.iter().any(|p| p.to_str().is_none()) {
+            return Err("a path is not valid UTF-8".to_string());
+        }
+        if head_mark_matches(&shelf, &head) {
+            return Err("this HEAD was already seen in the profile directory".to_string());
+        }
+
+        let lookup = |name: &str| env_of(env, name);
+        let cargo_home = lookup(ENV_CARGO_HOME)
+            .map(PathBuf::from)
+            .or_else(|| crate::whereabouts::user_home_with(&lookup).map(|h| h.join(".cargo")));
+        let facts = KeyFacts {
+            head: &head,
+            rel_cwd: &rel_cwd,
+            lock_bytes: &lock_bytes,
+            cargo_words: req.cargo_words,
+            config_args: config_arg_contents(req.cargo_words, &cwd),
+            profile: req.profile,
+            targets: req.targets,
+            compiler_banner: req.compiler_banner,
+            setup_print: req.setup_print,
+            exe: ExeIdentity::current(),
+            shaping: shaping_env(env, &registry_class),
+            cargo_configs: cargo_config_files(&cwd, &checkout_top, cargo_home.as_deref()),
+            flag_files: req.flag_files,
+            host: RigProfile::current(),
+        };
+        let portable = portable_key(&facts);
+        let bound = bound_key(&portable, &checkout_top);
+        let found = self.load_cast(&portable).or_else(|| self.load_cast(&bound));
+
+        let place = GitPlace { checkout_top: checkout_top.clone(), ..place };
+        let how = if found.is_some() {
+            self.judge_cleanliness(&place, &yard, found.as_ref())?
+        } else {
+            Cleanliness::Deferred
+        };
+        let plan = CastPlan {
+            portable,
+            bound,
+            checkout_top,
+            checkout_given,
+            tree_top,
+            yard,
+            shelf,
+            profile: req.profile.to_string(),
+            test_mode: is_test_subcommand(req.subcommand),
+            head,
+            git_dir: place.git_dir,
+            pre_build_index_mtime: None,
+            found,
+            suppressed: false,
+            cargo_env: env.to_vec(),
+        };
+        Ok((plan, how))
+    }
+
+    /// Index fast path (Unix, record found), then `git status`.
+    fn judge_cleanliness(&self, place: &GitPlace, yard: &Path, found: Option<&FoundCast>) -> Result<Cleanliness, String> {
+        #[cfg(unix)]
+        if let Some(found) = found {
+            match index::check_index(place, yard, &found.record.tree) {
+                index::IndexVerdict::Clean { hashed } => return Ok(Cleanliness::ByIndex { hashed }),
+                index::IndexVerdict::Never => return Err("the work tree is dirty".to_string()),
+                index::IndexVerdict::Unknown => {}
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = found;
+        let started = Instant::now();
+        match status::tree_is_clean(&place.checkout_top, yard) {
+            Some(true) => Ok(Cleanliness::ByStatus { ms: started.elapsed().as_millis() }),
+            Some(false) => Err("the work tree is dirty".to_string()),
+            None => Err("git status failed".to_string()),
+        }
+    }
+
+    fn load_cast(&self, key: &HexKey) -> Option<FoundCast> {
+        self.seek_dir(&[AREA_CASTS, key.shard()]).ok()??;
+        let path = sharded_path(&self.base(), AREA_CASTS, key);
+        let mut file = open_unfollowed(&path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let bytes = read_capped(&mut file, CAST_RECORD_LIMIT_BYTES).ok()?;
+        let record = CastRecord::decode(&bytes)?;
+        Some(FoundCast { key: *key, path, record })
+    }
+
+    pub fn try_cast(&self, plan: &CastPlan, started: std::time::Instant, quiet: bool) -> CastTry {
+        let Some(found) = &plan.found else { return CastTry::NotRestored };
+        match self.restore_cast(plan, &found.key, &found.record) {
+            Ok((artifacts, hot_state_restored)) => {
+                write_head_mark(&plan.shelf, &plan.head);
+                let _ = refresh_mtime(&found.path);
+                if trace_on() {
+                    say_cast_trace(&format!("restored {artifacts} artifact(s) in {} ms", started.elapsed().as_millis()));
+                }
+                if !quiet {
+                    say_cast_restored(&plan.profile, started.elapsed().as_secs_f64(), artifacts);
+                }
+                CastTry::Restored { artifacts, hot_state_restored }
+            }
+            Err(why) => {
+                trace(&why);
+                CastTry::NotRestored
+            }
+        }
+    }
+
+    /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
+    fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool), String> {
+        for (name, recorded) in &record.env {
+            let now = env_of(&plan.cargo_env, name).map(|v| v.into_string());
+            let same = match (now, recorded) {
+                (None, None) => true,
+                (Some(Ok(now)), Some(recorded)) => now == *recorded,
+                _ => false,
+            };
+            if !same {
+                return Err(cast_refused_env(name));
+            }
+        }
+        for input in &record.seen {
+            let path = seen_path(&plan.checkout_top, &input.path);
+            if print_of(&path, &plan.yard).ok().as_ref() != Some(&input.print) {
+                return Err(cast_refused_input(&input.path));
+            }
+        }
+        for input in &record.external {
+            if print_of(Path::new(&input.path), &plan.yard).ok().as_ref() != Some(&input.print) {
+                return Err(cast_refused_input(&input.path));
+            }
+        }
+        let verify = self.verify_reads();
+        for artifact in &record.artifacts {
+            let sound = self.holds_bare(&artifact.key, artifact.size)
+                && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
+            if !sound {
+                return Err(cast_refused_object(artifact.key.as_str()));
+            }
+        }
+        let mut rel_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
+        for artifact in &record.artifacts {
+            if !artifact_rel_is_safe(&artifact.rel) {
+                return Err(format!("restore failed: unsafe artifact path {}", artifact.rel));
+            }
+            if let Some((parent, _)) = artifact.rel.rsplit_once('/') {
+                let mut prefix = String::new();
+                for (depth, part) in parent.split('/').enumerate() {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    rel_dirs.insert((depth + 1, prefix.clone()));
+                }
+            }
+        }
+        let mut dirs = Vec::with_capacity(1 + rel_dirs.len());
+        dirs.push(plan.shelf.clone());
+        for (_, rel_dir) in rel_dirs {
+            dirs.push(plan.shelf.join(rel_dir));
+        }
+        for dir in &dirs {
+            if let Ok(meta) = std::fs::symlink_metadata(dir)
+                && !meta.is_dir()
+            {
+                return Err(cast_refused_symlink(&dir.to_string_lossy()));
+            }
+        }
+        std::fs::create_dir_all(&plan.shelf).map_err(|e| format!("restore failed: {} ({e})", plan.shelf.display()))?;
+        if !std::fs::symlink_metadata(&plan.shelf).is_ok_and(|m| m.is_dir()) {
+            return Err(cast_refused_symlink(&plan.shelf.to_string_lossy()));
+        }
+        for dir in &dirs[1..] {
+            match std::fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("restore failed: {} ({e})", dir.display())),
+            }
+            if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                return Err(cast_refused_symlink(&dir.to_string_lossy()));
+            }
+        }
+        for artifact in &record.artifacts {
+            let (dir, leaf) = match artifact.rel.rsplit_once('/') {
+                Some((parent, leaf)) => (plan.shelf.join(parent), leaf),
+                None => (plan.shelf.clone(), artifact.rel.as_str()),
+            };
+            let temp = dir.join(format!(".{leaf}.wz~{}.{}", std::process::id(), next_seq()));
+            let placed = (|| {
+                duplicate_into(&self.bare_path(&artifact.key), &temp)?;
+                chmod_path(&temp, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                std::fs::rename(&temp, dir.join(leaf))
+            })();
+            if let Err(e) = placed {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("restore failed: {} ({e})", dir.join(leaf).display()));
+            }
+        }
+        let hot_state_restored = match self.restore_companion(cast_key, plan) {
+            Ok(done) => done.hot_state_restored,
+            Err(why) => {
+                trace(&format!("companion restore skipped: {why}"));
+                false
+            }
+        };
+        if !hot_state_restored {
+            let _ = std::fs::remove_file(plan.shelf.join(".whizzler-delta").join("hot-state.json"));
+        }
+        Ok((record.artifacts.len(), hot_state_restored))
+    }
+
+    /// Synchronous recording: `listing_stdout` is the output of the listing command the binary ran (300 s limit).
+    pub fn record_cast(&self, plan: &CastPlan, listing_stdout: &[u8]) -> CastRecording {
+        let started = Instant::now();
+        if plan.suppressed {
+            let why = "the configuration changed during the build".to_string();
+            trace(&cast_not_recorded(&why));
+            return CastRecording::NotRecorded(why);
+        }
+        if let Err(why) = plan.verify_clean_head_tree() {
+            trace(&cast_not_recorded(&why));
+            return CastRecording::NotRecorded(why);
+        }
+        write_head_mark(&plan.shelf, &plan.head);
+        let scene = plan.capture_scene();
+        let lookup = |name: &str| env_of(&plan.cargo_env, name);
+        let outcome = (|| {
+            let listed = list_artifacts_for(listing_stdout, &scene.shelf, scene.test_mode).map_err(CaptureStop::NotRecorded)?;
+            let gathered = self.gather_for(&scene, &listed, listing_stdout, &lookup, None)?;
+            let stored = self.store_artifacts(&scene, &listed)?;
+            self.publish_cast(&scene, gathered, stored)
+        })();
+        match outcome {
+            Ok(artifacts) => {
+                trace(&cast_recorded(artifacts, started.elapsed().as_millis()));
+                CastRecording::Recorded { artifacts }
+            }
+            Err(stop) => {
+                let why = stop.why();
+                trace(&cast_not_recorded(&why));
+                CastRecording::NotRecorded(why)
+            }
+        }
+    }
+
+    /// Unseen inputs and environment inputs (§11.8.6).
+    fn gather_for(
+        &self,
+        scene: &CaptureScene,
+        listed: &[ListedArtifact],
+        listing: &[u8],
+        lookup: &dyn Fn(&str) -> Option<OsString>,
+        done: Option<SystemTime>,
+    ) -> Result<Gathered, CaptureStop> {
+        let tracked = tracked_paths(&scene.checkout_top).ok_or_else(|| CaptureStop::NotRecorded("git ls-files failed".to_string()))?;
+        let tracked: HashSet<String> = tracked;
+        let skip_roots = frozen_prefixes(lookup);
+        let rels: Vec<String> = listed.iter().map(|l| l.rel.clone()).collect();
+        let scope = SeenScope {
+            checkout_top: &scene.checkout_top,
+            tree_top: &scene.tree_top,
+            yard: &scene.yard,
+            skip_roots: &skip_roots,
+            tracked: &tracked,
+            done,
+        };
+        let seen = gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
+            SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
+            SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
+        })?;
+        let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
+        let env = env_inputs(&names, lookup).map_err(CaptureStop::NotRecorded)?;
+        let feeds = FeedScope { checkout_top: &scene.checkout_top, yard: &scene.yard, skip_roots: &skip_roots };
+        let external = script_feeds(listing, &feeds).map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")))?;
+        Ok(Gathered { seen, env, external })
+    }
+
+    /// Hashes every artifact into a plain read-only object (§11.8.6 "Objects").
+    fn store_artifacts(&self, scene: &CaptureScene, listed: &[ListedArtifact]) -> Result<Stored, CaptureStop> {
+        let mut artifacts = Vec::with_capacity(listed.len());
+        let mut bound = false;
+        for item in listed {
+            let meta = std::fs::symlink_metadata(&item.path)
+                .map_err(|e| CaptureStop::NotRecorded(format!("{}: {e}", item.path.display())))?;
+            if !meta.is_file() {
+                return Err(CaptureStop::NotRecorded(format!("{} is not a regular file", item.path.display())));
+            }
+            let executable = if cfg!(unix) { has_exec_bit(&meta) } else { item.executable };
+            let (key, size, holds_root) = self.stage_object(&item.path, executable, &scene.needles).map_err(CaptureStop::NotRecorded)?;
+            bound |= holds_root;
+            artifacts.push(CastArtifact { rel: item.rel.clone(), key, size, executable });
+        }
+        Ok(Stored { artifacts, bound })
+    }
+
+    /// Copies (or, on macOS, clones) `src` into `dock/castcopy.*` while hashing it and
+    /// looking for the work-tree root, then publishes it as a bare object.
+    fn stage_object(&self, src: &Path, executable: bool, needles: &[Vec<u8>]) -> Result<(HexKey, u64, bool), String> {
+        let staging = self.dock_path("castcopy").map_err(|e| e.to_string())?;
+        let staged = (|| -> Result<(HexKey, u64, bool), String> {
+            let mut scan = NeedleScan::new(needles);
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            let cloned = cfg!(target_os = "macos") && !clones_switched_off() && reflink_or_fail(src, &staging).is_ok();
+            let fail = |e: std::io::Error| format!("{}: {e}", src.display());
+            if cloned {
+                let mut input = open_unfollowed(&staging).map_err(fail)?;
+                loop {
+                    let n = input.read(&mut buf).map_err(fail)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    scan.feed(&buf[..n]);
+                    size += n as u64;
+                }
+            } else {
+                let mut input = open_unfollowed(src).map_err(fail)?;
+                let mut output = mint_owner_file(&staging).map_err(fail)?;
+                loop {
+                    let n = input.read(&mut buf).map_err(fail)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    scan.feed(&buf[..n]);
+                    output.write_all(&buf[..n]).map_err(fail)?;
+                    size += n as u64;
+                }
+                output.flush().map_err(fail)?;
+            }
+            chmod_path(&staging, if executable { OBJECT_EXEC_MODE } else { OBJECT_FILE_MODE }).map_err(fail)?;
+            Ok((HexKey::from_digest(&hasher.finish()), size, scan.found))
+        })();
+        let (key, size, holds_root) = match staged {
+            Ok(done) => done,
+            Err(why) => {
+                let _ = std::fs::remove_file(&staging);
+                return Err(why);
+            }
+        };
+        if let Err(e) = self.ready_dir(&[AREA_BARE, key.shard()]) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(e.to_string());
+        }
+        self.publish_staged(&staging, &key, AREA_BARE).map_err(|e| e.to_string())?;
+        Ok((key, size, holds_root))
+    }
+
+    /// Writes the record under the bound key when an artifact holds the work-tree
+    /// root, otherwise under the portable key; skips silently when the latch is held.
+    fn publish_cast(&self, scene: &CaptureScene, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
+        let tree = tree_of(&scene.checkout_top, &scene.head).ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string()))?;
+        let primary_rels: BTreeSet<String> = stored.artifacts.iter().map(|a| a.rel.clone()).collect();
+        let record = CastRecord { tree, artifacts: stored.artifacts, seen: gathered.seen, env: gathered.env, external: gathered.external };
+        let key = if stored.bound { scene.bound } else { scene.portable };
+        self.write_cast_with_companion(&key, &record, Some((scene, &primary_rels))).map_err(|e| match e {
+            DepotError::Busy => CaptureStop::NotRecorded("another process is writing this record".to_string()),
+            other => CaptureStop::NotRecorded(other.to_string()),
+        })?;
+        Ok(record.artifacts.len())
+    }
+
+    /// Writes a cast record under `LatchKind::Cast`, and—only after acquiring the latch
+    /// and committing the cast record—writes its companion bundle so concurrent writers
+    /// never race and failed/`Busy` writes never leave orphan companions.
+    fn write_cast_with_companion(
+        &self,
+        key: &HexKey,
+        record: &CastRecord,
+        companion: Option<(&CaptureScene, &BTreeSet<String>)>,
+    ) -> Result<(), DepotError> {
+        let text = record.encode();
+        if CastRecord::decode(text.as_bytes()).as_ref() != Some(record) {
+            return Err(DepotError::BadName("the record does not round-trip".to_string()));
+        }
+        let _latch = self.try_latch(LatchKind::Cast, key.as_str())?;
+        self.ready_dir(&[AREA_CASTS, key.shard()])?;
+        let staging = self.dock_path("cast")?;
+        let dest = sharded_path(&self.base(), AREA_CASTS, key);
+        let written = (|| {
+            let mut file = mint_owner_file(&staging)?;
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            drop(file);
+            std::fs::rename(&staging, &dest)
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&staging);
+            return Err(DepotError::io("publish", &dest, e));
+        }
+        if let Some((scene, primary_rels)) = companion
+            && let Err(why) = self.record_companion(key, scene, primary_rels)
+        {
+            trace(&format!("companion capture skipped: {why}"));
+        }
+        Ok(())
+    }
+}
+
+/// What a capture needs (from a plan or a recorder job).
+pub(crate) struct CaptureScene {
+    pub portable: HexKey,
+    pub bound: HexKey,
+    pub needles: Vec<Vec<u8>>,
+    pub checkout_top: PathBuf,
+    pub tree_top: PathBuf,
+    pub yard: PathBuf,
+    pub shelf: PathBuf,
+    pub test_mode: bool,
+    pub head: String,
+}
+
+/// Why a capture stopped.
+pub(crate) enum CaptureStop {
+    NotRecorded(String),
+    /// `HEAD`, `tree` or `outputs` changed (recorder only).
+    Aborted(&'static str),
+}
+
+impl CaptureStop {
+    fn why(&self) -> String {
+        match self {
+            CaptureStop::NotRecorded(why) => why.clone(),
+            CaptureStop::Aborted(what) => format!("{what} changed"),
+        }
+    }
+}
+
+pub(crate) struct Gathered {
+    seen: Vec<SeenInput>,
+    env: Vec<(String, Option<String>)>,
+    external: Vec<SeenInput>,
+}
+
+pub(crate) struct Stored {
+    artifacts: Vec<CastArtifact>,
+    bound: bool,
+}
+
+/// One artifact Cargo listed for the profile directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedArtifact {
+    pub rel: String,
+    pub path: PathBuf,
+    pub executable: bool,
+}
+
+/// Verifies that every component in `parts` below `shelf` is a real directory
+/// (never a symlink) and that the resolved path matches `expected_real`.
+fn real_subdir(shelf: &Path, parts: &[&str], expected_real: &Path) -> Option<PathBuf> {
+    let mut cur = shelf.to_path_buf();
+    for part in parts {
+        cur.push(part);
+        if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    (std::fs::canonicalize(&cur).ok().as_deref() == Some(expected_real)).then_some(cur)
+}
+
+fn resolve_listed_artifact(
+    shelf: &Path,
+    shelf_real: &Path,
+    parent_real: &Path,
+    leaf: &str,
+    include_test_dirs: bool,
+) -> Option<(String, PathBuf)> {
+    let rel_parent = parent_real.strip_prefix(shelf_real).ok()?;
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel_parent.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    match parts.as_slice() {
+        [] => Some((leaf.to_string(), shelf.join(leaf))),
+        [dir] if *dir == EXAMPLES_DIR || (include_test_dirs && *dir == DEPS_DIR) => {
+            let local_dir = real_subdir(shelf, &[*dir], parent_real)?;
+            Some((format!("{dir}/{leaf}"), local_dir.join(leaf)))
+        }
+        [build, pkg, hash, out]
+            if include_test_dirs
+                && *build == BUILD_DIR
+                && leaf_is_safe(pkg)
+                && leaf_is_safe(hash)
+                && *out == OUT_DIR =>
+        {
+            let local_dir = real_subdir(shelf, &[build, pkg, hash, out], parent_real)?;
+            Some((format!("{BUILD_DIR}/{pkg}/{hash}/{OUT_DIR}/{leaf}"), local_dir.join(leaf)))
+        }
+        _ => None,
+    }
+}
+
+/// Reads compiler-artifact messages and keeps each regular file whose parent is the
+/// profile directory or its (real) `examples` directory, with a safe leaf. Dep-info
+/// files and directories are skipped; duplicates dropped. Empty → error.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn list_artifacts(listing: &[u8], shelf: &Path) -> Result<Vec<ListedArtifact>, String> {
+    list_artifacts_for(listing, shelf, false)
+}
+
+/// Reads compiler-artifact messages. When `include_test_dirs` is `false` (`build`/`b`),
+/// keeps only regular files in `<shelf>/` and `<shelf>/examples/`. When `true`
+/// (`test`/`t`), additionally keeps regular files in `<shelf>/deps/` and Cargo 1.102+
+/// `<shelf>/build/<pkg>/<hash>/out/` (test harness executables and `.rlib`/`.rmeta`
+/// artifacts), strictly verifying every directory component is a real directory under
+/// `shelf` and skipping `.d` dep-info files, `custom-build` targets (build-script
+/// binaries/wrappers), and non-regular entries.
+pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs: bool) -> Result<Vec<ListedArtifact>, String> {
+    let shelf_real = std::fs::canonicalize(shelf).map_err(|e| format!("{}: {e}", shelf.display()))?;
+    let mut found: BTreeMap<String, ListedArtifact> = BTreeMap::new();
+    for line in listing.split(|b| *b == b'\n') {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(line.trim_ascii()) else { continue };
+        if message.get("reason").and_then(|r| r.as_str()) != Some(ARTIFACT_REASON) {
+            continue;
+        }
+        if message
+            .get("target")
+            .and_then(|t| t.get("kind"))
+            .and_then(|k| k.as_array())
+            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some(CUSTOM_BUILD_KIND)))
+        {
+            continue;
+        }
+        let executable = message.get("executable").and_then(|e| e.as_str()).map(PathBuf::from);
+        let Some(files) = message.get("filenames").and_then(|f| f.as_array()) else { continue };
+        for file in files.iter().filter_map(|f| f.as_str()) {
+            let path = PathBuf::from(file);
+            let Some(leaf) = path.file_name().and_then(|l| l.to_str()) else { continue };
+            if !leaf_is_safe(leaf)
+                || path.extension().is_some_and(|e| e == DEP_INFO_EXT)
+                || companion::is_trim_paths_sidecar(leaf)
+            {
+                continue;
+            }
+            let Some(parent_real) = path.parent().and_then(|p| std::fs::canonicalize(p).ok()) else { continue };
+            let Some((rel, local)) = resolve_listed_artifact(shelf, &shelf_real, &parent_real, leaf, include_test_dirs) else {
+                continue;
+            };
+            if !artifact_rel_is_safe(&rel) || !std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let is_exec = executable.as_deref() == Some(path.as_path());
+            found.entry(rel.clone()).or_insert(ListedArtifact { rel, path: local, executable: is_exec });
+        }
+    }
+    if found.is_empty() {
+        return Err("Cargo listed no artifacts in the profile directory".to_string());
+    }
+    Ok(found.into_values().collect())
+}
+
+/// Finds any of several byte strings in a stream, across chunk boundaries.
+pub(super) struct NeedleScan<'a> {
+    needles: &'a [Vec<u8>],
+    tail: Vec<u8>,
+    keep: usize,
+    pub(super) found: bool,
+}
+
+impl<'a> NeedleScan<'a> {
+    pub(super) fn new(needles: &'a [Vec<u8>]) -> NeedleScan<'a> {
+        let keep = needles.iter().map(Vec::len).max().unwrap_or(1).saturating_sub(1);
+        NeedleScan { needles, tail: Vec::new(), keep, found: false }
+    }
+
+    pub(super) fn feed(&mut self, chunk: &[u8]) {
+        if self.found || self.needles.is_empty() {
+            return;
+        }
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(chunk);
+        if self.needles.iter().any(|n| memchr::memmem::find(&window, n).is_some()) {
+            self.found = true;
+            return;
+        }
+        let start = window.len().saturating_sub(self.keep);
+        self.tail = window.split_off(start);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+    };
+
+    use super::{CargoFacts, CastPlan, CastRequest};
+    use crate::layout::Depot;
+    use crate::testkit::scratch_dir;
+
+    pub(crate) struct FakeFacts {
+        pub top: PathBuf,
+        pub moves: bool,
+    }
+
+    impl CargoFacts for FakeFacts {
+        fn config_moves_yard(&self, _dir: &Path) -> bool {
+            self.moves
+        }
+        fn tree_top(&self, _dir: &Path) -> Option<PathBuf> {
+            Some(self.top.clone())
+        }
+    }
+
+    /// Runs `git` quietly with a fixed identity; panics on failure.
+    pub(crate) fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=wz", "-c", "user.email=wz@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(["-c", "init.defaultBranch=main", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    pub(crate) const MAIN_RS: &[u8] = b"fn main() {}\n";
+
+    pub(crate) struct Scene {
+        pub scratch: PathBuf,
+        pub repo: PathBuf,
+        pub depot: Depot,
+        pub env: Vec<(OsString, OsString)>,
+        pub facts: FakeFacts,
+        pub words: Vec<OsString>,
+        pub outside: PathBuf,
+    }
+
+    /// A committed one-crate repository, a claimed depot and an input outside the tree.
+    pub(crate) fn scene(tag: &str) -> Scene {
+        let scratch = scratch_dir(tag);
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), b"[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), b"version = 4\n").unwrap();
+        std::fs::write(repo.join("src/main.rs"), MAIN_RS).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let root = scratch.join("depot");
+        crate::edition::claim_root_dir(&root).unwrap();
+        let outside = scratch.join("outside/input.txt");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"v1").unwrap();
+        let env = vec![
+            (OsString::from("PATH"), std::env::var_os("PATH").unwrap_or_default()),
+            (OsString::from("HOME"), scratch.join("home").into_os_string()),
+            (OsString::from("MY_VAR"), OsString::from("1")),
+        ];
+        Scene {
+            depot: Depot::at(&root),
+            facts: FakeFacts { top: repo.clone(), moves: false },
+            words: vec![OsString::from("build")],
+            scratch,
+            repo,
+            env,
+            outside,
+        }
+    }
+
+    impl Scene {
+        pub(crate) fn request<'a>(&'a self, env: &'a [(OsString, OsString)]) -> CastRequest<'a> {
+            CastRequest {
+                cargo_words: &self.words,
+                subcommand: "build",
+                profile: "dev",
+                targets: &[],
+                quiet: true,
+                uncached: false,
+                timings_active: false,
+                compiler_banner: "rustc 1.99.0",
+                setup_print: "setup",
+                handed_env: env,
+                flag_files: &[],
+                cwd: &self.repo,
+                facts: &self.facts,
+            }
+        }
+
+        pub(crate) fn plan(&self) -> Option<CastPlan> {
+            self.depot.plan_cast(&self.request(&self.env))
+        }
+
+        /// Writes a fake build into `shelf` and returns Cargo's listing for it.
+        pub(crate) fn fake_build(&self, shelf: &Path, app: &[u8]) -> Vec<u8> {
+            let dep_info = format!(
+                "{}: {} {}\n\n{}:\n",
+                shelf.join("app").display(),
+                self.repo.join("src/main.rs").display(),
+                self.outside.display(),
+                self.repo.join("src/main.rs").display()
+            );
+            crate::testkit::sow_files(
+                shelf,
+                &[
+                    ("app", app),
+                    ("app.d", dep_info.as_bytes()),
+                    ("deps/app-1.d", b"# env-dep:MY_VAR=1\n# env-dep:CARGO_PKG_NAME=app\n"),
+                    ("build/app-1/output", b"cargo:rerun-if-env-changed=OTHER_VAR\n"),
+                    ("incremental/x.d", b"# env-dep:IGNORED_VAR\n"),
+                ],
+            );
+            crate::fsguard::chmod_path(&shelf.join("app"), 0o755).unwrap();
+            let app_path = shelf.join("app").display().to_string();
+            let dep_path = shelf.join("app.d").display().to_string();
+            let artifact = serde_json::json!({
+                "reason": "compiler-artifact", "filenames": [app_path, dep_path], "executable": app_path,
+            });
+            format!("not json\n{artifact}\n{{\"reason\":\"build-finished\",\"success\":true}}\n").into_bytes()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::time::Instant;
+
+    use super::fixture::{git, scene, MAIN_RS};
+    use super::*;
+
+    fn clear_mark(plan: &CastPlan) {
+        let _ = std::fs::remove_file(plan.shelf().join(HEAD_MARK_LEAF));
+    }
+
+    #[test]
+    fn cast_plan_record_try_end_to_end() {
+        let s = scene("cast-e2e");
+        let plan = s.plan().expect("a clean tree plans");
+        assert!(!plan.holds_record());
+        assert_eq!(plan.shelf(), s.repo.join("target/debug"));
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        match s.depot.record_cast(&plan, &listing) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 1),
+            CastRecording::NotRecorded(why) => panic!("not recorded: {why}"),
+        }
+        let found = s.depot.load_cast(&plan.portable).expect("stored under the portable key");
+        assert!(s.depot.load_cast(&plan.bound).is_none());
+        assert_eq!(found.record.env, vec![("MY_VAR".to_string(), Some("1".to_string())), ("OTHER_VAR".to_string(), None)]);
+        assert_eq!(found.record.seen.len(), 1, "main.rs is tracked, the outside input is not");
+        assert_eq!(found.record.seen[0].path, s.outside.to_str().unwrap());
+        assert_eq!(found.record.artifacts[0].rel, "app");
+        assert!(found.record.artifacts[0].executable);
+
+        // Recording wrote the head-seen marker: the same HEAD is not planned again.
+        assert!(s.plan().is_none());
+        clear_mark(&plan);
+
+        let again = s.plan().expect("plans with a record");
+        assert!(again.holds_record());
+        std::fs::remove_file(plan.shelf().join("app")).unwrap();
+        match s.depot.try_cast(&again, Instant::now(), true) {
+            CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 1),
+            CastTry::NotRestored => panic!("not restored"),
+        }
+        assert_eq!(std::fs::read(plan.shelf().join("app")).unwrap(), b"\x7fELF app body");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(plan.shelf().join("app")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        assert!(s.plan().is_none(), "a restore writes the head-seen marker");
+        clear_mark(&plan);
+
+        // A recorded environment input that differs refuses the restore.
+        let mut env = s.env.clone();
+        env.retain(|(n, _)| n != "MY_VAR");
+        env.push((OsString::from("MY_VAR"), OsString::from("2")));
+        let changed_env = s.depot.plan_cast(&s.request(&env)).expect("MY_VAR does not shape the key");
+        assert!(changed_env.holds_record());
+        assert!(matches!(s.depot.try_cast(&changed_env, Instant::now(), true), CastTry::NotRestored));
+
+        // A changed unseen input refuses the restore.
+        std::fs::write(&s.outside, b"v2").unwrap();
+        let changed_input = s.plan().expect("plans");
+        assert!(matches!(s.depot.try_cast(&changed_input, Instant::now(), true), CastTry::NotRestored));
+        std::fs::write(&s.outside, b"v1").unwrap();
+
+        // A missing object refuses the restore.
+        let object = s.depot.bare_path(&found.record.artifacts[0].key);
+        let held = s.scratch.join("held-object");
+        std::fs::rename(&object, &held).unwrap();
+        let no_object = s.plan().expect("plans");
+        assert!(matches!(s.depot.try_cast(&no_object, Instant::now(), true), CastTry::NotRestored));
+        std::fs::rename(&held, &object).unwrap();
+
+        // A symlinked profile directory is never written through.
+        #[cfg(unix)]
+        {
+            let real = s.scratch.join("elsewhere");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::rename(plan.shelf(), s.scratch.join("moved-debug")).unwrap();
+            std::os::unix::fs::symlink(&real, plan.shelf()).unwrap();
+            let linked = s.plan().expect("plans");
+            assert!(matches!(s.depot.try_cast(&linked, Instant::now(), true), CastTry::NotRestored));
+            assert!(std::fs::read_dir(&real).unwrap().next().is_none());
+            std::fs::remove_file(plan.shelf()).unwrap();
+            std::fs::rename(s.scratch.join("moved-debug"), plan.shelf()).unwrap();
+        }
+
+        // A dirty tree is not applicable and leaves no marker.
+        std::fs::write(s.repo.join("src/main.rs"), b"fn main() { }\n").unwrap();
+        assert!(s.plan().is_none());
+        assert!(!plan.shelf().join(HEAD_MARK_LEAF).exists());
+        std::fs::write(s.repo.join("src/main.rs"), MAIN_RS).unwrap();
+        std::fs::write(s.repo.join("notes.txt"), b"untracked").unwrap();
+        assert!(s.plan().is_none());
+        std::fs::remove_file(s.repo.join("notes.txt")).unwrap();
+        assert!(s.plan().is_some());
+
+        // A new commit gives a new key.
+        std::fs::write(s.repo.join("README"), b"x").unwrap();
+        git(&s.repo, &["add", "-A"]);
+        git(&s.repo, &["commit", "-q", "-m", "two"]);
+        let next = s.plan().expect("plans");
+        assert!(!next.holds_record());
+        assert_ne!(next.portable, plan.portable);
+    }
+
+    #[test]
+    fn cast_records_under_the_bound_key_when_an_artifact_holds_the_root() {
+        let s = scene("cast-bound");
+        let plan = s.plan().expect("plans");
+        let mut body = vec![0u8; STREAM_CHUNK_BYTES - 3];
+        body.extend_from_slice(s.repo.to_str().unwrap().as_bytes());
+        body.extend_from_slice(b"/src/main.rs");
+        let listing = s.fake_build(plan.shelf(), &body);
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        assert!(s.depot.load_cast(&plan.bound).is_some());
+        assert!(s.depot.load_cast(&plan.portable).is_none());
+        clear_mark(&plan);
+        assert!(s.plan().expect("plans").holds_record(), "lookup falls back to the bound key");
+    }
+
+    #[test]
+    fn cast_not_applicable_cases() {
+        let s = scene("cast-na");
+        let base = s.request(&s.env);
+        let check = |req: &CastRequest<'_>| s.depot.plan_cast(req).is_none();
+        assert!(check(&CastRequest { subcommand: "check", ..s.request(&s.env) }));
+        assert!(check(&CastRequest { uncached: true, ..s.request(&s.env) }));
+        assert!(check(&CastRequest { timings_active: true, ..s.request(&s.env) }));
+        let two = ["a".to_string(), "b".to_string()];
+        assert!(check(&CastRequest { targets: &two, ..s.request(&s.env) }));
+        for word in ["--message-format=json", "-v", "--target-dir=x", "-Zunstable", "--manifest-path", "--timings"] {
+            let words = vec![OsString::from("build"), OsString::from(word)];
+            assert!(check(&CastRequest { cargo_words: &words, ..s.request(&s.env) }), "{word}");
+        }
+        let moved = fixture::FakeFacts { top: s.repo.clone(), moves: true };
+        assert!(check(&CastRequest { facts: &moved, ..s.request(&s.env) }));
+        let mut off = s.env.clone();
+        off.push((OsString::from("WHIZZLER_REPLAY"), OsString::from("0")));
+        assert!(check(&s.request(&off)));
+        let mut timings = s.env.clone();
+        timings.push((OsString::from("WHIZZLER_TIMINGS_LOG"), OsString::from("/tmp/t.tsv")));
+        assert!(check(&s.request(&timings)));
+        let mut redirected = s.env.clone();
+        redirected.push((OsString::from("GIT_DIR"), OsString::from("/elsewhere")));
+        assert!(check(&s.request(&redirected)));
+        std::fs::remove_file(s.repo.join("Cargo.lock")).unwrap();
+        assert!(check(&base));
+        std::fs::write(s.repo.join("Cargo.lock"), b"version = 4\n").unwrap();
+        let foreign = Depot::at(s.scratch.join("repo/src"));
+        assert!(foreign.plan_cast(&base).is_none(), "a foreign root never plans");
+        let with_target = ["x86_64-unknown-linux-gnu".to_string()];
+        let plan = s.depot.plan_cast(&CastRequest { targets: &with_target, profile: "bench", ..s.request(&s.env) }).unwrap();
+        assert_eq!(plan.shelf(), s.repo.join("target/x86_64-unknown-linux-gnu/release"));
+        let mut moved_env = s.env.clone();
+        moved_env.push((OsString::from("CARGO_TARGET_DIR"), OsString::from("out/t")));
+        let plan = s.depot.plan_cast(&s.request(&moved_env)).unwrap();
+        assert_eq!(plan.yard(), s.repo.join("out/t"));
+    }
+
+    #[test]
+    fn cast_suppressed_plan_never_records_and_lister_words_add_once() {
+        let s = scene("cast-sup");
+        let mut plan = s.plan().expect("plans");
+        let listing = s.fake_build(plan.shelf(), b"app");
+        plan.suppress();
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::NotRecorded(_)));
+        assert!(s.depot.load_cast(&plan.portable).is_none());
+        let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            plan.lister_words(&words(&["build", "--release"])),
+            words(&["build", "--release", LISTING_FORMAT_WORD, "--quiet"])
+        );
+        assert_eq!(plan.lister_words(&words(&["build", "-q", "--message-format=json"])), words(&["build", "-q", "--message-format=json"]));
+        assert_eq!(
+            plan.lister_words(&words(&["build", "--", "--quiet"])),
+            words(&["build", LISTING_FORMAT_WORD, "--quiet", "--", "--quiet"])
+        );
+    }
+
+    #[test]
+    fn cast_listing_keeps_only_profile_dir_artifacts() {
+        let dir = crate::testkit::scratch_dir("cast-list");
+        let shelf = dir.join("debug");
+        std::fs::create_dir_all(shelf.join("examples")).unwrap();
+        std::fs::create_dir_all(shelf.join("deps")).unwrap();
+        for leaf in ["app", "libx.rlib", "examples/demo", "deps/app-1", ".hidden"] {
+            std::fs::write(shelf.join(leaf), b"x").unwrap();
+        }
+        std::fs::create_dir_all(shelf.join("app.dSYM")).unwrap();
+        let line = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|f| shelf.join(f).display().to_string()).collect();
+            serde_json::json!({"reason": "compiler-artifact", "filenames": files}).to_string()
+        };
+        let listing = [
+            line(&["app", "app.d", "app.dSYM"]),
+            line(&["libx.rlib", "deps/app-1"]),
+            line(&["examples/demo", ".hidden"]),
+            line(&["app"]),
+        ]
+        .join("\n");
+        let listed = list_artifacts(listing.as_bytes(), &shelf).unwrap();
+        let rels: Vec<&str> = listed.iter().map(|l| l.rel.as_str()).collect();
+        assert_eq!(rels, ["app", "examples/demo", "libx.rlib"]);
+        assert!(list_artifacts(b"{}", &shelf).is_err());
+    }
+
+    #[test]
+    fn cast_listing_skips_custom_build_targets() {
+        let dir = crate::testkit::scratch_dir("cast-list-custom-build");
+        let shelf = dir.join("debug");
+        let build_script_out = "build/app/1111aaaa/out/build_script_build";
+        let build_script_deps = "deps/build_script_build-1111aaaa";
+        let out_test = "build/app/2222bbbb/out/app-2222bbbb";
+        let out_bin = "build/app/3333cccc/out/cli-3333cccc";
+        let out_lib = "build/app/4444dddd/out/libapp-4444dddd.rlib";
+        let deps_lib = "deps/libdep-5555eeee.rlib";
+        let deps_test = "deps/unit-6666ffff";
+
+        crate::testkit::sow_files(
+            &shelf,
+            &[
+                (build_script_out, b"#!/bin/sh\nexec /abs/worktree/build_script_build.wz-inner\n"),
+                (build_script_deps, b"#!/bin/sh\nexec /abs/worktree/build_script_build.wz-inner\n"),
+                (out_test, b"\x7fELF test harness"),
+                (out_bin, b"\x7fELF bin"),
+                (out_lib, b"!<arch>\nlib"),
+                (deps_lib, b"!<arch>\ndep"),
+                (deps_test, b"\x7fELF deps test harness"),
+            ],
+        );
+
+        let p = |rel: &str| shelf.join(rel).display().to_string();
+        let msg = |kinds: &[&str], files: &[&str], exec: Option<&str>| {
+            let filenames: Vec<String> = files.iter().map(|f| p(f)).collect();
+            let executable = exec.map(p);
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "kind": kinds },
+                "filenames": filenames,
+                "executable": executable,
+            })
+            .to_string()
+        };
+
+        let listing = [
+            msg(&["custom-build"], &[build_script_out], Some(build_script_out)),
+            msg(&["custom-build"], &[build_script_deps], Some(build_script_deps)),
+            msg(&["test"], &[out_test], Some(out_test)),
+            msg(&["bin"], &[out_bin], Some(out_bin)),
+            msg(&["lib"], &[out_lib], None),
+            msg(&["lib"], &[deps_lib], None),
+            msg(&["test"], &[deps_test], Some(deps_test)),
+        ]
+        .join("\n");
+
+        let listed = list_artifacts_for(listing.as_bytes(), &shelf, true).expect("keeps non-custom-build artifacts");
+        let summary: Vec<(&str, bool)> = listed.iter().map(|a| (a.rel.as_str(), a.executable)).collect();
+        assert_eq!(
+            summary,
+            [
+                (out_test, true),
+                (out_bin, true),
+                (out_lib, false),
+                (deps_lib, false),
+                (deps_test, true),
+            ]
+        );
+
+        // A listing with only `custom-build` targets produces no castable artifacts.
+        let only_custom = msg(&["custom-build"], &[build_script_out], Some(build_script_out));
+        assert!(list_artifacts_for(only_custom.as_bytes(), &shelf, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needle_scan_matches_across_chunks() {
+        let needles = vec![b"/work/tree".to_vec()];
+        let mut scan = NeedleScan::new(&needles);
+        scan.feed(b"xxxx/wor");
+        assert!(!scan.found);
+        scan.feed(b"k/tr");
+        scan.feed(b"ee/yy");
+        assert!(scan.found);
+        let mut miss = NeedleScan::new(&needles);
+        miss.feed(b"/work/");
+        miss.feed(b"tre");
+        assert!(!miss.found);
+    }
+
+    #[test]
+    fn cast_restores_across_volatile_git_index_and_reflog_changes() {
+        let s = scene("cast-git-volatile");
+        let plan = s.plan().expect("clean tree plans");
+        let index = s.repo.join(".git/index");
+        let reflog = s.repo.join(".git/logs/HEAD");
+        std::fs::create_dir_all(reflog.parent().unwrap()).unwrap();
+        let initial_index = std::fs::read(&index).unwrap();
+        std::fs::write(&reflog, b"0000 1111 commit: init\n").unwrap();
+
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF bat-like");
+        let dep_info = format!(
+            "{}: {} {} {} {}\n",
+            plan.shelf().join("app").display(),
+            s.repo.join("src/main.rs").display(),
+            index.display(),
+            reflog.display(),
+            s.outside.display(),
+        );
+        std::fs::write(plan.shelf().join("app.d"), dep_info).unwrap();
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        assert_eq!(found.record.seen.len(), 1, "only the non-git external input is recorded");
+        assert_eq!(found.record.seen[0].path, s.outside.to_str().unwrap());
+
+        // Simulate `git describe --dirty` refreshing `.git/index` stat metadata and a branch round-trip appending reflog.
+        let main_rs = s.repo.join("src/main.rs");
+        let mtime = std::fs::metadata(&main_rs).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&main_rs).unwrap().set_modified(mtime + std::time::Duration::from_secs(2)).unwrap();
+        git(&s.repo, &["update-index", "--refresh"]);
+        let refreshed_index = std::fs::read(&index).unwrap();
+        assert_ne!(refreshed_index, initial_index, "git update-index --refresh rewrote .git/index");
+        std::fs::write(&reflog, b"0000 1111 commit: init\n1111 1111 checkout: roundtrip\n").unwrap();
+        clear_mark(&plan);
+        let replay = s.plan().expect("plans");
+        assert!(replay.holds_record());
+        std::fs::remove_file(plan.shelf().join("app")).unwrap();
+        assert!(matches!(s.depot.try_cast(&replay, Instant::now(), true), CastTry::Restored { artifacts: 1, .. }));
+    }
+
+    #[test]
+    fn cast_test_subcommand_gate_accepts_only_clean_no_run() {
+        let s = scene("cast-test-gate");
+        let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let try_plan = |sub: &str, w: &[&str]| {
+            let cargo_words = words(w);
+            s.depot.plan_cast(&CastRequest {
+                subcommand: sub,
+                profile: "test",
+                cargo_words: &cargo_words,
+                ..s.request(&s.env)
+            })
+        };
+
+        // Accepted: `test --no-run` and alias `t --no-run` (with normal test filters).
+        let plan = try_plan("test", &["test", "--no-run"]).expect("test --no-run plans");
+        assert!(plan.test_mode);
+        assert_eq!(plan.shelf(), s.repo.join("target/debug"));
+        let alias_plan = try_plan("t", &["t", "--no-run", "--workspace"]).expect("t --no-run plans");
+        assert!(alias_plan.test_mode);
+
+        // Rejected fail-closed: missing `--no-run`, `--doc`, or `--` test-runner args.
+        assert!(try_plan("test", &["test"]).is_none(), "test without --no-run must be rejected");
+        assert!(try_plan("t", &["t"]).is_none(), "t without --no-run must be rejected");
+        assert!(try_plan("test", &["test", "--no-run", "--doc"]).is_none(), "test --no-run --doc must be rejected");
+        assert!(try_plan("t", &["t", "--no-run", "--doc"]).is_none(), "t --no-run --doc must be rejected");
+        assert!(
+            try_plan("test", &["test", "--no-run", "--", "--nocapture"]).is_none(),
+            "test --no-run -- --nocapture must be rejected"
+        );
+        assert!(
+            try_plan("test", &["test", "--", "--no-run"]).is_none(),
+            "--no-run after -- must be rejected"
+        );
+    }
+
+    #[test]
+    fn cast_test_no_run_records_and_restores_deps_and_build_out_harnesses_portably() {
+        let s = scene("cast-test-e2e");
+        let test_words = vec![OsString::from("test"), OsString::from("--no-run")];
+        let plan = s
+            .depot
+            .plan_cast(&CastRequest {
+                cargo_words: &test_words,
+                subcommand: "test",
+                profile: "test",
+                ..s.request(&s.env)
+            })
+            .expect("test --no-run plans");
+        assert!(plan.test_mode);
+
+        let shelf = plan.shelf();
+        let deps_harness = "deps/app-1111aaaa";
+        let deps_rlib = "deps/libapp-2222bbbb.rlib";
+        let out_harness = "build/app/48584d8f8555a092/out/app-48584d8f8555a092";
+        let out_integ = "build/app/ae9df1e2365a62d2/out/integ-ae9df1e2365a62d2";
+        let out_rlib = "build/app/45e298ea1afd29f7/out/libapp-45e298ea1afd29f7.rlib";
+
+        let dep_info_for = |out_rel: &str| {
+            format!(
+                "{}: {}\n\n{}:\n",
+                shelf.join(out_rel).display(),
+                s.repo.join("src/main.rs").display(),
+                s.repo.join("src/main.rs").display(),
+            )
+        };
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                (deps_harness, b"\x7fELF deps harness"),
+                ("deps/app-1111aaaa.d", dep_info_for(deps_harness).as_bytes()),
+                (deps_rlib, b"!<arch>\ndeps rlib"),
+                ("deps/app-2222bbbb.d", dep_info_for(deps_rlib).as_bytes()),
+                (out_harness, b"\x7fELF build-out unit harness"),
+                ("build/app/48584d8f8555a092/out/app-48584d8f8555a092.d", dep_info_for(out_harness).as_bytes()),
+                (out_integ, b"\x7fELF build-out integ harness"),
+                ("build/app/ae9df1e2365a62d2/out/integ-ae9df1e2365a62d2.d", dep_info_for(out_integ).as_bytes()),
+                (out_rlib, b"!<arch>\nbuild-out rlib"),
+                ("build/app/45e298ea1afd29f7/out/app-45e298ea1afd29f7.d", dep_info_for(out_rlib).as_bytes()),
+            ],
+        );
+        for exe in [deps_harness, out_harness, out_integ] {
+            crate::fsguard::chmod_path(&shelf.join(exe), 0o755).unwrap();
+        }
+        // Create a .dSYM directory beside the harness to ensure directories are skipped.
+        std::fs::create_dir_all(shelf.join("build/app/48584d8f8555a092/out/app-48584d8f8555a092.dSYM")).unwrap();
+
+        let p = |rel: &str| shelf.join(rel).display().to_string();
+        let listing = [
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "filenames": [p(deps_harness), p("deps/app-1111aaaa.d")],
+                "executable": p(deps_harness),
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "filenames": [p(deps_rlib)],
+                "executable": null,
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "filenames": [p(out_harness), p("build/app/48584d8f8555a092/out/app-48584d8f8555a092.dSYM")],
+                "executable": p(out_harness),
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "filenames": [p(out_integ)],
+                "executable": p(out_integ),
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "filenames": [p(out_rlib)],
+                "executable": null,
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // `build` mode still ignores `deps/` and `build/*/*/out/` (returns empty error).
+        assert!(list_artifacts(listing.as_bytes(), shelf).is_err());
+
+        // `test` mode records all 5 artifacts under the portable key (no workspace path leak!).
+        match s.depot.record_cast(&plan, listing.as_bytes()) {
+            CastRecording::Recorded { artifacts } => assert_eq!(artifacts, 5),
+            CastRecording::NotRecorded(why) => panic!("test --no-run not recorded: {why}"),
+        }
+        let found = s.depot.load_cast(&plan.portable).expect("stored under portable key");
+        assert!(s.depot.load_cast(&plan.bound).is_none(), "must not fall back to bound key");
+        let recorded_rels: Vec<&str> = found.record.artifacts.iter().map(|a| a.rel.as_str()).collect();
+        assert_eq!(recorded_rels, [out_rlib, out_harness, out_integ, deps_harness, deps_rlib]);
+
+        // Restore into a completely fresh worktree checkout (different path, fresh target dir)
+        // to prove portable keying works across worktrees without leaking the seed path.
+        let fresh_repo = s.scratch.join("worktree-fresh");
+        let fresh_str = fresh_repo.to_str().unwrap();
+        let fresh_arg = fresh_str.strip_prefix(r"\\?\").unwrap_or(fresh_str);
+        git(&s.repo, &["worktree", "add", "--detach", fresh_arg, "HEAD"]);
+        let fresh_facts = fixture::FakeFacts { top: fresh_repo.clone(), moves: false };
+        let replay = s
+            .depot
+            .plan_cast(&CastRequest {
+                cargo_words: &test_words,
+                subcommand: "test",
+                profile: "test",
+                cwd: &fresh_repo,
+                facts: &fresh_facts,
+                ..s.request(&s.env)
+            })
+            .expect("fresh worktree plans");
+        assert_eq!(replay.portable, plan.portable, "fresh worktree computes the same portable key");
+        assert_ne!(replay.bound, plan.bound, "fresh worktree has a distinct bound key");
+        assert!(replay.holds_record(), "fresh worktree hits portable cast record");
+        assert_eq!(replay.shelf(), fresh_repo.join("target/debug"));
+        match s.depot.try_cast(&replay, Instant::now(), true) {
+            CastTry::Restored { artifacts, .. } => assert_eq!(artifacts, 5),
+            CastTry::NotRestored => panic!("fresh worktree not restored"),
+        }
+        let fresh_shelf = replay.shelf();
+        assert_eq!(std::fs::read(fresh_shelf.join(deps_harness)).unwrap(), b"\x7fELF deps harness");
+        assert_eq!(std::fs::read(fresh_shelf.join(deps_rlib)).unwrap(), b"!<arch>\ndeps rlib");
+        assert_eq!(std::fs::read(fresh_shelf.join(out_harness)).unwrap(), b"\x7fELF build-out unit harness");
+        assert_eq!(std::fs::read(fresh_shelf.join(out_integ)).unwrap(), b"\x7fELF build-out integ harness");
+        assert_eq!(std::fs::read(fresh_shelf.join(out_rlib)).unwrap(), b"!<arch>\nbuild-out rlib");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for exe in [deps_harness, out_harness, out_integ] {
+                let mode = std::fs::metadata(fresh_shelf.join(exe)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755, "{exe} must be executable");
+            }
+            for lib in [deps_rlib, out_rlib] {
+                let mode = std::fs::metadata(fresh_shelf.join(lib)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o644, "{lib} must be non-executable");
+            }
+
+            // Symlinked `build` or `deps` directory in a fresh target is refused without writing through it.
+            let poison_yard = s.scratch.join("poison-target");
+            let poison_shelf = poison_yard.join("debug");
+            let escape_dir = s.scratch.join("escape-dir");
+            std::fs::create_dir_all(&poison_shelf).unwrap();
+            std::fs::create_dir_all(&escape_dir).unwrap();
+            std::os::unix::fs::symlink(&escape_dir, poison_shelf.join("build")).unwrap();
+            std::fs::remove_dir_all(fresh_repo.join("target")).unwrap();
+            let mut poison_env = s.env.clone();
+            poison_env.push((OsString::from("CARGO_TARGET_DIR"), poison_yard.into_os_string()));
+            let poison_plan = s
+                .depot
+                .plan_cast(&CastRequest {
+                    cargo_words: &test_words,
+                    subcommand: "test",
+                    profile: "test",
+                    cwd: &fresh_repo,
+                    facts: &fresh_facts,
+                    ..s.request(&poison_env)
+                })
+                .expect("plans");
+            assert!(matches!(s.depot.try_cast(&poison_plan, Instant::now(), true), CastTry::NotRestored));
+            assert!(std::fs::read_dir(&escape_dir).unwrap().next().is_none(), "must never write through symlinked build/");
+        }
+    }
+
+    #[test]
+    fn cast_record_refuses_dirty_tree_when_cleanliness_was_deferred() {
+        let s = scene("cast-dirty-deferred");
+        // Dirty the tracked file before planning on an empty depot (`found.is_none()`):
+        // `plan_cast` defers `git status` to avoid pre-build subprocesses on cold builds.
+        std::fs::write(s.repo.join("src/main.rs"), b"fn main() { println!(\"dirty\"); }\n").unwrap();
+        let plan = s.plan().expect("cold depot defers cleanliness check");
+        assert!(!plan.holds_record());
+        let listing = s.fake_build(plan.shelf(), b"dirty-app");
+        assert!(
+            matches!(s.depot.record_cast(&plan, &listing), CastRecording::NotRecorded(_)),
+            "synchronous record_cast must refuse to publish a dirty working tree"
+        );
+        assert!(s.depot.load_cast(&plan.portable).is_none());
+        assert!(s.depot.load_cast(&plan.bound).is_none());
+        assert!(!plan.shelf().join(HEAD_MARK_LEAF).exists());
+    }
+}

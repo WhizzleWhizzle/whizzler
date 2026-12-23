@@ -1,0 +1,1076 @@
+//! Multi-OS x86-64 ABI lowering: Microsoft x64 (`Win64`) and System V AMD64
+//! (`SysV64`) (`07-wz-x86_64.md` §4).
+//!
+//! - **Win64** (`x86_64-pc-windows-msvc` / `CallingConv::Win64`):
+//!   - Positional register slots `0..=3`: integer/ptr/indirect in `rcx, rdx, r8, r9`,
+//!     FP/SIMD in `xmm0..xmm3` (each parameter consumes ONE positional slot).
+//!   - Variadic FP mirroring: anonymous floating-point arguments in slots `0..=3`
+//!     record `mirror_gpr: Some(rcx/rdx/r8/r9)` so call lowering populates BOTH
+//!     `xmm{i}` and the matching integer register.
+//!   - Mandatory 32-byte shadow home space `[rsp..rsp+32)` at every call site;
+//!     outgoing stack arguments start at `[rsp + 32]`.
+//!   - `sret` pointer occupies its positional slot (normally `rcx`) and is returned in `rax`.
+//!   - `__chkstk` stack-probing threshold: `4096` bytes (`>= 1` Windows guard page).
+//! - **SysV64** (`x86_64-unknown-linux-*`, `x86_64-apple-darwin`, `CallingConv::SysV64`):
+//!   - Independent integer (`rdi, rsi, rdx, rcx, r8, r9`) and FP/vector (`xmm0..xmm7`) pools.
+//!   - Variadic calls set `al` = count of `xmm` argument registers (`0..=8`).
+//!   - Returns in `(rax, rdx)` / `(xmm0, xmm1)` (or mixed `(rax, xmm0)`).
+//!   - 128-byte red zone eligible for leaf functions with no dynamic allocas or inline asm.
+
+use core::fmt;
+
+use wz_ir::{AbiExt, ParamKind, Signature, TypeId, VecWidth as IrVecWidth};
+use wz_regalloc::{PReg, PRegSet};
+use wz_target::{Arch, CallingConv, TargetSpec, X86_64Features};
+
+use crate::enc::regs::{Gpr, VecWidth};
+use crate::regs::{
+    SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, WIN64_ARG_GPRS, WIN64_ARG_XMM_IDXS,
+    call_clobbers_for_target, preg_gpr, preg_vec, preg_xmm,
+};
+
+/// Required stack alignment in bytes at every call boundary (`rsp % 16 == 0` before `call`).
+pub const STACK_ALIGN: u32 = 16;
+/// Mandatory Win64 shadow home space above the outgoing call return address (`32` bytes).
+pub const WIN64_SHADOW_SPACE: u32 = 32;
+/// Win64 static frame allocation threshold triggering `__chkstk` page probing (`4096` bytes).
+pub const WIN64_CHKSTK_THRESHOLD: u32 = 4096;
+/// System V AMD64 red zone size below `rsp` for eligible leaf functions (`128` bytes).
+pub const SYSV64_RED_ZONE_SIZE: u32 = 128;
+
+/// Error returned when ABI planning encounters an unsupported calling convention or type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AbiError {
+    pub message: String,
+}
+
+impl AbiError {
+    #[inline]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for AbiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AbiError {}
+
+/// Concrete x86-64 ABI family.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum AbiKind {
+    /// Microsoft x64 ABI (Windows PE/COFF).
+    Win64,
+    /// System V AMD64 ABI (Linux ELF64 & Intel macOS Mach-O).
+    SysV64,
+}
+
+impl AbiKind {
+    /// Resolves the concrete x86-64 ABI from `(target, cc)`.
+    ///
+    /// Fails closed on ARM64-only calling conventions (`Aapcs64`, `AppleAapcs64`)
+    /// or non-x86-64 targets when resolving platform-default conventions.
+    pub fn from_target_and_cc(target: &TargetSpec, cc: CallingConv) -> Result<Self, AbiError> {
+        match cc {
+            CallingConv::Win64 => Ok(Self::Win64),
+            CallingConv::SysV64 => Ok(Self::SysV64),
+            CallingConv::C
+            | CallingConv::Rust
+            | CallingConv::Fast
+            | CallingConv::Tail
+            | CallingConv::Cold
+            | CallingConv::PreserveMost
+            | CallingConv::PreserveAll
+            | CallingConv::Naked => {
+                if target.arch != Arch::X86_64 {
+                    return Err(AbiError::new(format!(
+                        "wz-x86_64: cannot resolve {cc} for non-x86-64 target {target}"
+                    )));
+                }
+                match target.default_c_call_conv() {
+                    CallingConv::Win64 => Ok(Self::Win64),
+                    CallingConv::SysV64 => Ok(Self::SysV64),
+                    other => Err(AbiError::new(format!(
+                        "wz-x86_64: unexpected default calling convention {other} for {target}"
+                    ))),
+                }
+            }
+            CallingConv::Aapcs64 | CallingConv::AppleAapcs64 => Err(AbiError::new(format!(
+                "wz-x86_64: unsupported ARM64 calling convention {cc}"
+            ))),
+        }
+    }
+
+    /// Returns the mandatory outgoing call shadow-space size in bytes (`32` on Win64, `0` on SysV64).
+    #[inline]
+    pub const fn shadow_space_bytes(self) -> u32 {
+        match self {
+            Self::Win64 => WIN64_SHADOW_SPACE,
+            Self::SysV64 => 0,
+        }
+    }
+}
+
+/// Physical location assigned to one part of a parameter or call argument.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ArgLoc {
+    /// Value passed directly in physical register `PReg`.
+    Reg(PReg),
+    /// Value passed on the stack at byte offset `off` relative to caller `rsp` at the call site.
+    ///
+    /// On Win64, stack arguments begin at offset `32` (above the 32-byte shadow home space).
+    /// On SysV64, stack arguments begin at offset `0`.
+    Stack(i32),
+    /// Value (or `sret` destination) passed indirectly via pointer in physical register `PReg`.
+    Indirect(PReg),
+    /// Indirect pointer stored on the stack at caller `[rsp + off]` (Win64 positional slot `>= 4`).
+    IndirectStack(i32),
+}
+
+/// Complete ABI assignment for one IR parameter / call argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArgSlot {
+    /// Machine locations for each part of the argument (`1` for scalars/vectors/indirect, `2` for split `i128`/pairs).
+    pub locs: Vec<ArgLoc>,
+    /// On Win64 variadic calls, floating-point arguments in positional slots `0..=3`
+    /// MUST also be copied into the corresponding integer register (`rcx`/`rdx`/`r8`/`r9`).
+    pub mirror_gpr: Option<Gpr>,
+    /// Narrow-integer extension contract (`None` / `Zext` / `Sext`).
+    pub ext: AbiExt,
+    /// Parameter passing kind (`Plain` / `SRet` / `ByVal`).
+    pub kind: ParamKind,
+    /// Argument size in bytes.
+    pub size: u32,
+    /// Argument alignment in bytes.
+    pub align: u32,
+}
+
+/// Return value location layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RetLoc {
+    /// No return value (`void`).
+    Void,
+    /// Returned directly in one or two registers (e.g. `[rax]`, `[rax, rdx]`, `[xmm0]`, `[xmm0, xmm1]`).
+    Regs(Vec<PReg>),
+    /// Returned indirectly through the hidden `sret` pointer parameter (which is also returned in `rax`).
+    Indirect {
+        /// Parameter index carrying `ParamKind::SRet`.
+        sret_param_index: usize,
+        /// Physical register delivering the `sret` pointer on entry (`rcx` on Win64, `rdi` on SysV64).
+        sret_in_reg: PReg,
+        /// Physical register returning the `sret` pointer on exit (`rax`).
+        sret_out_reg: PReg,
+    },
+}
+
+/// Complete ABI layout for a call site.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallAbiLayout {
+    pub abi: AbiKind,
+    pub calling_conv: CallingConv,
+    pub args: Vec<ArgSlot>,
+    pub ret: RetLoc,
+    /// Total outgoing stack argument area in bytes (16-byte aligned; `>= 32` on Win64).
+    pub outgoing_arg_bytes: u32,
+    /// Shadow home space included at `[rsp..rsp+shadow_space_bytes)`.
+    pub shadow_space_bytes: u32,
+    /// For SysV64 variadic calls, the number of `xmm` argument registers (`0..=8`) to load into `al`.
+    pub al_xmm_count: Option<u8>,
+    /// Physical registers clobbered across the call.
+    pub clobbers: PRegSet,
+}
+
+/// Complete ABI layout for a function definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FuncAbiLayout {
+    pub abi: AbiKind,
+    pub calling_conv: CallingConv,
+    pub params: Vec<ArgSlot>,
+    pub ret: RetLoc,
+    /// Incoming stack argument area consumed above the return address (and Win64 shadow space).
+    pub incoming_stack_bytes: u32,
+    /// Shadow home space provided by the caller (`32` on Win64, `0` on SysV64).
+    pub shadow_space_bytes: u32,
+    /// Maximum red zone available (`128` on SysV64, `0` on Win64; gated per function by [`sysv64_red_zone_eligible`]).
+    pub max_red_zone_bytes: u32,
+    /// Stack probing threshold (`Some(4096)` on Win64, `None` on SysV64).
+    pub chkstk_threshold: Option<u32>,
+}
+
+/// Machine-level ABI part classification of an IR scalar or vector type.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AbiPart {
+    Gpr,
+    Fp(u32),
+    Vec(VecWidth),
+}
+
+fn ir_vec_width(w: IrVecWidth) -> VecWidth {
+    match w {
+        IrVecWidth::V128 => VecWidth::V128,
+        IrVecWidth::V256 => VecWidth::V256,
+        IrVecWidth::V512 => VecWidth::V512,
+    }
+}
+
+fn classify_type(ty: TypeId) -> Result<(Vec<AbiPart>, u32, u32), AbiError> {
+    match ty {
+        TypeId::VOID => Ok((Vec::new(), 0, 1)),
+        TypeId::I1 | TypeId::I8 => Ok((vec![AbiPart::Gpr], 1, 1)),
+        TypeId::I16 => Ok((vec![AbiPart::Gpr], 2, 2)),
+        TypeId::I32 => Ok((vec![AbiPart::Gpr], 4, 4)),
+        TypeId::I64 | TypeId::PTR => Ok((vec![AbiPart::Gpr], 8, 8)),
+        TypeId::I128 => Ok((vec![AbiPart::Gpr, AbiPart::Gpr], 16, 16)),
+        TypeId::F16 => Ok((vec![AbiPart::Fp(2)], 2, 2)),
+        TypeId::F32 => Ok((vec![AbiPart::Fp(4)], 4, 4)),
+        TypeId::F64 => Ok((vec![AbiPart::Fp(8)], 8, 8)),
+        TypeId::F128 => Ok((vec![AbiPart::Vec(VecWidth::V128)], 16, 16)),
+        other => {
+            if let Some((w, _, _)) = other.vec_info() {
+                let vw = ir_vec_width(w);
+                let bytes = vw.bytes();
+                Ok((vec![AbiPart::Vec(vw)], bytes, bytes))
+            } else if let Some((a, b)) = other.pair_elements() {
+                let (mut pa, sa, aa) = classify_type(a)?;
+                let (pb, sb, ab) = classify_type(b)?;
+                pa.extend(pb);
+                let align = aa.max(ab);
+                let size = sa.next_multiple_of(ab) + sb;
+                Ok((pa, size, align))
+            } else {
+                Err(AbiError::new(format!("wz-x86_64: unsupported ABI type {other}")))
+            }
+        }
+    }
+}
+
+fn align_up_i32(off: i32, align: u32) -> i32 {
+    let a = align.max(1) as i32;
+    let rem = off % a;
+    if rem == 0 { off } else { off + (a - rem) }
+}
+
+type Win64ArgsPlan = (Vec<ArgSlot>, u32, Option<(usize, PReg)>);
+type SysV64ArgsPlan = (Vec<ArgSlot>, u32, u8, Option<(usize, PReg)>);
+
+/// Plans Win64 positional arguments (`rcx/rdx/r8/r9`, `xmm0..xmm3`, stack starting at `[rsp + 32]`).
+fn plan_win64_args(
+    sig: &Signature,
+    arg_tys: &[TypeId],
+    fixed: usize,
+) -> Result<Win64ArgsPlan, AbiError> {
+    let mut slot: usize = 0;
+    let mut stack_off: i32 = WIN64_SHADOW_SPACE as i32;
+    let mut args = Vec::with_capacity(arg_tys.len());
+    let mut sret_info: Option<(usize, PReg)> = None;
+
+    for (i, &ty) in arg_tys.iter().enumerate() {
+        let attr = if i < sig.params.len() {
+            sig.param_attr(i)
+        } else {
+            Default::default()
+        };
+        let is_variadic_arg = sig.variadic && i >= fixed;
+
+        // Hidden indirect return pointer (`sret`).
+        if attr.kind == ParamKind::SRet {
+            let loc = if slot < 4 {
+                let r = preg_gpr(WIN64_ARG_GPRS[slot]);
+                slot += 1;
+                sret_info = Some((i, r));
+                ArgLoc::Indirect(r)
+            } else {
+                let off = align_up_i32(stack_off, 8);
+                stack_off = off + 8;
+                ArgLoc::IndirectStack(off)
+            };
+            args.push(ArgSlot {
+                locs: vec![loc],
+                mirror_gpr: None,
+                ext: attr.ext,
+                kind: attr.kind,
+                size: 8,
+                align: 8,
+            });
+            continue;
+        }
+
+        // By-value aggregate (`byval(size, align)`): Win64 passes sizes 1/2/4/8 in a GPR slot
+        // and all other sizes indirectly via pointer to a caller-owned copy.
+        if let ParamKind::ByVal { size, align } = attr.kind {
+            let by_reg_val = matches!(size, 1 | 2 | 4 | 8);
+            let loc = if slot < 4 {
+                let r = preg_gpr(WIN64_ARG_GPRS[slot]);
+                slot += 1;
+                if by_reg_val {
+                    ArgLoc::Reg(r)
+                } else {
+                    ArgLoc::Indirect(r)
+                }
+            } else {
+                let off = align_up_i32(stack_off, 8);
+                stack_off = off + 8;
+                if by_reg_val {
+                    ArgLoc::Stack(off)
+                } else {
+                    ArgLoc::IndirectStack(off)
+                }
+            };
+            args.push(ArgSlot {
+                locs: vec![loc],
+                mirror_gpr: None,
+                ext: attr.ext,
+                kind: attr.kind,
+                size,
+                align,
+            });
+            continue;
+        }
+
+        let (parts, size, align) = classify_type(ty)?;
+        match parts.as_slice() {
+            [] => {
+                args.push(ArgSlot {
+                    locs: Vec::new(),
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size: 0,
+                    align: 1,
+                });
+            }
+            [AbiPart::Gpr] => {
+                let loc = if slot < 4 {
+                    let r = preg_gpr(WIN64_ARG_GPRS[slot]);
+                    slot += 1;
+                    ArgLoc::Reg(r)
+                } else {
+                    let off = align_up_i32(stack_off, 8);
+                    stack_off = off + 8;
+                    ArgLoc::Stack(off)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Fp(_)] => {
+                let (loc, mirror_gpr) = if slot < 4 {
+                    let r = preg_xmm(WIN64_ARG_XMM_IDXS[slot]);
+                    let mirror = if is_variadic_arg {
+                        Some(WIN64_ARG_GPRS[slot])
+                    } else {
+                        None
+                    };
+                    slot += 1;
+                    (ArgLoc::Reg(r), mirror)
+                } else {
+                    let off = align_up_i32(stack_off, 8);
+                    stack_off = off + 8;
+                    (ArgLoc::Stack(off), None)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Vec(vw)] => {
+                let (loc, mirror_gpr) = if slot < 4 {
+                    let r = preg_vec(WIN64_ARG_XMM_IDXS[slot], *vw);
+                    let mirror = if is_variadic_arg && *vw == VecWidth::V128 {
+                        Some(WIN64_ARG_GPRS[slot])
+                    } else {
+                        None
+                    };
+                    slot += 1;
+                    (ArgLoc::Reg(r), mirror)
+                } else {
+                    let slot_align = vw.bytes().max(8);
+                    let off = align_up_i32(stack_off, slot_align);
+                    stack_off = off + vw.bytes() as i32;
+                    (ArgLoc::Stack(off), None)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Gpr, AbiPart::Gpr] => {
+                // i128 or 2-GPR pair: pass in 2 consecutive positional GPR slots when available,
+                // otherwise place both 64-bit halves contiguously on the stack (never split reg/stack).
+                let locs = if slot + 2 <= 4 {
+                    let r0 = preg_gpr(WIN64_ARG_GPRS[slot]);
+                    let r1 = preg_gpr(WIN64_ARG_GPRS[slot + 1]);
+                    slot += 2;
+                    vec![ArgLoc::Reg(r0), ArgLoc::Reg(r1)]
+                } else {
+                    slot = 4;
+                    let off = align_up_i32(stack_off, 16);
+                    stack_off = off + 16;
+                    vec![ArgLoc::Stack(off), ArgLoc::Stack(off + 8)]
+                };
+                args.push(ArgSlot {
+                    locs,
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            multi => {
+                let mut locs = Vec::with_capacity(multi.len());
+                for part in multi {
+                    let loc = match *part {
+                        AbiPart::Gpr => {
+                            if slot < 4 {
+                                let r = preg_gpr(WIN64_ARG_GPRS[slot]);
+                                slot += 1;
+                                ArgLoc::Reg(r)
+                            } else {
+                                let off = align_up_i32(stack_off, 8);
+                                stack_off = off + 8;
+                                ArgLoc::Stack(off)
+                            }
+                        }
+                        AbiPart::Fp(_) => {
+                            if slot < 4 {
+                                let r = preg_xmm(WIN64_ARG_XMM_IDXS[slot]);
+                                slot += 1;
+                                ArgLoc::Reg(r)
+                            } else {
+                                let off = align_up_i32(stack_off, 8);
+                                stack_off = off + 8;
+                                ArgLoc::Stack(off)
+                            }
+                        }
+                        AbiPart::Vec(vw) => {
+                            if slot < 4 {
+                                let r = preg_vec(WIN64_ARG_XMM_IDXS[slot], vw);
+                                slot += 1;
+                                ArgLoc::Reg(r)
+                            } else {
+                                let off = align_up_i32(stack_off, vw.bytes().max(8));
+                                stack_off = off + vw.bytes() as i32;
+                                ArgLoc::Stack(off)
+                            }
+                        }
+                    };
+                    locs.push(loc);
+                }
+                args.push(ArgSlot {
+                    locs,
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+        }
+    }
+
+    let outgoing = (stack_off as u32)
+        .max(WIN64_SHADOW_SPACE)
+        .next_multiple_of(STACK_ALIGN);
+    Ok((args, outgoing, sret_info))
+}
+
+/// Plans System V AMD64 arguments (independent `rdi..r9` and `xmm0..xmm7` pools, stack starting at `0`).
+fn plan_sysv64_args(
+    sig: &Signature,
+    arg_tys: &[TypeId],
+) -> Result<SysV64ArgsPlan, AbiError> {
+    let mut ngpr: usize = 0;
+    let mut nxmm: usize = 0;
+    let mut stack_off: i32 = 0;
+    let mut args = Vec::with_capacity(arg_tys.len());
+    let mut sret_info: Option<(usize, PReg)> = None;
+
+    for (i, &ty) in arg_tys.iter().enumerate() {
+        let attr = if i < sig.params.len() {
+            sig.param_attr(i)
+        } else {
+            Default::default()
+        };
+
+        if attr.kind == ParamKind::SRet {
+            let loc = if ngpr < SYSV64_ARG_GPRS.len() {
+                let r = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
+                ngpr += 1;
+                sret_info = Some((i, r));
+                ArgLoc::Indirect(r)
+            } else {
+                let off = align_up_i32(stack_off, 8);
+                stack_off = off + 8;
+                ArgLoc::IndirectStack(off)
+            };
+            args.push(ArgSlot {
+                locs: vec![loc],
+                mirror_gpr: None,
+                ext: attr.ext,
+                kind: attr.kind,
+                size: 8,
+                align: 8,
+            });
+            continue;
+        }
+
+        if let ParamKind::ByVal { size, align } = attr.kind {
+            let off = align_up_i32(stack_off, align.max(8));
+            stack_off = off + size.next_multiple_of(8) as i32;
+            args.push(ArgSlot {
+                locs: vec![ArgLoc::Stack(off)],
+                mirror_gpr: None,
+                ext: attr.ext,
+                kind: attr.kind,
+                size,
+                align,
+            });
+            continue;
+        }
+
+        let (parts, size, align) = classify_type(ty)?;
+        match parts.as_slice() {
+            [] => {
+                args.push(ArgSlot {
+                    locs: Vec::new(),
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size: 0,
+                    align: 1,
+                });
+            }
+            [AbiPart::Gpr] => {
+                let loc = if ngpr < SYSV64_ARG_GPRS.len() {
+                    let r = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
+                    ngpr += 1;
+                    ArgLoc::Reg(r)
+                } else {
+                    let off = align_up_i32(stack_off, 8);
+                    stack_off = off + 8;
+                    ArgLoc::Stack(off)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Fp(_)] => {
+                let loc = if nxmm < SYSV64_ARG_XMM_IDXS.len() {
+                    let r = preg_xmm(SYSV64_ARG_XMM_IDXS[nxmm]);
+                    nxmm += 1;
+                    ArgLoc::Reg(r)
+                } else {
+                    let off = align_up_i32(stack_off, 8);
+                    stack_off = off + 8;
+                    ArgLoc::Stack(off)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Vec(vw)] => {
+                let loc = if nxmm < SYSV64_ARG_XMM_IDXS.len() {
+                    let r = preg_vec(SYSV64_ARG_XMM_IDXS[nxmm], *vw);
+                    nxmm += 1;
+                    ArgLoc::Reg(r)
+                } else {
+                    let off = align_up_i32(stack_off, vw.bytes().max(8));
+                    stack_off = off + vw.bytes() as i32;
+                    ArgLoc::Stack(off)
+                };
+                args.push(ArgSlot {
+                    locs: vec![loc],
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            [AbiPart::Gpr, AbiPart::Gpr] => {
+                // SysV64 passes i128 in two consecutive integer registers if >= 2 remain;
+                // otherwise the entire 16-byte value goes on the stack 16-byte aligned.
+                let locs = if ngpr + 2 <= SYSV64_ARG_GPRS.len() {
+                    let r0 = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
+                    let r1 = preg_gpr(SYSV64_ARG_GPRS[ngpr + 1]);
+                    ngpr += 2;
+                    vec![ArgLoc::Reg(r0), ArgLoc::Reg(r1)]
+                } else {
+                    let off = align_up_i32(stack_off, 16);
+                    stack_off = off + 16;
+                    vec![ArgLoc::Stack(off), ArgLoc::Stack(off + 8)]
+                };
+                args.push(ArgSlot {
+                    locs,
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+            multi => {
+                // Check whole-argument register availability before consuming pools (SysV64 rule).
+                let need_gpr = multi.iter().filter(|p| matches!(p, AbiPart::Gpr)).count();
+                let need_xmm = multi.len() - need_gpr;
+                let mut locs = Vec::with_capacity(multi.len());
+                if ngpr + need_gpr <= SYSV64_ARG_GPRS.len()
+                    && nxmm + need_xmm <= SYSV64_ARG_XMM_IDXS.len()
+                {
+                    for part in multi {
+                        match *part {
+                            AbiPart::Gpr => {
+                                locs.push(ArgLoc::Reg(preg_gpr(SYSV64_ARG_GPRS[ngpr])));
+                                ngpr += 1;
+                            }
+                            AbiPart::Fp(_) => {
+                                locs.push(ArgLoc::Reg(preg_xmm(SYSV64_ARG_XMM_IDXS[nxmm])));
+                                nxmm += 1;
+                            }
+                            AbiPart::Vec(vw) => {
+                                locs.push(ArgLoc::Reg(preg_vec(SYSV64_ARG_XMM_IDXS[nxmm], vw)));
+                                nxmm += 1;
+                            }
+                        }
+                    }
+                } else {
+                    let mut off = align_up_i32(stack_off, align.max(8));
+                    for part in multi {
+                        let step = match *part {
+                            AbiPart::Gpr | AbiPart::Fp(_) => 8,
+                            AbiPart::Vec(vw) => vw.bytes() as i32,
+                        };
+                        locs.push(ArgLoc::Stack(off));
+                        off += step;
+                    }
+                    stack_off = off;
+                }
+                args.push(ArgSlot {
+                    locs,
+                    mirror_gpr: None,
+                    ext: attr.ext,
+                    kind: attr.kind,
+                    size,
+                    align,
+                });
+            }
+        }
+    }
+
+    let outgoing = (stack_off as u32).next_multiple_of(STACK_ALIGN);
+    Ok((args, outgoing, nxmm.min(8) as u8, sret_info))
+}
+
+/// Plans return value register(s) for `sig` under `abi`.
+fn plan_ret(
+    abi: AbiKind,
+    sig: &Signature,
+    sret_info: Option<(usize, PReg)>,
+) -> Result<RetLoc, AbiError> {
+    if sig.returns.is_empty() {
+        if let Some((sret_param_index, sret_in_reg)) = sret_info {
+            return Ok(RetLoc::Indirect {
+                sret_param_index,
+                sret_in_reg,
+                sret_out_reg: preg_gpr(Gpr::Rax),
+            });
+        }
+        return Ok(RetLoc::Void);
+    }
+
+    let mut all_parts = Vec::new();
+    for &ty in &sig.returns {
+        let (parts, _, _) = classify_type(ty)?;
+        all_parts.extend(parts);
+    }
+    if all_parts.is_empty() {
+        return Ok(RetLoc::Void);
+    }
+
+    let mut ngpr = 0usize;
+    let mut nxmm = 0usize;
+    let gpr_rets = [preg_gpr(Gpr::Rax), preg_gpr(Gpr::Rdx)];
+    let mut regs = Vec::with_capacity(all_parts.len());
+
+    for part in all_parts {
+        match part {
+            AbiPart::Gpr => {
+                if ngpr >= gpr_rets.len() {
+                    return Err(AbiError::new(format!(
+                        "wz-x86_64: {abi:?} return exceeds 2 integer return registers (use sret)"
+                    )));
+                }
+                regs.push(gpr_rets[ngpr]);
+                ngpr += 1;
+            }
+            AbiPart::Fp(_) => {
+                // Both SysV64 and Win64 internal/pair returns use at most xmm0..xmm1.
+                if nxmm >= 2 {
+                    return Err(AbiError::new(format!(
+                        "wz-x86_64: {abi:?} return exceeds 2 FP return registers (use sret)"
+                    )));
+                }
+                regs.push(preg_xmm(nxmm as u8));
+                nxmm += 1;
+            }
+            AbiPart::Vec(vw) => {
+                if nxmm >= 2 {
+                    return Err(AbiError::new(format!(
+                        "wz-x86_64: {abi:?} return exceeds 2 vector return registers (use sret)"
+                    )));
+                }
+                regs.push(preg_vec(nxmm as u8, vw));
+                nxmm += 1;
+            }
+        }
+    }
+
+    Ok(RetLoc::Regs(regs))
+}
+
+/// Computes the complete call-site ABI layout for `sig` and concrete argument types `arg_tys`.
+///
+/// For variadic calls, `fixed_arg_count` marks the number of fixed parameters (defaults
+/// to `sig.params.len()`).
+pub fn plan_call_abi(
+    target: &TargetSpec,
+    sig: &Signature,
+    arg_tys: &[TypeId],
+    fixed_arg_count: Option<usize>,
+    features: X86_64Features,
+) -> Result<CallAbiLayout, AbiError> {
+    let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
+    let fixed = fixed_arg_count.unwrap_or(sig.params.len());
+    let clobbers = call_clobbers_for_target(target, sig.calling_conv, features);
+
+    match abi {
+        AbiKind::Win64 => {
+            let (args, outgoing_arg_bytes, sret_info) = plan_win64_args(sig, arg_tys, fixed)?;
+            let ret = plan_ret(abi, sig, sret_info)?;
+            Ok(CallAbiLayout {
+                abi,
+                calling_conv: sig.calling_conv,
+                args,
+                ret,
+                outgoing_arg_bytes,
+                shadow_space_bytes: WIN64_SHADOW_SPACE,
+                al_xmm_count: None,
+                clobbers,
+            })
+        }
+        AbiKind::SysV64 => {
+            let (args, outgoing_arg_bytes, nxmm, sret_info) = plan_sysv64_args(sig, arg_tys)?;
+            let ret = plan_ret(abi, sig, sret_info)?;
+            let al_xmm_count = if sig.variadic { Some(nxmm) } else { None };
+            Ok(CallAbiLayout {
+                abi,
+                calling_conv: sig.calling_conv,
+                args,
+                ret,
+                outgoing_arg_bytes,
+                shadow_space_bytes: 0,
+                al_xmm_count,
+                clobbers,
+            })
+        }
+    }
+}
+
+/// Computes the function-definition ABI layout for `sig`.
+pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayout, AbiError> {
+    let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
+    match abi {
+        AbiKind::Win64 => {
+            let (params, outgoing, sret_info) =
+                plan_win64_args(sig, &sig.params, sig.params.len())?;
+            let ret = plan_ret(abi, sig, sret_info)?;
+            Ok(FuncAbiLayout {
+                abi,
+                calling_conv: sig.calling_conv,
+                params,
+                ret,
+                incoming_stack_bytes: outgoing.saturating_sub(WIN64_SHADOW_SPACE),
+                shadow_space_bytes: WIN64_SHADOW_SPACE,
+                max_red_zone_bytes: 0,
+                chkstk_threshold: Some(WIN64_CHKSTK_THRESHOLD),
+            })
+        }
+        AbiKind::SysV64 => {
+            let (params, incoming_stack_bytes, _, sret_info) = plan_sysv64_args(sig, &sig.params)?;
+            let ret = plan_ret(abi, sig, sret_info)?;
+            Ok(FuncAbiLayout {
+                abi,
+                calling_conv: sig.calling_conv,
+                params,
+                ret,
+                incoming_stack_bytes,
+                shadow_space_bytes: 0,
+                max_red_zone_bytes: SYSV64_RED_ZONE_SIZE,
+                chkstk_threshold: None,
+            })
+        }
+    }
+}
+
+/// Returns `true` if a function is eligible to use the System V AMD64 128-byte red zone.
+///
+/// Per `07-wz-x86_64.md` §4.1: requires SysV64 ABI, zero outgoing calls, no dynamic
+/// stack allocations, no inline assembly stack clobbers, and red zone not disabled.
+#[inline]
+pub const fn sysv64_red_zone_eligible(
+    abi: AbiKind,
+    call_count: usize,
+    has_dynamic_alloca: bool,
+    has_inline_asm: bool,
+    no_red_zone: bool,
+) -> bool {
+    matches!(abi, AbiKind::SysV64)
+        && call_count == 0
+        && !has_dynamic_alloca
+        && !has_inline_asm
+        && !no_red_zone
+}
+
+/// Returns `true` if a Win64 static frame allocation requires a `__chkstk` guard-page probe.
+#[inline]
+pub const fn needs_win64_chkstk(abi: AbiKind, static_frame_bytes: u32) -> bool {
+    matches!(abi, AbiKind::Win64) && static_frame_bytes >= WIN64_CHKSTK_THRESHOLD
+}
+
+/// Translates a caller-side `[rsp + out_off]` stack argument offset into the callee-side
+/// offset from entry `rsp` (`out_off + 8`, skipping the return address) or established `rbp`
+/// (`out_off + 16`, skipping saved `rbp` + return address).
+#[inline]
+pub const fn callee_stack_arg_offset(out_off: i32, relative_to_rbp: bool) -> i32 {
+    if relative_to_rbp {
+        out_off + 16
+    } else {
+        out_off + 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wz_ir::ParamAttrs;
+
+    fn win_target() -> TargetSpec {
+        TargetSpec::parse("x86_64-pc-windows-msvc").unwrap()
+    }
+
+    fn linux_target() -> TargetSpec {
+        TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap()
+    }
+
+    #[test]
+    fn win64_positional_slot_assignment() {
+        // (i64, f64, i64) -> (rcx, xmm1, r8): each param consumes ONE positional slot!
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::F64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        let layout = plan_func_abi(&win_target(), &sig).unwrap();
+        assert_eq!(layout.abi, AbiKind::Win64);
+        assert_eq!(layout.shadow_space_bytes, 32);
+        assert_eq!(layout.chkstk_threshold, Some(4096));
+        assert_eq!(layout.params[0].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rcx))]);
+        assert_eq!(layout.params[1].locs, vec![ArgLoc::Reg(preg_xmm(1))]);
+        assert_eq!(layout.params[2].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::R8))]);
+        assert_eq!(layout.ret, RetLoc::Regs(vec![preg_gpr(Gpr::Rax)]));
+    }
+
+    #[test]
+    fn win64_variadic_fp_mirroring() {
+        let mut sig = Signature::new(vec![TypeId::PTR], vec![TypeId::I32], CallingConv::Win64);
+        sig.variadic = true;
+        let arg_tys = [TypeId::PTR, TypeId::F64, TypeId::I64, TypeId::F32];
+        let call = plan_call_abi(
+            &win_target(),
+            &sig,
+            &arg_tys,
+            Some(1),
+            X86_64Features::baseline(),
+        )
+        .unwrap();
+
+        // Slot 0: fixed ptr in rcx (no mirror).
+        assert_eq!(call.args[0].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rcx))]);
+        assert_eq!(call.args[0].mirror_gpr, None);
+        // Slot 1: variadic f64 in xmm1 AND mirrored in rdx!
+        assert_eq!(call.args[1].locs, vec![ArgLoc::Reg(preg_xmm(1))]);
+        assert_eq!(call.args[1].mirror_gpr, Some(Gpr::Rdx));
+        // Slot 2: variadic i64 in r8 (no mirror).
+        assert_eq!(call.args[2].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::R8))]);
+        assert_eq!(call.args[2].mirror_gpr, None);
+        // Slot 3: variadic f32 in xmm3 AND mirrored in r9!
+        assert_eq!(call.args[3].locs, vec![ArgLoc::Reg(preg_xmm(3))]);
+        assert_eq!(call.args[3].mirror_gpr, Some(Gpr::R9));
+        assert_eq!(call.al_xmm_count, None);
+    }
+
+    #[test]
+    fn win64_stack_args_above_32b_shadow_space() {
+        let sig = Signature::new(
+            vec![
+                TypeId::I64,
+                TypeId::I64,
+                TypeId::I64,
+                TypeId::I64,
+                TypeId::I64,
+                TypeId::F64,
+            ],
+            vec![],
+            CallingConv::C,
+        );
+        let call = plan_call_abi(
+            &win_target(),
+            &sig,
+            &sig.params,
+            None,
+            X86_64Features::baseline(),
+        )
+        .unwrap();
+
+        assert_eq!(call.args[0].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rcx))]);
+        assert_eq!(call.args[1].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rdx))]);
+        assert_eq!(call.args[2].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::R8))]);
+        assert_eq!(call.args[3].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::R9))]);
+        // Stack args begin at [rsp + 32], strictly above the 32-byte shadow home space.
+        assert_eq!(call.args[4].locs, vec![ArgLoc::Stack(32)]);
+        assert_eq!(call.args[5].locs, vec![ArgLoc::Stack(40)]);
+        assert_eq!(call.outgoing_arg_bytes, 48);
+        assert_eq!(callee_stack_arg_offset(32, false), 40);
+        assert_eq!(callee_stack_arg_offset(32, true), 48);
+        assert!(needs_win64_chkstk(AbiKind::Win64, 4096));
+        assert!(!needs_win64_chkstk(AbiKind::Win64, 4088));
+        assert!(!needs_win64_chkstk(AbiKind::SysV64, 8192));
+    }
+
+    #[test]
+    fn win64_sret_in_rcx_returned_in_rax() {
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::F64],
+            vec![],
+            CallingConv::Win64,
+        )
+        .with_param_attrs(vec![ParamAttrs::SRET, ParamAttrs::PLAIN, ParamAttrs::PLAIN]);
+
+        let layout = plan_func_abi(&win_target(), &sig).unwrap();
+        assert_eq!(
+            layout.params[0].locs,
+            vec![ArgLoc::Indirect(preg_gpr(Gpr::Rcx))]
+        );
+        assert_eq!(layout.params[1].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rdx))]);
+        assert_eq!(layout.params[2].locs, vec![ArgLoc::Reg(preg_xmm(2))]);
+        assert_eq!(
+            layout.ret,
+            RetLoc::Indirect {
+                sret_param_index: 0,
+                sret_in_reg: preg_gpr(Gpr::Rcx),
+                sret_out_reg: preg_gpr(Gpr::Rax),
+            }
+        );
+    }
+
+    #[test]
+    fn sysv64_independent_pools_variadic_and_red_zone() {
+        // (i64, f64, i64) -> (rdi, xmm0, rsi) under SysV64!
+        let mut sig = Signature::new(
+            vec![TypeId::I64, TypeId::F64, TypeId::I64],
+            vec![TypeId::I128],
+            CallingConv::SysV64,
+        );
+        sig.variadic = true;
+        let call = plan_call_abi(
+            &linux_target(),
+            &sig,
+            &sig.params,
+            Some(3),
+            X86_64Features::baseline(),
+        )
+        .unwrap();
+
+        assert_eq!(call.abi, AbiKind::SysV64);
+        assert_eq!(call.args[0].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rdi))]);
+        assert_eq!(call.args[1].locs, vec![ArgLoc::Reg(preg_xmm(0))]);
+        assert_eq!(call.args[2].locs, vec![ArgLoc::Reg(preg_gpr(Gpr::Rsi))]);
+        assert_eq!(call.al_xmm_count, Some(1));
+        assert_eq!(call.shadow_space_bytes, 0);
+        assert_eq!(
+            call.ret,
+            RetLoc::Regs(vec![preg_gpr(Gpr::Rax), preg_gpr(Gpr::Rdx)])
+        );
+
+        assert!(sysv64_red_zone_eligible(
+            AbiKind::SysV64,
+            0,
+            false,
+            false,
+            false
+        ));
+        assert!(!sysv64_red_zone_eligible(
+            AbiKind::SysV64,
+            1,
+            false,
+            false,
+            false
+        ));
+        assert!(!sysv64_red_zone_eligible(
+            AbiKind::SysV64,
+            0,
+            true,
+            false,
+            false
+        ));
+        assert!(!sysv64_red_zone_eligible(
+            AbiKind::SysV64,
+            0,
+            false,
+            true,
+            false
+        ));
+        assert!(!sysv64_red_zone_eligible(
+            AbiKind::Win64,
+            0,
+            false,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn arm64_cc_fails_closed() {
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        assert!(plan_func_abi(&linux_target(), &sig).is_err());
+    }
+}

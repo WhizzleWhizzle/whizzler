@@ -1,0 +1,244 @@
+//! The private per-build session directory (§3.5 "Outside the home directory", D5).
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::{
+    envplan::{child::ConductorEnv, names},
+    seams::RunDirLayout,
+};
+
+/// Every session directory's name starts with this.
+pub const RUN_DIR_PREFIX: &str = "wz-run-";
+/// The session log inside a session directory.
+pub const EVENTS_LEAF: &str = "events.tsv";
+/// Per-build memos.
+pub const MEMOS_LEAF: &str = "memos";
+/// Cached `xcrun` answers for the linker role (`<cc>\n<sdk>\n`).
+pub const LINKER_ANSWERS_LEAF: &str = "xcrun-answers";
+/// Paths of rlibs dropped by a fail-closed delta link (§2.5).
+pub const DELTA_DROPPED_LEAF: &str = "delta-dropped";
+
+/// A session directory `$TMPDIR/wz-run-<16 random hex>/` (0700); removed on drop.
+pub struct RunDir {
+    pub layout: RunDirLayout,
+}
+
+impl RunDir {
+    /// Creates the directory, an empty `events.tsv` (0600), `memos/`, and an owner record.
+    pub fn open(tmp: &Path) -> io::Result<RunDir> {
+        std::fs::create_dir_all(tmp)?;
+        let dir = mint_fresh_dir(tmp)?;
+        let made = RunDir { layout: RunDirLayout::under(&dir) };
+        whizzler_depot::mint_owner_file(&made.layout.events)?;
+        whizzler_depot::mint_owner_dirs(&made.layout.memos)?;
+        let mut owner = whizzler_depot::mint_owner_file(&dir.join(OWNER_LEAF))?;
+        io::Write::write_all(&mut owner, format!("{}\n", std::process::id()).as_bytes())?;
+        Ok(made)
+    }
+
+    /// Sets `__WHIZZLER_SESSION` to the events file.
+    pub fn export(&self, env: &mut ConductorEnv) {
+        env.set(names::SESSION, self.layout.events.as_os_str());
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.layout.dir);
+    }
+}
+
+/// Creates a new, owner-only directory with a random name (never reuses an existing one).
+fn mint_fresh_dir(tmp: &Path) -> io::Result<PathBuf> {
+    let builder = crate::chores::burrow::owner_dir_builder();
+    let mut collision = io::Error::other("no attempt");
+    for _ in 0..16 {
+        let dir = tmp.join(format!("{RUN_DIR_PREFIX}{}", super::mint_token_hex()));
+        match builder.create(&dir) {
+            // A name clash: draw another token.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => collision = e,
+            made => return made.map(|()| dir),
+        }
+    }
+    Err(collision)
+}
+
+/// Where session directories live: `TMPDIR` from `env`, else the system temp dir.
+pub fn session_tmp_dir(env: &ConductorEnv) -> PathBuf {
+    if !cfg!(windows)
+        && let Some(dir) = env.present_value(names::TMPDIR).map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        return dir;
+    }
+    std::env::temp_dir()
+}
+
+/// The pid of the front end that owns the directory (written by `RunDir::open`, read
+/// by the crash sweep).
+pub const OWNER_LEAF: &str = "owner";
+/// A leftover must be at least this old before the sweep considers it.
+pub const LEFTOVER_AGE_SECS: u64 = 60;
+/// The sweep looks at no more than this many directory entries…
+pub const SWEEP_SCAN_LIMIT_COUNT: usize = 4096;
+/// …and removes no more than this many leftovers per run.
+pub const SWEEP_REMOVE_LIMIT_COUNT: usize = 64;
+/// Without a liveness check (non-Unix) a leftover must be this old.
+#[cfg(not(unix))]
+const LEFTOVER_AGE_NO_PID_SECS: u64 = 24 * 3600;
+
+/// Removes `wz-run-*` directories left by crashed builds of this user (owner gone).
+pub fn sweep_crash_leftovers(tmp: &Path) {
+    let Ok(entries) = std::fs::read_dir(tmp) else { return };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.take(SWEEP_SCAN_LIMIT_COUNT).flatten() {
+        if removed >= SWEEP_REMOVE_LIMIT_COUNT {
+            break;
+        }
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.starts_with(RUN_DIR_PREFIX)) {
+            continue;
+        }
+        let path = entry.path();
+        if leftover_is_abandoned(&path, now) && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+}
+
+/// True for a real directory (not a symlink) of this user, older than the leftover age,
+/// whose recorded owner process is gone.
+fn leftover_is_abandoned(path: &Path, now: SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    let age = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).unwrap_or(Duration::ZERO);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } || age < Duration::from_secs(LEFTOVER_AGE_SECS) {
+            return false;
+        }
+        match recorded_owner(path) {
+            Some(pid) => !pid_still_runs(pid),
+            // No readable owner record: only an old enough directory is treated as abandoned.
+            None => age >= Duration::from_secs(10 * LEFTOVER_AGE_SECS),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        age >= Duration::from_secs(LEFTOVER_AGE_NO_PID_SECS)
+    }
+}
+
+#[cfg(unix)]
+fn recorded_owner(dir: &Path) -> Option<i32> {
+    let record = dir.join(OWNER_LEAF);
+    if !std::fs::symlink_metadata(&record).ok()?.file_type().is_file() {
+        return None;
+    }
+    std::fs::read_to_string(record).ok()?.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
+}
+
+/// `kill(pid, 0)`: alive unless the process does not exist (ESRCH).
+#[cfg(unix)]
+fn pid_still_runs(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks for existence and permission; it delivers nothing.
+    match unsafe { libc::kill(pid, 0) } {
+        0 => true,
+        _ => io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let base = if cfg!(unix) { PathBuf::from("/tmp/partB-sb") } else { std::env::temp_dir() };
+        crate::chores::burrow::scratch_den_in(&base, &format!("rundir-{tag}"))
+    }
+
+    #[test]
+    fn rundir_creates_private_layout_and_removes_it_on_drop() {
+        let tmp = scratch("open");
+        let run = RunDir::open(&tmp).unwrap();
+        let dir = run.layout.dir.clone();
+        assert!(dir.file_name().unwrap().to_str().unwrap().starts_with(RUN_DIR_PREFIX));
+        assert_eq!(dir.file_name().unwrap().len(), RUN_DIR_PREFIX.len() + 16);
+        assert!(run.layout.events.is_file());
+        assert_eq!(std::fs::metadata(&run.layout.events).unwrap().len(), 0);
+        assert!(run.layout.memos.is_dir());
+        assert_eq!(run.layout.linker_answers, dir.join("xcrun-answers"));
+        assert_eq!(run.layout.delta_dropped, dir.join("delta-dropped"));
+        #[cfg(unix)]
+        {
+            let modes = [&dir, &run.layout.events].map(|p| crate::chores::burrow::perm_bits(p));
+            assert_eq!(modes, [0o700, 0o600]);
+        }
+        let mut env = ConductorEnv::default();
+        run.export(&mut env);
+        assert_eq!(env.get(names::SESSION), Some(run.layout.events.as_os_str()));
+        drop(run);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rundir_tmp_dir_prefers_an_absolute_tmpdir() {
+        let env = ConductorEnv::seeded_with([(names::TMPDIR.into(), "/x/tmp".into())]);
+        if cfg!(windows) {
+            assert_eq!(session_tmp_dir(&env), std::env::temp_dir());
+        } else {
+            assert_eq!(session_tmp_dir(&env), PathBuf::from("/x/tmp"));
+        }
+        let relative = ConductorEnv::seeded_with([(names::TMPDIR.into(), "rel".into())]);
+        assert_eq!(session_tmp_dir(&relative), std::env::temp_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rundir_sweep_removes_only_dead_owner_dirs() {
+        use std::process::Command;
+        let tmp = scratch("sweep");
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * LEFTOVER_AGE_SECS);
+        let age = |dir: &Path| {
+            let f = std::fs::File::open(dir).unwrap();
+            f.set_modified(old).unwrap();
+        };
+        // A finished child gives a pid that no longer exists.
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let dead = tmp.join("wz-run-dead0000000000000");
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+        age(&dead);
+        let alive = tmp.join("wz-run-live0000000000000");
+        std::fs::create_dir(&alive).unwrap();
+        std::fs::write(alive.join(OWNER_LEAF), format!("{}\n", std::process::id())).unwrap();
+        age(&alive);
+        let young = tmp.join("wz-run-young000000000000");
+        std::fs::create_dir(&young).unwrap();
+        std::fs::write(young.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+        let other = tmp.join("not-ours");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(OWNER_LEAF), format!("{dead_pid}\n")).unwrap();
+        age(&other);
+        let target = tmp.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, tmp.join("wz-run-link000000000000")).unwrap();
+        sweep_crash_leftovers(&tmp);
+        assert!(!dead.exists(), "dead owner swept");
+        assert!(alive.exists(), "live owner kept");
+        assert!(young.exists(), "young dir kept");
+        assert!(other.exists(), "foreign name kept");
+        assert!(target.exists() && tmp.join("wz-run-link000000000000").symlink_metadata().is_ok(), "symlink not followed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

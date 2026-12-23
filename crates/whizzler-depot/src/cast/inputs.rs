@@ -1,0 +1,730 @@
+//! Directory fingerprints (D3.6, shared by casts and yields), and the cast's unseen
+//! inputs and environment inputs (§11.8.6).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use wz_runtime::conductor::sha256::Sha256;
+
+use super::codec::{artifact_rel_is_safe, SeenInput, SeenPrint};
+use crate::fsguard::{has_exec_bit, lexical_normalise, open_unfollowed, read_capped};
+use crate::hexkey::{digest_file, digest_reader, HexKey};
+
+const DIRPRINT_TAG: &str = "whizzler-dirprint/k1";
+/// Directory inputs are fingerprinted up to 20,000 entries or 1 GiB (§11.8.6).
+const SEEN_TREE_CAP: TreeCap = TreeCap { entries: 20_000, bytes: 1 << 30, files_only: false };
+const DEP_INFO_EXT: &str = "d";
+const PDB_EXT: &str = "pdb";
+const INCREMENTAL_DIR: &str = "incremental";
+const BUILD_OUTPUT_LEAF: &str = "output";
+const RUN_DIR: &str = "run";
+const RUN_STDOUT_LEAF: &str = "stdout";
+const ENV_DEP_PREFIX: &str = "# env-dep:";
+const RERUN_ENV_PREFIXES: [&str; 2] = ["cargo:rerun-if-env-changed=", "cargo::rerun-if-env-changed="];
+const UNWATCHED_ENV_PREFIXES: [&str; 2] = ["CARGO_", "__WHIZZLER_"];
+const DEP_INFO_LIMIT_BYTES: u64 = 64 << 20;
+const DOT_GIT: &str = ".git";
+
+/// Why unseen inputs could not be gathered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SeenStop {
+    /// Recording is refused (§11.8.6).
+    Refused(String),
+    /// An input changed at or after the build finished (§11.8.8 step 7).
+    Changed(String),
+}
+
+/// What an unseen-input gathering needs to know.
+pub(crate) struct SeenScope<'a> {
+    pub checkout_top: &'a Path,
+    pub tree_top: &'a Path,
+    pub yard: &'a Path,
+    /// `CARGO_HOME`'s registry and git checkouts, rustup toolchains.
+    pub skip_roots: &'a [PathBuf],
+    pub tracked: &'a HashSet<String>,
+    pub done: Option<SystemTime>,
+}
+
+/// `CARGO_HOME/registry`, `CARGO_HOME/git` and `RUSTUP_HOME/toolchains`, as given and
+/// canonicalised. `lookup` reads the Cargo environment.
+pub(crate) fn frozen_prefixes(lookup: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let home = crate::whereabouts::user_home_with(lookup);
+    let cargo_home = lookup("CARGO_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".cargo")));
+    let rustup_home = lookup("RUSTUP_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".rustup")));
+    let mut roots = Vec::new();
+    if let Some(cargo_home) = cargo_home {
+        roots.push(cargo_home.join("registry"));
+        roots.push(cargo_home.join("git"));
+    }
+    if let Some(rustup_home) = rustup_home {
+        roots.push(rustup_home.join("toolchains"));
+    }
+    let canonical: Vec<PathBuf> = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect();
+    roots.extend(canonical);
+    roots
+}
+
+/// The right-hand side paths of every rule in a Makefile-style dep-info file
+/// (`\ ` is an escaped space, `$$` a dollar sign).
+pub(crate) fn dep_info_paths(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    text.lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .filter_map(rule_rhs)
+        .for_each(|rhs| split_rhs_words(rhs, &mut found));
+    found
+}
+
+/// Appends the paths of one right-hand side: words end at a tab or at a space that no
+/// backslash escapes; each word then has its `\ `, `\#` and `$$` escapes undone.
+fn split_rhs_words(rhs: &str, found: &mut Vec<String>) {
+    let bytes = rhs.as_bytes();
+    let mut keep = |raw: &str| {
+        if !raw.is_empty() {
+            found.push(raw.replace("\\ ", " ").replace("\\#", "#").replace("$$", "$"));
+        }
+    };
+    let mut word_start = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let blank = byte == b'\t' || (byte == b' ' && at.checked_sub(1).is_none_or(|before| bytes[before] != b'\\'));
+        if blank {
+            keep(&rhs[word_start..at]);
+            word_start = at + 1;
+        }
+    }
+    keep(&rhs[word_start..]);
+}
+
+/// Text after the rule's separator: the first unescaped `:` followed by a space or
+/// the line end (a Windows drive letter's `:` is followed by a slash).
+fn rule_rhs(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut escaped = false;
+    for (i, b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b':' if bytes.get(i + 1).is_none_or(|n| *n == b' ' || *n == b'\t') => return Some(&line[i + 1..]),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The fingerprint of one input (following symlinks, like the compiler did).
+pub(crate) fn print_of(path: &Path, yard: &Path) -> Result<SeenPrint, String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SeenPrint::Gone),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if meta.is_dir() {
+        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || path.join(rel) == yard;
+        return match fingerprint_tree(path, &skip, SEEN_TREE_CAP) {
+            Ok(key) => Ok(SeenPrint::Dir(key)),
+            Err(PrintFault::OverCap) => Err(format!("{} is too large to fingerprint", path.display())),
+            Err(PrintFault::Unreadable(why)) => Err(why),
+        };
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (key, _) = digest_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(SeenPrint::File(key))
+}
+
+/// The absolute path of a recorded input (relative ones are below the work tree).
+pub(crate) fn seen_path(checkout_top: &Path, recorded: &str) -> PathBuf {
+    // `join` keeps an absolute `recorded` as it is.
+    checkout_top.join(recorded)
+}
+
+fn inside_any(path: &Path, roots: &[&Path]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+/// `.git/index` carries volatile stat-cache metadata rewritten by read-only Git probes
+/// (e.g. `git describe --dirty`), and `.git/logs/HEAD` carries reflog history. Working-tree
+/// cleanliness and commit identity are enforced separately by `tree_is_clean` / `check_index`
+/// and the `HEAD` commit id in the cast key.
+fn is_volatile_git_file(rel: &str) -> bool {
+    if cfg!(windows) {
+        rel.eq_ignore_ascii_case(".git/index") || rel.eq_ignore_ascii_case(".git/logs/HEAD")
+    } else {
+        rel == ".git/index" || rel == ".git/logs/HEAD"
+    }
+}
+
+/// Strips Windows verbatim prefixes (`\\?\UNC\server\share` -> `\\server\share`,
+/// `\\?\C:\...` -> `C:\...`) and lower-cases ASCII characters so equivalent paths
+/// compare equal even when `fs::canonicalize` fails (e.g. an absent `.git/logs/HEAD`).
+#[cfg(any(windows, test))]
+fn normalise_windows_path_key(text: &str) -> String {
+    let bare = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    };
+    bare.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn comparable_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        return PathBuf::from(normalise_windows_path_key(text));
+    }
+    path.to_path_buf()
+}
+
+/// Resolves the checkout's own volatile Git metadata paths (`index`, `logs/HEAD`),
+/// covering linked worktrees whose `git_dir` sits outside `checkout_top`, with
+/// Windows verbatim-prefix normalisation for paths where `canonicalize` fails.
+pub(crate) fn volatile_git_paths(checkout_top: &Path) -> HashSet<PathBuf> {
+    let mut out = HashSet::new();
+    let mut insert = |p: PathBuf| {
+        let key = comparable_path(&p);
+        out.insert(key);
+        out.insert(p);
+    };
+    if let Some(place) = super::gitdir::discover(checkout_top) {
+        for rel in ["index", "logs/HEAD"] {
+            let path = lexical_normalise(&place.git_dir.join(rel));
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                insert(canon);
+            }
+            insert(path);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `path` matches any entry in `volatile_git`, normalising
+/// Windows verbatim prefixes on both sides.
+pub(crate) fn matches_volatile_git(path: &Path, volatile_git: &HashSet<PathBuf>) -> bool {
+    volatile_git.contains(path) || volatile_git.contains(&comparable_path(path))
+}
+
+/// The unseen inputs of a build (§11.8.6): dep-info right-hand sides of the recorded
+/// artifacts, minus the target directory, immutable toolchain and registry trees,
+/// volatile Git metadata (`.git/index`, `.git/logs/HEAD`), and tracked files, each with
+/// its fingerprint. Sorted by path.
+pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenScope<'_>) -> Result<Vec<SeenInput>, SeenStop> {
+    let mut read_any = false;
+    let mut deps = BTreeSet::<String>::new();
+    for rel in artifact_rels {
+        if !artifact_rel_is_safe(rel) {
+            return Err(SeenStop::Refused(format!("{rel} is not a safe artifact path")));
+        }
+        let (dir, leaf) = match rel.rsplit_once('/') {
+            Some((parent, leaf)) => {
+                let mut cur = shelf.to_path_buf();
+                for part in parent.split('/') {
+                    cur.push(part);
+                    if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+                        return Err(SeenStop::Refused(format!("{} is not a real directory", cur.display())));
+                    }
+                }
+                (cur, leaf)
+            }
+            None => (shelf.to_path_buf(), rel.as_str()),
+        };
+        if Path::new(leaf).extension().is_some_and(|e| e.eq_ignore_ascii_case(PDB_EXT)) {
+            continue;
+        }
+        let stem = Path::new(leaf).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let bare_stem = stem.strip_prefix("lib").map(str::to_string);
+        let first = leaf.split('.').next().unwrap_or(leaf).to_string();
+        let bare_first = first.strip_prefix("lib").map(str::to_string);
+        let mut candidates = Vec::with_capacity(4);
+        for candidate in [Some(stem), bare_stem, Some(first), bare_first].into_iter().flatten() {
+            if !candidate.is_empty() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        for candidate in candidates {
+            let path = dir.join(format!("{candidate}.{DEP_INFO_EXT}"));
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                return Err(SeenStop::Refused(format!("{} is not a regular file", path.display())));
+            }
+            let text = open_unfollowed(&path)
+                .and_then(|mut f| read_capped(&mut f, DEP_INFO_LIMIT_BYTES))
+                .map_err(|e| SeenStop::Refused(format!("{}: {e}", path.display())))?;
+            deps.extend(dep_info_paths(&String::from_utf8_lossy(&text)));
+            read_any = true;
+            break;
+        }
+    }
+    if !read_any {
+        return Err(SeenStop::Refused("no dep-info file could be read".to_string()));
+    }
+    let yard_canonical = std::fs::canonicalize(scope.yard).unwrap_or_else(|_| scope.yard.to_path_buf());
+    let skip_roots: Vec<&Path> = scope.skip_roots.iter().map(PathBuf::as_path).collect();
+    let volatile_git = volatile_git_paths(scope.checkout_top);
+    let mut seen: BTreeMap<String, SeenPrint> = BTreeMap::new();
+    for dep in deps {
+        let given = Path::new(&dep);
+        let abs = if given.is_absolute() {
+            lexical_normalise(given)
+        } else {
+            let abs = lexical_normalise(&scope.tree_top.join(given));
+            if std::fs::symlink_metadata(&abs).is_err() {
+                return Err(SeenStop::Refused(format!("{dep} does not exist")));
+            }
+            abs
+        };
+        let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+        if inside_any(&abs, &[scope.yard, &yard_canonical]) || inside_any(&canonical, &[scope.yard, &yard_canonical]) {
+            continue;
+        }
+        if inside_any(&abs, &skip_roots) || inside_any(&canonical, &skip_roots) {
+            continue;
+        }
+        if matches_volatile_git(&abs, &volatile_git) || matches_volatile_git(&canonical, &volatile_git) {
+            continue;
+        }
+        let rel = canonical
+            .strip_prefix(scope.checkout_top)
+            .or_else(|_| abs.strip_prefix(scope.checkout_top))
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"));
+        let recorded = match rel {
+            Some(rel) if scope.tracked.contains(&rel) || is_volatile_git_file(&rel) => continue,
+            Some(rel) if rel.is_empty() => continue,
+            Some(rel) => rel,
+            None => match abs.to_str() {
+                Some(text) => text.to_string(),
+                None => return Err(SeenStop::Refused(format!("{} is not valid UTF-8", abs.display()))),
+            },
+        };
+        if let Some(done) = scope.done
+            && let Ok(meta) = std::fs::metadata(&abs)
+            && meta.modified().is_ok_and(|m| m >= done)
+        {
+            return Err(SeenStop::Changed(recorded));
+        }
+        let print = print_of(&abs, scope.yard).map_err(SeenStop::Refused)?;
+        seen.insert(recorded, print);
+    }
+    Ok(seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect())
+}
+
+/// Every environment variable a build read (§11.8.6): `# env-dep:` lines of dep-info
+/// files and `rerun-if-env-changed` lines of build-script outputs, below the profile
+/// directory except `incremental/`. `CARGO_*` and `__WHIZZLER_*` names are left out.
+pub(crate) fn gather_env_names(shelf: &Path) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    let mut stack = vec![(shelf.to_path_buf(), true)];
+    while let Some((dir, top)) = stack.pop() {
+        let listing = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if !(top && name == INCREMENTAL_DIR) {
+                    stack.push((entry.path(), false));
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let is_dep_info = path.extension().is_some_and(|e| e == DEP_INFO_EXT);
+            // `output` (classic layout) or `run/stdout` (newer build-directory layout).
+            let is_output = name == BUILD_OUTPUT_LEAF || (name == RUN_STDOUT_LEAF && dir.file_name().is_some_and(|d| d == RUN_DIR));
+            if !is_dep_info && !is_output {
+                continue;
+            }
+            let bytes = open_unfollowed(&path)
+                .and_then(|mut f| read_capped(&mut f, DEP_INFO_LIMIT_BYTES))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                let found = if is_dep_info {
+                    line.strip_prefix(ENV_DEP_PREFIX).map(|rest| rest.split('=').next().unwrap_or(rest))
+                } else {
+                    RERUN_ENV_PREFIXES.iter().find_map(|p| line.strip_prefix(p))
+                };
+                if let Some(name) = found.map(str::trim)
+                    && !name.is_empty()
+                    && !UNWATCHED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+                {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// The current value (or unset) of each name in the Cargo environment. A value that
+/// is not valid UTF-8 refuses recording.
+pub(crate) fn env_inputs(names: &BTreeSet<String>, lookup: &dyn Fn(&str) -> Option<OsString>) -> Result<Vec<(String, Option<String>)>, String> {
+    names
+        .iter()
+        .map(|name| match lookup(name) {
+            None => Ok((name.clone(), None)),
+            Some(value) => value
+                .into_string()
+                .map(|v| (name.clone(), Some(v)))
+                .map_err(|_| format!("the value of {name} is not valid UTF-8")),
+        })
+        .collect()
+}
+
+/// Limits of one directory fingerprint.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TreeCap {
+    /// Maximum number of counted entries.
+    pub entries: u64,
+    /// Maximum total bytes of hashed files.
+    pub bytes: u64,
+    /// Count only files (and symlinks) against `entries`, not directories.
+    pub files_only: bool,
+}
+
+/// Why a fingerprint could not be computed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PrintFault {
+    OverCap,
+    Unreadable(String),
+}
+
+/// SHA-256 field chain over every entry below `root`, sorted by relative path bytes:
+/// `field(rel)`, `field(kind)` (`f`, `x`, `l`, `d`), `field(sha hex | link target | "")`.
+/// Symlinks are never followed. `skip(rel, name)` prunes entries (and their subtrees).
+pub(crate) fn fingerprint_tree(
+    root: &Path,
+    skip: &dyn Fn(&str, &OsStr) -> bool,
+    cap: TreeCap,
+) -> Result<HexKey, PrintFault> {
+    let mut entries: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
+    let mut counted = 0u64;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel_dir)) = stack.pop() {
+        let listing = std::fs::read_dir(&dir).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", dir.display())))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| PrintFault::Unreadable(format!("{}: {e}", dir.display())))?;
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            let rel = if rel_dir.is_empty() { name_text.to_string() } else { format!("{rel_dir}/{name_text}") };
+            if skip(&rel, &name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+            let file_type = meta.file_type();
+            let (kind, value) = if file_type.is_symlink() {
+                let target = std::fs::read_link(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+                counted += 1;
+                ("l", target.to_string_lossy().into_owned())
+            } else if file_type.is_dir() {
+                if !cap.files_only {
+                    counted += 1;
+                }
+                stack.push((path, rel.clone()));
+                ("d", String::new())
+            } else if file_type.is_file() {
+                counted += 1;
+                bytes = bytes.saturating_add(meta.len());
+                if bytes > cap.bytes {
+                    return Err(PrintFault::OverCap);
+                }
+                let (sha, _) = digest_file(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+                (if has_exec_bit(&meta) { "x" } else { "f" }, sha.to_string())
+            } else {
+                return Err(PrintFault::Unreadable(format!("{} is not a regular file", path.display())));
+            };
+            if counted > cap.entries {
+                return Err(PrintFault::OverCap);
+            }
+            entries.push((rel_bytes(&rel_dir, &name), kind, value));
+        }
+    }
+    entries.sort();
+    let mut hasher = Sha256::new();
+    hasher.field(DIRPRINT_TAG);
+    for (rel, kind, value) in &entries {
+        hasher.field(rel);
+        hasher.field(kind);
+        hasher.field(value);
+    }
+    Ok(HexKey::from_digest(&hasher.finish()))
+}
+
+/// The relative path as raw bytes (exact on Unix, lossy elsewhere).
+fn rel_bytes(rel_dir: &str, name: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    let name_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let name_bytes = name.to_string_lossy().into_owned().into_bytes();
+    if rel_dir.is_empty() {
+        name_bytes
+    } else {
+        let mut out = rel_dir.as_bytes().to_vec();
+        out.push(b'/');
+        out.extend(name_bytes);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::scratch_dir;
+
+    const WIDE: TreeCap = TreeCap { entries: 1000, bytes: 1 << 30, files_only: false };
+
+    fn no_skip(_: &str, _: &OsStr) -> bool {
+        false
+    }
+
+    #[test]
+    fn dep_info_rhs_words_unescape_and_split() {
+        let text = "# comment: a b\n\n/o/app: src/a\\ b.rs\tsrc/c$$d.rs  \\#x \\\\ y \\q\n\
+                    C:\\w\\out.d: C:\\w\\src\\lib.rs \\\t$z $$$ é\\ f\n/o/x.rmeta:\nno separator here\n";
+        assert_eq!(
+            dep_info_paths(text),
+            ["src/a b.rs", "src/c$d.rs", "#x", "\\ y", "\\q", "C:\\w\\src\\lib.rs", "\\", "$z", "$$", "é f"]
+        );
+    }
+
+    #[test]
+    fn build_script_env_names_are_read_in_both_layouts() {
+        let shelf = scratch_dir("envnames");
+        crate::testkit::sow_files(
+            &shelf,
+            &[
+                ("build/old-1/output", b"cargo:rerun-if-env-changed=OLD_VAR\n"),
+                ("build/new/0123/run/stdout", b"cargo::rerun-if-env-changed=NEW_VAR\n"),
+                ("build/new/0123/stdout", b"cargo::rerun-if-env-changed=NOT_A_SCRIPT\n"),
+            ],
+        );
+        let names = gather_env_names(&shelf).unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), ["NEW_VAR", "OLD_VAR"]);
+        let _ = std::fs::remove_dir_all(&shelf);
+    }
+
+    #[test]
+    fn dirprint_is_stable_and_sensitive() {
+        let dir = scratch_dir("dirprint");
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f.txt"), b"one").unwrap();
+        std::fs::write(dir.join("top"), b"two").unwrap();
+        let first = fingerprint_tree(&dir, &no_skip, WIDE).unwrap();
+        assert_eq!(fingerprint_tree(&dir, &no_skip, WIDE).unwrap(), first);
+        std::fs::write(dir.join("a/b/f.txt"), b"ONE").unwrap();
+        let changed = fingerprint_tree(&dir, &no_skip, WIDE).unwrap();
+        assert_ne!(changed, first);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target/junk"), b"x").unwrap();
+        let skip_target = |_: &str, name: &OsStr| name == "target";
+        assert_eq!(fingerprint_tree(&dir, &skip_target, WIDE).unwrap(), changed);
+        assert_ne!(fingerprint_tree(&dir, &no_skip, WIDE).unwrap(), changed);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("top", dir.join("link")).unwrap();
+            assert_ne!(fingerprint_tree(&dir, &skip_target, WIDE).unwrap(), changed);
+        }
+    }
+
+    #[test]
+    fn dirprint_caps_entries_and_bytes() {
+        let dir = scratch_dir("dirprint-cap");
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("f{i}")), vec![0u8; 100]).unwrap();
+        }
+        let few = TreeCap { entries: 4, bytes: 1 << 20, files_only: true };
+        assert_eq!(fingerprint_tree(&dir, &no_skip, few), Err(PrintFault::OverCap));
+        let small = TreeCap { entries: 100, bytes: 450, files_only: true };
+        assert_eq!(fingerprint_tree(&dir, &no_skip, small), Err(PrintFault::OverCap));
+        assert!(fingerprint_tree(&dir, &no_skip, TreeCap { entries: 5, bytes: 500, files_only: true }).is_ok());
+    }
+
+    #[test]
+    fn gather_seen_skips_volatile_git_index_and_reflog_but_keeps_head_and_refs() {
+        let repo = scratch_dir("seen-git-volatile");
+        let yard = repo.join("target");
+        let shelf = yard.join("debug");
+        crate::testkit::sow_files(
+            &repo,
+            &[
+                (".git/HEAD", b"ref: refs/heads/main\n"),
+                (".git/index", b"stat-cache-v1"),
+                (".git/logs/HEAD", b"0000 1111 commit: init\n"),
+                (".git/refs/tags/v1", b"1111111111111111111111111111111111111111\n"),
+                ("src/main.rs", b"fn main() {}\n"),
+                ("untracked.in", b"hello"),
+            ],
+        );
+        let dep_info = format!(
+            "{}: {} {} {} {} {} {}\n",
+            shelf.join("app").display(),
+            repo.join(".git/index").display(),
+            repo.join(".git/logs/HEAD").display(),
+            repo.join(".git/HEAD").display(),
+            repo.join(".git/refs/tags/v1").display(),
+            repo.join("src/main.rs").display(),
+            repo.join("untracked.in").display(),
+        );
+        crate::testkit::sow_files(&shelf, &[("app", b"bin"), ("app.d", dep_info.as_bytes())]);
+        let tracked: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
+        // Set `done` in the past so any non-skipped entry with a current mtime would trigger `Changed`.
+        let done = SystemTime::UNIX_EPOCH;
+        let scope = SeenScope {
+            checkout_top: &repo,
+            tree_top: &repo,
+            yard: &yard,
+            skip_roots: &[],
+            tracked: &tracked,
+            done: Some(done),
+        };
+        assert!(matches!(gather_seen(&shelf, &["app".to_string()], &scope), Err(SeenStop::Changed(_))));
+
+        // With `done: None`, `.git/index` and `.git/logs/HEAD` are excluded while HEAD, tags, and untracked stay.
+        let scope = SeenScope { done: None, ..scope };
+        let seen = gather_seen(&shelf, &["app".to_string()], &scope).expect("seen");
+        let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, [".git/HEAD", ".git/refs/tags/v1", "untracked.in"]);
+
+        // Even when `done` is in the past and only volatile Git files appear, recording does not abort.
+        let only_volatile = format!(
+            "{}: {} {} {}\n",
+            shelf.join("app").display(),
+            repo.join(".git/index").display(),
+            repo.join(".git/logs/HEAD").display(),
+            repo.join("src/main.rs").display(),
+        );
+        std::fs::write(shelf.join("app.d"), only_volatile).unwrap();
+        let scope = SeenScope { done: Some(done), ..scope };
+        let seen = gather_seen(&shelf, &["app".to_string()], &scope).expect("volatile git files ignored");
+        assert!(seen.is_empty());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn gather_seen_reads_dep_info_in_deps_and_build_out_dirs() {
+        let repo = scratch_dir("seen-test-dirs");
+        let yard = repo.join("target");
+        let shelf = yard.join("debug");
+        crate::testkit::sow_files(
+            &repo,
+            &[
+                ("src/lib.rs", b"pub fn f() {}\n"),
+                ("untracked_deps.txt", b"d1"),
+                ("untracked_out.txt", b"o1"),
+            ],
+        );
+        let deps_dep = format!(
+            "{}: {} {}\n",
+            shelf.join("deps/libapp-1a.rlib").display(),
+            repo.join("src/lib.rs").display(),
+            repo.join("untracked_deps.txt").display(),
+        );
+        let out_dep = format!(
+            "{}: {} {}\n",
+            shelf.join("build/app/2b/out/app-2b").display(),
+            repo.join("src/lib.rs").display(),
+            repo.join("untracked_out.txt").display(),
+        );
+        crate::testkit::sow_files(
+            &shelf,
+            &[
+                ("deps/libapp-1a.rlib", b"rlib"),
+                ("deps/app-1a.d", deps_dep.as_bytes()),
+                ("build/app/2b/out/app-2b", b"harness"),
+                ("build/app/2b/out/app-2b.d", out_dep.as_bytes()),
+            ],
+        );
+        let tracked: HashSet<String> = ["src/lib.rs".to_string()].into_iter().collect();
+        let scope = SeenScope {
+            checkout_top: &repo,
+            tree_top: &repo,
+            yard: &yard,
+            skip_roots: &[],
+            tracked: &tracked,
+            done: None,
+        };
+        let seen = gather_seen(
+            &shelf,
+            &["deps/libapp-1a.rlib".to_string(), "build/app/2b/out/app-2b".to_string()],
+            &scope,
+        )
+        .expect("seen from deps/ and build/*/*/out/");
+        let paths: Vec<&str> = seen.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["untracked_deps.txt", "untracked_out.txt"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_normalisation_matches_missing_reflog() {
+        assert_eq!(
+            normalise_windows_path_key(r"\\?\D:\Repo\.git\logs\HEAD"),
+            normalise_windows_path_key(r"d:/repo/.git/logs/head")
+        );
+        assert_eq!(
+            normalise_windows_path_key(r"\\?\UNC\server\share\repo\.git\index"),
+            normalise_windows_path_key(r"\\SERVER\SHARE\repo\.git\index")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gather_seen_skips_missing_reflog_across_windows_verbatim_prefix() {
+        let repo = scratch_dir("seen-git-verbatim");
+        let yard = repo.join("target");
+        let shelf = yard.join("debug");
+        crate::testkit::sow_files(
+            &repo,
+            &[
+                (".git/HEAD", b"ref: refs/heads/main\n"),
+                (".git/index", b"stat-cache"),
+                ("src/main.rs", b"fn main() {}\n"),
+            ],
+        );
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        let bare_repo = PathBuf::from(
+            canon_repo
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(canon_repo.to_str().unwrap()),
+        );
+        let absent_reflog_bare = bare_repo.join(r".git\logs\HEAD");
+        assert!(!absent_reflog_bare.exists());
+        let dep_info = format!(
+            "{}: {} {} {}\n",
+            shelf.join("app").display(),
+            bare_repo.join(r"src\main.rs").display(),
+            bare_repo.join(r".git\index").display(),
+            absent_reflog_bare.display(),
+        );
+        crate::testkit::sow_files(&shelf, &[("app", b"bin"), ("app.d", dep_info.as_bytes())]);
+        let tracked: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
+        let scope = SeenScope {
+            checkout_top: &canon_repo,
+            tree_top: &canon_repo,
+            yard: &yard,
+            skip_roots: &[],
+            tracked: &tracked,
+            done: None,
+        };
+        let seen = gather_seen(&shelf, &["app".to_string()], &scope).expect("absent reflog skipped");
+        assert!(seen.is_empty(), "expected absent reflog to be skipped, got {seen:?}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+}

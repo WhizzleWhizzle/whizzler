@@ -1,0 +1,39 @@
+00000 d37ff820 lsl x0, x1, #1
+00004 d3410020 lsl x0, x1, #63
+00008 53010020 lsl w0, w1, #31
+0000c d341fc20 lsr x0, x1, #1
+00010 d37ffc20 lsr x0, x1, #63
+00014 53007c20 lsr w0, w1, #0
+00018 9347fc20 asr x0, x1, #7
+0001c 131f7c20 asr w0, w1, #31
+00020 93c11420 ror x0, x1, #0x5
+00024 13817c20 ror w0, w1, #0x1f
+00028 93c2fc20 extr x0, x1, x2, #0x3f
+0002c 13820020 extr w0, w1, w2, #0x0
+00030 d3442c20 ubfx x0, x1, #4, #8
+00034 d360fc20 lsr x0, x1, #32
+00038 13031c20 sbfx w0, w1, #3, #5
+0003c d37d2420 ubfiz x0, x1, #3, #10
+00040 937e7c20 sbfiz x0, x1, #2, #32
+00044 b3783c20 bfi x0, x1, #8, #16
+00048 33010020 bfi w0, w1, #31, #1
+0004c b3401c20 bfxil x0, x1, #0, #8
+00050 93401c20 sxtb x0, w1
+00054 93403c20 sxth x0, w1
+00058 93407c20 sxtw x0, w1
+0005c 13001c20 sxtb w0, w1
+00060 53001c20 uxtb w0, w1
+00064 53003c20 uxth w0, w1
+00068 d340fc20 lsr x0, x1, #0
+0006c 937ff8c5 sbfiz x5, x6, #1, #63
+00070 b37f0020 bfi x0, x1, #1, #1
+00074 dac01020 clz x0, x1
+00078 5ac01020 clz w0, w1
+0007c dac01420 cls x0, x1
+00080 dac00020 rbit x0, x1
+00084 5ac00020 rbit w0, w1
+00088 dac00c20 rev x0, x1
+0008c 5ac00820 rev w0, w1
+00090 dac00420 rev16 x0, x1
+00094 5ac00420 rev16 w0, w1
+00098 dac00820 rev32 x0, x1

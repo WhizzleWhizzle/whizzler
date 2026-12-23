@@ -1,0 +1,1111 @@
+//! The depot route (§2.4 step 6, §3.9.1): the level-1 key, lookup with level-2 checks,
+//! restore, and storing a fresh compile. Every failure here means "compile normally".
+
+use std::collections::HashMap;
+use std::fs::Metadata;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use wz_runtime::conductor::env_registry::{class_of, EnvClass};
+use whizzler_depot::{digest_file, Depot, Duplication, FoundUnit, HexKey, UnitOutput, UnitRecord, WriteOutcome};
+
+use crate::envplan::names;
+use crate::keys::flagfiles::{files_in_value, option_value, takes_value};
+use crate::keys::{unit_ident, variant_key, write_keylog, Keyer, UNIT_TAG};
+use crate::rustcwrap::depinfo::{escape_env_value, read_depinfo, TEMPLATE_MARK};
+use crate::rustcwrap::wzid::artifact_identity;
+use crate::rustcwrap::UnitJob;
+use crate::seams::RunDirLayout;
+use crate::toolfacts::cargo_layout::canonical_clean;
+
+/// Minimum file size (bytes) eligible for cross-invocation session memoization.
+/// Smaller files are cheap enough to hash directly without extra memo file I/O.
+const SESSION_DIGEST_MEMO_MIN_BYTES: u64 = 16 * 1024;
+
+/// Stat stamp `(dev, ino, len, mtime_ns, ctime_ns)` for memoizing file SHA-256 digests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DigestStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mod_ns: i128,
+    chg_ns: i128,
+}
+
+impl DigestStamp {
+    fn of(meta: &Metadata) -> DigestStamp {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            DigestStamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mod_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                chg_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fn since_epoch_ns(when: std::io::Result<SystemTime>) -> i128 {
+                match when.map(|t| t.duration_since(SystemTime::UNIX_EPOCH)) {
+                    Ok(Ok(span)) => span.as_nanos() as i128,
+                    _ => 0,
+                }
+            }
+            DigestStamp {
+                dev: 0,
+                ino: 0,
+                len: meta.len(),
+                mod_ns: since_epoch_ns(meta.modified()),
+                chg_ns: since_epoch_ns(meta.created()),
+            }
+        }
+    }
+}
+
+fn process_digest_memo() -> &'static Mutex<HashMap<DigestStamp, HexKey>> {
+    static MEMO: OnceLock<Mutex<HashMap<DigestStamp, HexKey>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_digest_memo_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let layout = RunDirLayout::read_from_env()?;
+        let dir = layout.memos.join("sha256");
+        whizzler_depot::mint_owner_dirs(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn read_session_memo(memo_dir: &Path, stamp: DigestStamp) -> Option<HexKey> {
+    #[cfg(not(unix))]
+    {
+        let _ = (memo_dir, stamp);
+        None
+    }
+    #[cfg(unix)]
+    {
+        let path = memo_dir.join(format!("{:x}-{:x}.sha", stamp.dev, stamp.ino));
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut parts = text.split_ascii_whitespace();
+        let len: u64 = parts.next()?.parse().ok()?;
+        let mod_ns: i128 = parts.next()?.parse().ok()?;
+        let chg_ns: i128 = parts.next()?.parse().ok()?;
+        let hex = parts.next()?;
+        if parts.next().is_some() || len != stamp.len || mod_ns != stamp.mod_ns || chg_ns != stamp.chg_ns {
+            return None;
+        }
+        HexKey::parse(hex)
+    }
+}
+
+fn write_session_memo(memo_dir: &Path, stamp: DigestStamp, sha: &HexKey) {
+    #[cfg(not(unix))]
+    {
+        let _ = (memo_dir, stamp, sha);
+    }
+    #[cfg(unix)]
+    {
+        let path = memo_dir.join(format!("{:x}-{:x}.sha", stamp.dev, stamp.ino));
+        let body = format!("{} {} {} {}\n", stamp.len, stamp.mod_ns, stamp.chg_ns, sha.as_str());
+        let _ = whizzler_depot::swap_in_owner_note(&path, body.as_bytes());
+    }
+}
+
+/// Computes `path`'s SHA-256 digest with a two-level `(dev, ino, len, mtime_ns, ctime_ns)`
+/// memo: process-local in-memory cache + per-build session memo in `RunDir::memos/sha256/`
+/// for files `>= 16 KiB` (avoiding repeated re-reads of shared `.a` archives and `OUT_DIR`
+/// inputs across crate units during cold builds).
+pub fn digest_file_memoized(path: &Path) -> std::io::Result<(HexKey, u64)> {
+    digest_file_memoized_in(path, session_digest_memo_dir(), SESSION_DIGEST_MEMO_MIN_BYTES)
+}
+
+fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes: u64) -> std::io::Result<(HexKey, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    // Only memoize regular files; symlinks and special files fall straight through to
+    // `whizzler_depot::digest_file` so its `O_NOFOLLOW` policy is never bypassed.
+    if !meta.file_type().is_file() {
+        return digest_file(path);
+    }
+    let stamp = DigestStamp::of(&meta);
+    if stamp.ino != 0
+        && let Some(hit) = process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).get(&stamp).copied()
+    {
+        return Ok((hit, stamp.len));
+    }
+    if stamp.ino != 0
+        && stamp.len >= min_disk_bytes
+        && let Some(dir) = memo_dir
+        && let Some(hit) = read_session_memo(dir, stamp)
+    {
+        process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).insert(stamp, hit);
+        return Ok((hit, stamp.len));
+    }
+    let (sha, len) = digest_file(path)?;
+    if stamp.ino != 0
+        && len == stamp.len
+        && let Ok(after_meta) = std::fs::symlink_metadata(path)
+        && after_meta.file_type().is_file()
+        && DigestStamp::of(&after_meta) == stamp
+    {
+        process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).insert(stamp, sha);
+        if stamp.len >= min_disk_bytes
+            && let Some(dir) = memo_dir
+        {
+            write_session_memo(dir, stamp, &sha);
+        }
+    }
+    Ok((sha, len))
+}
+
+/// Candidates checked per lookup before giving up.
+const SCAN_LIMIT_COUNT: usize = 32;
+/// Entries a tree hash may visit before the unit counts as uncacheable.
+const TREE_ENTRY_LIMIT_COUNT: usize = 20_000;
+/// Outputs written slightly before the recorded start still belong to the compile.
+const OUTPUT_CLOCK_SLACK: Duration = Duration::from_secs(2);
+
+/// Exact names of tracked variables (§3.9.1), kept in byte order for `binary_search`.
+const TRACKED_NAMES: [&str; 16] = [
+    "CARGO_BIN_NAME",
+    "CARGO_CRATE_NAME",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_LINKS",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_PRIMARY_PACKAGE",
+    "DEVELOPER_DIR",
+    "LD_RUN_PATH",
+    "LIB",
+    "LIBRARY_PATH",
+    "OUT_DIR",
+    "RUSTC_BOOTSTRAP",
+    "SDKROOT",
+    "SOURCE_DATE_EPOCH",
+    "TOOLCHAINS",
+    "ZERO_AR_DATE",
+];
+/// Prefixes of tracked variables.
+const HANDED_ENV_STEMS: [&str; 4] = ["CARGO_BIN_EXE_", "CARGO_CFG_", "CARGO_FEATURE_", "CARGO_PKG_"];
+
+fn tracked_name(name: &str) -> bool {
+    let deployment_target = name.ends_with(names::DEPLOYMENT_TARGET_SUFFIX) && !name.starts_with("__");
+    deployment_target
+        || TRACKED_NAMES.binary_search(&name).is_ok()
+        || HANDED_ENV_STEMS.iter().any(|stem| name.starts_with(stem))
+}
+
+/// A unit's level-1 key.
+#[derive(Clone, Debug)]
+pub struct UnitKey {
+    pub primary: HexKey,
+    /// Every dependency was identified by a unit ID.
+    pub complete: bool,
+}
+
+fn text_of(path: &Path) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| format!("{} is not UTF-8", path.display()))
+}
+
+/// SHA over a directory tree (names, kinds, symlink targets and file contents).
+pub fn tree_digest(dir: &Path) -> Result<String, String> {
+    let mut keyer = Keyer::new("whizzler-tree/k1", false);
+    let mut stack = vec![PathBuf::new()];
+    let mut visited = 0usize;
+    while let Some(rel) = stack.pop() {
+        let here = dir.join(&rel);
+        let mut entries: Vec<_> = match std::fs::read_dir(&here) {
+            Ok(rd) => rd.filter_map(Result::ok).map(|e| e.file_name()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rel.as_os_str().is_empty() => {
+                keyer.field("missing", b"");
+                return Ok(keyer.finish().0.as_str().to_string());
+            }
+            Err(e) => return Err(format!("cannot list {}: {e}", here.display())),
+        };
+        entries.sort();
+        for name in entries {
+            visited += 1;
+            if visited > TREE_ENTRY_LIMIT_COUNT {
+                return Err(format!("{} holds too many files", dir.display()));
+            }
+            let rel_child = rel.join(&name);
+            let path = dir.join(&rel_child);
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+            keyer.field("name", rel_child.as_os_str().as_encoded_bytes());
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap_or_default();
+                keyer.field("link", target.as_os_str().as_encoded_bytes());
+            } else if meta.is_dir() {
+                keyer.field("dir", b"");
+                stack.push(rel_child);
+            } else {
+                let (sha, _) = digest_file_memoized(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                keyer.field("file", sha.as_str());
+            }
+        }
+    }
+    Ok(keyer.finish().0.as_str().to_string())
+}
+
+/// A native search path outside the target dir: accepted only when it holds regular `ar` archives.
+fn archive_dir_digest(dir: &Path) -> Result<String, String> {
+    let mut keyer = Keyer::new("whizzler-archives/k1", false);
+    let mut entries: Vec<_> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(Result::ok).collect(),
+        Err(_) => {
+            keyer.field("missing", b"");
+            return Ok(keyer.finish().0.as_str().to_string());
+        }
+    };
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let mut magic = [0u8; 8];
+        let is_archive = meta.is_file()
+            && std::fs::File::open(&path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic)).is_ok()
+            && &magic == b"!<arch>\n";
+        if !is_archive {
+            return Err(format!("native search path {} holds {}, which is not a static archive", dir.display(), path.display()));
+        }
+        let (sha, _) = digest_file_memoized(&path).map_err(|e| e.to_string())?;
+        keyer.field("name", entry.file_name().as_encoded_bytes());
+        keyer.field("sha", sha.as_str());
+    }
+    Ok(keyer.finish().0.as_str().to_string())
+}
+
+
+fn clippy_config(job: &UnitJob<'_>) -> Option<PathBuf> {
+    let mut dir = job.base_env.present_value(names::CLIPPY_CONF_DIR).or_else(|| job.base_env.present_value(names::CARGO_MANIFEST_DIR)).map(PathBuf::from)?;
+    let top = job.handoff.tree_top.as_deref().map(canonical_clean);
+    loop {
+        for leaf in ["clippy.toml", ".clippy.toml"] {
+            if dir.join(leaf).is_file() {
+                return Some(dir.join(leaf));
+            }
+        }
+        if top.as_deref().is_some_and(|t| dir == t || canonical_clean(&dir) == t) || !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Builds the level-1 key, or says why the unit is uncacheable.
+pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
+    let line = job.line;
+    let t = &job.relocation.templates;
+    if line.out_file.is_some() {
+        return Err("an explicit -o output".into());
+    }
+    if line.out_dir.is_none() || line.crate_name.is_none() {
+        return Err("no --out-dir or --crate-name".into());
+    }
+    if line.depinfo_path().is_none() {
+        return Err("no dep-info is emitted".into());
+    }
+    if job.dress.redirected {
+        return Err("the linker is redirected".into());
+    }
+    let mut keyer = Keyer::new(UNIT_TAG, job.handoff.keylog.is_some());
+    keyer.field("rustc", &job.rustc_id);
+    keyer.field("engine", &job.engine);
+    if line.links_artifact() {
+        let explicit = line.user_linker() || job.dress.keyed_flags.iter().any(|f| f.starts_with("-Clinker="));
+        keyer.field("explicit-linker", if explicit { "1" } else { "0" });
+    }
+    keyer.field("cwd", t.apply(text_of(&job.cwd)?));
+
+    let words = &line.words;
+    let mut prev_was_option = false;
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        i += 1;
+        if word.starts_with("-Zthreads") {
+            prev_was_option = false;
+            continue;
+        }
+        if word == "-Z" && words.get(i).is_some_and(|n| n.starts_with("threads")) {
+            i += 1;
+            prev_was_option = false;
+            continue;
+        }
+        keyer.field("arg", t.apply(word));
+        if let Some(value) = option_value(word, prev_was_option) {
+            for named in files_in_value(value, &job.cwd)? {
+                keyer.field("arg-file", t.apply(&named.spelling));
+                keyer.field("arg-file-sha", &named.sha);
+            }
+        }
+        prev_was_option = takes_value(word);
+    }
+    for flag in &job.dress.keyed_flags {
+        keyer.field("injected", t.apply(flag));
+    }
+    for tag in &job.dress.tags {
+        keyer.field("tag", tag);
+    }
+
+    let mut complete = true;
+    let linking = line.links_artifact();
+    for (name, path) in &line.externs {
+        keyer.field("extern", name);
+        let Some(path) = path else { continue };
+        let abs = job.cwd.join(path);
+        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+        keyer.field("extern-leaf", &leaf);
+        let id = artifact_identity(&abs).ok_or_else(|| format!("cannot read dependency {}", abs.display()))?;
+        let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
+        if !linking && is_rmeta {
+            // Non-linking crate reading `.rmeta` only: Cargo pipelining may start this unit
+            // before upstream writes `<name>.rmeta.wzid`, so key the level-1 lookup on the
+            // exact `.rmeta` content SHA (cached in `.wzid` once written). Downstream link
+            // identity is resolved separately in `resolve_link_unit` using every extern's
+            // complete `unit` ID so transitive linking crates never observe stale upstream rlibs.
+            keyer.field("extern-sha", id.sha.as_str());
+        } else if id.complete
+            && let Some(unit) = id.unit
+        {
+            keyer.field("extern-unit", unit.as_str());
+        } else {
+            keyer.field("extern-sha", id.sha.as_str());
+            complete = false;
+        }
+    }
+    if linking && !complete {
+        return Err("a dependency has no unit ID".into());
+    }
+
+    let yard = job.handoff.yard.as_deref();
+    for (kind, dir) in &line.search {
+        keyer.field("search-kind", kind);
+        keyer.field("search", t.apply(text_of(dir)?));
+        if kind == "dependency" || kind == "crate" {
+            continue;
+        }
+        let abs = job.cwd.join(dir);
+        if yard.is_some_and(|y| abs.starts_with(y)) {
+            keyer.field("search-tree", tree_digest(&abs)?);
+        } else {
+            keyer.field("search-archives", archive_dir_digest(&abs)?);
+        }
+    }
+
+    let mut tracked: Vec<(String, String)> = Vec::new();
+    for (name, value) in job.base_env.pairs() {
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("WHIZZLER_") {
+            match class_of(name) {
+                None => return Err(format!("the unregistered variable {name} is set")),
+                Some(EnvClass::AffectsCodegen) => {}
+                Some(_) => continue,
+            }
+        } else if !tracked_name(name) {
+            continue;
+        }
+        let value = value.to_str().map(|v| t.apply(v)).unwrap_or_else(|| format!("\0raw:{:?}", value));
+        tracked.push((name.to_string(), value));
+    }
+    tracked.sort();
+    for (name, value) in tracked {
+        keyer.field("env", &name);
+        keyer.field("value", &value);
+    }
+
+    if let Some(out_dir) = job.base_env.present_value(names::OUT_DIR).map(PathBuf::from) {
+        keyer.field("out-dir-tree", tree_digest(&out_dir)?);
+        if let Some(parent) = out_dir.parent()
+            && let Ok(directives) = std::fs::read_to_string(parent.join("output"))
+        {
+            keyer.field("build-output", t.apply(&directives));
+        }
+    }
+
+    if job.programs.len() > 1 {
+        let driver = &job.programs[0];
+        let meta = std::fs::metadata(driver).map_err(|e| format!("cannot stat {}: {e}", driver.display()))?;
+        keyer.field("clippy-driver", driver.as_os_str().as_encoded_bytes());
+        keyer.field("clippy-stamp", format!("{:?}", crate::rustcwrap::wzid::FileStamp::of(&meta)));
+        for name in [names::CLIPPY_ARGS, names::CLIPPY_INTERNAL_ARGS, names::CLIPPY_CONF_DIR] {
+            let value = job.base_env.get(name).map(|v| v.to_string_lossy().into_owned());
+            if value.as_deref().is_some_and(|v| v.contains("clippy::cargo")) {
+                return Err("clippy::cargo lints look beyond this crate".into());
+            }
+            keyer.field(name, value.unwrap_or_else(|| "\0unset".into()));
+        }
+        if line.lints.iter().any(|l| l.contains("clippy::cargo")) {
+            return Err("clippy::cargo lints look beyond this crate".into());
+        }
+        if let Some(config) = clippy_config(job) {
+            let (sha, _) = digest_file_memoized(&config).map_err(|e| e.to_string())?;
+            keyer.field("clippy-config", sha.as_str());
+        }
+    }
+
+    let (primary, log) = keyer.finish();
+    if let Some(dir) = &job.handoff.keylog {
+        write_keylog(dir, &job.krate, &primary, &log);
+    }
+    Ok(UnitKey { primary, complete })
+}
+
+/// The level-2 facts of a finished compile.
+#[derive(Clone, Debug, Default)]
+pub struct VariantFacts {
+    pub inputs: Vec<(String, String)>,
+    pub env: Vec<(String, Option<String>)>,
+    /// Every input settled before the compile started.
+    pub settled: bool,
+}
+
+impl VariantFacts {
+    pub fn key(&self) -> HexKey {
+        variant_key(&self.inputs, &self.env)
+    }
+}
+
+/// Reads the inputs and env-deps of a compile from its (unmodified) dep-info.
+pub fn gather_variant(job: &UnitJob<'_>, depinfo: &str, started: Option<SystemTime>) -> Result<VariantFacts, String> {
+    let t = &job.relocation.templates;
+    let info = read_depinfo(depinfo);
+    let mut facts = VariantFacts { settled: true, env: info.env_deps, ..VariantFacts::default() };
+    for input in info.inputs {
+        if input.contains(TEMPLATE_MARK) {
+            return Err(format!("the input {input} cannot be templated"));
+        }
+        let path = job.cwd.join(&input);
+        let meta = std::fs::metadata(&path).map_err(|_| format!("the input {input} is missing"))?;
+        if !meta.is_file() {
+            return Err(format!("the input {input} is not a file"));
+        }
+        if let Some(start) = started
+            && !whizzler_depot::has_quiesced(&meta, start)
+        {
+            facts.settled = false;
+        }
+        let (sha, _) = digest_file_memoized(&path).map_err(|e| format!("cannot read {input}: {e}"))?;
+        facts.inputs.push((t.apply(&input), sha.as_str().to_string()));
+    }
+    Ok(facts)
+}
+
+/// True when a stored entry's inputs and environment match this machine now.
+fn variant_matches(job: &UnitJob<'_>, record: &UnitRecord) -> bool {
+    let t = &job.relocation.templates;
+    for (path, sha) in &record.inputs {
+        let real = job.cwd.join(t.expand(path));
+        match digest_file_memoized(&real) {
+            Ok((now, _)) if now.as_str() == sha => {}
+            _ => return false,
+        }
+    }
+    record.env.iter().all(|(name, recorded)| {
+        let now = job.base_env.get(name).map(|v| escape_env_value(&v.to_string_lossy()));
+        &now == recorded
+    })
+}
+
+/// The first stored entry whose recorded inputs match.
+pub fn seek_hit(depot: &Depot, key: &UnitKey, job: &UnitJob<'_>) -> Option<FoundUnit> {
+    depot.scan_units(&key.primary).take(SCAN_LIMIT_COUNT).find(|found| variant_matches(job, &found.record))
+}
+
+/// What a restore produced.
+pub struct Restored {
+    pub bytes: u64,
+    pub method: &'static str,
+    pub outputs: Vec<(PathBuf, HexKey)>,
+    pub stderr: Vec<u8>,
+    pub stdout: Vec<u8>,
+    pub depinfo: Option<(PathBuf, String)>,
+}
+
+/// Stages every output, then publishes them all, then returns the replay payloads.
+pub fn restore_hit(depot: &Depot, found: &FoundUnit, job: &UnitJob<'_>) -> Result<Restored, String> {
+    let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
+    let t = &job.relocation.templates;
+    let record = &found.record;
+    let mut staged = Vec::with_capacity(record.outputs.len());
+    for out in &record.outputs {
+        let dest = out_dir.join(&out.rel_path);
+        staged.push((depot.ready_placement(out, &dest).map_err(|e| e.to_string())?, out.key, out.size));
+    }
+    let read_text = |payload| -> Result<String, String> {
+        let bytes = depot.read_payload(payload).map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|_| "a stored payload is not UTF-8".to_string())
+    };
+    let stderr = t.expand(&read_text(&record.stderr)?).into_bytes();
+    let stdout = depot.read_payload(&record.stdout).map_err(|e| e.to_string())?;
+    let depinfo = match &record.depinfo {
+        Some((name, payload)) => Some((out_dir.join(name), t.expand(&read_text(payload)?))),
+        None => None,
+    };
+    let mut restored = Restored { bytes: 0, method: "copy", outputs: Vec::new(), stderr, stdout, depinfo };
+    for (pending, key, size) in staged {
+        let placed = pending.publish(false).map_err(|e| e.to_string())?;
+        restored.method = match placed.method {
+            Duplication::Cloned => "clone",
+            Duplication::HardLinked if restored.method != "clone" => "link",
+            _ => restored.method,
+        };
+        restored.bytes += size;
+        restored.outputs.push((placed.path, key));
+    }
+    depot.mark_unit_used(&found.spot);
+    Ok(restored)
+}
+
+/// The files of this compile in its output directory (`[lib]<crate><extra>[.…]`, new enough).
+pub fn reap_outputs(job: &UnitJob<'_>, started: SystemTime) -> Result<Vec<PathBuf>, String> {
+    let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
+    let stem = job.line.artifact_stem().ok_or("no crate name")?;
+    let lib_stem = format!("lib{stem}");
+    let since = started.checked_sub(OUTPUT_CLOCK_SLACK).unwrap_or(started);
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(out_dir).map_err(|e| format!("cannot list {}: {e}", out_dir.display()))? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = [stem.as_str(), lib_stem.as_str()]
+            .iter()
+            .any(|s| name.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+        if !ours || name.ends_with(".d") || name.ends_with(".wzid") || name.contains(".whizzler-native") || name.starts_with(".wz~") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if meta.modified().is_ok_and(|m| m < since) {
+            continue;
+        }
+        if meta.is_dir() {
+            return Err(format!("the compile produced the directory {name}"));
+        }
+        if !meta.is_file() {
+            return Err(format!("the compile produced the non-file {name}"));
+        }
+        found.push(entry.path());
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn executable(meta: &std::fs::Metadata) -> bool {
+    const ANY_EXEC_BIT: u32 = 0o111;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = meta;
+        0
+    };
+    mode & ANY_EXEC_BIT != 0
+}
+
+/// A fresh compile's result, ready for the depot.
+pub struct Harvest<'a> {
+    pub key: &'a UnitKey,
+    pub variant: &'a VariantFacts,
+    pub depinfo_path: &'a Path,
+    pub depinfo_text: &'a str,
+    pub stderr: &'a [u8],
+    pub stdout: &'a [u8],
+    pub outputs: &'a [PathBuf],
+    pub compile_ms: u64,
+}
+
+/// Stores a fresh compile. `Ok(None)` when another writer held the entry; `Err` says
+/// why nothing may be stored. Returns the output identities either way it succeeds.
+pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<Vec<(PathBuf, HexKey)>>, String> {
+    let t = &job.relocation.templates;
+    let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
+    if !harvest.variant.settled {
+        return Err("an input changed during the compile".into());
+    }
+    if !harvest.stdout.is_empty() {
+        return Err("the compiler wrote to stdout".into());
+    }
+    let stderr = std::str::from_utf8(harvest.stderr).map_err(|_| "stderr is not UTF-8".to_string())?;
+    let stderr = t.apply(stderr);
+    let depinfo = t.apply(harvest.depinfo_text);
+    if job.relocation.relocated && (t.mentions_any(stderr.as_bytes()) || t.mentions_any(depinfo.as_bytes())) {
+        return Err("diagnostics name a path that cannot be relocated".into());
+    }
+    let depinfo_name = harvest
+        .depinfo_path
+        .strip_prefix(out_dir)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("the dep-info file is outside the output directory")?
+        .to_string();
+    let leak_needles: Vec<&[u8]> = if job.relocation.relocated {
+        job.relocation
+            .leak_marks
+            .iter()
+            .map(String::as_bytes)
+            .filter(|m| !m.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut outputs = Vec::with_capacity(harvest.outputs.len());
+    let mut identities = Vec::with_capacity(harvest.outputs.len());
+    for path in harvest.outputs {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
+        // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
+        // same single streaming pass that hashes and stores the object.
+        let is_pdb = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
+        let receipt = if !leak_needles.is_empty() && !is_pdb {
+            match depot.put_file_digest_if_clean(path, &leak_needles).map_err(|e| e.to_string())? {
+                Some(r) => r,
+                None => return Err(format!("{} embeds the workspace path", path.display())),
+            }
+        } else {
+            depot.put_file_digest(path).map_err(|e| e.to_string())?
+        };
+        let rel_path = path.strip_prefix(out_dir).ok().and_then(Path::to_str).ok_or("an output is outside the output directory")?;
+        outputs.push(UnitOutput {
+            rel_path: rel_path.replace('\\', "/"),
+            key: receipt.key,
+            size: receipt.size,
+            executable: executable(&meta),
+        });
+        identities.push((path.clone(), receipt.key));
+    }
+    let record = UnitRecord {
+        label: job.krate.clone(),
+        created_secs: whizzler_depot::unix_now(),
+        compile_ms: harvest.compile_ms,
+        inputs: harvest.variant.inputs.clone(),
+        env: harvest.variant.env.clone(),
+        outputs,
+        depinfo: Some((depinfo_name, depot.payload_from(depinfo.as_bytes()).map_err(|e| e.to_string())?)),
+        stderr: depot.payload_from(stderr.as_bytes()).map_err(|e| e.to_string())?,
+        stdout: whizzler_depot::Payload::Empty,
+    };
+    match depot.write_unit_unsynced(&harvest.key.primary, &harvest.variant.key(), &record).map_err(|e| e.to_string())? {
+        WriteOutcome::Written => Ok(Some(identities)),
+        WriteOutcome::SkippedBusy => Ok(None),
+    }
+}
+
+/// The unit ID recorded next to this unit's outputs.
+pub fn unit_identity(key: &UnitKey, variant: &VariantFacts) -> HexKey {
+    unit_ident(&key.primary, &variant.key())
+}
+
+/// Resolves the transitive `(unit_id, complete)` identity written into `<output>.wzid`
+/// for downstream linking crates.
+///
+/// Non-linking units key their own `.rmeta` externs by content SHA (for Cargo pipelining),
+/// so their `key.primary` intentionally ignores upstream codegen/link-only changes that do
+/// not alter `.rmeta` bytes. Folding every `.rmeta` extern's complete upstream `unit` ID
+/// here guarantees that any downstream linking crate (`C -> B -> A`) invalidates whenever
+/// `A`'s link-time unit changes, and fails closed `(None, false)` if any upstream `.wzid`
+/// is missing or incomplete.
+pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey) -> (Option<HexKey>, bool) {
+    if !key.complete {
+        return (None, false);
+    }
+    let base = unit_ident(&key.primary, variant_key);
+    if job.line.links_artifact() {
+        return (Some(base), true);
+    }
+    let mut rmeta_units: Vec<(&str, String, HexKey)> = Vec::new();
+    for (name, path) in &job.line.externs {
+        let Some(path) = path else { continue };
+        let abs = job.cwd.join(path);
+        if !abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta")) {
+            continue;
+        }
+        let Some(id) = artifact_identity(&abs) else {
+            return (None, false);
+        };
+        if !id.complete {
+            return (None, false);
+        }
+        let Some(unit) = id.unit else {
+            return (None, false);
+        };
+        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+        rmeta_units.push((name.as_str(), leaf, unit));
+    }
+    if rmeta_units.is_empty() {
+        return (Some(base), true);
+    }
+    let mut keyer = Keyer::new("whizzler-link-unit-v1", false);
+    keyer.field("base-unit", base.as_str());
+    for (name, leaf, unit) in rmeta_units {
+        keyer.field("extern", name);
+        keyer.field("extern-leaf", &leaf);
+        keyer.field("extern-unit", unit.as_str());
+    }
+    let (link_unit, _) = keyer.finish();
+    (Some(link_unit), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_variables_follow_the_allow_list() {
+        assert!(TRACKED_NAMES.windows(2).all(|w| w[0] < w[1]), "binary_search needs byte order");
+        for name in ["CARGO_PKG_VERSION", "CARGO_CFG_UNIX", "CARGO_FEATURE_STD", "CARGO_BIN_EXE_x", "OUT_DIR", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH"] {
+            assert!(tracked_name(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "CARGO_MAKEFLAGS", "RUSTC_WRAPPER", "__WHIZZLER_SESSION", "CARGO_TARGET_DIR"] {
+            assert!(!tracked_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn tree_and_archive_digests() {
+        let base = std::env::temp_dir().join(format!("wz-tree-{}", std::process::id()));
+        let plant = |rel: &str, bytes: &[u8]| {
+            let file = base.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        };
+        let (tree, archives) = (base.join("t"), base.join("ar"));
+        plant("t/a", b"1");
+        plant("t/sub/b", b"2");
+        let before = tree_digest(&tree).unwrap();
+        assert_eq!(tree_digest(&tree).unwrap(), before, "stable for unchanged trees");
+        plant("t/sub/b", b"3");
+        assert_ne!(tree_digest(&tree).unwrap(), before);
+        assert!(tree_digest(&base.join("missing")).is_ok());
+
+        plant("ar/libz.a", b"!<arch>\nrest");
+        assert!(archive_dir_digest(&archives).is_ok());
+        plant("ar/libz.dylib", b"\xcf\xfa\xed\xfe");
+        assert!(archive_dir_digest(&archives).is_err(), "a dynamic library makes the unit uncacheable");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn option_values_are_found_glued_and_separate() {
+        assert_eq!(option_value("-Clink-arg=foo.def", false), Some("link-arg=foo.def"));
+        assert_eq!(option_value("link-arg=x", true), Some("link-arg=x"));
+        assert_eq!(option_value("--edition=2021", false), None);
+    }
+
+    /// A real unit on disk: source, an extern rlib, a `-C` file operand, a native
+    /// archive dir and an `OUT_DIR` with its build-script `output`.
+    struct UnitBench {
+        dir: PathBuf,
+        words: Vec<String>,
+        env: Vec<(String, String)>,
+        rustc_id: String,
+        engine: String,
+        dress: crate::rustcwrap::inject::UnitDress,
+    }
+
+    impl UnitBench {
+        fn new(tag: &str) -> UnitBench {
+            let dir = std::env::temp_dir().join(format!("wz-l1-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for (rel, bytes) in [
+                ("src/lib.rs", &b"pub fn x() {}\n"[..]),
+                ("deps/libdep-1.rlib", b"dep v1"),
+                ("link.def", b"EXPORTS x\n"),
+                ("native/libn.a", b"!<arch>\nv1"),
+                ("build/x-1/out/gen.rs", b"pub const G: u8 = 1;\n"),
+                ("build/x-1/output", b"cargo:rustc-cfg=gen\n"),
+            ] {
+                let path = dir.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+            let words = "--crate-name x --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,metadata,link \
+                         -C link-arg=link.def --out-dir out --extern dep=deps/libdep-1.rlib -L native=native -L dependency=deps";
+            let out_dir = dir.join("build/x-1/out").to_string_lossy().into_owned();
+            UnitBench {
+                dir,
+                words: words.split(' ').map(str::to_string).collect(),
+                env: vec![
+                    ("CARGO_PKG_VERSION".into(), "1.0.0".into()),
+                    ("OUT_DIR".into(), out_dir),
+                    ("PATH".into(), "/bin".into()),
+                ],
+                rustc_id: "rustc-1".into(),
+                engine: crate::keys::LLVM_ENGINE.into(),
+                dress: Default::default(),
+            }
+        }
+
+        fn job_parts(&self) -> (Handoff, RustcLine, ConductorEnv) {
+            let handoff = read_handoff(&ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "llvm".into())])).unwrap();
+            let line = read_rustc_line(self.words.clone()).unwrap();
+            let env = ConductorEnv::seeded_with(self.env.iter().map(|(k, v)| (k.into(), v.into())));
+            (handoff, line, env)
+        }
+
+        fn with_job<T>(&self, f: impl FnOnce(&UnitJob<'_>) -> T) -> T {
+            let (handoff, line, env) = self.job_parts();
+            let programs = [PathBuf::from("/nonexistent-wz/rustc")];
+            let job = UnitJob {
+                handoff: &handoff,
+                line: &line,
+                programs: &programs,
+                cwd: self.dir.clone(),
+                base_env: &env,
+                dress: self.dress.clone(),
+                relocation: Default::default(),
+                krate: "x".into(),
+                engine: self.engine.clone(),
+                rustc_id: self.rustc_id.clone(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            f(&job)
+        }
+
+        fn key(&self) -> Result<String, String> {
+            self.with_job(|job| key_unit(job).map(|k| k.primary.as_str().to_string()))
+        }
+
+        fn set_env(&mut self, name: &str, value: &str) {
+            self.env.retain(|(k, _)| k != name);
+            self.env.push((name.into(), value.into()));
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            std::fs::write(self.dir.join(rel), bytes).unwrap();
+        }
+    }
+
+    type Change = Box<dyn Fn(&mut UnitBench)>;
+
+    impl Drop for UnitBench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    use crate::envplan::child::ConductorEnv;
+    use crate::rustcwrap::invocation::{read_rustc_line, RustcLine};
+    use crate::rustcwrap::route::{read_handoff, Handoff};
+
+    #[test]
+    fn level_one_key_is_stable_and_follows_each_row_of_the_table() {
+        // Every case rebuilds the same fixture at the same path, so only the change differs.
+        let key_after = |change: &dyn Fn(&mut UnitBench)| {
+            let mut bench = UnitBench::new("rows");
+            change(&mut bench);
+            bench.key().unwrap()
+        };
+        let base = key_after(&|_| {});
+        assert_eq!(key_after(&|_| {}), base, "stable");
+
+        // Each row of §3.9.1 that must move the key.
+        let moves: Vec<(&str, Change)> = vec![
+            ("rustc identity", Box::new(|b| b.rustc_id = "rustc-2".into())),
+            ("backend ID", Box::new(|b| b.engine = "whizzler:aa".into())),
+            ("hashed argument", Box::new(|b| b.words.extend(["-C".into(), "opt-level=3".into()]))),
+            ("argument order", Box::new(|b| b.words.swap(1, 3))),
+            ("file operand content", Box::new(|b| b.write("link.def", b"EXPORTS y\n"))),
+            ("injected flag", Box::new(|b| b.dress.keyed_flags.push("-Cforce-frame-pointers=yes".into()))),
+            ("policy tag", Box::new(|b| b.dress.tags.push("relocated"))),
+            ("extern content", Box::new(|b| b.write("deps/libdep-1.rlib", b"dep v2"))),
+            ("native archive", Box::new(|b| b.write("native/libn.a", b"!<arch>\nv2"))),
+            ("tracked env", Box::new(|b| b.set_env("CARGO_PKG_VERSION", "1.0.1"))),
+            ("codegen knob", Box::new(|b| b.set_env("WHIZZLER_LTO", "1"))),
+            ("OUT_DIR tree", Box::new(|b| b.write("build/x-1/out/gen.rs", b"pub const G: u8 = 2;\n"))),
+            ("build-script directives", Box::new(|b| b.write("build/x-1/output", b"cargo:rustc-cfg=other\n"))),
+        ];
+        for (row, change) in &moves {
+            assert_ne!(key_after(change.as_ref()), base, "{row} must change the key");
+        }
+
+        // Inputs that must not move it.
+        let holds: Vec<(&str, Change)> = vec![
+            ("-Zthreads", Box::new(|b| b.words.push("-Zthreads=8".into()))),
+            ("PATH", Box::new(|b| b.set_env("PATH", "/usr/bin"))),
+            ("untracked env", Box::new(|b| b.set_env("HOME", "/elsewhere"))),
+            ("driver-only knob", Box::new(|b| b.set_env("WHIZZLER_POOL_OFF", "1"))),
+            ("diagnostic knob", Box::new(|b| b.set_env("WHIZZLER_EXPLAIN", "1"))),
+        ];
+        for (row, change) in &holds {
+            assert_eq!(key_after(change.as_ref()), base, "{row} must not change the key");
+        }
+        // The working directory is keyed (paths are embedded) when not relocated.
+        let elsewhere = UnitBench::new("rows-elsewhere");
+        assert_ne!(elsewhere.key().unwrap(), base, "cwd must change the key");
+    }
+
+    #[test]
+    fn uncacheable_units_have_no_key() {
+        let cases: Vec<(&str, Change)> = vec![
+            ("no dep-info", Box::new(|b| b.words.iter_mut().for_each(|w| {
+                if w.starts_with("--emit") {
+                    *w = "--emit=metadata,link".into();
+                }
+            }))),
+            ("explicit -o", Box::new(|b| b.words.extend(["-o".into(), "out/x.rlib".into()]))),
+            ("unregistered knob", Box::new(|b| b.set_env("WHIZZLER_NO_SUCH_KNOB", "1"))),
+            ("non-archive native dir", Box::new(|b| b.write("native/notes.txt", b"hello"))),
+        ];
+        for (why, change) in &cases {
+            let mut bench = UnitBench::new("uncacheable");
+            change(&mut bench);
+            assert!(bench.key().is_err(), "{why} must make the unit uncacheable");
+        }
+    }
+
+    #[test]
+    fn level_two_key_follows_input_content_and_env_deps() {
+        let bench = UnitBench::new("l2");
+        let depinfo = |value: &str| format!("out/x.d: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:GATE_FLAVOUR={value}\n");
+        let key_of = |text: &str| bench.with_job(|job| gather_variant(job, text, None).unwrap().key());
+        let base = key_of(&depinfo("a"));
+        assert_eq!(key_of(&depinfo("a")), base);
+        assert_ne!(key_of(&depinfo("b")), base, "env-dep value");
+        assert_ne!(key_of("out/x.d: src/lib.rs\n\nsrc/lib.rs:\n"), base, "env-dep unset");
+        bench.write("src/lib.rs", b"pub fn y() {}\n");
+        assert_ne!(key_of(&depinfo("a")), base, "source content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn digest_file_memoized_persists_in_session_dir_and_invalidates_on_change() {
+        let base = crate::chores::burrow::scratch_den("digest-memo");
+        let memo_dir = base.join("memos/sha256");
+        std::fs::create_dir_all(&memo_dir).unwrap();
+        let file = base.join("libbig.a");
+        let v1 = vec![b'A'; 1024];
+        std::fs::write(&file, &v1).unwrap();
+
+        let (sha1, len1) = digest_file_memoized_in(&file, Some(&memo_dir), 0).unwrap();
+        assert_eq!(len1, 1024);
+        assert_eq!(sha1, digest_file(&file).unwrap().0);
+
+        // Clear process-local map to verify the on-disk session memo is hit.
+        let meta = std::fs::metadata(&file).unwrap();
+        let stamp = DigestStamp::of(&meta);
+        process_digest_memo().lock().unwrap().remove(&stamp);
+        assert_eq!(read_session_memo(&memo_dir, stamp), Some(sha1));
+        let (sha1_again, _) = digest_file_memoized_in(&file, Some(&memo_dir), 0).unwrap();
+        assert_eq!(sha1_again, sha1);
+
+        // Modifying the file changes its stamp and invalidates both caches.
+        std::thread::sleep(Duration::from_millis(15));
+        let v2 = vec![b'B'; 2048];
+        std::fs::write(&file, &v2).unwrap();
+        let (sha2, len2) = digest_file_memoized_in(&file, Some(&memo_dir), 0).unwrap();
+        assert_eq!(len2, 2048);
+        assert_ne!(sha2, sha1);
+        assert_eq!(sha2, digest_file(&file).unwrap().0);
+
+        // A symlink to an already-memoized file must NEVER bypass `digest_file`'s O_NOFOLLOW rejection.
+        let link = base.join("link-to-libbig.a");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(
+            digest_file_memoized_in(&link, Some(&memo_dir), 0).is_err(),
+            "symlinks must fall through to digest_file and be rejected even when target is memoized"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rmeta_extern_key_is_invariant_to_pipelined_wzid_availability() {
+        let mut bench = UnitBench::new("rmeta-pipeline-key");
+        bench.write("deps/libdep-1.rmeta", b"stable metadata payload");
+        let rmeta = bench.dir.join("deps/libdep-1.rmeta");
+        for w in &mut bench.words {
+            if *w == "dep=deps/libdep-1.rlib" {
+                *w = format!("dep={}", rmeta.display());
+            }
+        }
+
+        // Pipelined cold build: upstream `.rmeta` exists, `.rmeta.wzid` not yet written.
+        let key_before = bench.with_job(key_unit).unwrap();
+        assert!(key_before.complete, "`.rmeta` content SHA must keep unit complete");
+
+        // Warm depot hit: `.rmeta.wzid` now carries both SHA and unit ID.
+        let (sha, _) = digest_file(&rmeta).unwrap();
+        let unit = whizzler_depot::hash_of_bytes(b"upstream-unit-id");
+        crate::rustcwrap::wzid::write_wzid(&rmeta, &sha, Some(&unit), true);
+        let key_after = bench.with_job(key_unit).unwrap();
+        assert_eq!(key_before.primary, key_after.primary, "writing `.rmeta.wzid` must not shift depot key");
+        assert!(key_after.complete);
+
+        // Changing `.rmeta` bytes must invalidate the key even if `.wzid` is refreshed.
+        std::thread::sleep(Duration::from_millis(15));
+        bench.write("deps/libdep-1.rmeta", b"changed metadata payload");
+        let (sha2, _) = digest_file(&rmeta).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&rmeta, &sha2, Some(&unit), true);
+        let key_changed = bench.with_job(key_unit).unwrap();
+        assert_ne!(key_after.primary, key_changed.primary, "modified `.rmeta` bytes must change depot key");
+    }
+
+    #[test]
+    fn transitive_link_unit_invalidates_when_upstream_unit_changes_with_same_rmeta() {
+        // B (non-linking rlib) depends on A via `.rmeta`.
+        let mut bench_b = UnitBench::new("transitive-b");
+        bench_b.write("deps/liba-1.rmeta", b"identical metadata bytes");
+        let a_rmeta = bench_b.dir.join("deps/liba-1.rmeta");
+        for w in &mut bench_b.words {
+            if *w == "dep=deps/libdep-1.rlib" {
+                *w = format!("a={}", a_rmeta.display());
+            }
+        }
+        let variant = whizzler_depot::hash_of_bytes(b"variant-b");
+
+        // Without A.rmeta.wzid, B is still cacheable for itself, but link identity fails closed.
+        let key_b0 = bench_b.with_job(key_unit).unwrap();
+        let (unit_b0, complete_b0) = bench_b.with_job(|job| resolve_link_unit(job, &key_b0, &variant));
+        assert_eq!((unit_b0, complete_b0), (None, false));
+
+        // With an incomplete A.rmeta.wzid, B's link identity still fails closed.
+        let (a_sha, _) = digest_file(&a_rmeta).unwrap();
+        let unit_a1 = whizzler_depot::hash_of_bytes(b"unit-a-whizzler");
+        crate::rustcwrap::wzid::write_wzid(&a_rmeta, &a_sha, Some(&unit_a1), false);
+        assert_eq!(bench_b.with_job(|job| resolve_link_unit(job, &key_b0, &variant)), (None, false));
+
+        // With complete unit_a1, B resolves a complete link unit_b1.
+        crate::rustcwrap::wzid::write_wzid(&a_rmeta, &a_sha, Some(&unit_a1), true);
+        let key_b1 = bench_b.with_job(key_unit).unwrap();
+        assert_eq!(key_b0.primary, key_b1.primary);
+        let (unit_b1, complete_b1) = bench_b.with_job(|job| resolve_link_unit(job, &key_b1, &variant));
+        let unit_b1 = unit_b1.expect("complete upstream unit must yield link unit");
+        assert!(complete_b1);
+
+        // Upstream A changes link-time unit (e.g. LLVM fallback / changed native .a) while
+        // A.rmeta bytes stay identical: B still hits depot, but B's link unit changes.
+        let unit_a2 = whizzler_depot::hash_of_bytes(b"unit-a-llvm-fallback");
+        crate::rustcwrap::wzid::write_wzid(&a_rmeta, &a_sha, Some(&unit_a2), true);
+        let key_b2 = bench_b.with_job(key_unit).unwrap();
+        assert_eq!(key_b1.primary, key_b2.primary, "B itself still hits depot when A.rmeta is unchanged");
+        let (unit_b2, complete_b2) = bench_b.with_job(|job| resolve_link_unit(job, &key_b2, &variant));
+        let unit_b2 = unit_b2.expect("updated upstream unit must yield updated link unit");
+        assert!(complete_b2);
+        assert_ne!(unit_b1, unit_b2, "B's transitive link unit must change when A's unit changes");
+
+        // Downstream linking crate C depends on B via `.rlib`: its key changes on unit_b1 -> unit_b2
+        // and fails closed when B has an incomplete wzid.
+        let mut bench_c = UnitBench::new("transitive-c");
+        bench_c.write("deps/libb-1.rlib", b"rlib bytes");
+        let b_rlib = bench_c.dir.join("deps/libb-1.rlib");
+        for w in &mut bench_c.words {
+            if *w == "lib" {
+                *w = "bin".into();
+            } else if *w == "dep=deps/libdep-1.rlib" {
+                *w = format!("b={}", b_rlib.display());
+            }
+        }
+        let (b_sha, _) = digest_file(&b_rlib).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b1), true);
+        let key_c1 = bench_c.with_job(key_unit).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b2), true);
+        let key_c2 = bench_c.with_job(key_unit).unwrap();
+        assert_ne!(key_c1.primary, key_c2.primary, "linking crate C must invalidate when transitive A changed");
+
+        crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b2), false);
+        assert!(bench_c.with_job(key_unit).is_err(), "linking crate C must reject incomplete dependency wzid");
+    }
+}

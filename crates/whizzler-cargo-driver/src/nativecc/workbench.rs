@@ -1,0 +1,616 @@
+//! One cached C/C++ compile (§2.2 items 2-8): screen the call, key it, look the
+//! entry up (shared, then exact), restore it, or compile and store the result. Every
+//! doubt ends in "run the real compiler and store nothing".
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, SystemTime};
+
+use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, Payload, UnitOutput, UnitRecord, WriteOutcome};
+
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::keys::variant_key;
+use crate::nativecc::argscan::{read_cc_line, CcLang, CcLine};
+use crate::keys::Keyer;
+use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard_env, recall_answer_sheet, reprobe_wanted, AnswerSheet, PeekGrain};
+use crate::nativecc::headers::{depfile_inputs, header_placed, read_ladder, shadow_marks, HeaderSeen, SearchLadder, ShadowFacts};
+use crate::nativecc::keying::{forge_keys, pick_shelf, CcKeys, KeyFacts, PathMasks, ShelfKind, MASK_MARK};
+use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, text_taint, IncludeProbe};
+use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
+use crate::seams::RunCode;
+
+/// Record value: the path must not exist.
+pub const ABSENT: &str = "-";
+/// Record value: the path must exist (a `__has_include` answer).
+pub const PRESENT: &str = "+";
+/// Entries checked per key before giving up.
+const SCAN_LIMIT_COUNT: usize = 16;
+/// More input records than this and the result is not stored.
+const RECORD_LIMIT_COUNT: usize = 100_000;
+/// Bound on the search-list probe.
+const LADDER_WAIT: Duration = Duration::from_secs(120);
+/// Version tag of the search-list memo key.
+const LADDER_MEMO_TAG: &str = "whizzler-cc-ladder-memo/k1";
+/// File kind of a search-list answer.
+const LADDER_SHEET_KIND: &str = "ladder";
+/// The output's name inside an entry.
+const OBJECT_LEAF: &str = "object";
+/// The caller's depfile's name inside an entry.
+const DEPFILE_LEAF: &str = "depfile";
+
+/// One compiler call as the wrapper sees it.
+pub struct CcCall {
+    /// The alias leaf (`cc`, `c++`, …).
+    pub driver: String,
+    pub real: PathBuf,
+    pub args: Vec<OsString>,
+    pub env: ConductorEnv,
+    pub cwd: PathBuf,
+    pub stderr_tty: bool,
+}
+
+/// What working out the compiler identity cost (the `ccid` timing row).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentitySpend {
+    pub spent_us: u64,
+    pub recalled: bool,
+}
+
+/// What happened.
+#[derive(Debug)]
+pub enum CcOutcome {
+    /// Not cacheable (or the cache could not be used): run the real compiler unchanged.
+    Passthrough(String),
+    Hit { file: String, kind: ShelfKind, start_us: u64, end_us: u64, identity: IdentitySpend },
+    Compiled { file: String, code: RunCode, stored: Result<ShelfKind, String>, start_us: u64, end_us: u64, identity: IdentitySpend },
+}
+
+/// Where a cached call's stdout and stderr go: the process streams, or a test's buffers.
+pub struct CcStreams<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+}
+
+/// Everything known before the compile.
+struct Readied {
+    line: CcLine,
+    tool: ToolPrint,
+    masks: PathMasks,
+    keys: CcKeys,
+    /// Taken before the source was read: inputs must have settled before it.
+    epoch: SystemTime,
+    probes: Vec<IncludeProbe>,
+    identity: IdentitySpend,
+}
+
+fn ready_call(call: &CcCall) -> Result<Readied, String> {
+    let epoch = SystemTime::now();
+    let line = read_cc_line(&call.driver, &call.args)?;
+    if call.stderr_tty {
+        return Err("stderr is a terminal".into());
+    }
+    if let Some(name) = opaque_env_hit(&call.env) {
+        return Err(format!("{name} is set"));
+    }
+    let env_rows = keyed_env_rows(&call.env)?;
+    let source_path = call.cwd.join(&line.source);
+    if !std::fs::metadata(&source_path).is_ok_and(|m| m.is_file()) {
+        return Err(format!("{} is not a file", line.source));
+    }
+    let source = std::fs::read(&source_path).map_err(|e| format!("cannot read {}: {e}", line.source))?;
+    if let Some(taint) = text_taint(&source, true) {
+        return Err(format!("the source uses {taint}"));
+    }
+    let probes = if line.lang == CcLang::Asm { Vec::new() } else { include_probes(&source)? };
+    let sighting = sight_tool_print(&call.real, &call.env, line.sysroot.as_deref(), &call.cwd)?;
+    let identity = IdentitySpend { spent_us: sighting.spent_us, recalled: sighting.recalled };
+    let tool = sighting.print;
+    let masks = PathMasks::new(&call.cwd, call.env.text("PWD"), call.env.text(names::OUT_DIR));
+    let cwd = call.cwd.to_str().ok_or("the working directory is not UTF-8")?;
+    let source_sha = hash_of_bytes(&source);
+    let facts = KeyFacts {
+        tool_print: &tool.text,
+        driver: &call.driver,
+        line: &line,
+        env_rows: &env_rows,
+        cwd,
+        source_sha: source_sha.as_str(),
+    };
+    let keys = forge_keys(&facts, &masks)?;
+    Ok(Readied { line, tool, masks, keys, epoch, probes, identity })
+}
+
+/// True when every recorded input still matches.
+pub fn records_hold(records: &[(String, String)], masks: &PathMasks, cwd: &Path) -> bool {
+    records.iter().all(|(path, want)| {
+        let real = cwd.join(masks.unmask(path));
+        match want.as_str() {
+            ABSENT => std::fs::symlink_metadata(&real).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            PRESENT => std::fs::metadata(&real).is_ok(),
+            sha => digest_file(&real).is_ok_and(|(now, _)| now.as_str() == sha),
+        }
+    })
+}
+
+fn seek_entry(depot: &Depot, ready: &Readied, cwd: &Path) -> Option<(ShelfKind, FoundUnit)> {
+    for (kind, key) in ready.keys.in_lookup_order() {
+        let found = depot
+            .scan_units(&key)
+            .take(SCAN_LIMIT_COUNT)
+            .find(|f| f.record.outputs.len() == 1 && records_hold(&f.record.inputs, &ready.masks, cwd));
+        if let Some(found) = found {
+            return Some((kind, found));
+        }
+    }
+    None
+}
+
+/// Writes bytes next to `dest` and renames them over it.
+fn put_beside(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let twin = whizzler_depot::scratch_twin(dest);
+    let written = std::fs::write(&twin, bytes).and_then(|()| std::fs::rename(&twin, dest));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&twin);
+    }
+    written
+}
+
+/// Publishes the object, writes the depfile and returns the stderr to replay.
+fn bring_back(depot: &Depot, found: &FoundUnit, line: &CcLine, cwd: &Path) -> Result<Vec<u8>, String> {
+    let record = &found.record;
+    let out = record.outputs.first().ok_or("the entry has no object")?;
+    let pending = depot.ready_placement_verified(out, &cwd.join(&line.object)).map_err(|e| e.to_string())?;
+    let depfile = match (&line.depfile, &record.depinfo) {
+        (Some(mf), Some((_, payload))) => Some((cwd.join(mf), depot.read_payload(payload).map_err(|e| e.to_string())?)),
+        (Some(_), None) => return Err("the entry has no depfile".into()),
+        (None, _) => None,
+    };
+    let stderr = depot.read_payload(&record.stderr).map_err(|e| e.to_string())?;
+    pending.publish(false).map_err(|e| e.to_string())?;
+    if let Some((path, bytes)) = depfile {
+        put_beside(&path, &bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    depot.mark_unit_used(&found.spot);
+    Ok(stderr)
+}
+
+/// (dev, ino, len, mtime ns) of a path, without following a symlink.
+fn file_print(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+struct Ran {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn spawn_true_compiler(call: &CcCall, extra: &[OsString]) -> std::io::Result<Ran> {
+    let mut cmd = Command::new(&call.real);
+    cmd.args(call.args.iter().chain(extra)).current_dir(&call.cwd);
+    call.env.apply(&mut cmd);
+    let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::piped()).stdin(Stdio::inherit()).spawn()?;
+    let (stdout, stderr) = drain_pipes(&mut child);
+    Ok(Ran { status: child.wait()?, stdout, stderr })
+}
+
+/// A private depfile path for a caller that did not ask for one.
+fn spare_depfile(env: &ConductorEnv) -> PathBuf {
+    let tmp = env.present_value(names::TMPDIR).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    tmp.join(format!("wz-cc-{}-{nanos:09}.d", std::process::id()))
+}
+
+/// The words of the search-list probe: the call's words without the source and its
+/// macro definitions (`-D`, `-U` never move a search directory), so the files of one
+/// build share a memo even when each is given its own defines.
+fn ladder_words(line: &CcLine) -> Vec<String> {
+    let mut words: Vec<String> = Vec::with_capacity(line.probe_words.len() + 8);
+    let mut skipped = false;
+    for w in &line.probe_words {
+        if !skipped && *w == line.source {
+            skipped = true;
+            continue;
+        }
+        if w.starts_with("-D") || w.starts_with("-U") {
+            continue;
+        }
+        words.push(w.clone());
+    }
+    words.extend(["-E", "-v", "-x", line.lang.x_word(), "-o", "/dev/null", "/dev/null"].map(String::from));
+    words
+}
+
+/// The memo key of a search list: the compiler identity, the probe words, the
+/// working directory (relative `-I` roots) and the probe-relevant environment.
+fn ladder_memo_key(call: &CcCall, tool: &ToolPrint, words: &[String]) -> String {
+    let mut keyer = Keyer::new(LADDER_MEMO_TAG, false);
+    keyer.field("tool", &tool.text);
+    keyer.field("real", call.real.as_os_str().as_encoded_bytes());
+    for word in words {
+        keyer.field("word", word);
+    }
+    keyer.field("cwd", call.cwd.as_os_str().as_encoded_bytes());
+    fold_heard_env(&mut keyer, &call.env);
+    keyer.finish().0.as_str().to_string()
+}
+
+/// Directories the compiler dropped as duplicates (their identity decides that).
+fn duplicate_dirs(verbose: &str) -> impl Iterator<Item = &str> {
+    verbose.lines().filter_map(|l| l.strip_prefix("ignoring duplicate directory \"")).map(|rest| rest.trim_end_matches('"'))
+}
+
+/// The memo sheet of a fresh search list. Every listed directory must be there,
+/// every skipped one absent; their identity is what the list was made from.
+fn sheet_from_ladder(verbose: &str, ladder: &SearchLadder, cwd: &Path, probe_started: SystemTime) -> Option<AnswerSheet> {
+    let mut sheet = AnswerSheet::with_body(verbose.to_string());
+    for rung in &ladder.rungs {
+        let mark = sheet.witness(&cwd.join(&rung.dir), PeekGrain::Presence, probe_started).ok()?;
+        if mark == "absent" || mark.ends_with("dangling") {
+            return None;
+        }
+    }
+    for gone in &ladder.missing {
+        if sheet.witness(&cwd.join(gone), PeekGrain::Presence, probe_started).ok()? != "absent" {
+            return None;
+        }
+    }
+    for dup in duplicate_dirs(verbose) {
+        sheet.witness(&cwd.join(dup), PeekGrain::Presence, probe_started).ok()?;
+    }
+    Some(sheet)
+}
+
+/// The search list of this compile, from `-E -v` with the same words (memoized).
+fn fetch_ladder(call: &CcCall, tool: &ToolPrint, line: &CcLine) -> Result<SearchLadder, String> {
+    let words = ladder_words(line);
+    let key = ladder_memo_key(call, tool, &words);
+    let shelf = answer_shelf_of(&call.env);
+    if !reprobe_wanted(&call.env)
+        && let Some(ladder) = recall_answer_sheet(&shelf, &key, LADDER_SHEET_KIND).and_then(|sheet| read_ladder(&sheet.body))
+    {
+        return Ok(ladder);
+    }
+    let probe_started = SystemTime::now();
+    let mut cmd = Command::new(&call.real);
+    cmd.args(&words);
+    call.env.apply(&mut cmd);
+    cmd.env("LC_ALL", "C").current_dir(&call.cwd);
+    let out = tethered_output(&mut cmd, LADDER_WAIT).map_err(|e| format!("the search-list probe failed: {e}"))?;
+    if !out.status.success() {
+        return Err("the search-list probe failed".into());
+    }
+    let verbose = String::from_utf8_lossy(&out.stderr);
+    let ladder = read_ladder(&verbose).ok_or_else(|| "no search list".to_string())?;
+    if let Some(sheet) = sheet_from_ladder(&verbose, &ladder, &call.cwd, probe_started) {
+        file_answer_sheet(&shelf, &key, LADDER_SHEET_KIND, &sheet);
+    }
+    Ok(ladder)
+}
+
+/// The state of a candidate path: `Some(false)` absent, `Some(true)` present, `None` dangling or unreadable.
+fn presence(path: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+        Ok(_) => std::fs::metadata(path).is_ok().then_some(true),
+    }
+}
+
+/// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
+fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile: Option<&Path>, before: Option<(u64, u64, u64, i64, i64)>, compile_ms: u64) -> Result<ShelfKind, String> {
+    let line = &ready.line;
+    let cwd = &call.cwd;
+    if !ran.stdout.is_empty() {
+        return Err("the compiler wrote to stdout".into());
+    }
+    if own_depfile.is_some() && (memchr::memmem::find(&ran.stderr, b"-MD").is_some() || memchr::memmem::find(&ran.stderr, b"-MF").is_some()) {
+        return Err("stderr mentions the added depfile flags".into());
+    }
+    let object_path = cwd.join(&line.object);
+    let after = file_print(&object_path).ok_or("the compile wrote no object")?;
+    if !std::fs::symlink_metadata(&object_path).is_ok_and(|m| m.is_file()) || before == Some(after) {
+        return Err("the object did not change on disk".into());
+    }
+    let caller_depfile = match &line.depfile {
+        Some(mf) => Some(std::fs::read(cwd.join(mf)).map_err(|_| "the depfile was not written".to_string())?),
+        None => None,
+    };
+    let dep_text = match (own_depfile, &caller_depfile) {
+        (Some(own), _) => Some(std::fs::read(own).map_err(|_| "the compiler wrote no depfile".to_string())?),
+        (None, Some(bytes)) => Some(bytes.clone()),
+        (None, None) if line.lang == CcLang::Asm => None,
+        (None, None) => return Err("no depfile".into()),
+    };
+    let dep_text = dep_text.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut records: Vec<(String, String)> = Vec::new();
+    let mut headers = Vec::new();
+    let mut probes = ready.probes.clone();
+    for input in depfile_inputs(&dep_text) {
+        if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
+            continue;
+        }
+        if [".gch", ".pch", ".pcm"].iter().any(|ext| input.ends_with(ext)) {
+            return Err(format!("{input} is a precompiled header"));
+        }
+        let real = cwd.join(&input);
+        let sealed = ready.tool.sdk_roots.iter().any(|root| real.starts_with(root));
+        if !sealed {
+            let bytes = std::fs::read(&real).map_err(|e| format!("cannot read {input}: {e}"))?;
+            if let Some(taint) = text_taint(&bytes, false) {
+                return Err(format!("{input} uses {taint}"));
+            }
+            probes.extend(include_probes(&bytes).map_err(|e| format!("{input}: {e}"))?);
+            let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+            if !whizzler_depot::has_quiesced(&meta, ready.epoch) {
+                return Err(format!("{input} changed during the compile"));
+            }
+            records.push((input.clone(), hash_of_bytes(&bytes).as_str().to_string()));
+        }
+        headers.push(HeaderSeen { path: input, sealed });
+    }
+    let source_meta = std::fs::metadata(cwd.join(&line.source)).map_err(|e| e.to_string())?;
+    if !whizzler_depot::has_quiesced(&source_meta, ready.epoch) {
+        return Err("the source changed during the compile".into());
+    }
+    probes.sort();
+    probes.dedup();
+    if line.lang != CcLang::Asm {
+        let ladder = fetch_ladder(call, &ready.tool, line)?;
+        if let Some(lost) = headers.iter().find(|h| !header_placed(&h.path, &ladder, &line.source)) {
+            return Err(format!("cannot tell how {} was found", lost.path));
+        }
+        let facts = ShadowFacts { ladder: &ladder, roots: &line.roots, source: &line.source, headers: &headers, probes: &probes };
+        let (mut shadows, asked) = shadow_marks(&facts);
+        for forced in &line.forced {
+            shadows.push(format!("{forced}.gch"));
+            shadows.push(format!("{forced}.pch"));
+        }
+        if ready.tool.gnu {
+            shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
+        }
+        for spot in shadows {
+            match presence(&cwd.join(&spot)) {
+                Some(false) => records.push((spot, ABSENT.into())),
+                Some(true) => {} // exists and was not used: it cannot shadow
+                None => return Err(format!("{spot} is a dangling link")),
+            }
+        }
+        for spot in asked {
+            match presence(&cwd.join(&spot)) {
+                Some(false) => records.push((spot, ABSENT.into())),
+                Some(true) => records.push((spot, PRESENT.into())),
+                None => return Err(format!("{spot} is a dangling link")),
+            }
+        }
+    }
+    records.sort();
+    records.dedup();
+    if records.len() > RECORD_LIMIT_COUNT {
+        return Err("too many input records".into());
+    }
+    let object = std::fs::read(&object_path).map_err(|e| e.to_string())?;
+    let kind = pick_shelf(&ready.masks, &object, &ran.stderr, caller_depfile.as_deref());
+    let mut inputs = Vec::with_capacity(records.len());
+    for (path, value) in records {
+        let shaped = match kind {
+            ShelfKind::Shared => ready.masks.mask(&path)?,
+            ShelfKind::Exact if path.contains(MASK_MARK) => return Err(format!("{path} contains {MASK_MARK}")),
+            ShelfKind::Exact => path,
+        };
+        inputs.push((shaped, value));
+    }
+    let receipt = depot.put_bytes_digest(&object, false).map_err(|e| e.to_string())?;
+    let record = UnitRecord {
+        label: line.source.clone(),
+        created_secs: whizzler_depot::unix_now(),
+        compile_ms,
+        inputs,
+        env: Vec::new(),
+        outputs: vec![UnitOutput { rel_path: OBJECT_LEAF.into(), key: receipt.key, size: receipt.size, executable: false }],
+        depinfo: match &caller_depfile {
+            Some(bytes) => Some((DEPFILE_LEAF.into(), depot.payload_from(bytes).map_err(|e| e.to_string())?)),
+            None => None,
+        },
+        stderr: depot.payload_from(&ran.stderr).map_err(|e| e.to_string())?,
+        stdout: Payload::Empty,
+    };
+    match depot.write_unit_unsynced(&ready.keys.of(kind), &variant_key(&record.inputs, &[]), &record).map_err(|e| e.to_string())? {
+        WriteOutcome::Written => Ok(kind),
+        WriteOutcome::SkippedBusy => Err("another writer holds the entry".into()),
+    }
+}
+
+fn emit(streams: &mut CcStreams<'_>, stdout: &[u8], stderr: &[u8]) {
+    if !stdout.is_empty() {
+        let _ = streams.out.write_all(stdout);
+        let _ = streams.out.flush();
+    }
+    if !stderr.is_empty() {
+        let _ = streams.err.write_all(stderr);
+        let _ = streams.err.flush();
+    }
+}
+
+/// Runs one call through the built-in cache. Nothing but the compiler's own output
+/// (or a hit's recorded output) is written to `streams`.
+pub fn drive_cached(call: &CcCall, depot: &Depot, streams: &mut CcStreams<'_>) -> CcOutcome {
+    let ready = match ready_call(call) {
+        Ok(ready) => ready,
+        Err(why) => return CcOutcome::Passthrough(why),
+    };
+    let file = ready.line.source.clone();
+    let start_us = crate::session::epoch_micros();
+    if let Some((kind, found)) = seek_entry(depot, &ready, &call.cwd)
+        && let Ok(stderr) = bring_back(depot, &found, &ready.line, &call.cwd)
+    {
+        emit(streams, &[], &stderr);
+        return CcOutcome::Hit { file, kind, start_us, end_us: crate::session::epoch_micros(), identity: ready.identity };
+    }
+    let before = file_print(&call.cwd.join(&ready.line.object));
+    let own_depfile = (ready.line.depfile.is_none() && ready.line.lang != CcLang::Asm).then(|| spare_depfile(&call.env));
+    let extra: Vec<OsString> = match &own_depfile {
+        Some(path) => vec!["-MD".into(), "-MF".into(), path.clone().into_os_string()],
+        None => Vec::new(),
+    };
+    let started = std::time::Instant::now();
+    let ran = match spawn_true_compiler(call, &extra) {
+        Ok(ran) => ran,
+        Err(e) => return CcOutcome::Passthrough(format!("cannot run the compiler: {e}")),
+    };
+    let compile_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    emit(streams, &ran.stdout, &ran.stderr);
+    let code = RunCode::from_child_exit(ran.status);
+    let stored = if ran.status.success() {
+        shelve(call, &ready, depot, &ran, own_depfile.as_deref(), before, compile_ms)
+    } else {
+        Err(format!("the compiler exited with {}", code.0))
+    };
+    if let Some(path) = &own_depfile {
+        let _ = std::fs::remove_file(path);
+    }
+    CcOutcome::Compiled { file, code, stored, start_us, end_us: crate::session::epoch_micros(), identity: ready.identity }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh directory for one test, by its canonical path.
+    fn bench_dir(tag: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().canonicalize().expect("canonical temp dir");
+        let dir = tmp.join(format!("wz-cc-bench-{}-{tag}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clear bench dir");
+        }
+        std::fs::create_dir(&dir).expect("bench dir");
+        dir
+    }
+
+    #[test]
+    fn nativecc_search_list_probe_ignores_macro_definitions() {
+        let line = |defines: &[&str]| {
+            let mut args: Vec<OsString> = ["-O2", "-Iinc", "-isystem", "sys"].iter().map(OsString::from).collect();
+            args.extend(defines.iter().map(OsString::from));
+            args.extend(["-c", "f0.c", "-o", "f0.o"].iter().map(OsString::from));
+            read_cc_line("cc", &args).unwrap()
+        };
+        let plain = ladder_words(&line(&[]));
+        assert_eq!(ladder_words(&line(&["-DNCC_VAL=1", "-UOLD", "-D", "SPLIT=2"])), plain);
+        assert!(plain.iter().any(|w| w == "-Iinc") && plain.iter().any(|w| w == "sys"), "{plain:?}");
+        assert!(!plain.iter().any(|w| w == "f0.c"));
+    }
+
+    #[test]
+    fn nativecc_records_check_hashes_absence_and_presence() {
+        let dir = bench_dir("records");
+        std::fs::write(dir.join("h.h"), b"int x;\n").unwrap();
+        let masks = PathMasks::new(&dir, None, None);
+        let sha = digest_file(&dir.join("h.h")).unwrap().0.as_str().to_string();
+        let records = vec![("h.h".to_string(), sha), ("shadow/h.h".to_string(), ABSENT.into()), ("h.h".to_string(), PRESENT.into())];
+        assert!(records_hold(&records, &masks, &dir));
+        std::fs::create_dir_all(dir.join("shadow")).unwrap();
+        std::fs::write(dir.join("shadow/h.h"), b"int y;\n").unwrap();
+        assert!(!records_hold(&records, &masks, &dir), "a new shadowing header misses");
+        std::fs::remove_file(dir.join("shadow/h.h")).unwrap();
+        std::fs::write(dir.join("h.h"), b"int z;\n").unwrap();
+        assert!(!records_hold(&records, &masks, &dir), "a changed header misses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn drive_quietly(call: &CcCall, depot: &Depot) -> CcOutcome {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        drive_cached(call, depot, &mut CcStreams { out: &mut out, err: &mut err })
+    }
+
+    /// The real compiler on this host, if any (`cc` on PATH outside alias dirs).
+    fn host_cc(env: &ConductorEnv) -> Option<PathBuf> {
+        let me = std::env::current_exe().ok()?;
+        crate::nativecc::alias::seek_real_tool("cc", env, &me)
+    }
+
+    #[test]
+    fn nativecc_real_compile_misses_then_hits() {
+        let mut env = ConductorEnv::inherit();
+        for name in crate::nativecc::screen::UNSEEN_COMPILER_VARS {
+            env.remove(name);
+        }
+        env.remove(names::OUT_DIR);
+        if cfg!(target_os = "macos") && env.get(names::SDKROOT).is_none() {
+            let sdk = Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk");
+            if sdk.is_dir() {
+                env.set(names::SDKROOT, sdk.as_os_str());
+            }
+        }
+        let Some(real) = host_cc(&env) else {
+            eprintln!("skipped: no C compiler on PATH");
+            return;
+        };
+        let dir = bench_dir("compile");
+        // Probe answers go to a scratch home, never the user's.
+        env.set(names::HOME, dir.join("home").as_os_str());
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+        std::fs::write(dir.join("inc/val.h"), b"#define WZ_VAL 41\n").unwrap();
+        std::fs::write(dir.join("src/a.c"), b"#include \"val.h\"\nint wz_answer(void) { return WZ_VAL + 1; }\n").unwrap();
+        // Inputs must be settled before the compile starts.
+        std::thread::sleep(Duration::from_millis(1100));
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let call = |args: &str| CcCall {
+            driver: "cc".into(),
+            real: real.clone(),
+            args: args.split_whitespace().map(OsString::from).collect(),
+            env: env.clone(),
+            cwd: dir.clone(),
+            stderr_tty: false,
+        };
+        let words = "-O1 -Iinc -c src/a.c -o out/a.o";
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        match drive_quietly(&call(words), &depot) {
+            CcOutcome::Compiled { code, stored, .. } => {
+                assert_eq!(code, RunCode::OK);
+                if let Err(why) = &stored {
+                    eprintln!("skipped: the host compile was not stored ({why})");
+                    return;
+                }
+            }
+            other => panic!("first run: {other:?}"),
+        }
+        let first = std::fs::read(dir.join("out/a.o")).unwrap();
+        std::fs::remove_file(dir.join("out/a.o")).unwrap();
+        match drive_quietly(&call(words), &depot) {
+            CcOutcome::Hit { .. } => {}
+            other => panic!("second run: {other:?}"),
+        }
+        assert_eq!(std::fs::read(dir.join("out/a.o")).unwrap(), first);
+        // An object left zero-filled at the right size (an unflushed write and a crash) is
+        // never restored: the call compiles again and the object is right.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key = whizzler_depot::hash_of_bytes(&first);
+            let bare = depot.bare_path(&key);
+            std::fs::set_permissions(&bare, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(&bare, vec![0u8; first.len()]).unwrap();
+            std::fs::remove_file(dir.join("out/a.o")).unwrap();
+            assert!(matches!(drive_quietly(&call(words), &depot), CcOutcome::Compiled { .. }), "a damaged object is not a hit");
+            assert_eq!(std::fs::read(dir.join("out/a.o")).unwrap(), first);
+            assert!(matches!(drive_quietly(&call(words), &depot), CcOutcome::Hit { .. }), "stored again");
+            assert_eq!(std::fs::read(dir.join("out/a.o")).unwrap(), first);
+        }
+        // A header that would shadow inc/val.h from the source's directory makes it miss.
+        std::fs::write(dir.join("src/val.h"), b"#define WZ_VAL 1\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(matches!(drive_quietly(&call(words), &depot), CcOutcome::Compiled { .. }));
+        // Uncacheable calls are handed back untouched.
+        assert!(matches!(drive_quietly(&call("-E src/a.c -o out/a.i"), &depot), CcOutcome::Passthrough(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

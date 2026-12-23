@@ -1,0 +1,559 @@
+//! The recorded invocation of one crate (D5 "recipe"):
+//! `<P>/.whizzler-delta/recipes/<artifact file name>.recipe.json`.
+//!
+//! Written only after a full compile that also wrote the plugin's delta baseline, so the
+//! source stamps describe exactly the baseline. Never holds `WHIZZLER_DELTA`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use wz_runtime::conductor::driver_contract::delta_dir_for;
+
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::pool::wire::CrewOrder;
+use crate::rustcwrap::depinfo::split_make_words;
+
+pub const RECIPES_DIR: &str = "recipes";
+const RECIPE_SUFFIX: &str = ".recipe.json";
+const RECIPE_FORMAT: u64 = 1;
+
+/// Variables never recorded: per-build diagnostics, per-process session state, the
+/// scheduler seat and the delta mode (re-supplied from the current build on use).
+const UNRECORDED: [&str; 15] = [
+    names::DELTA,
+    names::TIME,
+    names::TIMINGS_LOG,
+    names::GENERIC_CACHE_STATS,
+    names::SESSION,
+    names::CLOCK_RUN_ID,
+    names::ROLE_WRAPPER,
+    names::ROLE_RUSTDOC,
+    names::CARGO_MAKEFLAGS,
+    names::MAKEFLAGS,
+    names::RUSTC_WRAPPER,
+    names::RUSTC_WORKSPACE_WRAPPER,
+    names::TREE_FRESH,
+    names::SPLICE_COLD,
+    crate::hotedit::SPLICE_HARNESS_ENV,
+];
+
+/// A file's metadata identity (size, mtime, device, inode, ctime) and optional SHA-256
+/// content digest for lazy verification when inode metadata changes without size/mtime change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub len: u64,
+    pub mod_ns: u128,
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime_ns: u128,
+    pub content_hash: Option<[u8; 32]>,
+}
+
+fn stat_meta(meta: &std::fs::Metadata) -> Option<(u64, u128, u64, u64, u128)> {
+    let len = meta.len();
+    let mod_ns = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    #[cfg(unix)]
+    let (dev, ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u128::try_from(meta.ctime()).unwrap_or(0);
+        let nsecs = u128::try_from(meta.ctime_nsec()).unwrap_or(0);
+        (meta.dev(), meta.ino(), secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+    Some((len, mod_ns, dev, ino, ctime_ns))
+}
+
+fn hash_file(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finish())
+}
+
+pub(crate) fn hex_encode_32(bytes: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(bytes[i * 2])?;
+        let lo = nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+impl SourceStamp {
+    pub fn of(path: &Path) -> Option<SourceStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        let (len, mod_ns, dev, ino, ctime_ns) = stat_meta(&meta)?;
+        let content_hash = hash_file(path);
+        Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
+    }
+
+    /// Zero-read fast path: a single `stat(2)` call checks `(dev, ino, len, mod_ns, ctime_ns)`.
+    /// Only when `(len, mod_ns)` match and `(dev, ino, ctime_ns)` differ does this lazily
+    /// hash `path` and compare against `content_hash`.
+    pub fn matches(&self, path: &Path) -> bool {
+        self.matches_allowing_revert(path, || false)
+    }
+
+    /// Like [`SourceStamp::matches`], but when `(len, mod_ns)` match, `(dev, ino, ctime_ns)`
+    /// differ, and `content_hash` matches the recorded baseline, consults `has_live_delta`
+    /// so a same-size, same-mtime revert back to baseline bytes while a delta is patched on
+    /// disk is still detected as a change (restoring the pristine binary).
+    pub fn matches_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
+            return false;
+        };
+        if len != self.len || mod_ns != self.mod_ns {
+            return false;
+        }
+        let has_inode_meta = self.dev != 0 || self.ino != 0 || self.ctime_ns != 0;
+        if has_inode_meta && dev == self.dev && ino == self.ino && ctime_ns == self.ctime_ns {
+            return true;
+        }
+        if let Some(expected_hash) = self.content_hash {
+            if hash_file(path) != Some(expected_hash) {
+                return false;
+            }
+            return !has_live_delta();
+        }
+        !has_inode_meta
+    }
+
+    /// Returns `true` ONLY when `stat` shows `(len, mod_ns)` equal to `self`,
+    /// `(dev, ino, ctime_ns)` changed, AND either `hash_file(path) != self.content_hash`
+    /// or `has_live_delta` is true (a same-size, same-mtime revert back to baseline bytes
+    /// while a delta is patched on disk).
+    pub fn is_spoofed_same_size_mtime(&self, path: &Path) -> bool {
+        self.is_spoofed_same_size_mtime_allowing_revert(path, || false)
+    }
+
+    /// Like [`SourceStamp::is_spoofed_same_size_mtime`], also returning `true` on a
+    /// same-size, same-mtime revert when `has_live_delta` returns `true`.
+    pub fn is_spoofed_same_size_mtime_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
+            return false;
+        };
+        if len != self.len || mod_ns != self.mod_ns {
+            return false;
+        }
+        let has_inode_meta = self.dev != 0 || self.ino != 0 || self.ctime_ns != 0;
+        if !has_inode_meta || (dev == self.dev && ino == self.ino && ctime_ns == self.ctime_ns) {
+            return false;
+        }
+        if let Some(expected_hash) = self.content_hash {
+            if hash_file(path) != Some(expected_hash) {
+                return true;
+            }
+            return has_live_delta();
+        }
+        false
+    }
+
+    /// Returns `true` when `recorded` matches the current file at `path` (including both
+    /// being absent).
+    pub fn matches_opt(recorded: Option<&SourceStamp>, path: &Path, has_live_delta: impl FnOnce() -> bool) -> bool {
+        match recorded {
+            Some(stamp) => stamp.matches_allowing_revert(path, has_live_delta),
+            None => std::fs::metadata(path).is_err(),
+        }
+    }
+
+    fn render(self) -> Value {
+        json!({
+            "len": self.len,
+            "mod_ns": self.mod_ns.to_string(),
+            "dev": self.dev,
+            "ino": self.ino,
+            "ctime_ns": self.ctime_ns.to_string(),
+            "content_hash": self.content_hash.map(hex_encode_32),
+        })
+    }
+
+    fn parse(v: &Value) -> Option<SourceStamp> {
+        let dev = v.get("dev").and_then(Value::as_u64).unwrap_or(0);
+        let ino = v.get("ino").and_then(Value::as_u64).unwrap_or(0);
+        let ctime_ns = v.get("ctime_ns").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let content_hash = match v.get("content_hash") {
+            Some(Value::String(hex)) => Some(hex_decode_32(hex)?),
+            Some(Value::Null) | None => None,
+            _ => return None,
+        };
+        Some(SourceStamp {
+            len: v.get("len")?.as_u64()?,
+            mod_ns: v.get("mod_ns")?.as_str()?.parse().ok()?,
+            dev,
+            ino,
+            ctime_ns,
+            content_hash,
+        })
+    }
+}
+
+/// One recorded crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    /// The rlib, or the executable for a binary crate.
+    pub rlib: PathBuf,
+    pub depinfo: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub rustc: PathBuf,
+    pub argv: Vec<String>,
+    pub envs: Vec<(String, String)>,
+    pub pkg_home: Option<PathBuf>,
+    pub tree_top: Option<PathBuf>,
+    pub setup_print: String,
+    /// Every input in the baseline's dep-info, with its stamp at baseline time.
+    pub base_stamps: BTreeMap<PathBuf, SourceStamp>,
+    /// Binary-owned extras: crate name, whether the artifact is an executable, the
+    /// stamps of the artifact and the plugin's ABI baseline when recorded, and the
+    /// `# env-dep:` values the baseline saw.
+    pub krate: String,
+    pub exe: bool,
+    pub rlib_stamp: String,
+    pub abi_stamp: String,
+    pub env_deps: Vec<(String, Option<String>)>,
+}
+
+/// `<delta dir>/recipes/<leaf>.recipe.json`.
+pub fn recipe_path(artifact: &Path) -> PathBuf {
+    let leaf = artifact.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+    delta_dir_for(artifact).join(RECIPES_DIR).join(format!("{leaf}{RECIPE_SUFFIX}"))
+}
+
+/// Drops the recorded variables that must never be replayed.
+pub fn recordable_env(env: &ConductorEnv) -> Vec<(String, String)> {
+    env.pairs()
+        .into_iter()
+        .filter(|(k, _)| !UNRECORDED.iter().any(|n| crate::envplan::child::names_match(k, std::ffi::OsStr::new(n))))
+        .filter(|(k, _)| !k.to_str().is_some_and(|k| k.starts_with("__WHIZZLER_SLOT_") || k.starts_with(names::DELTA)))
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// `doc[key]` as a list of `[name, second, …]` rows (a string name; `second` left raw).
+fn json_pairs<'v>(doc: &'v Value, key: &str) -> Option<Vec<(String, &'v Value)>> {
+    let rows = doc.get(key)?.as_array()?;
+    rows.iter()
+        .map(|row| match row.as_array()?.as_slice() {
+            [name, second, ..] => Some((name.as_str()?.to_owned(), second)),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Recipe {
+    pub fn render(&self) -> String {
+        let stamps: serde_json::Map<String, Value> =
+            self.base_stamps.iter().map(|(p, s)| (p.to_string_lossy().into_owned(), s.render())).collect();
+        // Pairs serialise as two-element arrays; an unset env-dep value as `null`.
+        json!({
+            "recipe": RECIPE_FORMAT,
+            "rlib": self.rlib.to_string_lossy(),
+            "depinfo": self.depinfo.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "cwd": self.cwd.to_string_lossy(),
+            "rustc": self.rustc.to_string_lossy(),
+            "argv": self.argv,
+            "envs": self.envs,
+            "pkg_home": self.pkg_home.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "tree_top": self.tree_top.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "setup_print": self.setup_print,
+            "base_stamps": stamps,
+            "crate": self.krate,
+            "exe": self.exe,
+            "rlib_stamp": self.rlib_stamp,
+            "abi_stamp": self.abi_stamp,
+            "env_deps": self.env_deps,
+        })
+        .to_string()
+    }
+
+    pub fn parse(text: &str) -> Option<Recipe> {
+        let doc: Value = serde_json::from_str(text).ok()?;
+        if doc.get("recipe")?.as_u64()? != RECIPE_FORMAT {
+            return None;
+        }
+        let word = |key: &str| doc.get(key).and_then(Value::as_str);
+        let argv: Vec<String> = serde_json::from_value(doc.get("argv")?.clone()).ok()?;
+        let mut envs = Vec::new();
+        for (name, value) in json_pairs(&doc, "envs")? {
+            envs.push((name, value.as_str()?.to_owned()));
+        }
+        let env_deps = json_pairs(&doc, "env_deps")?.into_iter().map(|(name, value)| (name, value.as_str().map(str::to_owned))).collect();
+        let mut base_stamps = BTreeMap::new();
+        for (file, stamp) in doc.get("base_stamps")?.as_object()? {
+            base_stamps.insert(PathBuf::from(file), SourceStamp::parse(stamp)?);
+        }
+        Some(Recipe {
+            exe: doc.get("exe")?.as_bool()?,
+            krate: word("crate")?.to_owned(),
+            setup_print: word("setup_print")?.to_owned(),
+            rlib_stamp: word("rlib_stamp")?.to_owned(),
+            abi_stamp: word("abi_stamp")?.to_owned(),
+            rlib: word("rlib")?.into(),
+            cwd: word("cwd")?.into(),
+            rustc: word("rustc")?.into(),
+            depinfo: word("depinfo").map(PathBuf::from),
+            pkg_home: word("pkg_home").map(PathBuf::from),
+            tree_top: word("tree_top").map(PathBuf::from),
+            argv,
+            envs,
+            base_stamps,
+            env_deps,
+        })
+    }
+
+    pub fn read(path: &Path) -> Option<Recipe> {
+        Recipe::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    pub fn write(&self) -> std::io::Result<()> {
+        whizzler_depot::swap_in_owner_note(&recipe_path(&self.rlib), self.render().as_bytes())
+    }
+
+    /// Every recipe of one profile directory's `.whizzler-delta`.
+    pub fn read_all(delta_dir: &Path) -> Vec<Recipe> {
+        let Ok(entries) = std::fs::read_dir(delta_dir.join(RECIPES_DIR)) else { return Vec::new() };
+        let mut out: Vec<Recipe> = entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(RECIPE_SUFFIX)))
+            .filter_map(|e| Recipe::read(&e.path()))
+            .collect();
+        out.sort_by(|a, b| a.rlib.cmp(&b.rlib));
+        out
+    }
+
+    /// The plugin named by the recorded `-Zcodegen-backend=`.
+    pub fn plugin(&self) -> Option<PathBuf> {
+        let mut words = self.argv.iter();
+        while let Some(w) = words.next() {
+            if let Some(p) = w.strip_prefix("-Zcodegen-backend=") {
+                return Some(PathBuf::from(p));
+            }
+            if w == "-Z"
+                && let Some(p) = words.next().and_then(|n| n.strip_prefix("codegen-backend="))
+            {
+                return Some(PathBuf::from(p));
+            }
+        }
+        None
+    }
+
+    pub fn engine_id(&self) -> Option<String> {
+        self.envs.iter().find(|(k, _)| k == names::GEN_ENGINE).map(|(_, v)| v.clone())
+    }
+
+    pub fn replay_env(&self) -> ConductorEnv {
+        ConductorEnv::seeded_with(self.envs.iter().map(|(k, v)| (k.into(), v.into())))
+    }
+
+    /// A request that only runs analysis: nothing is written into the target dir and
+    /// Cargo's incremental session is left alone.
+    pub fn prewarm_order(&self) -> Option<CrewOrder> {
+        let mut args = Vec::with_capacity(self.argv.len());
+        let mut words = self.argv.iter();
+        while let Some(w) = words.next() {
+            if w == "--emit" {
+                words.next();
+                args.push("--emit=metadata".to_string());
+            } else if w.starts_with("--emit=") {
+                args.push("--emit=metadata".to_string());
+            } else {
+                args.push(w.clone());
+            }
+        }
+        Some(CrewOrder {
+            cwd: self.cwd.clone(),
+            args,
+            env: crate::pool::crew_env(&self.replay_env()),
+            strip_incremental: Some(true),
+            prewarm: true,
+            ..CrewOrder::default()
+        })
+    }
+}
+
+/// The inputs and `# env-dep:` lines of a dep-info file (first rule only).
+pub fn read_depinfo(text: &str) -> (Vec<PathBuf>, Vec<(String, Option<String>)>) {
+    let env_deps = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# env-dep:"))
+        .map(|dep| match dep.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(unescape_env(value))),
+            None => (dep.to_owned(), None),
+        })
+        .collect();
+    let first_rule = text.lines().filter(|line| !line.trim().is_empty() && !line.starts_with('#')).find_map(split_rule);
+    let inputs = first_rule.map_or_else(Vec::new, |(_target, deps)| split_make_words(deps).into_iter().map(PathBuf::from).collect());
+    (inputs, env_deps)
+}
+
+/// `target: deps`, where the separator is the first `: ` not escaped (Windows drive
+/// letters `C:\` never end a target).
+fn split_rule(line: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
+    let (colon, _) = line.char_indices().find(|&(at, c)| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        escaped = c == '\\';
+        c == ':' && matches!(line.as_bytes().get(at + 1), None | Some(b' '))
+    })?;
+    Some((&line[..colon], &line[colon + 1..]))
+}
+
+/// rustc escapes `\n` and `\\` in env-dep values; any other escaped character stands for itself.
+fn unescape_env(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut escaping = false;
+    for c in v.chars() {
+        match (escaping, c) {
+            (false, '\\') => {
+                escaping = true;
+                continue;
+            }
+            (true, 'n') => out.push('\n'),
+            (_, plain) => out.push(plain),
+        }
+        escaping = false;
+    }
+    if escaping {
+        out.push('\\');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Recipe {
+        let mut stamps = BTreeMap::new();
+        stamps.insert(
+            PathBuf::from("/w/lib/src/lib.rs"),
+            SourceStamp {
+                len: 10,
+                mod_ns: 1_700_000_000_123_456_789,
+                dev: 7,
+                ino: 42,
+                ctime_ns: 1_700_000_000_999_000_000,
+                content_hash: Some([0xab; 32]),
+            },
+        );
+        Recipe {
+            rlib: PathBuf::from("/w/target/debug/deps/libgatelib-1.rlib"),
+            depinfo: Some(PathBuf::from("/w/target/debug/deps/gatelib-1.d")),
+            cwd: PathBuf::from("/w/lib"),
+            rustc: PathBuf::from("/tc/bin/rustc"),
+            argv: vec!["--crate-name".into(), "gatelib".into(), "--remap-path-prefix=/w=/whizzler-workspace".into()],
+            envs: vec![("CARGO_PKG_NAME".into(), "gatelib".into()), (names::GEN_ENGINE.into(), "whizzler:ab".into())],
+            pkg_home: Some(PathBuf::from("/w/lib")),
+            tree_top: Some(PathBuf::from("/w")),
+            setup_print: "cfg1".into(),
+            base_stamps: stamps,
+            krate: "gatelib".into(),
+            exe: false,
+            rlib_stamp: "1 2 3".into(),
+            abi_stamp: "4 5".into(),
+            env_deps: vec![("FOO".into(), Some("a b".into())), ("BAR".into(), None)],
+        }
+    }
+
+    #[test]
+    fn recipe_round_trips_and_is_named_after_the_artifact() {
+        let r = sample();
+        assert_eq!(Recipe::parse(&r.render()).unwrap(), r);
+        assert_eq!(recipe_path(&r.rlib), Path::new("/w/target/debug/.whizzler-delta/recipes/libgatelib-1.rlib.recipe.json"));
+        assert_eq!(r.engine_id().as_deref(), Some("whizzler:ab"));
+        assert!(r.render().contains("--remap-path-prefix="), "the remap flags of the cold build are kept");
+    }
+
+    #[test]
+    fn recipe_never_records_the_delta_mode_or_diagnostics() {
+        let listed = "WHIZZLER_DELTA=refresh WHIZZLER_DELTA_TRACE=1 WHIZZLER_TIME=1 __WHIZZLER_SESSION=/s \
+                      __WHIZZLER_SLOT_DIR=/x CARGO_MAKEFLAGS=-j CARGO_PKG_NAME=a __WHIZZLER_GEN_ENGINE=whizzler:1";
+        let env = ConductorEnv::seeded_with(listed.split_whitespace().filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.into(), v.into())));
+        let kept = recordable_env(&env);
+        let expected = [("CARGO_PKG_NAME", "a"), ("__WHIZZLER_GEN_ENGINE", "whizzler:1")];
+        assert!(kept.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(expected), "{kept:?}");
+        let mut r = sample();
+        r.envs = kept;
+        assert!(!r.render().contains("WHIZZLER_DELTA"));
+    }
+
+    #[test]
+    fn recipe_reads_dep_info_inputs_and_env_deps() {
+        let text = "/t/deps/libg-1.rmeta: /w/src/lib.rs /w/src/a\\ b.rs C:\\x\\y.rs\n\n/w/src/lib.rs:\n\n# env-dep:FOO=x\\ny\n# env-dep:BAR\n";
+        let (inputs, deps) = read_depinfo(text);
+        assert_eq!(inputs, vec![PathBuf::from("/w/src/lib.rs"), PathBuf::from("/w/src/a b.rs"), PathBuf::from("C:\\x\\y.rs")]);
+        assert_eq!(deps, vec![("FOO".to_string(), Some("x\ny".to_string())), ("BAR".to_string(), None)]);
+    }
+
+    #[test]
+    fn rule_split_skips_escapes_and_env_values_unescape() {
+        let rules = [
+            ("a: b", Some(("a", " b"))),
+            ("a:b: c", Some(("a:b", " c"))),
+            ("a\\: b: c", Some(("a\\: b", " c"))),
+            ("a\\\\: b", Some(("a\\\\", " b"))),
+            ("\\é: z", Some(("\\é", " z"))),
+            ("é:", Some(("é", ""))),
+            ("a\\:", None),
+            ("x\\", None),
+            ("", None),
+        ];
+        for (line, want) in rules {
+            assert_eq!(split_rule(line), want, "{line:?}");
+        }
+        let values = [("a\\nb", "a\nb"), ("a\\\\nb", "a\\nb"), ("a\\rb", "arb"), ("a\\\\", "a\\"), ("\\\\\\", "\\\\"), ("x\\é", "xé")];
+        for (raw, want) in values {
+            assert_eq!(unescape_env(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn recipe_prewarm_writes_nothing() {
+        let mut r = sample();
+        r.argv = vec!["--emit=dep-info,metadata,link".into(), "-Zcodegen-backend=/p/plugin.dylib".into()];
+        let order = r.prewarm_order().unwrap();
+        assert_eq!(order.args[0], "--emit=metadata");
+        assert!(order.prewarm && order.strip_incremental == Some(true));
+        assert_eq!(r.plugin(), Some(PathBuf::from("/p/plugin.dylib")));
+    }
+}

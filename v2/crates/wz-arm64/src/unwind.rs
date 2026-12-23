@@ -1,0 +1,801 @@
+//! Unwind descriptions for the frames built by [`crate::frame`].
+//!
+//! Apple compact unwind, `UNWIND_ARM64_MODE_FRAME`: the unwinder recovers
+//! `sp = x29 + 16`, `x29`/`x30` from `[x29]`, then walks callee-saved pairs
+//! downward from `x29 - 8` in the fixed order x19/x20, x21/x22, ..., x27/x28,
+//! d8/d9, ..., d14/d15 (first register of each pair at the higher address). The
+//! prologue stores exactly that layout, so every frame produced by this backend is
+//! expressible in compact form. [`dwarf_record`] describes the same frame as DWARF
+//! CFI (used when compact unwind is disabled, and as documentation of the frame).
+
+use std::collections::HashMap;
+
+use wz_ir::BlockId;
+use wz_obj::{
+    CfiOp, ItaniumAction, ItaniumCallSite, ItaniumLsda, ObjSymbolId, UNWIND_ARM64_MODE_DWARF,
+    UNWIND_ARM64_MODE_FRAME, UNWIND_ARM64_MODE_FRAMELESS, UNWIND_ARM64_MODE_MASK, UNWIND_HAS_LSDA,
+    UnwindRecord, WinArm64EpilogScope, WinArm64UnwindData,
+};
+
+use crate::enc::SymRef;
+use crate::frame::FrameLayout;
+
+/// Compact-unwind pair bits.
+pub const FRAME_X19_X20: u32 = 0x0000_0001;
+pub const FRAME_X21_X22: u32 = 0x0000_0002;
+pub const FRAME_X23_X24: u32 = 0x0000_0004;
+pub const FRAME_X25_X26: u32 = 0x0000_0008;
+pub const FRAME_X27_X28: u32 = 0x0000_0010;
+pub const FRAME_D8_D9: u32 = 0x0000_0100;
+pub const FRAME_D10_D11: u32 = 0x0000_0200;
+pub const FRAME_D12_D13: u32 = 0x0000_0400;
+pub const FRAME_D14_D15: u32 = 0x0000_0800;
+
+/// The compact encoding of `layout`.
+pub fn compact_encoding(layout: &FrameLayout) -> u32 {
+    if layout.frameless {
+        let units = layout.locals_size / 16;
+        if layout.locals_size % 16 == 0 && units <= 0x0fff {
+            return UNWIND_ARM64_MODE_FRAMELESS | ((units as u32) << 12);
+        }
+        return UNWIND_ARM64_MODE_DWARF;
+    }
+    if layout.shrink_wrap.is_some() {
+        return UNWIND_ARM64_MODE_DWARF;
+    }
+    let mut enc = UNWIND_ARM64_MODE_FRAME;
+    for &(lo, _) in &layout.gpr_pairs {
+        enc |= match lo {
+            19 => FRAME_X19_X20,
+            21 => FRAME_X21_X22,
+            23 => FRAME_X23_X24,
+            25 => FRAME_X25_X26,
+            _ => FRAME_X27_X28,
+        };
+    }
+    for &(lo, _) in &layout.fpr_pairs {
+        enc |= match lo {
+            8 => FRAME_D8_D9,
+            10 => FRAME_D10_D11,
+            12 => FRAME_D12_D13,
+            _ => FRAME_D14_D15,
+        };
+    }
+    enc
+}
+
+/// Compact unwind record (`UNWIND_ARM64_MODE_FRAME`).
+pub fn compact_record(layout: &FrameLayout) -> UnwindRecord {
+    UnwindRecord::MachoCompact {
+        encoding: compact_encoding(layout),
+        fallback_cfi: None,
+        lsda: None,
+        personality: None,
+    }
+}
+
+/// DWARF register numbers: `x0..x30` = 0..30, `sp` = 31, `v0..v31` = 64..95.
+const DW_FP: u16 = 29;
+const DW_LR: u16 = 30;
+const DW_SP: u16 = 31;
+
+/// Resolved byte offsets for shrink-wrapped DWARF CFI emission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShrinkWrapOffsets {
+    /// Byte offset where `slow_bb`'s prologue begins.
+    pub slow_prolog_offset: u32,
+    /// `(start, end)` byte range of the fast-path early-return block `ret_bb`.
+    pub ret_bb_range: (u32, u32),
+    /// `(start, end)` byte ranges of every slow-path epilogue (`sub sp..; ldp..; ret`).
+    pub slow_epilog_ranges: Vec<(u32, u32)>,
+}
+
+fn push_framed_prolog_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
+    // stp x29, x30, [sp, #-16]!
+    ops.push(CfiOp::AdvanceLoc(4));
+    ops.push(CfiOp::DefCfaOffset(16));
+    ops.push(CfiOp::Offset {
+        reg: DW_FP,
+        offset: -16,
+    });
+    ops.push(CfiOp::Offset {
+        reg: DW_LR,
+        offset: -8,
+    });
+    // mov x29, sp
+    ops.push(CfiOp::AdvanceLoc(4));
+    ops.push(CfiOp::DefCfaRegister(DW_FP));
+    // Callee-saved pairs: first register of pair k at fp - 8 - 16k, second at fp - 16 - 16k;
+    // relative to CFA (= fp + 16): -24 - 16k and -32 - 16k.
+    let mut k = 0i64;
+    for &(lo, hi) in &layout.gpr_pairs {
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: u16::from(lo),
+            offset: -24 - 16 * k,
+        });
+        ops.push(CfiOp::Offset {
+            reg: u16::from(hi),
+            offset: -32 - 16 * k,
+        });
+        k += 1;
+    }
+    for &(lo, hi) in &layout.fpr_pairs {
+        ops.push(CfiOp::AdvanceLoc(4));
+        ops.push(CfiOp::Offset {
+            reg: 64 + u16::from(lo),
+            offset: -24 - 16 * k,
+        });
+        ops.push(CfiOp::Offset {
+            reg: 64 + u16::from(hi),
+            offset: -32 - 16 * k,
+        });
+        k += 1;
+    }
+}
+
+fn push_restore_to_initial_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
+    ops.push(CfiOp::DefCfa {
+        reg: DW_SP,
+        offset: 0,
+    });
+    ops.push(CfiOp::Restore(DW_FP));
+    ops.push(CfiOp::Restore(DW_LR));
+    for &(lo, hi) in &layout.gpr_pairs {
+        ops.push(CfiOp::Restore(u16::from(lo)));
+        ops.push(CfiOp::Restore(u16::from(hi)));
+    }
+    for &(lo, hi) in &layout.fpr_pairs {
+        ops.push(CfiOp::Restore(64 + u16::from(lo)));
+        ops.push(CfiOp::Restore(64 + u16::from(hi)));
+    }
+}
+
+/// CFI program for the prologue emitted by `emit` (one advance per instruction).
+pub fn frame_cfi(layout: &FrameLayout) -> Vec<CfiOp> {
+    if layout.frameless {
+        return if layout.locals_size > 0 {
+            vec![
+                CfiOp::AdvanceLoc(4),
+                CfiOp::DefCfaOffset(layout.locals_size),
+            ]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut ops = Vec::new();
+    push_framed_prolog_cfi(&mut ops, layout);
+    ops
+}
+
+/// Builds accurate DWARF CFI for a shrink-wrapped function using `RememberState`
+/// and `RestoreState` around the fast-path `ret_bb` and slow-path epilogues.
+pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec<CfiOp> {
+    let mut ops = Vec::new();
+    if offsets.slow_prolog_offset > 0 {
+        ops.push(CfiOp::AdvanceLoc(offsets.slow_prolog_offset));
+    }
+    push_framed_prolog_cfi(&mut ops, layout);
+    let prolog_cfi_bytes = 4 * (2 + layout.gpr_pairs.len() + layout.fpr_pairs.len()) as u32;
+    let mut cur_pc = offsets.slow_prolog_offset + prolog_cfi_bytes;
+
+    // Collect every region after the slow prologue where the frame is inactive (`ret_bb`
+    // if laid out after `slow_bb`, plus each slow-path epilogue).
+    #[derive(Clone, Copy)]
+    struct Window {
+        start: u32,
+        restore_at: u32,
+        end: u32,
+    }
+    let mut windows: Vec<Window> = Vec::new();
+    let (r_start, r_end) = offsets.ret_bb_range;
+    if r_start >= cur_pc && r_end > r_start {
+        windows.push(Window {
+            start: r_start,
+            restore_at: r_start,
+            end: r_end,
+        });
+    }
+    for &(ep_start, ep_end) in &offsets.slow_epilog_ranges {
+        if ep_start >= cur_pc && ep_end > ep_start {
+            // Epilogue restores `sp` and `x29`/`x30` right before its final `ret` (last 4B).
+            let ret_at = ep_end.saturating_sub(4).max(ep_start);
+            windows.push(Window {
+                start: ep_start,
+                restore_at: ret_at,
+                end: ep_end,
+            });
+        }
+    }
+    windows.sort_by_key(|w| w.start);
+
+    for w in windows {
+        if w.start < cur_pc {
+            continue;
+        }
+        if w.start > cur_pc {
+            ops.push(CfiOp::AdvanceLoc(w.start - cur_pc));
+            cur_pc = w.start;
+        }
+        ops.push(CfiOp::RememberState);
+        if w.restore_at > cur_pc {
+            ops.push(CfiOp::AdvanceLoc(w.restore_at - cur_pc));
+            cur_pc = w.restore_at;
+        }
+        push_restore_to_initial_cfi(&mut ops, layout);
+        if w.end > cur_pc {
+            ops.push(CfiOp::AdvanceLoc(w.end - cur_pc));
+            cur_pc = w.end;
+        }
+        ops.push(CfiOp::RestoreState);
+    }
+    ops
+}
+
+/// DWARF-only unwind record for `layout`.
+pub fn dwarf_record(layout: &FrameLayout) -> UnwindRecord {
+    UnwindRecord::MachoCompact {
+        encoding: UNWIND_ARM64_MODE_DWARF,
+        fallback_cfi: Some(frame_cfi(layout)),
+        lsda: None,
+        personality: None,
+    }
+}
+
+/// Mach-O unwind record: uses native compact unwind (`UNWIND_ARM64_MODE_FRAME` or
+/// `UNWIND_ARM64_MODE_FRAMELESS`, with `UNWIND_HAS_LSDA` when an LSDA is present)
+/// whenever `layout` is compact-representable and `!force_dwarf`; falls back to
+/// `UNWIND_ARM64_MODE_DWARF` + `__eh_frame` CFI only when `force_dwarf` is set,
+/// shrink-wrapping is active, or `compact_encoding` cannot represent the frame.
+pub fn macho_record(
+    layout: &FrameLayout,
+    force_dwarf: bool,
+    lsda: Option<ItaniumLsda>,
+    personality: Option<ObjSymbolId>,
+) -> UnwindRecord {
+    macho_record_with_shrink(layout, None, force_dwarf, lsda, personality)
+}
+
+/// Mach-O unwind record with optional shrink-wrap PC offsets.
+pub fn macho_record_with_shrink(
+    layout: &FrameLayout,
+    shrink: Option<&ShrinkWrapOffsets>,
+    force_dwarf: bool,
+    lsda: Option<ItaniumLsda>,
+    personality: Option<ObjSymbolId>,
+) -> UnwindRecord {
+    let base_enc = compact_encoding(layout);
+    let can_use_compact = !force_dwarf
+        && layout.shrink_wrap.is_none()
+        && (base_enc & UNWIND_ARM64_MODE_MASK) != UNWIND_ARM64_MODE_DWARF;
+    if can_use_compact {
+        let encoding = if lsda.is_some() {
+            base_enc | UNWIND_HAS_LSDA
+        } else {
+            base_enc
+        };
+        UnwindRecord::MachoCompact {
+            encoding,
+            fallback_cfi: None,
+            lsda,
+            personality,
+        }
+    } else {
+        let cfi = match shrink {
+            Some(sw) => shrink_wrap_cfi(layout, sw),
+            None => frame_cfi(layout),
+        };
+        UnwindRecord::MachoCompact {
+            encoding: UNWIND_ARM64_MODE_DWARF,
+            fallback_cfi: Some(cfi),
+            lsda,
+            personality,
+        }
+    }
+}
+
+/// Linux ELF64 DWARF CFI unwind record with optional Itanium LSDA and personality.
+pub fn elf_record(
+    layout: &FrameLayout,
+    lsda: Option<ItaniumLsda>,
+    personality: Option<ObjSymbolId>,
+) -> UnwindRecord {
+    elf_record_with_shrink(layout, None, lsda, personality)
+}
+
+/// Linux ELF64 DWARF CFI unwind record with optional shrink-wrap PC offsets.
+pub fn elf_record_with_shrink(
+    layout: &FrameLayout,
+    shrink: Option<&ShrinkWrapOffsets>,
+    lsda: Option<ItaniumLsda>,
+    personality: Option<ObjSymbolId>,
+) -> UnwindRecord {
+    let cfi_ops = match shrink {
+        Some(sw) => shrink_wrap_cfi(layout, sw),
+        None => frame_cfi(layout),
+    };
+    UnwindRecord::DwarfCfi {
+        cfi_ops,
+        lsda,
+        personality,
+    }
+}
+
+/// Resolved landing-pad metadata collected during instruction selection.
+/// Lowered Itanium `LandingPad` clause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItaniumLpClause {
+    /// `Some(sym)` for `Catch(GlobalRef)`, `None` for `CatchAll`.
+    Catch(Option<SymRef>),
+    /// Exception-specification filter list (`[]` for `UnwindAction::Terminate` / `nounwind`).
+    Filter(Vec<SymRef>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItaniumLpDesc {
+    pub is_cleanup: bool,
+    pub clauses: Vec<ItaniumLpClause>,
+}
+
+/// A resolved invoke call site ready for LSDA construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedInvokeSite {
+    pub start: u32,
+    pub length: u32,
+    pub landing_pad: u32,
+    pub unwind_ir: BlockId,
+}
+
+fn sleb128_byte_len(mut value: i64) -> u32 {
+    let mut len = 0u32;
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        len += 1;
+        let sign_bit = (byte & 0x40) != 0;
+        if (value == 0 && !sign_bit) || (value == -1 && sign_bit) {
+            return len;
+        }
+    }
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn intern_lsda_type(type_table: &mut Vec<Option<ObjSymbolId>>, entry: Option<ObjSymbolId>) -> i32 {
+    if let Some(pos) = type_table.iter().position(|e| *e == entry) {
+        return (pos + 1) as i32;
+    }
+    type_table.push(entry);
+    type_table.len() as i32
+}
+
+fn intern_lsda_filter(
+    filter_table: &mut Vec<u8>,
+    type_table: &mut Vec<Option<ObjSymbolId>>,
+    syms: &[SymRef],
+) -> i32 {
+    let mut encoded = Vec::with_capacity(syms.len() + 1);
+    for &sym in syms {
+        let idx = intern_lsda_type(type_table, Some(ObjSymbolId(sym.0)));
+        push_uleb128(&mut encoded, idx as u64);
+    }
+    encoded.push(0);
+    if let Some(pos) = filter_table
+        .windows(encoded.len())
+        .position(|w| w == encoded.as_slice())
+    {
+        return -(pos as i32) - 1;
+    }
+    let off = filter_table.len();
+    filter_table.extend_from_slice(&encoded);
+    -(off as i32) - 1
+}
+
+/// Builds a `wz_obj::ItaniumLsda` from resolved invoke call sites and landing-pad descriptors,
+/// covering all non-invoke gaps in `[0..code_end)` with `landing_pad = 0` entries so ordinary
+/// calls continue unwinding instead of aborting.
+pub fn build_itanium_lsda(
+    sites: &[ResolvedInvokeSite],
+    landing_pads: &[(BlockId, ItaniumLpDesc)],
+    code_end: u32,
+) -> ItaniumLsda {
+    let lp_map: HashMap<BlockId, &ItaniumLpDesc> = landing_pads.iter().map(|(b, d)| (*b, d)).collect();
+    let mut type_table: Vec<Option<ObjSymbolId>> = Vec::new();
+    let mut filter_table: Vec<u8> = Vec::new();
+    let mut actions: Vec<ItaniumAction> = Vec::new();
+    let mut action_byte_cursor: u32 = 0;
+    let mut lp_action_cache: HashMap<BlockId, u32> = HashMap::new();
+    let mut invoke_sites: Vec<ItaniumCallSite> = Vec::with_capacity(sites.len());
+
+    for site in sites {
+        let action = if let Some(&cached) = lp_action_cache.get(&site.unwind_ir) {
+            cached
+        } else if let Some(desc) = lp_map.get(&site.unwind_ir) {
+            let computed = if desc.clauses.is_empty() {
+                0u32
+            } else {
+                let first_action_1based = action_byte_cursor + 1;
+                let mut filters: Vec<i32> = Vec::with_capacity(desc.clauses.len() + 1);
+                for cl in &desc.clauses {
+                    match cl {
+                        ItaniumLpClause::Catch(sym_opt) => {
+                            filters.push(intern_lsda_type(
+                                &mut type_table,
+                                sym_opt.map(|s| ObjSymbolId(s.0)),
+                            ));
+                        }
+                        ItaniumLpClause::Filter(syms) => {
+                            filters.push(intern_lsda_filter(
+                                &mut filter_table,
+                                &mut type_table,
+                                syms,
+                            ));
+                        }
+                    }
+                }
+                if desc.is_cleanup {
+                    filters.push(0);
+                }
+                for (idx, &tf) in filters.iter().enumerate() {
+                    let next_disp = if idx + 1 == filters.len() { 0 } else { 1 };
+                    actions.push(ItaniumAction {
+                        type_filter: tf,
+                        next_disp,
+                    });
+                    action_byte_cursor +=
+                        sleb128_byte_len(i64::from(tf)) + sleb128_byte_len(i64::from(next_disp));
+                }
+                first_action_1based
+            };
+            lp_action_cache.insert(site.unwind_ir, computed);
+            computed
+        } else {
+            0u32
+        };
+        invoke_sites.push(ItaniumCallSite {
+            start: site.start,
+            length: site.length,
+            landing_pad: site.landing_pad,
+            action,
+        });
+    }
+
+    invoke_sites.sort_by_key(|cs| (cs.start, cs.length));
+    let mut call_sites: Vec<ItaniumCallSite> = Vec::with_capacity(invoke_sites.len() * 2 + 1);
+    let mut cursor = 0u32;
+    for cs in invoke_sites {
+        if cs.start > cursor {
+            call_sites.push(ItaniumCallSite {
+                start: cursor,
+                length: cs.start - cursor,
+                landing_pad: 0,
+                action: 0,
+            });
+        }
+        let end = cs.start.saturating_add(cs.length);
+        cursor = cursor.max(end);
+        call_sites.push(cs);
+    }
+    if cursor < code_end {
+        call_sites.push(ItaniumCallSite {
+            start: cursor,
+            length: code_end - cursor,
+            landing_pad: 0,
+            action: 0,
+        });
+    }
+    ItaniumLsda {
+        call_sites,
+        actions,
+        type_table,
+        filter_table,
+    }
+}
+
+/// Encodes a Windows ARM64 stack allocation unwind code for `bytes` (must be a multiple of 16).
+fn push_win_arm64_alloc(out: &mut Vec<u8>, bytes: u64) {
+    let units = (bytes / 16).min(0x00FF_FFFF) as u32;
+    if units == 0 {
+        return;
+    }
+    if units <= 31 {
+        // alloc_s: 000x_xxxx
+        out.push(units as u8);
+    } else if units <= 2047 {
+        // alloc_m: 1100_0xxx xxxx_xxxx
+        out.push(0xC0 | ((units >> 8) as u8 & 0x07));
+        out.push((units & 0xFF) as u8);
+    } else {
+        // alloc_l: 1110_0000 + 24-bit big-endian count
+        out.push(0xE0);
+        out.push(((units >> 16) & 0xFF) as u8);
+        out.push(((units >> 8) & 0xFF) as u8);
+        out.push((units & 0xFF) as u8);
+    }
+}
+
+/// Encodes `save_regp_x` for `stp x(lo), x(lo+1), [sp, #-16]!` (`lo` in `19..=27`).
+fn win_arm64_save_regp_x(lo: u8) -> [u8; 2] {
+    let x = lo.saturating_sub(19);
+    // 1100_11xx xxzz_zzzz with z = 1 (offset = -8*(z+1) = -16)
+    [0xCC | ((x >> 2) & 0x03), ((x & 0x03) << 6) | 1]
+}
+
+/// Encodes `save_fregp_x` for `stp d(lo), d(lo+1), [sp, #-16]!` (`lo` in `8..=14`).
+fn win_arm64_save_fregp_x(lo: u8) -> [u8; 2] {
+    let x = lo.saturating_sub(8);
+    // 1101_101x xxzz_zzzz with z = 1 (offset = -8*(z+1) = -16)
+    [0xDA | ((x >> 2) & 0x01), ((x & 0x03) << 6) | 1]
+}
+
+/// Builds a Windows ARM64 `.pdata`/`.xdata` (`UnwindRecord::WinArm64Unwind`) descriptor
+/// matching the exact prologue and epilogues emitted by `emit`.
+pub fn win_arm64_record(
+    layout: &FrameLayout,
+    prolog_setup_nops: usize,
+    epilog_offsets: &[u32],
+) -> UnwindRecord {
+    const END: u8 = 0xE4;
+    const NOP: u8 = 0xE3;
+    const SET_FP: u8 = 0xE1;
+    const ADD_FP: u8 = 0xE2;
+    const SAVE_FPLR_X16: u8 = 0x81;
+
+    if layout.frameless {
+        let mut unwind_codes = Vec::new();
+        if layout.locals_size > 0 {
+            push_win_arm64_alloc(&mut unwind_codes, layout.locals_size);
+        }
+        unwind_codes.push(END);
+
+        let mut epilog_scopes = Vec::with_capacity(epilog_offsets.len());
+        if !epilog_offsets.is_empty() {
+            let epilog_start_index = 0u16;
+            for &start_offset in epilog_offsets {
+                epilog_scopes.push(WinArm64EpilogScope {
+                    start_offset,
+                    start_index: epilog_start_index,
+                });
+            }
+        }
+        return UnwindRecord::WinArm64Unwind {
+            packed_or_xdata: WinArm64UnwindData::Extended {
+                epilog_in_header: false,
+                epilog_scopes,
+                unwind_codes,
+            },
+            handler: None,
+            seh_func_info: None,
+        };
+    }
+
+    // Collect prologue operations in forward execution order, then emit reversed.
+    // When dynamic realignment (`realign > 0`) is combined with callee-saved pushes
+    // (`csr_size > 0`), `add x29, sp, #csr_size` is emitted *after* the CSR pushes so
+    // unwinding executes `ADD_FP(csr_size / 8)` (restoring `sp = x29 - csr_size`,
+    // discarding the dynamic alignment delta) *before* popping CSR pairs.
+    let realign_csr = layout.realign > 0 && layout.csr_size > 0;
+    let mut prolog_ops: Vec<Vec<u8>> = Vec::new();
+    // 1. stp x29, x30, [sp, #-16]!
+    prolog_ops.push(vec![SAVE_FPLR_X16]);
+    // 2. mov x29, sp (unless deferred to `add x29, sp, #csr_size` after CSR pushes)
+    if !realign_csr {
+        prolog_ops.push(vec![SET_FP]);
+    }
+    // 3. Callee-saved GPR pairs: stp x_lo, x_hi, [sp, #-16]!
+    for &(lo, _) in &layout.gpr_pairs {
+        prolog_ops.push(win_arm64_save_regp_x(lo).to_vec());
+    }
+    // 4. Callee-saved FPR pairs: stp d_lo, d_hi, [sp, #-16]!
+    for &(lo, _) in &layout.fpr_pairs {
+        prolog_ops.push(win_arm64_save_fregp_x(lo).to_vec());
+    }
+    // 4b. add x29, sp, #csr_size (when realign > 0 && csr_size > 0)
+    if realign_csr {
+        prolog_ops.push(vec![ADD_FP, (layout.csr_size / 8) as u8]);
+    }
+    // 5. Stack setup nops (e.g. movz/movk x15 + bl __chkstk) + sp decrement.
+    for _ in 0..prolog_setup_nops {
+        prolog_ops.push(vec![NOP]);
+    }
+    let total = layout.locals_size.saturating_add(u64::from(layout.realign));
+    if total > 0 {
+        let mut alloc_code = Vec::new();
+        push_win_arm64_alloc(&mut alloc_code, total);
+        prolog_ops.push(alloc_code);
+    }
+    if layout.realign > 0 {
+        // mov x17, sp; and sp, x17, #mask
+        prolog_ops.push(vec![NOP]);
+        prolog_ops.push(vec![NOP]);
+    }
+
+    let mut unwind_codes = Vec::new();
+    for op in prolog_ops.into_iter().rev() {
+        unwind_codes.extend_from_slice(&op);
+    }
+    unwind_codes.push(END);
+
+    let mut epilog_scopes = Vec::with_capacity(epilog_offsets.len());
+    if !epilog_offsets.is_empty() {
+        let epilog_start_index = unwind_codes.len() as u16;
+        // Epilogue in forward execution order:
+        // 1. sub sp, x29, #csr
+        if layout.csr_size == 0 {
+            unwind_codes.push(SET_FP);
+        } else {
+            unwind_codes.push(ADD_FP);
+            unwind_codes.push((layout.csr_size / 8) as u8);
+        }
+        // 2. Restore FPR pairs in reverse order.
+        for &(lo, _) in layout.fpr_pairs.iter().rev() {
+            unwind_codes.extend_from_slice(&win_arm64_save_fregp_x(lo));
+        }
+        // 3. Restore GPR pairs in reverse order.
+        for &(lo, _) in layout.gpr_pairs.iter().rev() {
+            unwind_codes.extend_from_slice(&win_arm64_save_regp_x(lo));
+        }
+        // 4. ldp x29, x30, [sp], #16
+        unwind_codes.push(SAVE_FPLR_X16);
+        // 5. ret
+        unwind_codes.push(END);
+
+        for &start_offset in epilog_offsets {
+            epilog_scopes.push(WinArm64EpilogScope {
+                start_offset,
+                start_index: epilog_start_index,
+            });
+        }
+    }
+
+    UnwindRecord::WinArm64Unwind {
+        packed_or_xdata: WinArm64UnwindData::Extended {
+            epilog_in_header: false,
+            epilog_scopes,
+            unwind_codes,
+        },
+        handler: None,
+        seh_func_info: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::ShrinkWrapPlan;
+
+    fn sample_lsda() -> ItaniumLsda {
+        ItaniumLsda {
+            call_sites: vec![ItaniumCallSite {
+                start: 0,
+                length: 16,
+                landing_pad: 16,
+                action: 0,
+            }],
+            actions: Vec::new(),
+            type_table: Vec::new(),
+            filter_table: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn macho_record_uses_compact_unwind_with_lsda_for_framed_and_frameless() {
+        let mut framed = FrameLayout::default();
+        framed.gpr_pairs = vec![(19, 20), (21, 22)];
+        framed.csr_size = 32;
+        framed.locals_size = 64;
+
+        let rec = macho_record_with_shrink(
+            &framed,
+            None,
+            false,
+            Some(sample_lsda()),
+            Some(ObjSymbolId(99)),
+        );
+        match rec {
+            UnwindRecord::MachoCompact {
+                encoding,
+                fallback_cfi,
+                lsda,
+                personality,
+            } => {
+                assert_eq!(
+                    encoding,
+                    UNWIND_ARM64_MODE_FRAME | FRAME_X19_X20 | FRAME_X21_X22 | UNWIND_HAS_LSDA
+                );
+                assert!(fallback_cfi.is_none());
+                assert!(lsda.is_some());
+                assert_eq!(personality, Some(ObjSymbolId(99)));
+            }
+            other => panic!("expected MachoCompact, got {other:?}"),
+        }
+
+        let mut frameless = FrameLayout::default();
+        frameless.frameless = true;
+        frameless.locals_size = 48;
+        let rec_fl = macho_record_with_shrink(
+            &frameless,
+            None,
+            false,
+            Some(sample_lsda()),
+            Some(ObjSymbolId(99)),
+        );
+        match rec_fl {
+            UnwindRecord::MachoCompact {
+                encoding,
+                fallback_cfi,
+                lsda,
+                ..
+            } => {
+                assert_eq!(
+                    encoding,
+                    UNWIND_ARM64_MODE_FRAMELESS | (3 << 12) | UNWIND_HAS_LSDA
+                );
+                assert!(fallback_cfi.is_none());
+                assert!(lsda.is_some());
+            }
+            other => panic!("expected MachoCompact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn macho_record_falls_back_to_dwarf_when_forced_shrink_wrapped_or_huge_frameless() {
+        let mut framed = FrameLayout::default();
+        framed.locals_size = 32;
+        let forced = macho_record_with_shrink(
+            &framed,
+            None,
+            true,
+            Some(sample_lsda()),
+            Some(ObjSymbolId(99)),
+        );
+        assert!(matches!(
+            forced,
+            UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_DWARF,
+                fallback_cfi: Some(_),
+                ..
+            }
+        ));
+
+        let mut sw = FrameLayout::default();
+        sw.shrink_wrap = Some(ShrinkWrapPlan {
+            ret_bb: 1,
+            slow_bb: 2,
+        });
+        let sw_rec = macho_record_with_shrink(&sw, None, false, None, None);
+        assert!(matches!(
+            sw_rec,
+            UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_DWARF,
+                fallback_cfi: Some(_),
+                ..
+            }
+        ));
+
+        let mut huge_fl = FrameLayout::default();
+        huge_fl.frameless = true;
+        huge_fl.locals_size = 0x1000 * 16; // exceeds 12-bit 16B-unit field
+        let huge_rec = macho_record_with_shrink(&huge_fl, None, false, None, None);
+        assert!(matches!(
+            huge_rec,
+            UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_DWARF,
+                fallback_cfi: Some(_),
+                ..
+            }
+        ));
+    }
+}

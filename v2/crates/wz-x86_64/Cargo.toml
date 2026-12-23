@@ -1,0 +1,22 @@
+[package]
+name = "wz-x86_64"
+description = "Clean-room x86-64 backend for Whizzler v2: instruction selection, System V and Win64 SEH ABI, SIMD, inline asm, and direct binary encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+wz-ir.workspace = true
+wz-obj.workspace = true
+wz-regalloc.workspace = true
+wz-target.workspace = true
+
+[dev-dependencies]
+object.workspace = true
+wz-opt.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+wz-patcher.workspace = true

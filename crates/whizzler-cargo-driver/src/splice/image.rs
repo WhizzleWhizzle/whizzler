@@ -1,0 +1,557 @@
+//! The patch directory of one executable (D5): `<P>/.wz-splice/<16 hex>/` holding the
+//! snapshot (`image.snap`), the link manifest (`image.links`) and the prepared base
+//! (`image.prepared`, plus the patcher's `.prepared.symidx` / `.prepared.src`), and the
+//! `fast-bins/<bin>.json` record the plugin reads.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use wz_runtime::conductor::driver_contract::delta_dir_for;
+use wz_runtime::conductor::sha256::hex_of;
+
+use crate::pool::berth::inode_stamp;
+
+pub const SPLICE_DIR: &str = ".wz-splice";
+const SNAP_LEAF: &str = "image.snap";
+const LINKS_LEAF: &str = "image.links";
+const PREPARED_LEAF: &str = "image.prepared";
+const MAP_LEAF: &str = "image.snap.map";
+const STRAYED_LEAF: &str = "image.strayed";
+pub const FAST_BINS_DIR: &str = "fast-bins";
+const LINKS_FORMAT: u64 = 1;
+
+/// The profile output directory an artifact belongs to (`<P>`).
+pub fn shelf_of(artifact: &Path) -> PathBuf {
+    delta_dir_for(artifact).parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The files of one executable's patch directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageDir {
+    pub dir: PathBuf,
+    pub snap: PathBuf,
+    pub links: PathBuf,
+    pub prepared: PathBuf,
+    pub map: PathBuf,
+    /// Present while the published executable carries the executable's own recompiled
+    /// objects patched over the snapshot: the snapshot no longer matches the crate's
+    /// fast-edit baseline, so fast edit must not patch it until the next real link.
+    pub strayed: PathBuf,
+}
+
+impl ImageDir {
+    /// The patch directory of `output` (made absolute against the current directory).
+    pub fn of(output: &Path) -> ImageDir {
+        let output = absolute(output);
+        let tag = &hex_of(output.as_os_str().as_encoded_bytes())[..16];
+        let dir = shelf_of(&output).join(SPLICE_DIR).join(tag);
+        ImageDir {
+            snap: dir.join(SNAP_LEAF),
+            links: dir.join(LINKS_LEAF),
+            prepared: dir.join(PREPARED_LEAF),
+            map: dir.join(MAP_LEAF),
+            strayed: dir.join(STRAYED_LEAF),
+            dir,
+        }
+    }
+
+    pub fn symidx(&self) -> PathBuf {
+        self.prepared.with_extension("prepared.symidx")
+    }
+
+    /// Removes the snapshot and the manifest (the pair goes together).
+    pub fn forget(&self) {
+        let _ = std::fs::remove_file(&self.links);
+        let _ = std::fs::remove_file(&self.snap);
+        let _ = std::fs::remove_file(&self.strayed);
+    }
+
+    /// Whether the published executable strayed from the snapshot (see [`ImageDir::strayed`]).
+    pub fn has_strayed(&self) -> bool {
+        self.strayed.exists()
+    }
+
+    /// Records whether the patch just published carried the executable's own objects.
+    pub fn note_strayed(&self, strayed: bool) {
+        if strayed {
+            let _ = std::fs::write(&self.strayed, b"");
+        } else {
+            let _ = std::fs::remove_file(&self.strayed);
+        }
+    }
+}
+
+pub fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
+/// One rlib as linked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedRlib {
+    pub path: PathBuf,
+    pub stamp: String,
+}
+
+/// The link manifest (`image.links`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageLinks {
+    pub output: PathBuf,
+    pub statics: String,
+    pub objects: Vec<(String, String)>,
+    pub rlibs: Vec<LinkedRlib>,
+    /// The executable's own crate was compiled without Cargo incremental.
+    pub cold_compile: bool,
+    pub snap_stamp: String,
+}
+
+impl ImageLinks {
+    pub fn render(&self) -> String {
+        let objects: Vec<Value> = self.objects.iter().map(|(k, sha)| json!({"path": k, "sha": sha})).collect();
+        let rlibs: Vec<Value> = self.rlibs.iter().map(|r| json!({"path": r.path.to_string_lossy(), "stamp": r.stamp})).collect();
+        json!({
+            "links": LINKS_FORMAT,
+            "output": self.output.to_string_lossy(),
+            "statics": self.statics,
+            "objects": objects,
+            "rlibs": rlibs,
+            "cold_compile": self.cold_compile,
+            "snap_stamp": self.snap_stamp,
+        })
+        .to_string()
+    }
+
+    pub fn parse(text: &str) -> Option<ImageLinks> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        (v.get("links")?.as_u64()? == LINKS_FORMAT).then_some(())?;
+        let objects = v
+            .get("objects")?
+            .as_array()?
+            .iter()
+            .map(|o| Some((o.get("path")?.as_str()?.to_string(), o.get("sha")?.as_str()?.to_string())))
+            .collect::<Option<Vec<_>>>()?;
+        let rlibs = v
+            .get("rlibs")?
+            .as_array()?
+            .iter()
+            .map(|r| Some(LinkedRlib { path: PathBuf::from(r.get("path")?.as_str()?), stamp: r.get("stamp")?.as_str()?.to_string() }))
+            .collect::<Option<Vec<_>>>()?;
+        Some(ImageLinks {
+            output: PathBuf::from(v.get("output")?.as_str()?),
+            statics: v.get("statics")?.as_str()?.to_string(),
+            objects,
+            rlibs,
+            cold_compile: v.get("cold_compile")?.as_bool()?,
+            snap_stamp: v.get("snap_stamp")?.as_str()?.to_string(),
+        })
+    }
+
+    pub fn read(dir: &ImageDir) -> Option<ImageLinks> {
+        let links = ImageLinks::parse(&std::fs::read_to_string(&dir.links).ok()?)?;
+        // The snapshot must be the very file the manifest was written with.
+        (inode_stamp(&dir.snap) == links.snap_stamp).then_some(links)
+    }
+}
+
+/// Stores a fresh snapshot of `output` and its manifest as a pair: both temps are
+/// written, the snapshot is renamed, then the manifest last. Any failure removes both.
+pub fn keep_snapshot(dir: &ImageDir, output: &Path, mut links: ImageLinks) -> std::io::Result<()> {
+    whizzler_depot::mint_owner_dirs(&dir.dir)?;
+    dir.forget();
+    let snap_twin = whizzler_depot::scratch_twin(&dir.snap);
+    let links_twin = whizzler_depot::scratch_twin(&dir.links);
+    let result = (|| {
+        whizzler_depot::duplicate_into(output, &snap_twin)?;
+        std::fs::rename(&snap_twin, &dir.snap)?;
+        links.snap_stamp = inode_stamp(&dir.snap);
+        std::fs::write(&links_twin, links.render())?;
+        std::fs::rename(&links_twin, &dir.links)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&snap_twin);
+        let _ = std::fs::remove_file(&links_twin);
+        dir.forget();
+    }
+    result
+}
+
+/// The `fast-bins/<bin>.json` record of an executable (contract keys `output`, `rlibs`,
+/// `prev_bin`, `prep_bin`; binary-owned `wz_target`, `wz_setup`, `wz_stamp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpliceTicket {
+    pub output: PathBuf,
+    pub rlibs: Vec<PathBuf>,
+    pub prev_bin: PathBuf,
+    pub prep_bin: Option<PathBuf>,
+    pub target: Option<String>,
+    pub setup: String,
+    /// The stamp of the executable as whizzler last published it.
+    pub stamp: String,
+}
+
+pub fn fast_bin_path(output: &Path) -> PathBuf {
+    let leaf = output.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+    delta_dir_for(output).join(FAST_BINS_DIR).join(format!("{leaf}.json"))
+}
+
+impl SpliceTicket {
+    pub fn render(&self) -> String {
+        let rlibs: Vec<String> = self.rlibs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut v = json!({
+            "output": self.output.to_string_lossy(),
+            "rlibs": rlibs,
+            "prev_bin": self.prev_bin.to_string_lossy(),
+            "wz_setup": self.setup,
+            "wz_stamp": self.stamp,
+        });
+        if let Some(prep) = &self.prep_bin {
+            v["prep_bin"] = json!(prep.to_string_lossy());
+        }
+        if let Some(target) = &self.target {
+            v["wz_target"] = json!(target);
+        }
+        v.to_string()
+    }
+
+    pub fn parse(text: &str) -> Option<SpliceTicket> {
+        let doc: Value = serde_json::from_str(text).ok()?;
+        let text_at = |key: &str| doc.get(key).and_then(Value::as_str);
+        let mut rlibs = Vec::new();
+        for entry in doc.get("rlibs")?.as_array()? {
+            rlibs.push(PathBuf::from(entry.as_str()?));
+        }
+        Some(SpliceTicket {
+            output: text_at("output")?.into(),
+            prev_bin: text_at("prev_bin")?.into(),
+            rlibs,
+            prep_bin: text_at("prep_bin").map(PathBuf::from),
+            target: text_at("wz_target").map(String::from),
+            setup: text_at("wz_setup").map(String::from).unwrap_or_default(),
+            stamp: text_at("wz_stamp").map(String::from).unwrap_or_default(),
+        })
+    }
+
+    pub fn write(&self) -> std::io::Result<()> {
+        whizzler_depot::swap_in_owner_note(&fast_bin_path(&self.output), self.render().as_bytes())
+    }
+
+    /// Every record in a `fast-bins` directory.
+    pub fn read_all(delta_dir: &Path) -> Vec<SpliceTicket> {
+        let Ok(entries) = std::fs::read_dir(delta_dir.join(FAST_BINS_DIR)) else { return Vec::new() };
+        let mut out: Vec<SpliceTicket> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| SpliceTicket::parse(&std::fs::read_to_string(e.path()).ok()?))
+            .collect();
+        out.sort_by(|a, b| a.output.cmp(&b.output));
+        out
+    }
+}
+
+/// The delta sidecars of an rlib (or an executable compiled with `delta_rlib`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaSidecars {
+    pub object: PathBuf,
+    pub roots: PathBuf,
+}
+
+/// `<delta dir>/<leaf>.<suffix>`, as the plugin names its sidecars.
+pub fn sidecar(artifact: &Path, suffix: &str) -> PathBuf {
+    let leaf = artifact.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+    delta_dir_for(artifact).join(format!("{leaf}.{suffix}"))
+}
+
+pub fn delta_sidecars(artifact: &Path) -> DeltaSidecars {
+    DeltaSidecars { object: sidecar(artifact, "whizzler-delta.o"), roots: sidecar(artifact, "whizzler-delta.roots") }
+}
+
+/// The baseline sidecars the binary deletes to force a fresh baseline.
+pub const BASELINE_SUFFIXES: [&str; 6] =
+    ["whizzler-abi", "whizzler-base-rlib", "whizzler-base-rmeta", "whizzler-base-d", "whizzler-base-abi", crate::hotedit::modweb::INPUTS_SUFFIX];
+
+/// Deletes the delta and baseline sidecars of an artifact (including v2 `.wz-delta-abi.json` / `delta.o`).
+pub fn drop_sidecars(artifact: &Path) {
+    let delta = delta_sidecars(artifact);
+    let _ = std::fs::remove_file(&delta.object);
+    let _ = std::fs::remove_file(&delta.roots);
+    for suffix in BASELINE_SUFFIXES.into_iter().chain([RESTORED_SUFFIX]) {
+        let _ = std::fs::remove_file(sidecar(artifact, suffix));
+    }
+    let dir = delta_dir_for(artifact);
+    let _ = std::fs::remove_file(dir.join(".wz-delta-abi.json"));
+    let _ = std::fs::remove_file(dir.join("delta.o"));
+}
+
+/// Marks an rlib put back from its baseline copy after a delta hit: the restored file
+/// is byte-for-byte the rlib whose stamp was recorded, so it keeps that identity.
+const RESTORED_SUFFIX: &str = "whizzler-restored";
+
+/// Records that `rlib` (as it is now) holds the bytes of the rlib stamped `original`.
+pub fn note_restored(rlib: &Path, original: &str) {
+    let text = format!("{}\n{original}\n", inode_stamp(rlib));
+    let _ = whizzler_depot::swap_in_owner_note(&sidecar(rlib, RESTORED_SUFFIX), text.as_bytes());
+}
+
+/// The identity of an rlib for link manifests and recipes: its stamp, or the stamp of
+/// the rlib it was restored from.
+pub fn rlib_identity(rlib: &Path) -> String {
+    let now = inode_stamp(rlib);
+    if let Ok(text) = std::fs::read_to_string(sidecar(rlib, RESTORED_SUFFIX)) {
+        let mut lines = text.lines();
+        if lines.next() == Some(now.as_str())
+            && let Some(original) = lines.next().filter(|o| !o.is_empty())
+        {
+            return original.to_string();
+        }
+    }
+    now
+}
+
+/// A delta that stands in for a stale rlib: its object and roots exist and are not
+/// older than the rlib (a later full compile rewrote the rlib and left them stale).
+pub fn live_delta(artifact: &Path) -> Option<(PathBuf, Vec<String>)> {
+    pending_delta(artifact, Some(artifact))
+}
+
+/// The delta of `artifact`; with `older_than`, one older than that file is stale and removed.
+pub fn pending_delta(artifact: &Path, older_than: Option<&Path>) -> Option<(PathBuf, Vec<String>)> {
+    let delta = delta_sidecars(artifact);
+    let obj_time = std::fs::metadata(&delta.object).and_then(|m| m.modified()).ok()?;
+    let roots_text = std::fs::read_to_string(&delta.roots).ok()?;
+    if let Some(reference) = older_than
+        && let Ok(ref_time) = std::fs::metadata(reference).and_then(|m| m.modified())
+        && obj_time < ref_time
+    {
+        let _ = std::fs::remove_file(&delta.object);
+        let _ = std::fs::remove_file(&delta.roots);
+        return None;
+    }
+    let roots = roots_text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    Some((delta.object, roots))
+}
+
+/// What applying objects to an image produced.
+#[derive(Debug)]
+pub enum GraftVerdict {
+    /// The patched private copy, ready to publish.
+    Patched { image: PathBuf, roots: usize },
+    /// The patcher refused (or failed); nothing was published.
+    Refused(String),
+}
+
+/// Patches a private copy of the prepared base (prepared on the spot when the
+/// background preparer has not finished) with `objects`. With no objects at all the
+/// copy is the snapshot itself.
+pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
+    let twin = whizzler_depot::scratch_twin(publish_next_to);
+    if objects.is_empty() {
+        return match whizzler_depot::duplicate_into(&dir.snap, &twin)
+            .and_then(|_| whizzler_depot::refresh_mtime(&twin).map(|_| ()))
+        {
+            Ok(()) => GraftVerdict::Patched { image: twin, roots: 0 },
+            Err(e) => {
+                let _ = std::fs::remove_file(&twin);
+                GraftVerdict::Refused(format!("cannot copy the snapshot ({e})"))
+            }
+        };
+    }
+    let verdict = graft_objects(dir, &twin, objects, roots);
+    if !matches!(verdict, GraftVerdict::Patched { .. }) {
+        let _ = std::fs::remove_file(&twin);
+    }
+    verdict
+}
+
+#[cfg(target_os = "macos")]
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
+    use wz_patcher::arm64_macho::{PatchOutcome, patch_macho_arm64_with_roots_and_symbol_index, prepared_base_matches_source};
+    if !cfg!(target_arch = "aarch64") {
+        return GraftVerdict::Refused("no patcher for this host".to_string());
+    }
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+    }
+    let (base, symidx) = if prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        (dir.prepared.clone(), Some(dir.symidx()))
+    } else {
+        (dir.snap.clone(), None)
+    };
+    if let Err(e) = whizzler_depot::duplicate_into(&base, twin) {
+        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
+    }
+    let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    match patch_macho_arm64_with_roots_and_symbol_index(twin, &objs, &root_refs, symidx.as_deref(), true) {
+        Ok(PatchOutcome::Patched(_)) => GraftVerdict::Patched { image: twin.to_path_buf(), roots: roots.len() },
+        Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
+        Err(e) => GraftVerdict::Refused(e.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
+    use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
+    use wz_patcher::x86_64_pe::patch_pe_amd64_with_roots;
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+    }
+    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+        return GraftVerdict::Refused("the patchable base is not ready".to_string());
+    }
+    if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
+        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
+    }
+    let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    match patch_pe_amd64_with_roots(twin, &objs, &root_refs, &dir.symidx()) {
+        Ok(PatchOutcome::Patched(_)) => GraftVerdict::Patched { image: twin.to_path_buf(), roots: roots.len() },
+        Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
+        Err(e) => GraftVerdict::Refused(e.to_string()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String]) -> GraftVerdict {
+    GraftVerdict::Refused("no patcher for this host".to_string())
+}
+
+/// Atomically replaces `dest` with a fresh clone of `image` (a new inode every time).
+pub fn publish_copy(image: &Path, dest: &Path) -> std::io::Result<()> {
+    let twin = whizzler_depot::scratch_twin(dest);
+    let result = whizzler_depot::duplicate_into(image, &twin).and_then(|_| crate::chores::deploy::swap_into_place(&twin, dest));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&twin);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `<tmp>/wzsplice-<pid>-<tag>/target/debug/deps`, created empty.
+    fn scratch(tag: &str) -> PathBuf {
+        let mut top = std::env::temp_dir();
+        top.push(format!("wzsplice-{}-{tag}", std::process::id()));
+        if top.exists() {
+            std::fs::remove_dir_all(&top).ok();
+        }
+        let deps: PathBuf = [top.as_path(), "target".as_ref(), "debug".as_ref(), "deps".as_ref()].iter().collect();
+        std::fs::create_dir_all(&deps).expect("splice scratch deps dir");
+        deps
+    }
+
+    #[test]
+    fn splice_image_dir_lives_under_the_profile() {
+        let base = if cfg!(windows) { PathBuf::from(r"C:\w") } else { PathBuf::from("/w") };
+        let app1 = base.join("target/debug/deps/app-1");
+        let app2 = base.join("target/debug/deps/app-2");
+        let demo = base.join("target/debug/examples/demo-1");
+        let d = ImageDir::of(&app1);
+        assert!(d.dir.starts_with(base.join("target/debug/.wz-splice")));
+        assert_eq!(d.dir.file_name().unwrap().len(), 16);
+        assert_eq!(d.snap.file_name().unwrap(), "image.snap");
+        assert!(d.prepared.to_string_lossy().ends_with(".prepared"));
+        assert!(d.symidx().to_string_lossy().ends_with("image.prepared.symidx"));
+        assert_ne!(ImageDir::of(&app2).dir, d.dir);
+        assert_eq!(fast_bin_path(&demo), base.join("target/debug/.whizzler-delta/fast-bins/demo-1.json"));
+    }
+
+    #[test]
+    fn splice_snapshot_and_manifest_are_a_pair() {
+        let deps = scratch("pair");
+        let out = deps.join("app-1");
+        std::fs::write(&out, b"exe v1").unwrap();
+        let dir = ImageDir::of(&out);
+        let links = ImageLinks {
+            output: out.clone(),
+            statics: "s".into(),
+            objects: vec![("a.o".into(), "00".into())],
+            rlibs: vec![LinkedRlib { path: deps.join("liba.rlib"), stamp: "1 2".into() }],
+            cold_compile: true,
+            snap_stamp: String::new(),
+        };
+        keep_snapshot(&dir, &out, links.clone()).unwrap();
+        let read = ImageLinks::read(&dir).unwrap();
+        assert_eq!(read.objects, links.objects);
+        assert!(read.cold_compile);
+        assert_eq!(std::fs::read(&dir.snap).unwrap(), b"exe v1");
+        // A snapshot replaced behind the manifest's back is not trusted.
+        std::fs::remove_file(&dir.snap).unwrap();
+        std::fs::write(&dir.snap, b"other").unwrap();
+        assert!(ImageLinks::read(&dir).is_none());
+        // A failed write leaves neither file.
+        let missing = deps.join("missing-exe");
+        assert!(keep_snapshot(&dir, &missing, links).is_err());
+        assert!(!dir.snap.exists() && !dir.links.exists());
+        assert!(std::fs::read_dir(&dir.dir).unwrap().count() == 0, "no temp leftovers");
+    }
+
+    #[test]
+    fn splice_fast_bin_record_keeps_the_plugin_contract_keys() {
+        let bin = SpliceTicket {
+            output: PathBuf::from("/t/debug/deps/app-1"),
+            rlibs: vec![PathBuf::from("/t/debug/deps/liba-1.rlib")],
+            prev_bin: PathBuf::from("/t/debug/.wz-splice/x/image.snap"),
+            prep_bin: Some(PathBuf::from("/t/debug/.wz-splice/x/image.prepared")),
+            target: Some("app".into()),
+            setup: "cfg".into(),
+            stamp: "1 2 3".into(),
+        };
+        let v: Value = serde_json::from_str(&bin.render()).unwrap();
+        for key in ["output", "rlibs", "prev_bin", "prep_bin", "wz_target", "wz_setup"] {
+            assert!(v.get(key).is_some(), "{key}");
+        }
+        assert_eq!(SpliceTicket::parse(&bin.render()).unwrap(), bin);
+    }
+
+    #[test]
+    fn splice_stale_deltas_are_dropped() {
+        let deps = scratch("delta");
+        let rlib = deps.join("liba-1.rlib");
+        let sidecars = delta_sidecars(&rlib);
+        std::fs::create_dir_all(sidecars.object.parent().unwrap()).unwrap();
+        std::fs::write(&rlib, b"rlib").unwrap();
+        std::fs::write(&sidecars.object, b"obj").unwrap();
+        std::fs::write(&sidecars.roots, b"_a\n\n_b\n").unwrap();
+        let (obj, roots) = live_delta(&rlib).unwrap();
+        assert_eq!(obj, sidecars.object);
+        assert_eq!(roots, vec!["_a".to_string(), "_b".to_string()]);
+        // A full compile rewrites the rlib after the delta: the delta is stale.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&rlib).unwrap().set_modified(later).unwrap();
+        assert!(live_delta(&rlib).is_none());
+        assert!(!sidecars.object.exists() && !sidecars.roots.exists());
+    }
+
+    #[test]
+    fn splice_empty_graft_advances_mtime() {
+        let deps = scratch("empty-mtime");
+        let out = deps.join("app-1");
+        std::fs::write(&out, b"exe v1").unwrap();
+        let dir = ImageDir::of(&out);
+        let links = ImageLinks {
+            output: out.clone(),
+            statics: "s".into(),
+            objects: Vec::new(),
+            rlibs: Vec::new(),
+            cold_compile: true,
+            snap_stamp: String::new(),
+        };
+        keep_snapshot(&dir, &out, links).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&dir.snap).unwrap().set_modified(past).unwrap();
+        let snap_mtime = std::fs::metadata(&dir.snap).unwrap().modified().unwrap();
+
+        let GraftVerdict::Patched { image, roots } = graft(&dir, &out, &[], &[]) else {
+            panic!("empty graft should succeed");
+        };
+        assert_eq!(roots, 0);
+        let twin_mtime = std::fs::metadata(&image).unwrap().modified().unwrap();
+        assert!(twin_mtime > snap_mtime, "expected twin mtime ({twin_mtime:?}) > snap mtime ({snap_mtime:?})");
+        let _ = std::fs::remove_file(&image);
+    }
+}

@@ -1,0 +1,686 @@
+//! x86-64 stack frame layout for Win64 PE/COFF and SysV64 ELF/Mach-O
+//! (`07-wz-x86_64.md` §3.6, §4.1–§4.2).
+//!
+//! # Standard Frame Layout (`uses_fp == true` or `stack_alloc > 0`)
+//! ```text
+//!   Higher addresses
+//!   [Caller stack args]      <- rbp + 16 + in_arg_disp  (when FP active)
+//!                               rsp + frame_total + 8 + in_arg_disp (frameless)
+//!   [Return address]         <- rbp + 8 (8B pushed by CALL)
+//!   [Saved RBP]              <- rbp + 0 (if push_rbp)
+//!   [Saved callee-saved GPRs]<- pushed in prologue order right below saved RBP
+//!   ---- RSP after `sub rsp, stack_alloc` is 16-byte aligned ----
+//!   [Saved Win64 XMM6..15]   <- 16B aligned at [rsp + xmm_save_offs[i]]
+//!   [IR StackSlots]          <- aligned at [rsp + ir_slot_offs[i]]
+//!   [Regalloc SpillSlots]    <- aligned at [rsp + spill_slot_offs[i]]
+//!   [Emergency cycle slot]   <- 16B aligned (if needed)
+//!   [Outgoing stack args]    <- [rsp + 32..] (Win64) or [rsp + 0..] (SysV64)
+//!   [Win64 32B shadow space] <- [rsp + 0..32] (Win64 non-leaf only)
+//!   Lower addresses (RSP)
+//! ```
+//!
+//! For frameless SysV64 leaf functions (`uses_red_zone == true`), all locals and
+//! spills live at negative offsets `[rsp - 128 .. rsp)` with `stack_alloc == 0`.
+
+use wz_ir::StackSlot;
+use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PRegSet, RematKind, SpillSlotTable};
+use wz_target::ObjectFormat;
+
+use crate::abi::{AbiKind, SYSV64_RED_ZONE_SIZE, WIN64_CHKSTK_THRESHOLD, WIN64_SHADOW_SPACE};
+use crate::enc::regs::Gpr;
+use crate::regs::{gpr_of, preg_gpr, vec_reg_of};
+use crate::vcode::{MBlock, MKind, VAddr, VCode};
+
+/// Win64 MSVC SEH frame role (`None` for standard non-SEH functions).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum SehFrameKind {
+    /// Standard function (SysV64 or non-SEH Win64).
+    #[default]
+    None,
+    /// Win64 MSVC SEH parent function establishing `rbp == EstablisherFrame`
+    /// (`frame_reg = RBP, frame_offset = 0`) and initializing `UnwindHelp = -2i64`
+    /// at `[rbp + unwind_help_off]`.
+    Parent { unwind_help_off: i32 },
+    /// Outlined Win64 MSVC SEH `?dtor$N` / `?catch$N` funclet receiving the parent's
+    /// EstablisherFrame pointer in `rdx` and addressing parent IR slots via `[rbp + off]`.
+    Funclet,
+}
+
+/// Complete stack-frame layout computed after register allocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameLayout {
+    pub abi: AbiKind,
+    /// Whether `rbp` is pushed and set up as a frame pointer (`push rbp; mov rbp, rsp`).
+    pub uses_fp: bool,
+    /// Whether this function is a SysV64 leaf using the 128-byte red zone (`stack_alloc == 0`).
+    pub uses_red_zone: bool,
+    /// Whether the Win64 prologue must probe stack pages via `__chkstk`.
+    pub needs_chkstk: bool,
+    /// Win64 MSVC SEH frame role (controls prologue order, `UnwindHelp`, and `rbp` slot base).
+    pub seh_kind: SehFrameKind,
+    /// Callee-saved GPRs pushed in the prologue (excluding `rbp` which is tracked by `uses_fp`).
+    pub saved_gprs: Vec<Gpr>,
+    /// Win64 callee-saved XMM registers (`6..=15`) saved via `movaps` at 16B-aligned offsets.
+    pub saved_xmms: Vec<(u8, i32)>,
+    /// Byte size subtracted from `rsp` (`sub rsp, stack_alloc` or `__chkstk`). Always `0` for red-zone leaves.
+    pub stack_alloc: u32,
+    /// Total bytes from post-prologue `rsp` to the caller's return address slot (`saved_gprs*8 + (uses_fp?8:0) + stack_alloc`).
+    pub rsp_to_ret_addr: i32,
+    /// Offset of each IR `StackSlot` relative to post-prologue `rsp` (or `rbp` when SEH active; negative when `uses_red_zone`).
+    pub ir_slot_offsets: Vec<i32>,
+    /// Required power-of-two alignment of each IR `StackSlot` (slots with `align > 16`
+    /// reserve extra padding and align dynamically via `lea` + `and -align`).
+    pub ir_slot_aligns: Vec<u32>,
+    /// Offset of each `wz-regalloc` `SpillSlot` relative to post-prologue `rsp` (negative when `uses_red_zone`).
+    pub spill_slot_offsets: Vec<i32>,
+    /// Outgoing call stack area size (includes Win64 32B shadow space when non-leaf).
+    pub outgoing_area: u32,
+    /// Optional SysV64 callee-saved shrink-wrap plan `(ret_bb, slow_bb)`:
+    /// omits callee-saved pushes and `sub rsp, stack_alloc` from block 0 / `ret_bb`
+    /// and defers them to `slow_bb` entry with symmetric DWARF CFI.
+    pub shrink_wrap: Option<(MBlock, MBlock)>,
+}
+
+impl FrameLayout {
+    /// Computes the frame layout for a function after `wz-regalloc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        abi: AbiKind,
+        ir_slots: &[StackSlot],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+        force_fp: bool,
+        allow_red_zone: bool,
+    ) -> Self {
+        Self::compute_internal(
+            abi,
+            ir_slots,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            force_fp,
+            allow_red_zone,
+            false,
+            false,
+        )
+    }
+
+    /// Computes a Win64 MSVC SEH parent frame layout: forces `rbp` EstablisherFrame
+    /// (`frame_reg = RBP, frame_offset = 0`) and reserves an 8-byte aligned `UnwindHelp` slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_seh_parent(
+        ir_slots: &[StackSlot],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+    ) -> Self {
+        Self::compute_internal(
+            AbiKind::Win64,
+            ir_slots,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            true,
+            false,
+            true,
+            false,
+        )
+    }
+
+    /// Computes a Win64 MSVC SEH outlined funclet frame layout: allocates only funclet-local
+    /// spills/outgoing space on its own stack while sharing `parent_ir_slot_offsets` via `rbp`.
+    pub fn compute_seh_funclet(
+        parent_ir_slot_offsets: &[i32],
+        parent_ir_slot_aligns: &[u32],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+    ) -> Self {
+        let mut fl = Self::compute_internal(
+            AbiKind::Win64,
+            &[],
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            true,
+            false,
+            false,
+            true,
+        );
+        fl.ir_slot_offsets = parent_ir_slot_offsets.to_vec();
+        fl.ir_slot_aligns = parent_ir_slot_aligns.to_vec();
+        fl
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_internal(
+        abi: AbiKind,
+        ir_slots: &[StackSlot],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+        force_fp: bool,
+        allow_red_zone: bool,
+        is_seh_parent: bool,
+        is_seh_funclet: bool,
+    ) -> Self {
+        // 1. Collect clobbered callee-saved GPRs (sorted in deterministic ABI order) and Win64 XMM6..15.
+        let gpr_order: &[Gpr] = match abi {
+            AbiKind::Win64 => &[
+                Gpr::Rbx,
+                Gpr::Rdi,
+                Gpr::Rsi,
+                Gpr::R12,
+                Gpr::R13,
+                Gpr::R14,
+                Gpr::R15,
+            ],
+            AbiKind::SysV64 => &[Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15],
+        };
+        let mut saved_gprs = Vec::new();
+        for &g in gpr_order {
+            if clobbered_callee_saved.contains(crate::regs::preg_gpr(g)) {
+                saved_gprs.push(g);
+            }
+        }
+        let rbp_clobbered = clobbered_callee_saved.contains(crate::regs::preg_gpr(Gpr::Rbp));
+
+        let mut xmm_mask: u16 = 0;
+        if abi == AbiKind::Win64 {
+            for p in clobbered_callee_saved.iter() {
+                if let Some((vr, _)) = vec_reg_of(p)
+                    && (6..=15).contains(&vr.enc())
+                {
+                    xmm_mask |= 1u16 << vr.enc();
+                }
+            }
+        }
+        let mut xmm_nums = Vec::new();
+        for n in 6..=15u8 {
+            if (xmm_mask & (1u16 << n)) != 0 {
+                xmm_nums.push(n);
+            }
+        }
+
+        // Only establish a frame pointer (`uses_fp = true` -> `UWOP_SET_FPREG` / `.cfi_def_cfa_register`)
+        // when explicitly requested (`force_fp`), i.e., `rbp` is reserved from regalloc.
+        // If `rbp` was merely clobbered by regalloc as a general-purpose callee-saved GPR,
+        // save/restore it in `saved_gprs` (`UWOP_PUSH_NONVOL`) so `RtlVirtualUnwind` never
+        // treats a regalloc-overwritten `rbp` as the frame pointer.
+        let uses_fp = force_fp;
+        if rbp_clobbered && !uses_fp {
+            saved_gprs.insert(0, Gpr::Rbp);
+        }
+
+        // Check SysV64 128-byte red-zone eligibility: leaf, no saved GPRs, no FP, no calls,
+        // no alignment > 16 (entry RSP is 8 mod 16 so at most 16-byte alignment is guaranteed
+        // without dynamic realignment), and all IR slots + spills fit inside 128 bytes.
+        let max_slot_align = ir_slots
+            .iter()
+            .map(|s| s.align)
+            .chain(spills.slots.iter().map(|s| s.align))
+            .max()
+            .unwrap_or(1);
+        let mut red_zone_ok = abi == AbiKind::SysV64
+            && allow_red_zone
+            && !has_calls
+            && !uses_fp
+            && saved_gprs.is_empty()
+            && max_outgoing_stack_bytes == 0
+            && max_slot_align <= 16;
+
+        if red_zone_ok {
+            let mut neg_cursor: i32 = 0;
+            let mut overflowed = false;
+            // On entry to a SysV64 leaf function, `rsp % 16 == 8` (return address pushed).
+            // Aligning `(neg_cursor + 8)` downward to `align` guarantees `(rsp + neg_cursor) % align == 0`.
+            let alloc_red_zone = |cursor: &mut i32, size: u32, align: u32| -> Option<i32> {
+                let sz = i32::try_from(size.max(1)).ok()?;
+                let a = i32::try_from(align.clamp(1, 16)).ok()?;
+                let raw = cursor.checked_sub(sz)?;
+                let aligned = if a == 16 {
+                    // Round `(raw + 8)` down toward -inf to a multiple of 16, then subtract 8.
+                    ((raw + 8) & !15) - 8
+                } else {
+                    raw & !(a - 1)
+                };
+                *cursor = aligned;
+                Some(aligned)
+            };
+            let mut ir_offs = Vec::with_capacity(ir_slots.len());
+            for s in ir_slots {
+                if let Some(off) = alloc_red_zone(&mut neg_cursor, s.size, s.align) {
+                    ir_offs.push(off);
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+            let mut spill_offs = Vec::with_capacity(spills.slots.len());
+            if !overflowed {
+                for s in &spills.slots {
+                    if let Some(off) = alloc_red_zone(&mut neg_cursor, s.size, s.align) {
+                        spill_offs.push(off);
+                    } else {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            }
+            if !overflowed && -neg_cursor <= SYSV64_RED_ZONE_SIZE as i32 {
+                return Self {
+                    abi,
+                    uses_fp: false,
+                    uses_red_zone: true,
+                    needs_chkstk: false,
+                    seh_kind: SehFrameKind::None,
+                    saved_gprs: Vec::new(),
+                    saved_xmms: Vec::new(),
+                    stack_alloc: 0,
+                    rsp_to_ret_addr: 0,
+                    ir_slot_offsets: ir_offs,
+                    ir_slot_aligns: ir_slots.iter().map(|s| s.align.max(1).next_power_of_two()).collect(),
+                    spill_slot_offsets: spill_offs,
+                    outgoing_area: 0,
+                    shrink_wrap: None,
+                };
+            }
+            red_zone_ok = false;
+        }
+        let _ = red_zone_ok;
+
+        // 2. Standard frame layout from post-prologue RSP upward.
+        // Outgoing argument area sits at `[rsp + 0 .. outgoing_area)`.
+        let outgoing_area = match abi {
+            AbiKind::Win64 if has_calls => max_outgoing_stack_bytes.max(WIN64_SHADOW_SPACE),
+            AbiKind::Win64 => 0,
+            AbiKind::SysV64 if has_calls => max_outgoing_stack_bytes,
+            AbiKind::SysV64 => 0,
+        };
+        let mut cursor: u32 = align_up(outgoing_area, 16);
+
+        // Spill slots
+        let mut spill_slot_offsets = Vec::with_capacity(spills.slots.len());
+        for s in &spills.slots {
+            let align = s.align.clamp(1, 64);
+            let size = s.size.max(1);
+            cursor = align_up(cursor, align);
+            spill_slot_offsets.push(cursor as i32);
+            cursor = cursor.saturating_add(size);
+        }
+
+        // IR stack slots
+        let mut ir_slot_offsets = Vec::with_capacity(ir_slots.len());
+        let mut ir_slot_aligns = Vec::with_capacity(ir_slots.len());
+        for s in ir_slots {
+            let align = s.align.max(1).next_power_of_two();
+            let size = s.size.max(1);
+            ir_slot_aligns.push(align);
+            if align > 16 {
+                // RSP/RBP is only guaranteed 16-byte aligned; reserve `size + (align - 1)`
+                // bytes so dynamic address alignment `((base + off + align - 1) & -align)`
+                // always yields a strictly `align`-aligned address inside the frame
+                // without modifying RSP or complicating Win64 SEH unwind tables.
+                cursor = align_up(cursor, 16);
+                ir_slot_offsets.push(cursor as i32);
+                cursor = cursor
+                    .saturating_add(size)
+                    .saturating_add(align.saturating_sub(1));
+            } else {
+                cursor = align_up(cursor, align);
+                ir_slot_offsets.push(cursor as i32);
+                cursor = cursor.saturating_add(size);
+            }
+        }
+
+        // Win64 MSVC SEH parent `UnwindHelp` slot (`i64`, 8-byte aligned, initialized to `-2`).
+        let seh_kind = if is_seh_parent {
+            cursor = align_up(cursor, 8);
+            let unwind_help_off = cursor as i32;
+            cursor = cursor.saturating_add(8);
+            SehFrameKind::Parent { unwind_help_off }
+        } else if is_seh_funclet {
+            SehFrameKind::Funclet
+        } else {
+            SehFrameKind::None
+        };
+
+        // Win64 callee-saved XMM6..15 slots (16-byte aligned!)
+        let mut saved_xmms = Vec::with_capacity(xmm_nums.len());
+        if !xmm_nums.is_empty() {
+            cursor = align_up(cursor, 16);
+            for n in xmm_nums {
+                saved_xmms.push((n, cursor as i32));
+                cursor = cursor.saturating_add(16);
+            }
+        }
+
+        // Align total stack so post-prologue RSP is 16-byte aligned whenever needed
+        // (mandatory if has_calls, any 16B XMM save, or stack_alloc > 0).
+        // On entry, caller `call` pushed 8B return address => `rsp % 16 == 8`.
+        // Pushing `num_pushes` GPRs gives `(8 + num_pushes*8) % 16`.
+        let num_pushes = saved_gprs.len() as u32 + u32::from(uses_fp);
+        let push_bytes = num_pushes * 8;
+        let need_align16 = has_calls || cursor > 0 || !saved_xmms.is_empty();
+        let stack_alloc = if !need_align16 {
+            0
+        } else {
+            let misalign = (8 + push_bytes + cursor) % 16;
+            if misalign == 0 {
+                cursor
+            } else {
+                cursor + (16 - misalign)
+            }
+        };
+
+        let needs_chkstk = abi == AbiKind::Win64 && stack_alloc >= WIN64_CHKSTK_THRESHOLD;
+        let rsp_to_ret_addr = (push_bytes + stack_alloc) as i32;
+
+        // Sanity check: no saved GPR overlaps RSP.
+        debug_assert!(
+            saved_gprs
+                .iter()
+                .all(|&g| g != Gpr::Rsp && gpr_of(crate::regs::preg_gpr(g)) == Some(g))
+        );
+
+        Self {
+            abi,
+            uses_fp,
+            uses_red_zone: false,
+            needs_chkstk,
+            seh_kind,
+            saved_gprs,
+            saved_xmms,
+            stack_alloc,
+            rsp_to_ret_addr,
+            ir_slot_offsets,
+            ir_slot_aligns,
+            spill_slot_offsets,
+            outgoing_area,
+            shrink_wrap: None,
+        }
+    }
+
+    /// Returns the `[rsp + disp]` offset of caller incoming stack argument at `in_arg_disp`
+    /// (where `in_arg_disp` is relative to caller's outgoing `[rsp + 0]`, i.e., `32+` on Win64,
+    /// `0+` on SysV64).
+    #[inline]
+    pub const fn incoming_arg_rsp_offset(&self, in_arg_disp: i32) -> i32 {
+        // Return address sits at `[rsp + rsp_to_ret_addr]`; caller's pre-call RSP is `+8` above it.
+        self.rsp_to_ret_addr + 8 + in_arg_disp
+    }
+
+    /// Returns the `[rsp + disp]` offset of IR `StackSlot(slot) + disp`.
+    #[inline]
+    pub fn ir_slot_rsp_offset(&self, slot: u32, disp: i32) -> i32 {
+        self.ir_slot_offsets[slot as usize] + disp
+    }
+
+    /// Returns the required power-of-two alignment of IR `StackSlot(slot)`.
+    #[inline]
+    pub fn ir_slot_align(&self, slot: u32) -> u32 {
+        self.ir_slot_aligns.get(slot as usize).copied().unwrap_or(1)
+    }
+
+    /// Returns the `[rsp + disp]` offset of `wz-regalloc` `SpillSlot(slot)`.
+    #[inline]
+    pub fn spill_slot_rsp_offset(&self, slot: u32) -> i32 {
+        self.spill_slot_offsets[slot as usize]
+    }
+
+    /// Analyzes whether this SysV64 function is safely eligible for callee-saved
+    /// shrink-wrapping and sets `self.shrink_wrap = Some((ret_bb, slow_bb))` when eligible.
+    ///
+    /// Eligible iff:
+    /// - Target is SysV64 ELF64 or Mach-O (never Win64 PE/COFF), non-EH, non-FP, non-red-zone,
+    ///   with at least one saved GPR or `stack_alloc > 0`.
+    /// - Block 0 has no predecessors and branches directly to two distinct blocks `{ret_bb, slow_bb}`
+    ///   where `ret_bb` has `preds == [0]`, `succs == []`, ends in `MKind::Ret`, and `slow_bb` has
+    ///   `preds == [0]` (strictly dominating every non-fast-path block with no backedge to `slow_bb`).
+    /// - Neither block 0 nor `ret_bb` touches any callee-saved GPR, spill slot, IR stack slot,
+    ///   incoming/outgoing stack argument, inline asm, or call.
+    pub fn try_enable_sysv64_shrink_wrap(
+        &mut self,
+        vcode: &VCode,
+        alloc: &AllocOutput,
+        format: ObjectFormat,
+    ) {
+        self.shrink_wrap = None;
+        // Win64 PE/COFF `.pdata` maps a single contiguous `[begin_rva, end_rva)` range to one
+        // `UNWIND_INFO` per `DefinedFunction`. Supporting shrink-wrapping safely on Win64 would
+        // require splitting a function into multiple RVA-ordered `RUNTIME_FUNCTION` ranges (a
+        // frameless fast-path entry and a separate framed slow-path entry) across `wz-x86_64` and
+        // `wz-obj`. Keep non-frameless Win64 functions on standard full-frame `.pdata`/`.xdata`
+        // unwind records so `RtlVirtualUnwind` is exact at every PC.
+        if format == ObjectFormat::Coff
+            || self.abi != AbiKind::SysV64
+            || self.seh_kind != SehFrameKind::None
+            || self.uses_fp
+            || self.uses_red_zone
+            || self.needs_chkstk
+            || !self.saved_xmms.is_empty()
+            || (self.saved_gprs.is_empty() && self.stack_alloc == 0)
+        {
+            return;
+        }
+        if !vcode.itanium_invokes.is_empty()
+            || !vcode.itanium_landing_pads.is_empty()
+            || vcode.itanium_personality.is_some()
+        {
+            return;
+        }
+        if vcode.blocks.len() < 3 {
+            return;
+        }
+        let b0 = &vcode.blocks[0];
+        if !b0.preds.is_empty() || b0.succs.len() != 2 {
+            return;
+        }
+        let s0 = b0.succs[0].0;
+        let s1 = b0.succs[1].0;
+        if s0 == 0 || s1 == 0 || s0 == s1 {
+            return;
+        }
+
+        let mut saved_set = PRegSet::empty();
+        for &g in &self.saved_gprs {
+            saved_set.insert(preg_gpr(g));
+        }
+
+        if !block_is_fast_path_clean(0, vcode, alloc, &saved_set) {
+            return;
+        }
+
+        for (cand_ret, cand_slow) in [(s0, s1), (s1, s0)] {
+            let rb = &vcode.blocks[cand_ret as usize];
+            let sb = &vcode.blocks[cand_slow as usize];
+            if rb.preds != [Block(0)] || !rb.succs.is_empty() || rb.start >= rb.end {
+                continue;
+            }
+            if sb.preds != [Block(0)] {
+                continue;
+            }
+            let last_kind = &vcode.insts[(rb.end - 1) as usize].kind;
+            if !matches!(last_kind, MKind::Ret) {
+                continue;
+            }
+            if block_is_fast_path_clean(cand_ret, vcode, alloc, &saved_set) {
+                self.shrink_wrap = Some((cand_ret, cand_slow));
+                return;
+            }
+        }
+    }
+}
+
+fn block_is_fast_path_clean(
+    bb: MBlock,
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    saved_set: &PRegSet,
+) -> bool {
+    let blk = &vcode.blocks[bb as usize];
+    for inst_idx in blk.start..blk.end {
+        let inst_id = Inst(inst_idx);
+        let minst = &vcode.insts[inst_idx as usize];
+        if minst.is_call {
+            return false;
+        }
+        match &minst.kind {
+            MKind::InlineAsm(_) | MKind::LeaSlot { .. } => return false,
+            MKind::Load { addr, .. }
+            | MKind::Store { addr, .. }
+            | MKind::LockRmw { addr, .. }
+            | MKind::LockCmpXchg { addr, .. }
+            | MKind::LeaMem { addr }
+            | MKind::VecLoad { addr, .. }
+            | MKind::VecStore { addr, .. } => {
+                if matches!(
+                    addr,
+                    VAddr::FrameSlot { .. } | VAddr::InArg { .. } | VAddr::OutArg { .. }
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        for &p in alloc.inst_allocs(inst_id) {
+            if p.is_valid() && saved_set.contains(p) {
+                return false;
+            }
+        }
+        for pt in [InstPoint::use_pt(inst_id), InstPoint::def_pt(inst_id)] {
+            for pe in alloc.edits_at(pt) {
+                match pe.edit {
+                    Edit::Spill { .. } | Edit::Reload { .. } => return false,
+                    Edit::Move { from, to, .. } => {
+                        if saved_set.contains(from) || saved_set.contains(to) {
+                            return false;
+                        }
+                    }
+                    Edit::Remat { kind, dst, .. } => {
+                        if matches!(kind, RematKind::StackSlotAddr(_)) || saved_set.contains(dst) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+const fn align_up(v: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return v;
+    }
+    let mask = align - 1;
+    (v.saturating_add(mask)) & !mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regs::{preg_gpr, preg_xmm};
+    use wz_ir::StackSlot;
+    use wz_regalloc::{RegClass, SpillSlotDesc};
+
+    #[test]
+    fn win64_frame_aligns_rsp_saves_xmm6_15_and_triggers_chkstk() {
+        let mut clobbers = PRegSet::default();
+        clobbers.insert(preg_gpr(Gpr::Rbx));
+        clobbers.insert(preg_xmm(6));
+        clobbers.insert(preg_xmm(14));
+
+        let slots = [StackSlot {
+            size: 4096,
+            align: 16,
+            addr_taken: false,
+            name: None,
+        }];
+        let spills = SpillSlotTable {
+            slots: vec![SpillSlotDesc {
+                class: RegClass::Gpr64,
+                size: 8,
+                align: 8,
+                offset: 0,
+            }],
+            frame_size: 8,
+            max_align: 8,
+        };
+        let fl = FrameLayout::compute(
+            AbiKind::Win64,
+            &slots,
+            &spills,
+            clobbers,
+            true,
+            48,
+            true,
+            false,
+        );
+        assert!(fl.uses_fp);
+        assert!(fl.needs_chkstk);
+        assert_eq!(fl.saved_gprs, vec![Gpr::Rbx]);
+        assert_eq!(fl.saved_xmms.len(), 2);
+        assert_eq!(fl.saved_xmms[0].0, 6);
+        assert_eq!(fl.saved_xmms[1].0, 14);
+        assert_eq!(fl.saved_xmms[0].1 % 16, 0);
+        assert_eq!(fl.saved_xmms[1].1 % 16, 0);
+        // Post-prologue RSP must be 16-byte aligned: (8 ret + pushes*8 + stack_alloc) % 16 == 0.
+        assert_eq!((8 + fl.rsp_to_ret_addr) % 16, 0);
+        // Incoming Win64 5th arg at in_arg_disp=32 sits 40 bytes above saved return addr.
+        assert_eq!(fl.incoming_arg_rsp_offset(32), fl.rsp_to_ret_addr + 40);
+    }
+
+    #[test]
+    fn sysv64_leaf_uses_128b_red_zone_with_zero_stack_alloc() {
+        let slots = [StackSlot {
+            size: 32,
+            align: 16,
+            addr_taken: false,
+            name: None,
+        }];
+        let fl = FrameLayout::compute(
+            AbiKind::SysV64,
+            &slots,
+            &SpillSlotTable::default(),
+            PRegSet::default(),
+            false,
+            0,
+            false,
+            true,
+        );
+        assert!(fl.uses_red_zone);
+        assert_eq!(fl.stack_alloc, 0);
+        // Entry RSP is `8 mod 16`, so a 32B 16B-aligned slot sits at `[rsp - 40 .. rsp - 8)`.
+        assert_eq!(fl.ir_slot_offsets[0], -40);
+        assert_eq!((8 + fl.ir_slot_offsets[0]).rem_euclid(16), 0);
+
+        // Alignment > 16 (e.g. 32B AVX slot) must disqualify the red zone.
+        let over_aligned = [StackSlot {
+            size: 32,
+            align: 32,
+            addr_taken: false,
+            name: None,
+        }];
+        let fl_over = FrameLayout::compute(
+            AbiKind::SysV64,
+            &over_aligned,
+            &SpillSlotTable::default(),
+            PRegSet::default(),
+            false,
+            0,
+            false,
+            true,
+        );
+        assert!(!fl_over.uses_red_zone);
+    }
+}

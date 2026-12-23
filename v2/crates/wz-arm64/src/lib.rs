@@ -1,0 +1,725 @@
+//! Clean-room AArch64 backend for Whizzler v2 (`aarch64-apple-darwin` first).
+//!
+//! Pipeline per function (spec 05 Part II):
+//!
+//! 1. [`cfg`]: reachable machine CFG in reverse post-order with critical edges
+//!    split and a loop-depth estimate.
+//! 2. `isel`: `wz_ir::Function` → [`vcode::VCode`] (machine instructions over
+//!    virtual registers, explicit phis) implementing `wz_regalloc::MachineFunc`.
+//!    Unsupported operations fail closed with `wz-arm64: unsupported <op> (planned)`.
+//! 3. `wz_regalloc::allocate` with the Apple ARM64 environment ([`regs`]).
+//! 4. [`frame`] layout + `emit`: prologue/epilogue (always with a frame pointer,
+//!    `___chkstk_darwin` for large frames), allocator edits, pseudo-instruction
+//!    expansion, encoding through [`enc::Assembler`].
+//! 5. [`unwind`]: Apple compact unwind (`UNWIND_ARM64_MODE_FRAME`) plus a DWARF
+//!    CFI description of the same frame.
+//!
+//! The machine-code layer ([`enc`]) provides [`enc::A64Inst`], the encoder and the
+//! assembler with labels, branch relaxation, literal pools and jump tables.
+
+pub mod abi;
+pub mod cfg;
+mod emit;
+pub mod enc;
+pub mod frame;
+mod isel;
+pub mod outline;
+pub mod regs;
+pub mod unwind;
+pub mod vcode;
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use wz_ir::{FuncEntry, FuncId, GlobalRef, Linkage as IrLinkage, Module};
+use wz_obj::{ObjSymbolId, RelocKind, Relocation, UnwindRecord};
+use wz_patcher::jit_patch_bundle::{
+    JitData, JitDataRelocation, JitFunction, JitFunctionRelocation, JitRelocationKind,
+    JitRelocationTarget, build_jit_patch_bundle,
+};
+use wz_target::{Arch, ObjectFormat, Os};
+
+use crate::enc::SymRef;
+
+/// A code generation failure (fail-closed: never a silent miscompile).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodegenError {
+    /// Function being compiled, if known.
+    pub function: Option<String>,
+    /// Diagnostic.
+    pub message: String,
+}
+
+impl CodegenError {
+    pub(crate) fn new(message: String) -> Self {
+        Self {
+            function: None,
+            message,
+        }
+    }
+
+    /// The canonical "not implemented yet" error.
+    pub(crate) fn unsupported(what: &str) -> Self {
+        Self::new(format!("wz-arm64: unsupported {what} (planned)"))
+    }
+
+    pub(crate) fn in_function(mut self, name: &str) -> Self {
+        if self.function.is_none() {
+            self.function = Some(name.to_owned());
+        }
+        self
+    }
+}
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.function {
+            Some(name) => write!(f, "{} (in function `{name}`)", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for CodegenError {}
+
+/// Module-level inputs: object symbol ids for every function / data object.
+#[derive(Clone, Debug)]
+pub struct ModuleCtx<'a> {
+    /// Object symbol of each `FuncId` (indexed by `FuncId::index`).
+    pub func_syms: &'a [SymRef],
+    /// Object symbol of each `DataId` (indexed by `DataId::index`).
+    pub data_syms: &'a [SymRef],
+    /// `true` for data objects that are external declarations (`extern static`):
+    /// accessed through the GOT. Indexed by `DataId::index`; missing entries mean
+    /// "defined here".
+    pub extern_data: &'a [bool],
+    /// First object symbol id that is free for runtime helpers (`memcpy`,
+    /// `___chkstk_darwin`, ...). Helper symbols are allocated upward from here
+    /// unless the module already declares a function of that name.
+    pub first_free_sym: u32,
+    /// Position-independent code (Mach-O code is always PIC; recorded for identity).
+    pub pic: bool,
+    /// Debug info requested (line tables are not produced yet).
+    pub emit_debug: bool,
+    /// Force the regalloc verifier even in release builds.
+    pub verify_regalloc: bool,
+    /// Emit DWARF CFI (`UNWIND_ARM64_MODE_DWARF`) instead of compact unwind.
+    pub force_dwarf_unwind: bool,
+    /// Minimum patchable entry prefix in bytes (`0` = disabled; `>= 4` ensures a
+    /// patchable instruction prefix at every function entry).
+    pub patchable_min_prefix: usize,
+    /// Enable post-emission tail outlining for code-size optimization (`-Os`/`-Oz`).
+    pub outline_size_opt: bool,
+}
+
+/// Machine code of one defined function.
+#[derive(Clone, Debug)]
+pub struct CompiledFunction {
+    /// The function.
+    pub func: FuncId,
+    /// Encoded instructions (always at least one 4-byte instruction).
+    pub bytes: Vec<u8>,
+    /// Relocations against object symbols.
+    pub relocs: Vec<Relocation>,
+    /// Required alignment.
+    pub align: u32,
+    /// Unwind description.
+    pub unwind: UnwindRecord,
+    /// Resolved `(wz_ir::InstId::raw(), byte_offset)` pairs when `ModuleCtx::emit_debug` is true.
+    pub inst_offsets: Vec<(u32, u32)>,
+}
+
+/// An undefined helper symbol introduced by the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperExtern {
+    pub sym: SymRef,
+    /// Symbol name without the Mach-O leading underscore (e.g. `memcpy`).
+    pub name: String,
+}
+
+/// A backend-outlined local helper function (repeated epilogue or noreturn tail).
+#[derive(Clone, Debug)]
+pub struct OutlinedFunction {
+    pub sym: SymRef,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Relocation>,
+    pub align: u32,
+    pub unwind: UnwindRecord,
+}
+
+/// Result of [`compile_module`].
+#[derive(Clone, Debug)]
+pub struct CompiledModule {
+    /// One entry per `module.functions` element, in order.
+    pub functions: Vec<CompiledFunction>,
+    /// Helper symbols that must be declared as undefined externals.
+    pub helper_externs: Vec<HelperExtern>,
+    /// Backend-outlined local functions emitted under `outline_size_opt`.
+    pub outlined_functions: Vec<OutlinedFunction>,
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code on a single thread.
+pub fn compile_module(module: &Module, ctx: &ModuleCtx<'_>) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_threads(module, ctx, 1)
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code using up to `threads`
+/// worker threads while guaranteeing bit-identical output regardless of thread count.
+pub fn compile_module_with_threads(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    threads: usize,
+) -> Result<CompiledModule, CodegenError> {
+    if module.target.arch != Arch::AArch64
+        || !matches!(module.target.os, Os::MacOs | Os::Linux | Os::Windows)
+    {
+        return Err(CodegenError::unsupported(&format!(
+            "target `{}` (expected aarch64 macOS/Linux/Windows)",
+            module.target
+        )));
+    }
+    if ctx.func_syms.len() < module.func_index.len() || ctx.data_syms.len() < module.data_objects.len() {
+        return Err(CodegenError::new("wz-arm64: symbol tables shorter than the module".into()));
+    }
+    if module.global_asm.iter().any(|s| !s.trim().is_empty()) {
+        return Err(CodegenError::unsupported("module-level global_asm"));
+    }
+    let mi = isel::ModuleInfo::new(module, ctx);
+    let env = regs::env_for_os(module.target.os);
+    let fn_count = module.functions.len();
+    let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
+    let use_parallel = threads > 1 && fn_count >= 16 && total_insts >= 1024;
+
+    let mut functions = Vec::with_capacity(fn_count);
+    let mut outline_metas = Vec::with_capacity(fn_count);
+
+    if !use_parallel {
+        let mut alloc = wz_regalloc::AllocOutput::default();
+        for f in &module.functions {
+            let (cf, meta) =
+                compile_one(&mi, &env, f, ctx, &mut alloc).map_err(|e| e.in_function(&f.name))?;
+            functions.push(cf);
+            outline_metas.push(meta);
+        }
+    } else {
+        let workers = threads.min(fn_count / 4).max(1);
+        let mut work_order: Vec<usize> = (0..fn_count).collect();
+        work_order.sort_by_key(|&fi| (Reverse(module.functions[fi].insts.len()), fi));
+        let next_idx = AtomicUsize::new(0);
+
+        let mi_ref = &mi;
+        let env_ref = &env;
+        let work_ref = &work_order;
+        let next_ref = &next_idx;
+
+        type WorkerBatch =
+            Vec<(usize, Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError>)>;
+        let worker_batches: Vec<WorkerBatch> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            for _ in 0..workers.saturating_sub(1) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut alloc = wz_regalloc::AllocOutput::default();
+                    loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= work_ref.len() {
+                            break;
+                        }
+                        let fi = work_ref[pos];
+                        let f = &module.functions[fi];
+                        let res = compile_one(mi_ref, env_ref, f, ctx, &mut alloc)
+                            .map_err(|e| e.in_function(&f.name));
+                        local.push((fi, res));
+                    }
+                    local
+                }));
+            }
+
+            let mut local = Vec::new();
+            let mut alloc = wz_regalloc::AllocOutput::default();
+            loop {
+                let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                if pos >= work_ref.len() {
+                    break;
+                }
+                let fi = work_ref[pos];
+                let f = &module.functions[fi];
+                let res = compile_one(mi_ref, env_ref, f, ctx, &mut alloc)
+                    .map_err(|e| e.in_function(&f.name));
+                local.push((fi, res));
+            }
+
+            let mut all = Vec::with_capacity(workers);
+            all.push(local);
+            for h in handles {
+                all.push(h.join().expect("wz-arm64 codegen worker panicked"));
+            }
+            all
+        });
+
+        let mut ordered: Vec<Option<Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError>>> =
+            (0..fn_count).map(|_| None).collect();
+        for batch in worker_batches {
+            for (fi, res) in batch {
+                ordered[fi] = Some(res);
+            }
+        }
+        for slot in ordered {
+            let (cf, meta) = slot.expect("missing compiled arm64 function result")?;
+            functions.push(cf);
+            outline_metas.push(meta);
+        }
+    }
+
+    let mut next_sym = mi.next_free_sym;
+    let outlined_functions = if ctx.outline_size_opt {
+        outline::outline_module_tails(
+            &mut functions,
+            &outline_metas,
+            module.target.object_format(),
+            &mut next_sym,
+            ctx.patchable_min_prefix,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let unwind_uses_sym = |u: &UnwindRecord, sym_id: u32| -> bool {
+        match u {
+            UnwindRecord::DwarfCfi {
+                personality, lsda, ..
+            }
+            | UnwindRecord::MachoCompact {
+                personality, lsda, ..
+            } => {
+                personality.is_some_and(|p| p.0 == sym_id)
+                    || lsda
+                        .as_ref()
+                        .is_some_and(|l| l.type_table.iter().flatten().any(|s| s.0 == sym_id))
+            }
+            UnwindRecord::WinArm64Unwind { handler, .. }
+            | UnwindRecord::Win64Unwind { handler, .. } => handler.is_some_and(|h| h.0 == sym_id),
+        }
+    };
+    let mut helper_externs = Vec::new();
+    for h in mi.helpers.iter() {
+        if h.declared_by_module {
+            continue;
+        }
+        let used_in_funcs = functions.iter().any(|f: &CompiledFunction| {
+            f.relocs.iter().any(|r| r.symbol.0 == h.sym.0) || unwind_uses_sym(&f.unwind, h.sym.0)
+        });
+        let used_in_outlined = outlined_functions.iter().any(|o| {
+            o.relocs.iter().any(|r| r.symbol.0 == h.sym.0) || unwind_uses_sym(&o.unwind, h.sym.0)
+        });
+        if used_in_funcs || used_in_outlined {
+            helper_externs.push(HelperExtern {
+                sym: h.sym,
+                name: h.name.to_owned(),
+            });
+        }
+    }
+    Ok(CompiledModule {
+        functions,
+        helper_externs,
+        outlined_functions,
+    })
+}
+
+fn map_obj_reloc_to_jit(kind: RelocKind) -> Result<JitRelocationKind, CodegenError> {
+    match kind {
+        RelocKind::Arm64Call26 | RelocKind::Arm64Branch26 | RelocKind::CoffArm64Branch26 => {
+            Ok(JitRelocationKind::Arm64Call26)
+        }
+        RelocKind::Arm64Page21 | RelocKind::CoffArm64PageBaseRel21 => {
+            Ok(JitRelocationKind::Arm64Page21)
+        }
+        RelocKind::Arm64PageOff12
+        | RelocKind::Arm64PageOff12LdSt1
+        | RelocKind::Arm64PageOff12LdSt2
+        | RelocKind::Arm64PageOff12LdSt4
+        | RelocKind::Arm64PageOff12LdSt8
+        | RelocKind::Arm64PageOff12LdSt16
+        | RelocKind::CoffArm64PageOffset12A
+        | RelocKind::CoffArm64PageOffset12L => Ok(JitRelocationKind::Arm64PageOff12),
+        RelocKind::Arm64GotLoadPage21 => Ok(JitRelocationKind::Arm64GotPage21),
+        RelocKind::Arm64GotLoadPageOff12 => Ok(JitRelocationKind::Arm64GotPageOff12),
+        RelocKind::Abs64 | RelocKind::CoffAddr64 => Ok(JitRelocationKind::Absolute64),
+        other => Err(CodegenError::unsupported(&format!(
+            "JIT patch bundle relocation {other:?}"
+        ))),
+    }
+}
+
+/// Compiles `module` with a patchable entry (`>= 4` bytes) and serializes all
+/// functions, outlined helpers, data objects, and relocations into a `WJ1\0`
+/// [`wz_patcher::jit_patch_bundle`] payload.
+pub fn compile_module_to_jit_bundle(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+) -> Result<Vec<u8>, CodegenError> {
+    let mut jit_ctx = ctx.clone();
+    jit_ctx.patchable_min_prefix = ctx.patchable_min_prefix.max(4);
+    let compiled = compile_module(module, &jit_ctx)?;
+
+    // Build symbol-id -> bundle target lookup table.
+    enum OwnedTarget {
+        Function(u32),
+        Data(u32),
+        External(String),
+    }
+    let mut sym_targets: HashMap<u32, OwnedTarget> = HashMap::new();
+
+    // Defined functions occupy bundle function indices `0..compiled.functions.len()`.
+    for (bundle_idx, cf) in compiled.functions.iter().enumerate() {
+        let sym_id = ctx.func_syms[cf.func.index()].0;
+        sym_targets.insert(sym_id, OwnedTarget::Function(bundle_idx as u32));
+    }
+    // Outlined local functions follow at `compiled.functions.len()..`.
+    let outlined_base = compiled.functions.len() as u32;
+    for (i, of) in compiled.outlined_functions.iter().enumerate() {
+        sym_targets.insert(of.sym.0, OwnedTarget::Function(outlined_base + i as u32));
+    }
+    // External functions from module.
+    for (idx, entry) in module.func_index.iter().enumerate() {
+        if let FuncEntry::Extern(ei) = *entry {
+            let ext = &module.extern_funcs[ei as usize];
+            sym_targets.insert(
+                ctx.func_syms[idx].0,
+                OwnedTarget::External(ext.name.clone()),
+            );
+        }
+    }
+    // Backend helper externs.
+    for h in &compiled.helper_externs {
+        sym_targets.insert(h.sym.0, OwnedTarget::External(h.name.clone()));
+    }
+    // Data objects: defined non-extern data objects get bundle data indices; extern data -> External.
+    let mut defined_data_indices: Vec<usize> = Vec::new();
+    for (idx, d) in module.data_objects.iter().enumerate() {
+        let is_extern = ctx.extern_data.get(idx).copied().unwrap_or(false);
+        let sym_id = ctx.data_syms[idx].0;
+        if is_extern {
+            sym_targets.insert(sym_id, OwnedTarget::External(d.name.clone()));
+        } else {
+            let bundle_didx = defined_data_indices.len() as u32;
+            defined_data_indices.push(idx);
+            sym_targets.insert(sym_id, OwnedTarget::Data(bundle_didx));
+        }
+    }
+
+    let resolve = |sym_id: u32| -> Result<JitRelocationTarget<'_>, CodegenError> {
+        match sym_targets.get(&sym_id) {
+            Some(OwnedTarget::Function(i)) => Ok(JitRelocationTarget::Function(*i)),
+            Some(OwnedTarget::Data(i)) => Ok(JitRelocationTarget::Data(*i)),
+            Some(OwnedTarget::External(name)) => Ok(JitRelocationTarget::External(name.as_str())),
+            None => Err(CodegenError::new(format!(
+                "wz-arm64: unresolved symbol id {sym_id} in JIT patch bundle"
+            ))),
+        }
+    };
+
+    let mut jit_datas: Vec<JitData<'_>> = Vec::with_capacity(defined_data_indices.len());
+    for &idx in &defined_data_indices {
+        let d = &module.data_objects[idx];
+        let mut relocations = Vec::with_capacity(d.relocs.len());
+        for r in &d.relocs {
+            let sym_id = match r.target {
+                GlobalRef::Func(fid) => ctx.func_syms[fid.index()].0,
+                GlobalRef::Data(did) => ctx.data_syms[did.index()].0,
+            };
+            relocations.push(JitDataRelocation {
+                offset: r.offset,
+                target: resolve(sym_id)?,
+                addend: r.addend,
+            });
+        }
+        jit_datas.push(JitData {
+            alignment: d.align.max(1).next_power_of_two(),
+            bytes: &d.bytes,
+            relocations,
+        });
+    }
+
+    let mut jit_funcs: Vec<JitFunction<'_>> =
+        Vec::with_capacity(compiled.functions.len() + compiled.outlined_functions.len());
+    for cf in &compiled.functions {
+        let f = module
+            .defined_func(cf.func)
+            .ok_or_else(|| CodegenError::new("wz-arm64: missing defined func in module".into()))?;
+        let mut relocations = Vec::with_capacity(cf.relocs.len());
+        for r in &cf.relocs {
+            relocations.push(JitFunctionRelocation {
+                offset: r.offset,
+                kind: map_obj_reloc_to_jit(r.kind)?,
+                target: resolve(r.symbol.0)?,
+                addend: r.addend,
+            });
+        }
+        let exported = !matches!(f.meta.linkage, IrLinkage::Internal | IrLinkage::Private);
+        jit_funcs.push(JitFunction {
+            name: &f.name,
+            exported,
+            code: &cf.bytes,
+            relocations,
+        });
+    }
+    for of in &compiled.outlined_functions {
+        let mut relocations = Vec::with_capacity(of.relocs.len());
+        for r in &of.relocs {
+            relocations.push(JitFunctionRelocation {
+                offset: r.offset,
+                kind: map_obj_reloc_to_jit(r.kind)?,
+                target: resolve(r.symbol.0)?,
+                addend: r.addend,
+            });
+        }
+        jit_funcs.push(JitFunction {
+            name: &of.name,
+            exported: false,
+            code: &of.bytes,
+            relocations,
+        });
+    }
+
+    Ok(build_jit_patch_bundle(&jit_funcs, &jit_datas))
+}
+
+fn compile_one(
+    mi: &isel::ModuleInfo<'_>,
+    env: &wz_regalloc::MachineEnv,
+    f: &wz_ir::Function,
+    ctx: &ModuleCtx<'_>,
+    alloc: &mut wz_regalloc::AllocOutput,
+) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
+    let os = mi.m.target.os;
+    let format = mi.m.target.object_format();
+    let is_o0 = ctx.patchable_min_prefix > 0;
+    let lowered = isel::lower_function_with_opts(mi, f, is_o0)?;
+    let opts = wz_regalloc::RegallocOptions {
+        fast_path: true,
+        fast_o0: is_o0,
+        verify: ctx.verify_regalloc,
+        validate_input: ctx.verify_regalloc,
+    };
+    wz_regalloc::allocate_into(&lowered.vcode, env, &opts, alloc)
+        .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
+    let layout = frame::FrameLayout::compute(&lowered, alloc, os);
+    let emitted = emit::emit_function(
+        mi,
+        &lowered,
+        alloc,
+        &layout,
+        ctx.emit_debug,
+        ctx.patchable_min_prefix,
+    )?;
+
+    let (lsda, personality) = if !emitted.invoke_sites.is_empty()
+        && let Some(pers_sym) = lowered.itanium_personality
+    {
+        let lsda = unwind::build_itanium_lsda(
+            &emitted.invoke_sites,
+            &lowered.itanium_landing_pads,
+            emitted.code_end,
+        );
+        (Some(lsda), Some(ObjSymbolId(pers_sym.0)))
+    } else {
+        (None, None)
+    };
+
+    let shrink_ref = emitted.shrink_wrap_offsets.as_ref();
+    let unwind = match format {
+        ObjectFormat::MachO => unwind::macho_record_with_shrink(
+            &layout,
+            shrink_ref,
+            ctx.force_dwarf_unwind,
+            lsda,
+            personality,
+        ),
+        ObjectFormat::Elf => unwind::elf_record_with_shrink(&layout, shrink_ref, lsda, personality),
+        ObjectFormat::Coff => {
+            unwind::win_arm64_record(&layout, emitted.prolog_setup_nops, &emitted.epilog_offsets)
+        }
+    };
+    let relocs = emitted.asm.obj_relocs_for(format);
+    let cf = CompiledFunction {
+        func: f.id,
+        bytes: emitted.asm.code,
+        relocs,
+        align: emitted.asm.align.max(4),
+        unwind,
+        inst_offsets: emitted.inst_offsets,
+    };
+    let meta = outline::OutlineFuncMeta {
+        code_end: emitted.code_end,
+        prolog_end: emitted.prolog_end,
+        has_jump_table: emitted.has_jump_table,
+        has_shrink_wrap: emitted.has_shrink_wrap,
+        has_literal_pool: emitted.has_literal_pool,
+    };
+    Ok((cf, meta))
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use wz_ir::{ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId};
+    use wz_target::{CallingConv, TargetSpec};
+
+    fn build_32_func_arm64_module() -> Module {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let mut fids = Vec::with_capacity(32);
+        for i in 0..32usize {
+            let fid = mb.declare_function(
+                format!("f_{i}"),
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            fids.push(fid);
+        }
+        for (i, &fid) in fids.iter().enumerate() {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let then_bb = fb.create_block();
+            let else_bb = fb.create_block();
+            let merge = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let mut acc = fb.param(0);
+            let b = fb.param(1);
+            // Vary instruction counts across functions to exercise LPT scheduling and >1024 total insts.
+            let steps = 20 + (i % 5) * 6;
+            for step in 0..steps {
+                let c = fb.const_int(
+                    TypeId::I64,
+                    ((i as u64 * 17) + (step as u64 * 3) + 1) as u128,
+                );
+                let tmp = fb.add(acc, c);
+                let shifted = fb.binop(Opcode::Xor, InstFlags::NONE, tmp, b);
+                acc = fb.sub(shifted, c);
+            }
+            let cond = fb.icmp(ICmpPred::Slt, acc, b);
+            fb.branch(cond, then_bb, else_bb);
+
+            fb.switch_to_block(then_bb);
+            let v1 = fb.mul(acc, b);
+            let v1_next = if i > 0 {
+                let prev = fids[i - 1];
+                fb.call(prev, &[v1, b], TypeId::I64, None, None)
+                    .expect("call returns i64")
+            } else {
+                v1
+            };
+            fb.jump(merge);
+
+            fb.switch_to_block(else_bb);
+            let v2 = fb.add(acc, b);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, out) = fb.phi(TypeId::I64, &[(then_bb, v1_next), (else_bb, v2)]);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        mb.finish()
+    }
+
+    #[test]
+    fn parallel_compile_module_is_byte_identical_to_single_thread() {
+        let module = build_32_func_arm64_module();
+        let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
+        assert_eq!(module.functions.len(), 32);
+        assert!(
+            total_insts >= 1024,
+            "test module must exceed parallel gate (got {total_insts} insts)"
+        );
+
+        let func_syms: Vec<SymRef> = (0..module.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: true,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: true,
+        };
+
+        let seq = compile_module(&module, &ctx).expect("1-thread compile must succeed");
+        let par4 = compile_module_with_threads(&module, &ctx, 4)
+            .expect("4-thread compile must succeed");
+        let par8 = compile_module_with_threads(&module, &ctx, 8)
+            .expect("8-thread compile must succeed");
+
+        for par in [&par4, &par8] {
+            assert_eq!(seq.functions.len(), par.functions.len());
+            assert_eq!(seq.helper_externs, par.helper_externs);
+            assert_eq!(seq.outlined_functions.len(), par.outlined_functions.len());
+            for (a, b) in seq.functions.iter().zip(par.functions.iter()) {
+                assert_eq!(a.func, b.func);
+                assert_eq!(a.bytes, b.bytes);
+                assert_eq!(a.relocs, b.relocs);
+                assert_eq!(a.align, b.align);
+                assert_eq!(a.unwind, b.unwind);
+                assert_eq!(a.inst_offsets, b.inst_offsets);
+            }
+            for (a, b) in seq
+                .outlined_functions
+                .iter()
+                .zip(par.outlined_functions.iter())
+            {
+                assert_eq!(a.sym, b.sym);
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.bytes, b.bytes);
+                assert_eq!(a.relocs, b.relocs);
+                assert_eq!(a.align, b.align);
+                assert_eq!(a.unwind, b.unwind);
+            }
+        }
+    }
+
+    #[test]
+    fn o0_fast_regalloc_and_debug_anchors_verify_cleanly() {
+        let module = build_32_func_arm64_module();
+        let func_syms: Vec<SymRef> = (0..module.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: true,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 4,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&module, &ctx).expect("O0 arm64 compile must succeed");
+        assert_eq!(compiled.functions.len(), 32);
+        for cf in &compiled.functions {
+            assert!(cf.bytes.len() >= 4);
+            assert!(
+                !cf.inst_offsets.is_empty(),
+                "expected debug inst_offsets at -O0"
+            );
+            // Offsets must be strictly increasing (deduplicated consecutive offsets).
+            assert!(
+                cf.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+                "debug offsets must be strictly increasing: {:?}",
+                cf.inst_offsets
+            );
+        }
+    }
+}

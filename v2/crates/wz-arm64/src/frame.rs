@@ -1,0 +1,277 @@
+//! Stack frame layout (always frame-pointer based in this phase).
+//!
+//! ```text
+//!  high  ┌──────────────────────────────┐
+//!        │ incoming stack arguments      │  x29 + 16 ...
+//!        ├──────────────────────────────┤  CFA = x29 + 16
+//!        │ x30 (lr)                      │  x29 + 8
+//!        │ x29 (caller fp)               │  x29 + 0   <- x29
+//!        │ callee-saved pairs            │  x19@fp-8, x20@fp-16, x21@fp-24, ...
+//!        │   (x19..x28 then d8..d15)     │  (Apple compact-unwind FRAME order)
+//!        ├──────────────────────────────┤  <- sp after pushes
+//!        │ (alignment padding)           │
+//!        │ spill area                    │  sp + spill_base
+//!        │ frame objects (IR slots,      │  sp + obj_offsets[i]
+//!        │   byval / helper temporaries) │
+//!        │ outgoing stack arguments      │  sp + 0
+//!  low   └──────────────────────────────┘  <- sp (16-byte aligned)
+//! ```
+//!
+//! Frames of `>= 4096` bytes call `___chkstk_darwin` (size in `x9`) before
+//! moving `sp`. Objects aligned beyond 16 bytes realign `sp` downward; the
+//! epilogue always restores `sp` from `x29`.
+
+use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, RematKind};
+use wz_target::Os;
+
+use crate::isel::Lowered;
+use crate::regs::{CSR_FPR_PAIRS, CSR_GPR_PAIRS, is_callee_saved, pv, px};
+use crate::vcode::{MBase, MBlock, MKind, VCode};
+
+/// Threshold at which the prologue probes the stack (Darwin / Windows).
+pub const PROBE_THRESHOLD: u64 = 4096;
+
+/// Maximum `locals_size` eligible for a frameless leaf frame (spec 05 §7.2).
+pub const FRAMELESS_MAX_LOCALS: u64 = 1024;
+
+/// Callee-saved shrink-wrapping plan (spec 05 §7.3):
+/// entry block `0` branches to either fast-path `ret_bb` (no prologue/epilogue)
+/// or `slow_bb` (where the full frame prologue is emitted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShrinkWrapPlan {
+    pub ret_bb: MBlock,
+    pub slow_bb: MBlock,
+}
+
+/// Final frame layout of one function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameLayout {
+    /// Target OS (controls stack-probing helper & callee-saved pair ordering).
+    pub os: Os,
+    /// Saved GPR pairs `(lo, hi)` (e.g. `(19, 20)`), in compact-unwind order.
+    pub gpr_pairs: Vec<(u8, u8)>,
+    /// Saved FP pairs `(lo, hi)` (e.g. `(8, 9)`), in compact-unwind order.
+    pub fpr_pairs: Vec<(u8, u8)>,
+    /// Bytes of callee-saved registers below `x29`.
+    pub csr_size: u32,
+    /// `sp`-relative offset of every frame object.
+    pub obj_offsets: Vec<u64>,
+    /// `sp`-relative base of the spill area.
+    pub spill_base: u64,
+    /// `sp` decrement after the callee-saved pushes (16-byte multiple).
+    pub locals_size: u64,
+    /// Alignment beyond 16 that `sp` must be rounded down to (0 = none).
+    pub realign: u32,
+    /// Frameless leaf frame (omits `stp x29, x30` and `mov x29, sp`).
+    pub frameless: bool,
+    /// Callee-saved shrink-wrapping plan (`MachO` / `Elf` only).
+    pub shrink_wrap: Option<ShrinkWrapPlan>,
+}
+
+impl Default for FrameLayout {
+    fn default() -> Self {
+        Self {
+            os: Os::MacOs,
+            gpr_pairs: Vec::new(),
+            fpr_pairs: Vec::new(),
+            csr_size: 0,
+            obj_offsets: Vec::new(),
+            spill_base: 0,
+            locals_size: 0,
+            realign: 0,
+            frameless: false,
+            shrink_wrap: None,
+        }
+    }
+}
+
+impl FrameLayout {
+    pub fn compute(l: &Lowered, alloc: &AllocOutput, os: Os) -> Self {
+        let cs = alloc.clobbered_callee_saved;
+        let gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
+            .iter()
+            .copied()
+            .filter(|&(a, b)| cs.contains(px(a)) || cs.contains(px(b)))
+            .collect();
+        let fpr_pairs: Vec<(u8, u8)> = CSR_FPR_PAIRS
+            .iter()
+            .copied()
+            .filter(|&(a, b)| cs.contains(pv(a)) || cs.contains(pv(b)))
+            .collect();
+        let csr_size = 16 * (gpr_pairs.len() + fpr_pairs.len()) as u32;
+
+        // Only allocate frame space for frame objects actually referenced by the lowered
+        // VCode (IR stack slots promoted away by mem2reg leave zero references and need no space).
+        let mut obj_used = vec![false; l.frame_objs.len()];
+        for vi in &l.vcode.insts {
+            match vi.kind {
+                MKind::FrameAddr { obj, .. }
+                | MKind::Mem {
+                    base: MBase::Frame(obj),
+                    ..
+                } => {
+                    if let Some(u) = obj_used.get_mut(obj as usize) {
+                        *u = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(obj, _) in &l.vcode.remat_tables.frame {
+            if let Some(u) = obj_used.get_mut(obj as usize) {
+                *u = true;
+            }
+        }
+
+        let mut off = u64::from(l.out_args).next_multiple_of(16);
+        let mut max_align = 16u32;
+        let mut obj_offsets = Vec::with_capacity(l.frame_objs.len());
+        for (idx, o) in l.frame_objs.iter().enumerate() {
+            if !obj_used[idx] {
+                obj_offsets.push(0);
+                continue;
+            }
+            let a = o.align.max(1);
+            max_align = max_align.max(a);
+            off = off.next_multiple_of(u64::from(a));
+            obj_offsets.push(off);
+            off = off.saturating_add(u64::from(o.size));
+        }
+        let sa = alloc.spill_slots.max_align.max(16);
+        max_align = max_align.max(sa);
+        let spill_base = off.next_multiple_of(u64::from(sa));
+        let locals_size = spill_base
+            .saturating_add(u64::from(alloc.spill_slots.frame_size))
+            .next_multiple_of(16);
+        let realign = if max_align > 16 { max_align } else { 0 };
+
+        let frameless = !l.has_calls
+            && !l.has_inline_asm
+            && !l.force_fp
+            && l.landing_pads.is_empty()
+            && gpr_pairs.is_empty()
+            && fpr_pairs.is_empty()
+            && realign == 0
+            && locals_size <= FRAMELESS_MAX_LOCALS;
+
+        let mut layout = FrameLayout {
+            os,
+            gpr_pairs,
+            fpr_pairs,
+            csr_size,
+            obj_offsets,
+            spill_base,
+            locals_size,
+            realign,
+            frameless,
+            shrink_wrap: None,
+        };
+
+        if !layout.frameless
+            && os != Os::Windows
+            && !l.force_fp
+            && layout.realign == 0
+            && !layout.needs_probe()
+            && l.landing_pads.is_empty()
+        {
+            layout.shrink_wrap = compute_shrink_wrap(&l.vcode, alloc);
+        }
+
+        layout
+    }
+
+    /// Total frame size below the caller's `sp` (frame record + saves + locals).
+    pub fn total_size(&self) -> u64 {
+        if self.frameless {
+            self.locals_size
+        } else {
+            16 + u64::from(self.csr_size) + self.locals_size + u64::from(self.realign)
+        }
+    }
+
+    /// Whether the prologue calls the platform stack-probe helper (`___chkstk_darwin` on Darwin,
+    /// `__chkstk` on Windows ARM64; Linux does not require explicit stack probing).
+    pub fn needs_probe(&self) -> bool {
+        !self.frameless
+            && self.os != Os::Linux
+            && self.locals_size.saturating_add(u64::from(self.realign)) >= PROBE_THRESHOLD
+    }
+}
+
+fn compute_shrink_wrap(vc: &VCode, alloc: &AllocOutput) -> Option<ShrinkWrapPlan> {
+    if vc.blocks.len() < 3 {
+        return None;
+    }
+    let entry = &vc.blocks[0];
+    if entry.succs.len() != 2 || entry.succs[0] == entry.succs[1] {
+        return None;
+    }
+    if !block_is_shrink_wrap_clean(vc, alloc, 0) {
+        return None;
+    }
+    let s0 = entry.succs[0].0;
+    let s1 = entry.succs[1].0;
+    for (ret_bb, slow_bb) in [(s0, s1), (s1, s0)] {
+        let rb = &vc.blocks[ret_bb as usize];
+        let sb = &vc.blocks[slow_bb as usize];
+        if rb.preds != [Block(0)] || !rb.succs.is_empty() || rb.end <= rb.start {
+            continue;
+        }
+        if !matches!(vc.insts[rb.end as usize - 1].kind, MKind::Ret) {
+            continue;
+        }
+        if sb.preds != [Block(0)] || sb.loop_depth != 0 {
+            continue;
+        }
+        if !block_is_shrink_wrap_clean(vc, alloc, ret_bb) {
+            continue;
+        }
+        return Some(ShrinkWrapPlan { ret_bb, slow_bb });
+    }
+    None
+}
+
+fn block_is_shrink_wrap_clean(vc: &VCode, alloc: &AllocOutput, mb: MBlock) -> bool {
+    let blk = &vc.blocks[mb as usize];
+    if !blk.phis.is_empty() {
+        return false;
+    }
+    for i in blk.start..blk.end {
+        let inst = Inst(i);
+        let vi = &vc.insts[i as usize];
+        if vi.is_call {
+            return false;
+        }
+        match vi.kind {
+            MKind::InlineAsm(_)
+            | MKind::TailCall { .. }
+            | MKind::FrameAddr { .. }
+            | MKind::Mem {
+                base: MBase::Frame(_) | MBase::OutArg | MBase::InArg,
+                ..
+            } => return false,
+            _ => {}
+        }
+        if alloc.inst_allocs(inst).iter().any(|&p| is_callee_saved(p)) {
+            return false;
+        }
+        for pt in [InstPoint::use_pt(inst), InstPoint::def_pt(inst)] {
+            for pe in alloc.edits_at(pt) {
+                match pe.edit {
+                    Edit::Move { from, to, .. } => {
+                        if is_callee_saved(from) || is_callee_saved(to) {
+                            return false;
+                        }
+                    }
+                    Edit::Remat { kind, dst, .. } => {
+                        if matches!(kind, RematKind::StackSlotAddr(_)) || is_callee_saved(dst) {
+                            return false;
+                        }
+                    }
+                    Edit::Spill { .. } | Edit::Reload { .. } => return false,
+                }
+            }
+        }
+    }
+    true
+}

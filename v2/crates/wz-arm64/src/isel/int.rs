@@ -1,0 +1,2665 @@
+//! Integer, comparison, select and cast lowering (all widths `i1..=i128`).
+
+use wz_ir::{BlockId, ICmpPred, Inst, Opcode, TypeId, ValueId};
+use wz_regalloc::{Constraint, Operand, RegClass, VReg};
+
+use super::{HelperId, Lower, int_bits, mask64};
+use crate::CodegenError;
+use crate::enc::{
+    A64Inst, AddSubOp, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp, DataProc1Op, DataProc2Op,
+    DataProc3Op, ElemSize, Extend, FpSize, Gpr, LogicImmOp, LogicOp, Shift, Size, VArr,
+    VecAcrossOp, VecUnOp,
+};
+use crate::regs::px;
+use crate::vcode::{MKind, OpList};
+
+/// Matched bottom-up bitfield / extract DAG pattern.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BitfieldMatch {
+    Ubfx {
+        size: Size,
+        src: ValueId,
+        lsb: u8,
+        width: u8,
+        fused: [Option<ValueId>; 1],
+    },
+    Sbfx {
+        size: Size,
+        src: ValueId,
+        lsb: u8,
+        width: u8,
+        fused: [Option<ValueId>; 1],
+    },
+    Bfi {
+        size: Size,
+        dst: ValueId,
+        src: ValueId,
+        lsb: u8,
+        width: u8,
+        fused: [Option<ValueId>; 3],
+    },
+    Extr {
+        size: Size,
+        hi: ValueId,
+        lo: ValueId,
+        lsb: u8,
+        fused: [Option<ValueId>; 2],
+    },
+}
+
+impl BitfieldMatch {
+    pub(crate) fn fused_vals(&self) -> Vec<ValueId> {
+        match *self {
+            Self::Ubfx { fused, .. } | Self::Sbfx { fused, .. } => {
+                fused.into_iter().flatten().collect()
+            }
+            Self::Bfi { fused, .. } => fused.into_iter().flatten().collect(),
+            Self::Extr { fused, .. } => fused.into_iter().flatten().collect(),
+        }
+    }
+}
+
+/// Matched multi-condition `ccmp` fusion (`And`/`Or` of two single-use same-block scalar `ICmp`s).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CcmpMatch {
+    pub is_and: bool,
+    pub c1: ValueId,
+    pub c2: ValueId,
+    pub p1: ICmpPred,
+    pub a1: ValueId,
+    pub b1: ValueId,
+    pub p2: ICmpPred,
+    pub a2: ValueId,
+    pub b2: ValueId,
+}
+
+pub(crate) fn sz(bits: u8) -> Size {
+    if bits <= 32 { Size::W } else { Size::X }
+}
+
+/// `(imm12, lsl12)` encoding of an unsigned add/sub immediate.
+pub(crate) fn addsub_imm(c: u64) -> Option<(u16, bool)> {
+    if c < 4096 {
+        Some((c as u16, false))
+    } else if c & 0xfff == 0 && (c >> 12) < 4096 {
+        Some(((c >> 12) as u16, true))
+    } else {
+        None
+    }
+}
+
+fn sext_u(v: u128, bits: u8) -> i128 {
+    if bits >= 128 {
+        v as i128
+    } else {
+        let s = 128 - u32::from(bits);
+        ((v << s) as i128) >> s
+    }
+}
+
+impl Lower<'_> {
+    fn bits_of(&self, v: ValueId) -> Result<u8, CodegenError> {
+        let ty = self.ty(v);
+        int_bits(ty).ok_or_else(|| CodegenError::unsupported(&format!("integer op on {ty}")))
+    }
+
+    /// `d = op(a, b)` with a register or 12-bit immediate right-hand side.
+    fn addsub(&mut self, op: AddSubOp, size: Size, a: VReg, b: ValueId) -> Result<VReg, CodegenError> {
+        let d = self.new_g();
+        if let Some(c) = self.const_int(b)
+            && let Some((imm, lsl12)) = addsub_imm(c as u64 & if size == Size::W { 0xffff_ffff } else { u64::MAX })
+            && c <= u128::from(u64::MAX)
+        {
+            self.real(|o| A64Inst::AddSubImm {
+                op,
+                size,
+                rd: o.dg(d),
+                rn: o.ug(a),
+                imm12: imm,
+                lsl12,
+            });
+            return Ok(d);
+        }
+        let rb = self.reg(b)?;
+        self.real(|o| A64Inst::add_reg(op, size, o.dg(d), o.ug(a), o.ug(rb)));
+        Ok(d)
+    }
+
+    fn rrr(&mut self, build: impl FnOnce(Gpr, Gpr, Gpr) -> A64Inst, a: VReg, b: VReg) -> VReg {
+        let d = self.new_g();
+        self.real(|o| {
+            let rd = o.dg(d);
+            let ra = o.ug(a);
+            let rb = o.ug(b);
+            build(rd, ra, rb)
+        });
+        d
+    }
+
+    fn rr(&mut self, build: impl FnOnce(Gpr, Gpr) -> A64Inst, a: VReg) -> VReg {
+        let d = self.new_g();
+        self.real(|o| {
+            let rd = o.dg(d);
+            let ra = o.ug(a);
+            build(rd, ra)
+        });
+        d
+    }
+
+    fn logic(&mut self, op: LogicOp, imm_op: LogicImmOp, size: Size, a: VReg, b: ValueId) -> Result<VReg, CodegenError> {
+        if let Some(c) = self.const_int(b) {
+            let c = c as u64 & if size == Size::W { 0xffff_ffff } else { u64::MAX };
+            let d = self.new_g();
+            let mut done = false;
+            let mut o = crate::vcode::OpList::default();
+            if let Some(inst) = A64Inst::logic_imm(imm_op, size, Gpr::new(0), Gpr::new(1), c) {
+                o.dg(d);
+                o.ug(a);
+                self.emit(crate::vcode::MKind::Real(inst), o);
+                done = true;
+            }
+            if done {
+                return Ok(d);
+            }
+        }
+        let rb = self.reg(b)?;
+        Ok(self.rrr(|d, x, y| A64Inst::logic(op, size, d, x, y), a, rb))
+    }
+
+    pub(crate) fn lower_int_binop(&mut self, op: Opcode, a: ValueId, b: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let ty = self.ty(a);
+        if ty.is_vec() {
+            return self.lower_vec_int_binop(op, a, b, res);
+        }
+        let bits = self.bits_of(a)?;
+        if bits == 128 {
+            return self.lower_i128_binop(op, a, b, res);
+        }
+        // Bottom-up DAG folding: `ccmp` fusion, bitfield/extract (`ubfx`/`sbfx`/`bfi`/`extr`),
+        // `bic`/`orn`/`eon`, `madd`/`msub`, and shifted-register ALU.
+        if let Some(inst) = self.def_inst(res) {
+            let bb = self.cur_ir();
+            if let Some(cc) = self.match_ccmp_inst(bb, inst) {
+                let cond2 = self.emit_ccmp_flags(cc)?;
+                let d = self.cset(cond2);
+                self.set1(res, d);
+                return Ok(());
+            }
+            if let Some(bf) = self.match_bitfield_op(bb, inst) {
+                let r = self.emit_bitfield(bf)?;
+                self.set1(res, r);
+                return Ok(());
+            }
+            if let Some((lop, keep, inner, _not_v)) = self.match_not_logic(bb, op, a, b) {
+                let rk = self.reg(keep)?;
+                let ri = self.reg(inner)?;
+                let r = self.rrr(|d, x, y| A64Inst::logic(lop, sz(bits), d, x, y), rk, ri);
+                self.set1(res, r);
+                return Ok(());
+            }
+            if let Some((is_sub, _mul_v, m1, m2, acc)) = self.match_madd_msub(bb, op, a, b) {
+                let rm1 = self.reg(m1)?;
+                let rm2 = self.reg(m2)?;
+                let racc = self.reg(acc)?;
+                let d = self.new_g();
+                let dp3 = if is_sub { DataProc3Op::Msub } else { DataProc3Op::Madd };
+                self.real(|o| A64Inst::DataProc3 {
+                    op: dp3,
+                    size: sz(bits),
+                    rd: o.dg(d),
+                    rn: o.ug(rm1),
+                    rm: o.ug(rm2),
+                    ra: o.ug(racc),
+                });
+                let r = if self.low_bits_only[res.index()] {
+                    d
+                } else {
+                    self.zext_subword(d, bits)
+                };
+                self.set1(res, r);
+                return Ok(());
+            }
+            if let Some((_sh_v, lhs, rhs, shift, amount)) = self.match_shifted_alu(bb, op, a, b) {
+                let rl = self.reg(lhs)?;
+                let rr = self.reg(rhs)?;
+                let d = self.new_g();
+                let size = sz(bits);
+                match op {
+                    Opcode::Add | Opcode::Sub => {
+                        let aop = if op == Opcode::Add { AddSubOp::Add } else { AddSubOp::Sub };
+                        self.real(|o| A64Inst::AddSubShifted {
+                            op: aop,
+                            size,
+                            rd: o.dg(d),
+                            rn: o.ug(rl),
+                            rm: o.ug(rr),
+                            shift,
+                            amount,
+                        });
+                    }
+                    Opcode::And | Opcode::Or | Opcode::Xor => {
+                        let lop = match op {
+                            Opcode::And => LogicOp::And,
+                            Opcode::Or => LogicOp::Orr,
+                            Opcode::Xor => LogicOp::Eor,
+                            _ => unreachable!(),
+                        };
+                        self.real(|o| A64Inst::LogicalShifted {
+                            op: lop,
+                            size,
+                            rd: o.dg(d),
+                            rn: o.ug(rl),
+                            rm: o.ug(rr),
+                            shift,
+                            amount,
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                self.set1(res, d);
+                return Ok(());
+            }
+        }
+        // Commutative ops: keep a constant on the right.
+        let (a, b) = if matches!(op, Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor)
+            && self.const_int(a).is_some()
+            && self.const_int(b).is_none()
+        {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let size = sz(bits);
+        let ra = self.reg(a)?;
+        let r = match op {
+            Opcode::Add => {
+                let t = self.addsub(AddSubOp::Add, size, ra, b)?;
+                if self.low_bits_only[res.index()] {
+                    t
+                } else {
+                    self.zext_subword(t, bits)
+                }
+            }
+            Opcode::Sub => {
+                let t = self.addsub(AddSubOp::Sub, size, ra, b)?;
+                if self.low_bits_only[res.index()] {
+                    t
+                } else {
+                    self.zext_subword(t, bits)
+                }
+            }
+            Opcode::Mul => {
+                let t = if matches!(bits, 32 | 64)
+                    && let Some(c) = self.const_int(b)
+                    && c > 1
+                    && c <= u128::from(u64::MAX)
+                {
+                    let cv = c as u64;
+                    let tz = cv.trailing_zeros() as u8;
+                    let odd = cv >> tz;
+                    let shift_add = match odd {
+                        3 => Some(1u8),
+                        5 => Some(2u8),
+                        9 => Some(3u8),
+                        _ => None,
+                    };
+                    if let Some(sa) = shift_add {
+                        let t1 = self.new_g();
+                        self.real(|o| A64Inst::AddSubShifted {
+                            op: AddSubOp::Add,
+                            size,
+                            rd: o.dg(t1),
+                            rn: o.ug(ra),
+                            rm: o.ug(ra),
+                            shift: Shift::Lsl,
+                            amount: sa,
+                        });
+                        if tz > 0 {
+                            let t2 = self.new_g();
+                            self.real(|o| A64Inst::lsl_imm(size, o.dg(t2), o.ug(t1), tz));
+                            t2
+                        } else {
+                            t1
+                        }
+                    } else {
+                        let rb = self.reg(b)?;
+                        self.rrr(|d, x, y| A64Inst::mul(size, d, x, y), ra, rb)
+                    }
+                } else {
+                    let rb = self.reg(b)?;
+                    self.rrr(|d, x, y| A64Inst::mul(size, d, x, y), ra, rb)
+                };
+                if self.low_bits_only[res.index()] {
+                    t
+                } else {
+                    self.zext_subword(t, bits)
+                }
+            }
+            Opcode::And => self.logic(LogicOp::And, LogicImmOp::And, size, ra, b)?,
+            Opcode::Or => self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?,
+            Opcode::Xor => self.logic(LogicOp::Eor, LogicImmOp::Eor, size, ra, b)?,
+            Opcode::UDiv | Opcode::URem => {
+                if let Some(c) = self.const_int(b)
+                    && matches!(bits, 32 | 64)
+                    && let Some(r) = self.try_magic_udiv_rem(op == Opcode::URem, bits, ra, c as u64)
+                {
+                    r
+                } else {
+                    let rb = self.reg(b)?;
+                    let q = self.rrr(
+                        |d, x, y| A64Inst::DataProc2 {
+                            op: DataProc2Op::Udiv,
+                            size,
+                            rd: d,
+                            rn: x,
+                            rm: y,
+                        },
+                        ra,
+                        rb,
+                    );
+                    if op == Opcode::UDiv { q } else { self.msub(size, q, rb, ra) }
+                }
+            }
+            Opcode::SDiv | Opcode::SRem => {
+                if let Some(c) = self.const_int(b)
+                    && matches!(bits, 32 | 64)
+                    && let Some(r) = self.try_magic_sdiv_rem(op == Opcode::SRem, bits, ra, c as u64)
+                {
+                    r
+                } else {
+                    let rb = self.reg(b)?;
+                    let (sa, sb, dsize) = if bits < 32 {
+                        (self.sext_from(ra, bits), self.sext_from(rb, bits), Size::X)
+                    } else {
+                        (ra, rb, size)
+                    };
+                    let q = self.rrr(
+                        |d, x, y| A64Inst::DataProc2 {
+                            op: DataProc2Op::Sdiv,
+                            size: dsize,
+                            rd: d,
+                            rn: x,
+                            rm: y,
+                        },
+                        sa,
+                        sb,
+                    );
+                    let r = if op == Opcode::SDiv { q } else { self.msub(dsize, q, sb, sa) };
+                    self.zext_subword(r, bits)
+                }
+            }
+            Opcode::Shl | Opcode::LShr | Opcode::AShr => self.shift(op, bits, ra, b)?,
+            Opcode::Rotl | Opcode::Rotr => self.rotate(op == Opcode::Rotl, bits, ra, b)?,
+            _ => return Err(CodegenError::unsupported(op.as_str())),
+        };
+        self.set1(res, r);
+        Ok(())
+    }
+
+    /// Matches `And(x, Not(y)) -> bic`, `Or(x, Not(y)) -> orn`, `Xor(x, Not(y)) -> eon`
+    /// when `Not(y)` is a single-use value in the same block.
+    ///
+    /// `bic` is exact for all integer widths `<= 64` (zero-extended high bits of `x` mask
+    /// off the inverted high bits of `~y`); `orn`/`eon` are restricted to 32/64-bit widths.
+    pub(crate) fn match_not_logic(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(LogicOp, ValueId, ValueId, ValueId)> {
+        let bits = int_bits(self.ty(a))?;
+        let lop = match op {
+            Opcode::And if bits <= 64 => LogicOp::Bic,
+            Opcode::Or if bits == 32 || bits == 64 => LogicOp::Orn,
+            Opcode::Xor if bits == 32 || bits == 64 => LogicOp::Eon,
+            _ => return None,
+        };
+        if self.ir_const_int(a).is_some() || self.ir_const_int(b).is_some() {
+            return None;
+        }
+        let check = |keep: ValueId, cand: ValueId| -> Option<(LogicOp, ValueId, ValueId, ValueId)> {
+            if self.uses[cand.index()] != 1 || !self.in_block(cand, bb) {
+                return None;
+            }
+            let def = self.def_inst(cand)?;
+            if def.op != Opcode::Not {
+                return None;
+            }
+            let inner = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+            Some((lop, keep, inner, cand))
+        };
+        check(a, b).or_else(|| check(b, a))
+    }
+
+    /// `a - q * b`.
+    fn msub(&mut self, size: Size, q: VReg, b: VReg, a: VReg) -> VReg {
+        let d = self.new_g();
+        self.real(|o| A64Inst::DataProc3 {
+            op: DataProc3Op::Msub,
+            size,
+            rd: o.dg(d),
+            rn: o.ug(q),
+            rm: o.ug(b),
+            ra: o.ug(a),
+        });
+        d
+    }
+
+    /// Exact Granlund–Montgomery / Hacker's Delight magic-multiplier strength reduction
+    /// for constant unsigned `div`/`rem` by non-power-of-two `d >= 3` (`i32` / `i64`).
+    fn try_magic_udiv_rem(&mut self, want_rem: bool, bits: u8, ra: VReg, raw_d: u64) -> Option<VReg> {
+        let size = if bits == 32 { Size::W } else { Size::X };
+        let (q, d_val) = if bits == 32 {
+            let d = raw_d as u32;
+            if d < 3 || d.is_power_of_two() {
+                return None;
+            }
+            let (m, s, add) = magic_u32(d);
+            // `umull xD, wN, wM` reads only the low 32 bits of both operands and
+            // produces the exact 64-bit unsigned product (no explicit zero-ext needed).
+            let km = self.iconst(u64::from(m));
+            let prod = self.rrr(|dst, x, y| A64Inst::mull(false, dst, x, y), ra, km);
+            let q = if !add && s < 32 {
+                // Fuse `lsr x, #32` + `lsr w, #s` into a single `lsr x, #(32 + s)`
+                // (also leaves bits 63..32 canonically zeroed).
+                let qv = self.new_g();
+                self.real(|o| A64Inst::lsr_imm(Size::X, o.dg(qv), o.ug(prod), (32 + s) as u8));
+                qv
+            } else {
+                let t = self.new_g();
+                self.real(|o| A64Inst::lsr_imm(Size::X, o.dg(t), o.ug(prod), 32));
+                if !add {
+                    let qv = self.new_g();
+                    self.real(|o| A64Inst::lsr_imm(Size::W, o.dg(qv), o.ug(t), s as u8));
+                    qv
+                } else {
+                    let diff = self.rrr(
+                        |dst, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::W, dst, x, y),
+                        ra,
+                        t,
+                    );
+                    let sum = self.new_g();
+                    self.real(|o| A64Inst::AddSubShifted {
+                        op: AddSubOp::Add,
+                        size: Size::W,
+                        rd: o.dg(sum),
+                        rn: o.ug(t),
+                        rm: o.ug(diff),
+                        shift: Shift::Lsr,
+                        amount: 1,
+                    });
+                    if s <= 1 {
+                        sum
+                    } else {
+                        let qv = self.new_g();
+                        self.real(|o| A64Inst::lsr_imm(Size::W, o.dg(qv), o.ug(sum), (s - 1) as u8));
+                        qv
+                    }
+                }
+            };
+            (q, u64::from(d))
+        } else {
+            let d = raw_d;
+            if d < 3 || d.is_power_of_two() {
+                return None;
+            }
+            let (m, s, add) = magic_u64(d);
+            let km = self.iconst(m);
+            let t = self.rrr(|dst, x, y| A64Inst::mulh(false, dst, x, y), ra, km);
+            let q = if !add {
+                if s == 0 {
+                    t
+                } else {
+                    let qv = self.new_g();
+                    self.real(|o| A64Inst::lsr_imm(Size::X, o.dg(qv), o.ug(t), s as u8));
+                    qv
+                }
+            } else {
+                let diff = self.rrr(
+                    |dst, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::X, dst, x, y),
+                    ra,
+                    t,
+                );
+                let sum = self.new_g();
+                self.real(|o| A64Inst::AddSubShifted {
+                    op: AddSubOp::Add,
+                    size: Size::X,
+                    rd: o.dg(sum),
+                    rn: o.ug(t),
+                    rm: o.ug(diff),
+                    shift: Shift::Lsr,
+                    amount: 1,
+                });
+                if s <= 1 {
+                    sum
+                } else {
+                    let qv = self.new_g();
+                    self.real(|o| A64Inst::lsr_imm(Size::X, o.dg(qv), o.ug(sum), (s - 1) as u8));
+                    qv
+                }
+            };
+            (q, d)
+        };
+        if want_rem {
+            let kd = self.iconst(d_val);
+            Some(self.msub(size, q, kd, ra))
+        } else {
+            Some(q)
+        }
+    }
+
+    /// Exact Granlund–Montgomery / Hacker's Delight magic-multiplier strength reduction
+    /// for constant signed `div`/`rem` by non-power-of-two `|d| >= 3` (`i32` / `i64`).
+    fn try_magic_sdiv_rem(&mut self, want_rem: bool, bits: u8, ra: VReg, raw_d: u64) -> Option<VReg> {
+        let size = if bits == 32 { Size::W } else { Size::X };
+        let (mut t, s, adj, d_val) = if bits == 32 {
+            let d = raw_d as i32;
+            let ad = d.unsigned_abs();
+            if ad < 3 || ad.is_power_of_two() {
+                return None;
+            }
+            let (m, s, adj) = magic_i32(d);
+            // `smull xD, wN, wM` sign-extends both 32-bit operands in hardware.
+            let km = self.iconst(i64::from(m) as u64);
+            let prod = self.rrr(|dst, x, y| A64Inst::mull(true, dst, x, y), ra, km);
+            if adj == 0 && s < 32 {
+                // Fuse `asr x, #32` + `asr w, #s` into a single `asr x, #(32 + s)`.
+                let shifted = self.new_g();
+                self.real(|o| A64Inst::asr_imm(Size::X, o.dg(shifted), o.ug(prod), (32 + s) as u8));
+                (shifted, 0, 0, i64::from(d) as u64)
+            } else {
+                let hi = self.new_g();
+                self.real(|o| A64Inst::asr_imm(Size::X, o.dg(hi), o.ug(prod), 32));
+                (hi, s, adj, i64::from(d) as u64)
+            }
+        } else {
+            let d = raw_d as i64;
+            let ad = d.unsigned_abs();
+            if ad < 3 || ad.is_power_of_two() {
+                return None;
+            }
+            let (m, s, adj) = magic_i64(d);
+            let km = self.iconst(m as u64);
+            let hi = self.rrr(|dst, x, y| A64Inst::mulh(true, dst, x, y), ra, km);
+            (hi, s, adj, d as u64)
+        };
+
+        if adj > 0 {
+            t = self.rrr(|dst, x, y| A64Inst::add_reg(AddSubOp::Add, size, dst, x, y), t, ra);
+        } else if adj < 0 {
+            t = self.rrr(|dst, x, y| A64Inst::add_reg(AddSubOp::Sub, size, dst, x, y), t, ra);
+        }
+        if s > 0 {
+            let shifted = self.new_g();
+            self.real(|o| A64Inst::asr_imm(size, o.dg(shifted), o.ug(t), s as u8));
+            t = shifted;
+        }
+        let q = self.new_g();
+        self.real(|o| A64Inst::AddSubShifted {
+            op: AddSubOp::Add,
+            size,
+            rd: o.dg(q),
+            rn: o.ug(t),
+            rm: o.ug(t),
+            shift: Shift::Lsr,
+            amount: bits - 1,
+        });
+        if want_rem {
+            let kd = self.iconst(d_val);
+            Some(self.msub(size, q, kd, ra))
+        } else {
+            Some(q)
+        }
+    }
+
+    fn shift(&mut self, op: Opcode, bits: u8, ra: VReg, b: ValueId) -> Result<VReg, CodegenError> {
+        let size = sz(bits);
+        let (src, size, fix) = match op {
+            Opcode::AShr if bits < 32 => (self.sext_from(ra, bits), Size::X, true),
+            Opcode::Shl => (ra, size, bits < 32),
+            _ => (ra, size, false),
+        };
+        let d = if let Some(c) = self.const_int(b) {
+            let k = (c as u64 & u64::from(bits.max(2) - 1).max(1)) as u8;
+            let k = if bits == 1 { 0 } else { k };
+            self.rr(
+                |d, x| match op {
+                    Opcode::Shl => A64Inst::lsl_imm(size, d, x, k),
+                    Opcode::LShr => A64Inst::lsr_imm(size, d, x, k),
+                    _ => A64Inst::asr_imm(size, d, x, k),
+                },
+                src,
+            )
+        } else {
+            let rb = self.reg(b)?;
+            let sh = match op {
+                Opcode::Shl => Shift::Lsl,
+                Opcode::LShr => Shift::Lsr,
+                _ => Shift::Asr,
+            };
+            self.rrr(|d, x, y| A64Inst::shift_reg(sh, size, d, x, y), src, rb)
+        };
+        Ok(if fix { self.zext_from(d, bits) } else { d })
+    }
+
+    fn rotate(&mut self, left: bool, bits: u8, ra: VReg, b: ValueId) -> Result<VReg, CodegenError> {
+        if bits == 1 {
+            return Ok(ra);
+        }
+        let size = sz(bits);
+        let w = u64::from(bits);
+        if bits == 32 || bits == 64 {
+            if let Some(c) = self.const_int(b) {
+                let k = (c as u64) % w;
+                let r = if left { (w - k) % w } else { k };
+                return Ok(self.rr(|d, x| A64Inst::ror_imm(size, d, x, r as u8), ra));
+            }
+            let rb = self.reg(b)?;
+            let amt = if left { self.rr(|d, x| A64Inst::neg(size, d, x), rb) } else { rb };
+            return Ok(self.rrr(|d, x, y| A64Inst::shift_reg(Shift::Ror, size, d, x, y), ra, amt));
+        }
+        // 8/16-bit rotates: (x << k) | (x >> (w - k)) on the canonical value.
+        if let Some(c) = self.const_int(b) {
+            let k = (c as u64) % w;
+            let k = if left { k } else { (w - k) % w };
+            if k == 0 {
+                return Ok(ra);
+            }
+            let l = self.rr(|d, x| A64Inst::lsl_imm(Size::W, d, x, k as u8), ra);
+            let r = self.rr(|d, x| A64Inst::lsr_imm(Size::W, d, x, (w - k) as u8), ra);
+            let o = self.rrr(|d, x, y| A64Inst::logic(LogicOp::Orr, Size::W, d, x, y), l, r);
+            return Ok(self.zext_from(o, bits));
+        }
+        let rb = self.reg(b)?;
+        let n = if left { rb } else { self.rr(|d, x| A64Inst::neg(Size::W, d, x), rb) };
+        let m = w - 1;
+        let t = self.rr(|d, x| A64Inst::logic_imm(LogicImmOp::And, Size::W, d, x, m).unwrap(), n);
+        let nt = self.rr(|d, x| A64Inst::neg(Size::W, d, x), t);
+        let u = self.rr(|d, x| A64Inst::logic_imm(LogicImmOp::And, Size::W, d, x, m).unwrap(), nt);
+        let l = self.rrr(|d, x, y| A64Inst::shift_reg(Shift::Lsl, Size::W, d, x, y), ra, t);
+        let r = self.rrr(|d, x, y| A64Inst::shift_reg(Shift::Lsr, Size::W, d, x, y), ra, u);
+        let o = self.rrr(|d, x, y| A64Inst::logic(LogicOp::Orr, Size::W, d, x, y), l, r);
+        Ok(self.zext_from(o, bits))
+    }
+
+    pub(crate) fn lower_int_unop(&mut self, op: Opcode, a: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let ty = self.ty(a);
+        if ty.is_vec() {
+            return self.lower_vec_int_unop(op, a, res);
+        }
+        let bits = self.bits_of(a)?;
+        if bits == 128 {
+            return self.lower_i128_unop(op, a, res);
+        }
+        // Fast 4-bit-per-lane `shrn` movemask + `ctz`:
+        // `shrn vT.8b, vMask.8h, #4; fmov xD, dT; rbit xTmp, xD; clz xTmp, xTmp; lsr xIdx, xTmp, #2`.
+        if op == Opcode::Ctz
+            && let Some((_, vmask)) = self.match_shrn_movemask(self.cur_ir(), a)
+        {
+            let x = self.emit_shrn_movemask_x(vmask)?;
+            let rb = self.rr(|d, s| dp1(DataProc1Op::Rbit, Size::X, d, s), x);
+            let cz = self.rr(|d, s| dp1(DataProc1Op::Clz, Size::X, d, s), rb);
+            let idx = self.rr(|d, s| A64Inst::lsr_imm(Size::X, d, s, 2), cz);
+            // `shrn` packs 16 lanes into 64 bits (`clz(0) >> 2 == 16`), which is exact for
+            // `i16` but must produce `bits` (`32` / `64`) for wider integer widths on zero mask.
+            let fixed = if bits != 16 {
+                let k_bits = self.iconst(u64::from(bits));
+                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
+                self.rrr(
+                    |d, t, f| A64Inst::csel(CondSelOp::Csel, Size::X, d, t, f, Cond::Eq),
+                    k_bits,
+                    idx,
+                )
+            } else {
+                idx
+            };
+            let out = self.zext_from(fixed, bits);
+            self.set1(res, out);
+            return Ok(());
+        }
+        let size = sz(bits);
+        let ra = self.reg(a)?;
+        let r = match op {
+            Opcode::Neg => {
+                let t = self.rr(|d, x| A64Inst::neg(size, d, x), ra);
+                self.zext_subword(t, bits)
+            }
+            Opcode::Not => {
+                let t = self.rr(|d, x| A64Inst::mvn(size, d, x), ra);
+                self.zext_subword(t, bits)
+            }
+            Opcode::Clz => {
+                let t = self.rr(|d, x| dp1(DataProc1Op::Clz, size, d, x), ra);
+                if bits < 32 {
+                    self.rr(|d, x| A64Inst::add_imm(AddSubOp::Sub, Size::W, d, x, u16::from(32 - bits)), t)
+                } else {
+                    t
+                }
+            }
+            Opcode::Ctz => {
+                let src = if bits < 32 {
+                    self.rr(|d, x| A64Inst::logic_imm(LogicImmOp::Orr, Size::W, d, x, 1u64 << bits).unwrap(), ra)
+                } else {
+                    ra
+                };
+                let rb = self.rr(|d, x| dp1(DataProc1Op::Rbit, size, d, x), src);
+                self.rr(|d, x| dp1(DataProc1Op::Clz, size, d, x), rb)
+            }
+            Opcode::Popcnt => self.popcnt(&[ra]),
+            Opcode::Bswap => match bits {
+                64 => self.rr(|d, x| dp1(DataProc1Op::Rev, Size::X, d, x), ra),
+                32 => self.rr(|d, x| dp1(DataProc1Op::Rev, Size::W, d, x), ra),
+                16 => self.rr(|d, x| dp1(DataProc1Op::Rev16, Size::W, d, x), ra),
+                _ => ra,
+            },
+            Opcode::BitRev => {
+                let t = self.rr(|d, x| dp1(DataProc1Op::Rbit, size, d, x), ra);
+                if bits < 32 {
+                    self.rr(|d, x| A64Inst::lsr_imm(Size::W, d, x, 32 - bits), t)
+                } else {
+                    t
+                }
+            }
+            _ => return Err(CodegenError::unsupported(op.as_str())),
+        };
+        self.set1(res, r);
+        Ok(())
+    }
+
+    /// Population count of one or two 64-bit registers via NEON `cnt`/`addv`.
+    fn popcnt(&mut self, regs: &[VReg]) -> VReg {
+        let v = self.new_f();
+        let lo = regs[0];
+        self.real(|o| A64Inst::FmovFromGpr {
+            size: FpSize::D,
+            int_size: Size::X,
+            rd: o.dv(v),
+            rn: o.ug(lo),
+        });
+        let (src, arr) = if regs.len() == 2 {
+            let hi = regs[1];
+            let v2 = self.new_f();
+            // Insert into lane 1 (tied: read-modify-write of the vector register).
+            let mut o = crate::vcode::OpList::default();
+            let rd = crate::enc::VReg::new(o.raw(wz_regalloc::Operand::Def(v2, wz_regalloc::Constraint::Tied(1))));
+            let _src = o.uv(v);
+            let rn = o.ug(hi);
+            self.emit(
+                crate::vcode::MKind::Real(A64Inst::VecInsGpr {
+                    elem: ElemSize::D,
+                    rd,
+                    index: 1,
+                    rn,
+                }),
+                o,
+            );
+            (v2, VArr::B16)
+        } else {
+            (v, VArr::B8)
+        };
+        let c = self.new_f();
+        self.real(|o| A64Inst::vec_un(VecUnOp::Cnt, arr, o.dv(c), o.uv(src)));
+        let s = self.new_f();
+        self.real(|o| A64Inst::VecAcross {
+            op: VecAcrossOp::Addv,
+            arr,
+            rd: o.dv(s),
+            rn: o.uv(c),
+        });
+        let d = self.new_g();
+        self.real(|o| A64Inst::VecUmov {
+            elem: ElemSize::B,
+            rd: o.dg(d),
+            rn: o.uv(s),
+            index: 0,
+        });
+        d
+    }
+
+    // ---------------------------------------------------------------- compares
+
+    /// Emits flag-setting instructions for `a <pred> b`; returns the condition.
+    pub(crate) fn icmp_flags(&mut self, pred: ICmpPred, a: ValueId, b: ValueId) -> Result<Cond, CodegenError> {
+        // Fast 4-bit-per-lane `shrn` movemask zero check: `ICmp(Eq|Ne, movemask(v16i8_cmp), 0)`.
+        if matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+            let bb = self.cur_ir();
+            let shrn_src = if self.ir_const_int(b) == Some(0) {
+                self.match_shrn_movemask(bb, a).map(|(_, v)| v)
+            } else if self.ir_const_int(a) == Some(0) {
+                self.match_shrn_movemask(bb, b).map(|(_, v)| v)
+            } else {
+                None
+            };
+            if let Some(vmask) = shrn_src {
+                let x = self.emit_shrn_movemask_x(vmask)?;
+                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
+                return Ok(pred_cond(pred));
+            }
+        }
+        let bits = self.bits_of(a)?;
+        if bits == 128 {
+            return self.icmp128(pred, a, b);
+        }
+        let (pred, a, b) = if self.const_int(a).is_some() && self.const_int(b).is_none() {
+            (swap_pred(pred), b, a)
+        } else {
+            (pred, a, b)
+        };
+        let signed = matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge);
+        let allow_cmn = signed || (matches!(pred, ICmpPred::Eq | ICmpPred::Ne) && matches!(bits, 32 | 64));
+        let widen = signed && bits < 32;
+        let size = if widen { Size::X } else { sz(bits) };
+        let ra0 = self.reg(a)?;
+        let ra = if widen { self.sext_from(ra0, bits) } else { ra0 };
+        let rhs_const = self.const_int(b).map(|c| {
+            let v = if allow_cmn { sext_u(c, bits) } else { c as i128 };
+            if size == Size::W && !allow_cmn { v & 0xffff_ffff } else { v }
+        });
+        let mut done = false;
+        if let Some(c) = rhs_const {
+            if (0..4096).contains(&c) {
+                self.real(|o| A64Inst::cmp_imm(size, o.ug(ra), c as u16));
+                done = true;
+            } else if (-4095..0).contains(&c) {
+                self.real(|o| A64Inst::cmn_imm(size, o.ug(ra), (-c) as u16));
+                done = true;
+            }
+        }
+        if !done {
+            let rb0 = self.reg(b)?;
+            let rb = if widen { self.sext_from(rb0, bits) } else { rb0 };
+            self.real(|o| A64Inst::cmp(size, o.ug(ra), o.ug(rb)));
+        }
+        Ok(pred_cond(pred))
+    }
+
+    fn icmp128(&mut self, pred: ICmpPred, a: ValueId, b: ValueId) -> Result<Cond, CodegenError> {
+        let ra = self.regs(a)?;
+        let rb = self.regs(b)?;
+        match pred {
+            ICmpPred::Eq | ICmpPred::Ne => {
+                let x = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Eor, Size::X, d, p, q), ra[0], rb[0]);
+                let y = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Eor, Size::X, d, p, q), ra[1], rb[1]);
+                let z = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::X, d, p, q), x, y);
+                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(z), 0));
+                Ok(if pred == ICmpPred::Eq { Cond::Eq } else { Cond::Ne })
+            }
+            _ => {
+                // a - b over 128 bits; for gt/le compare b - a.
+                let (x, y, cond) = match pred {
+                    ICmpPred::Slt => (&ra, &rb, Cond::Lt),
+                    ICmpPred::Sge => (&ra, &rb, Cond::Ge),
+                    ICmpPred::Ult => (&ra, &rb, Cond::Lo),
+                    ICmpPred::Uge => (&ra, &rb, Cond::Hs),
+                    ICmpPred::Sgt => (&rb, &ra, Cond::Lt),
+                    ICmpPred::Sle => (&rb, &ra, Cond::Ge),
+                    ICmpPred::Ugt => (&rb, &ra, Cond::Lo),
+                    _ => (&rb, &ra, Cond::Hs),
+                };
+                let (x0, x1, y0, y1) = (x[0], x[1], y[0], y[1]);
+                self.real(|o| A64Inst::cmp(Size::X, o.ug(x0), o.ug(y0)));
+                self.real(|o| A64Inst::AddSubCarry {
+                    op: CarryOp::Sbcs,
+                    size: Size::X,
+                    rd: Gpr::ZR,
+                    rn: o.ug(x1),
+                    rm: o.ug(y1),
+                });
+                Ok(cond)
+            }
+        }
+    }
+
+    /// Emits flags for a fused `ICmp` / `FCmp` / `ccmp` condition value and returns its `Cond`.
+    pub(crate) fn emit_fused_cond_flags(&mut self, cond: ValueId) -> Result<Cond, CodegenError> {
+        let def = self.def_inst(cond).expect("fused condition");
+        if def.op == Opcode::ICmp {
+            let dops = self.f.inst_raw_operands(def);
+            let pred = ICmpPred::from_u16(def.aux).unwrap_or(ICmpPred::Eq);
+            self.icmp_flags(pred, ValueId::new(dops[0]), ValueId::new(dops[1]))
+        } else if def.op == Opcode::FCmp {
+            let dops = self.f.inst_raw_operands(def);
+            let pred = wz_ir::FCmpPred::from_u16(def.aux).unwrap_or(wz_ir::FCmpPred::Oeq);
+            self.fcmp_flags_single(pred, ValueId::new(dops[0]), ValueId::new(dops[1]))
+        } else {
+            let bb = self.cur_ir();
+            let cc = self.match_ccmp_inst(bb, def).expect("fused ccmp");
+            self.emit_ccmp_flags(cc)
+        }
+    }
+
+    /// Emits flags for a `Select` condition (fused compare or `tst rc, #1`).
+    pub(crate) fn select_cond_flags(&mut self, c: ValueId) -> Result<Cond, CodegenError> {
+        if self.fused[c.index()] {
+            return self.emit_fused_cond_flags(c);
+        }
+        let rc = self.reg(c)?;
+        self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(rc), 1).unwrap());
+        Ok(Cond::Ne)
+    }
+
+    /// Matches single-use same-block `Add(Mul(m1, m2), acc)` / `Add(acc, Mul(m1, m2))`
+    /// (`madd`) and `Sub(acc, Mul(m1, m2))` (`msub`) for scalar integers `<= 64` bits.
+    pub(crate) fn match_madd_msub(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(bool, ValueId, ValueId, ValueId, ValueId)> {
+        if !matches!(op, Opcode::Add | Opcode::Sub) {
+            return None;
+        }
+        let ty = self.ty(a);
+        if ty.is_vec() {
+            return None;
+        }
+        let bits = int_bits(ty)?;
+        if bits > 64 {
+            return None;
+        }
+        let try_mul = |mul_v: ValueId, acc: ValueId| -> Option<(ValueId, ValueId, ValueId, ValueId)> {
+            if self.uses.get(mul_v.index()).copied().unwrap_or(0) != 1 || !self.in_block(mul_v, bb) {
+                return None;
+            }
+            // Don't force materializing a small constant `acc` that `add/sub #imm` would fold.
+            if let Some(c) = self.ir_const_int(acc)
+                && c <= u128::from(u64::MAX)
+                && (addsub_imm(c as u64).is_some()
+                    || (op == Opcode::Add && addsub_imm((c as u64).wrapping_neg()).is_some()))
+            {
+                return None;
+            }
+            let def = self.def_inst(mul_v)?;
+            if def.op != Opcode::Mul {
+                return None;
+            }
+            let mops = self.f.inst_raw_operands(def);
+            if mops.len() < 2 {
+                return None;
+            }
+            Some((mul_v, ValueId::new(mops[0]), ValueId::new(mops[1]), acc))
+        };
+        match op {
+            Opcode::Add => {
+                if let Some((mv, m1, m2, acc)) = try_mul(a, b) {
+                    return Some((false, mv, m1, m2, acc));
+                }
+                if let Some((mv, m1, m2, acc)) = try_mul(b, a) {
+                    return Some((false, mv, m1, m2, acc));
+                }
+                None
+            }
+            Opcode::Sub => try_mul(b, a).map(|(mv, m1, m2, acc)| (true, mv, m1, m2, acc)),
+            _ => None,
+        }
+    }
+
+    /// Matches single-use same-block `Add`/`Sub`/`And`/`Or`/`Xor` with a constant-shift
+    /// (`Shl`/`LShr`/`AShr`) operand for 32-bit and 64-bit scalar integers.
+    pub(crate) fn match_shifted_alu(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(ValueId, ValueId, ValueId, Shift, u8)> {
+        if !matches!(op, Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor) {
+            return None;
+        }
+        let ty = self.ty(a);
+        if ty.is_vec() {
+            return None;
+        }
+        let bits = int_bits(ty)?;
+        if bits != 32 && bits != 64 {
+            return None;
+        }
+        let try_shift = |sh_v: ValueId, other: ValueId| -> Option<(ValueId, ValueId, ValueId, Shift, u8)> {
+            if self.ir_const_int(other).is_some() {
+                return None;
+            }
+            if self.uses.get(sh_v.index()).copied().unwrap_or(0) != 1 || !self.in_block(sh_v, bb) {
+                return None;
+            }
+            let def = self.def_inst(sh_v)?;
+            if matches!(def.op, Opcode::LShr | Opcode::AShr)
+                && self.match_bitfield_op(bb, def).is_some()
+            {
+                return None;
+            }
+            let shift = match def.op {
+                Opcode::Shl => Shift::Lsl,
+                Opcode::LShr => Shift::Lsr,
+                Opcode::AShr => Shift::Asr,
+                _ => return None,
+            };
+            let sops = self.f.inst_raw_operands(def);
+            if sops.len() < 2 {
+                return None;
+            }
+            let amt = self.ir_const_int(ValueId::new(sops[1]))?;
+            if amt == 0 || amt >= u128::from(bits) {
+                return None;
+            }
+            Some((sh_v, other, ValueId::new(sops[0]), shift, amt as u8))
+        };
+        if let Some(m) = try_shift(b, a) {
+            return Some(m);
+        }
+        if op != Opcode::Sub
+            && let Some(m) = try_shift(a, b)
+        {
+            return Some(m);
+        }
+        None
+    }
+
+    /// Matches `Select(c, op(y), x)` or `Select(c, x, op(y))` where `op(y)` is a single-use
+    /// same-block `Add(y, 1)` (`csinc`), `Sub(0, y)` (`csneg`), or `Xor(y, -1)` (`csinv`)
+    /// on 32-bit or 64-bit scalar integers.
+    /// Returns `(cs_op, invert_cond, fused_arm, rn, rm)` such that
+    /// `cs_op rd, rn, rm, (if invert_cond { !cond } else { cond })` computes the select.
+    pub(crate) fn match_cond_sel_op(
+        &self,
+        bb: BlockId,
+        c: ValueId,
+        t: ValueId,
+        f: ValueId,
+    ) -> Option<(CondSelOp, bool, ValueId, ValueId, ValueId)> {
+        if self.ir_const_int(c).is_some() {
+            return None;
+        }
+        let ty = self.ty(t);
+        if ty.is_vec() {
+            return None;
+        }
+        let bits = int_bits(ty)?;
+        if bits != 32 && bits != 64 {
+            return None;
+        }
+        let all_ones: u128 = if bits == 64 { u128::from(u64::MAX) } else { u128::from(u32::MAX) };
+        let match_arm = |arm: ValueId| -> Option<(CondSelOp, ValueId)> {
+            if self.uses.get(arm.index()).copied().unwrap_or(0) != 1 || !self.in_block(arm, bb) {
+                return None;
+            }
+            let def = self.def_inst(arm)?;
+            let ops = self.f.inst_raw_operands(def);
+            if ops.len() < 2 {
+                return None;
+            }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            match def.op {
+                Opcode::Add => {
+                    if self.ir_const_int(b) == Some(1) {
+                        Some((CondSelOp::Csinc, a))
+                    } else if self.ir_const_int(a) == Some(1) {
+                        Some((CondSelOp::Csinc, b))
+                    } else {
+                        None
+                    }
+                }
+                Opcode::Sub => {
+                    if self.ir_const_int(a) == Some(0) {
+                        Some((CondSelOp::Csneg, b))
+                    } else {
+                        None
+                    }
+                }
+                Opcode::Xor => {
+                    if self.ir_const_int(b) == Some(all_ones) {
+                        Some((CondSelOp::Csinv, a))
+                    } else if self.ir_const_int(a) == Some(all_ones) {
+                        Some((CondSelOp::Csinv, b))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((cs_op, y)) = match_arm(t) {
+            return Some((cs_op, true, t, f, y));
+        }
+        if let Some((cs_op, y)) = match_arm(f) {
+            return Some((cs_op, false, f, t, y));
+        }
+        None
+    }
+
+    pub(crate) fn lower_select(&mut self, c: ValueId, t: ValueId, f: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        if self.ty(t).is_vec() {
+            return self.lower_vec_scalar_select(c, t, f, res);
+        }
+        if let Some(k) = self.const_int(c) {
+            return self.alias(res, if k & 1 != 0 { t } else { f });
+        }
+        let bb = self.cur_ir();
+        if let Some((cs_op, invert_cond, _fused_arm, rn_v, rm_v)) = self.match_cond_sel_op(bb, c, t, f) {
+            let bits = self.bits_of(t)?;
+            let rn = self.reg(rn_v)?;
+            let rm = self.reg(rm_v)?;
+            let cond = self.select_cond_flags(c)?;
+            let eff_cond = if invert_cond { cond.invert() } else { cond };
+            let d = self.rrr(|d, p, q| A64Inst::csel(cs_op, sz(bits), d, p, q, eff_cond), rn, rm);
+            self.set1(res, d);
+            return Ok(());
+        }
+        // Materialize `t` and `f` BEFORE emitting flags so nothing can clobber NZCV.
+        let rt = self.regs(t)?;
+        let rf = self.regs(f)?;
+        let cond = self.select_cond_flags(c)?;
+        let mut out = Vec::with_capacity(rt.len());
+        for (&x, &y) in rt.iter().zip(&rf) {
+            if self.vc.classes[x.index()] == RegClass::Gpr64 {
+                let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, Size::X, d, p, q, cond), x, y);
+                out.push(d);
+            } else {
+                let d = self.new_f();
+                let size = match self.fp_size_of(t, out.len()) {
+                    FpSize::H => FpSize::S,
+                    s => s,
+                };
+                self.real(|o| A64Inst::FpCsel {
+                    size,
+                    rd: o.dv(d),
+                    rn: o.uv(x),
+                    rm: o.uv(y),
+                    cond,
+                });
+                out.push(d);
+            }
+        }
+        self.set(res, out);
+        Ok(())
+    }
+
+    /// FP precision of part `idx` of `v`.
+    pub(crate) fn fp_size_of(&self, v: ValueId, idx: usize) -> FpSize {
+        match crate::abi::type_parts(self.ty(v)).ok().and_then(|p| p.get(idx).copied()) {
+            Some(crate::abi::Part::Fp(s)) => s,
+            _ => FpSize::D,
+        }
+    }
+
+    // ------------------------------------------------------------- overflow
+
+    pub(crate) fn lower_overflow(
+        &mut self,
+        op: Opcode,
+        signed: bool,
+        a: ValueId,
+        b: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        let bits = self.bits_of(a)?;
+        if bits == 128 {
+            return self.overflow128(op, signed, a, b, res);
+        }
+        let ra = self.reg(a)?;
+        let rb = self.reg(b)?;
+        let (val, ovf) = if bits >= 32 {
+            let size = sz(bits);
+            match op {
+                Opcode::AddOverflow | Opcode::SubOverflow => {
+                    let aop = if op == Opcode::AddOverflow { AddSubOp::Adds } else { AddSubOp::Subs };
+                    let d = self.rrr(|d, x, y| A64Inst::add_reg(aop, size, d, x, y), ra, rb);
+                    let cond = match (op, signed) {
+                        (_, true) => Cond::Vs,
+                        (Opcode::AddOverflow, false) => Cond::Hs,
+                        _ => Cond::Lo,
+                    };
+                    (d, self.cset(cond))
+                }
+                _ if bits == 64 => {
+                    let lo = self.rrr(|d, x, y| A64Inst::mul(Size::X, d, x, y), ra, rb);
+                    let hi = self.rrr(|d, x, y| A64Inst::mulh(signed, d, x, y), ra, rb);
+                    if signed {
+                        self.real(|o| A64Inst::AddSubShifted {
+                            op: AddSubOp::Subs,
+                            size: Size::X,
+                            rd: Gpr::ZR,
+                            rn: o.ug(hi),
+                            rm: o.ug(lo),
+                            shift: Shift::Asr,
+                            amount: 63,
+                        });
+                    } else {
+                        self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(hi), 0));
+                    }
+                    (lo, self.cset(Cond::Ne))
+                }
+                _ => {
+                    let p = self.rrr(|d, x, y| A64Inst::mull(signed, d, x, y), ra, rb);
+                    if signed {
+                        self.real(|o| {
+                            let r = o.ug(p);
+                            A64Inst::AddSubExtended {
+                                op: AddSubOp::Subs,
+                                size: Size::X,
+                                rd: Gpr::ZR,
+                                rn: r,
+                                rm: r,
+                                extend: Extend::Sxtw,
+                                amount: 0,
+                            }
+                        });
+                    } else {
+                        self.real(|o| {
+                            A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, o.ug(p), 0xffff_ffff_0000_0000).unwrap()
+                        });
+                    }
+                    let c = self.cset(Cond::Ne);
+                    (self.zext_from(p, 32), c)
+                }
+            }
+        } else if signed {
+            let sa = self.sext_from(ra, bits);
+            let sb = self.sext_from(rb, bits);
+            let e = match op {
+                Opcode::AddOverflow => self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Add, Size::X, d, x, y), sa, sb),
+                Opcode::SubOverflow => self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::X, d, x, y), sa, sb),
+                _ => self.rrr(|d, x, y| A64Inst::mul(Size::X, d, x, y), sa, sb),
+            };
+            let se = self.sext_from(e, bits);
+            self.real(|o| A64Inst::cmp(Size::X, o.ug(e), o.ug(se)));
+            let c = self.cset(Cond::Ne);
+            (self.zext_from(e, bits), c)
+        } else {
+            match op {
+                Opcode::SubOverflow => {
+                    self.real(|o| A64Inst::cmp(Size::W, o.ug(ra), o.ug(rb)));
+                    let c = self.cset(Cond::Lo);
+                    let e = self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::W, d, x, y), ra, rb);
+                    (self.zext_from(e, bits), c)
+                }
+                _ => {
+                    let e = if op == Opcode::AddOverflow {
+                        self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Add, Size::W, d, x, y), ra, rb)
+                    } else {
+                        self.rrr(|d, x, y| A64Inst::mul(Size::W, d, x, y), ra, rb)
+                    };
+                    let hi_mask = !mask64(bits) & 0xffff_ffff;
+                    self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(e), hi_mask).unwrap());
+                    let c = self.cset(Cond::Ne);
+                    (self.zext_from(e, bits), c)
+                }
+            }
+        };
+        self.set(res, vec![val, ovf]);
+        Ok(())
+    }
+
+    pub(crate) fn lower_carry(
+        &mut self,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+        cin: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        let bits = self.bits_of(a)?;
+        let ra = self.regs(a)?;
+        let rb = self.regs(b)?;
+        let rc = self.reg(cin)?;
+        let add = op == Opcode::AddCarry;
+        if bits < 64 {
+            let (x, y) = (ra[0], rb[0]);
+            let t = if add {
+                let s = self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Add, Size::X, d, p, q), x, y);
+                self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Add, Size::X, d, p, q), s, rc)
+            } else {
+                let s = self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Sub, Size::X, d, p, q), x, y);
+                self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Sub, Size::X, d, p, q), s, rc)
+            };
+            let out = if add {
+                self.rr(|d, p| A64Inst::lsr_imm(Size::X, d, p, bits), t)
+            } else {
+                self.rr(|d, p| A64Inst::lsr_imm(Size::X, d, p, 63), t)
+            };
+            let v = self.zext_from(t, bits);
+            self.set(res, vec![v, out]);
+            return Ok(());
+        }
+        // Load the carry flag: C = cin for adc, C = !cin for sbc.
+        if add {
+            self.real(|o| A64Inst::cmp_imm(Size::W, o.ug(rc), 1));
+        } else {
+            self.real(|o| A64Inst::add_reg(AddSubOp::Subs, Size::W, Gpr::ZR, Gpr::ZR, o.ug(rc)));
+        }
+        let cop = if add { CarryOp::Adcs } else { CarryOp::Sbcs };
+        let mut vals = Vec::new();
+        for (&x, &y) in ra.iter().zip(&rb) {
+            let d = self.rrr(
+                |d, p, q| A64Inst::AddSubCarry {
+                    op: cop,
+                    size: Size::X,
+                    rd: d,
+                    rn: p,
+                    rm: q,
+                },
+                x,
+                y,
+            );
+            vals.push(d);
+        }
+        let c = self.cset(if add { Cond::Hs } else { Cond::Lo });
+        vals.push(c);
+        self.set(res, vals);
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- casts
+
+    pub(crate) fn lower_cast(&mut self, op: Opcode, a: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let st = self.ty(a);
+        let dt = self.ty(res);
+        if st.is_vec() || dt.is_vec() {
+            if op == Opcode::Bitcast {
+                return self.lower_vec_bitcast(a, res, st, dt);
+            }
+            return Err(CodegenError::unsupported(&format!("SIMD {}", op.as_str())));
+        }
+        if op == Opcode::Bitcast {
+            return self.lower_bitcast(a, res, st, dt);
+        }
+        let sb = int_bits(st).ok_or_else(|| CodegenError::unsupported(&format!("{} from {st}", op.as_str())))?;
+        let db = int_bits(dt).ok_or_else(|| CodegenError::unsupported(&format!("{} to {dt}", op.as_str())))?;
+        let ra = self.regs(a)?;
+        let lo = ra[0];
+        let out = match op {
+            Opcode::SExt => {
+                let s = self.sext_from(lo, sb);
+                if db == 128 {
+                    let s = if sb == 128 { lo } else { s };
+                    let hi = self.rr(|d, x| A64Inst::asr_imm(Size::X, d, x, 63), s);
+                    vec![s, hi]
+                } else {
+                    vec![self.zext_from(s, db)]
+                }
+            }
+            _ => {
+                // Trunc / ZExt / PtrToInt / IntToPtr on canonical values.
+                if db == 128 {
+                    if sb == 128 {
+                        ra
+                    } else {
+                        let z = self.iconst(0);
+                        vec![lo, z]
+                    }
+                } else if db < sb {
+                    if self.low_bits_only[res.index()] && matches!(db, 8 | 16) {
+                        vec![lo]
+                    } else {
+                        vec![self.zext_from(lo, db)]
+                    }
+                } else {
+                    vec![lo]
+                }
+            }
+        };
+        self.set(res, out);
+        Ok(())
+    }
+
+    fn lower_bitcast(&mut self, a: ValueId, res: ValueId, st: TypeId, dt: TypeId) -> Result<(), CodegenError> {
+        let sp = crate::abi::type_parts(st)?;
+        let dp = crate::abi::type_parts(dt)?;
+        if sp == dp {
+            return self.alias(res, a);
+        }
+        let ra = self.reg(a)?;
+        let r = match (st, dt) {
+            (TypeId::I16, TypeId::F16) => {
+                let d = self.new_f();
+                self.real(|o| A64Inst::FmovFromGpr {
+                    size: FpSize::S,
+                    int_size: Size::W,
+                    rd: o.dv(d),
+                    rn: o.ug(ra),
+                });
+                d
+            }
+            (TypeId::F16, TypeId::I16) => {
+                let g = self.new_g();
+                self.real(|o| A64Inst::FmovToGpr {
+                    size: FpSize::S,
+                    int_size: Size::W,
+                    rd: o.dg(g),
+                    rn: o.uv(ra),
+                });
+                self.zext_from(g, 16)
+            }
+            (TypeId::I32, TypeId::F32) | (TypeId::I64 | TypeId::PTR, TypeId::F64) => {
+                let (size, isz) = if dt == TypeId::F32 { (FpSize::S, Size::W) } else { (FpSize::D, Size::X) };
+                let d = self.new_f();
+                self.real(|o| A64Inst::FmovFromGpr {
+                    size,
+                    int_size: isz,
+                    rd: o.dv(d),
+                    rn: o.ug(ra),
+                });
+                d
+            }
+            (TypeId::F32, TypeId::I32) | (TypeId::F64, TypeId::I64 | TypeId::PTR) => {
+                let (size, isz) = if st == TypeId::F32 { (FpSize::S, Size::W) } else { (FpSize::D, Size::X) };
+                let d = self.new_g();
+                self.real(|o| A64Inst::FmovToGpr {
+                    size,
+                    int_size: isz,
+                    rd: o.dg(d),
+                    rn: o.uv(ra),
+                });
+                d
+            }
+            _ => return Err(CodegenError::unsupported(&format!("bitcast {st} -> {dt}"))),
+        };
+        self.set1(res, r);
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- i128
+
+    fn lower_i128_binop(&mut self, op: Opcode, a: ValueId, b: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let out = match op {
+            Opcode::SDiv | Opcode::UDiv | Opcode::SRem | Opcode::URem => {
+                let h = match op {
+                    Opcode::SDiv => HelperId::Divti3,
+                    Opcode::UDiv => HelperId::Udivti3,
+                    Opcode::SRem => HelperId::Modti3,
+                    _ => HelperId::Umodti3,
+                };
+                let ra = self.regs(a)?;
+                let rb = self.regs(b)?;
+                let sym = self.mi.helper(h);
+                let args = vec![(ra[0], px(0)), (ra[1], px(1)), (rb[0], px(2)), (rb[1], px(3))];
+                self.call_helper(sym, args, &[px(0), px(1)])
+            }
+            Opcode::Shl | Opcode::LShr | Opcode::AShr => {
+                let ra = self.regs(a)?;
+                if let Some(raw_k) = self.ir_const_int(b) {
+                    self.shift128_const(op, &ra, (raw_k as u64) & 127)
+                } else {
+                    let n = self.regs(b)?[0];
+                    self.shift128(op, &ra, n)
+                }
+            }
+            Opcode::Rotl | Opcode::Rotr => {
+                let ra = self.regs(a)?;
+                let n = self.regs(b)?[0];
+                let m = self.rr(|d, x| A64Inst::neg(Size::X, d, x), n);
+                let (first, second) = if op == Opcode::Rotl { (Opcode::Shl, Opcode::LShr) } else { (Opcode::LShr, Opcode::Shl) };
+                let x = self.shift128(first, &ra, n);
+                let y = self.shift128(second, &ra, m);
+                let lo = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::X, d, p, q), x[0], y[0]);
+                let hi = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::X, d, p, q), x[1], y[1]);
+                vec![lo, hi]
+            }
+            _ => {
+                let ra = self.regs(a)?;
+                let rb = self.regs(b)?;
+                let (a0, a1, b0, b1) = (ra[0], ra[1], rb[0], rb[1]);
+                match op {
+                    Opcode::Add | Opcode::Sub => {
+                        let (o1, o2) = if op == Opcode::Add {
+                            (AddSubOp::Adds, CarryOp::Adc)
+                        } else {
+                            (AddSubOp::Subs, CarryOp::Sbc)
+                        };
+                        let lo = self.rrr(|d, x, y| A64Inst::add_reg(o1, Size::X, d, x, y), a0, b0);
+                        let hi = self.rrr(
+                            |d, x, y| A64Inst::AddSubCarry {
+                                op: o2,
+                                size: Size::X,
+                                rd: d,
+                                rn: x,
+                                rm: y,
+                            },
+                            a1,
+                            b1,
+                        );
+                        vec![lo, hi]
+                    }
+                    Opcode::Mul => {
+                        let a_hi_zero = self.i128_hi_is_zero(a);
+                        let b_hi_zero = self.i128_hi_is_zero(b);
+                        let lo = self.rrr(|d, x, y| A64Inst::mul(Size::X, d, x, y), a0, b0);
+                        let mut hi = self.rrr(|d, x, y| A64Inst::mulh(false, d, x, y), a0, b0);
+                        if !b_hi_zero {
+                            hi = self.madd(a0, b1, hi);
+                        }
+                        if !a_hi_zero {
+                            hi = self.madd(a1, b0, hi);
+                        }
+                        vec![lo, hi]
+                    }
+                    Opcode::And | Opcode::Or | Opcode::Xor => {
+                        let lop = match op {
+                            Opcode::And => LogicOp::And,
+                            Opcode::Or => LogicOp::Orr,
+                            _ => LogicOp::Eor,
+                        };
+                        let lo = self.rrr(|d, x, y| A64Inst::logic(lop, Size::X, d, x, y), a0, b0);
+                        let hi = self.rrr(|d, x, y| A64Inst::logic(lop, Size::X, d, x, y), a1, b1);
+                        vec![lo, hi]
+                    }
+                    _ => return Err(CodegenError::unsupported(&format!("i128 {}", op.as_str()))),
+                }
+            }
+        };
+        self.set(res, out);
+        Ok(())
+    }
+
+    /// True when the upper 64 bits of an `i128` value are statically zero
+    /// (e.g. `ZExt` from `<= 64`-bit integer or small constant).
+    fn i128_hi_is_zero(&self, v: ValueId) -> bool {
+        let Some(def) = self.def_inst(v) else {
+            return false;
+        };
+        match def.op {
+            Opcode::ConstZero => true,
+            Opcode::ConstInt => {
+                matches!(
+                    self.f.aux_consts.get(def.ops_start as usize),
+                    Some(wz_ir::ConstData::Int(val)) if (*val >> 64) == 0
+                )
+            }
+            Opcode::ZExt => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.first()
+                    .and_then(|&raw| int_bits(self.ty(ValueId::new(raw))))
+                    .is_some_and(|bits| bits <= 64)
+            }
+            _ => false,
+        }
+    }
+
+    /// Constant-amount 128-bit shift (`0 <= k < 128`) using `extr`/immediate shifts.
+    fn shift128_const(&mut self, op: Opcode, a: &[VReg], k: u64) -> Vec<VReg> {
+        let (a0, a1) = (a[0], a[1]);
+        let x = Size::X;
+        if k == 0 {
+            return vec![a0, a1];
+        }
+        match op {
+            Opcode::Shl => {
+                if k < 64 {
+                    let hi = self.rrr(
+                        |d, n, m| A64Inst::Extr {
+                            size: x,
+                            rd: d,
+                            rn: n,
+                            rm: m,
+                            lsb: (64 - k) as u8,
+                        },
+                        a1,
+                        a0,
+                    );
+                    let lo = self.rr(|d, p| A64Inst::lsl_imm(x, d, p, k as u8), a0);
+                    vec![lo, hi]
+                } else {
+                    let lo = self.iconst(0);
+                    let hi = if k == 64 {
+                        a0
+                    } else {
+                        self.rr(|d, p| A64Inst::lsl_imm(x, d, p, (k - 64) as u8), a0)
+                    };
+                    vec![lo, hi]
+                }
+            }
+            Opcode::LShr => {
+                if k < 64 {
+                    let lo = self.rrr(
+                        |d, n, m| A64Inst::Extr {
+                            size: x,
+                            rd: d,
+                            rn: n,
+                            rm: m,
+                            lsb: k as u8,
+                        },
+                        a1,
+                        a0,
+                    );
+                    let hi = self.rr(|d, p| A64Inst::lsr_imm(x, d, p, k as u8), a1);
+                    vec![lo, hi]
+                } else {
+                    let lo = if k == 64 {
+                        a1
+                    } else {
+                        self.rr(|d, p| A64Inst::lsr_imm(x, d, p, (k - 64) as u8), a1)
+                    };
+                    let hi = self.iconst(0);
+                    vec![lo, hi]
+                }
+            }
+            _ => {
+                // Arithmetic shift right (`AShr`).
+                if k < 64 {
+                    let lo = self.rrr(
+                        |d, n, m| A64Inst::Extr {
+                            size: x,
+                            rd: d,
+                            rn: n,
+                            rm: m,
+                            lsb: k as u8,
+                        },
+                        a1,
+                        a0,
+                    );
+                    let hi = self.rr(|d, p| A64Inst::asr_imm(x, d, p, k as u8), a1);
+                    vec![lo, hi]
+                } else {
+                    let lo = if k == 64 {
+                        a1
+                    } else {
+                        self.rr(|d, p| A64Inst::asr_imm(x, d, p, (k - 64) as u8), a1)
+                    };
+                    let hi = self.rr(|d, p| A64Inst::asr_imm(x, d, p, 63), a1);
+                    vec![lo, hi]
+                }
+            }
+        }
+    }
+
+    /// `n * m + acc`.
+    fn madd(&mut self, n: VReg, m: VReg, acc: VReg) -> VReg {
+        let d = self.new_g();
+        self.real(|o| A64Inst::DataProc3 {
+            op: DataProc3Op::Madd,
+            size: Size::X,
+            rd: o.dg(d),
+            rn: o.ug(n),
+            rm: o.ug(m),
+            ra: o.ug(acc),
+        });
+        d
+    }
+
+    /// 128-bit shift by the low 7 bits of `n` (larger amounts are poison).
+    fn shift128(&mut self, op: Opcode, a: &[VReg], n: VReg) -> Vec<VReg> {
+        let (a0, a1) = (a[0], a[1]);
+        let inv = self.rr(|d, x| A64Inst::mvn(Size::X, d, x), n);
+        let x = Size::X;
+        match op {
+            Opcode::Shl => {
+                let hi = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsl, x, d, p, q), a1, n);
+                let l1 = self.rr(|d, p| A64Inst::lsr_imm(x, d, p, 1), a0);
+                let c = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsr, x, d, p, q), l1, inv);
+                let hi2 = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, x, d, p, q), hi, c);
+                let lo = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsl, x, d, p, q), a0, n);
+                self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, x, Gpr::ZR, o.ug(n), 64).unwrap());
+                let rhi = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, p, q, Cond::Ne), lo, hi2);
+                let rlo = self.rr(|d, p| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, Gpr::ZR, p, Cond::Ne), lo);
+                vec![rlo, rhi]
+            }
+            _ => {
+                let lo = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsr, x, d, p, q), a0, n);
+                let h1 = self.rr(|d, p| A64Inst::lsl_imm(x, d, p, 1), a1);
+                let c = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsl, x, d, p, q), h1, inv);
+                let lo2 = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, x, d, p, q), lo, c);
+                let arith = op == Opcode::AShr;
+                let sh = if arith { Shift::Asr } else { Shift::Lsr };
+                let hi = self.rrr(|d, p, q| A64Inst::shift_reg(sh, x, d, p, q), a1, n);
+                let fill = if arith { Some(self.rr(|d, p| A64Inst::asr_imm(x, d, p, 63), a1)) } else { None };
+                self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, x, Gpr::ZR, o.ug(n), 64).unwrap());
+                let rlo = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, p, q, Cond::Ne), hi, lo2);
+                let rhi = match fill {
+                    Some(f) => self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, p, q, Cond::Ne), f, hi),
+                    None => self.rr(|d, p| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, Gpr::ZR, p, Cond::Ne), hi),
+                };
+                vec![rlo, rhi]
+            }
+        }
+    }
+
+    fn lower_i128_unop(&mut self, op: Opcode, a: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let ra = self.regs(a)?;
+        let (a0, a1) = (ra[0], ra[1]);
+        let x = Size::X;
+        let out = match op {
+            Opcode::Neg => {
+                let lo = self.rr(|d, p| A64Inst::negs(x, d, p), a0);
+                let hi = self.rr(
+                    |d, p| A64Inst::AddSubCarry {
+                        op: CarryOp::Sbc,
+                        size: x,
+                        rd: d,
+                        rn: Gpr::ZR,
+                        rm: p,
+                    },
+                    a1,
+                );
+                vec![lo, hi]
+            }
+            Opcode::Not => {
+                let lo = self.rr(|d, p| A64Inst::mvn(x, d, p), a0);
+                let hi = self.rr(|d, p| A64Inst::mvn(x, d, p), a1);
+                vec![lo, hi]
+            }
+            Opcode::Clz | Opcode::Ctz => {
+                // clz: hi != 0 ? clz(hi) : 64 + clz(lo); ctz: lo != 0 ? ctz(lo) : 64 + ctz(hi).
+                let (first, second) = if op == Opcode::Clz { (a1, a0) } else { (a0, a1) };
+                let cnt = |l: &mut Self, r: VReg| {
+                    if op == Opcode::Clz {
+                        l.rr(|d, p| dp1(DataProc1Op::Clz, x, d, p), r)
+                    } else {
+                        let b = l.rr(|d, p| dp1(DataProc1Op::Rbit, x, d, p), r);
+                        l.rr(|d, p| dp1(DataProc1Op::Clz, x, d, p), b)
+                    }
+                };
+                let c1 = cnt(self, first);
+                let c2 = cnt(self, second);
+                let c2b = self.rr(|d, p| A64Inst::add_imm(AddSubOp::Add, x, d, p, 64), c2);
+                self.real(|o| A64Inst::cmp_imm(x, o.ug(first), 0));
+                let r = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, x, d, p, q, Cond::Ne), c1, c2b);
+                let z = self.iconst(0);
+                vec![r, z]
+            }
+            Opcode::Popcnt => {
+                let p = self.popcnt(&[a0, a1]);
+                let z = self.iconst(0);
+                vec![p, z]
+            }
+            Opcode::Bswap => {
+                let lo = self.rr(|d, p| dp1(DataProc1Op::Rev, x, d, p), a1);
+                let hi = self.rr(|d, p| dp1(DataProc1Op::Rev, x, d, p), a0);
+                vec![lo, hi]
+            }
+            Opcode::BitRev => {
+                let lo = self.rr(|d, p| dp1(DataProc1Op::Rbit, x, d, p), a1);
+                let hi = self.rr(|d, p| dp1(DataProc1Op::Rbit, x, d, p), a0);
+                vec![lo, hi]
+            }
+            _ => return Err(CodegenError::unsupported(&format!("i128 {}", op.as_str()))),
+        };
+        self.set(res, out);
+        Ok(())
+    }
+
+    fn overflow128(&mut self, op: Opcode, signed: bool, a: ValueId, b: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        let ra = self.regs(a)?;
+        let rb = self.regs(b)?;
+        let (a0, a1, b0, b1) = (ra[0], ra[1], rb[0], rb[1]);
+        let x = Size::X;
+        let out = match op {
+            Opcode::AddOverflow | Opcode::SubOverflow => {
+                let add = op == Opcode::AddOverflow;
+                let o1 = if add { AddSubOp::Adds } else { AddSubOp::Subs };
+                let o2 = if add { CarryOp::Adcs } else { CarryOp::Sbcs };
+                let lo = self.rrr(|d, p, q| A64Inst::add_reg(o1, x, d, p, q), a0, b0);
+                let hi = self.rrr(
+                    |d, p, q| A64Inst::AddSubCarry {
+                        op: o2,
+                        size: x,
+                        rd: d,
+                        rn: p,
+                        rm: q,
+                    },
+                    a1,
+                    b1,
+                );
+                let cond = match (add, signed) {
+                    (_, true) => Cond::Vs,
+                    (true, false) => Cond::Hs,
+                    (false, false) => Cond::Lo,
+                };
+                let c = self.cset(cond);
+                vec![lo, hi, c]
+            }
+            _ if signed => {
+                // __muloti4(a, b, &overflow) -> a * b
+                let obj = self.new_frame_obj(4, 4);
+                let p = self.frame_addr(obj, 0);
+                let sym = self.mi.helper(HelperId::Muloti4);
+                let args = vec![(a0, px(0)), (a1, px(1)), (b0, px(2)), (b1, px(3)), (p, px(4))];
+                let r = self.call_helper(sym, args, &[px(0), px(1)]);
+                let f = self.new_g();
+                self.load_frame(f, obj, crate::enc::LdStOp::LdrW);
+                self.real(|o| A64Inst::cmp_imm(Size::W, o.ug(f), 0));
+                let c = self.cset(Cond::Ne);
+                vec![r[0], r[1], c]
+            }
+            _ => {
+                // Unsigned 128x128: overflow iff (a1 && b1) || hi(a1*b0) || hi(a0*b1)
+                // || carry(umulh(a0,b0) + lo(a1*b0) + lo(a0*b1)).
+                let lo = self.rrr(|d, p, q| A64Inst::mul(x, d, p, q), a0, b0);
+                let h00 = self.rrr(|d, p, q| A64Inst::mulh(false, d, p, q), a0, b0);
+                let c1 = self.rrr(|d, p, q| A64Inst::mul(x, d, p, q), a1, b0);
+                let c1h = self.rrr(|d, p, q| A64Inst::mulh(false, d, p, q), a1, b0);
+                let c2 = self.rrr(|d, p, q| A64Inst::mul(x, d, p, q), a0, b1);
+                let c2h = self.rrr(|d, p, q| A64Inst::mulh(false, d, p, q), a0, b1);
+                self.real(|o| A64Inst::cmp_imm(x, o.ug(a1), 0));
+                let k1 = self.cset(Cond::Ne);
+                self.real(|o| A64Inst::cmp_imm(x, o.ug(b1), 0));
+                let k2 = self.cset(Cond::Ne);
+                let both = self.rrr(|d, p, q| A64Inst::logic(LogicOp::And, Size::W, d, p, q), k1, k2);
+                let hh = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, x, d, p, q), c1h, c2h);
+                self.real(|o| A64Inst::cmp_imm(x, o.ug(hh), 0));
+                let k3 = self.cset(Cond::Ne);
+                let s1 = self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Adds, x, d, p, q), h00, c1);
+                let k4 = self.cset(Cond::Hs);
+                let hi = self.rrr(|d, p, q| A64Inst::add_reg(AddSubOp::Adds, x, d, p, q), s1, c2);
+                let k5 = self.cset(Cond::Hs);
+                let o1 = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::W, d, p, q), both, k3);
+                let o2 = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::W, d, p, q), k4, k5);
+                let ov = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::W, d, p, q), o1, o2);
+                vec![lo, hi, ov]
+            }
+        };
+        self.set(res, out);
+        Ok(())
+    }
+    // --------------------------------------------------- bottom-up DAG folding
+
+    fn is_single_use_in_block(&self, v: ValueId, bb: BlockId) -> bool {
+        self.uses.get(v.index()).copied().unwrap_or(0) == 1 && self.in_block(v, bb)
+    }
+
+    /// Matches `(x >> lsb) & ((1 << width) - 1)` -> `ubfx`,
+    /// `(x << s1) >>s s2` -> `sbfx`,
+    /// `(dst & ~mask) | ((src << lsb) & mask)` -> `bfi`,
+    /// `(hi << (W - k)) | (lo >> k)` -> `extr`.
+    pub(crate) fn match_bitfield_op(&self, bb: BlockId, inst: &Inst) -> Option<BitfieldMatch> {
+        let res = inst.result;
+        if !res.is_valid() {
+            return None;
+        }
+        let bits = int_bits(self.ty(res))?;
+        if bits != 32 && bits != 64 {
+            return None;
+        }
+        let size = sz(bits);
+        let full_mask = mask64(bits);
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() != 2 {
+            return None;
+        }
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+
+        match inst.op {
+            Opcode::And => {
+                // (x >> lsb) & ((1 << width) - 1) -> ubfx
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    let Some(m) = self.ir_const_int(rhs) else {
+                        continue;
+                    };
+                    let m = (m as u64) & full_mask;
+                    if m == 0 || m == full_mask || (m & (m + 1)) != 0 {
+                        continue;
+                    }
+                    let width = m.count_ones() as u8;
+                    if !self.is_single_use_in_block(lhs, bb) {
+                        continue;
+                    }
+                    let Some(ldef) = self.def_inst(lhs) else {
+                        continue;
+                    };
+                    if ldef.op != Opcode::LShr {
+                        continue;
+                    }
+                    let lops = self.f.inst_raw_operands(ldef);
+                    let Some(lsb_raw) = self.ir_const_int(ValueId::new(lops[1])) else {
+                        continue;
+                    };
+                    let Ok(lsb) = u8::try_from(lsb_raw) else {
+                        continue;
+                    };
+                    if lsb > 0 && u16::from(lsb) + u16::from(width) <= u16::from(bits) {
+                        return Some(BitfieldMatch::Ubfx {
+                            size,
+                            src: ValueId::new(lops[0]),
+                            lsb,
+                            width,
+                            fused: [Some(lhs)],
+                        });
+                    }
+                }
+                None
+            }
+            Opcode::LShr | Opcode::AShr => {
+                // (x << s1) >>u/s s2 -> ubfx / sbfx
+                let s2 = self.ir_const_int(b)? as u64;
+                if s2 == 0 || s2 >= u64::from(bits) || !self.is_single_use_in_block(a, bb) {
+                    return None;
+                }
+                let adef = self.def_inst(a)?;
+                if adef.op != Opcode::Shl {
+                    return None;
+                }
+                let aops = self.f.inst_raw_operands(adef);
+                let s1 = self.ir_const_int(ValueId::new(aops[1]))? as u64;
+                if s1 == 0 || s1 > s2 {
+                    return None;
+                }
+                let lsb = (s2 - s1) as u8;
+                let width = (u64::from(bits) - s2) as u8;
+                let src = ValueId::new(aops[0]);
+                if inst.op == Opcode::AShr {
+                    Some(BitfieldMatch::Sbfx {
+                        size,
+                        src,
+                        lsb,
+                        width,
+                        fused: [Some(a)],
+                    })
+                } else {
+                    Some(BitfieldMatch::Ubfx {
+                        size,
+                        src,
+                        lsb,
+                        width,
+                        fused: [Some(a)],
+                    })
+                }
+            }
+            Opcode::Or => {
+                // 1. `(hi << (W - k)) | (lo >> k)` -> `extr`
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    if !self.is_single_use_in_block(lhs, bb)
+                        || !self.is_single_use_in_block(rhs, bb)
+                    {
+                        continue;
+                    }
+                    let (Some(ldef), Some(rdef)) = (self.def_inst(lhs), self.def_inst(rhs)) else {
+                        continue;
+                    };
+                    if ldef.op == Opcode::Shl && rdef.op == Opcode::LShr {
+                        let lops = self.f.inst_raw_operands(ldef);
+                        let rops = self.f.inst_raw_operands(rdef);
+                        if let (Some(shl_c), Some(lsr_c)) = (
+                            self.ir_const_int(ValueId::new(lops[1])),
+                            self.ir_const_int(ValueId::new(rops[1])),
+                        ) {
+                            let k = lsr_c as u64;
+                            let s = shl_c as u64;
+                            if k > 0 && k < u64::from(bits) && s.checked_add(k) == Some(u64::from(bits)) {
+                                return Some(BitfieldMatch::Extr {
+                                    size,
+                                    hi: ValueId::new(lops[0]),
+                                    lo: ValueId::new(rops[0]),
+                                    lsb: k as u8,
+                                    fused: [Some(lhs), Some(rhs)],
+                                });
+                            }
+                        }
+                    }
+                }
+                // 2. `(dst & ~mask) | ((src << lsb) & mask)` -> `bfi`
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    if !self.is_single_use_in_block(lhs, bb)
+                        || !self.is_single_use_in_block(rhs, bb)
+                    {
+                        continue;
+                    }
+                    let (Some(ldef), Some(rdef)) = (self.def_inst(lhs), self.def_inst(rhs)) else {
+                        continue;
+                    };
+                    if ldef.op != Opcode::And {
+                        continue;
+                    }
+                    let lops = self.f.inst_raw_operands(ldef);
+                    let (la, lb) = (ValueId::new(lops[0]), ValueId::new(lops[1]));
+                    let (dst, inv_mask) = if let Some(c) = self.ir_const_int(lb) {
+                        (la, (c as u64) & full_mask)
+                    } else if let Some(c) = self.ir_const_int(la) {
+                        (lb, (c as u64) & full_mask)
+                    } else {
+                        continue;
+                    };
+                    let mask = (!inv_mask) & full_mask;
+                    if mask == 0 || mask == full_mask {
+                        continue;
+                    }
+                    let lsb = mask.trailing_zeros() as u8;
+                    let shifted = mask >> lsb;
+                    if (shifted & (shifted + 1)) != 0 {
+                        continue;
+                    }
+                    let width = shifted.count_ones() as u8;
+                    let low_mask = shifted;
+
+                    // Form A: `And(Shl(src, lsb), mask)` (or `And(src, mask)` when `lsb == 0`)
+                    if rdef.op == Opcode::And {
+                        let rops = self.f.inst_raw_operands(rdef);
+                        let (ra, rb) = (ValueId::new(rops[0]), ValueId::new(rops[1]));
+                        let (inner, rm) = if let Some(c) = self.ir_const_int(rb) {
+                            (ra, (c as u64) & full_mask)
+                        } else if let Some(c) = self.ir_const_int(ra) {
+                            (rb, (c as u64) & full_mask)
+                        } else {
+                            continue;
+                        };
+                        if rm != mask {
+                            continue;
+                        }
+                        if lsb == 0 {
+                            return Some(BitfieldMatch::Bfi {
+                                size,
+                                dst,
+                                src: inner,
+                                lsb,
+                                width,
+                                fused: [Some(lhs), Some(rhs), None],
+                            });
+                        }
+                        if self.is_single_use_in_block(inner, bb)
+                            && let Some(sdef) = self.def_inst(inner)
+                            && sdef.op == Opcode::Shl
+                        {
+                            let sops = self.f.inst_raw_operands(sdef);
+                            if self.ir_const_int(ValueId::new(sops[1])) == Some(u128::from(lsb)) {
+                                return Some(BitfieldMatch::Bfi {
+                                    size,
+                                    dst,
+                                    src: ValueId::new(sops[0]),
+                                    lsb,
+                                    width,
+                                    fused: [Some(lhs), Some(rhs), Some(inner)],
+                                });
+                            }
+                        }
+                    }
+
+                    // Form B: `Shl(And(src, low_mask), lsb)` or top-aligned `Shl(src, lsb)`
+                    if rdef.op == Opcode::Shl && lsb > 0 {
+                        let rops = self.f.inst_raw_operands(rdef);
+                        if self.ir_const_int(ValueId::new(rops[1])) != Some(u128::from(lsb)) {
+                            continue;
+                        }
+                        let inner = ValueId::new(rops[0]);
+                        if self.is_single_use_in_block(inner, bb)
+                            && let Some(idef) = self.def_inst(inner)
+                            && idef.op == Opcode::And
+                        {
+                            let iops = self.f.inst_raw_operands(idef);
+                            let (ia, ib) = (ValueId::new(iops[0]), ValueId::new(iops[1]));
+                            let (src, im) = if let Some(c) = self.ir_const_int(ib) {
+                                (ia, (c as u64) & full_mask)
+                            } else if let Some(c) = self.ir_const_int(ia) {
+                                (ib, (c as u64) & full_mask)
+                            } else {
+                                continue;
+                            };
+                            if im == low_mask {
+                                return Some(BitfieldMatch::Bfi {
+                                    size,
+                                    dst,
+                                    src,
+                                    lsb,
+                                    width,
+                                    fused: [Some(lhs), Some(rhs), Some(inner)],
+                                });
+                            }
+                        }
+                        if u16::from(lsb) + u16::from(width) == u16::from(bits) {
+                            return Some(BitfieldMatch::Bfi {
+                                size,
+                                dst,
+                                src: inner,
+                                lsb,
+                                width,
+                                fused: [Some(lhs), Some(rhs), None],
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_bitfield(&mut self, bf: BitfieldMatch) -> Result<VReg, CodegenError> {
+        match bf {
+            BitfieldMatch::Ubfx {
+                size,
+                src,
+                lsb,
+                width,
+                ..
+            } => {
+                let rs = self.reg(src)?;
+                Ok(self.rr(|d, n| A64Inst::ubfx(size, d, n, lsb, width), rs))
+            }
+            BitfieldMatch::Sbfx {
+                size,
+                src,
+                lsb,
+                width,
+                ..
+            } => {
+                let rs = self.reg(src)?;
+                Ok(self.rr(|d, n| A64Inst::sbfx(size, d, n, lsb, width), rs))
+            }
+            BitfieldMatch::Bfi {
+                size,
+                dst,
+                src,
+                lsb,
+                width,
+                ..
+            } => {
+                let rdst = self.reg(dst)?;
+                let rsrc = self.reg(src)?;
+                let out = self.new_g();
+                let mut o = OpList::default();
+                let kdst = o.raw(Operand::Use(rdst, Constraint::AnyReg));
+                let kout = o.raw(Operand::Def(out, Constraint::Tied(usize::from(kdst))));
+                let rn = o.ug(rsrc);
+                self.emit(
+                    MKind::Real(A64Inst::bfi(size, Gpr::new(kout), rn, lsb, width)),
+                    o,
+                );
+                Ok(out)
+            }
+            BitfieldMatch::Extr {
+                size,
+                hi,
+                lo,
+                lsb,
+                ..
+            } => {
+                let rhi = self.reg(hi)?;
+                let rlo = self.reg(lo)?;
+                Ok(self.rrr(
+                    |d, n, m| A64Inst::Extr {
+                        size,
+                        rd: d,
+                        rn: n,
+                        rm: m,
+                        lsb,
+                    },
+                    rhi,
+                    rlo,
+                ))
+            }
+        }
+    }
+
+    /// Matches `And(ICmp(a1, b1), ICmp(a2, b2))` or `Or(ICmp(a1, b1), ICmp(a2, b2))`
+    /// on scalar `i1` where both comparisons are single-use, same-block, and `<= 64`-bit.
+    pub(crate) fn match_ccmp_inst(&self, bb: BlockId, inst: &Inst) -> Option<CcmpMatch> {
+        if !matches!(inst.op, Opcode::And | Opcode::Or) {
+            return None;
+        }
+        if !inst.result.is_valid() || self.ty(inst.result) != TypeId::I1 {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() != 2 {
+            return None;
+        }
+        let (c1, c2) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if c1 == c2 || !self.is_single_use_in_block(c1, bb) || !self.is_single_use_in_block(c2, bb)
+        {
+            return None;
+        }
+        let (d1, d2) = (self.def_inst(c1)?, self.def_inst(c2)?);
+        if d1.op != Opcode::ICmp || d2.op != Opcode::ICmp {
+            return None;
+        }
+        if self.match_shrn_icmp_zero(bb, d1).is_some()
+            || self.match_shrn_icmp_zero(bb, d2).is_some()
+        {
+            return None;
+        }
+        let o1 = self.f.inst_raw_operands(d1);
+        let o2 = self.f.inst_raw_operands(d2);
+        let (a1, b1) = (ValueId::new(o1[0]), ValueId::new(o1[1]));
+        let (a2, b2) = (ValueId::new(o2[0]), ValueId::new(o2[1]));
+        let bits1 = int_bits(self.ty(a1))?;
+        let bits2 = int_bits(self.ty(a2))?;
+        if bits1 > 64 || bits2 > 64 {
+            return None;
+        }
+        Some(CcmpMatch {
+            is_and: inst.op == Opcode::And,
+            c1,
+            c2,
+            p1: ICmpPred::from_u16(d1.aux)?,
+            a1,
+            b1,
+            p2: ICmpPred::from_u16(d2.aux)?,
+            a2,
+            b2,
+        })
+    }
+
+    /// Emits `cmp_1; ccmp_2 (#nzcv), cond` and returns the final condition `cond2`.
+    pub(crate) fn emit_ccmp_flags(&mut self, cc: CcmpMatch) -> Result<Cond, CodegenError> {
+        // Prepare `cmp_2` operands BEFORE emitting `cmp_1` so no materialization
+        // or extension can come between `cmp_1` and `ccmp_2`.
+        let bits2 = self.bits_of(cc.a2)?;
+        let (p2, a2, b2) = if self.const_int(cc.a2).is_some() && self.const_int(cc.b2).is_none() {
+            (swap_pred(cc.p2), cc.b2, cc.a2)
+        } else {
+            (cc.p2, cc.a2, cc.b2)
+        };
+        let signed2 = matches!(
+            p2,
+            ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge
+        );
+        let widen2 = signed2 && bits2 < 32;
+        let size2 = if widen2 { Size::X } else { sz(bits2) };
+        let ra2_0 = self.reg(a2)?;
+        let ra2 = if widen2 {
+            self.sext_from(ra2_0, bits2)
+        } else {
+            ra2_0
+        };
+        let imm5_opt = self.const_int(b2).and_then(|c| {
+            let v = if signed2 { sext_u(c, bits2) } else { c as i128 };
+            let v = if size2 == Size::W && !signed2 {
+                v & 0xffff_ffff
+            } else {
+                v
+            };
+            if (0..=31).contains(&v) {
+                Some(v as u8)
+            } else {
+                None
+            }
+        });
+        let rb2_opt = if imm5_opt.is_some() {
+            None
+        } else {
+            let r0 = self.reg(b2)?;
+            Some(if widen2 { self.sext_from(r0, bits2) } else { r0 })
+        };
+
+        // Now emit `cmp_1` immediately followed by `ccmp_2`.
+        let cond1 = self.icmp_flags(cc.p1, cc.a1, cc.b1)?;
+        let cond2 = pred_cond(p2);
+        let (ccmp_cond, nzcv) = if cc.is_and {
+            (cond1, nzcv_for(cond2, false))
+        } else {
+            (cond1.invert(), nzcv_for(cond2, true))
+        };
+        self.real(|o| {
+            let rn = o.ug(ra2);
+            let rhs = match (imm5_opt, rb2_opt) {
+                (Some(imm5), _) => CcmpRhs::Imm(imm5),
+                (None, Some(rb2)) => CcmpRhs::Reg(o.ug(rb2)),
+                (None, None) => unreachable!(),
+            };
+            A64Inst::CondCompare {
+                op: CondCmpOp::Ccmp,
+                size: size2,
+                rn,
+                rhs,
+                nzcv,
+                cond: ccmp_cond,
+            }
+        });
+        Ok(cond2)
+    }
+}
+
+/// 4-bit NZCV immediate (`N=8, Z=4, C=2, V=1`) that forces `cond` to evaluate to `want_true`.
+fn nzcv_for(cond: Cond, want_true: bool) -> u8 {
+    let c = if want_true { cond } else { cond.invert() };
+    match c {
+        Cond::Eq => 0b0100, // Z=1
+        Cond::Ne => 0b0000, // Z=0
+        Cond::Hs => 0b0010, // C=1
+        Cond::Lo => 0b0000, // C=0
+        Cond::Mi => 0b1000, // N=1
+        Cond::Pl => 0b0000, // N=0
+        Cond::Vs => 0b0001, // V=1
+        Cond::Vc => 0b0000, // V=0
+        Cond::Hi => 0b0010, // C=1, Z=0
+        Cond::Ls => 0b0100, // C=0 || Z=1
+        Cond::Ge => 0b0000, // N==V
+        Cond::Lt => 0b1000, // N!=V
+        Cond::Gt => 0b0000, // Z=0, N==V
+        Cond::Le => 0b0100, // Z=1 || N!=V
+        Cond::Al | Cond::Nv => 0b0000,
+    }
+}
+
+pub(crate) fn dp1(op: DataProc1Op, size: Size, rd: Gpr, rn: Gpr) -> A64Inst {
+    A64Inst::DataProc1 { op, size, rd, rn }
+}
+
+fn swap_pred(p: ICmpPred) -> ICmpPred {
+    match p {
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        other => other,
+    }
+}
+
+pub(crate) fn pred_cond(p: ICmpPred) -> Cond {
+    match p {
+        ICmpPred::Eq => Cond::Eq,
+        ICmpPred::Ne => Cond::Ne,
+        ICmpPred::Slt => Cond::Lt,
+        ICmpPred::Sle => Cond::Le,
+        ICmpPred::Sgt => Cond::Gt,
+        ICmpPred::Sge => Cond::Ge,
+        ICmpPred::Ult => Cond::Lo,
+        ICmpPred::Ule => Cond::Ls,
+        ICmpPred::Ugt => Cond::Hi,
+        ICmpPred::Uge => Cond::Hs,
+    }
+}
+
+/// Hacker's Delight Fig. 10-2 (`magicu`) for 32-bit unsigned division by non-power-of-two `d >= 3`.
+pub(crate) fn magic_u32(d: u32) -> (u32, u32, bool) {
+    debug_assert!(d >= 3 && !d.is_power_of_two());
+    let mut add = false;
+    let two31 = 1u32 << 31;
+    let nc = u32::MAX - (0u32.wrapping_sub(d) % d);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / nc;
+    let mut r1 = two31 - q1 * nc;
+    let mut q2 = (two31 - 1) / d;
+    let mut r2 = (two31 - 1) - q2 * d;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 = r1.wrapping_mul(2).wrapping_sub(nc);
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= two31 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 = r2.wrapping_mul(2).wrapping_add(1).wrapping_sub(d);
+        } else {
+            if q2 >= two31 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if !(p < 64 && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1), p - 32, add)
+}
+
+/// Hacker's Delight Fig. 10-2 (`magicu`) for 64-bit unsigned division by non-power-of-two `d >= 3`.
+pub(crate) fn magic_u64(d: u64) -> (u64, u32, bool) {
+    debug_assert!(d >= 3 && !d.is_power_of_two());
+    let mut add = false;
+    let two63 = 1u64 << 63;
+    let nc = u64::MAX - (0u64.wrapping_sub(d) % d);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / nc;
+    let mut r1 = two63 - q1 * nc;
+    let mut q2 = (two63 - 1) / d;
+    let mut r2 = (two63 - 1) - q2 * d;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 = r1.wrapping_mul(2).wrapping_sub(nc);
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= two63 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 = r2.wrapping_mul(2).wrapping_add(1).wrapping_sub(d);
+        } else {
+            if q2 >= two63 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if !(p < 128 && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1), p - 64, add)
+}
+
+/// Hacker's Delight Fig. 10-1 (`magic`) for 32-bit signed division by non-power-of-two `|d| >= 3`.
+pub(crate) fn magic_i32(d: i32) -> (i32, u32, i8) {
+    let ad = d.unsigned_abs();
+    debug_assert!(ad >= 3 && !ad.is_power_of_two());
+    let two31 = 1u32 << 31;
+    let t = two31 + ((d as u32) >> 31);
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 31;
+    let mut q1 = two31 / anc;
+    let mut r1 = two31 - q1 * anc;
+    let mut q2 = two31 / ad;
+    let mut r2 = two31 - q2 * ad;
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mut m = q2.wrapping_add(1) as i32;
+    if d < 0 {
+        m = m.wrapping_neg();
+    }
+    let adj = if d > 0 && m < 0 {
+        1
+    } else if d < 0 && m > 0 {
+        -1
+    } else {
+        0
+    };
+    (m, p - 32, adj)
+}
+
+/// Hacker's Delight Fig. 10-1 (`magic`) for 64-bit signed division by non-power-of-two `|d| >= 3`.
+pub(crate) fn magic_i64(d: i64) -> (i64, u32, i8) {
+    let ad = d.unsigned_abs();
+    debug_assert!(ad >= 3 && !ad.is_power_of_two());
+    let two63 = 1u64 << 63;
+    let t = two63 + ((d as u64) >> 63);
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 - q1 * anc;
+    let mut q2 = two63 / ad;
+    let mut r2 = two63 - q2 * ad;
+    loop {
+        p += 1;
+        q1 = q1.wrapping_mul(2);
+        r1 = r1.wrapping_mul(2);
+        if r1 >= anc {
+            q1 = q1.wrapping_add(1);
+            r1 = r1.wrapping_sub(anc);
+        }
+        q2 = q2.wrapping_mul(2);
+        r2 = r2.wrapping_mul(2);
+        if r2 >= ad {
+            q2 = q2.wrapping_add(1);
+            r2 = r2.wrapping_sub(ad);
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let mut m = q2.wrapping_add(1) as i64;
+    if d < 0 {
+        m = m.wrapping_neg();
+    }
+    let adj = if d > 0 && m < 0 {
+        1
+    } else if d < 0 && m > 0 {
+        -1
+    } else {
+        0
+    };
+    (m, p - 64, adj)
+}
+
+#[cfg(test)]
+mod magic_div_tests {
+    use super::{magic_i32, magic_i64, magic_u32, magic_u64};
+
+    fn eval_u32(n: u32, d: u32) -> (u32, u32) {
+        let (m, s, add) = magic_u32(d);
+        let t = ((u64::from(n) * u64::from(m)) >> 32) as u32;
+        let q = if !add {
+            if s == 0 { t } else { t >> s }
+        } else {
+            let sum = t.wrapping_add(n.wrapping_sub(t) >> 1);
+            if s <= 1 { sum } else { sum >> (s - 1) }
+        };
+        (q, n.wrapping_sub(q.wrapping_mul(d)))
+    }
+
+    fn eval_u64(n: u64, d: u64) -> (u64, u64) {
+        let (m, s, add) = magic_u64(d);
+        let t = ((u128::from(n) * u128::from(m)) >> 64) as u64;
+        let q = if !add {
+            if s == 0 { t } else { t >> s }
+        } else {
+            let sum = t.wrapping_add(n.wrapping_sub(t) >> 1);
+            if s <= 1 { sum } else { sum >> (s - 1) }
+        };
+        (q, n.wrapping_sub(q.wrapping_mul(d)))
+    }
+
+    fn eval_i32(n: i32, d: i32) -> (i32, i32) {
+        let (m, s, adj) = magic_i32(d);
+        let mut t = ((i64::from(n) * i64::from(m)) >> 32) as i32;
+        if adj > 0 {
+            t = t.wrapping_add(n);
+        } else if adj < 0 {
+            t = t.wrapping_sub(n);
+        }
+        if s > 0 {
+            t >>= s;
+        }
+        let q = t.wrapping_add(((t as u32) >> 31) as i32);
+        (q, n.wrapping_sub(q.wrapping_mul(d)))
+    }
+
+    fn eval_i64(n: i64, d: i64) -> (i64, i64) {
+        let (m, s, adj) = magic_i64(d);
+        let mut t = ((i128::from(n) * i128::from(m)) >> 64) as i64;
+        if adj > 0 {
+            t = t.wrapping_add(n);
+        } else if adj < 0 {
+            t = t.wrapping_sub(n);
+        }
+        if s > 0 {
+            t >>= s;
+        }
+        let q = t.wrapping_add(((t as u64) >> 63) as i64);
+        (q, n.wrapping_sub(q.wrapping_mul(d)))
+    }
+
+    #[test]
+    fn magic_u32_exact_edge_cases() {
+        let divisors = [
+            3u32, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 17, 19, 25, 100, 1000, 10000, 65535,
+            1_000_000_007, u32::MAX - 1, u32::MAX,
+        ];
+        let dividends = [
+            0u32, 1, 2, 3, 6, 7, 8, 9, 10, 11, 99, 100, 101, 9999, 10000, 10001, 0x7fff_fffe,
+            0x7fff_ffff, 0x8000_0000, 0x8000_0001, u32::MAX - 2, u32::MAX - 1, u32::MAX,
+        ];
+        for &d in &divisors {
+            for &n in &dividends {
+                assert_eq!(eval_u32(n, d), (n / d, n % d), "u32 {n} / {d}");
+            }
+            // Test neighborhood around multiples of d
+            for k in [1u32, 2, 7, 100, u32::MAX / d] {
+                let base = k.saturating_mul(d);
+                for delta in [-2i64, -1, 0, 1, 2] {
+                    if let Ok(n) = u32::try_from(i64::from(base) + delta) {
+                        assert_eq!(eval_u32(n, d), (n / d, n % d), "u32 {n} / {d}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magic_u64_exact_edge_cases() {
+        let divisors = [
+            3u64, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 17, 19, 25, 100, 1000, 10000,
+            1_000_000_000, 1_000_000_007, (1u64 << 32) + 1, u64::MAX - 1, u64::MAX,
+        ];
+        let dividends = [
+            0u64, 1, 2, 3, 6, 7, 8, 9, 10, 11, 99, 100, 101, 9999, 10000, 10001,
+            (1u64 << 32) - 1, 1u64 << 32, (1u64 << 63) - 1, 1u64 << 63, (1u64 << 63) + 1,
+            u64::MAX - 2, u64::MAX - 1, u64::MAX,
+        ];
+        for &d in &divisors {
+            for &n in &dividends {
+                assert_eq!(eval_u64(n, d), (n / d, n % d), "u64 {n} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn magic_i32_exact_edge_cases() {
+        let divisors = [
+            3i32, -3, 5, -5, 6, -6, 7, -7, 9, -9, 10, -10, 11, -11, 12, -12, 13, -13, 100, -100,
+            10000, -10000, 1_000_000_007, -1_000_000_007, i32::MAX, i32::MIN + 1,
+        ];
+        let dividends = [
+            i32::MIN, i32::MIN + 1, i32::MIN + 2, -10001, -10000, -9999, -101, -100, -99, -11,
+            -10, -9, -8, -7, -6, -3, -2, -1, 0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 99, 100, 101, 9999,
+            10000, 10001, i32::MAX - 2, i32::MAX - 1, i32::MAX,
+        ];
+        for &d in &divisors {
+            for &n in &dividends {
+                assert_eq!(eval_i32(n, d), (n / d, n % d), "i32 {n} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn magic_i64_exact_edge_cases() {
+        let divisors = [
+            3i64, -3, 5, -5, 6, -6, 7, -7, 9, -9, 10, -10, 11, -11, 12, -12, 13, -13, 100, -100,
+            10000, -10000, 1_000_000_007, -1_000_000_007, i64::MAX, i64::MIN + 1,
+        ];
+        let dividends = [
+            i64::MIN, i64::MIN + 1, i64::MIN + 2, -10001, -10000, -9999, -101, -100, -99, -11,
+            -10, -9, -8, -7, -6, -3, -2, -1, 0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 99, 100, 101, 9999,
+            10000, 10001, i64::MAX - 2, i64::MAX - 1, i64::MAX,
+        ];
+        for &d in &divisors {
+            for &n in &dividends {
+                assert_eq!(eval_i64(n, d), (n / d, n % d), "i64 {n} / {d}");
+            }
+        }
+    }
+}
+

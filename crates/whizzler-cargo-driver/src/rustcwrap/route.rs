@@ -1,0 +1,170 @@
+//! The front end's handoff as the wrapper reads it, and the route of a unit (§2.4 step 6).
+
+use std::path::PathBuf;
+
+use wz_runtime::conductor::env_registry::flag_is_on;
+
+use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::rustcwrap::invocation::RustcLine;
+
+/// How nightly-only flags may be used (`__WHIZZLER_TC_BOOTSTRAP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NightlyGate {
+    /// `RUSTC_BOOTSTRAP=-1`, or nothing known: never.
+    Closed,
+    /// A stable toolchain: plugin units only, under `RUSTC_BOOTSTRAP=1`.
+    PluginUnits,
+    /// A nightly toolchain: always.
+    Open,
+}
+
+/// The value of `__WHIZZLER_TC_BOOTSTRAP` for a gate.
+pub fn nightly_gate_value(gate: NightlyGate) -> Option<&'static str> {
+    match gate {
+        NightlyGate::Closed => None,
+        NightlyGate::PluginUnits => Some("1"),
+        NightlyGate::Open => Some("nightly"),
+    }
+}
+
+/// Everything the front end hands to the wrapper (Appendix A §5b).
+#[derive(Clone, Debug)]
+pub struct Handoff {
+    pub engine_id: String,
+    pub plugin: Option<PathBuf>,
+    pub rustc_id: Option<String>,
+    pub host: Option<String>,
+    pub commit: Option<String>,
+    pub nightly: NightlyGate,
+    pub landing_pads: bool,
+    pub landing_pads_msvc: bool,
+    pub foreign: bool,
+    pub macro_epoch: Option<String>,
+    pub macro_opt: Option<String>,
+    pub remap: bool,
+    pub tree_top: Option<PathBuf>,
+    pub yard: Option<PathBuf>,
+    pub zthreads: Option<u32>,
+    pub config_id: Option<String>,
+    pub bypass: bool,
+    pub cache_root: Option<PathBuf>,
+    pub strict: bool,
+    pub explain: bool,
+    pub keylog: Option<PathBuf>,
+    pub lazy_libs_off: bool,
+    pub lto_auto: bool,
+    pub pool_off: bool,
+    pub prune_off: bool,
+    pub compile_std: bool,
+}
+
+/// `None` when the front end's context is missing: then rustc runs unchanged.
+pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
+    let engine_id = env.text(names::GEN_ENGINE)?.to_string();
+    let flag = |name: &str| flag_is_on(env.get(name));
+    let path = |name: &str| env.present_value(name).map(PathBuf::from);
+    let text = |name: &str| env.text(name).map(str::to_string);
+    let nightly = match env.text(names::TC_BOOTSTRAP) {
+        Some("nightly") => NightlyGate::Open,
+        Some(v) if flag_is_on(Some(std::ffi::OsStr::new(v))) => NightlyGate::PluginUnits,
+        _ => NightlyGate::Closed,
+    };
+    Some(Handoff {
+        plugin: path(names::GEN_DYLIB).filter(|_| engine_id != crate::keys::LLVM_ENGINE),
+        engine_id,
+        rustc_id: text(names::TC_FINGERPRINT),
+        host: text(names::TC_HOST),
+        commit: text(names::TC_COMMIT),
+        nightly,
+        landing_pads: flag(names::GEN_EH),
+        landing_pads_msvc: flag(names::GEN_EH_MSVC),
+        foreign: flag(names::GEN_FOREIGN),
+        macro_epoch: text(names::GEN_MACRO_EPOCH),
+        macro_opt: text(names::GEN_MACRO_OPT),
+        remap: flag(names::TREE_REMAP),
+        tree_top: path(names::TREE_TOP),
+        yard: path(names::TREE_YARD),
+        zthreads: env.text(names::CPU_ZTHREADS).and_then(|v| v.parse().ok()),
+        config_id: text(names::SETUP_PRINT_ID),
+        bypass: flag(names::CACHE_BYPASS),
+        cache_root: path(names::CACHE_ROOT),
+        strict: flag(names::STRICT),
+        explain: flag(names::EXPLAIN),
+        keylog: path(names::KEYLOG_DIR),
+        lazy_libs_off: env.text(names::LAZY_LIBS) == Some("0"),
+        lto_auto: env.text(names::LTO) == Some("auto"),
+        pool_off: flag(names::POOL_OFF),
+        prune_off: flag(names::HOTEDIT_PRUNE_OFF),
+        compile_std: flag(names::COMPILE_STD),
+    })
+}
+
+/// The three routes of §2.4 step 6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitRoute {
+    /// No store at all (`--uncached`, or no usable depot was handed down).
+    PassThrough,
+    /// Incremental compilation: compile (or delta) only, never stored.
+    Direct,
+    /// Look up, restore or compile and store.
+    Depot,
+}
+
+impl UnitRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            UnitRoute::PassThrough => "pass-through",
+            UnitRoute::Direct => "direct",
+            UnitRoute::Depot => "depot",
+        }
+    }
+}
+
+pub fn choose_route(handoff: &Handoff, line: &RustcLine, depot_ready: bool) -> UnitRoute {
+    if handoff.bypass || !depot_ready {
+        UnitRoute::PassThrough
+    } else if line.incremental() {
+        UnitRoute::Direct
+    } else {
+        UnitRoute::Depot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env_of(pairs: &[(&str, &str)]) -> ConductorEnv {
+        ConductorEnv::seeded_with(pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))))
+    }
+
+    #[test]
+    fn handoff_needs_the_engine_marker() {
+        assert!(read_handoff(&env_of(&[("__WHIZZLER_CACHE_ROOT", "/d")])).is_none());
+        let h = read_handoff(&env_of(&[
+            ("__WHIZZLER_GEN_ENGINE", "llvm"),
+            ("__WHIZZLER_GEN_DYLIB", "/p/lib.dylib"),
+            ("__WHIZZLER_TC_BOOTSTRAP", "nightly"),
+        ]))
+        .unwrap();
+        assert_eq!(h.plugin, None, "an llvm build never loads the plugin");
+        assert_eq!(h.nightly, NightlyGate::Open);
+        let h = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "whizzler:ab"), ("__WHIZZLER_GEN_DYLIB", "/p/x"), ("__WHIZZLER_TC_BOOTSTRAP", "1")])).unwrap();
+        assert_eq!(h.plugin, Some(PathBuf::from("/p/x")));
+        assert_eq!(h.nightly, NightlyGate::PluginUnits);
+    }
+
+    #[test]
+    fn routes_follow_bypass_depot_and_incremental() {
+        let h = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "llvm")])).unwrap();
+        let plain = crate::rustcwrap::invocation::read_rustc_line(vec!["a.rs".into()]).unwrap();
+        let incr = crate::rustcwrap::invocation::read_rustc_line(vec!["a.rs".into(), "-Cincremental=/i".into()]).unwrap();
+        assert_eq!(choose_route(&h, &plain, true), UnitRoute::Depot);
+        assert_eq!(choose_route(&h, &incr, true), UnitRoute::Direct);
+        assert_eq!(choose_route(&h, &plain, false), UnitRoute::PassThrough);
+        let bypass = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "llvm"), ("__WHIZZLER_CACHE_BYPASS", "1")])).unwrap();
+        assert_eq!(choose_route(&bypass, &plain, true), UnitRoute::PassThrough);
+    }
+}

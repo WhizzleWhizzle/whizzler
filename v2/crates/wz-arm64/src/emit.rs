@@ -1,0 +1,2652 @@
+//! Final emission: prologue/epilogue, allocator edits, pseudo-instruction
+//! expansion and encoding through [`Assembler`].
+//!
+//! Scratch discipline: `x17` is reserved for this module (large offsets,
+//! constants inside edits and pseudos); `x16` is the allocator's scratch and is
+//! only used here *inside* a single pseudo instruction (never across edits).
+
+use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
+use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PReg, RegClass, RematKind};
+use wz_target::{ObjectFormat, Os};
+
+use crate::CodegenError;
+use crate::enc::{
+    A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
+    CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp, LogicImmOp,
+    LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, Size, SymAccess, SymRef, VArr, VReg,
+    fp_imm8_from_f32, fp_imm8_from_f64, materialize_imm64,
+};
+use crate::frame::FrameLayout;
+use crate::isel::{HelperId, Lowered, ModuleInfo};
+use crate::regs::{gpr, vreg};
+use crate::unwind::{ResolvedInvokeSite, ShrinkWrapOffsets};
+use crate::vcode::{
+    AsmDataReg, AsmFpr, AsmGpr, AsmMemOff, AsmRhs, AsmStep, AsmUnOp, CallTgt, MBase, MBlock, MKind,
+    MemOp, VCode, map_regs,
+};
+
+const X16: Gpr = Gpr::IP0;
+const X17: Gpr = Gpr::IP1;
+
+/// Finalized emission results for one function.
+pub struct EmitOutput {
+    pub asm: AsmOutput,
+    pub invoke_sites: Vec<ResolvedInvokeSite>,
+    pub epilog_offsets: Vec<u32>,
+    pub prolog_setup_nops: usize,
+    pub inst_offsets: Vec<(u32, u32)>,
+    pub shrink_wrap_offsets: Option<ShrinkWrapOffsets>,
+    /// Byte offset where executable instructions end (before any trailing literal pool).
+    pub code_end: u32,
+    /// Byte offset immediately after the entry prologue (`0` when frameless with no locals or shrink-wrapped).
+    pub prolog_end: u32,
+    /// Whether this function emitted a jump table (`br` + inline offset table).
+    pub has_jump_table: bool,
+    /// Whether this function uses callee-saved shrink-wrapping.
+    pub has_shrink_wrap: bool,
+    /// Whether this function emitted any inline or trailing literal-pool islands.
+    pub has_literal_pool: bool,
+}
+
+struct PostIndexPlan {
+    post_index: Vec<Option<i16>>,
+    skip_inst: Vec<bool>,
+}
+
+struct Emitter<'a> {
+    a: Assembler,
+    vc: &'a VCode,
+    alloc: &'a AllocOutput,
+    layout: &'a FrameLayout,
+    format: ObjectFormat,
+    labels: Vec<Label>,
+    resolved_target: Vec<usize>,
+    next_emitted: Vec<Option<usize>>,
+    invoke_sites: Vec<(Label, Label, BlockId, MBlock)>,
+    epilog_labels: Vec<Label>,
+    slow_epilog_spans: Vec<(Label, Label)>,
+    post_index: Vec<Option<i16>>,
+    has_jump_table: bool,
+}
+
+pub fn emit_function(
+    mi: &ModuleInfo<'_>,
+    l: &Lowered,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    emit_debug: bool,
+    patchable_min_prefix: usize,
+) -> Result<EmitOutput, CodegenError> {
+    let format = mi.m.target.object_format();
+    let pi_plan = if patchable_min_prefix > 0 {
+        PostIndexPlan {
+            post_index: Vec::new(),
+            skip_inst: Vec::new(),
+        }
+    } else {
+        compute_post_index_fusion(&l.vcode, alloc)
+    };
+    let nb = l.vcode.blocks.len();
+
+    // Forward empty jump-only blocks (such as critical-edge split blocks whose phi
+    // copies all coalesced to nothing) directly to their final target so loop
+    // back-edges never bounce through a trampoline `b`.
+    let mut empty_jump_target: Vec<Option<usize>> = vec![None; nb];
+    for (b, slot) in empty_jump_target.iter_mut().enumerate().skip(1) {
+        if l.landing_pads.iter().any(|&(m, _)| m as usize == b) {
+            continue;
+        }
+        if let Some(sw) = layout.shrink_wrap
+            && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
+        {
+            continue;
+        }
+        let blk = &l.vcode.blocks[b];
+        if blk.end == blk.start + 1 {
+            let i = blk.start;
+            if let MKind::Jump { target } = l.vcode.insts[i as usize].kind
+                && target as usize != b
+                && alloc.edits_at(InstPoint::use_pt(Inst(i))).is_empty()
+                && alloc.edits_at(InstPoint::def_pt(Inst(i))).is_empty()
+            {
+                *slot = Some(target as usize);
+            }
+        }
+    }
+    let mut skip_block = vec![false; nb];
+    let mut resolved_target: Vec<usize> = (0..nb).collect();
+    for b in 1..nb {
+        if empty_jump_target[b].is_none() {
+            continue;
+        }
+        let mut cur = b;
+        let mut steps = 0usize;
+        while let Some(nxt) = empty_jump_target[cur] {
+            cur = nxt;
+            steps += 1;
+            if steps >= nb || cur == b {
+                cur = b;
+                break;
+            }
+        }
+        if cur != b {
+            skip_block[b] = true;
+            resolved_target[b] = cur;
+        }
+    }
+    let mut next_emitted: Vec<Option<usize>> = vec![None; nb];
+    let mut nxt_live = None;
+    for b in (0..nb).rev() {
+        next_emitted[b] = nxt_live;
+        if !skip_block[b] {
+            nxt_live = Some(b);
+        }
+    }
+
+    let mut e = Emitter {
+        a: Assembler::new(),
+        vc: &l.vcode,
+        alloc,
+        layout,
+        format,
+        labels: Vec::new(),
+        resolved_target: resolved_target.clone(),
+        next_emitted,
+        invoke_sites: Vec::new(),
+        epilog_labels: Vec::new(),
+        slow_epilog_spans: Vec::new(),
+        post_index: pi_plan.post_index,
+        has_jump_table: false,
+    };
+    let raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
+    e.labels = (0..nb).map(|b| raw_labels[resolved_target[b]]).collect();
+    let chkstk = mi.helper(HelperId::Chkstk);
+    let mut prolog_setup_nops = 0usize;
+    let mut prolog_end_lbl: Option<Label> = None;
+    let mut slow_prolog_lbl: Option<Label> = None;
+    let mut ret_bb_end_lbl: Option<Label> = None;
+
+    if layout.shrink_wrap.is_none() {
+        prolog_setup_nops = e.prologue(chkstk);
+        let lbl = e.a.new_label();
+        e.a.bind(lbl);
+        prolog_end_lbl = Some(lbl);
+    }
+    let mut last_ir_inst: Option<u32> = None;
+    for (b, &skipped) in skip_block.iter().enumerate() {
+        if skipped {
+            continue;
+        }
+        e.a.bind(e.labels[b]);
+        if let Some(sw) = layout.shrink_wrap
+            && b == sw.slow_bb as usize
+        {
+            let lbl = e.a.new_label();
+            e.a.bind(lbl);
+            slow_prolog_lbl = Some(lbl);
+            prolog_setup_nops = e.prologue(chkstk);
+        }
+        let blk = &l.vcode.blocks[b];
+        for i in blk.start..blk.end {
+            let inst = Inst(i);
+            e.edits(InstPoint::use_pt(inst))?;
+            let vi = &l.vcode.insts[i as usize];
+            if emit_debug
+                && let Some(ir_raw) = vi.ir_inst
+                && last_ir_inst != Some(ir_raw)
+                && !matches!(vi.kind, MKind::Args | MKind::FixedDefs | MKind::Nop)
+            {
+                e.a.mark_debug_inst(ir_raw);
+                last_ir_inst = Some(ir_raw);
+            }
+            if !pi_plan.skip_inst.get(i as usize).copied().unwrap_or(false) {
+                e.inst(i as usize, b)?;
+            }
+            e.edits(InstPoint::def_pt(inst))?;
+        }
+        if let Some(sw) = layout.shrink_wrap
+            && b == sw.ret_bb as usize
+        {
+            let lbl = e.a.new_label();
+            e.a.bind(lbl);
+            ret_bb_end_lbl = Some(lbl);
+        }
+    }
+
+    // Ensure patchable minimum prefix length (4-byte instruction granularity).
+    let min_bytes = patchable_min_prefix.next_multiple_of(4) as u32;
+    while e.a.nominal_offset() < min_bytes {
+        e.a.emit(A64Inst::Nop);
+    }
+
+    if patchable_min_prefix == 0 {
+        e.a.peephole_pair_ldst();
+    }
+
+    let code_end_lbl = e.a.new_label();
+    e.a.bind(code_end_lbl);
+
+    let labels = e.labels;
+    let pending_invokes = e.invoke_sites;
+    let epilog_labels = e.epilog_labels;
+    let slow_epilog_spans = e.slow_epilog_spans;
+    let has_jump_table = e.has_jump_table;
+    let mut asm = e
+        .a
+        .finish()
+        .map_err(|err| CodegenError::new(format!("wz-arm64: assembler error: {err:?}")))?;
+
+    let code_end = asm.label_offset(code_end_lbl).unwrap_or(asm.code.len() as u32);
+    let prolog_end = prolog_end_lbl
+        .and_then(|l| asm.label_offset(l))
+        .unwrap_or(0);
+
+    let invoke_sites: Vec<ResolvedInvokeSite> = pending_invokes
+        .into_iter()
+        .map(|(start_lbl, end_lbl, unwind_ir, unwind_m)| {
+            let start = asm.label_offset(start_lbl).unwrap_or(0);
+            let end = asm.label_offset(end_lbl).unwrap_or(start);
+            let landing_pad = asm.label_offset(labels[unwind_m as usize]).unwrap_or(0);
+            ResolvedInvokeSite {
+                start,
+                length: end.saturating_sub(start),
+                landing_pad,
+                unwind_ir,
+            }
+        })
+        .collect();
+
+    let epilog_offsets: Vec<u32> = epilog_labels
+        .into_iter()
+        .filter_map(|lbl| asm.label_offset(lbl))
+        .collect();
+
+    let inst_offsets = std::mem::take(&mut asm.debug_offsets);
+
+    let shrink_wrap_offsets = layout.shrink_wrap.map(|sw| {
+        let slow_prolog_offset = slow_prolog_lbl
+            .and_then(|l| asm.label_offset(l))
+            .unwrap_or(0);
+        let ret_start = asm.label_offset(labels[sw.ret_bb as usize]).unwrap_or(0);
+        let ret_end = ret_bb_end_lbl
+            .and_then(|l| asm.label_offset(l))
+            .unwrap_or(ret_start);
+        let slow_epilog_ranges = slow_epilog_spans
+            .into_iter()
+            .filter_map(|(s, e_lbl)| Some((asm.label_offset(s)?, asm.label_offset(e_lbl)?)))
+            .collect();
+        ShrinkWrapOffsets {
+            slow_prolog_offset,
+            ret_bb_range: (ret_start, ret_end),
+            slow_epilog_ranges,
+        }
+    });
+
+    let has_literal_pool = asm.pool_islands > 0;
+    Ok(EmitOutput {
+        asm,
+        invoke_sites,
+        epilog_offsets,
+        prolog_setup_nops,
+        inst_offsets,
+        shrink_wrap_offsets,
+        code_end,
+        prolog_end,
+        has_jump_table,
+        has_shrink_wrap: layout.shrink_wrap.is_some(),
+        has_literal_pool,
+    })
+}
+
+impl Emitter<'_> {
+    // ----------------------------------------------------------------- frame
+
+    fn prologue(&mut self, chkstk: SymRef) -> usize {
+        if self.layout.frameless {
+            if self.layout.locals_size > 0 {
+                self.a.emit(A64Inst::add_imm(
+                    AddSubOp::Sub,
+                    Size::X,
+                    Gpr::SP,
+                    Gpr::SP,
+                    self.layout.locals_size as u16,
+                ));
+            }
+            return 0;
+        }
+        let a = &mut self.a;
+        let win_pair_order = self.layout.os == Os::Windows;
+        let win_realign_csr = self.layout.os == Os::Windows
+            && self.layout.realign > 0
+            && self.layout.csr_size > 0;
+        a.emit(A64Inst::LoadStorePair {
+            op: PairOp::StpX,
+            rt: Gpr::FP,
+            rt2: Gpr::LR,
+            rn: Gpr::SP,
+            mode: PairMode::PreIndex,
+            offset: -16,
+        });
+        if !win_realign_csr {
+            a.emit(A64Inst::mov(Size::X, Gpr::FP, Gpr::SP));
+        }
+        for &(lo, hi) in &self.layout.gpr_pairs {
+            let (rt, rt2) = if win_pair_order {
+                (Gpr::new(lo), Gpr::new(hi))
+            } else {
+                (Gpr::new(hi), Gpr::new(lo))
+            };
+            a.emit(A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt,
+                rt2,
+                rn: Gpr::SP,
+                mode: PairMode::PreIndex,
+                offset: -16,
+            });
+        }
+        for &(lo, hi) in &self.layout.fpr_pairs {
+            let (rt, rt2) = if win_pair_order {
+                (VReg::new(lo), VReg::new(hi))
+            } else {
+                (VReg::new(hi), VReg::new(lo))
+            };
+            a.emit(A64Inst::LoadStorePairFp {
+                load: false,
+                size: FpMemSize::D,
+                rt,
+                rt2,
+                rn: Gpr::SP,
+                mode: PairMode::PreIndex,
+                offset: -16,
+            });
+        }
+        if win_realign_csr {
+            // Establish `x29 = sp + csr_size` (pointing at `[caller_x29, x30]`) after CSR pushes
+            // so Windows `.xdata` `ADD_FP` restores `sp = x29 - csr_size` before popping CSRs.
+            a.emit(A64Inst::add_imm(
+                AddSubOp::Add,
+                Size::X,
+                Gpr::FP,
+                Gpr::SP,
+                self.layout.csr_size as u16,
+            ));
+        }
+        let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
+        let mut setup_nops = 0usize;
+        if self.layout.needs_probe() {
+            if self.layout.os == Os::Windows {
+                // Windows ARM64 probe protocol (spec 05 §7.1):
+                // `mov x15, #(total / 16); bl __chkstk; sub sp, sp, x15, lsl #4`.
+                let units = total / 16;
+                let seq = materialize_imm64(Gpr::new(15), units, Size::X);
+                for i in seq.iter() {
+                    a.emit(*i);
+                }
+                a.bl_sym(chkstk, 0);
+                setup_nops = seq.len() + 1;
+                a.emit(A64Inst::AddSubExtended {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: Gpr::SP,
+                    rn: Gpr::SP,
+                    rm: Gpr::new(15),
+                    extend: Extend::Uxtx,
+                    amount: 4,
+                });
+            } else {
+                // Darwin probe protocol: size in bytes in x9; ___chkstk_darwin touches
+                // every page below sp and preserves all registers but x16/x17.
+                for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
+                    a.emit(*i);
+                }
+                a.bl_sym(chkstk, 0);
+                for i in materialize_imm64(X17, total, Size::X).iter() {
+                    a.emit(*i);
+                }
+                a.emit(A64Inst::AddSubExtended {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: Gpr::SP,
+                    rn: Gpr::SP,
+                    rm: X17,
+                    extend: Extend::Uxtx,
+                    amount: 0,
+                });
+            }
+        } else if total > 0 {
+            if total < 4096 {
+                a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, total as u16));
+            } else if total & 0xfff == 0 && (total >> 12) < 4096 {
+                a.emit(A64Inst::AddSubImm {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: Gpr::SP,
+                    rn: Gpr::SP,
+                    imm12: (total >> 12) as u16,
+                    lsl12: true,
+                });
+            } else {
+                let seq = materialize_imm64(X17, total, Size::X);
+                setup_nops = seq.len();
+                for i in seq.iter() {
+                    a.emit(*i);
+                }
+                a.emit(A64Inst::AddSubExtended {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: Gpr::SP,
+                    rn: Gpr::SP,
+                    rm: X17,
+                    extend: Extend::Uxtx,
+                    amount: 0,
+                });
+            }
+        }
+        if self.layout.realign > 0 {
+            let mask = !(u64::from(self.layout.realign) - 1);
+            // `and` (immediate) reads XZR for register 31, so go through x17.
+            a.emit(A64Inst::mov(Size::X, X17, Gpr::SP));
+            a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, Gpr::SP, X17, mask).expect("alignment mask"));
+        }
+        setup_nops
+    }
+
+    /// Tears down the stack frame (if any) without emitting the final `ret`/branch,
+    /// returning the slow-path epilogue start label when shrink-wrapping is active.
+    fn epilogue_teardown(&mut self, b: usize) -> Option<Label> {
+        if let Some(sw) = self.layout.shrink_wrap
+            && b == sw.ret_bb as usize
+        {
+            return None;
+        }
+        let ep_lbl = self.a.new_label();
+        self.a.bind(ep_lbl);
+        self.epilog_labels.push(ep_lbl);
+        if self.layout.frameless {
+            if self.layout.locals_size > 0 {
+                self.a.emit(A64Inst::add_imm(
+                    AddSubOp::Add,
+                    Size::X,
+                    Gpr::SP,
+                    Gpr::SP,
+                    self.layout.locals_size as u16,
+                ));
+            }
+            return None;
+        }
+        let a = &mut self.a;
+        let win_pair_order = self.layout.os == Os::Windows;
+        let csr = self.layout.csr_size;
+        if csr == 0 {
+            a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
+        } else {
+            a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
+        }
+        for &(lo, hi) in self.layout.fpr_pairs.iter().rev() {
+            let (rt, rt2) = if win_pair_order {
+                (VReg::new(lo), VReg::new(hi))
+            } else {
+                (VReg::new(hi), VReg::new(lo))
+            };
+            a.emit(A64Inst::LoadStorePairFp {
+                load: true,
+                size: FpMemSize::D,
+                rt,
+                rt2,
+                rn: Gpr::SP,
+                mode: PairMode::PostIndex,
+                offset: 16,
+            });
+        }
+        for &(lo, hi) in self.layout.gpr_pairs.iter().rev() {
+            let (rt, rt2) = if win_pair_order {
+                (Gpr::new(lo), Gpr::new(hi))
+            } else {
+                (Gpr::new(hi), Gpr::new(lo))
+            };
+            a.emit(A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt,
+                rt2,
+                rn: Gpr::SP,
+                mode: PairMode::PostIndex,
+                offset: 16,
+            });
+        }
+        a.emit(A64Inst::LoadStorePair {
+            op: PairOp::LdpX,
+            rt: Gpr::FP,
+            rt2: Gpr::LR,
+            rn: Gpr::SP,
+            mode: PairMode::PostIndex,
+            offset: 16,
+        });
+        if self.layout.shrink_wrap.is_some() {
+            Some(ep_lbl)
+        } else {
+            None
+        }
+    }
+
+    fn epilogue(&mut self, b: usize) {
+        let sw_ep_lbl = self.epilogue_teardown(b);
+        self.a.emit(A64Inst::ret());
+        if let Some(ep_lbl) = sw_ep_lbl {
+            let ep_end = self.a.new_label();
+            self.a.bind(ep_end);
+            self.slow_epilog_spans.push((ep_lbl, ep_end));
+        }
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    fn imm(&mut self, rd: Gpr, v: u64) {
+        for i in materialize_imm64(rd, v, Size::X).iter() {
+            self.a.emit(*i);
+        }
+    }
+
+    /// `rd = base + off` (no flags; uses `x17` for large offsets).
+    fn add_off(&mut self, rd: Gpr, base: Gpr, off: i64) {
+        let m = off.unsigned_abs();
+        let op = if off < 0 { AddSubOp::Sub } else { AddSubOp::Add };
+        if m < 4096 {
+            self.a.emit(A64Inst::add_imm(op, Size::X, rd, base, m as u16));
+        } else if m & 0xfff == 0 && m >> 12 < 4096 {
+            self.a.emit(A64Inst::AddSubImm {
+                op,
+                size: Size::X,
+                rd,
+                rn: base,
+                imm12: (m >> 12) as u16,
+                lsl12: true,
+            });
+        } else {
+            self.imm(X17, off as u64);
+            self.a.emit(A64Inst::AddSubExtended {
+                op: AddSubOp::Add,
+                size: Size::X,
+                rd,
+                rn: base,
+                rm: X17,
+                extend: Extend::Uxtx,
+                amount: 0,
+            });
+        }
+    }
+
+    /// Addressing mode for an access of `bytes` at `base + off` (may set up `x17`).
+    fn addr(&mut self, bytes: u32, off: i64) -> AddrMode {
+        let b = i64::from(bytes);
+        if off >= 0 && off % b == 0 && off / b <= 4095 {
+            AddrMode::Scaled(off as u32)
+        } else if (-256..=255).contains(&off) {
+            AddrMode::Unscaled(off as i16)
+        } else {
+            self.imm(X17, off as u64);
+            AddrMode::Reg {
+                rm: X17,
+                extend: RegExtend::Lsl,
+                shifted: false,
+            }
+        }
+    }
+
+    fn ldst(&mut self, op: MemOp, load: bool, reg: PReg, base: Gpr, off: i64) {
+        let mode = self.addr(op.bytes(), off);
+        match op {
+            MemOp::Int(o) => self.a.emit(A64Inst::ldst(o, gpr(reg), base, mode)),
+            MemOp::Fp(size) => self.a.emit(A64Inst::LoadStoreFp {
+                load,
+                size,
+                rt: vreg(reg),
+                rn: base,
+                mode,
+            }),
+        }
+    }
+
+    fn spill_off(&self, slot: wz_regalloc::SpillSlot) -> i64 {
+        let d = &self.alloc.spill_slots.slots[slot.index()];
+        (self.layout.spill_base as i64).wrapping_add(i64::from(d.offset))
+    }
+
+    fn class_memop(class: RegClass, load: bool) -> MemOp {
+        if class == RegClass::Gpr64 {
+            MemOp::Int(if load { LdStOp::LdrX } else { LdStOp::StrX })
+        } else {
+            MemOp::Fp(FpMemSize::Q)
+        }
+    }
+
+    fn fconst(&mut self, rd: VReg, size: FpSize, bits: u64) {
+        if size == FpSize::H {
+            let bits16 = bits & 0xffff;
+            if bits16 == 0 {
+                self.a.emit(A64Inst::FmovFromGpr {
+                    size: FpSize::S,
+                    int_size: Size::W,
+                    rd,
+                    rn: Gpr::ZR,
+                });
+            } else {
+                self.imm(X17, bits16);
+                self.a.emit(A64Inst::FmovFromGpr {
+                    size: FpSize::S,
+                    int_size: Size::W,
+                    rd,
+                    rn: X17,
+                });
+            }
+            return;
+        }
+        if bits == 0 {
+            self.a.emit(A64Inst::FmovFromGpr {
+                size,
+                int_size: if size == FpSize::S { Size::W } else { Size::X },
+                rd,
+                rn: Gpr::ZR,
+            });
+            return;
+        }
+        let imm8 = if size == FpSize::S {
+            fp_imm8_from_f32(f32::from_bits(bits as u32))
+        } else {
+            fp_imm8_from_f64(f64::from_bits(bits))
+        };
+        if let Some(imm8) = imm8 {
+            self.a.emit(A64Inst::FpMovImm { size, rd, imm8 });
+        } else {
+            self.imm(X17, bits);
+            self.a.emit(A64Inst::FmovFromGpr {
+                size,
+                int_size: if size == FpSize::S { Size::W } else { Size::X },
+                rd,
+                rn: X17,
+            });
+        }
+    }
+
+    fn sym_addr(&mut self, rd: Gpr, sym: SymRef, addend: i64, got: bool) {
+        if got && self.format != ObjectFormat::Coff {
+            self.a.sym_addr(rd, sym, 0, SymAccess::Got);
+            if addend != 0 {
+                self.add_off(rd, rd, addend);
+            }
+        } else if self.format == ObjectFormat::Coff {
+            // COFF ARM64 instruction relocations require zero explicit addend.
+            self.a.sym_addr(rd, sym, 0, SymAccess::Direct);
+            if addend != 0 {
+                self.add_off(rd, rd, addend);
+            }
+        } else {
+            self.a.sym_addr(rd, sym, addend, SymAccess::Direct);
+        }
+    }
+
+    fn frame_addr(&mut self, rd: Gpr, obj: u32, addend: i64) {
+        let off = (self.layout.obj_offsets[obj as usize] as i64).wrapping_add(addend);
+        self.add_off(rd, Gpr::SP, off);
+    }
+
+    fn remat(&mut self, kind: RematKind, dst: PReg) {
+        match kind {
+            RematKind::ConstInt(v) => self.imm(gpr(dst), v),
+            RematKind::ConstF32(b) => self.fconst(vreg(dst), FpSize::S, u64::from(b)),
+            RematKind::ConstF64(b) => self.fconst(vreg(dst), FpSize::D, b),
+            RematKind::StackSlotAddr(i) => {
+                let (obj, addend) = self.vc.remat_tables.frame[i as usize];
+                self.frame_addr(gpr(dst), obj, addend);
+            }
+            RematKind::GlobalAddr(i) => {
+                let (sym, addend, got) = self.vc.remat_tables.sym[i as usize];
+                self.sym_addr(gpr(dst), sym, addend, got);
+            }
+        }
+    }
+
+    fn edits(&mut self, pt: InstPoint) -> Result<(), CodegenError> {
+        let alloc = self.alloc;
+        for pe in alloc.edits_at(pt) {
+            match pe.edit {
+                Edit::Move { from, to, class } => {
+                    if from != to {
+                        if class == RegClass::Gpr64 {
+                            self.a.emit(A64Inst::mov(Size::X, gpr(to), gpr(from)));
+                        } else {
+                            self.a.emit(A64Inst::vmov(vreg(to), vreg(from)));
+                        }
+                    }
+                }
+                Edit::Spill { src, slot, class } => {
+                    let off = self.spill_off(slot);
+                    self.ldst(Self::class_memop(class, false), false, src, Gpr::SP, off);
+                }
+                Edit::Reload { slot, dst, class } => {
+                    let off = self.spill_off(slot);
+                    self.ldst(Self::class_memop(class, true), true, dst, Gpr::SP, off);
+                }
+                Edit::Remat { kind, dst, .. } => self.remat(kind, dst),
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ instructions
+
+    fn op_reg(&self, i: usize, k: usize) -> PReg {
+        self.alloc.inst_allocs(Inst(i as u32))[k]
+    }
+
+    fn next_is(&self, b: usize, target: u32) -> bool {
+        self.next_emitted[b] == Some(self.resolved_target[target as usize])
+    }
+
+    fn jump(&mut self, b: usize, target: u32) {
+        if !self.next_is(b, target) {
+            self.a.b(self.labels[target as usize]);
+        }
+    }
+
+    fn inst(&mut self, i: usize, b: usize) -> Result<(), CodegenError> {
+        let vc = self.vc;
+        let vi = &vc.insts[i];
+        match &vi.kind {
+            MKind::Real(t) => {
+                let allocs = self.alloc.inst_allocs(Inst(i as u32));
+                let g = |r: Gpr| gpr(allocs[r.index() as usize]);
+                let v = |r: VReg| vreg(allocs[r.hw() as usize]);
+                let mut inst = map_regs(t, &g, &v);
+                if let Some(delta) = self.post_index.get(i).copied().flatten() {
+                    match &mut inst {
+                        A64Inst::LoadStore { mode, .. } | A64Inst::LoadStoreFp { mode, .. } => {
+                            *mode = AddrMode::PostIndex(delta);
+                        }
+                        _ => {}
+                    }
+                }
+                self.a.emit(inst);
+            }
+            MKind::Const { bits } => {
+                let d = gpr(self.op_reg(i, 0));
+                self.imm(d, *bits);
+            }
+            MKind::FConst { size, bits } => {
+                let d = vreg(self.op_reg(i, 0));
+                self.fconst(d, *size, *bits);
+            }
+            MKind::VConst { bytes } => {
+                let d = vreg(self.op_reg(i, 0));
+                if *bytes == [0u8; 16] {
+                    self.a.emit(A64Inst::VecMovi {
+                        arr: VArr::D2,
+                        rd: d,
+                        imm8: 0,
+                        shift: 0,
+                        invert: false,
+                    });
+                } else if bytes.iter().all(|&b| b == bytes[0]) {
+                    self.a.emit(A64Inst::VecMovi {
+                        arr: VArr::B16,
+                        rd: d,
+                        imm8: bytes[0],
+                        shift: 0,
+                        invert: false,
+                    });
+                } else {
+                    self.a.load_literal(PoolDst::Q(d), u128::from_le_bytes(*bytes));
+                }
+            }
+            MKind::VecTbl2 => {
+                let dst = vreg(self.op_reg(i, 0));
+                let t0 = vreg(self.op_reg(i, 1));
+                let t1 = vreg(self.op_reg(i, 2));
+                let idx = vreg(self.op_reg(i, 3));
+                debug_assert_eq!(
+                    (t0.hw() + 1) % 32,
+                    t1.hw(),
+                    "VecTbl2 requires consecutive vector registers"
+                );
+                self.a.emit(A64Inst::VecTbl {
+                    q: true,
+                    tbx: false,
+                    rd: dst,
+                    rn: t0,
+                    regs: 2,
+                    rm: idx,
+                });
+            }
+            MKind::FrameAddr { obj, addend } => {
+                let d = gpr(self.op_reg(i, 0));
+                self.frame_addr(d, *obj, *addend);
+            }
+            MKind::SymAddr { sym, addend, got } => {
+                let d = gpr(self.op_reg(i, 0));
+                self.sym_addr(d, *sym, *addend, *got);
+            }
+            MKind::Tlv { sym } => self.a.tlv_addr(*sym),
+            MKind::TlsElfLe { sym } => {
+                let d = gpr(self.op_reg(i, 0));
+                self.a.tls_elf_le(d, *sym);
+            }
+            MKind::TlsElfIe { sym } => {
+                let d = gpr(self.op_reg(i, 0));
+                self.a.tls_elf_ie(d, X17, *sym);
+            }
+            MKind::Mem { load, op, base, off, volatile } => {
+                let data = self.op_reg(i, 0);
+                if *volatile {
+                    self.a.set_pin_emits(true);
+                }
+                if let Some(delta) = self.post_index.get(i).copied().flatten() {
+                    debug_assert_eq!(*base, MBase::Reg);
+                    let rn = gpr(self.op_reg(i, 1));
+                    let mode = AddrMode::PostIndex(delta);
+                    match *op {
+                        MemOp::Int(o) => self.a.emit(A64Inst::ldst(o, gpr(data), rn, mode)),
+                        MemOp::Fp(size) => self.a.emit(A64Inst::LoadStoreFp {
+                            load: *load,
+                            size,
+                            rt: vreg(data),
+                            rn,
+                            mode,
+                        }),
+                    }
+                    if *volatile {
+                        self.a.set_pin_emits(false);
+                    }
+                    return Ok(());
+                }
+                let (rn, off) = match base {
+                    MBase::Reg => (gpr(self.op_reg(i, 1)), *off),
+                    MBase::Frame(obj) => (
+                        Gpr::SP,
+                        (self.layout.obj_offsets[*obj as usize] as i64).wrapping_add(*off),
+                    ),
+                    MBase::OutArg => (Gpr::SP, *off),
+                    MBase::InArg => {
+                        if self.layout.frameless {
+                            (Gpr::SP, (self.layout.locals_size as i64).wrapping_add(*off))
+                        } else {
+                            (Gpr::FP, 16 + off)
+                        }
+                    }
+                };
+                self.ldst(*op, *load, data, rn, off);
+                if *volatile {
+                    self.a.set_pin_emits(false);
+                }
+            }
+            MKind::Args | MKind::FixedDefs | MKind::Nop => {}
+            MKind::Call { tgt } => match tgt {
+                CallTgt::Sym(s) => self.a.bl_sym(*s, 0),
+                CallTgt::Reg => {
+                    let r = gpr(self.op_reg(i, 0));
+                    self.a.emit(A64Inst::Blr { rn: r });
+                }
+            },
+            MKind::TailCall { tgt } => {
+                let sw_ep_lbl = self.epilogue_teardown(b);
+                match tgt {
+                    CallTgt::Sym(s) => self.a.b_sym(*s, 0),
+                    CallTgt::Reg => {
+                        let r = gpr(self.op_reg(i, 0));
+                        self.a.emit(A64Inst::Br { rn: r });
+                    }
+                }
+                if let Some(ep_lbl) = sw_ep_lbl {
+                    let ep_end = self.a.new_label();
+                    self.a.bind(ep_end);
+                    self.slow_epilog_spans.push((ep_lbl, ep_end));
+                }
+            }
+            MKind::Invoke {
+                tgt,
+                normal,
+                unwind,
+                unwind_ir,
+            } => {
+                let (start_lbl, end_lbl) = match tgt {
+                    CallTgt::Sym(s) => self.a.bl_sym_span(*s, 0),
+                    CallTgt::Reg => {
+                        let r = gpr(self.op_reg(i, 0));
+                        self.a.emit_span(A64Inst::Blr { rn: r })
+                    }
+                };
+                self.invoke_sites
+                    .push((start_lbl, end_lbl, *unwind_ir, *unwind));
+                self.jump(b, *normal);
+            }
+            MKind::Ret => self.epilogue(b),
+            MKind::Jump { target } => self.jump(b, *target),
+            MKind::BrFlags { cond, taken, not_taken } => {
+                if self.next_is(b, *taken) {
+                    self.a.b_cond(cond.invert(), self.labels[*not_taken as usize]);
+                } else {
+                    self.a.b_cond(*cond, self.labels[*taken as usize]);
+                    self.jump(b, *not_taken);
+                }
+            }
+            MKind::BrZero { size, nonzero, taken, not_taken } => {
+                let r = gpr(self.op_reg(i, 0));
+                if self.next_is(b, *taken) {
+                    if *nonzero {
+                        self.a.cbz(*size, r, self.labels[*not_taken as usize]);
+                    } else {
+                        self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
+                    }
+                } else {
+                    if *nonzero {
+                        self.a.cbnz(*size, r, self.labels[*taken as usize]);
+                    } else {
+                        self.a.cbz(*size, r, self.labels[*taken as usize]);
+                    }
+                    self.jump(b, *not_taken);
+                }
+            }
+            MKind::BrBit { bit, nonzero, taken, not_taken } => {
+                let r = gpr(self.op_reg(i, 0));
+                if self.next_is(b, *taken) {
+                    if *nonzero {
+                        self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
+                    } else {
+                        self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
+                    }
+                } else {
+                    if *nonzero {
+                        self.a.tbnz(r, *bit, self.labels[*taken as usize]);
+                    } else {
+                        self.a.tbz(r, *bit, self.labels[*taken as usize]);
+                    }
+                    self.jump(b, *not_taken);
+                }
+            }
+            MKind::JumpTable { bits, outliers, default, targets } => {
+                self.has_jump_table = true;
+                let scrut = gpr(self.op_reg(i, 0));
+                let idx = gpr(self.op_reg(i, 1));
+                let cmp_sz = if *bits <= 32 { Size::W } else { Size::X };
+                for &(k, t) in outliers {
+                    if k < 4096 {
+                        self.a.emit(A64Inst::cmp_imm(cmp_sz, scrut, k as u16));
+                    } else {
+                        self.imm(X17, k);
+                        self.a.emit(A64Inst::cmp(cmp_sz, scrut, X17));
+                    }
+                    self.a.b_cond(Cond::Eq, self.labels[t as usize]);
+                }
+                let n = targets.len() as u64;
+                if n < 4096 {
+                    self.a.emit(A64Inst::cmp_imm(Size::X, idx, n as u16));
+                } else {
+                    self.imm(X17, n);
+                    self.a.emit(A64Inst::cmp(Size::X, idx, X17));
+                }
+                self.a.b_cond(Cond::Hs, self.labels[*default as usize]);
+                let labels: Vec<Label> = targets.iter().map(|&t| self.labels[t as usize]).collect();
+                self.a.jump_table(idx, X16, X17, &labels);
+            }
+            MKind::SwitchChain { bits, cases, default } => {
+                let lo = gpr(self.op_reg(i, 0));
+                let hi = if *bits > 64 { Some(gpr(self.op_reg(i, 1))) } else { None };
+                let size = if *bits <= 32 { Size::W } else { Size::X };
+                if hi.is_none() && cases.len() >= 6 {
+                    // Binary search tree for sparse switches (`>= 6` sorted unsigned cases).
+                    let default_lbl = self.labels[*default as usize];
+                    self.emit_switch_bst(lo, size, cases, default_lbl);
+                } else {
+                    for &(k, t) in cases {
+                        match hi {
+                            None => {
+                                let k = k as u64;
+                                if k < 4096 {
+                                    self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
+                                } else {
+                                    self.imm(X17, k);
+                                    self.a.emit(A64Inst::cmp(size, lo, X17));
+                                }
+                            }
+                            Some(h) => {
+                                self.imm(X17, k as u64);
+                                self.imm(X16, (k >> 64) as u64);
+                                self.a.emit(A64Inst::cmp(Size::X, lo, X17));
+                                self.a.emit(A64Inst::CondCompare {
+                                    op: CondCmpOp::Ccmp,
+                                    size: Size::X,
+                                    rn: h,
+                                    rhs: CcmpRhs::Reg(X16),
+                                    nzcv: 0,
+                                    cond: Cond::Eq,
+                                });
+                            }
+                        }
+                        self.a.b_cond(Cond::Eq, self.labels[t as usize]);
+                    }
+                    self.jump(b, *default);
+                }
+            }
+            MKind::Trap { imm } => self.a.emit(A64Inst::Brk { imm: *imm }),
+            MKind::InlineCopy { len, overlap } => {
+                let d = gpr(self.op_reg(i, 0));
+                let s = if self.vc.inst_ops(i).len() > 1 { gpr(self.op_reg(i, 1)) } else { d };
+                self.inline_copy(i, d, s, *len, *overlap);
+            }
+            MKind::InlineCopyDyn { sym } => {
+                self.inline_copy_dyn(*sym);
+            }
+            MKind::InlineFill { len, byte } => {
+                let d = gpr(self.op_reg(i, 0));
+                let src = match byte {
+                    Some(0) => Gpr::ZR,
+                    Some(c) => {
+                        self.imm(X16, u64::from(*c) * 0x0101_0101_0101_0101);
+                        X16
+                    }
+                    None => {
+                        let r = gpr(self.op_reg(i, 1));
+                        self.a
+                            .emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, X16, r, 0xff).expect("0xff mask"));
+                        self.imm(X17, 0x0101_0101_0101_0101);
+                        self.a.emit(A64Inst::mul(Size::X, X16, X16, X17));
+                        X16
+                    }
+                };
+                self.inline_fill(d, src, *len);
+            }
+            MKind::InlineFillDyn { byte } => {
+                let d = gpr(self.op_reg(i, 0));
+                let n = gpr(self.op_reg(i, 1));
+                let cur = gpr(self.op_reg(i, 2));
+                let rem = gpr(self.op_reg(i, 3));
+                let q = vreg(self.op_reg(i, 4));
+                let done = self.a.new_label();
+                self.a.cbz(Size::X, n, done);
+                let src = match byte {
+                    Some(0) => Gpr::ZR,
+                    Some(c) => {
+                        self.imm(X16, u64::from(*c) * 0x0101_0101_0101_0101);
+                        X16
+                    }
+                    None => {
+                        let r = gpr(self.op_reg(i, 5));
+                        self.a
+                            .emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, X16, r, 0xff).expect("0xff mask"));
+                        self.imm(X17, 0x0101_0101_0101_0101);
+                        self.a.emit(A64Inst::mul(Size::X, X16, X16, X17));
+                        X16
+                    }
+                };
+                let small = self.a.new_label();
+                self.a.emit(A64Inst::cmp_imm(Size::X, n, 32));
+                self.a.b_cond(Cond::Lo, small);
+                self.a.emit(A64Inst::VecDupGpr {
+                    arr: VArr::D2,
+                    rd: q,
+                    rn: src,
+                });
+                self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+                self.a.emit(A64Inst::AddSubImm {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: X17,
+                    rn: X17,
+                    imm12: 32,
+                    lsl12: false,
+                });
+                self.a.emit(A64Inst::mov(Size::X, cur, d));
+                self.a.emit(A64Inst::mov(Size::X, rem, n));
+                let loop64 = self.a.new_label();
+                let tail32 = self.a.new_label();
+                let last32 = self.a.new_label();
+                self.a.emit(A64Inst::cmp_imm(Size::X, rem, 64));
+                self.a.b_cond(Cond::Lo, tail32);
+                self.a.bind(loop64);
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rt2: q,
+                    rn: cur,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rt2: q,
+                    rn: cur,
+                    mode: PairMode::Offset,
+                    offset: 32,
+                });
+                self.a.emit(A64Inst::AddSubImm {
+                    op: AddSubOp::Add,
+                    size: Size::X,
+                    rd: cur,
+                    rn: cur,
+                    imm12: 64,
+                    lsl12: false,
+                });
+                self.a.emit(A64Inst::AddSubImm {
+                    op: AddSubOp::Sub,
+                    size: Size::X,
+                    rd: rem,
+                    rn: rem,
+                    imm12: 64,
+                    lsl12: false,
+                });
+                self.a.emit(A64Inst::cmp_imm(Size::X, rem, 64));
+                self.a.b_cond(Cond::Hs, loop64);
+                self.a.bind(tail32);
+                self.a.emit(A64Inst::cmp_imm(Size::X, rem, 32));
+                self.a.b_cond(Cond::Ls, last32);
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rt2: q,
+                    rn: cur,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.bind(last32);
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rt2: q,
+                    rn: X17,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.b(done);
+                self.a.bind(small);
+                let lt16 = self.a.new_label();
+                self.a.tbz(n, 4, lt16);
+                self.a.emit(A64Inst::VecDupGpr {
+                    arr: VArr::D2,
+                    rd: q,
+                    rn: src,
+                });
+                self.a.emit(A64Inst::LoadStoreFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rn: d,
+                    mode: AddrMode::Scaled(0),
+                });
+                self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+                self.a.emit(A64Inst::LoadStoreFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q,
+                    rn: X17,
+                    mode: AddrMode::Unscaled(-16),
+                });
+                self.a.b(done);
+                self.a.bind(lt16);
+                let lt8 = self.a.new_label();
+                self.a.tbz(n, 3, lt8);
+                self.a.emit(A64Inst::ldst(LdStOp::StrX, src, d, AddrMode::Scaled(0)));
+                self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+                self.a.emit(A64Inst::ldst(LdStOp::StrX, src, X17, AddrMode::Unscaled(-8)));
+                self.a.b(done);
+                self.a.bind(lt8);
+                let lt4 = self.a.new_label();
+                self.a.tbz(n, 2, lt4);
+                self.a.emit(A64Inst::ldst(LdStOp::StrW, src, d, AddrMode::Scaled(0)));
+                self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+                self.a.emit(A64Inst::ldst(LdStOp::StrW, src, X17, AddrMode::Unscaled(-4)));
+                self.a.b(done);
+                self.a.bind(lt4);
+                let lt2 = self.a.new_label();
+                self.a.tbz(n, 1, lt2);
+                self.a.emit(A64Inst::ldst(LdStOp::Strh, src, d, AddrMode::Scaled(0)));
+                self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+                self.a.emit(A64Inst::ldst(LdStOp::Strh, src, X17, AddrMode::Unscaled(-2)));
+                self.a.b(done);
+                self.a.bind(lt2);
+                self.a.emit(A64Inst::ldst(LdStOp::Strb, src, d, AddrMode::Scaled(0)));
+                self.a.bind(done);
+            }
+            MKind::AtomicRmwLlsc {
+                op,
+                size,
+                acquire,
+                release,
+            } => {
+                let old = gpr(self.op_reg(i, 0));
+                let p = gpr(self.op_reg(i, 1));
+                let v = gpr(self.op_reg(i, 2));
+                let rsz = if *size == MemSize::X { Size::X } else { Size::W };
+                let top = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusive {
+                    acquire: *acquire,
+                    size: *size,
+                    rt: old,
+                    rn: p,
+                });
+                let store_val = match op {
+                    AtomicRmwOp::Xchg => v,
+                    AtomicRmwOp::Add => {
+                        self.a.emit(A64Inst::add_reg(AddSubOp::Add, rsz, X17, old, v));
+                        X17
+                    }
+                    AtomicRmwOp::Sub => {
+                        self.a.emit(A64Inst::add_reg(AddSubOp::Sub, rsz, X17, old, v));
+                        X17
+                    }
+                    AtomicRmwOp::And => {
+                        self.a.emit(A64Inst::logic(LogicOp::And, rsz, X17, old, v));
+                        X17
+                    }
+                    AtomicRmwOp::Nand => {
+                        self.a.emit(A64Inst::logic(LogicOp::And, rsz, X17, old, v));
+                        self.a.emit(A64Inst::mvn(rsz, X17, X17));
+                        X17
+                    }
+                    AtomicRmwOp::Or => {
+                        self.a.emit(A64Inst::logic(LogicOp::Orr, rsz, X17, old, v));
+                        X17
+                    }
+                    AtomicRmwOp::Xor => {
+                        self.a.emit(A64Inst::logic(LogicOp::Eor, rsz, X17, old, v));
+                        X17
+                    }
+                    AtomicRmwOp::Max | AtomicRmwOp::Min => {
+                        let cond = if *op == AtomicRmwOp::Max { Cond::Gt } else { Cond::Lt };
+                        match size {
+                            MemSize::B => {
+                                self.a.emit(A64Inst::sext(Size::W, X16, old, 8));
+                                self.a.emit(A64Inst::sext(Size::W, X17, v, 8));
+                                self.a.emit(A64Inst::cmp(Size::W, X16, X17));
+                            }
+                            MemSize::H => {
+                                self.a.emit(A64Inst::sext(Size::W, X16, old, 16));
+                                self.a.emit(A64Inst::sext(Size::W, X17, v, 16));
+                                self.a.emit(A64Inst::cmp(Size::W, X16, X17));
+                            }
+                            MemSize::W | MemSize::X => {
+                                self.a.emit(A64Inst::cmp(rsz, old, v));
+                            }
+                        }
+                        self.a.emit(A64Inst::csel(CondSelOp::Csel, rsz, X17, old, v, cond));
+                        X17
+                    }
+                    AtomicRmwOp::UMax | AtomicRmwOp::UMin => {
+                        let cond = if *op == AtomicRmwOp::UMax { Cond::Hi } else { Cond::Lo };
+                        self.a.emit(A64Inst::cmp(rsz, old, v));
+                        self.a.emit(A64Inst::csel(CondSelOp::Csel, rsz, X17, old, v, cond));
+                        X17
+                    }
+                    AtomicRmwOp::FAdd => {
+                        return Err(CodegenError::unsupported("atomic rmw FAdd"));
+                    }
+                };
+                self.a.emit(A64Inst::StoreExclusive {
+                    release: *release,
+                    size: *size,
+                    rs: X16,
+                    rt: store_val,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+            }
+            MKind::AtomicCasLlsc {
+                size,
+                acquire,
+                release,
+            } => {
+                let old = gpr(self.op_reg(i, 0));
+                let p = gpr(self.op_reg(i, 1));
+                let exp = gpr(self.op_reg(i, 2));
+                let des = gpr(self.op_reg(i, 3));
+                let csz = if *size == MemSize::X { Size::X } else { Size::W };
+                let top = self.a.new_label();
+                let fail = self.a.new_label();
+                let done = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusive {
+                    acquire: *acquire,
+                    size: *size,
+                    rt: old,
+                    rn: p,
+                });
+                self.a.emit(A64Inst::cmp(csz, old, exp));
+                self.a.b_cond(Cond::Ne, fail);
+                self.a.emit(A64Inst::StoreExclusive {
+                    release: *release,
+                    size: *size,
+                    rs: X16,
+                    rt: des,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+                self.a.b(done);
+                self.a.bind(fail);
+                self.a.emit(A64Inst::Clrex);
+                self.a.bind(done);
+            }
+            MKind::AtomicCas128Lse { acquire, release } => {
+                self.a.emit(A64Inst::Casp {
+                    size: Size::X,
+                    acquire: *acquire,
+                    release: *release,
+                    rs: Gpr::new(0),
+                    rt: Gpr::new(2),
+                    rn: Gpr::new(4),
+                });
+            }
+            MKind::AtomicCas128Llsc { acquire, release } => {
+                let old_lo = gpr(self.op_reg(i, 0));
+                let old_hi = gpr(self.op_reg(i, 1));
+                let p = gpr(self.op_reg(i, 2));
+                let exp_lo = gpr(self.op_reg(i, 3));
+                let exp_hi = gpr(self.op_reg(i, 4));
+                let des_lo = gpr(self.op_reg(i, 5));
+                let des_hi = gpr(self.op_reg(i, 6));
+                let top = self.a.new_label();
+                let fail = self.a.new_label();
+                let done = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusivePair {
+                    acquire: *acquire,
+                    size: Size::X,
+                    rt: old_lo,
+                    rt2: old_hi,
+                    rn: p,
+                });
+                self.a.emit(A64Inst::cmp(Size::X, old_lo, exp_lo));
+                self.a.emit(A64Inst::CondCompare {
+                    op: CondCmpOp::Ccmp,
+                    size: Size::X,
+                    rn: old_hi,
+                    rhs: CcmpRhs::Reg(exp_hi),
+                    nzcv: 0,
+                    cond: Cond::Eq,
+                });
+                self.a.b_cond(Cond::Ne, fail);
+                self.a.emit(A64Inst::StoreExclusivePair {
+                    release: *release,
+                    size: Size::X,
+                    rs: X16,
+                    rt: des_lo,
+                    rt2: des_hi,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+                self.a.b(done);
+                self.a.bind(fail);
+                self.a.emit(A64Inst::Clrex);
+                self.a.bind(done);
+            }
+            MKind::AtomicLoad128Lse2 { order } => {
+                let lo = gpr(self.op_reg(i, 0));
+                let hi = gpr(self.op_reg(i, 1));
+                let p = gpr(self.op_reg(i, 2));
+                if matches!(order, AtomicOrder::SeqCst) {
+                    self.a.emit(A64Inst::dmb(BarrierOpt::Ish));
+                }
+                self.a.emit(A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: lo,
+                    rt2: hi,
+                    rn: p,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                match order {
+                    AtomicOrder::SeqCst => self.a.emit(A64Inst::dmb(BarrierOpt::Ish)),
+                    AtomicOrder::Acquire | AtomicOrder::AcqRel => {
+                        self.a.emit(A64Inst::dmb(BarrierOpt::IshLd));
+                    }
+                    _ => {}
+                }
+            }
+            MKind::AtomicLoad128Llsc { acquire, release } => {
+                let lo = gpr(self.op_reg(i, 0));
+                let hi = gpr(self.op_reg(i, 1));
+                let p = gpr(self.op_reg(i, 2));
+                let top = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusivePair {
+                    acquire: *acquire,
+                    size: Size::X,
+                    rt: lo,
+                    rt2: hi,
+                    rn: p,
+                });
+                self.a.emit(A64Inst::StoreExclusivePair {
+                    release: *release,
+                    size: Size::X,
+                    rs: X16,
+                    rt: lo,
+                    rt2: hi,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+            }
+            MKind::AtomicStore128Llsc { acquire, release } => {
+                let p = gpr(self.op_reg(i, 0));
+                let vlo = gpr(self.op_reg(i, 1));
+                let vhi = gpr(self.op_reg(i, 2));
+                let top = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusivePair {
+                    acquire: *acquire,
+                    size: Size::X,
+                    rt: X16,
+                    rt2: X17,
+                    rn: p,
+                });
+                self.a.emit(A64Inst::StoreExclusivePair {
+                    release: *release,
+                    size: Size::X,
+                    rs: X16,
+                    rt: vlo,
+                    rt2: vhi,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+            }
+            MKind::AtomicRmw128Llsc {
+                op,
+                acquire,
+                release,
+            } => {
+                let old_lo = gpr(self.op_reg(i, 0));
+                let old_hi = gpr(self.op_reg(i, 1));
+                let tmp_lo = gpr(self.op_reg(i, 2));
+                let tmp_hi = gpr(self.op_reg(i, 3));
+                let p = gpr(self.op_reg(i, 4));
+                let vlo = gpr(self.op_reg(i, 5));
+                let vhi = gpr(self.op_reg(i, 6));
+                let top = self.a.new_label();
+                self.a.bind(top);
+                self.a.emit(A64Inst::LoadExclusivePair {
+                    acquire: *acquire,
+                    size: Size::X,
+                    rt: old_lo,
+                    rt2: old_hi,
+                    rn: p,
+                });
+                let (st_lo, st_hi) = match op {
+                    AtomicRmwOp::Xchg => (vlo, vhi),
+                    AtomicRmwOp::Add => {
+                        self.a
+                            .emit(A64Inst::add_reg(AddSubOp::Adds, Size::X, tmp_lo, old_lo, vlo));
+                        self.a.emit(A64Inst::AddSubCarry {
+                            op: CarryOp::Adc,
+                            size: Size::X,
+                            rd: tmp_hi,
+                            rn: old_hi,
+                            rm: vhi,
+                        });
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::Sub => {
+                        self.a
+                            .emit(A64Inst::add_reg(AddSubOp::Subs, Size::X, tmp_lo, old_lo, vlo));
+                        self.a.emit(A64Inst::AddSubCarry {
+                            op: CarryOp::Sbc,
+                            size: Size::X,
+                            rd: tmp_hi,
+                            rn: old_hi,
+                            rm: vhi,
+                        });
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::And => {
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::And, Size::X, tmp_lo, old_lo, vlo));
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::And, Size::X, tmp_hi, old_hi, vhi));
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::Nand => {
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::And, Size::X, tmp_lo, old_lo, vlo));
+                        self.a.emit(A64Inst::mvn(Size::X, tmp_lo, tmp_lo));
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::And, Size::X, tmp_hi, old_hi, vhi));
+                        self.a.emit(A64Inst::mvn(Size::X, tmp_hi, tmp_hi));
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::Or => {
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::Orr, Size::X, tmp_lo, old_lo, vlo));
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::Orr, Size::X, tmp_hi, old_hi, vhi));
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::Xor => {
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::Eor, Size::X, tmp_lo, old_lo, vlo));
+                        self.a
+                            .emit(A64Inst::logic(LogicOp::Eor, Size::X, tmp_hi, old_hi, vhi));
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::Max | AtomicRmwOp::Min | AtomicRmwOp::UMax | AtomicRmwOp::UMin => {
+                        let cond = match op {
+                            AtomicRmwOp::Max => Cond::Lt,
+                            AtomicRmwOp::Min => Cond::Ge,
+                            AtomicRmwOp::UMax => Cond::Lo,
+                            AtomicRmwOp::UMin => Cond::Hs,
+                            _ => unreachable!(),
+                        };
+                        self.a.emit(A64Inst::cmp(Size::X, vlo, old_lo));
+                        self.a.emit(A64Inst::AddSubCarry {
+                            op: CarryOp::Sbcs,
+                            size: Size::X,
+                            rd: Gpr::ZR,
+                            rn: vhi,
+                            rm: old_hi,
+                        });
+                        self.a
+                            .emit(A64Inst::csel(CondSelOp::Csel, Size::X, tmp_lo, old_lo, vlo, cond));
+                        self.a
+                            .emit(A64Inst::csel(CondSelOp::Csel, Size::X, tmp_hi, old_hi, vhi, cond));
+                        (tmp_lo, tmp_hi)
+                    }
+                    AtomicRmwOp::FAdd => {
+                        return Err(CodegenError::unsupported("atomic rmw FAdd of i128"));
+                    }
+                };
+                self.a.emit(A64Inst::StoreExclusivePair {
+                    release: *release,
+                    size: Size::X,
+                    rs: X16,
+                    rt: st_lo,
+                    rt2: st_hi,
+                    rn: p,
+                });
+                self.a.cbnz(Size::W, X16, top);
+            }
+            MKind::InlineAsm(data) => {
+                self.a.set_pin_emits(true);
+                self.emit_inline_asm(i, &data.steps, data.label_count);
+                self.a.set_pin_emits(false);
+            }
+        }
+        Ok(())
+    }
+
+    fn inline_copy(&mut self, inst_idx: usize, d: Gpr, s: Gpr, len: u32, overlap: bool) {
+        let len = i64::from(len);
+        if overlap {
+            // All loads strictly precede all stores (overlap-safe up to 64 bytes).
+            if len > 32 {
+                let q0 = vreg(self.op_reg(inst_idx, 2));
+                let q1 = vreg(self.op_reg(inst_idx, 3));
+                let q2 = vreg(self.op_reg(inst_idx, 4));
+                let q3 = vreg(self.op_reg(inst_idx, 5));
+                let tail = (len - 32) as u16;
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: s,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, X16, s, tail));
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::Q,
+                    rt: q2,
+                    rt2: q3,
+                    rn: X16,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: d,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, X17, d, tail));
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q2,
+                    rt2: q3,
+                    rn: X17,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                return;
+            }
+            if len > 16 {
+                let q0 = vreg(self.op_reg(inst_idx, 2));
+                let q1 = vreg(self.op_reg(inst_idx, 3));
+                let m1 = self.addr_simple(16, 0);
+                let m2 = self.addr_simple(16, len - 16);
+                self.a.emit(A64Inst::LoadStoreFp { load: true, size: FpMemSize::Q, rt: q0, rn: s, mode: m1 });
+                self.a.emit(A64Inst::LoadStoreFp { load: true, size: FpMemSize::Q, rt: q1, rn: s, mode: m2 });
+                self.a.emit(A64Inst::LoadStoreFp { load: false, size: FpMemSize::Q, rt: q0, rn: d, mode: m1 });
+                self.a.emit(A64Inst::LoadStoreFp { load: false, size: FpMemSize::Q, rt: q1, rn: d, mode: m2 });
+                return;
+            }
+            let (op_l, op_s, w) = match len {
+                8.. => (LdStOp::LdrX, LdStOp::StrX, 8),
+                4..=7 => (LdStOp::LdrW, LdStOp::StrW, 4),
+                2..=3 => (LdStOp::Ldrh, LdStOp::Strh, 2),
+                _ => (LdStOp::Ldrb, LdStOp::Strb, 1),
+            };
+            let m1 = self.addr_simple(w, 0);
+            self.a.emit(A64Inst::ldst(op_l, X16, s, m1));
+            if len > w {
+                let m2 = self.addr_simple(w, len - w);
+                self.a.emit(A64Inst::ldst(op_l, X17, s, m2));
+                self.a.emit(A64Inst::ldst(op_s, X16, d, m1));
+                self.a.emit(A64Inst::ldst(op_s, X17, d, m2));
+            } else {
+                self.a.emit(A64Inst::ldst(op_s, X16, d, m1));
+            }
+            return;
+        }
+        let mut off = 0i64;
+        while len - off >= 16 {
+            self.a.emit(A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: X16,
+                rt2: X17,
+                rn: s,
+                mode: PairMode::Offset,
+                offset: off as i16,
+            });
+            self.a.emit(A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: X16,
+                rt2: X17,
+                rn: d,
+                mode: PairMode::Offset,
+                offset: off as i16,
+            });
+            off += 16;
+        }
+        for (w, l, st) in [
+            (8, LdStOp::LdrX, LdStOp::StrX),
+            (4, LdStOp::LdrW, LdStOp::StrW),
+            (2, LdStOp::Ldrh, LdStOp::Strh),
+            (1, LdStOp::Ldrb, LdStOp::Strb),
+        ] {
+            if len - off >= w {
+                let m = self.addr_simple(w, off);
+                self.a.emit(A64Inst::ldst(l, X16, s, m));
+                self.a.emit(A64Inst::ldst(st, X16, d, m));
+                off += w;
+            }
+        }
+    }
+
+    /// Runtime-length inline fast-path `memcpy`: handles `len <= 16` inline using
+    /// compact overlapping loads/stores (all loads precede all stores), falling back to
+    /// `bl sym` when `len > 16` (where libc SIMD `_platform_memmove` is faster).
+    /// Inputs are pinned to `x0 = dst`, `x1 = src`, `x2 = len`; all caller-saved
+    /// registers are clobbered.
+    fn inline_copy_dyn(&mut self, sym: SymRef) {
+        let d = Gpr::new(0);
+        let s = Gpr::new(1);
+        let n = Gpr::new(2);
+        let t3 = Gpr::new(3);
+        let t4 = Gpr::new(4);
+        let t5 = Gpr::new(5);
+
+        let done = self.a.new_label();
+        let slow = self.a.new_label();
+        let lt8 = self.a.new_label();
+        let lt4 = self.a.new_label();
+
+        self.a.cbz(Size::X, n, done);
+        self.a.emit(A64Inst::cmp_imm(Size::X, n, 16));
+        self.a.b_cond(Cond::Hi, slow);
+
+        self.a.emit(A64Inst::cmp_imm(Size::X, n, 8));
+        self.a.b_cond(Cond::Lo, lt8);
+
+        // 8 <= len <= 16: two overlapping 8-byte loads/stores.
+        self.a.emit(A64Inst::ldst(LdStOp::LdrX, t3, s, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, s, n));
+        self.a.emit(A64Inst::ldst(LdStOp::LdrX, t4, X16, AddrMode::Unscaled(-8)));
+        self.a.emit(A64Inst::ldst(LdStOp::StrX, t3, d, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+        self.a.emit(A64Inst::ldst(LdStOp::StrX, t4, X17, AddrMode::Unscaled(-8)));
+        self.a.b(done);
+
+        // 1 <= len <= 7
+        self.a.bind(lt8);
+        self.a.emit(A64Inst::cmp_imm(Size::X, n, 4));
+        self.a.b_cond(Cond::Lo, lt4);
+
+        // 4 <= len <= 7: two overlapping 4-byte loads/stores.
+        self.a.emit(A64Inst::ldst(LdStOp::LdrW, t3, s, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, s, n));
+        self.a.emit(A64Inst::ldst(LdStOp::LdrW, t4, X16, AddrMode::Unscaled(-4)));
+        self.a.emit(A64Inst::ldst(LdStOp::StrW, t3, d, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, d, n));
+        self.a.emit(A64Inst::ldst(LdStOp::StrW, t4, X17, AddrMode::Unscaled(-4)));
+        self.a.b(done);
+
+        // 1 <= len <= 3: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
+        self.a.bind(lt4);
+        self.a.emit(A64Inst::ldst(LdStOp::Ldrb, t3, s, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::lsr_imm(Size::X, X16, n, 1));
+        self.a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, n, 1));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::Ldrb,
+            t4,
+            s,
+            AddrMode::Reg {
+                rm: X16,
+                extend: RegExtend::Lsl,
+                shifted: false,
+            },
+        ));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::Ldrb,
+            t5,
+            s,
+            AddrMode::Reg {
+                rm: X17,
+                extend: RegExtend::Lsl,
+                shifted: false,
+            },
+        ));
+        self.a.emit(A64Inst::ldst(LdStOp::Strb, t3, d, AddrMode::Scaled(0)));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::Strb,
+            t4,
+            d,
+            AddrMode::Reg {
+                rm: X16,
+                extend: RegExtend::Lsl,
+                shifted: false,
+            },
+        ));
+        self.a.emit(A64Inst::ldst(
+            LdStOp::Strb,
+            t5,
+            d,
+            AddrMode::Reg {
+                rm: X17,
+                extend: RegExtend::Lsl,
+                shifted: false,
+            },
+        ));
+        self.a.b(done);
+
+        // len > 16: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
+        self.a.bind(slow);
+        self.a.bl_sym(sym, 0);
+
+        self.a.bind(done);
+    }
+
+    fn inline_fill(&mut self, d: Gpr, src: Gpr, len: u32) {
+        let len = i64::from(len);
+        let mut off = 0i64;
+        while len - off >= 16 {
+            self.a.emit(A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: src,
+                rt2: src,
+                rn: d,
+                mode: PairMode::Offset,
+                offset: off as i16,
+            });
+            off += 16;
+        }
+        for (w, st) in [(8, LdStOp::StrX), (4, LdStOp::StrW), (2, LdStOp::Strh), (1, LdStOp::Strb)] {
+            if len - off >= w {
+                let m = self.addr_simple(w, off);
+                self.a.emit(A64Inst::ldst(st, src, d, m));
+                off += w;
+            }
+        }
+    }
+
+    /// Emits an `O(log N)` binary search tree for sorted unsigned `<= 64`-bit switch cases.
+    fn emit_switch_bst(&mut self, lo: Gpr, size: Size, cases: &[(u128, MBlock)], default_lbl: Label) {
+        if cases.len() <= 3 {
+            for &(k, t) in cases {
+                let k = k as u64;
+                if k < 4096 {
+                    self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
+                } else {
+                    self.imm(X17, k);
+                    self.a.emit(A64Inst::cmp(size, lo, X17));
+                }
+                self.a.b_cond(Cond::Eq, self.labels[t as usize]);
+            }
+            self.a.b(default_lbl);
+            return;
+        }
+        let mid = cases.len() / 2;
+        let (mid_k, mid_t) = cases[mid];
+        let right_lbl = self.a.new_label();
+        let k = mid_k as u64;
+        if k < 4096 {
+            self.a.emit(A64Inst::cmp_imm(size, lo, k as u16));
+        } else {
+            self.imm(X17, k);
+            self.a.emit(A64Inst::cmp(size, lo, X17));
+        }
+        self.a.b_cond(Cond::Eq, self.labels[mid_t as usize]);
+        self.a.b_cond(Cond::Hi, right_lbl);
+        self.emit_switch_bst(lo, size, &cases[..mid], default_lbl);
+        self.a.bind(right_lbl);
+        self.emit_switch_bst(lo, size, &cases[mid + 1..], default_lbl);
+    }
+
+    /// Small in-range offset addressing (no scratch register).
+    fn addr_simple(&self, bytes: i64, off: i64) -> AddrMode {
+        if off % bytes == 0 {
+            AddrMode::Scaled(off as u32)
+        } else {
+            AddrMode::Unscaled(off as i16)
+        }
+    }
+
+    fn resolve_asm_gpr(&self, inst_idx: usize, r: AsmGpr) -> Gpr {
+        match r {
+            AsmGpr::Op(k) => gpr(self.op_reg(inst_idx, usize::from(k))),
+            AsmGpr::Fixed(g) => g,
+        }
+    }
+
+    fn resolve_asm_fpr(&self, inst_idx: usize, r: AsmFpr) -> VReg {
+        match r {
+            AsmFpr::Op(k) => vreg(self.op_reg(inst_idx, usize::from(k))),
+            AsmFpr::Fixed(v) => v,
+        }
+    }
+
+    fn emit_inline_asm(&mut self, i: usize, steps: &[AsmStep], label_count: u32) {
+        let asm_labels: Vec<Label> = (0..label_count).map(|_| self.a.new_label()).collect();
+        for step in steps {
+            match *step {
+                AsmStep::Raw(inst) => self.a.emit(inst),
+                AsmStep::Mrs { rt, reg } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    self.a.emit(A64Inst::Mrs { rt, reg });
+                }
+                AsmStep::Msr { reg, rt } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    self.a.emit(A64Inst::Msr { reg, rt });
+                }
+                AsmStep::Mov { size, rd, src } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    match src {
+                        AsmRhs::Reg(rn) => {
+                            let rn = self.resolve_asm_gpr(i, rn);
+                            self.a.emit(A64Inst::mov(size, rd, rn));
+                        }
+                        AsmRhs::Imm(v) => {
+                            for inst in materialize_imm64(rd, v, size).iter() {
+                                self.a.emit(*inst);
+                            }
+                        }
+                    }
+                }
+                AsmStep::UnOp { op, size, rd, rn } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let inst = match op {
+                        AsmUnOp::Mvn => A64Inst::mvn(size, rd, rn),
+                        AsmUnOp::Neg => A64Inst::neg(size, rd, rn),
+                        AsmUnOp::Rbit => A64Inst::DataProc1 {
+                            op: DataProc1Op::Rbit,
+                            size,
+                            rd,
+                            rn,
+                        },
+                        AsmUnOp::Rev => A64Inst::DataProc1 {
+                            op: DataProc1Op::Rev,
+                            size,
+                            rd,
+                            rn,
+                        },
+                        AsmUnOp::Rev16 => A64Inst::DataProc1 {
+                            op: DataProc1Op::Rev16,
+                            size,
+                            rd,
+                            rn,
+                        },
+                        AsmUnOp::Rev32 => A64Inst::DataProc1 {
+                            op: DataProc1Op::Rev32,
+                            size,
+                            rd,
+                            rn,
+                        },
+                        AsmUnOp::Clz => A64Inst::DataProc1 {
+                            op: DataProc1Op::Clz,
+                            size,
+                            rd,
+                            rn,
+                        },
+                    };
+                    self.a.emit(inst);
+                }
+                AsmStep::DataProc2(op, size, rd, rn, rm) => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let rm = self.resolve_asm_gpr(i, rm);
+                    self.a.emit(A64Inst::DataProc2 {
+                        op,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                    });
+                }
+                AsmStep::AddSub { op, size, rd, rn, rhs } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    match rhs {
+                        AsmRhs::Reg(rm) => {
+                            let rm = self.resolve_asm_gpr(i, rm);
+                            self.a.emit(A64Inst::add_reg(op, size, rd, rn, rm));
+                        }
+                        AsmRhs::Imm(v) => {
+                            let (imm12, lsl12) = if v < 4096 {
+                                (v as u16, false)
+                            } else {
+                                ((v >> 12) as u16, true)
+                            };
+                            self.a.emit(A64Inst::AddSubImm {
+                                op,
+                                size,
+                                rd,
+                                rn,
+                                imm12,
+                                lsl12,
+                            });
+                        }
+                    }
+                }
+                AsmStep::Logic { op, size, rd, rn, rhs } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    match rhs {
+                        AsmRhs::Reg(rm) => {
+                            let rm = self.resolve_asm_gpr(i, rm);
+                            self.a.emit(A64Inst::logic(op, size, rd, rn, rm));
+                        }
+                        AsmRhs::Imm(v) => {
+                            let iop = match op {
+                                LogicOp::And => LogicImmOp::And,
+                                LogicOp::Orr => LogicImmOp::Orr,
+                                LogicOp::Eor => LogicImmOp::Eor,
+                                LogicOp::Ands => LogicImmOp::Ands,
+                                _ => unreachable!("validated by inline asm parser"),
+                            };
+                            self.a.emit(
+                                A64Inst::logic_imm(iop, size, rd, rn, v)
+                                    .expect("validated bitmask"),
+                            );
+                        }
+                    }
+                }
+                AsmStep::Shift { shift, size, rd, rn, rhs } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    match rhs {
+                        AsmRhs::Reg(rm) => {
+                            let rm = self.resolve_asm_gpr(i, rm);
+                            self.a.emit(A64Inst::shift_reg(shift, size, rd, rn, rm));
+                        }
+                        AsmRhs::Imm(v) => {
+                            let sh = v as u8;
+                            let inst = match shift {
+                                crate::enc::Shift::Lsl => A64Inst::lsl_imm(size, rd, rn, sh),
+                                crate::enc::Shift::Lsr => A64Inst::lsr_imm(size, rd, rn, sh),
+                                crate::enc::Shift::Asr => A64Inst::asr_imm(size, rd, rn, sh),
+                                crate::enc::Shift::Ror => A64Inst::ror_imm(size, rd, rn, sh),
+                            };
+                            self.a.emit(inst);
+                        }
+                    }
+                }
+                AsmStep::Cmp { is_cmn, size, rn, rhs } => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let op = if is_cmn { AddSubOp::Adds } else { AddSubOp::Subs };
+                    match rhs {
+                        AsmRhs::Reg(rm) => {
+                            let rm = self.resolve_asm_gpr(i, rm);
+                            self.a.emit(A64Inst::add_reg(op, size, Gpr::ZR, rn, rm));
+                        }
+                        AsmRhs::Imm(v) => {
+                            let (imm12, lsl12) = if v < 4096 {
+                                (v as u16, false)
+                            } else {
+                                ((v >> 12) as u16, true)
+                            };
+                            self.a.emit(A64Inst::AddSubImm {
+                                op,
+                                size,
+                                rd: Gpr::ZR,
+                                rn,
+                                imm12,
+                                lsl12,
+                            });
+                        }
+                    }
+                }
+                AsmStep::Tst { size, rn, rhs } => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    match rhs {
+                        AsmRhs::Reg(rm) => {
+                            let rm = self.resolve_asm_gpr(i, rm);
+                            self.a.emit(A64Inst::tst(size, rn, rm));
+                        }
+                        AsmRhs::Imm(v) => {
+                            self.a.emit(
+                                A64Inst::logic_imm(LogicImmOp::Ands, size, Gpr::ZR, rn, v)
+                                    .expect("validated bitmask"),
+                            );
+                        }
+                    }
+                }
+                AsmStep::LdSt {
+                    load,
+                    op,
+                    rt,
+                    rn,
+                    off,
+                } => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let mode = match off {
+                        AsmMemOff::Imm(offset) => self.addr(op.bytes(), offset),
+                        AsmMemOff::Reg {
+                            rm,
+                            extend,
+                            shifted,
+                        } => AddrMode::Reg {
+                            rm: self.resolve_asm_gpr(i, rm),
+                            extend,
+                            shifted,
+                        },
+                    };
+                    match (op, rt) {
+                        (MemOp::Int(iop), AsmDataReg::Gpr(g)) => {
+                            let rt = self.resolve_asm_gpr(i, g);
+                            self.a.emit(A64Inst::ldst(iop, rt, rn, mode));
+                        }
+                        (MemOp::Fp(fsz), AsmDataReg::Fpr(f)) => {
+                            let rt = self.resolve_asm_fpr(i, f);
+                            self.a.emit(A64Inst::LoadStoreFp {
+                                load,
+                                size: fsz,
+                                rt,
+                                rn,
+                                mode,
+                            });
+                        }
+                        _ => unreachable!("inline asm load/store reg class mismatch"),
+                    }
+                }
+                AsmStep::VMov { rd, rn } => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::vmov(rd, rn));
+                }
+                AsmStep::VecBin(op, arr, rd, rn, rm) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    let rm = self.resolve_asm_fpr(i, rm);
+                    self.a.emit(A64Inst::vec(op, arr, rd, rn, rm));
+                }
+                AsmStep::VecUn(op, arr, rd, rn) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::vec_un(op, arr, rd, rn));
+                }
+                AsmStep::VecShiftImm(op, arr, rd, rn, shift) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::VecShiftImm {
+                        op,
+                        arr,
+                        rd,
+                        rn,
+                        shift,
+                    });
+                }
+                AsmStep::Crypto2(op, rd, rn) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::Crypto2 { op, rd, rn });
+                }
+                AsmStep::Crypto3(op, rd, rn, rm) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    let rm = self.resolve_asm_fpr(i, rm);
+                    self.a.emit(A64Inst::Crypto3 { op, rd, rn, rm });
+                }
+                AsmStep::FpUnary { op, size, rd, rn } => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::FpUnary { op, size, rd, rn });
+                }
+                AsmStep::FpBinary {
+                    op,
+                    size,
+                    rd,
+                    rn,
+                    rm,
+                } => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    let rm = self.resolve_asm_fpr(i, rm);
+                    self.a.emit(A64Inst::FpBinary {
+                        op,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                    });
+                }
+                AsmStep::FpTernary(op, size, rd, rn, rm, ra) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    let rm = self.resolve_asm_fpr(i, rm);
+                    let ra = self.resolve_asm_fpr(i, ra);
+                    self.a.emit(A64Inst::FpTernary {
+                        op,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                        ra,
+                    });
+                }
+                AsmStep::FpCvt { from, to, rd, rn } => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::FpCvt { from, to, rd, rn });
+                }
+                AsmStep::CondSelect {
+                    op,
+                    size,
+                    rd,
+                    rn,
+                    rm,
+                    cond,
+                } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let rm = self.resolve_asm_gpr(i, rm);
+                    self.a.emit(A64Inst::CondSelect {
+                        op,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                        cond,
+                    });
+                }
+                AsmStep::CondCompare(op, size, rn, rhs, nzcv, cond) => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let rhs = match rhs {
+                        AsmRhs::Reg(rm) => CcmpRhs::Reg(self.resolve_asm_gpr(i, rm)),
+                        AsmRhs::Imm(v) => CcmpRhs::Imm(v as u8),
+                    };
+                    self.a.emit(A64Inst::CondCompare {
+                        op,
+                        size,
+                        rn,
+                        rhs,
+                        nzcv,
+                        cond,
+                    });
+                }
+                AsmStep::AddSubCarry {
+                    op,
+                    size,
+                    rd,
+                    rn,
+                    rm,
+                } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let rm = self.resolve_asm_gpr(i, rm);
+                    self.a.emit(A64Inst::AddSubCarry {
+                        op,
+                        size,
+                        rd,
+                        rn,
+                        rm,
+                    });
+                }
+                AsmStep::LoadAcquire { size, rt, rn } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::LoadAcquire { size, rt, rn });
+                }
+                AsmStep::StoreRelease { size, rt, rn } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::StoreRelease { size, rt, rn });
+                }
+                AsmStep::LoadStorePair {
+                    op,
+                    rt,
+                    rt2,
+                    rn,
+                    offset,
+                } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt2 = self.resolve_asm_gpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::LoadStorePair {
+                        op,
+                        rt,
+                        rt2,
+                        rn,
+                        mode: PairMode::Offset,
+                        offset,
+                    });
+                }
+                AsmStep::LoadExclusive {
+                    acquire,
+                    size,
+                    rt,
+                    rn,
+                } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::LoadExclusive {
+                        acquire,
+                        size,
+                        rt,
+                        rn,
+                    });
+                }
+                AsmStep::StoreExclusive {
+                    release,
+                    size,
+                    rs,
+                    rt,
+                    rn,
+                } => {
+                    let rs = self.resolve_asm_gpr(i, rs);
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::StoreExclusive {
+                        release,
+                        size,
+                        rs,
+                        rt,
+                        rn,
+                    });
+                }
+                AsmStep::LoadExclusivePair {
+                    acquire,
+                    size,
+                    rt,
+                    rt2,
+                    rn,
+                } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt2 = self.resolve_asm_gpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::LoadExclusivePair {
+                        acquire,
+                        size,
+                        rt,
+                        rt2,
+                        rn,
+                    });
+                }
+                AsmStep::StoreExclusivePair {
+                    release,
+                    size,
+                    rs,
+                    rt,
+                    rt2,
+                    rn,
+                } => {
+                    let rs = self.resolve_asm_gpr(i, rs);
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt2 = self.resolve_asm_gpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::StoreExclusivePair {
+                        release,
+                        size,
+                        rs,
+                        rt,
+                        rt2,
+                        rn,
+                    });
+                }
+                AsmStep::Cas(size, acquire, release, rs, rt, rn) => {
+                    let rs = self.resolve_asm_gpr(i, rs);
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::Cas {
+                        size,
+                        acquire,
+                        release,
+                        rs,
+                        rt,
+                        rn,
+                    });
+                }
+                AsmStep::Casp(size, acquire, release, rs, rt, rn) => {
+                    let rs = self.resolve_asm_gpr(i, rs);
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::Casp {
+                        size,
+                        acquire,
+                        release,
+                        rs,
+                        rt,
+                        rn,
+                    });
+                }
+                AsmStep::LoadStorePairOrdered { load, rt, rt2, rn } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt2 = self.resolve_asm_gpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a
+                        .emit(A64Inst::LoadStorePairOrdered { load, rt, rt2, rn });
+                }
+                AsmStep::AtomicPair128(op, acquire, release, rt, rt2, rn) => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt2 = self.resolve_asm_gpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::AtomicPair128 {
+                        op,
+                        acquire,
+                        release,
+                        rt,
+                        rt2,
+                        rn,
+                    });
+                }
+                AsmStep::Label(slot) => {
+                    self.a.bind(asm_labels[slot as usize]);
+                }
+                AsmStep::Branch { cond, label_slot } => {
+                    let target = asm_labels[label_slot as usize];
+                    match cond {
+                        Some(cond) => self.a.b_cond(cond, target),
+                        None => self.a.b(target),
+                    }
+                }
+                AsmStep::Bl { label_slot } => {
+                    let target = asm_labels[label_slot as usize];
+                    self.a.bl(target);
+                }
+                AsmStep::Cbz {
+                    size,
+                    nonzero,
+                    rt,
+                    label_slot,
+                } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let target = asm_labels[label_slot as usize];
+                    if nonzero {
+                        self.a.cbnz(size, rt, target);
+                    } else {
+                        self.a.cbz(size, rt, target);
+                    }
+                }
+                AsmStep::Ret(rn) => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::Ret { rn });
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-Index Writeback Fusion (`05-wz-regalloc-and-arm64.md` §8.1)
+// ---------------------------------------------------------------------------
+
+/// Matches a post-regalloc base-register zero-offset load/store eligible for
+/// post-index writeback, returning its physical base register `Rn`.
+fn extract_zero_mem(vc: &VCode, alloc: &AllocOutput, i: usize) -> Option<Gpr> {
+    let vi = &vc.insts[i];
+    let allocs = alloc.inst_allocs(Inst(i as u32));
+    match &vi.kind {
+        MKind::Mem {
+            op,
+            base: MBase::Reg,
+            off: 0,
+            ..
+        } => {
+            let rn = gpr(allocs[1]);
+            if rn.is_sp() || rn.is_zr() {
+                return None;
+            }
+            if let MemOp::Int(_) = op {
+                let rt = gpr(allocs[0]);
+                if rt == rn {
+                    return None;
+                }
+            }
+            Some(rn)
+        }
+        MKind::Real(A64Inst::LoadStore {
+            rt,
+            rn,
+            mode: AddrMode::Scaled(0) | AddrMode::Unscaled(0),
+            ..
+        }) => {
+            if rn.is_sp() || rn.is_zr() {
+                return None;
+            }
+            let prn = gpr(allocs[rn.index() as usize]);
+            if prn.is_sp() || prn.is_zr() {
+                return None;
+            }
+            if !rt.is_sp() && !rt.is_zr() && gpr(allocs[rt.index() as usize]) == prn {
+                return None;
+            }
+            Some(prn)
+        }
+        MKind::Real(A64Inst::LoadStoreFp {
+            rn,
+            mode: AddrMode::Scaled(0) | AddrMode::Unscaled(0),
+            ..
+        }) => {
+            if rn.is_sp() || rn.is_zr() {
+                return None;
+            }
+            let prn = gpr(allocs[rn.index() as usize]);
+            if prn.is_sp() || prn.is_zr() {
+                return None;
+            }
+            Some(prn)
+        }
+        _ => None,
+    }
+}
+
+/// Matches a post-regalloc in-place `add/sub Rn, Rn, #imm` (`-256 <= delta <= 255`, `delta != 0`).
+fn extract_inplace_addsub(vc: &VCode, alloc: &AllocOutput, j: usize) -> Option<(Gpr, i16)> {
+    let MKind::Real(A64Inst::AddSubImm {
+        op,
+        size: Size::X,
+        rd,
+        rn,
+        imm12,
+        lsl12: false,
+    }) = vc.insts[j].kind
+    else {
+        return None;
+    };
+    if !matches!(op, AddSubOp::Add | AddSubOp::Sub) || rd.is_sp() || rd.is_zr() || rn.is_sp() || rn.is_zr() {
+        return None;
+    }
+    let allocs = alloc.inst_allocs(Inst(j as u32));
+    let prd = gpr(allocs[rd.index() as usize]);
+    let prn = gpr(allocs[rn.index() as usize]);
+    if prd != prn || prn.is_sp() || prn.is_zr() {
+        return None;
+    }
+    let delta: i32 = if op == AddSubOp::Add {
+        i32::from(imm12)
+    } else {
+        -i32::from(imm12)
+    };
+    if delta == 0 || !(-256..=255).contains(&delta) {
+        return None;
+    }
+    Some((prn, delta as i16))
+}
+
+fn edits_touch_gpr(alloc: &AllocOutput, pt: InstPoint, target: Gpr) -> bool {
+    let target_preg = crate::regs::px(target.index());
+    alloc.edits_at(pt).iter().any(|pe| match pe.edit {
+        Edit::Move { from, to, .. } => from == target_preg || to == target_preg,
+        Edit::Spill { src, .. } => src == target_preg,
+        Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => dst == target_preg,
+    })
+}
+
+/// Returns `true` if instruction `k` (between a load/store and a block's conditional
+/// branch) can safely be crossed by post-index writeback on `target_rn`.
+fn can_cross_for_post_index(vc: &VCode, alloc: &AllocOutput, k: usize, target_rn: Gpr) -> bool {
+    let inst = Inst(k as u32);
+    if edits_touch_gpr(alloc, InstPoint::use_pt(inst), target_rn)
+        || edits_touch_gpr(alloc, InstPoint::def_pt(inst), target_rn)
+    {
+        return false;
+    }
+    let target_preg = crate::regs::px(target_rn.index());
+    if alloc.inst_allocs(inst).contains(&target_preg) {
+        return false;
+    }
+    matches!(
+        vc.insts[k].kind,
+        MKind::Nop
+            | MKind::BrFlags { .. }
+            | MKind::BrZero { .. }
+            | MKind::BrBit { .. }
+            | MKind::Real(
+                A64Inst::AddSubImm { .. }
+                    | A64Inst::AddSubShifted { .. }
+                    | A64Inst::LogicalImm { .. }
+                    | A64Inst::LogicalShifted { .. }
+                    | A64Inst::CondCompare { .. }
+            )
+    )
+}
+
+fn compute_post_index_fusion(vc: &VCode, alloc: &AllocOutput) -> PostIndexPlan {
+    let n = vc.insts.len();
+    let mut post_index = vec![None; n];
+    let mut skip_inst = vec![false; n];
+
+    // 1. Intra-block fusion: `ldr/str Rt, [Rn, #0]` immediately followed by `add/sub Rn, Rn, #imm9`.
+    for blk in &vc.blocks {
+        let mut i = blk.start as usize;
+        let end = blk.end as usize;
+        while i + 1 < end {
+            if let Some(rn) = extract_zero_mem(vc, alloc, i)
+                && let Some((add_rn, delta)) = extract_inplace_addsub(vc, alloc, i + 1)
+                && rn == add_rn
+                && alloc.edits_at(InstPoint::def_pt(Inst(i as u32))).is_empty()
+                && alloc
+                    .edits_at(InstPoint::use_pt(Inst((i + 1) as u32)))
+                    .is_empty()
+            {
+                post_index[i] = Some(delta);
+                skip_inst[i + 1] = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    // 2. Cross-branch safe merge: `B0` ends with `ldr/str Rt, [Rn, #0]` (+ optional
+    //    `cmp`/`tst` not touching `Rn`) + conditional branch `B0 -> {B1, B2}`, where
+    //    BOTH `B1` and `B2` (each having sole pred `B0`, no entry edits) begin with
+    //    the identical `add/sub Rn, Rn, #imm9`.
+    for (b, blk) in vc.blocks.iter().enumerate() {
+        if blk.succs.len() != 2 || blk.end <= blk.start {
+            continue;
+        }
+        let s1 = blk.succs[0].index();
+        let s2 = blk.succs[1].index();
+        if s1 == s2 {
+            continue;
+        }
+        let b1 = &vc.blocks[s1];
+        let b2 = &vc.blocks[s2];
+        if b1.preds != [Block(b as u32)]
+            || b2.preds != [Block(b as u32)]
+            || b1.end <= b1.start
+            || b2.end <= b2.start
+        {
+            continue;
+        }
+        let j1 = b1.start as usize;
+        let j2 = b2.start as usize;
+        if skip_inst[j1] || skip_inst[j2] {
+            continue;
+        }
+        if !alloc.edits_at(InstPoint::use_pt(Inst(j1 as u32))).is_empty()
+            || !alloc.edits_at(InstPoint::use_pt(Inst(j2 as u32))).is_empty()
+        {
+            continue;
+        }
+        let Some((rn, delta)) = extract_inplace_addsub(vc, alloc, j1) else {
+            continue;
+        };
+        let Some((rn2, delta2)) = extract_inplace_addsub(vc, alloc, j2) else {
+            continue;
+        };
+        if rn != rn2 || delta != delta2 {
+            continue;
+        }
+
+        let term_idx = blk.end as usize - 1;
+        if !matches!(
+            vc.insts[term_idx].kind,
+            MKind::BrFlags { .. } | MKind::BrZero { .. } | MKind::BrBit { .. }
+        ) {
+            continue;
+        }
+        if !can_cross_for_post_index(vc, alloc, term_idx, rn) {
+            continue;
+        }
+        let mut cursor = term_idx;
+        while cursor > blk.start as usize {
+            cursor -= 1;
+            if post_index[cursor].is_none()
+                && !skip_inst[cursor]
+                && extract_zero_mem(vc, alloc, cursor) == Some(rn)
+                && alloc
+                    .edits_at(InstPoint::def_pt(Inst(cursor as u32)))
+                    .is_empty()
+            {
+                post_index[cursor] = Some(delta);
+                skip_inst[j1] = true;
+                skip_inst[j2] = true;
+                break;
+            }
+            if !can_cross_for_post_index(vc, alloc, cursor, rn) {
+                break;
+            }
+        }
+    }
+
+    PostIndexPlan {
+        post_index,
+        skip_inst,
+    }
+}

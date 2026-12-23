@@ -1,0 +1,937 @@
+//! Simple loop rotation pass converting top-tested natural loops into
+//! bottom-tested loops with a single conditional backedge branch per iteration.
+//!
+//! For a natural loop with header `H`, single outside preheader `P -> H`,
+//! single in-loop latch `L -> H`, single-predecessor body `H -> B`, and exit `H -> E`:
+//!
+//! - Duplicates `H`'s small pure/load header condition (`<= 16` non-phi insts) into
+//!   both `P` (guard branch to `B` or `E`) and `L` (bottom-tested latch branch to `B` or `E`).
+//! - Moves `H`'s `Phi` nodes into `B` (keeping their `ValueId`s intact).
+//! - Updates `exit_bb` `Phi` nodes (and inserts exit `Phi`s for any `H` phi used outside
+//!   the loop when `E` is a dedicated exit).
+//! - Leaves `H` unreachable so `CfgSimplifyPass` prunes it cleanly.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, ValueFlags, ValueId};
+use wz_target::OptLevel;
+
+use crate::analysis::{CfgInfo, DomTree, LoopForest};
+use crate::passes::util::{for_each_inst_value_use, replace_use_in_inst, unlink_inst_clean};
+use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
+
+/// Maximum number of non-phi instructions in a loop header eligible for rotation.
+const MAX_HEADER_INSTS: usize = 16;
+
+/// Rotates simple top-tested loops into bottom-tested loops (`-O2`/`-O3`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LoopRotatePass;
+
+impl FunctionPass for LoopRotatePass {
+    fn name(&self) -> &'static str {
+        "loop-rotate"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        _module: Option<&Module>,
+        cfg_opt: &OptPipelineConfig,
+        _analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if !matches!(cfg_opt.level, OptLevel::Default | OptLevel::Aggressive)
+            || func.blocks.len() < 3
+        {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let mut any_changed = false;
+        // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
+        for _ in 0..8 {
+            let cfg = CfgInfo::compute(func);
+            let dom = DomTree::compute(func, &cfg);
+            let loops = LoopForest::compute(func, &cfg, &dom);
+            if loops.loops.is_empty() {
+                break;
+            }
+
+            let mut rotated_one = false;
+            for lp in &loops.loops {
+                if try_rotate_loop(func, &cfg, &dom, &lp.blocks, lp.header) {
+                    rotated_one = true;
+                    any_changed = true;
+                    break;
+                }
+            }
+            if !rotated_one {
+                break;
+            }
+        }
+
+        if any_changed {
+            Ok(PreservedAnalyses::NONE)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+fn is_duplicable_header_op(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::ConstInt
+            | Opcode::ConstFloat
+            | Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::ConstVec
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::UDiv
+            | Opcode::SDiv
+            | Opcode::URem
+            | Opcode::SRem
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Shl
+            | Opcode::LShr
+            | Opcode::AShr
+            | Opcode::Rotl
+            | Opcode::Rotr
+            | Opcode::Neg
+            | Opcode::Not
+            | Opcode::Bswap
+            | Opcode::BitRev
+            | Opcode::Clz
+            | Opcode::Ctz
+            | Opcode::Popcnt
+            | Opcode::ICmp
+            | Opcode::FCmp
+            | Opcode::FAdd
+            | Opcode::FSub
+            | Opcode::FMul
+            | Opcode::FDiv
+            | Opcode::FNeg
+            | Opcode::FAbs
+            | Opcode::Select
+            | Opcode::Trunc
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Bitcast
+            | Opcode::IntToPtr
+            | Opcode::PtrToInt
+            | Opcode::PtrOffset
+            | Opcode::AddrOfSlot
+            | Opcode::AddrOfGlobal
+            | Opcode::Load
+    )
+}
+
+fn try_rotate_loop(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loop_blocks_vec: &[BlockId],
+    header: BlockId,
+) -> bool {
+    // 1. Header must not be the entry block and must have exactly 2 predecessors:
+    //    one outside preheader `P` and one in-loop latch `L`.
+    if header.index() == 0 {
+        return false;
+    }
+    let loop_set: FxHashSet<BlockId> = loop_blocks_vec.iter().copied().collect();
+    let preds = cfg.preds(header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let (preheader, latch) = match (loop_set.contains(&preds[0]), loop_set.contains(&preds[1])) {
+        (false, true) => (preds[0], preds[1]),
+        (true, false) => (preds[1], preds[0]),
+        _ => return false,
+    };
+    if latch == header || preheader == header {
+        return false;
+    }
+
+    // 2. Both `preheader` and `latch` must end in an unconditional `Jump(header)`.
+    let pre_last = func.blocks[preheader.index()].last_inst;
+    let latch_last = func.blocks[latch.index()].last_inst;
+    if pre_last.is_invalid() || latch_last.is_invalid() {
+        return false;
+    }
+    let pre_term = func.insts[pre_last.index()];
+    let latch_term = func.insts[latch_last.index()];
+    if pre_term.op != Opcode::Jump || latch_term.op != Opcode::Jump {
+        return false;
+    }
+    if BlockId::new(func.inst_raw_operands(&pre_term)[0]) != header
+        || BlockId::new(func.inst_raw_operands(&latch_term)[0]) != header
+    {
+        return false;
+    }
+
+    // 3. Header must end in `Branch(cond, then_bb, else_bb)` where one target is inside
+    //    the loop (`body_bb != header`) and the other is outside (`exit_bb`).
+    let hdr_last = func.blocks[header.index()].last_inst;
+    if hdr_last.is_invalid() {
+        return false;
+    }
+    let hdr_term = func.insts[hdr_last.index()];
+    if hdr_term.op != Opcode::Branch {
+        return false;
+    }
+    let hdr_term_ops = func.inst_raw_operands(&hdr_term);
+    if hdr_term_ops.len() < 3 {
+        return false;
+    }
+    let cond_val = ValueId::new(hdr_term_ops[0]);
+    let then_bb = BlockId::new(hdr_term_ops[1]);
+    let else_bb = BlockId::new(hdr_term_ops[2]);
+    if then_bb == else_bb {
+        return false;
+    }
+    let (body_bb, exit_bb) = match (loop_set.contains(&then_bb), loop_set.contains(&else_bb)) {
+        (true, false) => (then_bb, else_bb),
+        (false, true) => (else_bb, then_bb),
+        _ => return false,
+    };
+    if body_bb == header || exit_bb == header || exit_bb == preheader || exit_bb == latch {
+        return false;
+    }
+
+    // 4. `body_bb` must have `header` as its sole predecessor and no existing `Phi`s.
+    if cfg.preds(body_bb) != [header] {
+        return false;
+    }
+    for iid in func.block_insts(body_bb) {
+        let op = func.insts[iid.index()].op;
+        if op == Opcode::Phi || op.is_eh_pad() {
+            return false;
+        }
+    }
+
+    // 5. `exit_bb` must not be an EH pad and must not already have `preheader` or `latch`
+    //    as predecessors (to avoid duplicate `Phi` incoming predecessor entries).
+    let exit_preds = cfg.preds(exit_bb);
+    if exit_preds.contains(&preheader) || exit_preds.contains(&latch) {
+        return false;
+    }
+    for iid in func.block_insts(exit_bb) {
+        if func.insts[iid.index()].op.is_eh_pad() {
+            return false;
+        }
+    }
+    let dedicated_exit = exit_preds.len() == 1 && exit_preds[0] == header;
+
+    // 6. Inspect header instructions: separate `Phi`s from non-phi instructions.
+    let mut hdr_phis: Vec<(InstId, ValueId, ValueId, ValueId)> = Vec::new();
+    let mut hdr_non_phis: Vec<InstId> = Vec::new();
+    let mut hdr_phi_set: FxHashSet<ValueId> = FxHashSet::default();
+    let mut hdr_non_phi_vals: FxHashSet<ValueId> = FxHashSet::default();
+
+    for iid in func.block_insts(header) {
+        if iid == hdr_last {
+            break;
+        }
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() != 4 {
+                return false;
+            }
+            let (b0, v0) = (BlockId::new(ops[0]), ValueId::new(ops[1]));
+            let (b1, v1) = (BlockId::new(ops[2]), ValueId::new(ops[3]));
+            let (vp, vl) = if b0 == preheader && b1 == latch {
+                (v0, v1)
+            } else if b0 == latch && b1 == preheader {
+                (v1, v0)
+            } else {
+                return false;
+            };
+            hdr_phis.push((iid, inst.result, vp, vl));
+            hdr_phi_set.insert(inst.result);
+        } else {
+            if !is_duplicable_header_op(inst.op) {
+                return false;
+            }
+            // Reject volatile/atomic loads or non-empty aux on loads/ops that aren't trivial.
+            if inst.op == Opcode::Load && inst.flags.contains(InstFlags::VOLATILE) {
+                return false;
+            }
+            hdr_non_phis.push(iid);
+            if inst.result.is_valid() {
+                hdr_non_phi_vals.insert(inst.result);
+            }
+        }
+    }
+    if hdr_non_phis.len() > MAX_HEADER_INSTS {
+        return false;
+    }
+
+    // 7. Verify value-use constraints:
+    //    - Every non-phi value defined in `header` may ONLY be used by non-phi instructions
+    //      inside `header` (including `hdr_last`), never by any `Phi` or outside `header`.
+    //    - Track which `header` phis need a merge `Phi` in `exit_bb`, verifying `exit_bb`
+    //      dominates every outside non-Phi use and every non-loop incoming edge of outside `Phi`s.
+    let mut phis_used_outside: FxHashSet<ValueId> = FxHashSet::default();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let in_loop = loop_set.contains(&bb);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = func.inst_raw_operands(&inst);
+                for pair in ops.chunks_exact(2) {
+                    let pred_bb = BlockId::new(pair[0]);
+                    let v = ValueId::new(pair[1]);
+                    if hdr_non_phi_vals.contains(&v) {
+                        return false;
+                    }
+                    if !in_loop && hdr_phi_set.contains(&v) {
+                        if bb == exit_bb && pred_bb == header {
+                            // Handled by Step 2 (splitting `[header, v]` into `[preheader, vp]` and `[latch, vl]`).
+                        } else if loop_set.contains(&pred_bb) {
+                            // Early-exit edge from inside the loop: `body_bb` dominates `pred_bb`,
+                            // so `v` remains valid as `hdr_phi` and must NOT be rewritten to `exit_val`.
+                        } else {
+                            // Incoming from outside the loop (e.g. `pred_bb == exit_bb` in a downstream
+                            // block `Z`): requires `dedicated_exit` and `exit_bb` dominating `pred_bb`.
+                            if !dedicated_exit || !dom.dominates(exit_bb, pred_bb) {
+                                return false;
+                            }
+                            phis_used_outside.insert(v);
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut invalid = false;
+            for_each_inst_value_use(func, &inst, |v| {
+                if hdr_non_phi_vals.contains(&v) && bb != header {
+                    invalid = true;
+                }
+                if !in_loop && hdr_phi_set.contains(&v) {
+                    if !dedicated_exit || !dom.dominates(exit_bb, bb) {
+                        invalid = true;
+                    } else {
+                        phis_used_outside.insert(v);
+                    }
+                }
+            });
+            if invalid {
+                return false;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // All soundness checks passed! Perform rotation.
+    // -----------------------------------------------------------------------
+    let mut map_p: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut map_l: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for &(_, phi_val, vp, vl) in &hdr_phis {
+        map_p.insert(phi_val, vp);
+        map_l.insert(phi_val, vl);
+    }
+
+    let hdr_bw = func.branch_weight(header);
+
+    // Helper: clone `hdr_non_phis` before `insert_before` with value substitution `vmap`,
+    // then rewrite `insert_before` into `Branch(mapped_cond, then_bb, else_bb)`.
+    let clone_header_into = |func: &mut Function,
+                             target_bb: BlockId,
+                             term_id: InstId,
+                             vmap: &mut FxHashMap<ValueId, ValueId>| {
+        for &src_iid in &hdr_non_phis {
+            let src_inst = func.insts[src_iid.index()];
+            let new_res = if src_inst.result.is_valid() {
+                let ty = func.value_type(src_inst.result).unwrap();
+                let next_id = func.insts.len() as u32;
+                let nv = func.alloc_value(next_id, ty, ValueFlags::NONE);
+                nv
+            } else {
+                ValueId::INVALID
+            };
+            // Preserve `ops_start` verbatim on `ConstInt`/`ConstFloat`/`ConstVec` (which store
+            // their `aux_consts` index in `ops_start` with `ops_len == 0`) and never remap
+            // non-value operands (`AddrOfSlot` / `AddrOfGlobal`). For all other duplicable ops,
+            // every operand is a `ValueId` and is substituted simultaneously in one pass so
+            // cyclic/swapped header phis (e.g. `p1 -> p2, p2 -> p1`) never clobber each other.
+            let (ops_start, ops_len) = if matches!(
+                src_inst.op,
+                Opcode::ConstInt
+                    | Opcode::ConstFloat
+                    | Opcode::ConstZero
+                    | Opcode::ConstUndef
+                    | Opcode::ConstPoison
+                    | Opcode::ConstVec
+                    | Opcode::AddrOfSlot
+                    | Opcode::AddrOfGlobal
+            ) {
+                if src_inst.ops_len == 0 {
+                    (src_inst.ops_start, 0)
+                } else {
+                    let orig_ops: Vec<u32> = func.inst_raw_operands(&src_inst).to_vec();
+                    func.push_operands(&orig_ops)
+                }
+            } else if src_inst.op == Opcode::Load {
+                // `Load` operands are `[ptr: ValueId, align: u32]` — only remap `ops[0]`.
+                let mut new_ops: Vec<u32> = func.inst_raw_operands(&src_inst).to_vec();
+                if let Some(ptr_raw) = new_ops.first_mut() {
+                    let v = ValueId::new(*ptr_raw);
+                    if let Some(&mapped) = vmap.get(&v) {
+                        *ptr_raw = mapped.raw();
+                    }
+                }
+                func.push_operands(&new_ops)
+            } else {
+                let mut new_ops: Vec<u32> = func.inst_raw_operands(&src_inst).to_vec();
+                for op_raw in &mut new_ops {
+                    let v = ValueId::new(*op_raw);
+                    if let Some(&mapped) = vmap.get(&v) {
+                        *op_raw = mapped.raw();
+                    }
+                }
+                func.push_operands(&new_ops)
+            };
+            func.insert_inst_before(
+                term_id,
+                Inst {
+                    op: src_inst.op,
+                    flags: src_inst.flags,
+                    result: new_res,
+                    ops_start,
+                    ops_len,
+                    aux: src_inst.aux,
+                },
+            );
+            if src_inst.result.is_valid() {
+                vmap.insert(src_inst.result, new_res);
+            }
+        }
+        let mapped_cond = vmap.get(&cond_val).copied().unwrap_or(cond_val);
+        let (ops_start, ops_len) =
+            func.push_operands(&[mapped_cond.raw(), then_bb.raw(), else_bb.raw()]);
+        func.insts[term_id.index()] = Inst {
+            op: Opcode::Branch,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        };
+        if let Some((tw, fw)) = hdr_bw {
+            func.set_branch_weight(target_bb, tw, fw);
+        }
+    };
+
+    // 1. Emit guard branch into `preheader` and bottom-tested branch into `latch`.
+    clone_header_into(func, preheader, pre_last, &mut map_p);
+    clone_header_into(func, latch, latch_last, &mut map_l);
+
+    // 2. Update existing `Phi`s in `exit_bb`: replace `(header, val)` with
+    //    `(preheader, subst_p(val))` and `(latch, subst_l(val))`.
+    let exit_phis: Vec<InstId> = func
+        .block_insts(exit_bb)
+        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+        .collect();
+    for phi_iid in exit_phis {
+        let inst = func.insts[phi_iid.index()];
+        let orig_ops: Vec<u32> = func.inst_raw_operands(&inst).to_vec();
+        let mut new_ops = Vec::with_capacity(orig_ops.len() + 2);
+        for pair in orig_ops.chunks_exact(2) {
+            let pred = BlockId::new(pair[0]);
+            let val = ValueId::new(pair[1]);
+            if pred == header {
+                let vp = map_p.get(&val).copied().unwrap_or(val);
+                let vl = map_l.get(&val).copied().unwrap_or(val);
+                new_ops.push(preheader.raw());
+                new_ops.push(vp.raw());
+                new_ops.push(latch.raw());
+                new_ops.push(vl.raw());
+            } else {
+                new_ops.push(pair[0]);
+                new_ops.push(pair[1]);
+            }
+        }
+        let (ops_start, ops_len) = func.push_operands(&new_ops);
+        func.insts[phi_iid.index()].ops_start = ops_start;
+        func.insts[phi_iid.index()].ops_len = ops_len;
+    }
+
+    // 3. For any `header` phi used by non-Phi instructions outside the loop,
+    //    insert a merge `Phi` in the dedicated `exit_bb` and rewrite outside uses.
+    if !phis_used_outside.is_empty() {
+        let mut exit_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let exit_first = func.blocks[exit_bb.index()].first_inst;
+        for &(_, phi_val, vp, vl) in &hdr_phis {
+            if !phis_used_outside.contains(&phi_val) {
+                continue;
+            }
+            let ty = func.value_type(phi_val).unwrap();
+            let next_id = func.insts.len() as u32;
+            let exit_val = func.alloc_value(next_id, ty, ValueFlags::NONE);
+            let (ops_start, ops_len) =
+                func.push_operands(&[preheader.raw(), vp.raw(), latch.raw(), vl.raw()]);
+            func.insert_inst_before(
+                exit_first,
+                Inst {
+                    op: Opcode::Phi,
+                    flags: InstFlags::NONE,
+                    result: exit_val,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            exit_remap.insert(phi_val, exit_val);
+        }
+        // Rewrite uses of `phi_val` in all blocks outside the loop:
+        // - For non-Phi instructions: use `replace_use_in_inst` so BlockId/SlotId/pool indices
+        //   are never touched.
+        // - For `Phi` instructions outside `exit_bb`: rewrite ONLY incoming slots whose
+        //   predecessor is NOT in `loop_set` (keeping early-exit `[in_loop_pred, hdr_phi]` intact).
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            if loop_set.contains(&bb) {
+                continue;
+            }
+            let insts: Vec<InstId> = func.block_insts(bb).collect();
+            for iid in insts {
+                let inst = func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    if bb == exit_bb {
+                        continue;
+                    }
+                    let orig_ops = func.inst_raw_operands(&inst);
+                    let mut new_ops = orig_ops.to_vec();
+                    let mut touched = false;
+                    for pair in new_ops.chunks_exact_mut(2) {
+                        let pred_bb = BlockId::new(pair[0]);
+                        if !loop_set.contains(&pred_bb)
+                            && let Some(&rep) = exit_remap.get(&ValueId::new(pair[1]))
+                        {
+                            pair[1] = rep.raw();
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        let (ops_start, ops_len) = func.push_operands(&new_ops);
+                        func.insts[iid.index()].ops_start = ops_start;
+                        func.insts[iid.index()].ops_len = ops_len;
+                    }
+                    continue;
+                }
+                let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(&rep) = exit_remap.get(&v) {
+                        pairs.push((v, rep));
+                    }
+                });
+                for (old_v, new_v) in pairs {
+                    replace_use_in_inst(func, iid, old_v, new_v);
+                }
+            }
+        }
+    }
+
+    // 4. Move `header`'s `Phi` nodes to the front of `body_bb` (preserving `ValueId`s!).
+    for &(phi_iid, _, _, _) in hdr_phis.iter().rev() {
+        func.unlink_inst(phi_iid);
+        let first_body = func.blocks[body_bb.index()].first_inst;
+        func.inst_links[phi_iid.index()] = wz_ir::InstLink {
+            prev: InstId::INVALID,
+            next: first_body,
+            block: body_bb,
+        };
+        if first_body.is_valid() {
+            func.inst_links[first_body.index()].prev = phi_iid;
+        } else {
+            func.blocks[body_bb.index()].last_inst = phi_iid;
+        }
+        func.blocks[body_bb.index()].first_inst = phi_iid;
+    }
+
+    // 5. Clear `header`'s remaining non-phi instructions and replace terminator with `Unreachable`.
+    for &iid in hdr_non_phis.iter().rev() {
+        unlink_inst_clean(func, iid);
+    }
+    func.insts[hdr_last.index()] = Inst {
+        op: Opcode::Unreachable,
+        flags: InstFlags::NONE,
+        result: ValueId::INVALID,
+        ops_start: 0,
+        ops_len: 0,
+        aux: 0,
+    };
+    func.branch_weights.retain(|&(b, _, _)| b != header);
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wz_ir::{ICmpPred, ModuleBuilder, TypeId, verify_module};
+    use wz_target::{CallingConv, TargetSpec};
+
+    #[test]
+    fn rotates_simple_top_tested_loop_into_bottom_tested_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("sum", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let (entry, hdr, body, exit);
+        {
+            let mut fb = mb.build_function(fid);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            exit = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[]);
+            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[]);
+            let cmp = fb.icmp(ICmpPred::Slt, i_phi, n);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            let acc_next = fb.add(acc_phi, i_phi);
+            let one = fb.const_int(TypeId::I64, 1);
+            let i_next = fb.add(i_phi, one);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_phi]);
+
+            fb.add_phi_incoming(i_phi_id, entry, zero);
+            fb.add_phi_incoming(i_phi_id, body, i_next);
+            fb.add_phi_incoming(acc_phi_id, entry, zero);
+            fb.add_phi_incoming(acc_phi_id, body, acc_next);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let func = module.defined_func_mut(fid).unwrap();
+        let preserved = LoopRotatePass
+            .run(func, None, &cfg_opt, &mut analyses)
+            .expect("loop rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR must verify");
+
+        let func = module.defined_func(fid).unwrap();
+        assert_eq!(
+            func.insts[func.blocks[entry.index()].last_inst.index()].op,
+            Opcode::Branch
+        );
+        assert_eq!(
+            func.insts[func.blocks[body.index()].last_inst.index()].op,
+            Opcode::Branch
+        );
+        assert_eq!(
+            func.insts[func.blocks[hdr.index()].last_inst.index()].op,
+            Opcode::Unreachable
+        );
+    }
+
+    fn eval_i64(module: &Module, fid: wz_ir::FuncId, args: &[i64]) -> i64 {
+        use wz_ir::interp::{InterpConfig, InterpStatus, InterpValue, Interpreter};
+        let ivs: Vec<InterpValue> = args.iter().map(|&a| InterpValue::i64(a)).collect();
+        let mut interp = Interpreter::new(module, InterpConfig::default());
+        match interp.run(fid, &ivs).expect("interp").status {
+            InterpStatus::Returned(vals) => vals[0].as_i64().expect("i64 return"),
+            other => panic!("unexpected interp status: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preserves_nonzero_aux_consts_index_in_cloned_header() {
+        // `0` at aux_consts[0], `10` at aux_consts[1] inside header: `while i < 10 { acc += i; i += 1; }`
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("sum10", vec![], vec![TypeId::I64], CallingConv::C);
+        let (entry, hdr, body, exit);
+        {
+            let mut fb = mb.build_function(fid);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[]);
+            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[]);
+            let ten = fb.const_int(TypeId::I64, 10);
+            let cmp = fb.icmp(ICmpPred::Slt, i_phi, ten);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            let acc_next = fb.add(acc_phi, i_phi);
+            let one = fb.const_int(TypeId::I64, 1);
+            let i_next = fb.add(i_phi, one);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_phi]);
+
+            fb.add_phi_incoming(i_phi_id, entry, zero);
+            fb.add_phi_incoming(i_phi_id, body, i_next);
+            fb.add_phi_incoming(acc_phi_id, entry, zero);
+            fb.add_phi_incoming(acc_phi_id, body, acc_next);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+        let before = eval_i64(&module, fid, &[]);
+        assert_eq!(before, 45);
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR must verify");
+
+        let after = eval_i64(&module, fid, &[]);
+        assert_eq!(
+            after, before,
+            "cloned ConstInt in rotated header must preserve exact aux_consts index (10 -> sum 45)"
+        );
+    }
+
+    #[test]
+    fn simultaneous_substitution_for_swapped_header_phis() {
+        // Swapped phis: `p1 = phi [entry: a, body: p2]`, `p2 = phi [entry: b, body: p1]`
+        // Header tests `icmp slt p1, p2`: for (a=1, b=5):
+        //   iter 0: 1 < 5 -> true -> body -> swap to (5, 1)
+        //   iter 1: 5 < 1 -> false -> exit returning p1 (= 5)!
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "swap_phis",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            let (a, b) = (fb.param(0), fb.param(1));
+
+            fb.switch_to_block(entry);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p1_id, p1) = fb.phi(TypeId::I64, &[]);
+            let (p2_id, p2) = fb.phi(TypeId::I64, &[]);
+            let cmp = fb.icmp(ICmpPred::Slt, p1, p2);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[p1]);
+
+            fb.add_phi_incoming(p1_id, entry, a);
+            fb.add_phi_incoming(p1_id, body, p2);
+            fb.add_phi_incoming(p2_id, entry, b);
+            fb.add_phi_incoming(p2_id, body, p1);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+        let before = eval_i64(&module, fid, &[1, 5]);
+        assert_eq!(before, 5);
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR must verify");
+
+        // Verify latch `ICmp` has distinct operands `(p2, p1)` (simultaneous substitution).
+        let f = module.defined_func(fid).unwrap();
+        let body_bb = BlockId::new(2);
+        let latch_icmp = f
+            .block_insts(body_bb)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::ICmp)
+            .expect("latch must have cloned ICmp");
+        let ops = f.inst_raw_operands(&f.insts[latch_icmp.index()]);
+        assert_ne!(
+            ops[0], ops[1],
+            "swapped header phis must substitute simultaneously (`icmp slt p2, p1`, not `p1, p1`)"
+        );
+
+        let after = eval_i64(&module, fid, &[1, 5]);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn handles_downstream_outside_phi_and_early_exit_phi_dominance() {
+        // Case A + B combined:
+        //   entry -> hdr (i_phi < n ? body : exit)
+        //   body -> (i_phi == 3 ? merge : latch)
+        //   latch -> hdr
+        //   exit -> merge (passes i_phi via [exit, i_phi] into merge!)
+        //   merge: r = phi [exit: i_phi, body: i_phi]; ret r
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "early_and_downstream_phi",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+            let merge = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let three = fb.const_int(TypeId::I64, 3);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[]);
+            let cmp = fb.icmp(ICmpPred::Slt, i_phi, n);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            let is_three = fb.icmp(ICmpPred::Eq, i_phi, three);
+            fb.branch(is_three, merge, latch);
+
+            fb.switch_to_block(latch);
+            let i_next = fb.add(i_phi, one);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, merged) = fb.phi(TypeId::I64, &[(exit, i_phi), (body, i_phi)]);
+            fb.ret(&[merged]);
+
+            fb.add_phi_incoming(i_phi_id, entry, zero);
+            fb.add_phi_incoming(i_phi_id, latch, i_next);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+
+        let expected: Vec<i64> = [0, 2, 3, 5]
+            .into_iter()
+            .map(|arg| eval_i64(&module, fid, &[arg]))
+            .collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR with early+downstream phis must verify");
+
+        for (idx, arg) in [0, 2, 3, 5].into_iter().enumerate() {
+            let got = eval_i64(&module, fid, &[arg]);
+            assert_eq!(got, expected[idx], "mismatch for n={arg}");
+        }
+    }
+
+    #[test]
+    fn preserves_header_load_alignment_when_align_matches_phi_value_id() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "hdr_load_align_collision",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let (entry, hdr, body, exit);
+        let p_phi_raw;
+        {
+            let mut fb = mb.build_function(fid);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            exit = fb.create_block();
+            let (ptr, limit) = (fb.param(0), fb.param(1));
+
+            fb.switch_to_block(entry);
+            // Allocate enough values before `hdr` so `p_phi` gets raw `ValueId(8)` == `align = 8`!
+            let _d0 = fb.const_int(TypeId::I64, 0);
+            let _d1 = fb.const_int(TypeId::I64, 1);
+            let _d2 = fb.const_int(TypeId::I64, 2);
+            let _d3 = fb.const_int(TypeId::I64, 3);
+            let _d4 = fb.const_int(TypeId::I64, 4);
+            let _d5 = fb.const_int(TypeId::I64, 5);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p_phi_id, p_phi) = fb.phi(TypeId::PTR, &[]);
+            p_phi_raw = p_phi.raw();
+            assert_eq!(p_phi_raw, 8, "header phi must have raw ValueId(8) matching align=8");
+            let loaded = fb.load(p_phi, TypeId::I64, 8);
+            let cmp = fb.icmp(ICmpPred::Slt, loaded, limit);
+            fb.branch(cmp, body, exit);
+
+            fb.switch_to_block(body);
+            let step = fb.const_int(TypeId::I64, 8);
+            let p_next = fb.ptr_offset(p_phi, step);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[limit]);
+
+            fb.add_phi_incoming(p_phi_id, entry, ptr);
+            fb.add_phi_incoming(p_phi_id, body, p_next);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).expect("input valid");
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .expect("rotate");
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("rotated IR with header Load align==phi ValueId must verify");
+
+        let f = module.defined_func(fid).unwrap();
+        for bb in [entry, body] {
+            let load_iid = f
+                .block_insts(bb)
+                .find(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .expect("cloned Load must exist in guard and latch");
+            let ops = f.inst_raw_operands(&f.insts[load_iid.index()]);
+            assert_eq!(ops[1], 8, "cloned Load alignment must remain 8 (not remapped as ValueId)");
+        }
+    }
+}

@@ -1,0 +1,1564 @@
+//! Dead Store Elimination (DSE) and Aggressive Dead Code Elimination (ADCE)
+//! (`06-wz-opt.md` §3.7).
+//!
+//! - **DSE**:
+//!   1. Eliminates non-volatile `Store`s to `NoEscape` `StackSlot`s that have zero reachable
+//!      reads (`Load`, `Memcpy`, `Memmove`, atomics, etc.) anywhere in the function.
+//!   2. Local backward scan within each basic block eliminating any non-volatile, non-atomic
+//!      `Store(p1, v)` overwritten by a later `Store(p2, _)` with
+//!      `alias(p1, sz, p2, sz) == MustAlias` (and `sz2 >= sz`) with no intervening `MayAlias`
+//!      read, call, trap, volatile, atomic, or barrier.
+//! - **ADCE**:
+//!   Iteratively marks root side-effecting instructions (`classify_inst_effect != Pure`,
+//!   terminators, EH pads, calls, stores, `LifetimeStart`/`LifetimeEnd`) and transitively
+//!   marks their operand-defining instructions live, unlinking all unmarked pure instructions
+//!   cleanly with [`unlink_inst_clean`].
+
+use std::collections::VecDeque;
+
+use rustc_hash::FxHashMap;
+use wz_ir::{
+    BlockId, FuncId, Function, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags,
+    ValueId,
+};
+
+use crate::analysis::alias::{
+    BaseObj, EscapeAndOrigins, PtrDecomp, alias_decomposed, compute_escape_map_and_origins,
+    decompose_ptr,
+};
+use crate::analysis::{
+    AliasResult, EffectKind, EscapeKind, FnEffectSummary, alias_with_module, classify_inst_effect,
+};
+use crate::passes::util::{const_int_of, for_each_inst_value_use};
+use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
+
+/// Maximum number of active killing stores tracked during intra-block backward DSE.
+const MAX_KILLING_STORES: usize = 64;
+
+/// Combined Dead Store Elimination and Aggressive Dead Code Elimination pass (`06-wz-opt.md` §3.7).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct DseAdcePass;
+
+impl FunctionPass for DseAdcePass {
+    fn name(&self) -> &'static str {
+        "dse-adce"
+    }
+
+    fn run(
+        &self,
+        func: &mut Function,
+        module: Option<&Module>,
+        cfg: &OptPipelineConfig,
+        analyses: &mut FunctionAnalysisCache,
+    ) -> Result<PreservedAnalyses, String> {
+        if func.blocks.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let effects = analyses.module_effects();
+
+        let (dse_changed, live_insts) = run_dse(func, module, effects, ptr_bytes);
+        let mut changed = dse_changed;
+        if run_adce(func, effects, &live_insts, dse_changed) {
+            changed = true;
+        }
+
+        if changed {
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::EFFECTS))
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dead Store Elimination (DSE)
+// ---------------------------------------------------------------------------
+
+/// Unlinks all instructions in `dead` and scrubs `func.value_ranges` ONCE at the end
+/// (avoiding `O(N^2)` per-instruction `value_ranges.retain` inside loops).
+fn unlink_insts_batch(func: &mut Function, dead: &[InstId]) {
+    if dead.is_empty() {
+        return;
+    }
+    let has_ranges = !func.value_ranges.is_empty();
+    let mut removed_any_val = false;
+    for &iid in dead {
+        if func.insts[iid.index()].result.is_valid() {
+            removed_any_val = true;
+        }
+        func.unlink_inst(iid);
+    }
+    if has_ranges && removed_any_val {
+        let values = &func.values;
+        let inst_links = &func.inst_links;
+        func.value_ranges.retain(|&(v, _)| {
+            if v.is_invalid() {
+                return false;
+            }
+            let Some(meta) = values.get(v.index()) else {
+                return false;
+            };
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return true;
+            }
+            let def = meta.def as usize;
+            def < inst_links.len() && inst_links[def].block.is_valid()
+        });
+    }
+}
+
+fn run_dse(
+    func: &mut Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    ptr_bytes: u32,
+) -> (bool, Vec<InstId>) {
+    let origins = compute_escape_map_and_origins(func, effects);
+    let has_noescape = origins.escapes.contains(&EscapeKind::NoEscape);
+    let mut changed = false;
+
+    if has_noescape {
+        // `forward_noescape_slot_memsets` only rewrites `Memcpy`/`Memmove` into `Memset`
+        // and never alters pointer derivations or creates new candidate slot writes.
+        if origins.saw_memset
+            && origins.saw_copy
+            && forward_noescape_slot_memsets(func, &origins)
+        {
+            changed = true;
+        }
+        if origins.has_noescape_candidate_write
+            && eliminate_unread_noescape_slot_stores(func, &origins)
+        {
+            changed = true;
+        }
+    }
+
+    if eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes) {
+        changed = true;
+    }
+
+    (changed, origins.live_insts)
+}
+
+/// Forwards full-slot non-volatile `Memset(slot, byte, sz)` through `Memcpy`/`Memmove`
+/// from `NoEscape` stack slots: `Memset(s, b, sz); Memcpy(dst, s, sz)` -> `Memset(dst, b, sz)`.
+/// Chained copies (`s0 -> s1 -> dst`) collapse in a single forward pass so subsequent DSE
+/// deletes all redundant large temporary stack initializations.
+fn forward_noescape_slot_memsets(func: &mut Function, origins: &EscapeAndOrigins) -> bool {
+    let num_slots = func.slots.len();
+    if num_slots == 0 {
+        return false;
+    }
+
+    let escapes = &origins.escapes;
+    let val_slots = &origins.val_slots;
+    let exact_slot = &origins.exact_slot;
+
+    let invalidate_val = |slot_fill: &mut [Option<(ValueId, u64)>], v: ValueId| {
+        if v.is_valid() {
+            val_slots.for_each_slot(v.index(), |s| {
+                slot_fill[s.index()] = None;
+            });
+        }
+    };
+
+    // Reuse one `slot_fill` table across blocks, resetting only dirty entries.
+    let mut slot_fill: Vec<Option<(ValueId, u64)>> = vec![None; num_slots];
+    let mut dirty_slots: Vec<usize> = Vec::new();
+    let mut changed = false;
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        // Fast pre-check: forwarding requires at least one `Memset` and one `Memcpy`/`Memmove`
+        // in the same block.
+        let mut has_memset = false;
+        let mut has_copy = false;
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            match func.insts[cur.index()].op {
+                Opcode::Memset => has_memset = true,
+                Opcode::Memcpy | Opcode::Memmove => has_copy = true,
+                _ => {}
+            }
+            if has_memset && has_copy {
+                break;
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        if !(has_memset && has_copy) {
+            continue;
+        }
+
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            let iid = cur;
+            cur = func.inst_links[iid.index()].next;
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::AddrOfSlot
+                | Opcode::PtrOffset
+                | Opcode::Bitcast
+                | Opcode::Select
+                | Opcode::Phi
+                | Opcode::ICmp
+                | Opcode::Load => {}
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    if let Some(&raw) = ops.first() {
+                        let s = SlotId::new(raw);
+                        if s.index() < num_slots {
+                            slot_fill[s.index()] = None;
+                        }
+                    }
+                }
+                Opcode::Store => {
+                    if let Some(&dst) = ops.first() {
+                        invalidate_val(&mut slot_fill, ValueId::new(dst));
+                    }
+                }
+                Opcode::Memset => {
+                    if ops.len() >= 4 {
+                        let dst = ValueId::new(ops[0]);
+                        let byte_v = ValueId::new(ops[1]);
+                        let len_v = ValueId::new(ops[2]);
+                        invalidate_val(&mut slot_fill, dst);
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && dst.is_valid()
+                            && let Some(s) = exact_slot.get(dst.index()).copied().flatten()
+                            && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
+                            && let Some((len_c, _)) = const_int_of(func, len_v)
+                            && let slot_sz = u64::from(func.slots[s.index()].size)
+                            && slot_sz > 0
+                            && len_c == u128::from(slot_sz)
+                        {
+                            if slot_fill[s.index()].is_none() {
+                                dirty_slots.push(s.index());
+                            }
+                            slot_fill[s.index()] = Some((byte_v, slot_sz));
+                        }
+                    }
+                }
+                Opcode::Memcpy | Opcode::Memmove => {
+                    if ops.len() >= 4 {
+                        let dst = ValueId::new(ops[0]);
+                        let src = ValueId::new(ops[1]);
+                        let len_v = ValueId::new(ops[2]);
+                        let mut forwarded: Option<(ValueId, u64)> = None;
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && src.is_valid()
+                            && dst.is_valid()
+                            && let Some(src_s) = exact_slot.get(src.index()).copied().flatten()
+                            && escapes.get(src_s.index()).copied() == Some(EscapeKind::NoEscape)
+                            && let Some((fill_byte, fill_sz)) = slot_fill[src_s.index()]
+                            && !val_slots.contains(dst.index(), src_s)
+                            && const_int_of(func, len_v)
+                                .is_some_and(|(len_c, _)| len_c == u128::from(fill_sz))
+                        {
+                            let op_idx = inst.ops_start as usize + 1;
+                            func.insts[iid.index()].op = Opcode::Memset;
+                            func.operand_pool[op_idx] = fill_byte.raw();
+                            changed = true;
+                            forwarded = Some((fill_byte, fill_sz));
+                        }
+                        invalidate_val(&mut slot_fill, dst);
+                        if let Some((fill_byte, fill_sz)) = forwarded
+                            && let Some(dst_s) = exact_slot.get(dst.index()).copied().flatten()
+                            && escapes.get(dst_s.index()).copied() == Some(EscapeKind::NoEscape)
+                            && u64::from(func.slots[dst_s.index()].size) == fill_sz
+                        {
+                            if slot_fill[dst_s.index()].is_none() {
+                                dirty_slots.push(dst_s.index());
+                            }
+                            slot_fill[dst_s.index()] = Some((fill_byte, fill_sz));
+                        }
+                    }
+                }
+                _ => {
+                    for_each_inst_value_use(func, &inst, |v| {
+                        invalidate_val(&mut slot_fill, v);
+                    });
+                }
+            }
+        }
+
+        for idx in dirty_slots.drain(..) {
+            slot_fill[idx] = None;
+        }
+        let _ = bb;
+    }
+    changed
+}
+
+struct CandidateWrite {
+    iid: InstId,
+    dst_val: ValueId,
+    /// Value operand whose referenced slots have a read count contributed by this write
+    /// (`ops[1]` for `Store`/`Memcpy`/`Memmove` when non-empty; `None` for `Memset`).
+    read_val: Option<ValueId>,
+    /// Number of destination slots in `val_slots[dst_val]` that currently have `read_count > 0`.
+    remaining_read_dst_slots: u32,
+    dead: bool,
+}
+
+/// Eliminates non-volatile `Store`s, `Memset`s, and slot-to-slot `Memcpy`/`Memmove`s
+/// targeting `NoEscape` stack slots that are never read anywhere in `func`, cascading
+/// dead chains in a single `O(I + S)` reference-counted worklist pass using precomputed
+/// [`EscapeAndOrigins`].
+fn eliminate_unread_noescape_slot_stores(
+    func: &mut Function,
+    origins: &EscapeAndOrigins,
+) -> bool {
+    let num_slots = func.slots.len();
+    if num_slots == 0 {
+        return false;
+    }
+
+    let num_vals = func.values.len();
+    let escapes = &origins.escapes;
+    let live_insts = &origins.live_insts;
+    let val_slots = &origins.val_slots;
+    let may_be_non_slot = &origins.may_be_non_slot;
+
+    // Reference count of live reads per slot; `u32::MAX` pins escaping slots as permanently read.
+    let mut slot_read_count = vec![0u32; num_slots];
+    for (s, cnt) in slot_read_count.iter_mut().enumerate() {
+        if escapes.get(s).copied().unwrap_or(EscapeKind::GlobalEscape) != EscapeKind::NoEscape {
+            *cnt = u32::MAX;
+        }
+    }
+
+    let add_read = |counts: &mut [u32], v: ValueId| {
+        if v.is_valid() {
+            val_slots.for_each_slot(v.index(), |s| {
+                let c = &mut counts[s.index()];
+                *c = c.saturating_add(1);
+            });
+        }
+    };
+
+    let mut candidates: Vec<CandidateWrite> = Vec::new();
+    let mut slot_writers: Vec<Vec<u32>> = vec![Vec::new(); num_slots];
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            // Pure pointer propagation, address comparison, and lifetimes do not read slot bytes.
+            Opcode::AddrOfSlot
+            | Opcode::PtrOffset
+            | Opcode::Select
+            | Opcode::Phi
+            | Opcode::ICmp
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd => {}
+            Opcode::Bitcast => {
+                if func.value_type(inst.result) != Some(TypeId::PTR)
+                    && let Some(&src) = ops.first()
+                {
+                    add_read(&mut slot_read_count, ValueId::new(src));
+                }
+            }
+            // Non-volatile Store writes only; volatile Store is observable.
+            Opcode::Store => {
+                if inst.flags.contains(InstFlags::VOLATILE) {
+                    if let Some(&ptr) = ops.first() {
+                        add_read(&mut slot_read_count, ValueId::new(ptr));
+                    }
+                    if let Some(&val) = ops.get(1) {
+                        add_read(&mut slot_read_count, ValueId::new(val));
+                    }
+                } else {
+                    let read_val = ops.get(1).map(|&raw| ValueId::new(raw)).filter(|&v| {
+                        v.is_valid() && v.index() < num_vals && !val_slots.is_empty(v.index())
+                    });
+                    if let Some(rv) = read_val {
+                        add_read(&mut slot_read_count, rv);
+                    }
+                    if let Some(&ptr_raw) = ops.first() {
+                        let ptr = ValueId::new(ptr_raw);
+                        if ptr.is_valid()
+                            && ptr.index() < num_vals
+                            && !may_be_non_slot[ptr.index()]
+                            && !val_slots.is_empty(ptr.index())
+                        {
+                            let w_idx = candidates.len() as u32;
+                            val_slots.for_each_slot(ptr.index(), |s| {
+                                slot_writers[s.index()].push(w_idx);
+                            });
+                            candidates.push(CandidateWrite {
+                                iid,
+                                dst_val: ptr,
+                                read_val,
+                                remaining_read_dst_slots: 0,
+                                dead: false,
+                            });
+                        }
+                    }
+                }
+            }
+            // Non-volatile Memset writes only; volatile Memset is observable.
+            Opcode::Memset => {
+                if inst.flags.contains(InstFlags::VOLATILE) {
+                    if let Some(&dst) = ops.first() {
+                        add_read(&mut slot_read_count, ValueId::new(dst));
+                    }
+                } else if let Some(&dst_raw) = ops.first() {
+                    let dst = ValueId::new(dst_raw);
+                    if dst.is_valid()
+                        && dst.index() < num_vals
+                        && !may_be_non_slot[dst.index()]
+                        && !val_slots.is_empty(dst.index())
+                    {
+                        let w_idx = candidates.len() as u32;
+                        val_slots.for_each_slot(dst.index(), |s| {
+                            slot_writers[s.index()].push(w_idx);
+                        });
+                        candidates.push(CandidateWrite {
+                            iid,
+                            dst_val: dst,
+                            read_val: None,
+                            remaining_read_dst_slots: 0,
+                            dead: false,
+                        });
+                    }
+                }
+            }
+            // Memcpy / Memmove read from `src` (`ops[1]`); volatile also observes `dst`.
+            Opcode::Memcpy | Opcode::Memmove => {
+                if let Some(&src) = ops.get(1) {
+                    add_read(&mut slot_read_count, ValueId::new(src));
+                }
+                if inst.flags.contains(InstFlags::VOLATILE) {
+                    if let Some(&dst) = ops.first() {
+                        add_read(&mut slot_read_count, ValueId::new(dst));
+                    }
+                } else if let (Some(&dst_raw), Some(&src_raw)) = (ops.first(), ops.get(1)) {
+                    let dst = ValueId::new(dst_raw);
+                    let src = ValueId::new(src_raw);
+                    if dst.is_valid()
+                        && dst.index() < num_vals
+                        && !may_be_non_slot[dst.index()]
+                        && !val_slots.is_empty(dst.index())
+                        && src.is_valid()
+                        && src.index() < num_vals
+                        && !may_be_non_slot[src.index()]
+                        && !val_slots.is_empty(src.index())
+                    {
+                        let w_idx = candidates.len() as u32;
+                        val_slots.for_each_slot(dst.index(), |s| {
+                            slot_writers[s.index()].push(w_idx);
+                        });
+                        candidates.push(CandidateWrite {
+                            iid,
+                            dst_val: dst,
+                            read_val: Some(src),
+                            remaining_read_dst_slots: 0,
+                            dead: false,
+                        });
+                    }
+                }
+            }
+            // All other instructions (Load, Atomic*, VecMaskedLoad, Calls, InlineAsm, etc.)
+            // conservatively mark any referenced slot as read.
+            _ => {
+                for_each_inst_value_use(func, &inst, |v| {
+                    add_read(&mut slot_read_count, v);
+                });
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return false;
+    }
+
+    // Initialize per-candidate live destination slot counts and seed dead worklist.
+    let mut dead_worklist: Vec<usize> = Vec::new();
+    for (w_idx, cand) in candidates.iter_mut().enumerate() {
+        let mut live_dsts = 0u32;
+        val_slots.for_each_slot(cand.dst_val.index(), |s| {
+            if slot_read_count[s.index()] > 0 {
+                live_dsts += 1;
+            }
+        });
+        cand.remaining_read_dst_slots = live_dsts;
+        if live_dsts == 0 {
+            dead_worklist.push(w_idx);
+        }
+    }
+
+    if dead_worklist.is_empty() {
+        return false;
+    }
+
+    let mut dead_stores: Vec<InstId> = Vec::new();
+    while let Some(w_idx) = dead_worklist.pop() {
+        if candidates[w_idx].dead {
+            continue;
+        }
+        candidates[w_idx].dead = true;
+        dead_stores.push(candidates[w_idx].iid);
+
+        if let Some(rv) = candidates[w_idx].read_val {
+            val_slots.for_each_slot(rv.index(), |s| {
+                let si = s.index();
+                if slot_read_count[si] < u32::MAX && slot_read_count[si] > 0 {
+                    slot_read_count[si] -= 1;
+                    if slot_read_count[si] == 0 {
+                        for &dep_w in &slot_writers[si] {
+                            let di = dep_w as usize;
+                            if !candidates[di].dead {
+                                candidates[di].remaining_read_dst_slots -= 1;
+                                if candidates[di].remaining_read_dst_slots == 0 {
+                                    dead_worklist.push(di);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    unlink_insts_batch(func, &dead_stores);
+    true
+}
+
+#[inline]
+fn ensure_decomp(
+    cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    func: &Function,
+    module: Option<&Module>,
+    ptr: ValueId,
+) -> Option<BaseObj> {
+    if ptr.is_invalid() {
+        return None;
+    }
+    let decomp = cache
+        .entry(ptr)
+        .or_insert_with(|| decompose_ptr(func, module, ptr));
+    Some(decomp.base)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn alias_cached(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    cache: &FxHashMap<ValueId, PtrDecomp>,
+    p1: ValueId,
+    sz1: u64,
+    p2: ValueId,
+    sz2: u64,
+) -> AliasResult {
+    if p1 == p2 {
+        return AliasResult::MustAlias;
+    }
+    if p1.is_valid()
+        && p2.is_valid()
+        && let (Some(d1), Some(d2)) = (cache.get(&p1), cache.get(&p2))
+    {
+        return alias_decomposed(func, escapes, d1, sz1, d2, sz2);
+    }
+    alias_with_module(func, module, escapes, p1, sz1, p2, sz2)
+}
+
+/// Fast soundness-preserving check for `BaseObj` pairs that `alias_decomposed` unconditionally
+/// classifies as `AliasResult::NoAlias` when `b1 != b2`.
+#[inline]
+fn bases_provably_disjoint(b1: BaseObj, b2: BaseObj) -> bool {
+    if b1 == b2 {
+        return false;
+    }
+    matches!(
+        (b1, b2),
+        (
+            BaseObj::Slot(_),
+            BaseObj::Slot(_)
+                | BaseObj::GlobalData(_)
+                | BaseObj::GlobalFunc(_)
+                | BaseObj::Param(_)
+                | BaseObj::HeapAlloc(_)
+        ) | (
+            BaseObj::GlobalData(_)
+                | BaseObj::GlobalFunc(_)
+                | BaseObj::Param(_)
+                | BaseObj::HeapAlloc(_),
+            BaseObj::Slot(_)
+        ) | (
+            BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_),
+            BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::HeapAlloc(_)
+        ) | (
+            BaseObj::HeapAlloc(_),
+            BaseObj::GlobalData(_)
+                | BaseObj::GlobalFunc(_)
+                | BaseObj::Param(_)
+                | BaseObj::HeapAlloc(_)
+        ) | (BaseObj::Param(_), BaseObj::HeapAlloc(_))
+    )
+}
+
+/// Local intra-block backward scan eliminating overwritten non-volatile stores,
+/// using memoized [`PtrDecomp`] per SSA value and `BaseObj`-bucketed `VecDeque`s.
+fn eliminate_local_overwritten_stores(
+    func: &mut Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    escapes: &[EscapeKind],
+    ptr_bytes: u32,
+) -> bool {
+    let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
+    let mut all_dead: Vec<InstId> = Vec::new();
+    let mut killing_stores: FxHashMap<BaseObj, VecDeque<(ValueId, u64)>> = FxHashMap::default();
+    let mut insts: Vec<InstId> = Vec::new();
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        // Fast pre-check: local overwritten store elimination requires at least 2 memory writes
+        // in the block; skip allocating `insts` for the majority of blocks with 0 or 1 stores.
+        let mut write_count = 0u32;
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            if matches!(
+                func.insts[cur.index()].op,
+                Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
+            ) {
+                write_count += 1;
+                if write_count >= 2 {
+                    break;
+                }
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        if write_count < 2 {
+            continue;
+        }
+
+        insts.clear();
+        insts.extend(func.block_insts(bb));
+        killing_stores.clear();
+
+        let invalidate_read = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64)>>,
+                               cache: &FxHashMap<ValueId, PtrDecomp>,
+                               read_ptr: ValueId,
+                               read_base: Option<BaseObj>,
+                               read_sz: u64| {
+            buckets.retain(|&base, queue| {
+                if let Some(rb) = read_base
+                    && bases_provably_disjoint(rb, base)
+                {
+                    return true;
+                }
+                queue.retain(|&(kp, ksz)| {
+                    alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz)
+                        == AliasResult::NoAlias
+                });
+                !queue.is_empty()
+            });
+        };
+
+        let record_kill = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64)>>,
+                           base: BaseObj,
+                           ptr: ValueId,
+                           sz: u64| {
+            let queue = buckets.entry(base).or_default();
+            if queue.len() >= MAX_KILLING_STORES {
+                queue.pop_front();
+            }
+            queue.push_back((ptr, sz));
+        };
+
+        for &iid in insts.iter().rev() {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+
+            match inst.op {
+                Opcode::Store => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
+                        killing_stores.clear();
+                        continue;
+                    }
+                    let ptr = ValueId::new(ops[0]);
+                    let val = ValueId::new(ops[1]);
+                    let Some(sz) = func
+                        .value_type(val)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                        .map(u64::from)
+                    else {
+                        killing_stores.clear();
+                        continue;
+                    };
+
+                    let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
+                    let overwritten = base.is_some_and(|b| {
+                        killing_stores.get(&b).is_some_and(|q| {
+                            q.iter().any(|&(kp, ksz)| {
+                                ksz >= sz
+                                    && alias_cached(
+                                        func,
+                                        module,
+                                        escapes,
+                                        &decomp_cache,
+                                        ptr,
+                                        sz,
+                                        kp,
+                                        sz,
+                                    ) == AliasResult::MustAlias
+                            })
+                        })
+                    });
+                    if overwritten {
+                        all_dead.push(iid);
+                    } else if let Some(b) = base {
+                        record_kill(&mut killing_stores, b, ptr, sz);
+                    }
+                }
+                Opcode::Load => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.is_empty() {
+                        killing_stores.clear();
+                        continue;
+                    }
+                    if killing_stores.is_empty() {
+                        continue;
+                    }
+                    let ptr = ValueId::new(ops[0]);
+                    let sz = func
+                        .value_type(inst.result)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                        .map_or(0, u64::from);
+                    let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
+                    invalidate_read(&mut killing_stores, &decomp_cache, ptr, base, sz);
+                }
+                Opcode::VecMaskedLoad => {
+                    if ops.is_empty() {
+                        killing_stores.clear();
+                        continue;
+                    }
+                    if killing_stores.is_empty() {
+                        continue;
+                    }
+                    let ptr = ValueId::new(ops[0]);
+                    let sz = func
+                        .value_type(inst.result)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                        .map_or(0, u64::from);
+                    let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
+                    invalidate_read(&mut killing_stores, &decomp_cache, ptr, base, sz);
+                }
+                Opcode::Memcpy | Opcode::Memmove => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
+                        killing_stores.clear();
+                        continue;
+                    }
+                    let dst = ValueId::new(ops[0]);
+                    let src = ValueId::new(ops[1]);
+                    let const_len = const_int_of(func, ValueId::new(ops[2]))
+                        .and_then(|(c, _)| u64::try_from(c).ok());
+                    if let Some(len) = const_len {
+                        if len == 0 {
+                            continue;
+                        }
+                        let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
+                        let overwritten = dst_base.is_some_and(|b| {
+                            killing_stores.get(&b).is_some_and(|q| {
+                                q.iter().any(|&(kp, ksz)| {
+                                    ksz >= len
+                                        && alias_cached(
+                                            func,
+                                            module,
+                                            escapes,
+                                            &decomp_cache,
+                                            dst,
+                                            len,
+                                            kp,
+                                            len,
+                                        ) == AliasResult::MustAlias
+                                })
+                            })
+                        });
+                        if overwritten {
+                            all_dead.push(iid);
+                            continue;
+                        }
+                        let src_base = ensure_decomp(&mut decomp_cache, func, module, src);
+                        // Reads happen before writes for overlapping memmove: invalidate
+                        // later kills that `src` may read before recording `dst`.
+                        if !killing_stores.is_empty() {
+                            invalidate_read(&mut killing_stores, &decomp_cache, src, src_base, len);
+                        }
+                        // Only let `dst` kill earlier writes when provably disjoint from `src`
+                        // so overlapping `memmove(p, p + k, n)` never drops writes feeding `src`.
+                        if let Some(db) = dst_base
+                            && alias_cached(
+                                func,
+                                module,
+                                escapes,
+                                &decomp_cache,
+                                dst,
+                                len,
+                                src,
+                                len,
+                            ) == AliasResult::NoAlias
+                        {
+                            record_kill(&mut killing_stores, db, dst, len);
+                        }
+                    } else if !killing_stores.is_empty() {
+                        let src_base = ensure_decomp(&mut decomp_cache, func, module, src);
+                        invalidate_read(&mut killing_stores, &decomp_cache, src, src_base, 0);
+                    }
+                }
+                Opcode::Memset => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 4 {
+                        killing_stores.clear();
+                        continue;
+                    }
+                    let dst = ValueId::new(ops[0]);
+                    if let Some(len) = const_int_of(func, ValueId::new(ops[2]))
+                        .and_then(|(c, _)| u64::try_from(c).ok())
+                    {
+                        if len == 0 {
+                            all_dead.push(iid);
+                            continue;
+                        }
+                        let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
+                        let overwritten = dst_base.is_some_and(|b| {
+                            killing_stores.get(&b).is_some_and(|q| {
+                                q.iter().any(|&(kp, ksz)| {
+                                    ksz >= len
+                                        && alias_cached(
+                                            func,
+                                            module,
+                                            escapes,
+                                            &decomp_cache,
+                                            dst,
+                                            len,
+                                            kp,
+                                            len,
+                                        ) == AliasResult::MustAlias
+                                })
+                            })
+                        });
+                        if overwritten {
+                            all_dead.push(iid);
+                        } else if let Some(db) = dst_base {
+                            record_kill(&mut killing_stores, db, dst, len);
+                        }
+                    }
+                }
+                Opcode::VecMaskedStore | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+                _ => {
+                    if !killing_stores.is_empty()
+                        && classify_inst_effect(func, &inst, effects) != EffectKind::Pure
+                    {
+                        killing_stores.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    if all_dead.is_empty() {
+        false
+    } else {
+        unlink_insts_batch(func, &all_dead);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aggressive Dead Code Elimination (ADCE)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_adce_root(
+    func: &Function,
+    inst: &wz_ir::Inst,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> bool {
+    match inst.op {
+        // Pure SSA, constants, arithmetic, bitwise, comparisons, casts, floats, SIMD, addressing:
+        // never ADCE roots.
+        Opcode::ConstInt
+        | Opcode::ConstFloat
+        | Opcode::ConstZero
+        | Opcode::ConstUndef
+        | Opcode::ConstPoison
+        | Opcode::ConstVec
+        | Opcode::Phi
+        | Opcode::ExtractResult
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Neg
+        | Opcode::AddOverflow
+        | Opcode::SubOverflow
+        | Opcode::MulOverflow
+        | Opcode::AddCarry
+        | Opcode::SubBorrow
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Not
+        | Opcode::Shl
+        | Opcode::LShr
+        | Opcode::AShr
+        | Opcode::Rotl
+        | Opcode::Rotr
+        | Opcode::Clz
+        | Opcode::Ctz
+        | Opcode::Popcnt
+        | Opcode::Bswap
+        | Opcode::BitRev
+        | Opcode::ICmp
+        | Opcode::Select
+        | Opcode::Trunc
+        | Opcode::ZExt
+        | Opcode::SExt
+        | Opcode::PtrToInt
+        | Opcode::IntToPtr
+        | Opcode::Bitcast
+        | Opcode::FAdd
+        | Opcode::FSub
+        | Opcode::FMul
+        | Opcode::FDiv
+        | Opcode::FRem
+        | Opcode::FNeg
+        | Opcode::FAbs
+        | Opcode::FSqrt
+        | Opcode::FMin
+        | Opcode::FMax
+        | Opcode::FCeil
+        | Opcode::FFloor
+        | Opcode::FTrunc
+        | Opcode::FRound
+        | Opcode::FCopySign
+        | Opcode::Fma
+        | Opcode::FCmp
+        | Opcode::FPTrunc
+        | Opcode::FPExt
+        | Opcode::SIToFP
+        | Opcode::UIToFP
+        | Opcode::FPToSISat
+        | Opcode::FPToUISat
+        | Opcode::AddrOfSlot
+        | Opcode::AddrOfGlobal
+        | Opcode::PtrOffset
+        | Opcode::VecSplat
+        | Opcode::VecExtractLane
+        | Opcode::VecInsertLane
+        | Opcode::VecShuffle
+        | Opcode::VecSwizzle
+        | Opcode::VecReduceAdd
+        | Opcode::VecReduceMin
+        | Opcode::VecReduceMax
+        | Opcode::VecReduceUMin
+        | Opcode::VecReduceUMax
+        | Opcode::VecReduceAnd
+        | Opcode::VecReduceOr
+        | Opcode::VecReduceXor
+        | Opcode::VecPopcnt
+        | Opcode::VecAddSatS
+        | Opcode::VecAddSatU
+        | Opcode::VecSubSatS
+        | Opcode::VecSubSatU
+        | Opcode::VecSDot
+        | Opcode::VecUDot
+        | Opcode::VecSadZero
+        | Opcode::VecMovemask
+        | Opcode::VecSelect => false,
+
+        // Terminators, EH pads, memory accesses, atomics, lifetimes, and unchecked traps:
+        // always ADCE roots.
+        Opcode::Jump
+        | Opcode::Branch
+        | Opcode::Switch
+        | Opcode::Return
+        | Opcode::Unreachable
+        | Opcode::Trap
+        | Opcode::Resume
+        | Opcode::Invoke
+        | Opcode::TailCall
+        | Opcode::CatchSwitch
+        | Opcode::CatchRet
+        | Opcode::CleanupRet
+        | Opcode::LandingPad
+        | Opcode::CatchPad
+        | Opcode::CleanupPad
+        | Opcode::IndirectCall
+        | Opcode::Store
+        | Opcode::Load
+        | Opcode::VecMaskedLoad
+        | Opcode::VecMaskedStore
+        | Opcode::Memset
+        | Opcode::Memcpy
+        | Opcode::Memmove
+        | Opcode::LifetimeStart
+        | Opcode::LifetimeEnd
+        | Opcode::AtomicLoad
+        | Opcode::AtomicStore
+        | Opcode::AtomicRmw
+        | Opcode::AtomicCmpXchg
+        | Opcode::Fence
+        | Opcode::FPToSI
+        | Opcode::FPToUI => true,
+
+        // Direct calls, integer div/rem, inline asm, and any future opcodes:
+        // defer to `classify_inst_effect`.
+        _ => {
+            inst.op.is_terminator()
+                || inst.op.is_eh_pad()
+                || classify_inst_effect(func, inst, effects) != EffectKind::Pure
+        }
+    }
+}
+
+fn run_adce(
+    func: &mut Function,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    pre_dse_live_insts: &[InstId],
+    dse_changed: bool,
+) -> bool {
+    let num_insts = func.insts.len();
+    let mut live = vec![false; num_insts];
+    let mut worklist: Vec<InstId> = Vec::new();
+    let mut total_insts = 0usize;
+    let mut live_count = 0usize;
+
+    // Seed all root side-effecting, control-flow, EH, and lifetime instructions,
+    // reusing `pre_dse_live_insts` when available to avoid linked-list pointer chasing.
+    if !pre_dse_live_insts.is_empty() {
+        for &iid in pre_dse_live_insts {
+            if dse_changed && !func.inst_links[iid.index()].block.is_valid() {
+                continue;
+            }
+            total_insts += 1;
+            let inst = func.insts[iid.index()];
+            if is_adce_root(func, &inst, effects) {
+                live[iid.index()] = true;
+                live_count += 1;
+                worklist.push(iid);
+            }
+        }
+    } else {
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            for iid in func.block_insts(bb) {
+                total_insts += 1;
+                let inst = func.insts[iid.index()];
+                if is_adce_root(func, &inst, effects) {
+                    live[iid.index()] = true;
+                    live_count += 1;
+                    worklist.push(iid);
+                }
+            }
+        }
+    }
+
+    // Transitively mark operand-defining instructions live.
+    while let Some(iid) = worklist.pop() {
+        let inst = func.insts[iid.index()];
+        for_each_inst_value_use(func, &inst, |v| {
+            let Some(meta) = func.value_meta(v) else {
+                return;
+            };
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return;
+            }
+            let def_iid = InstId::new(meta.def);
+            if def_iid.index() < num_insts
+                && !live[def_iid.index()]
+                && func.inst_links[def_iid.index()].block.is_valid()
+            {
+                live[def_iid.index()] = true;
+                live_count += 1;
+                worklist.push(def_iid);
+            }
+        });
+    }
+
+    // Fast path: every linked instruction is live; skip the sweep pass entirely.
+    if live_count == total_insts {
+        return false;
+    }
+
+    // Sweep all unmarked pure instructions cleanly.
+    let mut dead: Vec<InstId> = Vec::with_capacity(total_insts.saturating_sub(live_count));
+    if !pre_dse_live_insts.is_empty() {
+        for &iid in pre_dse_live_insts {
+            if dse_changed && !func.inst_links[iid.index()].block.is_valid() {
+                continue;
+            }
+            if !live[iid.index()] {
+                dead.push(iid);
+            }
+        }
+    } else {
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            for iid in func.block_insts(bb) {
+                if !live[iid.index()] {
+                    dead.push(iid);
+                }
+            }
+        }
+    }
+
+    let changed = !dead.is_empty();
+    unlink_insts_batch(func, &dead);
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{
+        CallingConv, InstFlags, InterpConfig, ModuleBuilder, Opcode, TargetSpec, TypeId,
+        ValueFlags, ValueRange,
+    };
+    use wz_target::OptLevel;
+
+    use super::*;
+    use crate::fuzz::diff_check_pass;
+    use crate::pipeline::OptPipelineConfig;
+
+    #[test]
+    fn dse_eliminates_overwritten_and_unread_noescape_stores_and_adce_sweeps_pure() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "dse_adce",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            fb.add_value_flags(out_ptr, ValueFlags::NO_ALIAS);
+
+            let dead_slot = fb.create_slot(8, 8);
+            let live_slot = fb.create_slot(8, 8);
+
+            fb.switch_to_block(bb0);
+            let p_dead = fb.addr_of_slot(dead_slot);
+            let p_live = fb.addr_of_slot(live_slot);
+
+            // Dead pure computation with ValueRange metadata (must be swept & range scrubbed).
+            let c99 = fb.const_int(TypeId::I64, 99);
+            let dead_arith = fb.add(x, c99);
+            fb.set_value_range(dead_arith, ValueRange::new(0, 1000));
+
+            // Store to unread NoEscape slot -> eliminated by DSE, then dead_arith swept by ADCE!
+            fb.store(p_dead, dead_arith, 8);
+
+            // Overwritten store on live_slot with no intervening aliasing load -> first store dead!
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            fb.store(p_live, c1, 8);
+            // Intervening load from NoAlias param does NOT alias live_slot.
+            let loaded_param = fb.load(out_ptr, TypeId::I64, 8);
+            fb.store(p_live, c2, 8);
+            let from_live = fb.load(p_live, TypeId::I64, 8);
+
+            // Overwritten store to param pointer (same base, same offset, no intervening load).
+            fb.store(out_ptr, c1, 8);
+            let final_val = fb.add(loaded_param, from_live);
+            fb.store(out_ptr, final_val, 8);
+
+            fb.ret(&[final_val]);
+            fb.finish();
+        }
+
+        let g = mb.add_data(
+            "buf",
+            8,
+            wz_ir::DataSection::Data,
+            10u64.to_le_bytes().to_vec(),
+        );
+        let entry = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let gp = fb.addr_of_data(g);
+            let c5 = fb.const_int(TypeId::I64, 5);
+            let res = fb.call(fid, &[gp, c5], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+
+        let f = after.defined_func(fid).unwrap();
+        let store_count = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(
+            store_count, 2,
+            "expected only 2 live stores remaining (live_slot final + out_ptr final)"
+        );
+        assert!(
+            f.value_ranges.is_empty(),
+            "ADCE must scrub value_ranges for unlinked pure values"
+        );
+    }
+
+    #[test]
+    fn dse_preserves_volatile_and_intervening_aliasing_load() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function("keep_stores", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let slot = fb.create_slot(8, 8);
+            let vslot = fb.create_slot(8, 8);
+
+            fb.switch_to_block(bb0);
+            let p = fb.addr_of_slot(slot);
+            let vp = fb.addr_of_slot(vslot);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+
+            // Volatile stores to an unread slot must NEVER be eliminated.
+            fb.store_with_flags(vp, c1, 8, InstFlags::VOLATILE);
+            fb.store_with_flags(vp, c2, 8, InstFlags::VOLATILE);
+
+            // Intervening load between two stores to the same slot keeps the first store live.
+            fb.store(p, c1, 8);
+            let mid = fb.load(p, TypeId::I64, 8);
+            fb.store(p, c2, 8);
+            let last = fb.load(p, TypeId::I64, 8);
+            let sum = fb.add(mid, last);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            fid,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+
+        let f = after.defined_func(fid).unwrap();
+        let store_count = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(store_count, 4, "all 4 stores (2 volatile + 2 observed) must survive");
+    }
+
+    #[test]
+    fn dse_forwards_noescape_memset_chain_and_eliminates_temp_slots() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "init_chain",
+            vec![TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let out_ptr = fb.param(0);
+            let s0 = fb.create_slot(64, 8);
+            let s1 = fb.create_slot(64, 8);
+
+            fb.switch_to_block(bb0);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+            let zero = fb.const_int(TypeId::I8, 0x5a);
+            let len = fb.const_int(TypeId::I64, 64);
+            fb.memset(p0, zero, len, 8, false);
+            fb.memcpy(p1, p0, len, 8, false);
+            fb.memcpy(out_ptr, p1, len, 8, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let g = mb.add_data("buf", 8, wz_ir::DataSection::Data, vec![0u8; 64]);
+        let entry = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let gp = fb.addr_of_data(g);
+            let _ = fb.call(fid, &[gp], TypeId::VOID, None, None);
+            let loaded = fb.load(gp, TypeId::I64, 8);
+            fb.ret(&[loaded]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+
+        let f = after.defined_func(fid).unwrap();
+        let mem_ops: Vec<Opcode> = f
+            .block_insts(BlockId::new(0))
+            .map(|iid| f.insts[iid.index()].op)
+            .filter(|op| matches!(op, Opcode::Memset | Opcode::Memcpy | Opcode::Memmove))
+            .collect();
+        assert_eq!(
+            mem_ops,
+            vec![Opcode::Memset],
+            "chained slot memset->memcpy->memcpy must collapse to a single Memset on out_ptr"
+        );
+    }
+
+    #[test]
+    fn dse_preserves_store_read_by_memcpy() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function("memcpy_read", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let src = fb.create_slot(8, 8);
+            let dst = fb.create_slot(8, 8);
+
+            fb.switch_to_block(bb0);
+            let p_src = fb.addr_of_slot(src);
+            let p_dst = fb.addr_of_slot(dst);
+            let c77 = fb.const_int(TypeId::I64, 77);
+            let len = fb.const_int(TypeId::I64, 8);
+            fb.store(p_src, c77, 8);
+            fb.memcpy(p_dst, p_src, len, 8, false);
+            let out = fb.load(p_dst, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        diff_check_pass(
+            &module,
+            &DseAdcePass,
+            fid,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("store feeding memcpy must NOT be eliminated");
+    }
+
+    #[test]
+    fn dse_kills_dead_memset_and_preserves_volatile_and_self_memmove() {
+        // 1) Dead Memset(32) overwritten by disjoint Memcpy(32) is eliminated;
+        //    dead Store(dst) overwritten by Memset(32) is eliminated too.
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "memset_overwritten_by_memcpy",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let src_ptr = fb.param(0);
+            let slot = fb.create_slot(32, 16);
+            fb.switch_to_block(bb0);
+            let dst = fb.addr_of_slot(slot);
+            let dead_val = fb.const_int(TypeId::I64, 123);
+            let z8 = fb.const_int(TypeId::I8, 0);
+            let len32 = fb.const_int(TypeId::I64, 32);
+            fb.store(dst, dead_val, 8);
+            fb.memset(dst, z8, len32, 16, false);
+            fb.memcpy(dst, src_ptr, len32, 1, false);
+            let out = fb.load(dst, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        // 2) Self-overlapping Memmove(p, p, 8) must keep earlier Store(p, 77).
+        let fid_self = mb.declare_function(
+            "self_memmove_keeps_store",
+            vec![],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_self);
+            let bb0 = fb.create_block();
+            let slot = fb.create_slot(8, 8);
+            fb.switch_to_block(bb0);
+            let p = fb.addr_of_slot(slot);
+            let v77 = fb.const_int(TypeId::I64, 77);
+            let len8 = fb.const_int(TypeId::I64, 8);
+            fb.store(p, v77, 8);
+            fb.memmove(p, p, len8, 8, false);
+            let out = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        // 3) Volatile Memset overwritten by Store must survive.
+        let fid_vol = mb.declare_function(
+            "volatile_memset_kept",
+            vec![],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_vol);
+            let bb0 = fb.create_block();
+            let slot = fb.create_slot(8, 8);
+            fb.switch_to_block(bb0);
+            let p = fb.addr_of_slot(slot);
+            let z8 = fb.const_int(TypeId::I8, 0);
+            let len8 = fb.const_int(TypeId::I64, 8);
+            let v9 = fb.const_int(TypeId::I64, 9);
+            fb.memset(p, z8, len8, 8, true);
+            fb.store(p, v9, 8);
+            let out = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        // 4) Overwritten Memcpy(tmp, src, 8) followed by Memset(tmp, 0, 8) is killed.
+        let fid_dead_cp = mb.declare_function(
+            "dead_memcpy_before_memset",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_dead_cp);
+            let bb0 = fb.create_block();
+            let src_ptr = fb.param(0);
+            let slot = fb.create_slot(8, 8);
+            fb.switch_to_block(bb0);
+            let p = fb.addr_of_slot(slot);
+            let z8 = fb.const_int(TypeId::I8, 0);
+            let len8 = fb.const_int(TypeId::I64, 8);
+            fb.memcpy(p, src_ptr, len8, 1, false);
+            fb.memset(p, z8, len8, 8, false);
+            let out = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        diff_check_pass(&module, &DseAdcePass, fid_self, &[], cfg.clone(), InterpConfig::default())
+            .expect("self memmove must preserve preceding store");
+
+        let mut analyses = FunctionAnalysisCache::default();
+        for f_id in [fid, fid_self, fid_vol, fid_dead_cp] {
+            DseAdcePass
+                .run(module.defined_func_mut(f_id).unwrap(), None, &cfg, &mut analyses)
+                .expect("DseAdcePass must succeed");
+        }
+        wz_ir::verify_module(&module).expect("module must verify after DSE");
+
+        let ops_of = |id: FuncId| -> Vec<Opcode> {
+            let f = module.defined_func(id).unwrap();
+            f.block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()].op)
+                .filter(|op| {
+                    matches!(
+                        op,
+                        Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(ops_of(fid), vec![Opcode::Memcpy]);
+        assert_eq!(ops_of(fid_self), vec![Opcode::Store, Opcode::Memmove]);
+        assert_eq!(ops_of(fid_vol), vec![Opcode::Memset, Opcode::Store]);
+        assert_eq!(ops_of(fid_dead_cp), vec![Opcode::Memset]);
+    }
+
+    #[test]
+    fn dse_cascades_deep_unread_noescape_chain_and_multiword_slots() {
+        // Create 72 stack slots (> 64, exercising the multi-word SlotBitSets path)
+        // chained in a 24-deep unread copy cascade (exceeding the old 16-iteration cap!),
+        // plus one live slot that must survive, and a bucketed overwritten store test.
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "deep_cascade",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            let slots: Vec<SlotId> = (0..72).map(|_| fb.create_slot(8, 8)).collect();
+            fb.switch_to_block(bb0);
+
+            let len8 = fb.const_int(TypeId::I64, 8);
+            // 24-deep dead cascade on slots 48..72 (slot 71 is never read).
+            let mut prev = fb.addr_of_slot(slots[48]);
+            fb.store(prev, x, 8);
+            for &s in &slots[49..72] {
+                let next = fb.addr_of_slot(s);
+                fb.memcpy(next, prev, len8, 8, false);
+                prev = next;
+            }
+
+            // Live slots 0 and 1 with interleaved overwritten stores and disjoint loads.
+            let p0 = fb.addr_of_slot(slots[0]);
+            let p1 = fb.addr_of_slot(slots[1]);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            fb.store(p0, c1, 8); // overwritten by store(p0, x) despite load(p1)
+            fb.store(p1, c2, 8);
+            let v1 = fb.load(p1, TypeId::I64, 8); // disjoint from p0!
+            fb.store(p0, x, 8);
+            let v0 = fb.load(p0, TypeId::I64, 8);
+            let sum = fb.add(v0, v1);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            fid,
+            &[wz_ir::InterpValue::i64(40)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must preserve semantics");
+
+        let f = after.defined_func(fid).unwrap();
+        let mem_writes: Vec<Opcode> = f
+            .block_insts(BlockId::new(0))
+            .map(|iid| f.insts[iid.index()].op)
+            .filter(|op| {
+                matches!(
+                    op,
+                    Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
+                )
+            })
+            .collect();
+        // Entire 24-deep cascade + overwritten store to p0 must be gone, leaving only
+        // the 2 live stores (p1 = 2, p0 = x).
+        assert_eq!(mem_writes, vec![Opcode::Store, Opcode::Store]);
+    }
+}

@@ -1,0 +1,235 @@
+<p align="center">
+  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0: 3.14× faster than LLVM, 2.30× BFS beating Rattle, 67% faster incremental builds, 0.20 s fresh worktrees." width="100%" />
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-446da0.svg?style=flat-square" alt="Platforms" />
+  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-303743.svg?style=flat-square" alt="Release v1.0.0" /></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
+  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0">Downloads (v1.0.0)</a>
+  &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
+  &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
+  &nbsp;·&nbsp; <a href="docs/compiler-internals.md">Internals</a>
+</p>
+
+<p align="center">
+  Rust compiler built from scratch — faster builds, faster binaries, smaller footprint, proven to the core, zero Cargo changes. <strong>Drop-in replacement for <code>cargo</code>.</strong>
+</p>
+
+---
+
+## Quick Start
+
+### Install (recommended)
+
+**macOS & Linux**
+
+```bash
+curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.sh | sh
+```
+
+**Windows x86-64 (MSVC)**
+
+```powershell
+irm https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.ps1 | iex
+```
+
+### Direct Binary Downloads (`v1.0.0`)
+
+| Platform | Target | Archive |
+|---|---|---|
+| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.0-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-aarch64-apple-darwin.tar.gz) |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
+| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.0-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-x86_64-pc-windows-msvc.tar.gz) |
+
+Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/SHA256SUMS.txt) · [All v1.0.0 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0).
+
+Run Whizzler in any existing Rust workspace — your `Cargo.toml` and `Cargo.lock` stay untouched:
+
+```bash
+whizzler build                     # dev build; warm edits patch the binary in place
+whizzler build --release           # LLVM-free release build with whole-program LTO
+whizzler test                      # run tests and doctests through whizzler
+whizzler timeline build --release  # depot hits, phases, and critical path per crate
+```
+
+`run`, `rustc`, and `install` use the native backend and shared depot; `check`, `clippy`, `doc`, `rustdoc`, `fix`, `package`, and `publish` reuse the depot; any other Cargo subcommand passes through unchanged. Need LLVM for a single build? Pass `--codegen llvm` and keep the depot. Upgrade anytime with `whizzler kit upgrade`.
+
+---
+
+## Worktrees, Instant Edits & Millisecond Replays
+
+![Worktrees, fast edits & shared depot](docs/assets/bench-worktree-edits.png)
+
+![Instant edits and multi-worktree speed vs. baselines](docs/assets/bench-edits-replays.png)
+
+![Worktrees, instant edits, zero-Cargo fast-patch, and millisecond replay comparison table across Cargo, Kache 2.5.1, Forge v0.2.3, and Whizzler v2.0.0](docs/assets/table-worktree-edits.png)
+
+Whizzler takes the cheapest exact path on every build:
+
+1. **Replay:** Restores fresh worktrees in **0.20 s** on `omp-diff` (**8.1× faster** than Cargo) and **0.76 s** on `ripgrep` (**5.6× faster**), and replays clean `rm -rf target` release builds in **40–80 ms**.
+2. **Patch in place:** Recompiles only the changed function and patches Mach-O or PE64 binaries directly — up to **67% faster** incremental edits (`3.01×` on Windows, **2.6 ms** patch time on macOS).
+3. **Exact correctness:** Content-hashed change detection passes **52/52** Track A workflows — including `same_size_mtime` edits where Cargo, Kache, and Forge ship stale binaries.
+4. **Shared depot & resident daemon:** Deduplicates artifacts across worktrees via APFS/reflink (**up to 81% less disk**), while `whizzlerd-v2` handles true misses natively without LLVM.
+
+---
+
+## Generated Code Speed (Release Runtimes)
+
+![Generated code speed vs. LLVM](docs/assets/bench-runtime-races.png)
+
+![Track B generated code runtime comparison table: Whizzler v2.0.0 vs Cargo LLVM and Forge v0.2.3 across Levenshtein and BFS Maze on Apple M4 ARM64 and Linux x86-64](docs/assets/table-runtime-races.png)
+
+- **4/4 `#1` clean sweep:** Beats LLVM, `clang -O3`, Forge, and Rattle across every workload and architecture — up to **3.14× faster** than LLVM on Apple M4, **2.80×** on Linux x86-64, and **2.30×** on BFS Maze (beating Rattle).
+- **Real-world release speed:** On Apple M4 Pro with zero fallbacks, Whizzler's `ripgrep 16.0.0` beats Cargo LLVM across all 8 workloads (**580.1 ms** vs 585.7 ms), and `serde_json` Struct stringify is **+6.8% faster**.
+- **Native SSA optimizer:** Whole-program LTO, prefix-scan vectorization, recurrence lowering, GVN, and LICM emit tight ARM64 NEON and x86-64 code without touching LLVM.
+- **Bit-exact parity:** Compiles end-to-end with zero LLVM fallbacks (`WHIZZLER_STRICT=1`) and matches Cargo's SHA-256 outputs byte for byte.
+
+![Whizzler v2 real-world app runtimes: ripgrep 16.0.0 and serde_json](docs/assets/table-real-world-apps.png)
+
+---
+
+## Native SIMD Auto-Vectorization (`bench/assembly`)
+
+![Native SIMD auto-vectorization vs. LLVM](docs/assets/bench-simd-kernels.png)
+
+![Native SIMD auto-vectorization comparison table across 6 fastest kernels on macOS ARM64 and Windows x86-64, 12/12 paired wins and 30,312/30,312 bit-identical checks](docs/assets/table-simd-kernels.png)
+
+- **Sweeps every vectorized kernel:** Up to **25.5× faster** than LLVM on Apple M4 Pro (`wz_find` 25.5×, `wz_count` 10.7×, `wz_digits` 7.8×) and **12/12 paired wins** on Windows x86-64 (up to **71.4× faster**).
+- **Faster compiles, smaller code:** Builds the 9-kernel library **1.23× faster** than LLVM on Apple M4 Pro (**1.44×** on Windows) with **28% smaller** machine code.
+- **Bit-exact verification:** Checks all 30,312 edge-case inputs against LLVM 23.1.5 for identical byte output.
+
+---
+
+## Cold Debug Builds
+
+![Cold debug build speed vs. Cargo](docs/assets/bench-cold-debug.png)
+
+![Track A 4-way cold debug build table on Apple M4 Pro and Windows x86-64: Whizzler v2.0.0 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
+
+- **#1 on heavy workspaces:** Builds Helix in **20.05 s** — **30% faster** than Cargo (**1.43×**) and faster than Forge (**20.85 s**) using **45% less CPU**, with zero LLVM fallbacks.
+- **40%–53% less disk:** Copy-on-write storage cuts APFS footprint dramatically (`helix` **1.07 GB** vs Cargo's 2.29 GB — **23% less** than Forge), with leaner debug binaries.
+- **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
+
+Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md)
+
+---
+
+## Proven Correct
+
+![Upstream Rust verification bento card: 7,029/7,029 stdlib (100%), 497/497 Top 500 crates (0 fallbacks), 21,867/21,970 rustc tests/ui (99.53%), self-hosted rustc 1.60x startup with 0 MB libLLVM, plus macOS ARM64 and Windows x86-64 gate totals](docs/assets/table-verification.png)
+
+Full per-suite breakdown and reproducibility scripts: [docs/verification.md](docs/verification.md).
+
+---
+
+## Build from Source
+
+Requires the pinned nightly with `rustc-dev`, `llvm-tools`, and `rust-src` to build the backend plugin; once deployed, Whizzler compiles any stable or nightly Rust workspace.
+
+```bash
+rustup toolchain install nightly-2026-11-13 -c rustc-dev -c llvm-tools -c rust-src
+git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
+cargo build --release -p whizzler-conductor
+cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+
+# macOS (.dylib) · Linux (.so)
+target/release/whizzler kit deploy --plugin v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib
+export PATH="$HOME/.whizzler/bin:$PATH"
+whizzler checkup
+```
+
+```powershell
+# Windows x86-64 (MSVC)
+target\release\whizzler.exe kit deploy --plugin v2\crates\wz-mir\target\release\rustc_codegen_whizzler_v2.dll
+$env:Path = "$HOME\.whizzler\bin;$env:Path"
+whizzler checkup
+```
+
+<sub>Windows MSVC `panic = "unwind"` is handled natively by Whizzler v2 (`--landing-pads` remains accepted for compatibility).</sub>
+
+---
+
+## CLI & Configuration
+
+<details>
+<summary><strong>All CLI Commands &amp; Flags</strong></summary>
+
+~~~bash
+# Cargo commands with whizzler build flags (removed before Cargo runs; only before `--`;
+# every other argument is forwarded to Cargo unchanged, in order)
+whizzler [+toolchain] build [--codegen whizzler|whizzler-v2|llvm] [--macros whizzler|llvm] [--landing-pads] [--uncached] [--on-demand] [--cpu adaptive|quiet|full|N] [CARGO-ARGS...]
+#   build, run, rustc, install                          whizzler plugin + depot
+#   test, bench                                         plugin + depot, doctests included
+#   check, clippy, doc, rustdoc, fix, package, publish  depot only
+#   anything else                                       passed to cargo unchanged
+
+# Installation & health
+whizzler kit [--format text|json]
+whizzler kit deploy [--plugin FILE]... [--whizzlerd FILE] [--toolchain NAME]
+whizzler kit upgrade [stable|nightly|TAG] [--preview] [--force]
+whizzler checkup [--format text|json]
+
+# Depot (shared build store)
+whizzler depot [info] [--format text|json]
+whizzler depot where [--dir DIR]
+whizzler depot trim (--unused-for AGE | --shrink-to SIZE | --all)
+whizzler depot audit [--report-only]
+whizzler depot share [--bind ADDR:PORT]
+whizzler depot pin [--dir DIR | --global] PATH
+whizzler depot unpin [--dir DIR | --global]
+
+# Profiling & disk usage
+whizzler timeline [--format text|json|html] [-o FILE] [--limit N] [--keep-log FILE | --render FILE] [CARGO-CMD [ARGS...]]
+whizzler footprint [DIR] [--format text|json]
+
+# Compile daemon (whizzlerd-v2) pool
+whizzler pool [list] [--format text|json]
+whizzler pool shutdown
+
+# Run the app; rebuild, fast-patch and restart it on every change (Unix)
+whizzler live [--debounce DURATION] [--no-restart] [RUN-ARGS...] [-- APP-ARGS...]
+
+# Help & version
+whizzler help [COMMAND]       # or: whizzler COMMAND --help; `whizzler help env` lists every variable
+whizzler --version            # also -V; -vV adds commit, channel, toolchains and host
+~~~
+
+Help prints to stdout and exits `0`. Usage errors print a `[wz error] …` line and a `[wz hint] …` line to stderr and exit `2`. Other exit codes: `1` when a whizzler command fails (including a `checkup` failure, a corrupt entry found by `depot audit`, or an LLVM fallback refused under `WHIZZLER_STRICT`), `127` when a required tool is not found, and Cargo's or `rustc`'s own code (such as `101`) passed through unchanged.
+</details>
+
+<details>
+<summary><strong>Environment Variables</strong></summary>
+
+On/off variables follow one rule: a value that is empty or `0` means off, and any other value means on. Unset means the default, which is off unless noted; default-on variables (such as `WHIZZLER_REPLAY` and `WHIZZLER_FAST_DEPS`) are turned off with `0` (`WHIZZLER_FAST_DEPS` is parsed strictly by `wz-mir`: `0`/`false` disables; `1`/`true`/empty/unset enables). Flags on the command line win over variables. `whizzler help env` lists every variable.
+
+| Variable | Effect |
+|---|---|
+| `WHIZZLER_HOME` | Override installation & state directory (default `~/.whizzler`) |
+| `WHIZZLER_STORE` | Override the depot (shared build store) root; wins over every `whizzler depot pin` (default: the pins, then `$WHIZZLER_HOME/depot`) |
+| `WHIZZLER_CPU_BUDGET` | CPU budget: `adaptive` (default; leaves cores free for interactive use, `quiet` on battery, every core when unattended such as CI or no display), `quiet`, `full`, or a core count. `--cpu` takes precedence |
+| `WHIZZLER_FAST_DEPS=0` | Disable `wz-mir`'s `fast_deps` policy hook (default on; `0`/`false` disables, `1`/`true`/empty/unset enables; stat-validated metadata caching runs via `CachingMetadataLoader` + `RmetaCache`) |
+| `WHIZZLER_CPU_CONCURRENCY` / `WHIZZLER_CPU_FRONTEND` | Override Cargo `-j` (when none is given) or per-`rustc` `-Zthreads` |
+| `WHIZZLER_POOL_OFF=1` | Disable the resident `whizzlerd-v2` worker pool |
+| `WHIZZLER_HOTEDIT_OFF=1` | Disable zero-Cargo fast edits on all supported hosts (Apple Silicon, Windows x86-64, x86-64 macOS/Linux) |
+| `WHIZZLER_SPLICE_OFF=1` | Disable in-place binary patching (Mach-O ARM64, PE32+ x86-64, and x86-64 Mach-O/ELF leaf patches) |
+| `WHIZZLER_REPLAY=0` / `WHIZZLER_REPLAY_SYNC=1` | Disable whole-build replay or record synchronously |
+| `WHIZZLER_DEV_LAZY=1` | Defer unused debug `.rlib` machine codegen until link time (same as `--on-demand`) |
+| `WHIZZLER_MACRO_FORCE=1` / `WHIZZLER_MACRO_OFF=1` | Compile proc-macros and host libraries with `whizzler` even where the platform default is off, or with LLVM (default `whizzler` on Apple Silicon and Linux glibc; `WHIZZLER_MACRO_OFF` wins, and `--macros whizzler\|llvm` overrides both) |
+| `WHIZZLER_COMPILE_STD=1` | Compile `std` with `whizzler` once per toolchain and flag set |
+| `WHIZZLER_STRICT=1` | Fail instead of falling back to LLVM when the whizzler plugin cannot compile a unit |
+
+</details>
+
+## Repository Layout
+
+[Crates](crates/) · [v2 Crates](v2/crates/) · [Benchmarks](bench/) · [Tests](tests/) · [Documentation](docs/)
+
+## License
+
+Copyright (c) 2026 TradeScriptHQ. Licensed under the [Apache License 2.0](LICENSE). Built by **[Whizzle](https://whizzle.io)**.

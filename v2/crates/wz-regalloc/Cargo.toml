@@ -1,0 +1,11 @@
+[package]
+name = "wz-regalloc"
+description = "Target-independent SSA register allocator (zero-heap leaf fast path, Ion-style full allocator, mandatory verifier) for Whizzler v2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+wz-target = { workspace = true }

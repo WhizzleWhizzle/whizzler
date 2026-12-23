@@ -1,0 +1,2938 @@
+//! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
+//! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{
+    AsmOperandKind, BlockId, CallTarget, EhAux, FuncId, Function, Inst, InstFlags, InstId,
+    InstLink, Linkage, Module, Opcode, ParamKind, SlotId, SwitchData, TypeId, ValueFlags, ValueId,
+};
+use wz_runtime::ContentCache;
+use wz_target::{CallingConv, OptLevel};
+
+use crate::analysis::{CallGraph, CfgInfo, Tier};
+use crate::passes::util::{
+    batch_replace_uses, const_int_of, for_each_inst_value_use, rename_phi_pred,
+    replace_all_uses_with, unlink_inst_clean,
+};
+use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
+
+/// Hard per-caller instruction growth cap preventing exponential blowup on diamond call graphs.
+const MAX_CALLER_INLINED_INSTS_OPT: usize = 6144;
+const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
+/// Per-caller instruction growth cap for non-self calls within the same mutually recursive SCC.
+const MAX_SAME_SCC_INLINED_INSTS: usize = 1024;
+
+/// Bottom-up SCC cost-model inliner with `cold_tier` O3 auto-tiering.
+pub struct InlinePass;
+
+impl ModulePass for InlinePass {
+    fn name(&self) -> &'static str {
+        "inline"
+    }
+
+    fn run(
+        &self,
+        module: &mut Module,
+        cfg: &OptPipelineConfig,
+        analyses: &mut AnalysisCache,
+        _wfc6_cache: Option<&ContentCache>,
+    ) -> Result<PreservedAnalyses, String> {
+        if cfg.level == OptLevel::None || module.functions.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let cg: CallGraph = analyses.call_graph(module).clone();
+
+        // Map each defined FuncId -> SCC index to forbid recursive & mutually recursive inlining.
+        let mut scc_of: FxHashMap<FuncId, usize> = FxHashMap::default();
+        for (scc_idx, scc) in cg.sccs.iter().enumerate() {
+            for &fid in scc {
+                scc_of.insert(fid, scc_idx);
+            }
+        }
+
+        // Count total direct call sites targeting each callee (for single-caller bonus).
+        let mut total_callers: FxHashMap<FuncId, usize> = FxHashMap::default();
+        for sites in cg.edges.values() {
+            for site in sites {
+                *total_callers.entry(site.callee).or_insert(0) += 1;
+            }
+        }
+
+        let mut any_inlined = false;
+
+        // Bottom-up topological SCC order: callees are processed before callers.
+        for scc in &cg.sccs {
+            for &caller_id in scc {
+                let inlined_here = inline_into_caller(
+                    module,
+                    caller_id,
+                    cfg,
+                    analyses,
+                    &scc_of,
+                    &total_callers,
+                );
+                if inlined_here {
+                    any_inlined = true;
+                }
+            }
+        }
+
+        if any_inlined {
+            Ok(PreservedAnalyses::NONE)
+        } else {
+            Ok(PreservedAnalyses::ALL)
+        }
+    }
+}
+
+fn inline_into_caller(
+    module: &mut Module,
+    caller_id: FuncId,
+    cfg: &OptPipelineConfig,
+    analyses: &mut AnalysisCache,
+    scc_of: &FxHashMap<FuncId, usize>,
+    total_callers: &FxHashMap<FuncId, usize>,
+) -> bool {
+    // Reuse caller's cached ColdTierMap / CfgInfo and collect candidate direct Call instructions.
+    let (mut block_tiers, call_insts): (Vec<Tier>, Vec<InstId>) = {
+        let Some(caller) = module.defined_func(caller_id) else {
+            return false;
+        };
+        if caller.blocks.is_empty() || caller.aux_calls.is_empty() {
+            return false;
+        }
+        // Fast check: skip 5 heavy CFG/Dom/PostDom/Loop/ColdTier analyses when the
+        // caller has no direct call targeting a defined non-self callee in this module.
+        let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+        let caller_scc = scc_of.get(&caller_id);
+        let has_inlinable_target = caller.aux_calls.iter().any(|cd| {
+            matches!(cd.target, CallTarget::Direct(cid)
+                if cid != caller_id
+                    && (allow_same_scc || scc_of.get(&cid) != caller_scc)
+                    && module.defined_func(cid).is_some())
+        });
+        if !has_inlinable_target {
+            return false;
+        }
+        let fc = analyses.func_cache(caller_id);
+        let tiers = fc.cold_tiers(caller, Some(module)).tiers.clone();
+        let cfg_info = fc.cfg(caller);
+
+        let mut calls = Vec::new();
+        for &bb in cfg_info.rpo() {
+            for iid in caller.block_insts(bb) {
+                let inst = caller.insts[iid.index()];
+                if matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+                    calls.push(iid);
+                }
+            }
+        }
+        (tiers, calls)
+    };
+
+    if call_insts.is_empty() {
+        return false;
+    }
+
+    let max_caller_inlined = match cfg.level {
+        OptLevel::Default | OptLevel::Aggressive => MAX_CALLER_INLINED_INSTS_OPT,
+        _ => MAX_CALLER_INLINED_INSTS_SMALL,
+    };
+
+    let mut added_insts = 0usize;
+    let mut same_scc_added_insts = 0usize;
+    let mut inlined_same_scc: FxHashSet<FuncId> = FxHashSet::default();
+    let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+    let mut changed = false;
+
+    for call_iid in call_insts {
+        if added_insts >= max_caller_inlined {
+            break;
+        }
+
+        // Inspect call site and callee legality + cost before mutating `module`.
+        let decision = {
+            let Some(caller) = module.defined_func(caller_id) else {
+                break;
+            };
+            let call_bb = caller.inst_links[call_iid.index()].block;
+            if call_bb.is_invalid() {
+                continue;
+            }
+            let call_inst = caller.insts[call_iid.index()];
+            if !matches!(call_inst.op, Opcode::Call | Opcode::Invoke) {
+                continue;
+            }
+            let invoke_targets = if call_inst.op == Opcode::Invoke {
+                let ops = caller.inst_raw_operands(&call_inst);
+                if ops.len() < 2 {
+                    continue;
+                }
+                let normal_bb = BlockId::new(ops[0]);
+                let unwind_bb = BlockId::new(ops[1]);
+                if !normal_bb.is_valid() || !unwind_bb.is_valid() || normal_bb == unwind_bb {
+                    continue;
+                }
+                Some((normal_bb, unwind_bb))
+            } else {
+                None
+            };
+            let Some(cd) = caller.aux_calls.get(call_inst.aux as usize) else {
+                continue;
+            };
+            let caller_pad = cd.funclet;
+            let CallTarget::Direct(callee_id) = cd.target else {
+                continue;
+            };
+            if callee_id == caller_id {
+                continue;
+            }
+            let is_same_scc = scc_of.get(&callee_id) == scc_of.get(&caller_id);
+            if is_same_scc && (!allow_same_scc || inlined_same_scc.contains(&callee_id)) {
+                continue;
+            }
+            let Some(callee) = module.defined_func(callee_id) else {
+                continue;
+            };
+            if !is_callee_inlinable(caller, callee, &call_inst, invoke_targets, caller_pad) {
+                continue;
+            }
+
+            let raw_tier = block_tiers
+                .get(call_bb.index())
+                .copied()
+                .unwrap_or(Tier::Default);
+            let call_site_tier = if cfg.cold_tier_enabled {
+                raw_tier
+            } else if raw_tier == Tier::Hot {
+                Tier::Hot
+            } else {
+                Tier::Default
+            };
+
+            let callee_inst_count = count_live_insts(callee);
+            if added_insts + callee_inst_count > max_caller_inlined {
+                continue;
+            }
+            if is_same_scc && same_scc_added_insts + callee_inst_count > MAX_SAME_SCC_INLINED_INSTS {
+                continue;
+            }
+
+            if !callee.meta.always_inline {
+                let caller_site_count = total_callers.get(&callee_id).copied().unwrap_or(0);
+                let mut threshold =
+                    cfg.target
+                        .inline_threshold(cfg.level, call_site_tier, cfg.max_inline_budget);
+                if threshold == 0 {
+                    continue;
+                }
+                if cfg.level == OptLevel::Aggressive
+                    && matches!(call_site_tier, Tier::Hot | Tier::Default)
+                    && caller_site_count == 1
+                    && callee_inst_count <= 1400
+                    && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+                {
+                    // Single-caller internal helper in a non-cold block causes zero code-size
+                    // duplication and enables cross-function scalarization / allocation reuse.
+                    threshold = threshold.max(1600);
+                } else if cfg.level == OptLevel::Aggressive
+                    && matches!(call_site_tier, Tier::Hot | Tier::Default)
+                    && caller_site_count == 1
+                    && callee_inst_count <= 700
+                    && matches!(callee.meta.linkage, Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                {
+                    threshold = threshold.max(800);
+                }
+                let cost_insts = if crate::optimize_for_size(cfg.level) {
+                    callee_inst_count
+                } else {
+                    let discount_cold = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+                    let callee_tiers = if discount_cold {
+                        Some(
+                            analyses
+                                .func_cache(callee_id)
+                                .cold_tiers(callee, Some(module))
+                                .tiers
+                                .as_slice(),
+                        )
+                    } else {
+                        None
+                    };
+                    count_cost_insts(callee, discount_cold, callee_tiers)
+                } as u32;
+                let cost = compute_inline_cost(
+                    caller,
+                    callee,
+                    &call_inst,
+                    cost_insts,
+                    caller_site_count,
+                );
+                if cost > threshold {
+                    continue;
+                }
+            }
+
+            // For 2-return (pair) calls, verify all uses of call_result are `ExtractResult`.
+            let pair_extracts = if callee.sig.returns.len() == 2 && call_inst.result.is_valid() {
+                let Some(extracts) = collect_only_pair_extracts(caller, call_inst.result) else {
+                    continue;
+                };
+                Some(extracts)
+            } else {
+                None
+            };
+
+            Some((
+                callee_id,
+                is_same_scc,
+                call_bb,
+                call_site_tier,
+                callee_inst_count,
+                pair_extracts,
+                invoke_targets,
+                caller_pad,
+            ))
+        };
+
+        let Some((
+            callee_id,
+            is_same_scc,
+            call_bb,
+            call_site_tier,
+            callee_inst_count,
+            pair_extracts,
+            invoke_targets,
+            caller_pad,
+        )) = decision
+        else {
+            continue;
+        };
+
+        if is_same_scc {
+            inlined_same_scc.insert(callee_id);
+            same_scc_added_insts += callee_inst_count;
+        }
+
+        let callee_snapshot = module.defined_func(callee_id).unwrap().clone();
+        let caller = module.defined_func_mut(caller_id).unwrap();
+        let ptr_int_ty = if cfg.target.target.pointer_bytes() == 4 {
+            TypeId::I32
+        } else {
+            TypeId::I64
+        };
+
+        inline_call_site(
+            caller,
+            &callee_snapshot,
+            call_bb,
+            call_iid,
+            call_site_tier,
+            &mut block_tiers,
+            pair_extracts,
+            invoke_targets,
+            caller_pad,
+            ptr_int_ty,
+        );
+
+        added_insts += callee_inst_count;
+        changed = true;
+    }
+
+    if changed && let Some(caller) = module.defined_func_mut(caller_id) {
+        caller.recompute_cfg();
+        prune_unreachable_blocks(caller);
+        crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(caller);
+        caller.recompute_cfg();
+        analyses.func_cache(caller_id).invalidate(PreservedAnalyses::NONE);
+    }
+
+    changed
+}
+
+fn func_has_seh(func: &Function) -> bool {
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if matches!(
+                inst.op,
+                Opcode::CatchSwitch
+                    | Opcode::CatchPad
+                    | Opcode::CleanupPad
+                    | Opcode::CatchRet
+                    | Opcode::CleanupRet
+            ) {
+                return true;
+            }
+            if matches!(inst.op, Opcode::Call | Opcode::IndirectCall | Opcode::Invoke)
+                && func
+                    .aux_calls
+                    .get(inst.aux as usize)
+                    .is_some_and(|cd| cd.funclet.is_some())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn func_has_itanium_eh(func: &Function) -> bool {
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            if matches!(
+                func.insts[iid.index()].op,
+                Opcode::LandingPad | Opcode::Resume
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_pad_parents(func: &Function) -> FxHashMap<ValueId, Option<ValueId>> {
+    let mut parents: FxHashMap<ValueId, Option<ValueId>> = FxHashMap::default();
+    let mut catch_switch_of: Vec<(ValueId, ValueId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::CatchSwitch => {
+                    if let Some(EhAux::CatchSwitch { parent_pad, .. }) =
+                        func.aux_eh.get(inst.aux as usize)
+                    {
+                        parents.insert(inst.result, *parent_pad);
+                    }
+                }
+                Opcode::CleanupPad => {
+                    let parent = if inst.flags.contains(InstFlags::HAS_PARENT_PAD) {
+                        func.inst_raw_operands(&inst).first().copied().map(ValueId::new)
+                    } else {
+                        None
+                    };
+                    parents.insert(inst.result, parent);
+                }
+                Opcode::CatchPad => {
+                    if let Some(&sw_raw) = func.inst_raw_operands(&inst).first() {
+                        catch_switch_of.push((inst.result, ValueId::new(sw_raw)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (cp, sw) in catch_switch_of {
+        let p = parents.get(&sw).copied().flatten();
+        parents.insert(cp, p);
+    }
+    parents
+}
+
+/// Returns `true` iff `unwind_bb`'s first non-Phi instruction is a root-level
+/// (`parent_pad == None`) Win64 SEH `CleanupPad` or `CatchSwitch`.
+fn is_root_seh_unwind_target(func: &Function, unwind_bb: BlockId) -> bool {
+    let Some(first_iid) = func
+        .block_insts(unwind_bb)
+        .find(|&iid| func.insts[iid.index()].op != Opcode::Phi)
+    else {
+        return false;
+    };
+    let inst = func.insts[first_iid.index()];
+    match inst.op {
+        Opcode::CleanupPad => !inst.flags.contains(InstFlags::HAS_PARENT_PAD),
+        Opcode::CatchSwitch => matches!(
+            func.aux_eh.get(inst.aux as usize),
+            Some(EhAux::CatchSwitch {
+                parent_pad: None,
+                ..
+            })
+        ),
+        _ => false,
+    }
+}
+
+fn call_arg_operands<'a>(func: &'a Function, call_inst: &Inst) -> &'a [u32] {
+    let ops = func.inst_raw_operands(call_inst);
+    if call_inst.op == Opcode::Invoke {
+        ops.get(2..).unwrap_or(&[])
+    } else {
+        ops
+    }
+}
+
+/// Inspects `unwind_bb` to verify it is a pure `cleanup=true []` Itanium `LandingPad`
+/// with no `Phi`s and at most one immediately following `ExtractResult(lp, 0)` (exception ptr).
+/// Returns `Some((lp_iid, opt_exn_extract))` if safe to split for inlined `Resume` routing.
+fn inspect_cleanup_landingpad(
+    caller: &Function,
+    unwind_bb: BlockId,
+) -> Option<(InstId, Option<(InstId, ValueId)>)> {
+    let mut iter = caller.block_insts(unwind_bb);
+    let lp_iid = iter.next()?;
+    let lp_inst = caller.insts[lp_iid.index()];
+    if lp_inst.op != Opcode::LandingPad {
+        return None;
+    }
+    let Some(EhAux::LandingPad {
+        is_cleanup: true,
+        clauses,
+        ..
+    }) = caller.aux_eh.get(lp_inst.aux as usize)
+    else {
+        return None;
+    };
+    if !clauses.is_empty() {
+        return None;
+    }
+    let lp_res = lp_inst.result;
+    if lp_res.is_invalid() {
+        return Some((lp_iid, None));
+    }
+
+    // Count all uses of `lp_res` across the entire caller.
+    let mut use_insts: Vec<InstId> = Vec::new();
+    for bi in 0..caller.blocks.len() {
+        for iid in caller.block_insts(BlockId::from_usize(bi)) {
+            let mut uses_lp = false;
+            for_each_inst_value_use(caller, &caller.insts[iid.index()], |v| {
+                if v == lp_res {
+                    uses_lp = true;
+                }
+            });
+            if uses_lp {
+                use_insts.push(iid);
+            }
+        }
+    }
+    if use_insts.is_empty() {
+        return Some((lp_iid, None));
+    }
+    if use_insts.len() == 1 {
+        let exn_iid = use_insts[0];
+        let next_iid = iter.next()?;
+        if exn_iid == next_iid {
+            let exn_inst = caller.insts[exn_iid.index()];
+            if exn_inst.op == Opcode::ExtractResult
+                && exn_inst.aux == 0
+                && exn_inst.result.is_valid()
+                && caller.value_type(exn_inst.result) == Some(TypeId::PTR)
+            {
+                return Some((lp_iid, Some((exn_iid, exn_inst.result))));
+            }
+        }
+    }
+    None
+}
+
+fn is_callee_inlinable(
+    caller: &Function,
+    callee: &Function,
+    call_inst: &Inst,
+    invoke_targets: Option<(BlockId, BlockId)>,
+    caller_pad: Option<ValueId>,
+) -> bool {
+    let is_invoke_site = invoke_targets.is_some();
+    if callee.blocks.is_empty() || callee.meta.no_inline || callee.sig.variadic {
+        return false;
+    }
+    if callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline {
+        return false;
+    }
+    if matches!(
+        callee.meta.linkage,
+        Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+    ) {
+        return false;
+    }
+    if callee.meta.calling_conv == CallingConv::Naked {
+        return false;
+    }
+    if !callee
+        .meta
+        .target_features
+        .is_subset_of(&caller.meta.target_features)
+    {
+        return false;
+    }
+    if callee.sig.returns.len() > 2 {
+        return false;
+    }
+    for (idx, attr) in callee.sig.param_attrs.iter().enumerate() {
+        if let ParamKind::ByVal { size, align } = attr.kind
+            && (size == 0
+                || align == 0
+                || !align.is_power_of_two()
+                || callee.sig.params.get(idx) != Some(&TypeId::PTR))
+        {
+            return false;
+        }
+    }
+
+    // Prevent u16 aux table overflow on large callers.
+    let max_aux = (u16::MAX as usize) - 16;
+    if caller.aux_calls.len() + callee.aux_calls.len() >= max_aux
+        || caller.aux_eh.len() + callee.aux_eh.len() >= max_aux
+        || caller.aux_switches.len() + callee.aux_switches.len() >= max_aux
+        || caller.aux_shuffles.len() + callee.aux_shuffles.len() >= max_aux
+        || caller.aux_asm.len() + callee.aux_asm.len() >= max_aux
+    {
+        return false;
+    }
+
+    // Verify call argument count & types match callee signature exactly.
+    let call_ops = call_arg_operands(caller, call_inst);
+    if call_ops.len() != callee.params.len() {
+        return false;
+    }
+    for (idx, &raw_arg) in call_ops.iter().enumerate() {
+        if caller.value_type(ValueId::new(raw_arg)) != callee.sig.params.get(idx).copied() {
+            return false;
+        }
+    }
+
+    // Classify callee EH usage:
+    // - Always reject TailCall and `InlineAsm { may_unwind }` at an `Invoke` site.
+    // - Inside a caller SEH funclet (`caller_pad.is_some()`), allow EH-free callees (attaching
+    //   `caller_pad` to cloned calls/invokes). Keep SEH callees gated inside caller pads because
+    //   `wz-x86_64/src/seh.rs` rejects nested SEH pads inside `CatchPad` and non-terminate nested
+    //   pads inside `CleanupPad`.
+    // - At a root `Call` or `Invoke` site (`caller_pad.is_none()`), allow Win64 SEH callees
+    //   (rejecting mixing with Itanium EH, and requiring a root SEH unwind target at `Invoke`).
+    // - Itanium EH callees keep their existing compatibility checks (no SEH caller, matching
+    //   personality, pure cleanup landing pad when callee has `Resume`).
+    let mut callee_has_itanium_eh = false;
+    let mut callee_has_resume = false;
+    let mut callee_has_seh = false;
+    for bi in 0..callee.blocks.len() {
+        for iid in callee.block_insts(BlockId::from_usize(bi)) {
+            let inst = callee.insts[iid.index()];
+            match inst.op {
+                Opcode::TailCall => return false,
+                Opcode::CatchSwitch
+                | Opcode::CatchPad
+                | Opcode::CleanupPad
+                | Opcode::CatchRet
+                | Opcode::CleanupRet => {
+                    callee_has_seh = true;
+                }
+                Opcode::Invoke | Opcode::LandingPad => {
+                    if inst.op == Opcode::LandingPad {
+                        callee_has_itanium_eh = true;
+                    } else if callee
+                        .aux_calls
+                        .get(inst.aux as usize)
+                        .is_some_and(|cd| cd.funclet.is_some())
+                    {
+                        callee_has_seh = true;
+                    }
+                    // Note: an `Invoke` with `funclet: None` can belong to either Itanium EH or
+                    // Win64 SEH; its target pad kind (`LandingPad` vs `CatchSwitch`/`CleanupPad`)
+                    // is checked when scanning those pad opcodes.
+                }
+                Opcode::Resume => {
+                    let ops = callee.inst_raw_operands(&inst);
+                    if ops.len() != 1
+                        || callee.value_type(ValueId::new(ops[0])) != Some(TypeId::PTR)
+                    {
+                        return false;
+                    }
+                    callee_has_itanium_eh = true;
+                    callee_has_resume = true;
+                }
+                Opcode::InlineAsm
+                    if is_invoke_site
+                        && callee
+                            .aux_asm
+                            .get(inst.aux as usize)
+                            .is_some_and(|a| a.options.may_unwind) =>
+                {
+                    return false;
+                }
+                Opcode::Call | Opcode::IndirectCall
+                    if callee
+                        .aux_calls
+                        .get(inst.aux as usize)
+                        .is_some_and(|cd| cd.funclet.is_some()) =>
+                {
+                    callee_has_seh = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if callee_has_seh {
+        if caller_pad.is_some() || callee_has_itanium_eh || func_has_itanium_eh(caller) {
+            return false;
+        }
+        if let (Some(cp), Some(ep)) = (caller.meta.personality, callee.meta.personality)
+            && cp != ep
+        {
+            return false;
+        }
+        if let Some((_, unwind_bb)) = invoke_targets
+            && !is_root_seh_unwind_target(caller, unwind_bb)
+        {
+            return false;
+        }
+    }
+
+    if callee_has_itanium_eh {
+        if caller_pad.is_some() || func_has_seh(caller) {
+            return false;
+        }
+        if let (Some(cp), Some(ep)) = (caller.meta.personality, callee.meta.personality)
+            && cp != ep
+        {
+            return false;
+        }
+        if let Some((_, unwind_bb)) = invoke_targets
+            && callee_has_resume
+            && inspect_cleanup_landingpad(caller, unwind_bb).is_none()
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn count_live_insts(func: &Function) -> usize {
+    (0..func.blocks.len())
+        .map(|bi| func.block_insts(BlockId::from_usize(bi)).count())
+        .sum()
+}
+
+/// Counts substantive IR instructions for the inline cost model, excluding
+/// zero-cost constants, lifetime markers, trivial jumps/returns, and slot/global
+/// address definitions that fold into addressing modes or disappear after inlining.
+fn count_cost_insts(func: &Function, discount_cold: bool, cold_tiers: Option<&[Tier]>) -> usize {
+    let mut hot = 0usize;
+    let mut cold = 0usize;
+    for bi in 0..func.blocks.len() {
+        let is_cold = discount_cold
+            && (func.blocks[bi].cold
+                || cold_tiers.is_some_and(|tiers| tiers.get(bi).copied() == Some(Tier::Cold)));
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            match func.insts[iid.index()].op {
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+                | Opcode::Jump
+                | Opcode::Return
+                | Opcode::ExtractResult
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal => {}
+                _ => {
+                    if is_cold {
+                        cold += 1;
+                    } else {
+                        hot += 1;
+                    }
+                }
+            }
+        }
+    }
+    hot + (cold / 4)
+}
+
+fn compute_inline_cost(
+    caller: &Function,
+    callee: &Function,
+    call_inst: &Inst,
+    callee_inst_count: u32,
+    caller_site_count: usize,
+) -> u32 {
+    let base = callee_inst_count.saturating_mul(4);
+
+    let mut const_arg_bonus: u32 = 0;
+    let mut slot_arg_bonus: u32 = 0;
+    for &raw_arg in call_arg_operands(caller, call_inst) {
+        let v = ValueId::new(raw_arg);
+        if const_int_of(caller, v).is_some() {
+            const_arg_bonus = const_arg_bonus.saturating_add(8);
+        } else if let Some(meta) = caller.value_meta(v)
+            && !meta.flags.contains(ValueFlags::IS_PARAM)
+            && caller
+                .insts
+                .get(meta.def as usize)
+                .is_some_and(|i| i.op == Opcode::AddrOfSlot)
+        {
+            // Passing a local StackSlot (e.g. `sret` or `&mut local`) exposes it to SROA/mem2reg.
+            slot_arg_bonus = slot_arg_bonus.saturating_add(16).min(32);
+        }
+    }
+
+    let single_caller_bonus: u32 = if caller_site_count == 1
+        && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+    {
+        24
+    } else if caller_site_count == 1 {
+        12
+    } else {
+        0
+    };
+
+    let hint_bonus: u32 = if callee.meta.inline_hint { 40 } else { 0 };
+
+    base.saturating_sub(const_arg_bonus)
+        .saturating_sub(slot_arg_bonus)
+        .saturating_sub(single_caller_bonus)
+        .saturating_sub(hint_bonus)
+}
+
+/// If every live use of `pair_val` in `func` is `ExtractResult(pair_val, lane)`,
+/// returns `Some(vec![(extract_iid, lane), ...])`. Otherwise returns `None`.
+fn collect_only_pair_extracts(func: &Function, pair_val: ValueId) -> Option<Vec<(InstId, u16)>> {
+    let mut extracts = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let mut uses_pair = false;
+            for_each_inst_value_use(func, &inst, |v| {
+                if v == pair_val {
+                    uses_pair = true;
+                }
+            });
+            if !uses_pair {
+                continue;
+            }
+            if inst.op == Opcode::ExtractResult && inst.aux <= 1 {
+                extracts.push((iid, inst.aux));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(extracts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_call_site(
+    caller: &mut Function,
+    callee: &Function,
+    call_bb: BlockId,
+    call_iid: InstId,
+    call_site_tier: Tier,
+    block_tiers: &mut Vec<Tier>,
+    pair_extracts: Option<Vec<(InstId, u16)>>,
+    invoke_targets: Option<(BlockId, BlockId)>,
+    caller_pad: Option<ValueId>,
+    ptr_int_ty: TypeId,
+) {
+    let call_inst = caller.insts[call_iid.index()];
+    let call_result = call_inst.result;
+    let call_args: Vec<ValueId> = call_arg_operands(caller, &call_inst)
+        .iter()
+        .map(|&w| ValueId::new(w))
+        .collect();
+
+    // Propagate personality when inlining an EH-containing callee into a personality-free caller.
+    if caller.meta.personality.is_none() && callee.meta.personality.is_some() {
+        caller.meta.personality = callee.meta.personality;
+    }
+
+    // 1. Create `cont_bb` receiving callee returns.
+    let cont_bb = caller.create_block();
+    caller.blocks[cont_bb.index()].cold = caller.blocks[call_bb.index()].cold;
+    caller.blocks[cont_bb.index()].region = caller.blocks[call_bb.index()].region;
+    ensure_tier_slot(block_tiers, cont_bb, call_site_tier);
+
+    if let Some((normal_bb, _unwind_bb)) = invoke_targets {
+        // `Invoke` is already `call_bb`'s terminator: `cont_bb` simply jumps to `normal_bb`.
+        append_jump(caller, cont_bb, normal_bb);
+        rename_phi_pred(caller, normal_bb, call_bb, cont_bb);
+    } else {
+        // Move any branch_weights attached to `call_bb` over to `cont_bb` since `call_bb`'s
+        // original terminator is moving to `cont_bb`.
+        for entry in &mut caller.branch_weights {
+            if entry.0 == call_bb {
+                entry.0 = cont_bb;
+            }
+        }
+
+        // Collect instructions strictly after `call_iid` and re-link them into `cont_bb`.
+        let mut after_insts = Vec::new();
+        let mut cur = caller.inst_links[call_iid.index()].next;
+        while cur.is_valid() {
+            after_insts.push(cur);
+            cur = caller.inst_links[cur.index()].next;
+        }
+        for iid in after_insts {
+            move_inst_to_block_end(caller, iid, cont_bb);
+        }
+
+        // Rewrite Phi predecessors in every successor of `cont_bb` (`call_bb` -> `cont_bb`).
+        let cont_last = caller.blocks[cont_bb.index()].last_inst;
+        if cont_last.is_valid() {
+            let term = caller.insts[cont_last.index()];
+            let mut succs: Vec<BlockId> = Vec::new();
+            caller.for_each_terminator_succ(&term, |succ| {
+                if !succs.contains(&succ) {
+                    succs.push(succ);
+                }
+            });
+            for succ in succs {
+                rename_phi_pred(caller, succ, call_bb, cont_bb);
+            }
+        }
+    }
+
+    // Unlink the Call/Invoke instruction cleanly.
+    unlink_inst_clean(caller, call_iid);
+
+    // 2. Clone callee StackSlots.
+    let mut slot_map: Vec<SlotId> = Vec::with_capacity(callee.slots.len());
+    for slot in &callee.slots {
+        slot_map.push(caller.create_slot(slot.clone()));
+    }
+
+    // 3. Clone callee Blocks (`block_map` = entry block for each callee block; `tail_block_map` =
+    //    block holding that callee block's terminator after any Call -> Invoke block splits).
+    let mut block_map: Vec<BlockId> = Vec::with_capacity(callee.blocks.len());
+    for blk in &callee.blocks {
+        let new_bb = caller.create_block();
+        let is_cold = blk.cold || caller.blocks[call_bb.index()].cold;
+        caller.blocks[new_bb.index()].cold = is_cold;
+        let tier = if is_cold { Tier::Cold } else { call_site_tier };
+        ensure_tier_slot(block_tiers, new_bb, tier);
+        block_map.push(new_bb);
+    }
+    let mut tail_block_map: Vec<BlockId> = block_map.clone();
+
+    // 4. Pre-allocate cloned ValueIds (so forward Phi references resolve cleanly).
+    //    For `ParamKind::ByVal { size, align }` parameters, allocate a private caller stack slot,
+    //    emit a `Memcpy` from the caller's argument pointer into that slot in `call_bb` (before
+    //    jumping into `callee_entry`), and bind the callee parameter to `AddrOfSlot(new_slot)`.
+    let callee_entry = block_map[0];
+    let mut val_map: Vec<ValueId> = vec![ValueId::INVALID; callee.values.len()];
+    for (idx, &param_vid) in callee.params.iter().enumerate() {
+        if let Some(ParamKind::ByVal { size, align }) =
+            callee.sig.param_attrs.get(idx).map(|a| a.kind)
+        {
+            let new_slot = caller.create_slot(wz_ir::StackSlot {
+                size,
+                align,
+                addr_taken: true,
+                name: None,
+            });
+            let addr_iid = caller.insts.len() as u32;
+            let slot_ptr = caller.alloc_value(addr_iid, TypeId::PTR, ValueFlags::NONE);
+            let (a_start, a_len) = caller.push_operands(&[new_slot.raw()]);
+            let actual_addr_iid = caller.append_inst(
+                call_bb,
+                Inst {
+                    op: Opcode::AddrOfSlot,
+                    flags: InstFlags::NONE,
+                    result: slot_ptr,
+                    ops_start: a_start,
+                    ops_len: a_len,
+                    aux: 0,
+                },
+            );
+            caller.values[slot_ptr.index()].def = actual_addr_iid.raw();
+
+            let len_iid = caller.insts.len() as u32;
+            let len_val = caller.alloc_value(len_iid, ptr_int_ty, ValueFlags::NONE);
+            let cidx = caller.aux_consts.len() as u32;
+            caller.aux_consts.push(wz_ir::ConstData::Int(u128::from(size)));
+            let actual_len_iid = caller.append_inst(
+                call_bb,
+                Inst {
+                    op: Opcode::ConstInt,
+                    flags: InstFlags::NONE,
+                    result: len_val,
+                    ops_start: cidx,
+                    ops_len: 0,
+                    aux: 0,
+                },
+            );
+            caller.values[len_val.index()].def = actual_len_iid.raw();
+
+            let (m_start, m_len) =
+                caller.push_operands(&[slot_ptr.raw(), call_args[idx].raw(), len_val.raw(), align]);
+            caller.append_inst(
+                call_bb,
+                Inst {
+                    op: Opcode::Memcpy,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: m_start,
+                    ops_len: m_len,
+                    aux: 0,
+                },
+            );
+            val_map[param_vid.index()] = slot_ptr;
+        } else {
+            val_map[param_vid.index()] = call_args[idx];
+        }
+    }
+    // Terminate `call_bb` with Jump(callee_entry) after any ByVal copies.
+    append_jump(caller, call_bb, callee_entry);
+    for bi in 0..callee.blocks.len() {
+        for ciid in callee.block_insts(BlockId::from_usize(bi)) {
+            let cinst = callee.insts[ciid.index()];
+            if cinst.op == Opcode::Return || cinst.result.is_invalid() {
+                continue;
+            }
+            let meta = callee.values[cinst.result.index()];
+            let new_vid =
+                caller.alloc_value(0, meta.ty, meta.flags.without(ValueFlags::IS_PARAM));
+            val_map[cinst.result.index()] = new_vid;
+        }
+    }
+
+    // 5. Clone instructions block-by-block:
+    //    - Rewrite `Return` -> `Jump(cont_bb)`.
+    //    - When inlining into an `Invoke(_, unwind_bb)`, rewrite each inner `Call` /
+    //      `IndirectCall` into `Invoke(split_bb, unwind_bb, ...)` so unwinding routes cleanly
+    //      through `unwind_bb`. If the callee has `Resume(exn)` instructions, split `unwind_bb`
+    //      right after its `cleanup=true []` `LandingPad` (and optional `ExtractResult(lp, 0)`)
+    //      into `unwind_cont_bb` and rewrite each `Resume(exn)` -> `Jump(unwind_cont_bb)`.
+    let unwind_dest = invoke_targets.map(|(_, u)| u);
+    let callee_pad_parents = if unwind_dest.is_some() {
+        compute_pad_parents(callee)
+    } else {
+        FxHashMap::default()
+    };
+    let callee_has_resume = unwind_dest.is_some()
+        && (0..callee.blocks.len()).any(|bi| {
+            callee
+                .block_insts(BlockId::from_usize(bi))
+                .any(|iid| callee.insts[iid.index()].op == Opcode::Resume)
+        });
+    let resume_split: Option<(BlockId, BlockId, Option<ValueId>)> = if callee_has_resume {
+        let u_bb = unwind_dest.unwrap();
+        let (lp_iid, exn_opt) = inspect_cleanup_landingpad(caller, u_bb)
+            .expect("is_callee_inlinable verified cleanup landingpad");
+        let unwind_cont_bb = caller.create_block();
+        caller.blocks[unwind_cont_bb.index()].cold = caller.blocks[u_bb.index()].cold;
+        caller.blocks[unwind_cont_bb.index()].region = caller.blocks[u_bb.index()].region;
+        let u_tier = block_tiers
+            .get(u_bb.index())
+            .copied()
+            .unwrap_or(Tier::Cold);
+        ensure_tier_slot(block_tiers, unwind_cont_bb, u_tier);
+
+        for entry in &mut caller.branch_weights {
+            if entry.0 == u_bb {
+                entry.0 = unwind_cont_bb;
+            }
+        }
+
+        let split_after = exn_opt.map_or(lp_iid, |(exn_iid, _)| exn_iid);
+        let mut after_u = Vec::new();
+        let mut cur = caller.inst_links[split_after.index()].next;
+        while cur.is_valid() {
+            after_u.push(cur);
+            cur = caller.inst_links[cur.index()].next;
+        }
+        for iid in after_u {
+            move_inst_to_block_end(caller, iid, unwind_cont_bb);
+        }
+
+        let cont_last = caller.blocks[unwind_cont_bb.index()].last_inst;
+        if cont_last.is_valid() {
+            let term = caller.insts[cont_last.index()];
+            let mut succs: Vec<BlockId> = Vec::new();
+            caller.for_each_terminator_succ(&term, |succ| {
+                if !succs.contains(&succ) {
+                    succs.push(succ);
+                }
+            });
+            for succ in succs {
+                rename_phi_pred(caller, succ, u_bb, unwind_cont_bb);
+            }
+        }
+        append_jump(caller, u_bb, unwind_cont_bb);
+        Some((u_bb, unwind_cont_bb, exn_opt.map(|(_, v)| v)))
+    } else {
+        None
+    };
+
+    let mut ret_edges: Vec<(BlockId, Vec<ValueId>)> = Vec::new();
+    let mut resume_edges: Vec<(BlockId, ValueId)> = Vec::new();
+    let mut unwind_sources: Vec<BlockId> = Vec::new();
+    let mut cloned_phis: Vec<(InstId, InstId)> = Vec::new();
+
+    for bi in 0..callee.blocks.len() {
+        let src_bb = BlockId::from_usize(bi);
+        let mut cur_dst_bb = block_map[bi];
+        for ciid in callee.block_insts(src_bb) {
+            let cinst = callee.insts[ciid.index()];
+            if cinst.op == Opcode::Return {
+                let ret_vals: Vec<ValueId> = callee
+                    .inst_raw_operands(&cinst)
+                    .iter()
+                    .map(|&w| val_map[ValueId::new(w).index()])
+                    .collect();
+                ret_edges.push((cur_dst_bb, ret_vals));
+                append_jump(caller, cur_dst_bb, cont_bb);
+                continue;
+            }
+
+            if cinst.op == Opcode::Resume
+                && let Some((_, unwind_cont_bb, _)) = resume_split
+            {
+                let ops = callee.inst_raw_operands(&cinst);
+                let exn_v = val_map[ValueId::new(ops[0]).index()];
+                resume_edges.push((cur_dst_bb, exn_v));
+                append_jump(caller, cur_dst_bb, unwind_cont_bb);
+                continue;
+            }
+
+            if let Some(u_bb) = unwind_dest
+                && matches!(cinst.op, Opcode::Call | Opcode::IndirectCall)
+                && callee
+                    .aux_calls
+                    .get(cinst.aux as usize)
+                    .is_some_and(|cd| cd.funclet.is_none())
+            {
+                let next_bb = caller.create_block();
+                caller.blocks[next_bb.index()].cold = caller.blocks[cur_dst_bb.index()].cold;
+                caller.blocks[next_bb.index()].region = caller.blocks[cur_dst_bb.index()].region;
+                let cur_tier = block_tiers
+                    .get(cur_dst_bb.index())
+                    .copied()
+                    .unwrap_or(call_site_tier);
+                ensure_tier_slot(block_tiers, next_bb, cur_tier);
+
+                let new_res = if cinst.result.is_valid() {
+                    val_map[cinst.result.index()]
+                } else {
+                    ValueId::INVALID
+                };
+                let ops = callee.inst_raw_operands(&cinst);
+                let mut words = Vec::with_capacity(ops.len() + 2);
+                words.push(next_bb.raw());
+                words.push(u_bb.raw());
+                for &w in ops {
+                    words.push(val_map[ValueId::new(w).index()].raw());
+                }
+                let (ops_start, ops_len) = caller.push_operands(&words);
+                let mut cd = callee.aux_calls[cinst.aux as usize].clone();
+                cd.funclet = caller_pad;
+                let call_idx = caller.aux_calls.len() as u16;
+                caller.aux_calls.push(cd);
+
+                let invoke_inst = Inst {
+                    op: Opcode::Invoke,
+                    flags: cinst.flags,
+                    result: new_res,
+                    ops_start,
+                    ops_len,
+                    aux: call_idx,
+                };
+                let new_iid = caller.append_inst(cur_dst_bb, invoke_inst);
+                if new_res.is_valid() {
+                    caller.values[new_res.index()].def = new_iid.raw();
+                }
+                unwind_sources.push(cur_dst_bb);
+                cur_dst_bb = next_bb;
+                continue;
+            }
+
+            let (cloned, wired_to_caller_unwind) = clone_inst(
+                caller,
+                callee,
+                &cinst,
+                &val_map,
+                &block_map,
+                &slot_map,
+                unwind_dest,
+                caller_pad,
+                &callee_pad_parents,
+            );
+            if wired_to_caller_unwind {
+                unwind_sources.push(cur_dst_bb);
+            }
+            let new_res = cloned.result;
+            let is_phi = cloned.op == Opcode::Phi;
+            let new_iid = caller.append_inst(cur_dst_bb, cloned);
+            if new_res.is_valid() {
+                caller.values[new_res.index()].def = new_iid.raw();
+            }
+            if is_phi {
+                cloned_phis.push((ciid, new_iid));
+            }
+        }
+        tail_block_map[bi] = cur_dst_bb;
+    }
+
+    // Rewrite cloned Phi predecessor blocks using `tail_block_map` (handles split blocks cleanly).
+    if unwind_dest.is_some() && !cloned_phis.is_empty() {
+        for (src_phi_iid, dst_phi_iid) in cloned_phis {
+            let src_ops = callee.inst_raw_operands(&callee.insts[src_phi_iid.index()]);
+            let mut words = Vec::with_capacity(src_ops.len());
+            let mut i = 0;
+            while i + 1 < src_ops.len() {
+                let pred_bi = BlockId::new(src_ops[i]).index();
+                words.push(tail_block_map[pred_bi].raw());
+                words.push(val_map[ValueId::new(src_ops[i + 1]).index()].raw());
+                i += 2;
+            }
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            caller.insts[dst_phi_iid.index()].ops_start = ops_start;
+            caller.insts[dst_phi_iid.index()].ops_len = ops_len;
+        }
+    }
+
+    // Update any Phis in `unwind_bb`: replace `(call_bb, v)` with `(src_k, v)` for each
+    // rewritten `Invoke` inside the inlined callee (or drop `(call_bb, v)` for leaf callees).
+    if let Some(u_bb) = unwind_dest {
+        rewrite_phi_pred_multi(caller, u_bb, call_bb, &unwind_sources);
+    }
+
+    // Wire inlined `Resume` exception pointers into `unwind_cont_bb` via a Phi.
+    if let Some((u_bb, unwind_cont_bb, Some(orig_exn))) = resume_split
+        && !resume_edges.is_empty()
+    {
+        let mut words = Vec::with_capacity((resume_edges.len() + 1) * 2);
+        words.push(u_bb.raw());
+        words.push(orig_exn.raw());
+        for (r_bb, r_exn) in resume_edges {
+            words.push(r_bb.raw());
+            words.push(r_exn.raw());
+        }
+        let (ops_start, ops_len) = caller.push_operands(&words);
+        let next_iid = caller.insts.len() as u32;
+        let phi_vid = caller.alloc_value(next_iid, TypeId::PTR, ValueFlags::NONE);
+        replace_all_uses_with(caller, orig_exn, phi_vid);
+        let phi = Inst {
+            op: Opcode::Phi,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start,
+            ops_len,
+            result: phi_vid,
+        };
+        insert_at_block_top(caller, unwind_cont_bb, phi);
+    }
+
+    // Clone branch_weights and non-param value_ranges from callee.
+    for &(cb, tw, fw) in &callee.branch_weights {
+        if cb.is_valid() && cb.index() < tail_block_map.len() {
+            let mapped = tail_block_map[cb.index()];
+            let last = caller.blocks[mapped.index()].last_inst;
+            if last.is_valid() && caller.insts[last.index()].op == Opcode::Branch {
+                caller.set_branch_weight(mapped, tw, fw);
+            }
+        }
+    }
+    for &(cv, range) in &callee.value_ranges {
+        if cv.is_valid()
+            && cv.index() < callee.values.len()
+            && !callee.values[cv.index()].flags.contains(ValueFlags::IS_PARAM)
+        {
+            let mapped = val_map[cv.index()];
+            if mapped.is_valid() {
+                caller.set_value_range(mapped, range);
+            }
+        }
+    }
+
+    // 6. Wire callee return value(s) into `cont_bb` and replace all uses of `call_result`.
+    if call_result.is_valid() {
+        match callee.sig.returns.len() {
+            1 => {
+                let ret_ty = callee.sig.returns[0];
+                let merged = merge_return_lane(caller, cont_bb, ret_ty, &ret_edges, 0);
+                replace_all_uses_with(caller, call_result, merged);
+            }
+            2 => {
+                let r0 = merge_return_lane(caller, cont_bb, callee.sig.returns[0], &ret_edges, 0);
+                let r1 = merge_return_lane(caller, cont_bb, callee.sig.returns[1], &ret_edges, 1);
+                if let Some(extracts) = pair_extracts {
+                    let mut repls: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+                    for &(eiid, lane) in &extracts {
+                        let eres = caller.insts[eiid.index()].result;
+                        let target_val = if lane == 0 { r0 } else { r1 };
+                        if eres != target_val {
+                            repls.insert(eres, target_val);
+                        }
+                    }
+                    batch_replace_uses(caller, &repls);
+                    for (eiid, _) in extracts {
+                        unlink_inst_clean(caller, eiid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_return_lane(
+    caller: &mut Function,
+    cont_bb: BlockId,
+    ty: TypeId,
+    ret_edges: &[(BlockId, Vec<ValueId>)],
+    lane: usize,
+) -> ValueId {
+    if ret_edges.is_empty() {
+        // Callee never returns (unreachable continuation): materialize undef at top of `cont_bb`.
+        let next_iid = caller.insts.len() as u32;
+        let vid = caller.alloc_value(next_iid, ty, ValueFlags::NONE);
+        let inst = Inst {
+            op: Opcode::ConstUndef,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start: 0,
+            ops_len: 0,
+            result: vid,
+        };
+        insert_at_block_top(caller, cont_bb, inst);
+        vid
+    } else if ret_edges.len() == 1 {
+        ret_edges[0].1[lane]
+    } else {
+        let mut words = Vec::with_capacity(ret_edges.len() * 2);
+        for (pred_bb, vals) in ret_edges {
+            words.push(pred_bb.raw());
+            words.push(vals[lane].raw());
+        }
+        let (ops_start, ops_len) = caller.push_operands(&words);
+        let next_iid = caller.insts.len() as u32;
+        let vid = caller.alloc_value(next_iid, ty, ValueFlags::NONE);
+        let phi = Inst {
+            op: Opcode::Phi,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start,
+            ops_len,
+            result: vid,
+        };
+        insert_at_block_top(caller, cont_bb, phi);
+        vid
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_inst(
+    caller: &mut Function,
+    callee: &Function,
+    cinst: &Inst,
+    val_map: &[ValueId],
+    block_map: &[BlockId],
+    slot_map: &[SlotId],
+    unwind_dest: Option<BlockId>,
+    caller_pad: Option<ValueId>,
+    callee_pad_parents: &FxHashMap<ValueId, Option<ValueId>>,
+) -> (Inst, bool) {
+    let new_res = if cinst.result.is_valid() {
+        val_map[cinst.result.index()]
+    } else {
+        ValueId::INVALID
+    };
+    let ops = callee.inst_raw_operands(cinst);
+    let map_v = |w: u32| val_map[ValueId::new(w).index()].raw();
+    let map_b = |w: u32| block_map[BlockId::new(w).index()].raw();
+    let map_s = |w: u32| slot_map[SlotId::new(w).index()].raw();
+    let mut wired_to_caller_unwind = false;
+
+    let inst = match cinst.op {
+        Opcode::ConstInt | Opcode::ConstFloat | Opcode::ConstVec => {
+            let cidx = caller.aux_consts.len() as u32;
+            caller
+                .aux_consts
+                .push(callee.aux_consts[cinst.ops_start as usize]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start: cidx,
+                ops_len: 0,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::ConstZero
+        | Opcode::ConstUndef
+        | Opcode::ConstPoison
+        | Opcode::Fence
+        | Opcode::Unreachable
+        | Opcode::Trap => Inst {
+            op: cinst.op,
+            flags: cinst.flags,
+            result: new_res,
+            ops_start: 0,
+            ops_len: 0,
+            aux: cinst.aux,
+        },
+        Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+            let (ops_start, ops_len) = caller.push_operands(&[map_s(ops[0])]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::AddrOfGlobal => {
+            let (ops_start, ops_len) = caller.push_operands(&[ops[0]]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Jump => {
+            let (ops_start, ops_len) = caller.push_operands(&[map_b(ops[0])]);
+            Inst {
+                op: Opcode::Jump,
+                flags: cinst.flags,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Branch => {
+            let (ops_start, ops_len) =
+                caller.push_operands(&[map_v(ops[0]), map_b(ops[1]), map_b(ops[2])]);
+            Inst {
+                op: Opcode::Branch,
+                flags: cinst.flags,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Switch => {
+            let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0]), map_b(ops[1])]);
+            let old_sw = &callee.aux_switches[cinst.aux as usize];
+            let new_cases = old_sw
+                .cases
+                .iter()
+                .map(|&(k, b)| (k, block_map[b.index()]))
+                .collect();
+            let sw_idx = caller.aux_switches.len() as u16;
+            caller.aux_switches.push(SwitchData { cases: new_cases });
+            Inst {
+                op: Opcode::Switch,
+                flags: cinst.flags,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: sw_idx,
+            }
+        }
+        Opcode::Phi => {
+            let mut words = Vec::with_capacity(ops.len());
+            let mut i = 0;
+            while i + 1 < ops.len() {
+                words.push(map_b(ops[i]));
+                words.push(map_v(ops[i + 1]));
+                i += 2;
+            }
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            Inst {
+                op: Opcode::Phi,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Call | Opcode::IndirectCall => {
+            let words: Vec<u32> = ops.iter().map(|&w| map_v(w)).collect();
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            let mut cd = callee.aux_calls[cinst.aux as usize].clone();
+            cd.funclet = cd.funclet.map(|tok| val_map[tok.index()]).or(caller_pad);
+            let call_idx = caller.aux_calls.len() as u16;
+            caller.aux_calls.push(cd);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: call_idx,
+            }
+        }
+        Opcode::Invoke => {
+            let mut words = Vec::with_capacity(ops.len());
+            if ops.len() >= 2 {
+                words.push(map_b(ops[0]));
+                words.push(map_b(ops[1]));
+                for &w in &ops[2..] {
+                    words.push(map_v(w));
+                }
+            }
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            let mut cd = callee.aux_calls[cinst.aux as usize].clone();
+            cd.funclet = cd.funclet.map(|tok| val_map[tok.index()]).or(caller_pad);
+            let call_idx = caller.aux_calls.len() as u16;
+            caller.aux_calls.push(cd);
+            Inst {
+                op: Opcode::Invoke,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: call_idx,
+            }
+        }
+        Opcode::CatchSwitch => {
+            let (new_parent, new_handlers, new_unwind) = match &callee.aux_eh[cinst.aux as usize] {
+                EhAux::CatchSwitch {
+                    parent_pad,
+                    handlers,
+                    unwind_dest: src_unwind,
+                } => {
+                    let mapped_parent = parent_pad.map(|p| val_map[p.index()]).or(caller_pad);
+                    let mapped_handlers =
+                        handlers.iter().map(|h| block_map[h.index()]).collect();
+                    let mapped_unwind = match src_unwind {
+                        Some(u) => Some(block_map[u.index()]),
+                        None if parent_pad.is_none() && unwind_dest.is_some() => {
+                            wired_to_caller_unwind = true;
+                            unwind_dest
+                        }
+                        None => None,
+                    };
+                    (mapped_parent, mapped_handlers, mapped_unwind)
+                }
+                _ => unreachable!("CatchSwitch aux must be EhAux::CatchSwitch"),
+            };
+            let eh_idx = caller.aux_eh.len() as u16;
+            caller.aux_eh.push(EhAux::CatchSwitch {
+                parent_pad: new_parent,
+                handlers: new_handlers,
+                unwind_dest: new_unwind,
+            });
+            Inst {
+                op: Opcode::CatchSwitch,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start: 0,
+                ops_len: 0,
+                aux: eh_idx,
+            }
+        }
+        Opcode::CatchPad => {
+            let words: Vec<u32> = ops.iter().map(|&w| map_v(w)).collect();
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            Inst {
+                op: Opcode::CatchPad,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::CleanupPad => {
+            let (flags, words): (InstFlags, Vec<u32>) =
+                if !cinst.flags.contains(InstFlags::HAS_PARENT_PAD)
+                    && let Some(cpad) = caller_pad
+                {
+                    let mut w = Vec::with_capacity(ops.len() + 1);
+                    w.push(cpad.raw());
+                    w.extend(ops.iter().map(|&v| map_v(v)));
+                    (
+                        InstFlags(cinst.flags.raw() | InstFlags::HAS_PARENT_PAD.raw()),
+                        w,
+                    )
+                } else {
+                    (cinst.flags, ops.iter().map(|&w| map_v(w)).collect())
+                };
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            Inst {
+                op: Opcode::CleanupPad,
+                flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::CatchRet => {
+            let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0]), map_b(ops[1])]);
+            Inst {
+                op: Opcode::CatchRet,
+                flags: cinst.flags,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::CleanupRet => {
+            let orig_pad = ValueId::new(ops[0]);
+            if cinst.flags.contains(InstFlags::HAS_UNWIND_DEST) {
+                let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0]), map_b(ops[1])]);
+                Inst {
+                    op: Opcode::CleanupRet,
+                    flags: cinst.flags,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux: cinst.aux,
+                }
+            } else if caller_pad.is_none()
+                && let Some(u_bb) = unwind_dest
+                && callee_pad_parents.get(&orig_pad).copied().flatten().is_none()
+            {
+                wired_to_caller_unwind = true;
+                let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0]), u_bb.raw()]);
+                Inst {
+                    op: Opcode::CleanupRet,
+                    flags: InstFlags(cinst.flags.raw() | InstFlags::HAS_UNWIND_DEST.raw()),
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux: cinst.aux,
+                }
+            } else {
+                let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0])]);
+                Inst {
+                    op: Opcode::CleanupRet,
+                    flags: cinst.flags,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux: cinst.aux,
+                }
+            }
+        }
+        Opcode::LandingPad => {
+            let eh_idx = caller.aux_eh.len() as u16;
+            caller.aux_eh.push(callee.aux_eh[cinst.aux as usize].clone());
+            Inst {
+                op: Opcode::LandingPad,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start: 0,
+                ops_len: 0,
+                aux: eh_idx,
+            }
+        }
+        Opcode::Load | Opcode::AtomicLoad => {
+            let (ops_start, ops_len) = caller.push_operands(&[map_v(ops[0]), ops[1]]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+            let (ops_start, ops_len) =
+                caller.push_operands(&[map_v(ops[0]), map_v(ops[1]), ops[2]]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::Memcpy
+        | Opcode::Memmove
+        | Opcode::Memset
+        | Opcode::AtomicCmpXchg
+        | Opcode::VecMaskedLoad
+        | Opcode::VecMaskedStore => {
+            let (ops_start, ops_len) =
+                caller.push_operands(&[map_v(ops[0]), map_v(ops[1]), map_v(ops[2]), ops[3]]);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+        Opcode::VecShuffle => {
+            let words: Vec<u32> = ops.iter().map(|&w| map_v(w)).collect();
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            let shuf_idx = caller.aux_shuffles.len() as u16;
+            caller
+                .aux_shuffles
+                .push(callee.aux_shuffles[cinst.aux as usize]);
+            Inst {
+                op: Opcode::VecShuffle,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: shuf_idx,
+            }
+        }
+        Opcode::InlineAsm => {
+            let mut asm = callee.aux_asm[cinst.aux as usize].clone();
+            for op in &mut asm.operands {
+                match op {
+                    AsmOperandKind::In { value, .. }
+                    | AsmOperandKind::InOut {
+                        in_value: value, ..
+                    }
+                    | AsmOperandKind::InLateOut {
+                        in_value: value, ..
+                    } => {
+                        *value = val_map[value.index()];
+                    }
+                    _ => {}
+                }
+            }
+            let asm_idx = caller.aux_asm.len() as u16;
+            caller.aux_asm.push(asm);
+            Inst {
+                op: Opcode::InlineAsm,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start: 0,
+                ops_len: 0,
+                aux: asm_idx,
+            }
+        }
+        _ => {
+            let words: Vec<u32> = ops.iter().map(|&w| map_v(w)).collect();
+            let (ops_start, ops_len) = caller.push_operands(&words);
+            Inst {
+                op: cinst.op,
+                flags: cinst.flags,
+                result: new_res,
+                ops_start,
+                ops_len,
+                aux: cinst.aux,
+            }
+        }
+    };
+    (inst, wired_to_caller_unwind)
+}
+
+fn rewrite_phi_pred_multi(
+    func: &mut Function,
+    bb: BlockId,
+    old_pred: BlockId,
+    new_preds: &[BlockId],
+) {
+    let phis: Vec<InstId> = func
+        .block_insts(bb)
+        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+        .collect();
+    for pid in phis {
+        let inst = func.insts[pid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        let mut words = Vec::with_capacity(ops.len() + new_preds.len() * 2);
+        let mut changed = false;
+        let mut i = 0;
+        while i + 1 < ops.len() {
+            if ops[i] == old_pred.raw() {
+                changed = true;
+                for &np in new_preds {
+                    words.push(np.raw());
+                    words.push(ops[i + 1]);
+                }
+            } else {
+                words.push(ops[i]);
+                words.push(ops[i + 1]);
+            }
+            i += 2;
+        }
+        if changed {
+            let (ops_start, ops_len) = func.push_operands(&words);
+            func.insts[pid.index()].ops_start = ops_start;
+            func.insts[pid.index()].ops_len = ops_len;
+        }
+    }
+}
+
+/// Replaces unreachable blocks (such as dead `LandingPad` blocks whose last `Invoke` was
+/// inlined as a leaf) with a bare `Unreachable` terminator and strips their incoming edges
+/// from reachable Phis so EH verifier invariants always hold.
+fn prune_unreachable_blocks(func: &mut Function) {
+    if func.blocks.is_empty() {
+        return;
+    }
+    let cfg = CfgInfo::compute(func);
+    let mut any_dead = false;
+    for bi in 1..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if cfg.is_reachable(bb) {
+            continue;
+        }
+        let insts: Vec<InstId> = func.block_insts(bb).collect();
+        if insts.len() == 1 && func.insts[insts[0].index()].op == Opcode::Unreachable {
+            continue;
+        }
+        any_dead = true;
+        for iid in insts {
+            unlink_inst_clean(func, iid);
+        }
+        func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::Unreachable,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: 0,
+                ops_len: 0,
+                aux: 0,
+            },
+        );
+    }
+    if !any_dead {
+        return;
+    }
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if !cfg.is_reachable(bb) {
+            continue;
+        }
+        let phis: Vec<InstId> = func
+            .block_insts(bb)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for pid in phis {
+            let inst = func.insts[pid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            let mut words = Vec::with_capacity(ops.len());
+            let mut changed = false;
+            let mut i = 0;
+            while i + 1 < ops.len() {
+                let pred = BlockId::new(ops[i]);
+                if cfg.is_reachable(pred) {
+                    words.push(ops[i]);
+                    words.push(ops[i + 1]);
+                } else {
+                    changed = true;
+                }
+                i += 2;
+            }
+            if changed {
+                let (ops_start, ops_len) = func.push_operands(&words);
+                func.insts[pid.index()].ops_start = ops_start;
+                func.insts[pid.index()].ops_len = ops_len;
+            }
+        }
+    }
+}
+
+fn ensure_tier_slot(tiers: &mut Vec<Tier>, bb: BlockId, tier: Tier) {
+    if bb.index() >= tiers.len() {
+        tiers.resize(bb.index() + 1, Tier::Default);
+    }
+    tiers[bb.index()] = tier;
+}
+
+fn append_jump(func: &mut Function, bb: BlockId, target: BlockId) {
+    let (ops_start, ops_len) = func.push_operands(&[target.raw()]);
+    func.append_inst(
+        bb,
+        Inst {
+            op: Opcode::Jump,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+}
+
+fn insert_at_block_top(func: &mut Function, bb: BlockId, inst: Inst) -> InstId {
+    let first = func.blocks[bb.index()].first_inst;
+    if first.is_valid() {
+        func.insert_inst_before(first, inst)
+    } else {
+        func.append_inst(bb, inst)
+    }
+}
+
+fn move_inst_to_block_end(func: &mut Function, iid: InstId, dst_bb: BlockId) {
+    func.unlink_inst(iid);
+    let prev = func.blocks[dst_bb.index()].last_inst;
+    func.inst_links[iid.index()] = InstLink {
+        prev,
+        next: InstId::INVALID,
+        block: dst_bb,
+    };
+    if prev.is_valid() {
+        func.inst_links[prev.index()].next = iid;
+    } else {
+        func.blocks[dst_bb.index()].first_inst = iid;
+    }
+    func.blocks[dst_bb.index()].last_inst = iid;
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{
+        FunctionMeta, ICmpPred, InterpConfig, InterpValue, ModuleBuilder, Signature, TargetSpec,
+        TypeId, verify_module,
+    };
+    use wz_target::{CpuFeatures, X86_64Features};
+
+    use super::*;
+    use crate::fuzz::diff_check_module;
+
+    #[test]
+    fn inline_multi_return_callee_with_slot_and_respects_cpu_features_and_cold_tier() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // Multi-return helper with stack slot: if x > 0 { slot = x + 1; ret *slot } else { ret 0 }
+        let helper = mb.declare_function(
+            "helper",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let x = fb.param(0);
+            let s = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            fb.switch_to_block(b0);
+            let zero = fb.const_zero(TypeId::I64);
+            let cond = fb.icmp(ICmpPred::Sgt, x, zero);
+            fb.branch(cond, b1, b2);
+
+            fb.switch_to_block(b1);
+            let one = fb.const_int(TypeId::I64, 1);
+            let inc = fb.add(x, one);
+            let p = fb.addr_of_slot(s);
+            fb.store(p, inc, 8);
+            let ld = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[ld]);
+
+            fb.switch_to_block(b2);
+            fb.ret(&[zero]);
+            fb.finish();
+        }
+
+        // Feature-gated callee requiring AVX2 (cannot inline into baseline caller).
+        let mut avx2_meta = FunctionMeta::new(CpuFeatures::X86_64(X86_64Features::x86_64_v3()));
+        avx2_meta.always_inline = true;
+        let avx2_fn = mb.declare_function_with_meta(
+            "avx2_helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            avx2_meta,
+        );
+        {
+            let mut fb = mb.build_function(avx2_fn);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+
+        // Medium-sized cold-path helper (11 insts => cost 44 > cold O3 budget 20, <= default O3 budget 90)
+        let med_fn = mb.declare_function(
+            "med_cold_helper",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(med_fn);
+            let mut acc = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let one = fb.const_int(TypeId::I64, 1);
+            for _ in 0..9 {
+                acc = fb.add(acc, one);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let caller = mb.declare_function(
+            "caller",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let cond = fb.param(1);
+            let b0 = fb.create_block();
+            let cold_bb = fb.create_block();
+            let hot_bb = fb.create_block();
+            let merge_bb = fb.create_block();
+
+            fb.switch_to_block(b0);
+            fb.set_branch_weight(b0, 1, 1000);
+            fb.branch(cond, cold_bb, hot_bb);
+
+            fb.switch_to_block(cold_bb);
+            // Cold branch calls med_fn (must NOT be inlined under -O3 cold_tier!)
+            let c_res = fb.call(med_fn, &[x], TypeId::I64, None, None).unwrap();
+            fb.jump(merge_bb);
+
+            fb.switch_to_block(hot_bb);
+            let h1 = fb.call(helper, &[x], TypeId::I64, None, None).unwrap();
+            let h2 = fb.call(avx2_fn, &[h1], TypeId::I64, None, None).unwrap();
+            fb.jump(merge_bb);
+
+            fb.switch_to_block(merge_bb);
+            let (_, phi) = fb.phi(TypeId::I64, &[(cold_bb, c_res), (hot_bb, h2)]);
+            fb.ret(&[phi]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).unwrap();
+
+        for (vx, vc) in [(10, false), (-5, false), (7, true)] {
+            diff_check_module(
+                &before,
+                &after,
+                caller,
+                &[InterpValue::i64(vx), InterpValue::bool_val(vc)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+        }
+
+        let cf = after.defined_func(caller).unwrap();
+        let remaining_callees: Vec<FuncId> = (0..cf.blocks.len())
+            .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+            .filter_map(|iid| {
+                let inst = cf.insts[iid.index()];
+                if inst.op == Opcode::Call
+                    && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                {
+                    Some(cid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!remaining_callees.contains(&helper), "helper should be inlined");
+        assert!(
+            remaining_callees.contains(&avx2_fn),
+            "AVX2 callee must NOT be inlined into baseline caller"
+        );
+        assert!(
+            remaining_callees.contains(&med_fn),
+            "cold-tier call site under -O3 must NOT inline medium helper"
+        );
+    }
+
+    #[test]
+    fn inline_invoke_sites_rewrites_inner_calls_and_prunes_dead_landing_pads() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let personality = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let ext_may_unwind = mb.declare_extern(
+            "ext_may_unwind",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+
+        // Leaf callee (no calls): inlining at Invoke should make dead LandingPad prunable.
+        let leaf = mb.declare_function(
+            "leaf_add",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(leaf);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c7 = fb.const_int(TypeId::I64, 7);
+            let sum = fb.add(x, c7);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        // Non-leaf EH-free callee with a Call inside a branch: inlining at Invoke must rewrite
+        // its inner Call into an Invoke targeting the caller's unwind block.
+        let wrapper = mb.declare_function(
+            "wrapper_with_call",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(wrapper);
+            let x = fb.param(0);
+            let slow = fb.param(1);
+            let b0 = fb.create_block();
+            let b_slow = fb.create_block();
+            let b_fast = fb.create_block();
+            let b_merge = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.branch(slow, b_slow, b_fast);
+
+            fb.switch_to_block(b_slow);
+            let r_slow = fb
+                .call(ext_may_unwind, &[x], TypeId::I64, None, None)
+                .unwrap();
+            fb.jump(b_merge);
+
+            fb.switch_to_block(b_fast);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let r_fast = fb.add(x, c1);
+            fb.jump(b_merge);
+
+            fb.switch_to_block(b_merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(b_slow, r_slow), (b_fast, r_fast)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let mut cmeta = FunctionMeta::new(target.features);
+        cmeta.personality = Some(personality);
+        let caller = mb.declare_function_with_meta(
+            "caller_with_invokes",
+            Signature::new(vec![TypeId::I64, TypeId::I1], vec![TypeId::I64], CallingConv::Rust),
+            cmeta,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let slow = fb.param(1);
+            let b0 = fb.create_block();
+            let b_norm1 = fb.create_block();
+            let b_lp1 = fb.create_block();
+            let b_norm2 = fb.create_block();
+            let b_lp2 = fb.create_block();
+
+            fb.switch_to_block(b0);
+            let r1 = fb
+                .invoke(leaf, &[x], TypeId::I64, b_norm1, b_lp1, None, None)
+                .1
+                .unwrap();
+
+            fb.switch_to_block(b_lp1);
+            let (_, exn1) = fb.landingpad(TypeId::I64, personality, true, vec![]);
+            fb.resume(exn1);
+
+            fb.switch_to_block(b_norm1);
+            let r2 = fb
+                .invoke(wrapper, &[r1, slow], TypeId::I64, b_norm2, b_lp2, None, None)
+                .1
+                .unwrap();
+
+            fb.switch_to_block(b_lp2);
+            let (_, lp_phi) = fb.phi(TypeId::I64, &[(b_norm1, r1)]);
+            let (_, exn2) = fb.landingpad(TypeId::I64, personality, true, vec![]);
+            let _ = lp_phi;
+            fb.resume(exn2);
+
+            fb.switch_to_block(b_norm2);
+            fb.ret(&[r2]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        verify_module(&before).expect("pre-inline Invoke module must verify");
+
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).expect("post-inline Invoke module must verify");
+
+        diff_check_module(
+            &before,
+            &after,
+            caller,
+            &[InterpValue::i64(42), InterpValue::bool_val(false)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+
+        let cf = after.defined_func(caller).unwrap();
+        let mut invokes = Vec::new();
+        for bi in 0..cf.blocks.len() {
+            for iid in cf.block_insts(BlockId::from_usize(bi)) {
+                let inst = cf.insts[iid.index()];
+                if inst.op == Opcode::Invoke
+                    && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                {
+                    invokes.push(cid);
+                }
+            }
+        }
+        assert!(!invokes.contains(&leaf), "leaf Invoke should be inlined");
+        assert!(!invokes.contains(&wrapper), "wrapper Invoke should be inlined");
+        assert!(
+            invokes.contains(&ext_may_unwind),
+            "inner Call inside inlined wrapper must be rewritten to Invoke targeting unwind_bb"
+        );
+    }
+
+    #[test]
+    fn inline_itanium_eh_callee_into_cleanup_invoke_site() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let personality = mb.declare_extern(
+            "rust_eh_personality",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let ext_may_unwind = mb.declare_extern(
+            "ext_work",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+        let cleanup_hook = mb.declare_extern(
+            "cleanup_hook",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let eh_pair_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+
+        // Callee with its own Invoke -> cleanup LandingPad -> Resume(exn).
+        let eh_callee = mb.declare_function(
+            "eh_callee",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(eh_callee);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b_ok = fb.create_block();
+            let b_lp = fb.create_block();
+            fb.switch_to_block(b0);
+            let res = fb
+                .invoke(ext_may_unwind, &[x], TypeId::I64, b_ok, b_lp, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_lp);
+            let (_, lp) = fb.landingpad(eh_pair_ty, personality, true, vec![]);
+            let exn = fb.extract_result(lp, 0);
+            fb.call(cleanup_hook, &[], TypeId::VOID, None, None);
+            fb.resume(exn);
+            fb.switch_to_block(b_ok);
+            let one = fb.const_int(TypeId::I64, 1);
+            let out = fb.add(res, one);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Caller invokes `eh_callee` with a `cleanup=true []` landing pad extracting lane 0.
+        let caller = mb.declare_function(
+            "eh_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b_ok = fb.create_block();
+            let b_lp = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb
+                .invoke(eh_callee, &[x], TypeId::I64, b_ok, b_lp, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_lp);
+            let (_, lp) = fb.landingpad(eh_pair_ty, personality, true, vec![]);
+            let exn = fb.extract_result(lp, 0);
+            fb.resume(exn);
+            fb.switch_to_block(b_ok);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        module.defined_func_mut(eh_callee).unwrap().meta.personality = Some(personality);
+        module.defined_func_mut(eh_callee).unwrap().meta.linkage = Linkage::Internal;
+        module.defined_func_mut(caller).unwrap().meta.personality = Some(personality);
+        verify_module(&module).expect("pre-inline EH-into-Invoke must verify");
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline EH-into-Invoke must verify");
+
+        let cf = module.defined_func(caller).unwrap();
+        let still_calls_eh_callee = (0..cf.blocks.len()).any(|bi| {
+            cf.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = cf.insts[iid.index()];
+                matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                    && matches!(
+                        cf.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid) if cid == eh_callee
+                    )
+            })
+        });
+        assert!(!still_calls_eh_callee, "eh_callee should be inlined at cleanup Invoke site");
+    }
+
+    #[test]
+    fn inline_win64_seh_cleanup_and_catch_at_root_call_invoke_and_inside_pad() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let personality = mb.declare_extern(
+            "__CxxFrameHandler3",
+            Signature::new(vec![], vec![], CallingConv::Win64),
+        );
+        let ext_work = mb.declare_extern(
+            "ext_work",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64),
+        );
+        let drop_a = mb.declare_extern(
+            "drop_a",
+            Signature::new(vec![TypeId::I64], vec![], CallingConv::Win64),
+        );
+        let drop_b = mb.declare_extern(
+            "drop_b",
+            Signature::new(vec![TypeId::I64], vec![], CallingConv::Win64),
+        );
+
+        // EH-free helper called inside a CleanupPad (must inline with caller_pad attached).
+        let drop_helper = mb.declare_function(
+            "drop_helper",
+            vec![TypeId::I64],
+            vec![],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(drop_helper);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.call(drop_a, &[x], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        // Win64 SEH callee with Invoke -> CleanupPad -> CleanupRet(pad, None).
+        let seh_cleanup_callee = mb.declare_function(
+            "seh_cleanup_callee",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(seh_cleanup_callee);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b_ok = fb.create_block();
+            let b_clean = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb
+                .invoke(ext_work, &[x], TypeId::I64, b_ok, b_clean, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_clean);
+            let (_, cp) = fb.cleanup_pad(None, &[]);
+            fb.call(drop_helper, &[x], TypeId::VOID, None, Some(cp));
+            fb.cleanup_ret(cp, None);
+            fb.switch_to_block(b_ok);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let out = fb.add(r, c1);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Win64 SEH callee with CatchSwitch(None, unwind: None) -> CatchPad -> CatchRet.
+        let seh_catch_callee = mb.declare_function(
+            "seh_catch_callee",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(seh_catch_callee);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b_ok = fb.create_block();
+            let b_sw = fb.create_block();
+            let b_cp = fb.create_block();
+            let b_rec = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb
+                .invoke(ext_work, &[x], TypeId::I64, b_ok, b_sw, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(b_sw);
+            let (_, sw) = fb.catch_switch(None, vec![b_cp], None);
+            fb.switch_to_block(b_cp);
+            let (_, cp) = fb.catch_pad(sw, &[]);
+            fb.catch_ret(cp, b_rec);
+            fb.switch_to_block(b_rec);
+            let c9 = fb.const_int(TypeId::I64, 9);
+            fb.ret(&[c9]);
+            fb.switch_to_block(b_ok);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // Caller 1: root Call sites to both SEH callees.
+        let root_caller = mb.declare_function(
+            "root_seh_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(root_caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let r1 = fb
+                .call(seh_cleanup_callee, &[x], TypeId::I64, None, None)
+                .unwrap();
+            let r2 = fb
+                .call(seh_catch_callee, &[r1], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[r2]);
+            fb.finish();
+        }
+
+        // Caller 2: root Invoke sites targeting caller CleanupPad (verifies CleanupRet &
+        // CatchSwitch unwind-out edges rewire cleanly to caller's unwind_bb AND SEH callee
+        // called inside caller's CleanupPad stays conservatively gated).
+        let invoke_caller = mb.declare_function(
+            "invoke_seh_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(invoke_caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let b_clean = fb.create_block();
+            fb.switch_to_block(b0);
+            let r1 = fb
+                .invoke(
+                    seh_cleanup_callee,
+                    &[x],
+                    TypeId::I64,
+                    b1,
+                    b_clean,
+                    None,
+                    None,
+                )
+                .1
+                .unwrap();
+            fb.switch_to_block(b1);
+            let r2 = fb
+                .invoke(
+                    seh_catch_callee,
+                    &[r1],
+                    TypeId::I64,
+                    b2,
+                    b_clean,
+                    None,
+                    None,
+                )
+                .1
+                .unwrap();
+            fb.switch_to_block(b_clean);
+            let (_, outer_cp) = fb.cleanup_pad(None, &[]);
+            fb.call(drop_b, &[x], TypeId::VOID, None, Some(outer_cp));
+            // Calling an SEH callee inside a caller pad must remain gated.
+            fb.call(seh_cleanup_callee, &[x], TypeId::I64, None, Some(outer_cp));
+            fb.cleanup_ret(outer_cp, None);
+            fb.switch_to_block(b2);
+            fb.ret(&[r2]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        for fid in [seh_cleanup_callee, seh_catch_callee, root_caller, invoke_caller] {
+            module.defined_func_mut(fid).unwrap().meta.personality = Some(personality);
+        }
+        module.defined_func_mut(drop_helper).unwrap().meta.linkage = Linkage::Internal;
+        module
+            .defined_func_mut(seh_cleanup_callee)
+            .unwrap()
+            .meta
+            .linkage = Linkage::Internal;
+        module
+            .defined_func_mut(seh_catch_callee)
+            .unwrap()
+            .meta
+            .linkage = Linkage::Internal;
+
+        verify_module(&module).expect("pre-inline Win64 SEH module must verify");
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline Win64 SEH module must verify");
+
+        // drop_helper must have been inlined into seh_cleanup_callee with caller_pad attached.
+        let sc = module.defined_func(seh_cleanup_callee).unwrap();
+        let sc_calls_drop_helper = (0..sc.blocks.len()).any(|bi| {
+            sc.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = sc.insts[iid.index()];
+                matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                    && matches!(
+                        sc.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid) if cid == drop_helper
+                    )
+            })
+        });
+        assert!(
+            !sc_calls_drop_helper,
+            "EH-free drop_helper should inline inside CleanupPad with funclet token preserved"
+        );
+
+        // root_caller must have inlined both SEH callees.
+        let rc = module.defined_func(root_caller).unwrap();
+        let rc_has_seh_callee_call = (0..rc.blocks.len()).any(|bi| {
+            rc.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = rc.insts[iid.index()];
+                matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                    && matches!(
+                        rc.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid)
+                            if cid == seh_cleanup_callee || cid == seh_catch_callee
+                    )
+            })
+        });
+        assert!(
+            !rc_has_seh_callee_call,
+            "both Win64 SEH callees should inline at root Call sites"
+        );
+
+        // invoke_caller: root Invoke sites inlined, inner CleanupPad call to SEH callee kept gated.
+        let ic = module.defined_func(invoke_caller).unwrap();
+        let mut root_seh_calls = 0usize;
+        let mut pad_seh_calls = 0usize;
+        let mut rewired_cleanup_ret = false;
+        let mut rewired_catch_switch = false;
+        for bi in 0..ic.blocks.len() {
+            for iid in ic.block_insts(BlockId::from_usize(bi)) {
+                let inst = ic.insts[iid.index()];
+                if matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                    && let Some(cd) = ic.aux_calls.get(inst.aux as usize)
+                    && matches!(
+                        cd.target,
+                        CallTarget::Direct(cid)
+                            if cid == seh_cleanup_callee || cid == seh_catch_callee
+                    )
+                {
+                    if cd.funclet.is_some() {
+                        pad_seh_calls += 1;
+                    } else {
+                        root_seh_calls += 1;
+                    }
+                }
+                if inst.op == Opcode::CleanupRet
+                    && inst.flags.contains(InstFlags::HAS_UNWIND_DEST)
+                {
+                    rewired_cleanup_ret = true;
+                }
+                if inst.op == Opcode::CatchSwitch
+                    && let Some(EhAux::CatchSwitch {
+                        unwind_dest: Some(_),
+                        ..
+                    }) = ic.aux_eh.get(inst.aux as usize)
+                {
+                    rewired_catch_switch = true;
+                }
+            }
+        }
+        assert_eq!(root_seh_calls, 0, "root Invoke sites to SEH callees should inline");
+        assert_eq!(pad_seh_calls, 1, "SEH callee inside caller CleanupPad must stay gated");
+        assert!(
+            rewired_cleanup_ret,
+            "inlined callee CleanupRet(None) must rewire to caller unwind_bb"
+        );
+        assert!(
+            rewired_catch_switch,
+            "inlined callee CatchSwitch(unwind: None) must rewire to caller unwind_bb"
+        );
+    }
+
+    #[test]
+    fn inline_byval_readonly_and_mutated_preserves_semantics_and_sroa_eliminates_copy() {
+        use crate::passes::{DseAdcePass, SroaMem2RegPass};
+        use crate::pipeline::{FunctionAnalysisCache, FunctionPass};
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let byval_attr = wz_ir::ParamAttrs {
+            kind: ParamKind::ByVal {
+                size: 16,
+                align: 8,
+            },
+            ext: wz_ir::AbiExt::None,
+        };
+        let plain_attr = wz_ir::ParamAttrs::default();
+
+        // Read-only ByVal callee: returns s.a + s.b.
+        let mut ro_sig = Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Win64);
+        ro_sig.param_attrs = vec![byval_attr];
+        let mut ro_meta = FunctionMeta::new(target.features);
+        ro_meta.linkage = Linkage::Internal;
+        let ro_callee = mb.declare_function_with_meta("byval_read", ro_sig, ro_meta);
+        {
+            let mut fb = mb.build_function(ro_callee);
+            let p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let p1 = fb.ptr_offset(p, c8);
+            let a = fb.load(p, TypeId::I64, 8);
+            let b = fb.load(p1, TypeId::I64, 8);
+            let sum = fb.add(a, b);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        // Mutating ByVal callee: writes s.a = s.a + delta, returns s.a + s.b.
+        let mut mut_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        mut_sig.param_attrs = vec![byval_attr, plain_attr];
+        let mut mut_meta = FunctionMeta::new(target.features);
+        mut_meta.linkage = Linkage::Internal;
+        let mut_callee = mb.declare_function_with_meta("byval_mut", mut_sig, mut_meta);
+        {
+            let mut fb = mb.build_function(mut_callee);
+            let p = fb.param(0);
+            let delta = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let p1 = fb.ptr_offset(p, c8);
+            let a = fb.load(p, TypeId::I64, 8);
+            let a2 = fb.add(a, delta);
+            fb.store(p, a2, 8);
+            let a3 = fb.load(p, TypeId::I64, 8);
+            let b = fb.load(p1, TypeId::I64, 8);
+            let sum = fb.add(a3, b);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        // Caller stores {x, y} in local slot, calls byval_mut (must NOT affect slot!),
+        // then calls byval_read and adds original slot.a to verify untouched original struct.
+        let caller = mb.declare_function(
+            "byval_caller",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let y = fb.param(1);
+            let delta = fb.param(2);
+            let slot = fb.create_slot(16, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p = fb.addr_of_slot(slot);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let p1 = fb.ptr_offset(p, c8);
+            fb.store(p, x, 8);
+            fb.store(p1, y, 8);
+            let m = fb.call(mut_callee, &[p, delta], TypeId::I64, None, None).unwrap();
+            let r = fb.call(ro_callee, &[p], TypeId::I64, None, None).unwrap();
+            let orig_x = fb.load(p, TypeId::I64, 8);
+            let s1 = fb.add(m, r);
+            let out = fb.add(s1, orig_x);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Read-only caller passing external pointer (verifies SROA+DSE removes the ByVal copy!).
+        let ro_caller = mb.declare_function(
+            "byval_ro_ext_caller",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(ro_caller);
+            let ext_p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb.call(ro_callee, &[ext_p], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        verify_module(&before).expect("pre-inline ByVal module must verify");
+
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).expect("post-inline ByVal module must verify");
+
+        // Verify caller's original struct is untouched on mutation:
+        // m = (x + delta) + y = 130, r = x + y = 30, orig_x = x = 10 => out = 170.
+        // (Note: wz_ir::Interpreter does not copy ByVal params on direct calls, so we verify
+        // the exact ABI result on the post-inline module directly.)
+        let mut interp = wz_ir::Interpreter::new(&after, InterpConfig::default());
+        let outcome = interp
+            .run(
+                caller,
+                &[
+                    InterpValue::i64(10),
+                    InterpValue::i64(20),
+                    InterpValue::i64(100),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.status,
+            wz_ir::InterpStatus::Returned(vec![InterpValue::i64(170)]),
+            "mutating inlined ByVal struct must leave caller's original struct untouched"
+        );
+
+        for fid in [caller, ro_caller] {
+            let cf = after.defined_func(fid).unwrap();
+            let has_call = (0..cf.blocks.len()).any(|bi| {
+                cf.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| cf.insts[iid.index()].op == Opcode::Call)
+            });
+            assert!(!has_call, "ByVal callee should be inlined in {fid}");
+        }
+
+        // Run SROA + DSE on `ro_caller` and `caller`: Memcpy from ByVal copy must vanish!
+        for fid in [caller, ro_caller] {
+            let f = after.defined_func_mut(fid).unwrap();
+            let mut fc = FunctionAnalysisCache::new();
+            SroaMem2RegPass.run(f, None, &cfg, &mut fc).unwrap();
+            fc.invalidate(PreservedAnalyses::NONE);
+            DseAdcePass.run(f, None, &cfg, &mut fc).unwrap();
+            let has_memcpy = (0..f.blocks.len()).any(|bi| {
+                f.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy)
+            });
+            assert!(
+                !has_memcpy,
+                "SROA+DSE should eliminate ByVal Memcpy in {fid}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_seh_rejects_mismatched_personality_and_propagates_missing_personality() {
+        let target = TargetSpec::host();
+        let mut mb = ModuleBuilder::new(target);
+        let pers_a = mb.declare_extern(
+            "__CxxFrameHandler3",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let pers_b = mb.declare_extern(
+            "__gxx_personality_seh0",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let ext_throw = mb.declare_extern(
+            "ext_may_throw_p",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Win64),
+        );
+        let callee = mb.declare_function("seh_callee_a", vec![], vec![], CallingConv::Win64);
+        {
+            let mut fb = mb.build_function(callee);
+            let bb0 = fb.create_block();
+            let norm = fb.create_block();
+            let pad_bb = fb.create_block();
+            fb.switch_to_block(bb0);
+            fb.invoke(ext_throw, &[], TypeId::VOID, norm, pad_bb, None, None);
+            fb.switch_to_block(norm);
+            fb.ret(&[]);
+            fb.switch_to_block(pad_bb);
+            let (_, cp) = fb.cleanup_pad(None, &[]);
+            fb.cleanup_ret(cp, None);
+            fb.finish();
+        }
+        let caller_mismatch =
+            mb.declare_function("caller_pers_b", vec![], vec![], CallingConv::Win64);
+        {
+            let mut fb = mb.build_function(caller_mismatch);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let _ = fb.call(callee, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let caller_none =
+            mb.declare_function("caller_pers_none", vec![], vec![], CallingConv::Win64);
+        {
+            let mut fb = mb.build_function(caller_none);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let _ = fb.call(callee, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        module.defined_func_mut(callee).unwrap().meta.personality = Some(pers_a);
+        module
+            .defined_func_mut(caller_mismatch)
+            .unwrap()
+            .meta
+            .personality = Some(pers_b);
+        verify_module(&module).expect("pre-inline SEH personality module must verify");
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline SEH personality module must verify");
+
+        let mismatch_f = module.defined_func(caller_mismatch).unwrap();
+        let mismatch_still_calls = (0..mismatch_f.blocks.len()).any(|bi| {
+            mismatch_f
+                .block_insts(BlockId::from_usize(bi))
+                .any(|iid| mismatch_f.insts[iid.index()].op == Opcode::Call)
+        });
+        assert!(
+            mismatch_still_calls,
+            "SEH callee with mismatched personality must NOT be inlined"
+        );
+
+        let none_f = module.defined_func(caller_none).unwrap();
+        assert_eq!(
+            none_f.meta.personality,
+            Some(pers_a),
+            "callee SEH personality must propagate when caller personality is None"
+        );
+        let none_inlined = !(0..none_f.blocks.len()).any(|bi| {
+            none_f
+                .block_insts(BlockId::from_usize(bi))
+                .any(|iid| none_f.insts[iid.index()].op == Opcode::Call)
+        });
+        assert!(
+            none_inlined,
+            "SEH callee should inline into personality-free caller and propagate personality"
+        );
+    }
+
+    #[test]
+    fn inline_inlines_mutual_scc_wrapper_once_and_skips_cold_callee_into_hot_caller() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let cold_err = mb.declare_function(
+            "cold_err_handler",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(cold_err);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let r = fb.add(x, c1);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // Mutually recursive SCC: `a` calls `b`, `b` calls `a` (plus `a` calls `cold_err`).
+        let fa = mb.declare_function("scc_a", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let fb_id =
+            mb.declare_function("scc_b", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fa);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b_base = fb.create_block();
+            let b_rec = fb.create_block();
+            fb.switch_to_block(b0);
+            let z = fb.const_int(TypeId::I64, 0);
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, x, z);
+            fb.branch(is_z, b_base, b_rec);
+            fb.switch_to_block(b_base);
+            let er = fb.call(cold_err, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[er]);
+            fb.switch_to_block(b_rec);
+            let r = fb.call(fb_id, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        {
+            let mut fb = mb.build_function(fb_id);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let xm1 = fb.sub(x, c1);
+            let r = fb.call(fa, &[xm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        after.defined_func_mut(cold_err).unwrap().meta.cold = true;
+        verify_module(&after).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).unwrap();
+
+        crate::diff_check_module(
+            &before,
+            &after,
+            fa,
+            &[wz_ir::InterpValue::i64(4)],
+            wz_ir::InterpConfig::default(),
+        )
+        .unwrap();
+
+        let fa_fn = after.defined_func(fa).unwrap();
+        let callees: Vec<FuncId> = (0..fa_fn.blocks.len())
+            .flat_map(|bi| fa_fn.block_insts(BlockId::from_usize(bi)))
+            .filter_map(|iid| {
+                let inst = fa_fn.insts[iid.index()];
+                (inst.op == Opcode::Call).then(|| match fa_fn.aux_calls[inst.aux as usize].target {
+                    CallTarget::Direct(cid) => Some(cid),
+                    _ => None,
+                })?
+            })
+            .collect();
+        assert!(
+            !callees.contains(&fb_id),
+            "mutual-SCC wrapper `scc_b` must be inlined into `scc_a`"
+        );
+        assert!(
+            callees.contains(&fa),
+            "self-recursive call back to `scc_a` must remain a direct call"
+        );
+        assert!(
+            callees.contains(&cold_err),
+            "`#[cold]` callee `cold_err_handler` must NOT be inlined into non-cold caller"
+        );
+    }
+}

@@ -1,0 +1,5045 @@
+//! Portable (`core::simd` / `simd_*`) and architecture vendor SIMD intrinsic
+//! lowering to `wz-ir` `V128`/`V256`/`V512` operations with clean lane-wise
+//! fallback for non-native `SoftVec` widths.
+
+use rustc_abi::{Align, BackendRepr, Size};
+use rustc_codegen_ssa::diagnostics::{ExpectedPointerMutability, InvalidMonomorphization};
+use rustc_codegen_ssa::mir::IntrinsicResult;
+use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
+use rustc_codegen_ssa::mir::place::PlaceValue;
+use rustc_codegen_ssa::traits::{
+    BaseTypeCodegenMethods, BuilderMethods, ConstCodegenMethods, LayoutTypeCodegenMethods,
+};
+use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, Instance, Ty};
+use rustc_span::{Span, Symbol};
+
+use wz_ir::{
+    AsmData, AsmOperandKind, AsmOptions, FCmpPred, ICmpPred, InstFlags, LaneType, Opcode,
+    ShuffleMask, TypeId, ValueId, VecWidth,
+};
+
+use crate::builder::WzBuilder;
+use crate::repr::{AggTypeDef, ConstDef, WzType, WzValue};
+
+fn simd_wz_type_for_elem(cx: &crate::cx::WzCodegenCx<'_>, elem_ir: TypeId, count: u64) -> WzType {
+    if let Some(lane) = crate::types::scalar_to_lane(elem_ir) {
+        let total_bits = count.saturating_mul(u64::from(lane.bytes()) * 8);
+        let width_opt = match total_bits {
+            128 => Some(VecWidth::V128),
+            256 => Some(VecWidth::V256),
+            512 => Some(VecWidth::V512),
+            _ => None,
+        };
+        if let Some(w) = width_opt {
+            return WzType::Ir(TypeId::vec(w, lane));
+        }
+    }
+    cx.state.borrow_mut().intern_agg_type(AggTypeDef::SoftVec {
+        elem: elem_ir,
+        count,
+    })
+}
+
+/// Extracted SIMD vector shape from a Rust `#[repr(simd)]` type.
+#[derive(Clone, Copy, Debug)]
+pub struct SimdShape<'tcx> {
+    pub elem_ty: Ty<'tcx>,
+    pub elem_ir: TypeId,
+    pub elem_signed: bool,
+    pub elem_is_float: bool,
+    pub elem_is_ptr: bool,
+    pub lanes: u32,
+    pub wz_ty: WzType,
+}
+
+impl<'tcx> SimdShape<'tcx> {
+    pub fn from_layout(bx: &WzBuilder<'_, 'tcx>, layout: TyAndLayout<'tcx>) -> Option<Self> {
+        if !layout.ty.is_simd() {
+            return None;
+        }
+        let (lanes_u64, elem_ty) = layout.ty.simd_size_and_type(bx.tcx());
+        let lanes = u32::try_from(lanes_u64).ok()?;
+        let elem_layout = bx.layout_of(elem_ty);
+        let WzType::Ir(elem_ir) = bx.cx().immediate_backend_type(elem_layout) else {
+            return None;
+        };
+        let elem_signed = matches!(elem_ty.kind(), ty::Int(_));
+        let elem_is_float = matches!(elem_ty.kind(), ty::Float(_));
+        let elem_is_ptr = elem_ty.is_raw_ptr();
+        let wz_ty = simd_wz_type_for_elem(bx.cx(), elem_ir, lanes_u64);
+        Some(Self {
+            elem_ty,
+            elem_ir,
+            elem_signed,
+            elem_is_float,
+            elem_is_ptr,
+            lanes,
+            wz_ty,
+        })
+    }
+
+    #[inline]
+    pub fn native_vec_ty(&self) -> Option<TypeId> {
+        match self.wz_ty {
+            WzType::Ir(t) if t.is_vec() => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn elem_bytes(&self) -> u64 {
+        u64::from(self.elem_ir.byte_size(8).unwrap_or(1).max(1))
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> u64 {
+        self.elem_bytes() * u64::from(self.lanes)
+    }
+}
+
+/// Read a SIMD operand into a `WzValue` matching `shape.wz_ty`.
+fn read_simd_val<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    op: OperandRef<'tcx, WzValue>,
+    shape: SimdShape<'tcx>,
+) -> WzValue {
+    match op.val {
+        OperandValue::Immediate(v) => v,
+        OperandValue::Ref(place_val) => bx.load(shape.wz_ty, place_val.llval, place_val.align),
+        OperandValue::ZeroSized => WzValue::Zst,
+        OperandValue::Pair(a, b) => {
+            let size = Size::from_bytes(shape.total_bytes().max(16));
+            let align = Align::from_bytes(shape.total_bytes().min(16).next_power_of_two().max(1))
+                .unwrap_or(Align::EIGHT);
+            let slot = bx.alloca(size, align);
+            let half = shape.total_bytes() / 2;
+            bx.store(a, slot, align);
+            let second = bx.ptradd(slot, bx.const_usize(half));
+            bx.store(b, second, align);
+            bx.load(shape.wz_ty, slot, align)
+        }
+    }
+}
+
+/// Extract all scalar lanes of a SIMD value (native vector or `SoftVec`).
+fn unpack_lanes<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    val: WzValue,
+    shape: SimdShape<'tcx>,
+) -> Vec<ValueId> {
+    let lane_ir = shape.elem_ir;
+    let mut out = Vec::with_capacity(shape.lanes as usize);
+    if let Some(vty) = shape.native_vec_ty() {
+        let vid = bx.ensure_scalar(val, vty);
+        for lane in 0..shape.lanes {
+            let v = bx.emit_inst(
+                Opcode::VecExtractLane,
+                lane_ir,
+                &[vid.raw()],
+                lane as u16,
+                InstFlags::NONE,
+            );
+            out.push(v);
+        }
+        return out;
+    }
+
+    // SoftVec fast path: already unpacked in an `AggValDef` or `ConstDef::SoftVec`.
+    match val {
+        WzValue::Agg(aid) => {
+            let elems = bx.cx().state.borrow().agg_vals[aid.0 as usize]
+                .elems
+                .clone();
+            if elems.len() == shape.lanes as usize {
+                for e in elems {
+                    out.push(bx.ensure_scalar(e, lane_ir));
+                }
+                return out;
+            }
+        }
+        WzValue::Const(cid) => {
+            let def = bx.cx().state.borrow().consts[cid.0 as usize].clone();
+            match def {
+                ConstDef::SoftVec { elems, .. } if elems.len() == shape.lanes as usize => {
+                    for e in elems {
+                        out.push(bx.ensure_scalar(e, lane_ir));
+                    }
+                    return out;
+                }
+                ConstDef::Zero(_) | ConstDef::Undef(_) | ConstDef::Poison(_) => {
+                    let z = bx.hoist_const_zero(lane_ir);
+                    return vec![z; shape.lanes as usize];
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    // General memory spill fallback for SoftVec.
+    let total = shape.total_bytes().max(1);
+    let vec_align = Align::from_bytes(total.min(16).next_power_of_two()).unwrap_or(Align::ONE);
+    let elem_align =
+        Align::from_bytes(shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+    let slot = bx.alloca(Size::from_bytes(total), vec_align);
+    bx.store(val, slot, vec_align);
+    let ptr_id = bx.ensure_scalar(slot, TypeId::PTR);
+    for lane in 0..shape.lanes {
+        let off = u64::from(lane) * shape.elem_bytes();
+        let lane_ptr = if off == 0 {
+            ptr_id
+        } else {
+            let off_v = bx.hoist_const_int(TypeId::I64, off);
+            bx.emit_inst(
+                Opcode::PtrOffset,
+                TypeId::PTR,
+                &[ptr_id.raw(), off_v.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        };
+        let v = bx.emit_inst(
+            Opcode::Load,
+            lane_ir,
+            &[lane_ptr.raw(), elem_align.bytes() as u32],
+            0,
+            InstFlags::NONE,
+        );
+        out.push(v);
+    }
+    out
+}
+
+/// Pack scalar lane `ValueId`s into a SIMD `WzValue` matching `shape.wz_ty`.
+fn pack_lanes<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    lanes: &[ValueId],
+    shape: SimdShape<'tcx>,
+) -> WzValue {
+    debug_assert_eq!(lanes.len(), shape.lanes as usize);
+    let lane_ir = shape.elem_ir;
+    if let Some(vty) = shape.native_vec_ty() {
+        let mut acc = bx.hoist_const_vec_zero(vty);
+        for (i, &lv) in lanes.iter().enumerate() {
+            let coerced = bx.coerce_ir_value(lv, lane_ir);
+            acc = bx.emit_inst(
+                Opcode::VecInsertLane,
+                vty,
+                &[acc.raw(), coerced.raw()],
+                i as u16,
+                InstFlags::NONE,
+            );
+        }
+        bx.ssa(acc, vty)
+    } else {
+        let elems: Vec<WzValue> = lanes
+            .iter()
+            .map(|&lv| {
+                let c = bx.coerce_ir_value(lv, lane_ir);
+                bx.ssa(c, lane_ir)
+            })
+            .collect();
+        bx.cx()
+            .state
+            .borrow_mut()
+            .intern_agg_val(shape.wz_ty, elems)
+    }
+}
+
+/// Convert a scalar `i1` boolean to a SIMD mask lane (all-1s for true, 0 for false).
+fn bool_to_mask_lane<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    cond: ValueId,
+    mask_elem: TypeId,
+) -> ValueId {
+    if mask_elem == TypeId::I1 {
+        cond
+    } else {
+        bx.emit_inst(Opcode::SExt, mask_elem, &[cond.raw()], 0, InstFlags::NONE)
+    }
+}
+
+/// Test whether a SIMD mask lane is active (non-zero).
+fn mask_lane_is_true<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    lane: ValueId,
+    mask_elem: TypeId,
+) -> ValueId {
+    if mask_elem == TypeId::I1 {
+        lane
+    } else {
+        let zero = bx.hoist_const_int(mask_elem, 0);
+        bx.emit_inst(
+            Opcode::ICmp,
+            TypeId::I1,
+            &[lane.raw(), zero.raw()],
+            ICmpPred::Ne as u16,
+            InstFlags::NONE,
+        )
+    }
+}
+
+/// Convert a Rust `simd_*` return value into the `OperandValue` expected by
+/// `rustc_codegen_ssa`.
+fn finish_simd_result<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    val: WzValue,
+    result_layout: TyAndLayout<'tcx>,
+) -> IntrinsicResult<'tcx, WzValue> {
+    if result_layout.is_zst() {
+        return IntrinsicResult::Operand(OperandValue::ZeroSized);
+    }
+    if matches!(
+        result_layout.backend_repr,
+        BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. }
+    ) {
+        return IntrinsicResult::Operand(OperandValue::Immediate(val));
+    }
+    let place = bx.alloca(result_layout.size, result_layout.align);
+    bx.store(val, place, result_layout.align);
+    IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
+        place,
+        result_layout.align,
+    )))
+}
+
+/// Emit an `E0511` (`InvalidMonomorphization`) diagnostic and return a dummy
+/// `IntrinsicResult` matching `result_layout` so codegen continues cleanly.
+fn simd_err<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    diag: InvalidMonomorphization<'tcx>,
+    result_layout: TyAndLayout<'tcx>,
+) -> Option<IntrinsicResult<'tcx, WzValue>> {
+    bx.tcx().dcx().emit_err(diag);
+    if result_layout.is_zst() {
+        return Some(IntrinsicResult::Operand(OperandValue::ZeroSized));
+    }
+    let ty = bx.cx().immediate_backend_type(result_layout);
+    let dummy = bx.cx().const_null(ty);
+    Some(finish_simd_result(bx, dummy, result_layout))
+}
+
+/// Returns `true` if `ty` is a signed or unsigned primitive integer.
+#[inline]
+fn is_int_or_uint(ty: Ty<'_>) -> bool {
+    ty.is_integral()
+}
+
+/// Returns `true` if `ty` is a primitive floating-point type.
+#[inline]
+fn is_float(ty: Ty<'_>) -> bool {
+    ty.is_floating_point()
+}
+
+/// Validates that `bitmask_ty` is either an integer of width `max(8, lanes).next_power_of_two()`
+/// or `[u8; ceil(lanes / 8)]`.
+fn is_valid_select_bitmask_ty<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    bitmask_ty: Ty<'tcx>,
+    lane_count: u32,
+) -> bool {
+    let lanes_u64 = u64::from(lane_count);
+    let required_bits = lanes_u64.max(8).next_power_of_two();
+    match bitmask_ty.kind() {
+        ty::Uint(u) => u.bit_width() == Some(required_bits),
+        ty::Int(i) => i.bit_width() == Some(required_bits),
+        ty::Array(elem_ty, array_len) => {
+            *elem_ty == tcx.types.u8
+                && array_len.try_to_target_usize(tcx) == Some(lanes_u64.div_ceil(8))
+        }
+        _ => false,
+    }
+}
+
+/// Try to lower a `simd_*` Rust intrinsic. Returns `None` if `name` is not a
+/// `simd_*` intrinsic.
+pub fn try_codegen_simd_intrinsic<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    instance: Instance<'tcx>,
+    name: Symbol,
+    args: &[OperandRef<'tcx, WzValue>],
+    result_layout: TyAndLayout<'tcx>,
+    result_place: Option<PlaceValue<WzValue>>,
+    span: Span,
+) -> Option<IntrinsicResult<'tcx, WzValue>> {
+    let s = name.as_str();
+    if !s.starts_with("simd_") {
+        return None;
+    }
+
+    let ret_ty = result_layout.ty;
+
+    // Intrinsics whose first argument is NOT a SIMD vector.
+    match s {
+        "simd_select_bitmask" => {
+            let yes_ty = args[1].layout.ty;
+            if !yes_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdArgument {
+                        ty: yes_ty,
+                        name,
+                        span,
+                    },
+                    result_layout,
+                );
+            }
+            let val_shape = SimdShape::from_layout(bx, args[1].layout)?;
+            let len = u64::from(val_shape.lanes);
+            let mask_ty = args[0].layout.ty;
+            if !is_valid_select_bitmask_ty(bx.tcx(), mask_ty, val_shape.lanes) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::InvalidBitmask {
+                        span,
+                        name,
+                        mask_ty,
+                        expected_int_bits: len.max(8).next_power_of_two(),
+                        expected_bytes: len.div_ceil(8),
+                    },
+                    result_layout,
+                );
+            }
+            let yes_raw = read_simd_val(bx, args[1], val_shape);
+            let no_raw = read_simd_val(bx, args[2], val_shape);
+            let yes_lanes = unpack_lanes(bx, yes_raw, val_shape);
+            let no_lanes = unpack_lanes(bx, no_raw, val_shape);
+            let mask_bits_v = read_bitmask_as_u64(bx, args[0]);
+            let one = bx.hoist_const_int(TypeId::I64, 1);
+            let zero = bx.hoist_const_int(TypeId::I64, 0);
+            let mut out = Vec::with_capacity(val_shape.lanes as usize);
+            for i in 0..val_shape.lanes {
+                let shift = bx.hoist_const_int(TypeId::I64, u64::from(i));
+                let shifted = bx.emit_inst(
+                    Opcode::LShr,
+                    TypeId::I64,
+                    &[mask_bits_v.raw(), shift.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let bit = bx.emit_inst(
+                    Opcode::And,
+                    TypeId::I64,
+                    &[shifted.raw(), one.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let cond = bx.emit_inst(
+                    Opcode::ICmp,
+                    TypeId::I1,
+                    &[bit.raw(), zero.raw()],
+                    ICmpPred::Ne as u16,
+                    InstFlags::NONE,
+                );
+                let chosen = bx.emit_inst(
+                    Opcode::Select,
+                    val_shape.elem_ir,
+                    &[
+                        cond.raw(),
+                        yes_lanes[i as usize].raw(),
+                        no_lanes[i as usize].raw(),
+                    ],
+                    0,
+                    InstFlags::NONE,
+                );
+                out.push(chosen);
+            }
+            let res = pack_lanes(bx, &out, val_shape);
+            return Some(finish_simd_result(bx, res, result_layout));
+        }
+        "simd_splat" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (_, out_elem) = ret_ty.simd_size_and_type(bx.tcx());
+            if args[0].layout.ty != out_elem {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedVectorElementType {
+                        span,
+                        name,
+                        expected_element: out_elem,
+                        vector_type: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let scalar = args[0].immediate();
+            let res = if let Some(vty) = out_shape.native_vec_ty() {
+                let sv = bx.ensure_scalar(scalar, out_shape.elem_ir);
+                let v = bx.emit_inst(Opcode::VecSplat, vty, &[sv.raw()], 0, InstFlags::NONE);
+                bx.ssa(v, vty)
+            } else {
+                let sv = bx.ensure_scalar(scalar, out_shape.elem_ir);
+                let lanes = vec![sv; out_shape.lanes as usize];
+                pack_lanes(bx, &lanes, out_shape)
+            };
+            return Some(finish_simd_result(bx, res, result_layout));
+        }
+        _ => {}
+    }
+
+    // All remaining `simd_*` intrinsics require a SIMD vector as their first argument.
+    let Some(arg0) = args.first() else {
+        return None;
+    };
+    let in_ty = arg0.layout.ty;
+    if !in_ty.is_simd() {
+        let diag = if matches!(s, "simd_gather" | "simd_scatter") {
+            InvalidMonomorphization::SimdFirst {
+                span,
+                name,
+                ty: in_ty,
+            }
+        } else {
+            InvalidMonomorphization::SimdInput {
+                span,
+                name,
+                ty: in_ty,
+            }
+        };
+        return simd_err(bx, diag, result_layout);
+    }
+    let (in_len, in_elem) = in_ty.simd_size_and_type(bx.tcx());
+
+    match s {
+        // ---- Binary arithmetic & bitwise ----
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_rem" => {
+            if !is_int_or_uint(in_elem) && !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let lhs = read_simd_val(bx, args[0], shape);
+            let rhs = read_simd_val(bx, args[1], shape);
+            let res = lower_simd_binop(bx, s, lhs, rhs, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_and" | "simd_or" | "simd_xor" | "simd_shl" | "simd_shr" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let lhs = read_simd_val(bx, args[0], shape);
+            let rhs = read_simd_val(bx, args[1], shape);
+            let res = lower_simd_binop(bx, s, lhs, rhs, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Saturating add/sub ----
+        "simd_saturating_add" | "simd_saturating_sub" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedVectorElementType {
+                        span,
+                        name,
+                        expected_element: in_elem,
+                        vector_type: in_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let lhs = read_simd_val(bx, args[0], shape);
+            let rhs = read_simd_val(bx, args[1], shape);
+            let res = lower_simd_saturating(bx, s == "simd_saturating_add", lhs, rhs, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Comparisons ----
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_ty) = ret_ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLengthInputType {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(out_ty) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnIntegerType {
+                        span,
+                        name,
+                        ret_ty,
+                        out_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let lhs = read_simd_val(bx, args[0], in_shape);
+            let rhs = read_simd_val(bx, args[1], in_shape);
+            let res = lower_simd_cmp(bx, s, lhs, rhs, in_shape, out_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Unary ops ----
+        "simd_neg" => {
+            if !matches!(in_elem.kind(), ty::Int(_) | ty::Float(_)) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val = read_simd_val(bx, args[0], shape);
+            let res = lower_simd_unary(bx, s, val, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_fabs"
+        | "simd_fsqrt"
+        | "simd_ceil"
+        | "simd_floor"
+        | "simd_trunc"
+        | "simd_round" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::BasicFloatType {
+                        span,
+                        name,
+                        ty: in_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val = read_simd_val(bx, args[0], shape);
+            let res = lower_simd_unary(bx, s, val, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_round_ties_even" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::BasicFloatType {
+                        span,
+                        name,
+                        ty: in_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let c_sym = match shape.elem_ir {
+                TypeId::F32 => "rintf",
+                TypeId::F64 => "rint",
+                _ => return None,
+            };
+            let val = read_simd_val(bx, args[0], shape);
+            let lanes = unpack_lanes(bx, val, shape);
+            let out: Vec<ValueId> = lanes
+                .into_iter()
+                .map(|a| {
+                    let r = crate::intrinsics::emit_libm_call(
+                        bx,
+                        c_sym,
+                        &[shape.elem_ir],
+                        shape.elem_ir,
+                        &[a],
+                    );
+                    bx.ensure_scalar(r, shape.elem_ir)
+                })
+                .collect();
+            let res = pack_lanes(bx, &out, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_fcos"
+        | "simd_fsin"
+        | "simd_fexp"
+        | "simd_fexp2"
+        | "simd_flog"
+        | "simd_flog2"
+        | "simd_flog10" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::BasicFloatType {
+                        span,
+                        name,
+                        ty: in_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let c_sym = match (s, shape.elem_ir) {
+                ("simd_fsin", TypeId::F32) => "sinf",
+                ("simd_fcos", TypeId::F32) => "cosf",
+                ("simd_fexp", TypeId::F32) => "expf",
+                ("simd_fexp2", TypeId::F32) => "exp2f",
+                ("simd_flog", TypeId::F32) => "logf",
+                ("simd_flog2", TypeId::F32) => "log2f",
+                ("simd_flog10", TypeId::F32) => "log10f",
+                ("simd_fsin", TypeId::F64) => "sin",
+                ("simd_fcos", TypeId::F64) => "cos",
+                ("simd_fexp", TypeId::F64) => "exp",
+                ("simd_fexp2", TypeId::F64) => "exp2",
+                ("simd_flog", TypeId::F64) => "log",
+                ("simd_flog2", TypeId::F64) => "log2",
+                ("simd_flog10", TypeId::F64) => "log10",
+                _ => return None,
+            };
+            let val = read_simd_val(bx, args[0], shape);
+            let lanes = unpack_lanes(bx, val, shape);
+            let out: Vec<ValueId> = lanes
+                .into_iter()
+                .map(|a| {
+                    let r = crate::intrinsics::emit_libm_call(
+                        bx,
+                        c_sym,
+                        &[shape.elem_ir],
+                        shape.elem_ir,
+                        &[a],
+                    );
+                    bx.ensure_scalar(r, shape.elem_ir)
+                })
+                .collect();
+            let res = pack_lanes(bx, &out, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_ctlz" | "simd_cttz" | "simd_ctpop" | "simd_bswap" | "simd_bitreverse" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val = read_simd_val(bx, args[0], shape);
+            let res = lower_simd_unary(bx, s, val, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Float min / max / fma ----
+        "simd_fmin" | "simd_fmax" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let lhs = read_simd_val(bx, args[0], shape);
+            let rhs = read_simd_val(bx, args[1], shape);
+            let op = if s == "simd_fmin" {
+                Opcode::FMin
+            } else {
+                Opcode::FMax
+            };
+            let res = if let Some(vty) = shape.native_vec_ty() {
+                let a = bx.ensure_scalar(lhs, vty);
+                let b = bx.ensure_scalar(rhs, vty);
+                let v = bx.emit_inst(op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
+                bx.ssa(v, vty)
+            } else {
+                let la = unpack_lanes(bx, lhs, shape);
+                let lb = unpack_lanes(bx, rhs, shape);
+                let lanes: Vec<ValueId> = la
+                    .into_iter()
+                    .zip(lb)
+                    .map(|(a, b)| {
+                        bx.emit_inst(op, shape.elem_ir, &[a.raw(), b.raw()], 0, InstFlags::NONE)
+                    })
+                    .collect();
+                pack_lanes(bx, &lanes, shape)
+            };
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_minimum_number_nsz" | "simd_maximum_number_nsz" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            // IEEE-754-2019 minimumNumber/maximumNumber returns the non-NaN operand
+            // even when the other operand is a signaling NaN (ARMv8.0 `fminnm` quiets
+            // sNaN instead), so compute lane-wise via unordered checks + select.
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let lhs = read_simd_val(bx, args[0], shape);
+            let rhs = read_simd_val(bx, args[1], shape);
+            let la = unpack_lanes(bx, lhs, shape);
+            let lb = unpack_lanes(bx, rhs, shape);
+            let pred = if s == "simd_minimum_number_nsz" {
+                FCmpPred::Olt
+            } else {
+                FCmpPred::Ogt
+            };
+            let lanes: Vec<ValueId> = la
+                .into_iter()
+                .zip(lb)
+                .map(|(a, b)| {
+                    let a_nan = bx.emit_inst(
+                        Opcode::FCmp,
+                        TypeId::I1,
+                        &[a.raw(), a.raw()],
+                        FCmpPred::Uno as u16,
+                        InstFlags::NONE,
+                    );
+                    let b_nan = bx.emit_inst(
+                        Opcode::FCmp,
+                        TypeId::I1,
+                        &[b.raw(), b.raw()],
+                        FCmpPred::Uno as u16,
+                        InstFlags::NONE,
+                    );
+                    let cmp = bx.emit_inst(
+                        Opcode::FCmp,
+                        TypeId::I1,
+                        &[a.raw(), b.raw()],
+                        pred as u16,
+                        InstFlags::NONE,
+                    );
+                    let ord = bx.emit_inst(
+                        Opcode::Select,
+                        shape.elem_ir,
+                        &[cmp.raw(), a.raw(), b.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    let r1 = bx.emit_inst(
+                        Opcode::Select,
+                        shape.elem_ir,
+                        &[a_nan.raw(), b.raw(), ord.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    bx.emit_inst(
+                        Opcode::Select,
+                        shape.elem_ir,
+                        &[b_nan.raw(), a.raw(), r1.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                })
+                .collect();
+            let res = pack_lanes(bx, &lanes, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_fma" | "simd_relaxed_fma" => {
+            if !is_float(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::BasicFloatType {
+                        span,
+                        name,
+                        ty: in_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let a = read_simd_val(bx, args[0], shape);
+            let b = read_simd_val(bx, args[1], shape);
+            let c = read_simd_val(bx, args[2], shape);
+            let res = if let Some(vty) = shape.native_vec_ty() {
+                let va = bx.ensure_scalar(a, vty);
+                let vb = bx.ensure_scalar(b, vty);
+                let vc = bx.ensure_scalar(c, vty);
+                let v = bx.emit_inst(
+                    Opcode::Fma,
+                    vty,
+                    &[va.raw(), vb.raw(), vc.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                bx.ssa(v, vty)
+            } else {
+                let la = unpack_lanes(bx, a, shape);
+                let lb = unpack_lanes(bx, b, shape);
+                let lc = unpack_lanes(bx, c, shape);
+                let lanes: Vec<ValueId> = la
+                    .into_iter()
+                    .zip(lb)
+                    .zip(lc)
+                    .map(|((x, y), z)| {
+                        bx.emit_inst(
+                            Opcode::Fma,
+                            shape.elem_ir,
+                            &[x.raw(), y.raw(), z.raw()],
+                            0,
+                            InstFlags::NONE,
+                        )
+                    })
+                    .collect();
+                pack_lanes(bx, &lanes, shape)
+            };
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Funnel shifts ----
+        "simd_funnel_shl" | "simd_funnel_shr" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedOperation {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let va_raw = read_simd_val(bx, args[0], shape);
+            let vb_raw = read_simd_val(bx, args[1], shape);
+            let vs_raw = read_simd_val(bx, args[2], shape);
+            let a = unpack_lanes(bx, va_raw, shape);
+            let b = unpack_lanes(bx, vb_raw, shape);
+            let sh = unpack_lanes(bx, vs_raw, shape);
+            let bits = u64::from(shape.elem_ir.int_bits().unwrap_or(32));
+            let mask_c = bx.hoist_const_int(shape.elem_ir, bits - 1);
+            let one_c = bx.hoist_const_int(shape.elem_ir, 1);
+            let is_left = s == "simd_funnel_shl";
+            let mut out = Vec::with_capacity(a.len());
+            for ((va, vb), vs) in a.into_iter().zip(b).zip(sh) {
+                // `k` is in `0..bits`, so `(bits - 1) - k` is strictly in `0..bits`.
+                // Splitting the complementary shift into a shift by 1 followed by a shift
+                // by `(bits - 1) - k` never shifts by `bits` (avoiding Poison when `k == 0`)
+                // and naturally produces 0 for the complementary half at `k == 0`.
+                let k = bx.emit_inst(
+                    Opcode::And,
+                    shape.elem_ir,
+                    &[vs.raw(), mask_c.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let inv_k_m1 = bx.emit_inst(
+                    Opcode::Sub,
+                    shape.elem_ir,
+                    &[mask_c.raw(), k.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let shifted = if is_left {
+                    let hi = bx.emit_inst(
+                        Opcode::Shl,
+                        shape.elem_ir,
+                        &[va.raw(), k.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    let vb_s1 = bx.emit_inst(
+                        Opcode::LShr,
+                        shape.elem_ir,
+                        &[vb.raw(), one_c.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    let lo = bx.emit_inst(
+                        Opcode::LShr,
+                        shape.elem_ir,
+                        &[vb_s1.raw(), inv_k_m1.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    bx.emit_inst(
+                        Opcode::Or,
+                        shape.elem_ir,
+                        &[hi.raw(), lo.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                } else {
+                    let lo = bx.emit_inst(
+                        Opcode::LShr,
+                        shape.elem_ir,
+                        &[vb.raw(), k.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    let va_s1 = bx.emit_inst(
+                        Opcode::Shl,
+                        shape.elem_ir,
+                        &[va.raw(), one_c.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    let hi = bx.emit_inst(
+                        Opcode::Shl,
+                        shape.elem_ir,
+                        &[va_s1.raw(), inv_k_m1.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    bx.emit_inst(
+                        Opcode::Or,
+                        shape.elem_ir,
+                        &[hi.raw(), lo.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                };
+                out.push(shifted);
+            }
+            let res = pack_lanes(bx, &out, shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Extract / Insert ----
+        "simd_extract" | "simd_extract_dyn" => {
+            if ret_ty != in_elem {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnType {
+                        span,
+                        name,
+                        in_elem,
+                        in_ty,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let idx_val = args[1].immediate();
+            if s == "simd_extract"
+                && let Some(const_idx) = bx.cx().const_to_opt_u128(idx_val, false)
+                && const_idx >= u128::from(in_len)
+            {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdIndexOutOfBounds {
+                        span,
+                        name,
+                        arg_idx: 1,
+                        total_len: u128::from(in_len),
+                    },
+                    result_layout,
+                );
+            }
+            let vec_val = read_simd_val(bx, args[0], shape);
+            let res = if let Some(const_idx) = extract_const_u32(bx, idx_val)
+                && const_idx < shape.lanes
+            {
+                if let Some(vty) = shape.native_vec_ty() {
+                    let vv = bx.ensure_scalar(vec_val, vty);
+                    let ev = bx.emit_inst(
+                        Opcode::VecExtractLane,
+                        shape.elem_ir,
+                        &[vv.raw()],
+                        const_idx as u16,
+                        InstFlags::NONE,
+                    );
+                    bx.ssa(ev, shape.elem_ir)
+                } else {
+                    let lanes = unpack_lanes(bx, vec_val, shape);
+                    bx.ssa(lanes[const_idx as usize], shape.elem_ir)
+                }
+            } else {
+                let sz = Size::from_bytes(shape.total_bytes().max(1));
+                let al = Align::from_bytes(shape.total_bytes().min(16).next_power_of_two().max(1))
+                    .unwrap_or(Align::ONE);
+                let slot = bx.alloca(sz, al);
+                bx.store(vec_val, slot, al);
+                let idx_i64 = bx.intcast(idx_val, bx.type_i64(), false);
+                let byte_off = bx.mul(idx_i64, bx.const_u64(shape.elem_bytes()));
+                let elem_ptr = bx.ptradd(slot, byte_off);
+                let elem_al =
+                    Align::from_bytes(shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+                bx.load(WzType::Ir(shape.elem_ir), elem_ptr, elem_al)
+            };
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_insert" | "simd_insert_dyn" => {
+            if in_elem != args[2].layout.ty {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::InsertedType {
+                        span,
+                        name,
+                        in_elem,
+                        in_ty,
+                        out_ty: args[2].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            let shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let idx_val = args[1].immediate();
+            if s == "simd_insert"
+                && let Some(const_idx) = bx.cx().const_to_opt_u128(idx_val, false)
+                && const_idx >= u128::from(in_len)
+            {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdIndexOutOfBounds {
+                        span,
+                        name,
+                        arg_idx: 1,
+                        total_len: u128::from(in_len),
+                    },
+                    result_layout,
+                );
+            }
+            let vec_val = read_simd_val(bx, args[0], shape);
+            let elem_val = args[2].immediate();
+            let res = if let Some(const_idx) = extract_const_u32(bx, idx_val)
+                && const_idx < shape.lanes
+            {
+                if let Some(vty) = shape.native_vec_ty() {
+                    let vv = bx.ensure_scalar(vec_val, vty);
+                    let ev = bx.ensure_scalar(elem_val, shape.elem_ir);
+                    let nv = bx.emit_inst(
+                        Opcode::VecInsertLane,
+                        vty,
+                        &[vv.raw(), ev.raw()],
+                        const_idx as u16,
+                        InstFlags::NONE,
+                    );
+                    bx.ssa(nv, vty)
+                } else {
+                    let mut lanes = unpack_lanes(bx, vec_val, shape);
+                    lanes[const_idx as usize] = bx.ensure_scalar(elem_val, shape.elem_ir);
+                    pack_lanes(bx, &lanes, shape)
+                }
+            } else {
+                let sz = Size::from_bytes(shape.total_bytes().max(1));
+                let al = Align::from_bytes(shape.total_bytes().min(16).next_power_of_two().max(1))
+                    .unwrap_or(Align::ONE);
+                let slot = bx.alloca(sz, al);
+                bx.store(vec_val, slot, al);
+                let idx_i64 = bx.intcast(idx_val, bx.type_i64(), false);
+                let byte_off = bx.mul(idx_i64, bx.const_u64(shape.elem_bytes()));
+                let elem_ptr = bx.ptradd(slot, byte_off);
+                let elem_al =
+                    Align::from_bytes(shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+                bx.store(elem_val, elem_ptr, elem_al);
+                bx.load(shape.wz_ty, slot, al)
+            };
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Shuffle ----
+        "simd_shuffle" | "simd_shuffle_const_generic" => {
+            let n: u64 = if s == "simd_shuffle" {
+                let idx_ty = args[2].layout.ty;
+                if idx_ty.is_simd()
+                    && matches!(
+                        idx_ty.simd_size_and_type(bx.tcx()).1.kind(),
+                        ty::Uint(ty::UintTy::U32)
+                    )
+                {
+                    idx_ty.simd_size_and_type(bx.tcx()).0
+                } else {
+                    return simd_err(
+                        bx,
+                        InvalidMonomorphization::SimdShuffle {
+                            span,
+                            name,
+                            ty: idx_ty,
+                        },
+                        result_layout,
+                    );
+                }
+            } else {
+                instance.args[2].expect_const().to_branch().len() as u64
+            };
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_ty) = ret_ty.simd_size_and_type(bx.tcx());
+            if out_len != n {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLength {
+                        span,
+                        name,
+                        in_len: n,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if in_elem != out_ty {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnElement {
+                        span,
+                        name,
+                        in_elem,
+                        in_ty,
+                        ret_ty,
+                        out_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let indices = extract_shuffle_indices(bx, instance, s, args, out_shape.lanes, span);
+            let total_len = u128::from(in_len) * 2;
+            let mut oob = false;
+            for (arg_idx, &idx) in indices.iter().enumerate() {
+                if u128::from(idx) >= total_len {
+                    bx.tcx()
+                        .dcx()
+                        .emit_err(InvalidMonomorphization::SimdIndexOutOfBounds {
+                            span,
+                            name,
+                            arg_idx: arg_idx as u64,
+                            total_len,
+                        });
+                    oob = true;
+                    if s == "simd_shuffle" {
+                        break;
+                    }
+                }
+            }
+            if oob {
+                let dummy = bx.cx().const_null(bx.cx().immediate_backend_type(result_layout));
+                return Some(finish_simd_result(bx, dummy, result_layout));
+            }
+            let a = read_simd_val(bx, args[0], in_shape);
+            let b = read_simd_val(bx, args[1], in_shape);
+            let res = lower_simd_shuffle(bx, a, b, in_shape, out_shape, &indices);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Select & Bitmask ----
+        "simd_select" => {
+            if !args[1].layout.ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdArgument {
+                        span,
+                        name,
+                        ty: args[1].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (v_len, _) = args[1].layout.ty.simd_size_and_type(bx.tcx());
+            if in_len != v_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MismatchedLengths {
+                        span,
+                        name,
+                        m_len: in_len,
+                        v_len,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let mask_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val_shape = SimdShape::from_layout(bx, args[1].layout)?;
+            let mask_val = read_simd_val(bx, args[0], mask_shape);
+            let yes_val = read_simd_val(bx, args[1], val_shape);
+            let no_val = read_simd_val(bx, args[2], val_shape);
+            let res = lower_simd_select(bx, mask_val, yes_val, no_val, mask_shape, val_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_bitmask" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let expected_int_bits = in_len.max(8).next_power_of_two();
+            let expected_bytes = in_len.div_ceil(8);
+            let valid_ret = match ret_ty.kind() {
+                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => true,
+                ty::Array(elem, alen)
+                    if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                        && alen.try_to_target_usize(bx.tcx()) == Some(expected_bytes) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !valid_ret {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::CannotReturn {
+                        span,
+                        name,
+                        ret_ty,
+                        expected_int_bits,
+                        expected_bytes,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let mask_val = read_simd_val(bx, args[0], in_shape);
+            Some(lower_simd_bitmask(
+                bx,
+                mask_val,
+                in_shape,
+                result_layout,
+                result_place,
+            ))
+        }
+
+        // ---- Reductions ----
+        "simd_reduce_add_ordered"
+        | "simd_reduce_add_unordered"
+        | "simd_reduce_mul_ordered"
+        | "simd_reduce_mul_unordered" => {
+            if ret_ty != in_elem {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnType {
+                        span,
+                        name,
+                        in_elem,
+                        in_ty,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            match in_elem.kind() {
+                ty::Int(_) | ty::Uint(_) => {}
+                ty::Float(f) => {
+                    if matches!(
+                        s,
+                        "simd_reduce_add_unordered" | "simd_reduce_mul_unordered"
+                    ) && !matches!(f.bit_width(), 32 | 64)
+                    {
+                        return simd_err(
+                            bx,
+                            InvalidMonomorphization::UnsupportedSymbolOfSize {
+                                span,
+                                name,
+                                symbol: name,
+                                in_ty,
+                                in_elem,
+                                size: f.bit_width(),
+                                ret_ty,
+                            },
+                            result_layout,
+                        );
+                    }
+                }
+                _ => {
+                    return simd_err(
+                        bx,
+                        InvalidMonomorphization::UnsupportedSymbol {
+                            span,
+                            name,
+                            symbol: name,
+                            in_ty,
+                            in_elem,
+                            ret_ty,
+                        },
+                        result_layout,
+                    );
+                }
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let init = if args.len() > 1 {
+                Some(args[1].immediate())
+            } else {
+                None
+            };
+            let res = lower_simd_reduce(bx, s, vec_val, init, in_shape, result_layout);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor" | "simd_reduce_min"
+        | "simd_reduce_max" => {
+            if ret_ty != in_elem {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnType {
+                        span,
+                        name,
+                        in_elem,
+                        in_ty,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedSymbol {
+                        span,
+                        name,
+                        symbol: name,
+                        in_ty,
+                        in_elem,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_reduce(bx, s, vec_val, None, in_shape, result_layout);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_reduce_all" | "simd_reduce_any" => {
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedSymbol {
+                        span,
+                        name,
+                        symbol: name,
+                        in_ty,
+                        in_elem,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_reduce(bx, s, vec_val, None, in_shape, result_layout);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Element-wise casts ----
+        "simd_cast" | "simd_as" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_elem) = ret_ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLengthInputType {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if in_elem != out_elem
+                && (!(is_int_or_uint(in_elem) || is_float(in_elem))
+                    || !(is_int_or_uint(out_elem) || is_float(out_elem)))
+            {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::UnsupportedCast {
+                        span,
+                        name,
+                        in_ty,
+                        in_elem,
+                        ret_ty,
+                        out_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_cast(bx, s, vec_val, in_shape, out_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_cast_ptr" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_elem) = ret_ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLengthInputType {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            for elem in [in_elem, out_elem] {
+                match elem.kind() {
+                    ty::RawPtr(p_ty, _) => {
+                        let meta = p_ty.ptr_metadata_ty(bx.tcx(), |ty| {
+                            bx.tcx().normalize_erasing_regions(bx.typing_env(), ty)
+                        });
+                        if !meta.is_unit() {
+                            return simd_err(
+                                bx,
+                                InvalidMonomorphization::CastWidePointer {
+                                    span,
+                                    name,
+                                    ty: elem,
+                                },
+                                result_layout,
+                            );
+                        }
+                    }
+                    _ => {
+                        return simd_err(
+                            bx,
+                            InvalidMonomorphization::ExpectedPointer {
+                                span,
+                                name,
+                                ty: elem,
+                            },
+                            result_layout,
+                        );
+                    }
+                }
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_cast(bx, s, vec_val, in_shape, out_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_expose_provenance" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_elem) = ret_ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLengthInputType {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(in_elem.kind(), ty::RawPtr(_, _)) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedPointer {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(out_elem.kind(), ty::Uint(ty::UintTy::Usize)) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedUsize {
+                        span,
+                        name,
+                        ty: out_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_cast(bx, s, vec_val, in_shape, out_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_with_exposed_provenance" => {
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, out_elem) = ret_ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ReturnLengthInputType {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        ret_ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(in_elem.kind(), ty::Uint(ty::UintTy::Usize)) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedUsize {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(out_elem.kind(), ty::RawPtr(_, _)) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedPointer {
+                        span,
+                        name,
+                        ty: out_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let out_shape = SimdShape::from_layout(bx, result_layout)?;
+            let vec_val = read_simd_val(bx, args[0], in_shape);
+            let res = lower_simd_cast(bx, s, vec_val, in_shape, out_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Pointer arithmetic offset ----
+        "simd_arith_offset" => {
+            let ptr_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let off_shape = SimdShape::from_layout(bx, args[1].layout)?;
+            let ptrs_raw = read_simd_val(bx, args[0], ptr_shape);
+            let offs_raw = read_simd_val(bx, args[1], off_shape);
+            let ptrs = unpack_lanes(bx, ptrs_raw, ptr_shape);
+            let offs = unpack_lanes(bx, offs_raw, off_shape);
+            let pointee_size = match ptr_shape.elem_ty.kind() {
+                ty::RawPtr(inner, _) => bx.layout_of(*inner).size.bytes(),
+                _ => 1,
+            };
+            let stride = bx.hoist_const_int(TypeId::I64, pointee_size);
+            let mut out = Vec::with_capacity(ptrs.len());
+            for (p, o) in ptrs.into_iter().zip(offs) {
+                let o64 =
+                    bx.coerce_int_width(o, off_shape.elem_ir, TypeId::I64, off_shape.elem_signed);
+                let byte_off = if pointee_size == 1 {
+                    o64
+                } else {
+                    bx.emit_inst(
+                        Opcode::Mul,
+                        TypeId::I64,
+                        &[o64.raw(), stride.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                };
+                out.push(bx.emit_inst(
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[p.raw(), byte_off.raw()],
+                    0,
+                    InstFlags::NONE,
+                ));
+            }
+            let res = pack_lanes(bx, &out, ptr_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+
+        // ---- Gather / Scatter / Masked Load / Masked Store ----
+        "simd_gather" => {
+            if !args[1].layout.ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdSecond {
+                        span,
+                        name,
+                        ty: args[1].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !args[2].layout.ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdThird {
+                        span,
+                        name,
+                        ty: args[2].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, elem1) = args[1].layout.ty.simd_size_and_type(bx.tcx());
+            let (out_len2, elem2) = args[2].layout.ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SecondArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: args[1].layout.ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if in_len != out_len2 {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ThirdArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: args[2].layout.ty,
+                        out_len: out_len2,
+                    },
+                    result_layout,
+                );
+            }
+            if ret_ty != in_ty {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedReturnType {
+                        span,
+                        name,
+                        in_ty,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(*elem1.kind(), ty::RawPtr(p_ty, _) if p_ty == in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedElementType {
+                        span,
+                        name,
+                        expected_element: elem1,
+                        second_arg: args[1].layout.ty,
+                        in_elem,
+                        in_ty,
+                        mutability: ExpectedPointerMutability::Not,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(elem2) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: elem2,
+                    },
+                    result_layout,
+                );
+            }
+            let val_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let ptr_shape = SimdShape::from_layout(bx, args[1].layout)?;
+            let mask_shape = SimdShape::from_layout(bx, args[2].layout)?;
+            let pt_raw = read_simd_val(bx, args[0], val_shape);
+            let ptrs_raw = read_simd_val(bx, args[1], ptr_shape);
+            let masks_raw = read_simd_val(bx, args[2], mask_shape);
+            let passthru = unpack_lanes(bx, pt_raw, val_shape);
+            let ptrs = unpack_lanes(bx, ptrs_raw, ptr_shape);
+            let masks = unpack_lanes(bx, masks_raw, mask_shape);
+            let res = lower_simd_gather(bx, &passthru, &ptrs, &masks, val_shape, mask_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_scatter" => {
+            if !args[1].layout.ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdSecond {
+                        span,
+                        name,
+                        ty: args[1].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !args[2].layout.ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdThird {
+                        span,
+                        name,
+                        ty: args[2].layout.ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (out_len, elem1) = args[1].layout.ty.simd_size_and_type(bx.tcx());
+            let (out_len2, elem2) = args[2].layout.ty.simd_size_and_type(bx.tcx());
+            if in_len != out_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SecondArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: args[1].layout.ty,
+                        out_len,
+                    },
+                    result_layout,
+                );
+            }
+            if in_len != out_len2 {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ThirdArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: args[2].layout.ty,
+                        out_len: out_len2,
+                    },
+                    result_layout,
+                );
+            }
+            if !matches!(*elem1.kind(), ty::RawPtr(p_ty, m) if p_ty == in_elem && m.is_mut()) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedElementType {
+                        span,
+                        name,
+                        expected_element: elem1,
+                        second_arg: args[1].layout.ty,
+                        in_elem,
+                        in_ty,
+                        mutability: ExpectedPointerMutability::Mut,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(elem2) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: elem2,
+                    },
+                    result_layout,
+                );
+            }
+            let val_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let ptr_shape = SimdShape::from_layout(bx, args[1].layout)?;
+            let mask_shape = SimdShape::from_layout(bx, args[2].layout)?;
+            let vals_raw = read_simd_val(bx, args[0], val_shape);
+            let ptrs_raw = read_simd_val(bx, args[1], ptr_shape);
+            let masks_raw = read_simd_val(bx, args[2], mask_shape);
+            let vals = unpack_lanes(bx, vals_raw, val_shape);
+            let ptrs = unpack_lanes(bx, ptrs_raw, ptr_shape);
+            let masks = unpack_lanes(bx, masks_raw, mask_shape);
+            lower_simd_scatter(bx, &vals, &ptrs, &masks, val_shape, mask_shape);
+            Some(IntrinsicResult::Operand(OperandValue::ZeroSized))
+        }
+        "simd_masked_load" => {
+            let values_ty = args[2].layout.ty;
+            if !values_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdThird {
+                        span,
+                        name,
+                        ty: values_ty,
+                    },
+                    result_layout,
+                );
+            }
+            if !ret_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdReturn {
+                        span,
+                        name,
+                        ty: ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (values_len, values_elem) = values_ty.simd_size_and_type(bx.tcx());
+            if values_len != in_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ThirdArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: values_ty,
+                        out_len: values_len,
+                    },
+                    result_layout,
+                );
+            }
+            if ret_ty != values_ty {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedReturnType {
+                        span,
+                        name,
+                        in_ty: values_ty,
+                        ret_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let pointer_ty = args[1].layout.ty;
+            if !matches!(*pointer_ty.kind(), ty::RawPtr(p_ty, _) if p_ty == values_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedElementType {
+                        span,
+                        name,
+                        expected_element: values_elem,
+                        second_arg: pointer_ty,
+                        in_elem: values_elem,
+                        in_ty: values_ty,
+                        mutability: ExpectedPointerMutability::Not,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let mask_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val_shape = SimdShape::from_layout(bx, args[2].layout)?;
+            let mask_val = read_simd_val(bx, args[0], mask_shape);
+            let base_ptr = args[1].immediate();
+            let passthru_val = read_simd_val(bx, args[2], val_shape);
+            let res =
+                lower_simd_masked_load(bx, mask_val, base_ptr, passthru_val, mask_shape, val_shape);
+            Some(finish_simd_result(bx, res, result_layout))
+        }
+        "simd_masked_store" => {
+            let values_ty = args[2].layout.ty;
+            if !values_ty.is_simd() {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::SimdThird {
+                        span,
+                        name,
+                        ty: values_ty,
+                    },
+                    result_layout,
+                );
+            }
+            let (values_len, values_elem) = values_ty.simd_size_and_type(bx.tcx());
+            if values_len != in_len {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ThirdArgumentLength {
+                        span,
+                        name,
+                        in_len,
+                        in_ty,
+                        arg_ty: values_ty,
+                        out_len: values_len,
+                    },
+                    result_layout,
+                );
+            }
+            let pointer_ty = args[1].layout.ty;
+            if !matches!(*pointer_ty.kind(), ty::RawPtr(p_ty, m) if p_ty == values_elem && m.is_mut())
+            {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::ExpectedElementType {
+                        span,
+                        name,
+                        expected_element: values_elem,
+                        second_arg: pointer_ty,
+                        in_elem: values_elem,
+                        in_ty: values_ty,
+                        mutability: ExpectedPointerMutability::Mut,
+                    },
+                    result_layout,
+                );
+            }
+            if !is_int_or_uint(in_elem) {
+                return simd_err(
+                    bx,
+                    InvalidMonomorphization::MaskWrongElementType {
+                        span,
+                        name,
+                        ty: in_elem,
+                    },
+                    result_layout,
+                );
+            }
+            let mask_shape = SimdShape::from_layout(bx, args[0].layout)?;
+            let val_shape = SimdShape::from_layout(bx, args[2].layout)?;
+            let mask_val = read_simd_val(bx, args[0], mask_shape);
+            let base_ptr = args[1].immediate();
+            let data_val = read_simd_val(bx, args[2], val_shape);
+            lower_simd_masked_store(bx, mask_val, base_ptr, data_val, mask_shape, val_shape);
+            Some(IntrinsicResult::Operand(OperandValue::ZeroSized))
+        }
+
+        _ => None,
+    }
+}
+
+fn lower_simd_binop<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    name: &str,
+    lhs: WzValue,
+    rhs: WzValue,
+    shape: SimdShape<'tcx>,
+) -> WzValue {
+    let op = match (name, shape.elem_is_float, shape.elem_signed) {
+        ("simd_add", true, _) => Opcode::FAdd,
+        ("simd_add", false, _) => Opcode::Add,
+        ("simd_sub", true, _) => Opcode::FSub,
+        ("simd_sub", false, _) => Opcode::Sub,
+        ("simd_mul", true, _) => Opcode::FMul,
+        ("simd_mul", false, _) => Opcode::Mul,
+        ("simd_div", true, _) => Opcode::FDiv,
+        ("simd_div", false, true) => Opcode::SDiv,
+        ("simd_div", false, false) => Opcode::UDiv,
+        ("simd_rem", true, _) => Opcode::FRem,
+        ("simd_rem", false, true) => Opcode::SRem,
+        ("simd_rem", false, false) => Opcode::URem,
+        ("simd_and", _, _) => Opcode::And,
+        ("simd_or", _, _) => Opcode::Or,
+        ("simd_xor", _, _) => Opcode::Xor,
+        ("simd_shl", _, _) => Opcode::Shl,
+        ("simd_shr", _, true) => Opcode::AShr,
+        ("simd_shr", _, false) => Opcode::LShr,
+        _ => unreachable!(),
+    };
+
+    if let Some(vty) = shape.native_vec_ty()
+        && !matches!(
+            op,
+            Opcode::SDiv | Opcode::UDiv | Opcode::SRem | Opcode::URem | Opcode::FRem
+        )
+    {
+        let a = bx.ensure_scalar(lhs, vty);
+        let b = bx.ensure_scalar(rhs, vty);
+        let v = bx.emit_inst(op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
+        return bx.ssa(v, vty);
+    }
+
+    let la = unpack_lanes(bx, lhs, shape);
+    let lb = unpack_lanes(bx, rhs, shape);
+    let lanes: Vec<ValueId> = la
+        .into_iter()
+        .zip(lb)
+        .map(|(a, b)| bx.emit_inst(op, shape.elem_ir, &[a.raw(), b.raw()], 0, InstFlags::NONE))
+        .collect();
+    pack_lanes(bx, &lanes, shape)
+}
+
+fn lower_simd_saturating<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    is_add: bool,
+    lhs: WzValue,
+    rhs: WzValue,
+    shape: SimdShape<'tcx>,
+) -> WzValue {
+    if let Some(vty) = shape.native_vec_ty()
+        && vty.is_int_vec()
+    {
+        let op = match (is_add, shape.elem_signed) {
+            (true, true) => Opcode::VecAddSatS,
+            (true, false) => Opcode::VecAddSatU,
+            (false, true) => Opcode::VecSubSatS,
+            (false, false) => Opcode::VecSubSatU,
+        };
+        let a = bx.ensure_scalar(lhs, vty);
+        let b = bx.ensure_scalar(rhs, vty);
+        let v = bx.emit_inst(op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
+        return bx.ssa(v, vty);
+    }
+
+    let la = unpack_lanes(bx, lhs, shape);
+    let lb = unpack_lanes(bx, rhs, shape);
+    let out: Vec<ValueId> = la
+        .into_iter()
+        .zip(lb)
+        .map(|(a, b)| emit_scalar_saturating(bx, is_add, shape.elem_signed, shape.elem_ir, a, b))
+        .collect();
+    pack_lanes(bx, &out, shape)
+}
+
+/// Emit scalar saturating add or sub for integer type `ty`.
+pub fn emit_scalar_saturating<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    is_add: bool,
+    signed: bool,
+    ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+) -> ValueId {
+    let pair_ty = TypeId::pair(ty, TypeId::I1).unwrap_or(TypeId::I64);
+    let op = if is_add {
+        Opcode::AddOverflow
+    } else {
+        Opcode::SubOverflow
+    };
+    let flags = if signed {
+        InstFlags::SIGNED
+    } else {
+        InstFlags::NONE
+    };
+    let ov = bx.emit_inst(op, pair_ty, &[a.raw(), b.raw()], 0, flags);
+    let val = bx.emit_inst(Opcode::ExtractResult, ty, &[ov.raw()], 0, InstFlags::NONE);
+    let flag = bx.emit_inst(
+        Opcode::ExtractResult,
+        TypeId::I1,
+        &[ov.raw()],
+        1,
+        InstFlags::NONE,
+    );
+    let bits = ty.int_bits().unwrap_or(64);
+    let clamped = if !signed {
+        if is_add {
+            if bits == 128 {
+                bx.hoist_const_i128(u128::MAX)
+            } else {
+                let mask = if bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
+                };
+                bx.hoist_const_int(ty, mask)
+            }
+        } else {
+            bx.hoist_const_int(ty, 0)
+        }
+    } else {
+        let zero = bx.hoist_const_int(ty, 0);
+        let res_neg = bx.emit_inst(
+            Opcode::ICmp,
+            TypeId::I1,
+            &[val.raw(), zero.raw()],
+            ICmpPred::Slt as u16,
+            InstFlags::NONE,
+        );
+        let (min_v, max_v) = if bits == 128 {
+            (
+                bx.hoist_const_i128(1u128 << 127),
+                bx.hoist_const_i128((1u128 << 127) - 1),
+            )
+        } else {
+            let min_u = 1u64 << (bits - 1);
+            let max_u = min_u - 1;
+            (bx.hoist_const_int(ty, min_u), bx.hoist_const_int(ty, max_u))
+        };
+        bx.emit_inst(
+            Opcode::Select,
+            ty,
+            &[res_neg.raw(), max_v.raw(), min_v.raw()],
+            0,
+            InstFlags::NONE,
+        )
+    };
+    bx.emit_inst(
+        Opcode::Select,
+        ty,
+        &[flag.raw(), clamped.raw(), val.raw()],
+        0,
+        InstFlags::NONE,
+    )
+}
+
+fn lower_simd_cmp<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    name: &str,
+    lhs: WzValue,
+    rhs: WzValue,
+    in_shape: SimdShape<'tcx>,
+    out_shape: SimdShape<'tcx>,
+) -> WzValue {
+    if let (Some(in_vty), Some(out_vty)) = (in_shape.native_vec_ty(), out_shape.native_vec_ty())
+        && in_vty.vec_mask_type() == Some(out_vty)
+    {
+        let a = bx.ensure_scalar(lhs, in_vty);
+        let b = bx.ensure_scalar(rhs, in_vty);
+        let v = if in_shape.elem_is_float {
+            let pred = match name {
+                "simd_eq" => FCmpPred::Oeq,
+                "simd_ne" => FCmpPred::Une,
+                "simd_lt" => FCmpPred::Olt,
+                "simd_le" => FCmpPred::Ole,
+                "simd_gt" => FCmpPred::Ogt,
+                "simd_ge" => FCmpPred::Oge,
+                _ => unreachable!(),
+            };
+            bx.emit_inst(
+                Opcode::FCmp,
+                out_vty,
+                &[a.raw(), b.raw()],
+                pred as u16,
+                InstFlags::NONE,
+            )
+        } else {
+            let pred = match (name, in_shape.elem_signed) {
+                ("simd_eq", _) => ICmpPred::Eq,
+                ("simd_ne", _) => ICmpPred::Ne,
+                ("simd_lt", true) => ICmpPred::Slt,
+                ("simd_lt", false) => ICmpPred::Ult,
+                ("simd_le", true) => ICmpPred::Sle,
+                ("simd_le", false) => ICmpPred::Ule,
+                ("simd_gt", true) => ICmpPred::Sgt,
+                ("simd_gt", false) => ICmpPred::Ugt,
+                ("simd_ge", true) => ICmpPred::Sge,
+                ("simd_ge", false) => ICmpPred::Uge,
+                _ => unreachable!(),
+            };
+            bx.emit_inst(
+                Opcode::ICmp,
+                out_vty,
+                &[a.raw(), b.raw()],
+                pred as u16,
+                InstFlags::NONE,
+            )
+        };
+        return bx.ssa(v, out_vty);
+    }
+
+    let la = unpack_lanes(bx, lhs, in_shape);
+    let lb = unpack_lanes(bx, rhs, in_shape);
+    let mut out = Vec::with_capacity(la.len());
+    for (a, b) in la.into_iter().zip(lb) {
+        let cond = if in_shape.elem_is_float {
+            let pred = match name {
+                "simd_eq" => FCmpPred::Oeq,
+                "simd_ne" => FCmpPred::Une,
+                "simd_lt" => FCmpPred::Olt,
+                "simd_le" => FCmpPred::Ole,
+                "simd_gt" => FCmpPred::Ogt,
+                "simd_ge" => FCmpPred::Oge,
+                _ => unreachable!(),
+            };
+            bx.emit_inst(
+                Opcode::FCmp,
+                TypeId::I1,
+                &[a.raw(), b.raw()],
+                pred as u16,
+                InstFlags::NONE,
+            )
+        } else {
+            let pred = match (name, in_shape.elem_signed) {
+                ("simd_eq", _) => ICmpPred::Eq,
+                ("simd_ne", _) => ICmpPred::Ne,
+                ("simd_lt", true) => ICmpPred::Slt,
+                ("simd_lt", false) => ICmpPred::Ult,
+                ("simd_le", true) => ICmpPred::Sle,
+                ("simd_le", false) => ICmpPred::Ule,
+                ("simd_gt", true) => ICmpPred::Sgt,
+                ("simd_gt", false) => ICmpPred::Ugt,
+                ("simd_ge", true) => ICmpPred::Sge,
+                ("simd_ge", false) => ICmpPred::Uge,
+                _ => unreachable!(),
+            };
+            bx.emit_inst(
+                Opcode::ICmp,
+                TypeId::I1,
+                &[a.raw(), b.raw()],
+                pred as u16,
+                InstFlags::NONE,
+            )
+        };
+        out.push(bool_to_mask_lane(bx, cond, out_shape.elem_ir));
+    }
+    pack_lanes(bx, &out, out_shape)
+}
+
+fn lower_simd_unary<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    name: &str,
+    val: WzValue,
+    shape: SimdShape<'tcx>,
+) -> WzValue {
+    let op = match (name, shape.elem_is_float) {
+        ("simd_neg", true) => Some(Opcode::FNeg),
+        ("simd_neg", false) => Some(Opcode::Neg),
+        ("simd_fabs", true) => Some(Opcode::FAbs),
+        ("simd_fsqrt", true) => Some(Opcode::FSqrt),
+        ("simd_ceil", true) => Some(Opcode::FCeil),
+        ("simd_floor", true) => Some(Opcode::FFloor),
+        ("simd_trunc", true) => Some(Opcode::FTrunc),
+        ("simd_round", true) | ("simd_round_ties_even", true) => Some(Opcode::FRound),
+        ("simd_ctlz", false) => Some(Opcode::Clz),
+        ("simd_cttz", false) => Some(Opcode::Ctz),
+        ("simd_ctpop", false) => Some(Opcode::Popcnt),
+        ("simd_bswap", false) => Some(Opcode::Bswap),
+        ("simd_bitreverse", false) => Some(Opcode::BitRev),
+        _ => None,
+    };
+
+    if name == "simd_bswap" && shape.elem_ir == TypeId::I8 {
+        return val;
+    }
+
+    if let (Some(vty), Some(opcode)) = (shape.native_vec_ty(), op)
+        && !matches!(
+            opcode,
+            Opcode::Bswap | Opcode::BitRev | Opcode::Clz | Opcode::Ctz
+        )
+    {
+        let a = bx.ensure_scalar(val, vty);
+        let actual_op = if opcode == Opcode::Popcnt {
+            Opcode::VecPopcnt
+        } else {
+            opcode
+        };
+        let v = bx.emit_inst(actual_op, vty, &[a.raw()], 0, InstFlags::NONE);
+        return bx.ssa(v, vty);
+    }
+
+    let lanes = unpack_lanes(bx, val, shape);
+    let out: Vec<ValueId> = lanes
+        .into_iter()
+        .map(|a| {
+            if let Some(opcode) = op {
+                bx.emit_inst(opcode, shape.elem_ir, &[a.raw()], 0, InstFlags::NONE)
+            } else {
+                a
+            }
+        })
+        .collect();
+    pack_lanes(bx, &out, shape)
+}
+
+fn lower_simd_shuffle<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    a: WzValue,
+    b: WzValue,
+    in_shape: SimdShape<'tcx>,
+    out_shape: SimdShape<'tcx>,
+    indices: &[u32],
+) -> WzValue {
+    if let (Some(in_vty), Some(out_vty)) = (in_shape.native_vec_ty(), out_shape.native_vec_ty())
+        && in_vty == out_vty
+        && indices.len() <= 64
+    {
+        let limit = in_shape.lanes * 2;
+        let bytes: Vec<u8> = indices
+            .iter()
+            .map(|&idx| (idx.min(limit.saturating_sub(1))) as u8)
+            .collect();
+        let mask = ShuffleMask::from_slice(&bytes).expect("shuffle mask <= 64 lanes");
+        let va = bx.ensure_scalar(a, in_vty);
+        let vb = bx.ensure_scalar(b, in_vty);
+        let res = bx.emit_vec_shuffle(in_vty, va, vb, mask);
+        return bx.ssa(res, out_vty);
+    }
+
+    let la = unpack_lanes(bx, a, in_shape);
+    let lb = unpack_lanes(bx, b, in_shape);
+    let n = in_shape.lanes as usize;
+    let out: Vec<ValueId> = indices
+        .iter()
+        .map(|&idx| {
+            let idx = idx as usize;
+            if idx < n {
+                la[idx]
+            } else if idx - n < n {
+                lb[idx - n]
+            } else {
+                la[0]
+            }
+        })
+        .collect();
+    pack_lanes(bx, &out, out_shape)
+}
+
+fn lower_simd_select<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    mask_val: WzValue,
+    yes_val: WzValue,
+    no_val: WzValue,
+    mask_shape: SimdShape<'tcx>,
+    val_shape: SimdShape<'tcx>,
+) -> WzValue {
+    if let (Some(m_vty), Some(v_vty)) = (mask_shape.native_vec_ty(), val_shape.native_vec_ty())
+        && v_vty.vec_mask_type() == Some(m_vty)
+    {
+        let vm = bx.ensure_scalar(mask_val, m_vty);
+        let vy = bx.ensure_scalar(yes_val, v_vty);
+        let vn = bx.ensure_scalar(no_val, v_vty);
+        let v = bx.emit_inst(
+            Opcode::VecSelect,
+            v_vty,
+            &[vm.raw(), vy.raw(), vn.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        return bx.ssa(v, v_vty);
+    }
+
+    let lm = unpack_lanes(bx, mask_val, mask_shape);
+    let ly = unpack_lanes(bx, yes_val, val_shape);
+    let ln = unpack_lanes(bx, no_val, val_shape);
+    let out: Vec<ValueId> = lm
+        .into_iter()
+        .zip(ly)
+        .zip(ln)
+        .map(|((m, y), n)| {
+            let cond = mask_lane_is_true(bx, m, mask_shape.elem_ir);
+            bx.emit_inst(
+                Opcode::Select,
+                val_shape.elem_ir,
+                &[cond.raw(), y.raw(), n.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        })
+        .collect();
+    pack_lanes(bx, &out, val_shape)
+}
+
+fn lower_simd_bitmask<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    mask_val: WzValue,
+    in_shape: SimdShape<'tcx>,
+    result_layout: TyAndLayout<'tcx>,
+    result_place: Option<PlaceValue<WzValue>>,
+) -> IntrinsicResult<'tcx, WzValue> {
+    if result_layout.is_zst() {
+        return IntrinsicResult::Operand(OperandValue::ZeroSized);
+    }
+
+    let is_scalar = matches!(result_layout.backend_repr, BackendRepr::Scalar(_));
+
+    // Compute bitmask into an I64 accumulator (or directly into the target scalar int).
+    let acc: ValueId = if let Some(vty) = in_shape.native_vec_ty() {
+        let vm = bx.ensure_scalar(mask_val, vty);
+        let mm_ty = if in_shape.lanes <= 16 {
+            TypeId::I16
+        } else if in_shape.lanes <= 32 {
+            TypeId::I32
+        } else {
+            TypeId::I64
+        };
+        let mm = bx.emit_inst(Opcode::VecMovemask, mm_ty, &[vm.raw()], 0, InstFlags::NONE);
+        if is_scalar
+            && let WzType::Ir(res_ir) = bx.cx().immediate_backend_type(result_layout)
+            && res_ir.is_int()
+        {
+            let coerced = bx.coerce_int_width(mm, mm_ty, res_ir, false);
+            return IntrinsicResult::Operand(OperandValue::Immediate(bx.ssa(coerced, res_ir)));
+        }
+        bx.coerce_int_width(mm, mm_ty, TypeId::I64, false)
+    } else {
+        let lanes = unpack_lanes(bx, mask_val, in_shape);
+        let mut acc = bx.hoist_const_int(TypeId::I64, 0);
+        for (i, lane) in lanes.iter().enumerate() {
+            let cond = mask_lane_is_true(bx, *lane, in_shape.elem_ir);
+            let bit = bx.emit_inst(Opcode::ZExt, TypeId::I64, &[cond.raw()], 0, InstFlags::NONE);
+            let shifted = if i == 0 {
+                bit
+            } else {
+                let sh = bx.hoist_const_int(TypeId::I64, i as u64);
+                bx.emit_inst(
+                    Opcode::Shl,
+                    TypeId::I64,
+                    &[bit.raw(), sh.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            acc = bx.emit_inst(
+                Opcode::Or,
+                TypeId::I64,
+                &[acc.raw(), shifted.raw()],
+                0,
+                InstFlags::NONE,
+            );
+        }
+        acc
+    };
+
+    if is_scalar
+        && let WzType::Ir(res_ir) = bx.cx().immediate_backend_type(result_layout)
+        && res_ir.is_int()
+    {
+        let v = bx.coerce_int_width(acc, TypeId::I64, res_ir, false);
+        return IntrinsicResult::Operand(OperandValue::Immediate(bx.ssa(v, res_ir)));
+    }
+
+    // Memory-backed bitmask result (e.g. `[u8; N]`): write bytes directly into `result_place`
+    // (or a fresh `result_layout.size`-byte stack slot) without passing the slot pointer back
+    // through `finish_simd_result`.
+    let (dst_val, wrote_into_place) = match result_place {
+        Some(pv) => (pv.llval, true),
+        None => (bx.alloca(result_layout.size, result_layout.align), false),
+    };
+    let dst_ptr = bx.ensure_scalar(dst_val, TypeId::PTR);
+    let result_bytes = result_layout.size.bytes();
+    for b in 0..result_bytes {
+        let byte = if b < 8 {
+            let shifted = if b == 0 {
+                acc
+            } else {
+                let sh = bx.hoist_const_int(TypeId::I64, b * 8);
+                bx.emit_inst(
+                    Opcode::LShr,
+                    TypeId::I64,
+                    &[acc.raw(), sh.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            bx.emit_inst(
+                Opcode::Trunc,
+                TypeId::I8,
+                &[shifted.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        } else {
+            bx.hoist_const_int(TypeId::I8, 0)
+        };
+        let dst = if b == 0 {
+            dst_ptr
+        } else {
+            let off = bx.hoist_const_int(TypeId::I64, b);
+            bx.emit_inst(
+                Opcode::PtrOffset,
+                TypeId::PTR,
+                &[dst_ptr.raw(), off.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        };
+        bx.emit_void_inst(
+            Opcode::Store,
+            &[dst.raw(), byte.raw(), 1],
+            0,
+            InstFlags::NONE,
+        );
+    }
+
+    if wrote_into_place {
+        IntrinsicResult::WroteIntoPlace
+    } else {
+        IntrinsicResult::Operand(OperandValue::Ref(PlaceValue::new_sized(
+            dst_val,
+            result_layout.align,
+        )))
+    }
+}
+
+fn lower_simd_reduce<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    name: &str,
+    vec_val: WzValue,
+    init: Option<WzValue>,
+    shape: SimdShape<'tcx>,
+    result_layout: TyAndLayout<'tcx>,
+) -> WzValue {
+    let res_ir = match bx.cx().immediate_backend_type(result_layout) {
+        WzType::Ir(t) => t,
+        _ => shape.elem_ir,
+    };
+
+    if let Some(vty) = shape.native_vec_ty()
+        && init.is_none()
+        && res_ir == shape.elem_ir
+    {
+        let native_op = match (name, shape.elem_is_float, shape.elem_signed) {
+            ("simd_reduce_add_unordered", _, _) => Some(Opcode::VecReduceAdd),
+            ("simd_reduce_add_ordered", false, _) => Some(Opcode::VecReduceAdd),
+            ("simd_reduce_and", false, _) => Some(Opcode::VecReduceAnd),
+            ("simd_reduce_or", false, _) => Some(Opcode::VecReduceOr),
+            ("simd_reduce_xor", false, _) => Some(Opcode::VecReduceXor),
+            ("simd_reduce_min", true, _) | ("simd_reduce_min", false, true) => {
+                Some(Opcode::VecReduceMin)
+            }
+            ("simd_reduce_min", false, false) => Some(Opcode::VecReduceUMin),
+            ("simd_reduce_max", true, _) | ("simd_reduce_max", false, true) => {
+                Some(Opcode::VecReduceMax)
+            }
+            ("simd_reduce_max", false, false) => Some(Opcode::VecReduceUMax),
+            _ => None,
+        };
+        if let Some(op) = native_op {
+            let vv = bx.ensure_scalar(vec_val, vty);
+            let reduced = bx.emit_inst(op, shape.elem_ir, &[vv.raw()], 0, InstFlags::NONE);
+            return bx.ssa(reduced, shape.elem_ir);
+        }
+    }
+
+    let lanes = unpack_lanes(bx, vec_val, shape);
+    match name {
+        "simd_reduce_all" => {
+            let mut acc = mask_lane_is_true(bx, lanes[0], shape.elem_ir);
+            for &l in &lanes[1..] {
+                let b = mask_lane_is_true(bx, l, shape.elem_ir);
+                acc = bx.emit_inst(
+                    Opcode::And,
+                    TypeId::I1,
+                    &[acc.raw(), b.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+            }
+            let c = bx.coerce_ir_value(acc, res_ir);
+            return bx.ssa(c, res_ir);
+        }
+        "simd_reduce_any" => {
+            let mut acc = mask_lane_is_true(bx, lanes[0], shape.elem_ir);
+            for &l in &lanes[1..] {
+                let b = mask_lane_is_true(bx, l, shape.elem_ir);
+                acc = bx.emit_inst(
+                    Opcode::Or,
+                    TypeId::I1,
+                    &[acc.raw(), b.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+            }
+            let c = bx.coerce_ir_value(acc, res_ir);
+            return bx.ssa(c, res_ir);
+        }
+        _ => {}
+    }
+
+    let (mut acc, start_idx) = if let Some(init_v) = init {
+        (bx.ensure_scalar(init_v, shape.elem_ir), 0)
+    } else {
+        (lanes[0], 1)
+    };
+
+    for &lane in &lanes[start_idx..] {
+        acc = match name {
+            "simd_reduce_add_ordered" | "simd_reduce_add_unordered" => {
+                let op = if shape.elem_is_float {
+                    Opcode::FAdd
+                } else {
+                    Opcode::Add
+                };
+                bx.emit_inst(
+                    op,
+                    shape.elem_ir,
+                    &[acc.raw(), lane.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            }
+            "simd_reduce_mul_ordered" | "simd_reduce_mul_unordered" => {
+                let op = if shape.elem_is_float {
+                    Opcode::FMul
+                } else {
+                    Opcode::Mul
+                };
+                bx.emit_inst(
+                    op,
+                    shape.elem_ir,
+                    &[acc.raw(), lane.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            }
+            "simd_reduce_and" => bx.emit_inst(
+                Opcode::And,
+                shape.elem_ir,
+                &[acc.raw(), lane.raw()],
+                0,
+                InstFlags::NONE,
+            ),
+            "simd_reduce_or" => bx.emit_inst(
+                Opcode::Or,
+                shape.elem_ir,
+                &[acc.raw(), lane.raw()],
+                0,
+                InstFlags::NONE,
+            ),
+            "simd_reduce_xor" => bx.emit_inst(
+                Opcode::Xor,
+                shape.elem_ir,
+                &[acc.raw(), lane.raw()],
+                0,
+                InstFlags::NONE,
+            ),
+            "simd_reduce_min" => {
+                if shape.elem_is_float {
+                    bx.emit_inst(
+                        Opcode::FMin,
+                        shape.elem_ir,
+                        &[acc.raw(), lane.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                } else {
+                    let pred = if shape.elem_signed {
+                        ICmpPred::Slt
+                    } else {
+                        ICmpPred::Ult
+                    };
+                    let c = bx.emit_inst(
+                        Opcode::ICmp,
+                        TypeId::I1,
+                        &[acc.raw(), lane.raw()],
+                        pred as u16,
+                        InstFlags::NONE,
+                    );
+                    bx.emit_inst(
+                        Opcode::Select,
+                        shape.elem_ir,
+                        &[c.raw(), acc.raw(), lane.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                }
+            }
+            "simd_reduce_max" => {
+                if shape.elem_is_float {
+                    bx.emit_inst(
+                        Opcode::FMax,
+                        shape.elem_ir,
+                        &[acc.raw(), lane.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                } else {
+                    let pred = if shape.elem_signed {
+                        ICmpPred::Sgt
+                    } else {
+                        ICmpPred::Ugt
+                    };
+                    let c = bx.emit_inst(
+                        Opcode::ICmp,
+                        TypeId::I1,
+                        &[acc.raw(), lane.raw()],
+                        pred as u16,
+                        InstFlags::NONE,
+                    );
+                    bx.emit_inst(
+                        Opcode::Select,
+                        shape.elem_ir,
+                        &[c.raw(), acc.raw(), lane.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                }
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    let c = bx.coerce_ir_value(acc, res_ir);
+    bx.ssa(c, res_ir)
+}
+
+fn ir_bin(bx: &mut WzBuilder<'_, '_>, op: Opcode, a: ValueId, b: ValueId) -> ValueId {
+    bx.emit_inst(op, TypeId::I32, &[a.raw(), b.raw()], 0, InstFlags::NONE)
+}
+
+fn ir_cmp(bx: &mut WzBuilder<'_, '_>, pred: ICmpPred, a: ValueId, b: ValueId) -> ValueId {
+    bx.emit_inst(Opcode::ICmp, TypeId::I1, &[a.raw(), b.raw()], pred as u16, InstFlags::NONE)
+}
+
+fn ir_sel(bx: &mut WzBuilder<'_, '_>, cond: ValueId, t: ValueId, f: ValueId) -> ValueId {
+    bx.emit_inst(Opcode::Select, TypeId::I32, &[cond.raw(), t.raw(), f.raw()], 0, InstFlags::NONE)
+}
+
+fn emit_f16_round_inc(
+    bx: &mut WzBuilder<'_, '_>,
+    mode: u32,
+    sign: ValueId,
+    is_neg: ValueId,
+    rem: ValueId,
+    half: ValueId,
+    lsb_base: ValueId,
+    c0: ValueId,
+    c1: ValueId,
+) -> ValueId {
+    match mode {
+        0 => {
+            let gt = ir_cmp(bx, ICmpPred::Ugt, rem, half);
+            let eq = ir_cmp(bx, ICmpPred::Eq, rem, half);
+            let lsb = ir_bin(bx, Opcode::And, lsb_base, c1);
+            let odd = ir_cmp(bx, ICmpPred::Ne, lsb, c0);
+            let tie = bx.emit_inst(Opcode::And, TypeId::I1, &[eq.raw(), odd.raw()], 0, InstFlags::NONE);
+            let inc = bx.emit_inst(Opcode::Or, TypeId::I1, &[gt.raw(), tie.raw()], 0, InstFlags::NONE);
+            bx.emit_inst(Opcode::ZExt, TypeId::I32, &[inc.raw()], 0, InstFlags::NONE)
+        }
+        1 => {
+            let nz = ir_cmp(bx, ICmpPred::Ne, rem, c0);
+            let inc = bx.emit_inst(Opcode::And, TypeId::I1, &[is_neg.raw(), nz.raw()], 0, InstFlags::NONE);
+            bx.emit_inst(Opcode::ZExt, TypeId::I32, &[inc.raw()], 0, InstFlags::NONE)
+        }
+        2 => {
+            let nz = ir_cmp(bx, ICmpPred::Ne, rem, c0);
+            let is_pos = ir_cmp(bx, ICmpPred::Eq, sign, c0);
+            let inc = bx.emit_inst(Opcode::And, TypeId::I1, &[is_pos.raw(), nz.raw()], 0, InstFlags::NONE);
+            bx.emit_inst(Opcode::ZExt, TypeId::I32, &[inc.raw()], 0, InstFlags::NONE)
+        }
+        _ => c0,
+    }
+}
+
+fn emit_f32_to_f16_bits<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    val_f32: ValueId,
+    rounding: u32,
+) -> ValueId {
+    let mode = if (rounding & 4) != 0 { 0 } else { rounding & 3 };
+    let bits = bx.emit_inst(Opcode::Bitcast, TypeId::I32, &[val_f32.raw()], 0, InstFlags::NONE);
+    let [
+        c0, c1, c10, c13, c14, c16, c23, c102, c112, c126, c142,
+        c_abs_m, c_sign_m, c_mant_m, c_f32_inf, c_f32_frac, c_f32_imp,
+        c_f16_inf, c_f16_max, c_f16_qnan, c_rem_m, c_half,
+    ] = [
+        0, 1, 10, 13, 14, 16, 23, 102, 112, 126, 142,
+        0x7FFF_FFFF, 0x8000, 0x03FF, 0x7F80_0000, 0x007F_FFFF, 0x0080_0000,
+        0x7C00, 0x7BFF, 0x7E00, 0x1FFF, 0x1000,
+    ]
+    .map(|v| bx.hoist_const_int(TypeId::I32, v));
+
+    let s_sh = ir_bin(bx, Opcode::LShr, bits, c16);
+    let sign = ir_bin(bx, Opcode::And, s_sh, c_sign_m);
+    let abs = ir_bin(bx, Opcode::And, bits, c_abs_m);
+    let exp = ir_bin(bx, Opcode::LShr, abs, c23);
+    let is_neg = ir_cmp(bx, ICmpPred::Ne, sign, c0);
+
+    let is_nan = ir_cmp(bx, ICmpPred::Ugt, abs, c_f32_inf);
+    let m_sh = ir_bin(bx, Opcode::LShr, abs, c13);
+    let nan_m = ir_bin(bx, Opcode::And, m_sh, c_mant_m);
+    let nan_mag = ir_bin(bx, Opcode::Or, c_f16_qnan, nan_m);
+    let spec_mag = ir_sel(bx, is_nan, nan_mag, c_f16_inf);
+    let spec_res = ir_bin(bx, Opcode::Or, sign, spec_mag);
+
+    let ovf_mag = match mode {
+        0 => c_f16_inf,
+        1 => ir_sel(bx, is_neg, c_f16_inf, c_f16_max),
+        2 => ir_sel(bx, is_neg, c_f16_max, c_f16_inf),
+        _ => c_f16_max,
+    };
+    let ovf_res = ir_bin(bx, Opcode::Or, sign, ovf_mag);
+
+    let h_exp = ir_bin(bx, Opcode::Sub, exp, c112);
+    let h_exp_pos = ir_bin(bx, Opcode::Shl, h_exp, c10);
+    let h_mant = ir_bin(bx, Opcode::And, m_sh, c_mant_m);
+    let rem_n = ir_bin(bx, Opcode::And, abs, c_rem_m);
+    let inc_n = emit_f16_round_inc(bx, mode, sign, is_neg, rem_n, c_half, h_mant, c0, c1);
+    let base_n = ir_bin(bx, Opcode::Or, h_exp_pos, h_mant);
+    let mag_n = ir_bin(bx, Opcode::Add, base_n, inc_n);
+    let norm_res = ir_bin(bx, Opcode::Or, sign, mag_n);
+
+    let frac = ir_bin(bx, Opcode::And, abs, c_f32_frac);
+    let full_m = ir_bin(bx, Opcode::Or, frac, c_f32_imp);
+    let shift_raw = ir_bin(bx, Opcode::Sub, c126, exp);
+    let is_ge102 = ir_cmp(bx, ICmpPred::Uge, exp, c102);
+    let is_le112 = ir_cmp(bx, ICmpPred::Ule, exp, c112);
+    let in_sub = bx.emit_inst(
+        Opcode::And,
+        TypeId::I1,
+        &[is_ge102.raw(), is_le112.raw()],
+        0,
+        InstFlags::NONE,
+    );
+    let shift = ir_sel(bx, in_sub, shift_raw, c14);
+    let sub_m = ir_bin(bx, Opcode::LShr, full_m, shift);
+    let one_sh = ir_bin(bx, Opcode::Shl, c1, shift);
+    let rem_mask = ir_bin(bx, Opcode::Sub, one_sh, c1);
+    let rem_s = ir_bin(bx, Opcode::And, full_m, rem_mask);
+    let sh_m1 = ir_bin(bx, Opcode::Sub, shift, c1);
+    let half_s = ir_bin(bx, Opcode::Shl, c1, sh_m1);
+    let inc_s = emit_f16_round_inc(bx, mode, sign, is_neg, rem_s, half_s, sub_m, c0, c1);
+    let sub_mag = ir_bin(bx, Opcode::Add, sub_m, inc_s);
+    let sub_nonzero = ir_bin(bx, Opcode::Or, sign, sub_mag);
+
+    let is_abs_nz = ir_cmp(bx, ICmpPred::Ne, abs, c0);
+    let uf_mag = match mode {
+        1 => {
+            let cond = bx.emit_inst(Opcode::And, TypeId::I1, &[is_neg.raw(), is_abs_nz.raw()], 0, InstFlags::NONE);
+            ir_sel(bx, cond, c1, c0)
+        }
+        2 => {
+            let is_pos = ir_cmp(bx, ICmpPred::Eq, sign, c0);
+            let cond = bx.emit_inst(Opcode::And, TypeId::I1, &[is_pos.raw(), is_abs_nz.raw()], 0, InstFlags::NONE);
+            ir_sel(bx, cond, c1, c0)
+        }
+        _ => c0,
+    };
+    let uf_res = ir_bin(bx, Opcode::Or, sign, uf_mag);
+    let le112_res = ir_sel(bx, in_sub, sub_nonzero, uf_res);
+
+    let is_special = ir_cmp(bx, ICmpPred::Uge, abs, c_f32_inf);
+    let is_ovf = ir_cmp(bx, ICmpPred::Ugt, exp, c142);
+    let fin = ir_sel(bx, is_le112, le112_res, norm_res);
+    let fin_or_ovf = ir_sel(bx, is_ovf, ovf_res, fin);
+    let out32 = ir_sel(bx, is_special, spec_res, fin_or_ovf);
+    bx.coerce_int_width(out32, TypeId::I32, TypeId::I16, false)
+}
+
+fn lower_simd_cast<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    name: &str,
+    val: WzValue,
+    in_shape: SimdShape<'tcx>,
+    out_shape: SimdShape<'tcx>,
+) -> WzValue {
+    // Fast AArch64 NEON narrowing cast (`V128` -> 64-bit `SoftVec` via `xtn` + lane-0 `fmov`).
+    if bx.cx().target.arch == wz_target::Arch::AArch64
+        && !in_shape.elem_is_float
+        && !in_shape.elem_is_ptr
+        && !out_shape.elem_is_float
+        && !out_shape.elem_is_ptr
+        && out_shape.total_bytes() == 8
+        && in_shape.lanes == out_shape.lanes
+        && let Some(in_vty) = in_shape.native_vec_ty()
+        && let Some((dst_arr, src_arr)) = match (in_vty, out_shape.elem_ir) {
+            (TypeId::V128_I16, TypeId::I8) => Some(("8b", "8h")),
+            (TypeId::V128_I32, TypeId::I16) => Some(("4h", "4s")),
+            (TypeId::V128_I64, TypeId::I32) => Some(("2s", "2d")),
+            _ => None,
+        }
+    {
+        let va = bx.ensure_scalar(val, in_vty);
+        let asm_data = AsmData {
+            template: format!("xtn {{0:v}}.{dst_arr}, {{1:v}}.{src_arr}"),
+            operands: vec![
+                AsmOperandKind::LateOut {
+                    constraint: "vreg".to_owned(),
+                    ty: TypeId::V128_I64,
+                },
+                AsmOperandKind::In {
+                    constraint: "vreg".to_owned(),
+                    value: va,
+                },
+            ],
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            },
+        };
+        if let Some(narrow_vec) = bx.emit_inline_asm(TypeId::V128_I64, asm_data) {
+            let low64 = bx.emit_inst(
+                Opcode::VecExtractLane,
+                TypeId::I64,
+                &[narrow_vec.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            return bx.ssa(low64, TypeId::I64);
+        }
+    }
+
+    let lanes = unpack_lanes(bx, val, in_shape);
+    let saturating = name == "simd_as";
+    let mut out = Vec::with_capacity(lanes.len());
+    for l in lanes {
+        let converted = match (
+            in_shape.elem_is_float,
+            in_shape.elem_is_ptr,
+            out_shape.elem_is_float,
+            out_shape.elem_is_ptr,
+        ) {
+            (_, true, _, true) => l,
+            (_, true, false, false) => {
+                let p_i = bx.emit_inst(
+                    Opcode::PtrToInt,
+                    TypeId::I64,
+                    &[l.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                bx.coerce_int_width(p_i, TypeId::I64, out_shape.elem_ir, false)
+            }
+            (false, false, _, true) => {
+                let p_i = bx.coerce_int_width(l, in_shape.elem_ir, TypeId::I64, false);
+                bx.emit_inst(
+                    Opcode::IntToPtr,
+                    TypeId::PTR,
+                    &[p_i.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            }
+            (true, false, true, false) => {
+                if in_shape.elem_ir == out_shape.elem_ir {
+                    l
+                } else if in_shape.elem_ir.byte_size(8).unwrap_or(4)
+                    < out_shape.elem_ir.byte_size(8).unwrap_or(4)
+                {
+                    bx.emit_inst(
+                        Opcode::FPExt,
+                        out_shape.elem_ir,
+                        &[l.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                } else {
+                    bx.emit_inst(
+                        Opcode::FPTrunc,
+                        out_shape.elem_ir,
+                        &[l.raw()],
+                        0,
+                        InstFlags::NONE,
+                    )
+                }
+            }
+            (false, false, true, false) => {
+                let op = if in_shape.elem_signed {
+                    Opcode::SIToFP
+                } else {
+                    Opcode::UIToFP
+                };
+                bx.emit_inst(op, out_shape.elem_ir, &[l.raw()], 0, InstFlags::NONE)
+            }
+            (true, false, false, false) => {
+                if saturating {
+                    let ssa_v = bx.ssa(l, in_shape.elem_ir);
+                    let dst = WzType::Ir(out_shape.elem_ir);
+                    let s = if out_shape.elem_signed {
+                        bx.fptosi_sat(ssa_v, dst)
+                    } else {
+                        bx.fptoui_sat(ssa_v, dst)
+                    };
+                    bx.ensure_scalar(s, out_shape.elem_ir)
+                } else {
+                    let op = if out_shape.elem_signed {
+                        Opcode::FPToSI
+                    } else {
+                        Opcode::FPToUI
+                    };
+                    bx.emit_inst(op, out_shape.elem_ir, &[l.raw()], 0, InstFlags::NONE)
+                }
+            }
+            (false, false, false, false) => {
+                bx.coerce_int_width(l, in_shape.elem_ir, out_shape.elem_ir, in_shape.elem_signed)
+            }
+            _ => l,
+        };
+        out.push(converted);
+    }
+    pack_lanes(bx, &out, out_shape)
+}
+
+fn lower_simd_gather<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    passthru: &[ValueId],
+    ptrs: &[ValueId],
+    masks: &[ValueId],
+    val_shape: SimdShape<'tcx>,
+    mask_shape: SimdShape<'tcx>,
+) -> WzValue {
+    let elem_align =
+        Align::from_bytes(val_shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+    let mut out = Vec::with_capacity(val_shape.lanes as usize);
+    for i in 0..val_shape.lanes as usize {
+        let cond = mask_lane_is_true(bx, masks[i], mask_shape.elem_ir);
+        let load_bb = bx.append_sibling_block("simd_gather_load");
+        let merge_bb = bx.append_sibling_block("simd_gather_merge");
+        let slot = bx.alloca(Size::from_bytes(val_shape.elem_bytes()), elem_align);
+        let pt_val = bx.ssa(passthru[i], val_shape.elem_ir);
+        bx.store(pt_val, slot, elem_align);
+        let cond_val = bx.ssa(cond, TypeId::I1);
+        bx.cond_br(cond_val, load_bb, merge_bb);
+
+        bx.switch_to_block(load_bb);
+        let loaded = bx.emit_inst(
+            Opcode::Load,
+            val_shape.elem_ir,
+            &[ptrs[i].raw(), elem_align.bytes() as u32],
+            0,
+            InstFlags::NONE,
+        );
+        let loaded_val = bx.ssa(loaded, val_shape.elem_ir);
+        bx.store(loaded_val, slot, elem_align);
+        bx.br(merge_bb);
+
+        bx.switch_to_block(merge_bb);
+        let res = bx.load(WzType::Ir(val_shape.elem_ir), slot, elem_align);
+        out.push(bx.ensure_scalar(res, val_shape.elem_ir));
+    }
+    pack_lanes(bx, &out, val_shape)
+}
+
+fn lower_simd_scatter<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    vals: &[ValueId],
+    ptrs: &[ValueId],
+    masks: &[ValueId],
+    val_shape: SimdShape<'tcx>,
+    mask_shape: SimdShape<'tcx>,
+) {
+    let elem_align =
+        Align::from_bytes(val_shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+    for i in 0..val_shape.lanes as usize {
+        let cond = mask_lane_is_true(bx, masks[i], mask_shape.elem_ir);
+        let store_bb = bx.append_sibling_block("simd_scatter_store");
+        let merge_bb = bx.append_sibling_block("simd_scatter_merge");
+        let cond_val = bx.ssa(cond, TypeId::I1);
+        bx.cond_br(cond_val, store_bb, merge_bb);
+
+        bx.switch_to_block(store_bb);
+        bx.emit_void_inst(
+            Opcode::Store,
+            &[ptrs[i].raw(), vals[i].raw(), elem_align.bytes() as u32],
+            0,
+            InstFlags::NONE,
+        );
+        bx.br(merge_bb);
+
+        bx.switch_to_block(merge_bb);
+    }
+}
+
+fn lower_simd_masked_load<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    mask_val: WzValue,
+    base_ptr: WzValue,
+    passthru_val: WzValue,
+    mask_shape: SimdShape<'tcx>,
+    val_shape: SimdShape<'tcx>,
+) -> WzValue {
+    let elem_align =
+        Align::from_bytes(val_shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+    if let (Some(m_vty), Some(v_vty)) = (mask_shape.native_vec_ty(), val_shape.native_vec_ty())
+        && v_vty.vec_mask_type() == Some(m_vty)
+    {
+        let ptr_id = bx.ensure_scalar(base_ptr, TypeId::PTR);
+        let vm = bx.ensure_scalar(mask_val, m_vty);
+        let vp = bx.ensure_scalar(passthru_val, v_vty);
+        let loaded = bx.emit_inst(
+            Opcode::VecMaskedLoad,
+            v_vty,
+            &[ptr_id.raw(), vm.raw(), vp.raw(), elem_align.bytes() as u32],
+            0,
+            InstFlags::NONE,
+        );
+        return bx.ssa(loaded, v_vty);
+    }
+
+    let base_id = bx.ensure_scalar(base_ptr, TypeId::PTR);
+    let passthru = unpack_lanes(bx, passthru_val, val_shape);
+    let masks = unpack_lanes(bx, mask_val, mask_shape);
+    let ptrs: Vec<ValueId> = (0..val_shape.lanes)
+        .map(|i| {
+            let off = u64::from(i) * val_shape.elem_bytes();
+            if off == 0 {
+                base_id
+            } else {
+                let off_v = bx.hoist_const_int(TypeId::I64, off);
+                bx.emit_inst(
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[base_id.raw(), off_v.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            }
+        })
+        .collect();
+    lower_simd_gather(bx, &passthru, &ptrs, &masks, val_shape, mask_shape)
+}
+
+fn lower_simd_masked_store<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    mask_val: WzValue,
+    base_ptr: WzValue,
+    data_val: WzValue,
+    mask_shape: SimdShape<'tcx>,
+    val_shape: SimdShape<'tcx>,
+) {
+    let elem_align =
+        Align::from_bytes(val_shape.elem_bytes().next_power_of_two()).unwrap_or(Align::ONE);
+    if let (Some(m_vty), Some(v_vty)) = (mask_shape.native_vec_ty(), val_shape.native_vec_ty())
+        && v_vty.vec_mask_type() == Some(m_vty)
+    {
+        let ptr_id = bx.ensure_scalar(base_ptr, TypeId::PTR);
+        let vm = bx.ensure_scalar(mask_val, m_vty);
+        let vd = bx.ensure_scalar(data_val, v_vty);
+        bx.emit_void_inst(
+            Opcode::VecMaskedStore,
+            &[ptr_id.raw(), vm.raw(), vd.raw(), elem_align.bytes() as u32],
+            0,
+            InstFlags::NONE,
+        );
+        return;
+    }
+
+    let base_id = bx.ensure_scalar(base_ptr, TypeId::PTR);
+    let vals = unpack_lanes(bx, data_val, val_shape);
+    let masks = unpack_lanes(bx, mask_val, mask_shape);
+    let ptrs: Vec<ValueId> = (0..val_shape.lanes)
+        .map(|i| {
+            let off = u64::from(i) * val_shape.elem_bytes();
+            if off == 0 {
+                base_id
+            } else {
+                let off_v = bx.hoist_const_int(TypeId::I64, off);
+                bx.emit_inst(
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[base_id.raw(), off_v.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            }
+        })
+        .collect();
+    lower_simd_scatter(bx, &vals, &ptrs, &masks, val_shape, mask_shape);
+}
+
+fn extract_const_u32(bx: &WzBuilder<'_, '_>, v: WzValue) -> Option<u32> {
+    bx.cx()
+        .const_to_opt_u128(v, false)
+        .and_then(|x| u32::try_from(x).ok())
+}
+
+fn read_bitmask_bytes_from_ptr<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    ptr_id: ValueId,
+    size_bytes: u64,
+) -> ValueId {
+    let n = size_bytes.min(8);
+    let mut acc = bx.hoist_const_int(TypeId::I64, 0);
+    for b in 0..n {
+        let src = if b == 0 {
+            ptr_id
+        } else {
+            let off = bx.hoist_const_int(TypeId::I64, b);
+            bx.emit_inst(
+                Opcode::PtrOffset,
+                TypeId::PTR,
+                &[ptr_id.raw(), off.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        };
+        let byte = bx.emit_inst(
+            Opcode::Load,
+            TypeId::I8,
+            &[src.raw(), 1],
+            0,
+            InstFlags::NONE,
+        );
+        let wide = bx.emit_inst(Opcode::ZExt, TypeId::I64, &[byte.raw()], 0, InstFlags::NONE);
+        let shifted = if b == 0 {
+            wide
+        } else {
+            let sh = bx.hoist_const_int(TypeId::I64, b * 8);
+            bx.emit_inst(
+                Opcode::Shl,
+                TypeId::I64,
+                &[wide.raw(), sh.raw()],
+                0,
+                InstFlags::NONE,
+            )
+        };
+        acc = bx.emit_inst(
+            Opcode::Or,
+            TypeId::I64,
+            &[acc.raw(), shifted.raw()],
+            0,
+            InstFlags::NONE,
+        );
+    }
+    acc
+}
+
+fn read_bitmask_as_u64<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    op: OperandRef<'tcx, WzValue>,
+) -> ValueId {
+    match op.val {
+        OperandValue::Immediate(val) => match bx.cx().immediate_backend_type(op.layout) {
+            WzType::Ir(t) if t.is_int() => {
+                let v = bx.ensure_scalar(val, t);
+                bx.coerce_int_width(v, t, TypeId::I64, false)
+            }
+            _ => {
+                let slot = bx.alloca(op.layout.size, op.layout.align);
+                bx.store(val, slot, op.layout.align);
+                let ptr_id = bx.ensure_scalar(slot, TypeId::PTR);
+                read_bitmask_bytes_from_ptr(bx, ptr_id, op.layout.size.bytes())
+            }
+        },
+        OperandValue::Ref(pv) => {
+            let ptr_id = bx.ensure_scalar(pv.llval, TypeId::PTR);
+            read_bitmask_bytes_from_ptr(bx, ptr_id, op.layout.size.bytes())
+        }
+        OperandValue::Pair(a, b) => {
+            let slot = bx.alloca(op.layout.size, op.layout.align);
+            let place = rustc_codegen_ssa::mir::place::PlaceRef::new_sized_aligned(
+                slot,
+                op.layout,
+                op.layout.align,
+            );
+            OperandValue::Pair(a, b).store(bx, place);
+            let ptr_id = bx.ensure_scalar(slot, TypeId::PTR);
+            read_bitmask_bytes_from_ptr(bx, ptr_id, op.layout.size.bytes())
+        }
+        OperandValue::ZeroSized => bx.hoist_const_int(TypeId::I64, 0),
+    }
+}
+
+fn extract_shuffle_indices<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    instance: Instance<'tcx>,
+    name: &str,
+    args: &[OperandRef<'tcx, WzValue>],
+    out_lanes: u32,
+    span: Span,
+) -> Vec<u32> {
+    if name == "simd_shuffle_const_generic" {
+        for arg in instance.args.iter() {
+            if let Some(c) = arg.as_const()
+                && let Some(valtree) = c.try_to_value()
+            {
+                let branch = valtree.to_branch();
+                let mut out = Vec::with_capacity(branch.len());
+                for leaf in branch {
+                    let v = leaf.to_leaf().to_u32();
+                    out.push(v);
+                }
+                if out.len() == out_lanes as usize {
+                    return out;
+                }
+            }
+        }
+    }
+    if args.len() >= 3 {
+        if let OperandValue::Immediate(WzValue::Const(cid)) = args[2].val
+            && let Some(indices) = bx.cx().try_read_const_u32_vec(cid, out_lanes)
+        {
+            return indices;
+        }
+        if let OperandValue::Ref(pv) = args[2].val
+            && let Some(indices) = bx.cx().try_read_data_u32_slice(pv.llval, out_lanes)
+        {
+            return indices;
+        }
+    }
+    bx.cx.tcx.dcx().span_fatal(
+        span,
+        format!("wz-mir: could not extract constant shuffle mask for `{name}`"),
+    )
+}
+
+fn eval_ssa_const_u128(f: &wz_ir::Function, val: ValueId, depth: u8) -> Option<u128> {
+    if depth == 0 {
+        return None;
+    }
+    let meta = f.value_meta(val)?;
+    if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let iid = wz_ir::InstId::new(meta.def);
+    let inst = f.insts.get(iid.index())?;
+    let ops = f.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::ConstInt => f.aux_consts.get(inst.ops_start as usize).and_then(|c| match *c {
+            wz_ir::ConstData::Int(v) => Some(v),
+            _ => None,
+        }),
+        Opcode::ConstZero => Some(0),
+        Opcode::Trunc | Opcode::ZExt | Opcode::SExt | Opcode::Bitcast => {
+            let v = eval_ssa_const_u128(f, ValueId::new(*ops.first()?), depth - 1)?;
+            let bits = meta.ty.int_bits().unwrap_or(128);
+            let mask = if bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            Some(v & mask)
+        }
+        Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Add | Opcode::Sub => {
+            let a = eval_ssa_const_u128(f, ValueId::new(*ops.first()?), depth - 1)?;
+            let b = eval_ssa_const_u128(f, ValueId::new(*ops.get(1)?), depth - 1)?;
+            Some(match inst.op {
+                Opcode::And => a & b,
+                Opcode::Or => a | b,
+                Opcode::Xor => a ^ b,
+                Opcode::Add => a.wrapping_add(b),
+                Opcode::Sub => a.wrapping_sub(b),
+                _ => unreachable!(),
+            })
+        }
+        Opcode::Load => {
+            let ptr_v = ValueId::new(*ops.first()?);
+            let ptr_meta = f.value_meta(ptr_v)?;
+            if ptr_meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let ptr_inst = f.insts.get(wz_ir::InstId::new(ptr_meta.def).index())?;
+            if ptr_inst.op != Opcode::AddrOfSlot {
+                return None;
+            }
+            let slot_raw = *f.inst_raw_operands(ptr_inst).first()?;
+            let mut cur = f.inst_links[iid.index()].prev;
+            while cur.is_valid() {
+                let prev = &f.insts[cur.index()];
+                if prev.op == Opcode::Store {
+                    let sops = f.inst_raw_operands(prev);
+                    if let (Some(&sp), Some(&sv)) = (sops.first(), sops.get(1))
+                        && let Some(sm) = f.value_meta(ValueId::new(sp))
+                        && !sm.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+                        && let Some(si) = f.insts.get(wz_ir::InstId::new(sm.def).index())
+                        && si.op == Opcode::AddrOfSlot
+                        && f.inst_raw_operands(si).first().copied() == Some(slot_raw)
+                    {
+                        return eval_ssa_const_u128(f, ValueId::new(sv), depth - 1);
+                    }
+                    return None;
+                }
+                if matches!(
+                    prev.op,
+                    Opcode::Call
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::Invoke
+                        | Opcode::Memcpy
+                        | Opcode::Memmove
+                        | Opcode::Memset
+                        | Opcode::InlineAsm
+                ) {
+                    return None;
+                }
+                cur = f.inst_links[cur.index()].prev;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Lower architecture-specific vendor SIMD LLVM intrinsics (`llvm.aarch64.*`,
+/// `llvm.x86.*`) directly into `wz-ir` vector instructions.
+pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    llvm_name: &str,
+    args: &[OperandRef<'tcx, WzValue>],
+    ret_ty: WzType,
+) -> Option<WzValue> {
+    if (llvm_name == "llvm.x86.vcvtps2ph.128" || llvm_name == "llvm.x86.vcvtps2ph.256")
+        && args.len() == 2
+        && let Some(in_shape) = SimdShape::from_layout(bx, args[0].layout)
+        && in_shape.elem_ir == TypeId::F32
+        && in_shape.lanes <= 8
+        && let WzType::Ir(ret_vty) = ret_ty
+        && ret_vty.is_vec()
+        && ret_vty.byte_size(8) == TypeId::V128_I16.byte_size(8)
+    {
+        let rounding = match args[1].val {
+            OperandValue::Immediate(WzValue::Const(cid)) => {
+                match bx.cx().state.borrow().consts[cid.0 as usize] {
+                    ConstDef::Int { bits, .. } => Some(bits as u32),
+                    ConstDef::Zero(_) => Some(0u32),
+                    _ => None,
+                }
+            }
+            OperandValue::Immediate(WzValue::Ssa { func, val, .. }) => {
+                let st = bx.cx().state.borrow();
+                st.module
+                    .defined_func(func)
+                    .and_then(|f| eval_ssa_const_u128(f, val, 8))
+                    .map(|v| v as u32)
+            }
+            _ => None,
+        }?;
+        let target_vty = TypeId::V128_I16;
+        let src_val = read_simd_val(bx, args[0], in_shape);
+        let lanes = unpack_lanes(bx, src_val, in_shape);
+        let mut out_v = bx.hoist_const_vec_zero(target_vty);
+        for (idx, f32_lane) in lanes.into_iter().enumerate() {
+            let h16 = emit_f32_to_f16_bits(bx, f32_lane, rounding);
+            out_v = bx.emit_inst(
+                Opcode::VecInsertLane,
+                target_vty,
+                &[out_v.raw(), h16.raw()],
+                idx as u16,
+                InstFlags::NONE,
+            );
+        }
+        let final_v = if ret_vty == target_vty {
+            out_v
+        } else {
+            bx.emit_inst(Opcode::Bitcast, ret_vty, &[out_v.raw()], 0, InstFlags::NONE)
+        };
+        return Some(bx.ssa(final_v, ret_vty));
+    }
+
+    if llvm_name.starts_with("llvm.aarch64.neon.sdot")
+        || llvm_name.starts_with("llvm.aarch64.neon.udot")
+    {
+        let is_signed = llvm_name.contains(".sdot");
+        if let WzType::Ir(vty) = ret_ty
+            && matches!(vty.vec_info(), Some((_, LaneType::I32, _)))
+            && args.len() == 3
+        {
+            let width = vty.vec_info()?.0;
+            let in_ty = TypeId::vec(width, LaneType::I8);
+            let acc = bx.ensure_scalar(args[0].immediate(), vty);
+            let a = bx.ensure_scalar(args[1].immediate(), in_ty);
+            let b = bx.ensure_scalar(args[2].immediate(), in_ty);
+            let op = if is_signed {
+                Opcode::VecSDot
+            } else {
+                Opcode::VecUDot
+            };
+            let r = bx.emit_inst(op, vty, &[acc.raw(), a.raw(), b.raw()], 0, InstFlags::NONE);
+            return Some(bx.ssa(r, vty));
+        }
+    }
+
+    if (llvm_name.contains("pmovmskb") || llvm_name.contains("movmsk")) && args.len() == 1 {
+        let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+        if let (Some(vty), WzType::Ir(res_ir)) = (in_shape.native_vec_ty(), ret_ty)
+            && res_ir.is_int()
+        {
+            let v_raw = read_simd_val(bx, args[0], in_shape);
+            let vm = bx.ensure_scalar(v_raw, vty);
+            let mm_ty = if in_shape.lanes <= 16 {
+                TypeId::I16
+            } else if in_shape.lanes <= 32 {
+                TypeId::I32
+            } else {
+                TypeId::I64
+            };
+            let mm = bx.emit_inst(Opcode::VecMovemask, mm_ty, &[vm.raw()], 0, InstFlags::NONE);
+            let coerced = bx.coerce_int_width(mm, mm_ty, res_ir, false);
+            return Some(bx.ssa(coerced, res_ir));
+        }
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.sqadd")
+        || llvm_name.starts_with("llvm.aarch64.neon.uqadd")
+        || llvm_name.starts_with("llvm.aarch64.neon.sqsub")
+        || llvm_name.starts_with("llvm.aarch64.neon.uqsub")
+        || llvm_name.contains(".padds.")
+        || llvm_name.contains(".paddus.")
+        || llvm_name.contains(".psubs.")
+        || llvm_name.contains(".psubus."))
+        && args.len() == 2
+        && let WzType::Ir(vty) = ret_ty
+        && vty.is_int_vec()
+    {
+        let op = if llvm_name.contains("sqadd") || llvm_name.contains("padds") {
+            Opcode::VecAddSatS
+        } else if llvm_name.contains("uqadd") || llvm_name.contains("paddus") {
+            Opcode::VecAddSatU
+        } else if llvm_name.contains("sqsub") || llvm_name.contains("psubs") {
+            Opcode::VecSubSatS
+        } else {
+            Opcode::VecSubSatU
+        };
+        let a = bx.ensure_scalar(args[0].immediate(), vty);
+        let b = bx.ensure_scalar(args[1].immediate(), vty);
+        let r = bx.emit_inst(op, vty, &[a.raw(), b.raw()], 0, InstFlags::NONE);
+        return Some(bx.ssa(r, vty));
+    }
+
+    if (llvm_name.contains(".fma.") || llvm_name.contains("fmadd"))
+        && args.len() == 3
+        && let WzType::Ir(vty) = ret_ty
+        && (vty.is_float() || vty.is_float_vec())
+    {
+        let a = bx.ensure_scalar(args[0].immediate(), vty);
+        let b = bx.ensure_scalar(args[1].immediate(), vty);
+        let c = bx.ensure_scalar(args[2].immediate(), vty);
+        let r = bx.emit_inst(
+            Opcode::Fma,
+            vty,
+            &[a.raw(), b.raw(), c.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        return Some(bx.ssa(r, vty));
+    }
+
+    if llvm_name.starts_with("llvm.aarch64.neon.") && args.len() == 1 {
+        let in_shape = SimdShape::from_layout(bx, args[0].layout)?;
+        if let (Some(vty), WzType::Ir(res_ir)) = (in_shape.native_vec_ty(), ret_ty) {
+            let op = if llvm_name.contains(".addv.") {
+                Some(Opcode::VecReduceAdd)
+            } else if llvm_name.contains(".sminv.") || llvm_name.contains(".fminv.") {
+                Some(Opcode::VecReduceMin)
+            } else if llvm_name.contains(".smaxv.") || llvm_name.contains(".fmaxv.") {
+                Some(Opcode::VecReduceMax)
+            } else if llvm_name.contains(".uminv.") {
+                Some(Opcode::VecReduceUMin)
+            } else if llvm_name.contains(".umaxv.") {
+                Some(Opcode::VecReduceUMax)
+            } else {
+                None
+            };
+            if let Some(op) = op {
+                let v_raw = read_simd_val(bx, args[0], in_shape);
+                let vv = bx.ensure_scalar(v_raw, vty);
+                let lane_ty = vty.vec_info()?.1.scalar_type();
+                let reduced = bx.emit_inst(op, lane_ty, &[vv.raw()], 0, InstFlags::NONE);
+                let coerced = bx.coerce_ir_value(reduced, res_ir);
+                return Some(bx.ssa(coerced, res_ir));
+            }
+        }
+    }
+
+    if matches!(
+        llvm_name,
+        "llvm.x86.sse2.pmulhu.w"
+            | "llvm.x86.sse2.pmulh.w"
+            | "llvm.x86.avx2.pmulhu.w"
+            | "llvm.x86.avx2.pmulh.w"
+    ) && args.len() == 2
+    {
+        let is_256 = llvm_name.contains(".avx2.");
+        let is_unsigned = llvm_name.contains("pmulhu");
+        let vty = if is_256 {
+            TypeId::V256_I16
+        } else {
+            TypeId::V128_I16
+        };
+        let a_wz = SimdShape::from_layout(bx, args[0].layout)
+            .map(|s| read_simd_val(bx, args[0], s))
+            .unwrap_or_else(|| args[0].immediate());
+        let b_wz = SimdShape::from_layout(bx, args[1].layout)
+            .map(|s| read_simd_val(bx, args[1], s))
+            .unwrap_or_else(|| args[1].immediate());
+        let a = bx.ensure_scalar(a_wz, vty);
+        let b = bx.ensure_scalar(b_wz, vty);
+        let opts = AsmOptions {
+            pure_asm: true,
+            nomem: true,
+            nostack: true,
+            preserves_flags: true,
+            ..AsmOptions::default()
+        };
+        let asm_data = if is_256 {
+            let mnem = if is_unsigned { "vpmulhuw" } else { "vpmulhw" };
+            AsmData {
+                template: format!("{mnem} {{0}}, {{1}}, {{2}}"),
+                operands: vec![
+                    AsmOperandKind::LateOut {
+                        constraint: "ymm_reg".to_owned(),
+                        ty: vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "ymm_reg".to_owned(),
+                        value: a,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "ymm_reg".to_owned(),
+                        value: b,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: opts,
+            }
+        } else {
+            let mnem = if is_unsigned { "pmulhuw" } else { "pmulhw" };
+            AsmData {
+                template: format!("{mnem} {{0}}, {{1}}"),
+                operands: vec![
+                    AsmOperandKind::InOut {
+                        constraint: "xmm_reg".to_owned(),
+                        in_value: a,
+                        out_ty: vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "xmm_reg".to_owned(),
+                        value: b,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: opts,
+            }
+        };
+        if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+            return Some(bx.ssa(res, vty));
+        }
+    }
+
+    if matches!(llvm_name, "llvm.x86.sha256msg1" | "llvm.x86.sha256msg2") && args.len() == 2 {
+        let vty = TypeId::V128_I32;
+        let a_wz = SimdShape::from_layout(bx, args[0].layout)
+            .map(|s| read_simd_val(bx, args[0], s))
+            .unwrap_or_else(|| args[0].immediate());
+        let b_wz = SimdShape::from_layout(bx, args[1].layout)
+            .map(|s| read_simd_val(bx, args[1], s))
+            .unwrap_or_else(|| args[1].immediate());
+        let a = bx.ensure_scalar(a_wz, vty);
+        let b = bx.ensure_scalar(b_wz, vty);
+        let mnem = if llvm_name == "llvm.x86.sha256msg1" {
+            "sha256msg1"
+        } else {
+            "sha256msg2"
+        };
+        let asm_data = AsmData {
+            template: format!("{mnem} {{0}}, {{1}}"),
+            operands: vec![
+                AsmOperandKind::InOut {
+                    constraint: "xmm_reg".to_owned(),
+                    in_value: a,
+                    out_ty: vty,
+                },
+                AsmOperandKind::In {
+                    constraint: "xmm_reg".to_owned(),
+                    value: b,
+                },
+            ],
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            },
+        };
+        if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+            return Some(bx.ssa(res, vty));
+        }
+    }
+
+    if llvm_name == "llvm.x86.sha256rnds2" && args.len() == 3 {
+        let vty = TypeId::V128_I32;
+        let a_wz = SimdShape::from_layout(bx, args[0].layout)
+            .map(|s| read_simd_val(bx, args[0], s))
+            .unwrap_or_else(|| args[0].immediate());
+        let b_wz = SimdShape::from_layout(bx, args[1].layout)
+            .map(|s| read_simd_val(bx, args[1], s))
+            .unwrap_or_else(|| args[1].immediate());
+        let k_wz = SimdShape::from_layout(bx, args[2].layout)
+            .map(|s| read_simd_val(bx, args[2], s))
+            .unwrap_or_else(|| args[2].immediate());
+        let a = bx.ensure_scalar(a_wz, vty);
+        let b = bx.ensure_scalar(b_wz, vty);
+        let k = bx.ensure_scalar(k_wz, vty);
+        let asm_data = AsmData {
+            template: "sha256rnds2 {0}, {1}, {2}".to_owned(),
+            operands: vec![
+                AsmOperandKind::InOut {
+                    constraint: "xmm_reg".to_owned(),
+                    in_value: a,
+                    out_ty: vty,
+                },
+                AsmOperandKind::In {
+                    constraint: "xmm_reg".to_owned(),
+                    value: b,
+                },
+                AsmOperandKind::In {
+                    constraint: "xmm0".to_owned(),
+                    value: k,
+                },
+            ],
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            },
+        };
+        if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+            return Some(bx.ssa(res, vty));
+        }
+    }
+
+    // x86-64 SSE2/SSSE3/SSE4.1/AVX2 2-input vector intrinsics (madd, sad, pack, permute, SHA-1).
+    if args.len() == 2 && bx.cx().target.arch == wz_target::Arch::X86_64 {
+        let spec: Option<(&str, TypeId, TypeId, TypeId, bool, bool)> = match llvm_name {
+            // (mnemonic, a_vty, b_vty, ret_vty, is_vex_3op, swap_src1_src2)
+            "llvm.x86.sse2.pmadd.wd" => {
+                Some(("pmaddwd", TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I32, false, false))
+            }
+            "llvm.x86.ssse3.pmadd.ub.sw.128" => {
+                Some(("pmaddubsw", TypeId::V128_I8, TypeId::V128_I8, TypeId::V128_I16, false, false))
+            }
+            "llvm.x86.sse2.psad.bw" => {
+                Some(("psadbw", TypeId::V128_I8, TypeId::V128_I8, TypeId::V128_I64, false, false))
+            }
+            "llvm.x86.sse2.packsswb.128" => {
+                Some(("packsswb", TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I8, false, false))
+            }
+            "llvm.x86.sse2.packuswb.128" => {
+                Some(("packuswb", TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I8, false, false))
+            }
+            "llvm.x86.sse2.packssdw.128" => {
+                Some(("packssdw", TypeId::V128_I32, TypeId::V128_I32, TypeId::V128_I16, false, false))
+            }
+            "llvm.x86.sse41.packusdw" => {
+                Some(("packusdw", TypeId::V128_I32, TypeId::V128_I32, TypeId::V128_I16, false, false))
+            }
+            "llvm.x86.sse.min.ps" => {
+                Some(("minps", TypeId::V128_F32, TypeId::V128_F32, TypeId::V128_F32, false, false))
+            }
+            "llvm.x86.sse.max.ps" => {
+                Some(("maxps", TypeId::V128_F32, TypeId::V128_F32, TypeId::V128_F32, false, false))
+            }
+            "llvm.x86.ssse3.pmul.hr.sw.128" => {
+                Some(("pmulhrsw", TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I16, false, false))
+            }
+            "llvm.x86.avx.min.ps.256" => {
+                Some(("vminps", TypeId::V256_F32, TypeId::V256_F32, TypeId::V256_F32, true, false))
+            }
+            "llvm.x86.avx.max.ps.256" => {
+                Some(("vmaxps", TypeId::V256_F32, TypeId::V256_F32, TypeId::V256_F32, true, false))
+            }
+            "llvm.x86.avx2.pmul.hr.sw" => {
+                Some(("vpmulhrsw", TypeId::V256_I16, TypeId::V256_I16, TypeId::V256_I16, true, false))
+            }
+            "llvm.x86.sha1nexte" => {
+                Some(("sha1nexte", TypeId::V128_I32, TypeId::V128_I32, TypeId::V128_I32, false, false))
+            }
+            "llvm.x86.sha1msg1" => {
+                Some(("sha1msg1", TypeId::V128_I32, TypeId::V128_I32, TypeId::V128_I32, false, false))
+            }
+            "llvm.x86.sha1msg2" => {
+                Some(("sha1msg2", TypeId::V128_I32, TypeId::V128_I32, TypeId::V128_I32, false, false))
+            }
+            "llvm.x86.avx2.pmadd.wd" => {
+                Some(("vpmaddwd", TypeId::V256_I16, TypeId::V256_I16, TypeId::V256_I32, true, false))
+            }
+            "llvm.x86.avx2.pmadd.ub.sw" => {
+                Some(("vpmaddubsw", TypeId::V256_I8, TypeId::V256_I8, TypeId::V256_I16, true, false))
+            }
+            "llvm.x86.avx2.psad.bw" => {
+                Some(("vpsadbw", TypeId::V256_I8, TypeId::V256_I8, TypeId::V256_I64, true, false))
+            }
+            "llvm.x86.avx2.packsswb" => {
+                Some(("vpacksswb", TypeId::V256_I16, TypeId::V256_I16, TypeId::V256_I8, true, false))
+            }
+            "llvm.x86.avx2.packuswb" => {
+                Some(("vpackuswb", TypeId::V256_I16, TypeId::V256_I16, TypeId::V256_I8, true, false))
+            }
+            "llvm.x86.avx2.packssdw" => {
+                Some(("vpackssdw", TypeId::V256_I32, TypeId::V256_I32, TypeId::V256_I16, true, false))
+            }
+            "llvm.x86.avx2.packusdw" => {
+                Some(("vpackusdw", TypeId::V256_I32, TypeId::V256_I32, TypeId::V256_I16, true, false))
+            }
+            // `@llvm.x86.avx2.permd(data, idx)` / `.permps(data, idx)` take `(data, idx)`,
+            // while hardware `vpermd`/`vpermps dst, idx, data` takes `idx` in `src1` (VEX.vvvv).
+            "llvm.x86.avx2.permd" => {
+                Some(("vpermd", TypeId::V256_I32, TypeId::V256_I32, TypeId::V256_I32, true, true))
+            }
+            "llvm.x86.avx2.permps" => {
+                Some(("vpermps", TypeId::V256_F32, TypeId::V256_I32, TypeId::V256_F32, true, true))
+            }
+            _ => None,
+        };
+        if let Some((mnem, a_vty, b_vty, ret_vty, is_vex_3op, swap_src)) = spec {
+            let a_wz = SimdShape::from_layout(bx, args[0].layout)
+                .map(|s| read_simd_val(bx, args[0], s))
+                .unwrap_or_else(|| args[0].immediate());
+            let b_wz = SimdShape::from_layout(bx, args[1].layout)
+                .map(|s| read_simd_val(bx, args[1], s))
+                .unwrap_or_else(|| args[1].immediate());
+            let a = bx.ensure_scalar(a_wz, a_vty);
+            let b = bx.ensure_scalar(b_wz, b_vty);
+            let opts = AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            };
+            let asm_data = if is_vex_3op {
+                let (s1, s2) = if swap_src { (b, a) } else { (a, b) };
+                AsmData {
+                    template: format!("{mnem} {{0}}, {{1}}, {{2}}"),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "ymm_reg".to_owned(),
+                            ty: ret_vty,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "ymm_reg".to_owned(),
+                            value: s1,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "ymm_reg".to_owned(),
+                            value: s2,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                }
+            } else {
+                let a_cast = if a_vty == ret_vty {
+                    a
+                } else {
+                    bx.emit_inst(Opcode::Bitcast, ret_vty, &[a.raw()], 0, InstFlags::NONE)
+                };
+                AsmData {
+                    template: format!("{mnem} {{0}}, {{1}}"),
+                    operands: vec![
+                        AsmOperandKind::InOut {
+                            constraint: "xmm_reg".to_owned(),
+                            in_value: a_cast,
+                            out_ty: ret_vty,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "xmm_reg".to_owned(),
+                            value: b,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                }
+            };
+            if let Some(res) = bx.emit_inline_asm(ret_vty, asm_data) {
+                return Some(bx.ssa(res, ret_vty));
+            }
+        }
+    }
+
+    // x86-64 PCLMULQDQ / VPCLMULQDQ (128/256/512-bit) and SHA-NI `sha1rnds4` (const `imm8`).
+    if args.len() == 1 && bx.cx().target.arch == wz_target::Arch::X86_64 {
+        let spec: Option<(&str, TypeId, TypeId, &str)> = match llvm_name {
+            "llvm.x86.sse2.cvtps2dq" => {
+                Some(("cvtps2dq", TypeId::V128_F32, TypeId::V128_I32, "xmm_reg"))
+            }
+            "llvm.x86.avx.cvt.ps2dq.256" => {
+                Some(("vcvtps2dq", TypeId::V256_F32, TypeId::V256_I32, "ymm_reg"))
+            }
+            "llvm.x86.sse41.phminposuw" => {
+                Some(("phminposuw", TypeId::V128_I16, TypeId::V128_I16, "xmm_reg"))
+            }
+            _ => None,
+        };
+        if let Some((mnem, in_vty, ret_vty, reg_constraint)) = spec {
+            let a_wz = SimdShape::from_layout(bx, args[0].layout)
+                .map(|s| read_simd_val(bx, args[0], s))
+                .unwrap_or_else(|| args[0].immediate());
+            let a = bx.ensure_scalar(a_wz, in_vty);
+            let asm_data = AsmData {
+                template: format!("{mnem} {{0}}, {{1}}"),
+                operands: vec![
+                    AsmOperandKind::LateOut {
+                        constraint: reg_constraint.to_owned(),
+                        ty: ret_vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: reg_constraint.to_owned(),
+                        value: a,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            };
+            if let Some(res) = bx.emit_inline_asm(ret_vty, asm_data) {
+                return Some(bx.ssa(res, ret_vty));
+            }
+        }
+    }
+
+    if args.len() == 3
+        && bx.cx().target.arch == wz_target::Arch::X86_64
+        && matches!(
+            llvm_name,
+            "llvm.x86.avx512.vpermi2var.hi.512" | "llvm.x86.avx512.vpermi2var.qi.512"
+        )
+    {
+        // LLVM signature `(a, idx, b)` maps to hardware `vpermi2{w,b} idx(inout), a, b`.
+        let (mnem, vty) = if llvm_name.ends_with(".hi.512") {
+            ("vpermi2w", TypeId::V512_I16)
+        } else {
+            ("vpermi2b", TypeId::V512_I8)
+        };
+        let a_wz = SimdShape::from_layout(bx, args[0].layout)
+            .map(|s| read_simd_val(bx, args[0], s))
+            .unwrap_or_else(|| args[0].immediate());
+        let idx_wz = SimdShape::from_layout(bx, args[1].layout)
+            .map(|s| read_simd_val(bx, args[1], s))
+            .unwrap_or_else(|| args[1].immediate());
+        let b_wz = SimdShape::from_layout(bx, args[2].layout)
+            .map(|s| read_simd_val(bx, args[2], s))
+            .unwrap_or_else(|| args[2].immediate());
+        let a = bx.ensure_scalar(a_wz, vty);
+        let idx = bx.ensure_scalar(idx_wz, vty);
+        let b = bx.ensure_scalar(b_wz, vty);
+        let asm_data = AsmData {
+            template: format!("{mnem} {{0}}, {{1}}, {{2}}"),
+            operands: vec![
+                AsmOperandKind::InOut {
+                    constraint: "zmm_reg".to_owned(),
+                    in_value: idx,
+                    out_ty: vty,
+                },
+                AsmOperandKind::In {
+                    constraint: "zmm_reg".to_owned(),
+                    value: a,
+                },
+                AsmOperandKind::In {
+                    constraint: "zmm_reg".to_owned(),
+                    value: b,
+                },
+            ],
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            },
+        };
+        if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+            return Some(bx.ssa(res, vty));
+        }
+    }
+
+    if args.len() == 3
+        && bx.cx().target.arch == wz_target::Arch::X86_64
+        && matches!(
+            llvm_name,
+            "llvm.x86.pclmulqdq"
+                | "llvm.x86.pclmulqdq.256"
+                | "llvm.x86.pclmulqdq.512"
+                | "llvm.x86.sha1rnds4"
+                | "llvm.x86.sse.cmp.ps"
+        )
+    {
+        let imm8 = match args[2].val {
+            OperandValue::Immediate(WzValue::Const(cid)) => {
+                match bx.cx().state.borrow().consts[cid.0 as usize] {
+                    ConstDef::Int { bits, .. } => Some(bits as u8),
+                    ConstDef::Zero(_) => Some(0u8),
+                    _ => None,
+                }
+            }
+            OperandValue::Immediate(WzValue::Ssa { func, val, .. }) => {
+                let st = bx.cx().state.borrow();
+                st.module
+                    .defined_func(func)
+                    .and_then(|f| eval_ssa_const_u128(f, val, 8))
+                    .map(|v| v as u8)
+            }
+            _ => None,
+        };
+        if let Some(imm) = imm8 {
+            let (mnem, vty, reg_constraint, is_3op) = match llvm_name {
+                "llvm.x86.sha1rnds4" => ("sha1rnds4", TypeId::V128_I32, "xmm_reg", false),
+                "llvm.x86.sse.cmp.ps" => ("cmpps", TypeId::V128_F32, "xmm_reg", false),
+                "llvm.x86.pclmulqdq" => ("pclmulqdq", TypeId::V128_I64, "xmm_reg", false),
+                "llvm.x86.pclmulqdq.256" => ("vpclmulqdq", TypeId::V256_I64, "ymm_reg", true),
+                "llvm.x86.pclmulqdq.512" => ("vpclmulqdq", TypeId::V512_I64, "zmm_reg", true),
+                _ => unreachable!(),
+            };
+            let a_wz = SimdShape::from_layout(bx, args[0].layout)
+                .map(|s| read_simd_val(bx, args[0], s))
+                .unwrap_or_else(|| args[0].immediate());
+            let b_wz = SimdShape::from_layout(bx, args[1].layout)
+                .map(|s| read_simd_val(bx, args[1], s))
+                .unwrap_or_else(|| args[1].immediate());
+            let a = bx.ensure_scalar(a_wz, vty);
+            let b = bx.ensure_scalar(b_wz, vty);
+            let opts = AsmOptions {
+                pure_asm: true,
+                nomem: true,
+                nostack: true,
+                preserves_flags: true,
+                ..AsmOptions::default()
+            };
+            let asm_data = if is_3op {
+                AsmData {
+                    template: format!("{mnem} {{0}}, {{1}}, {{2}}, {imm}"),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: reg_constraint.to_owned(),
+                            ty: vty,
+                        },
+                        AsmOperandKind::In {
+                            constraint: reg_constraint.to_owned(),
+                            value: a,
+                        },
+                        AsmOperandKind::In {
+                            constraint: reg_constraint.to_owned(),
+                            value: b,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                }
+            } else {
+                AsmData {
+                    template: format!("{mnem} {{0}}, {{1}}, {imm}"),
+                    operands: vec![
+                        AsmOperandKind::InOut {
+                            constraint: reg_constraint.to_owned(),
+                            in_value: a,
+                            out_ty: vty,
+                        },
+                        AsmOperandKind::In {
+                            constraint: reg_constraint.to_owned(),
+                            value: b,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                }
+            };
+            if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+                return Some(bx.ssa(res, vty));
+            }
+        }
+    }
+
+    if (llvm_name == "llvm.x86.ssse3.pshuf.b.128" || llvm_name == "llvm.x86.avx2.pshuf.b")
+        && args.len() == 2
+    {
+        let is_256 = llvm_name == "llvm.x86.avx2.pshuf.b";
+        let vty = if is_256 {
+            TypeId::V256_I8
+        } else {
+            TypeId::V128_I8
+        };
+        let tbl_wz = SimdShape::from_layout(bx, args[0].layout)
+            .map(|s| read_simd_val(bx, args[0], s))
+            .unwrap_or_else(|| args[0].immediate());
+        let idx_wz = SimdShape::from_layout(bx, args[1].layout)
+            .map(|s| read_simd_val(bx, args[1], s))
+            .unwrap_or_else(|| args[1].immediate());
+        let tbl = bx.ensure_scalar(tbl_wz, vty);
+        let idx = bx.ensure_scalar(idx_wz, vty);
+        let asm_data = if is_256 {
+            AsmData {
+                template: "vpshufb {0}, {1}, {2}".to_owned(),
+                operands: vec![
+                    AsmOperandKind::LateOut {
+                        constraint: "ymm_reg".to_owned(),
+                        ty: vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "ymm_reg".to_owned(),
+                        value: tbl,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "ymm_reg".to_owned(),
+                        value: idx,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            }
+        } else {
+            AsmData {
+                template: "pshufb {0}, {1}".to_owned(),
+                operands: vec![
+                    AsmOperandKind::InOut {
+                        constraint: "xmm_reg".to_owned(),
+                        in_value: tbl,
+                        out_ty: vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "xmm_reg".to_owned(),
+                        value: idx,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            }
+        };
+        if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+            return Some(bx.ssa(res, vty));
+        }
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.tbl1") || llvm_name.contains("pshufb"))
+        && args.len() == 2
+        && let WzType::Ir(vty) = ret_ty
+        && vty.is_vec()
+    {
+        let width = vty.vec_info()?.0;
+        let idx_ty = TypeId::vec(width, LaneType::I8);
+        if matches!(width, VecWidth::V128 | VecWidth::V256 | VecWidth::V512)
+            && vty.vec_info()?.1 == LaneType::I8
+        {
+            let tbl = bx.ensure_scalar(args[0].immediate(), vty);
+            let idx = bx.ensure_scalar(args[1].immediate(), idx_ty);
+            let r = bx.emit_inst(
+                Opcode::VecSwizzle,
+                vty,
+                &[tbl.raw(), idx.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            return Some(bx.ssa(r, vty));
+        }
+    }
+
+    if llvm_name == "llvm.aarch64.neon.pmull64" && args.len() == 2 {
+        let a64 = bx.ensure_scalar(args[0].immediate(), TypeId::I64);
+        let b64 = bx.ensure_scalar(args[1].immediate(), TypeId::I64);
+        let a128 = bx.emit_inst(Opcode::ZExt, TypeId::I128, &[a64.raw()], 0, InstFlags::NONE);
+        let zero128 = bx.hoist_const_zero(TypeId::I128);
+
+        let a_slot = bx.alloca(Size::from_bytes(16), Align::EIGHT);
+        let b_slot = bx.alloca(Size::from_bytes(8), Align::EIGHT);
+        let r_slot = bx.alloca(Size::from_bytes(16), Align::EIGHT);
+        bx.store(bx.ssa(a128, TypeId::I128), a_slot, Align::EIGHT);
+        bx.store(bx.ssa(b64, TypeId::I64), b_slot, Align::EIGHT);
+        bx.store(bx.ssa(zero128, TypeId::I128), r_slot, Align::EIGHT);
+
+        let hdr_bb = bx.append_sibling_block("pmull64_hdr");
+        let body_bb = bx.append_sibling_block("pmull64_body");
+        let done_bb = bx.append_sibling_block("pmull64_done");
+        bx.br(hdr_bb);
+
+        bx.switch_to_block(hdr_bb);
+        let cur_b_w = bx.load(WzType::Ir(TypeId::I64), b_slot, Align::EIGHT);
+        let cur_b = bx.ensure_scalar(cur_b_w, TypeId::I64);
+        let zero64 = bx.hoist_const_int(TypeId::I64, 0);
+        let cont = bx.emit_inst(
+            Opcode::ICmp,
+            TypeId::I1,
+            &[cur_b.raw(), zero64.raw()],
+            ICmpPred::Ne as u16,
+            InstFlags::NONE,
+        );
+        bx.cond_br(bx.ssa(cont, TypeId::I1), body_bb, done_bb);
+
+        bx.switch_to_block(body_bb);
+        let cur_a_w = bx.load(WzType::Ir(TypeId::I128), a_slot, Align::EIGHT);
+        let cur_a = bx.ensure_scalar(cur_a_w, TypeId::I128);
+        let cur_r_w = bx.load(WzType::Ir(TypeId::I128), r_slot, Align::EIGHT);
+        let cur_r = bx.ensure_scalar(cur_r_w, TypeId::I128);
+        let one64 = bx.hoist_const_int(TypeId::I64, 1);
+        let one128 = bx.hoist_const_int(TypeId::I128, 1);
+        let bit64 = bx.emit_inst(
+            Opcode::And,
+            TypeId::I64,
+            &[cur_b.raw(), one64.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        let bit128 = bx.emit_inst(Opcode::ZExt, TypeId::I128, &[bit64.raw()], 0, InstFlags::NONE);
+        let mask128 = bx.emit_inst(
+            Opcode::Sub,
+            TypeId::I128,
+            &[zero128.raw(), bit128.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        let term = bx.emit_inst(
+            Opcode::And,
+            TypeId::I128,
+            &[cur_a.raw(), mask128.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        let next_r = bx.emit_inst(
+            Opcode::Xor,
+            TypeId::I128,
+            &[cur_r.raw(), term.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        let next_a = bx.emit_inst(
+            Opcode::Shl,
+            TypeId::I128,
+            &[cur_a.raw(), one128.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        let next_b = bx.emit_inst(
+            Opcode::LShr,
+            TypeId::I64,
+            &[cur_b.raw(), one64.raw()],
+            0,
+            InstFlags::NONE,
+        );
+        bx.store(bx.ssa(next_r, TypeId::I128), r_slot, Align::EIGHT);
+        bx.store(bx.ssa(next_a, TypeId::I128), a_slot, Align::EIGHT);
+        bx.store(bx.ssa(next_b, TypeId::I64), b_slot, Align::EIGHT);
+        bx.br(hdr_bb);
+
+        bx.switch_to_block(done_bb);
+        return Some(bx.load(WzType::Ir(TypeId::I128), r_slot, Align::EIGHT));
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.umaxp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.uminp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.smaxp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.sminp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.addp."))
+        && args.len() == 2
+        && let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
+        && shape.lanes >= 2
+        && shape.lanes % 2 == 0
+    {
+        let a_raw = read_simd_val(bx, args[0], shape);
+        let b_raw = read_simd_val(bx, args[1], shape);
+        let is_add = llvm_name.starts_with("llvm.aarch64.neon.addp.");
+        let cmp_pred = if llvm_name.starts_with("llvm.aarch64.neon.umaxp.") {
+            ICmpPred::Ugt
+        } else if llvm_name.starts_with("llvm.aarch64.neon.uminp.") {
+            ICmpPred::Ult
+        } else if llvm_name.starts_with("llvm.aarch64.neon.smaxp.") {
+            ICmpPred::Sgt
+        } else {
+            ICmpPred::Slt
+        };
+        if let Some(vty) = shape.native_vec_ty()
+            && let Some(mask_ty) = vty.vec_mask_type()
+        {
+            let n = shape.lanes as usize;
+            let half = n / 2;
+            let mut evens_idx = Vec::with_capacity(n);
+            let mut odds_idx = Vec::with_capacity(n);
+            for i in 0..half {
+                evens_idx.push((2 * i) as u8);
+                odds_idx.push((2 * i + 1) as u8);
+            }
+            for i in 0..half {
+                evens_idx.push((n + 2 * i) as u8);
+                odds_idx.push((n + 2 * i + 1) as u8);
+            }
+            let va = bx.ensure_scalar(a_raw, vty);
+            let vb = bx.ensure_scalar(b_raw, vty);
+            let evens = bx.emit_vec_shuffle(
+                vty,
+                va,
+                vb,
+                ShuffleMask::from_slice(&evens_idx).unwrap(),
+            );
+            let odds = bx.emit_vec_shuffle(
+                vty,
+                va,
+                vb,
+                ShuffleMask::from_slice(&odds_idx).unwrap(),
+            );
+            let res = if is_add {
+                bx.emit_inst(Opcode::Add, vty, &[evens.raw(), odds.raw()], 0, InstFlags::NONE)
+            } else {
+                let m = bx.emit_inst(
+                    Opcode::ICmp,
+                    mask_ty,
+                    &[evens.raw(), odds.raw()],
+                    cmp_pred as u16,
+                    InstFlags::NONE,
+                );
+                bx.emit_inst(
+                    Opcode::VecSelect,
+                    vty,
+                    &[m.raw(), evens.raw(), odds.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            return Some(bx.ssa(res, vty));
+        }
+        let la = unpack_lanes(bx, a_raw, shape);
+        let lb = unpack_lanes(bx, b_raw, shape);
+        let mut combined = Vec::with_capacity(la.len() + lb.len());
+        combined.extend_from_slice(&la);
+        combined.extend_from_slice(&lb);
+        let mut out_lanes = Vec::with_capacity(shape.lanes as usize);
+        for pair in combined.chunks_exact(2) {
+            let v = if is_add {
+                bx.emit_inst(
+                    Opcode::Add,
+                    shape.elem_ir,
+                    &[pair[0].raw(), pair[1].raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            } else {
+                let m = bx.emit_inst(
+                    Opcode::ICmp,
+                    TypeId::I1,
+                    &[pair[0].raw(), pair[1].raw()],
+                    cmp_pred as u16,
+                    InstFlags::NONE,
+                );
+                bx.emit_inst(
+                    Opcode::Select,
+                    shape.elem_ir,
+                    &[m.raw(), pair[0].raw(), pair[1].raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            };
+            out_lanes.push(v);
+        }
+        return Some(pack_lanes(bx, &out_lanes, shape));
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.umax.")
+        || llvm_name.starts_with("llvm.aarch64.neon.umin.")
+        || llvm_name.starts_with("llvm.aarch64.neon.smax.")
+        || llvm_name.starts_with("llvm.aarch64.neon.smin."))
+        && args.len() == 2
+        && let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
+        && shape.elem_ir.is_int()
+    {
+        let a_raw = read_simd_val(bx, args[0], shape);
+        let b_raw = read_simd_val(bx, args[1], shape);
+        let cmp_pred = if llvm_name.starts_with("llvm.aarch64.neon.umax.") {
+            ICmpPred::Ugt
+        } else if llvm_name.starts_with("llvm.aarch64.neon.umin.") {
+            ICmpPred::Ult
+        } else if llvm_name.starts_with("llvm.aarch64.neon.smax.") {
+            ICmpPred::Sgt
+        } else {
+            ICmpPred::Slt
+        };
+        if let Some(vty) = shape.native_vec_ty()
+            && let Some(mask_ty) = vty.vec_mask_type()
+        {
+            let va = bx.ensure_scalar(a_raw, vty);
+            let vb = bx.ensure_scalar(b_raw, vty);
+            let m = bx.emit_inst(
+                Opcode::ICmp,
+                mask_ty,
+                &[va.raw(), vb.raw()],
+                cmp_pred as u16,
+                InstFlags::NONE,
+            );
+            let res = bx.emit_inst(
+                Opcode::VecSelect,
+                vty,
+                &[m.raw(), va.raw(), vb.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            return Some(bx.ssa(res, vty));
+        }
+        let la = unpack_lanes(bx, a_raw, shape);
+        let lb = unpack_lanes(bx, b_raw, shape);
+        let out_lanes: Vec<ValueId> = la
+            .into_iter()
+            .zip(lb)
+            .map(|(x, y)| {
+                let m = bx.emit_inst(
+                    Opcode::ICmp,
+                    TypeId::I1,
+                    &[x.raw(), y.raw()],
+                    cmp_pred as u16,
+                    InstFlags::NONE,
+                );
+                bx.emit_inst(
+                    Opcode::Select,
+                    shape.elem_ir,
+                    &[m.raw(), x.raw(), y.raw()],
+                    0,
+                    InstFlags::NONE,
+                )
+            })
+            .collect();
+        return Some(pack_lanes(bx, &out_lanes, shape));
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.sqdmulh.")
+        || llvm_name.starts_with("llvm.aarch64.neon.sqrdmulh."))
+        && args.len() == 2
+        && let Some(shape) = SimdShape::from_layout(bx, args[0].layout)
+        && matches!(shape.elem_ir, TypeId::I16 | TypeId::I32)
+    {
+        let rounding = llvm_name.starts_with("llvm.aarch64.neon.sqrdmulh.");
+        // Native 1-instruction NEON `sqdmulh` / `sqrdmulh` on AArch64 for V128 vectors.
+        if bx.cx().target.arch == wz_target::Arch::AArch64
+            && let Some(vty) = shape.native_vec_ty()
+            && let Some(arr) = match vty {
+                TypeId::V128_I16 => Some("8h"),
+                TypeId::V128_I32 => Some("4s"),
+                _ => None,
+            }
+        {
+            let a_raw = read_simd_val(bx, args[0], shape);
+            let b_raw = read_simd_val(bx, args[1], shape);
+            let va = bx.ensure_scalar(a_raw, vty);
+            let vb = bx.ensure_scalar(b_raw, vty);
+            let mnem = if rounding { "sqrdmulh" } else { "sqdmulh" };
+            let asm_data = AsmData {
+                template: format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}"),
+                operands: vec![
+                    AsmOperandKind::LateOut {
+                        constraint: "vreg".to_owned(),
+                        ty: vty,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "vreg".to_owned(),
+                        value: va,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "vreg".to_owned(),
+                        value: vb,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            };
+            if let Some(res) = bx.emit_inline_asm(vty, asm_data) {
+                return Some(bx.ssa(res, vty));
+            }
+        }
+        let (wide_ty, shift_bits, round_add, min_bits, max_bits) = match shape.elem_ir {
+            TypeId::I16 => (TypeId::I32, 15u64, 1u64 << 14, 0x8000u64, 0x7FFFu64),
+            _ => (
+                TypeId::I64,
+                31u64,
+                1u64 << 30,
+                0x8000_0000u64,
+                0x7FFF_FFFFu64,
+            ),
+        };
+        let a_raw = read_simd_val(bx, args[0], shape);
+        let b_raw = read_simd_val(bx, args[1], shape);
+        let la = unpack_lanes(bx, a_raw, shape);
+        let lb = unpack_lanes(bx, b_raw, shape);
+        let sh_v = bx.hoist_const_int(wide_ty, shift_bits);
+        let round_v = bx.hoist_const_int(wide_ty, round_add);
+        let min_v = bx.hoist_const_int(shape.elem_ir, min_bits);
+        let max_v = bx.hoist_const_int(shape.elem_ir, max_bits);
+        let mut out_lanes = Vec::with_capacity(la.len());
+        for (x, y) in la.into_iter().zip(lb) {
+            let xw = bx.emit_inst(Opcode::SExt, wide_ty, &[x.raw()], 0, InstFlags::NONE);
+            let yw = bx.emit_inst(Opcode::SExt, wide_ty, &[y.raw()], 0, InstFlags::NONE);
+            let mut prod = bx.emit_inst(Opcode::Mul, wide_ty, &[xw.raw(), yw.raw()], 0, InstFlags::NONE);
+            if rounding {
+                prod = bx.emit_inst(
+                    Opcode::Add,
+                    wide_ty,
+                    &[prod.raw(), round_v.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+            }
+            let shifted = bx.emit_inst(
+                Opcode::AShr,
+                wide_ty,
+                &[prod.raw(), sh_v.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            let hi = bx.emit_inst(Opcode::Trunc, shape.elem_ir, &[shifted.raw()], 0, InstFlags::NONE);
+            let x_min = bx.emit_inst(
+                Opcode::ICmp,
+                TypeId::I1,
+                &[x.raw(), min_v.raw()],
+                ICmpPred::Eq as u16,
+                InstFlags::NONE,
+            );
+            let y_min = bx.emit_inst(
+                Opcode::ICmp,
+                TypeId::I1,
+                &[y.raw(), min_v.raw()],
+                ICmpPred::Eq as u16,
+                InstFlags::NONE,
+            );
+            let ovf = bx.emit_inst(
+                Opcode::And,
+                TypeId::I1,
+                &[x_min.raw(), y_min.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            let sat = bx.emit_inst(
+                Opcode::Select,
+                shape.elem_ir,
+                &[ovf.raw(), max_v.raw(), hi.raw()],
+                0,
+                InstFlags::NONE,
+            );
+            out_lanes.push(sat);
+        }
+        return Some(pack_lanes(bx, &out_lanes, shape));
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.uaddlp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.saddlp."))
+        && args.len() == 1
+        && let Some(in_shape) = SimdShape::from_layout(bx, args[0].layout)
+        && in_shape.lanes >= 2
+        && in_shape.lanes % 2 == 0
+    {
+        let wide_elem = match in_shape.elem_ir {
+            TypeId::I8 => Some(TypeId::I16),
+            TypeId::I16 => Some(TypeId::I32),
+            TypeId::I32 => Some(TypeId::I64),
+            _ => None,
+        };
+        if let Some(wide_elem) = wide_elem {
+            let is_signed = llvm_name.starts_with("llvm.aarch64.neon.saddlp.");
+            let ext_op = if is_signed {
+                Opcode::SExt
+            } else {
+                Opcode::ZExt
+            };
+            let out_lanes_cnt = in_shape.lanes / 2;
+            let out_shape = SimdShape {
+                elem_ty: in_shape.elem_ty,
+                elem_ir: wide_elem,
+                elem_signed: is_signed,
+                elem_is_float: false,
+                elem_is_ptr: false,
+                lanes: out_lanes_cnt,
+                wz_ty: ret_ty,
+            };
+            let src_raw = read_simd_val(bx, args[0], in_shape);
+            let lanes = unpack_lanes(bx, src_raw, in_shape);
+            let mut out_lanes = Vec::with_capacity(out_lanes_cnt as usize);
+            for pair in lanes.chunks_exact(2) {
+                let a = bx.emit_inst(ext_op, wide_elem, &[pair[0].raw()], 0, InstFlags::NONE);
+                let b = bx.emit_inst(ext_op, wide_elem, &[pair[1].raw()], 0, InstFlags::NONE);
+                let sum = bx.emit_inst(
+                    Opcode::Add,
+                    wide_elem,
+                    &[a.raw(), b.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                out_lanes.push(sum);
+            }
+            return Some(pack_lanes(bx, &out_lanes, out_shape));
+        }
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.uadalp.")
+        || llvm_name.starts_with("llvm.aarch64.neon.sadalp."))
+        && args.len() == 2
+        && let Some(acc_shape) = SimdShape::from_layout(bx, args[0].layout)
+        && let Some(in_shape) = SimdShape::from_layout(bx, args[1].layout)
+        && in_shape.lanes == acc_shape.lanes.saturating_mul(2)
+    {
+        let expected_wide = match in_shape.elem_ir {
+            TypeId::I8 => Some(TypeId::I16),
+            TypeId::I16 => Some(TypeId::I32),
+            TypeId::I32 => Some(TypeId::I64),
+            _ => None,
+        };
+        if expected_wide == Some(acc_shape.elem_ir) {
+            let is_signed = llvm_name.starts_with("llvm.aarch64.neon.sadalp.");
+            let ext_op = if is_signed {
+                Opcode::SExt
+            } else {
+                Opcode::ZExt
+            };
+            let acc_raw = read_simd_val(bx, args[0], acc_shape);
+            let src_raw = read_simd_val(bx, args[1], in_shape);
+            let acc_lanes = unpack_lanes(bx, acc_raw, acc_shape);
+            let src_lanes = unpack_lanes(bx, src_raw, in_shape);
+            let mut out_lanes = Vec::with_capacity(acc_lanes.len());
+            for (acc_v, pair) in acc_lanes.into_iter().zip(src_lanes.chunks_exact(2)) {
+                let a = bx.emit_inst(
+                    ext_op,
+                    acc_shape.elem_ir,
+                    &[pair[0].raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let b = bx.emit_inst(
+                    ext_op,
+                    acc_shape.elem_ir,
+                    &[pair[1].raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let pair_sum = bx.emit_inst(
+                    Opcode::Add,
+                    acc_shape.elem_ir,
+                    &[a.raw(), b.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let total = bx.emit_inst(
+                    Opcode::Add,
+                    acc_shape.elem_ir,
+                    &[acc_v.raw(), pair_sum.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                out_lanes.push(total);
+            }
+            return Some(pack_lanes(bx, &out_lanes, acc_shape));
+        }
+    }
+
+    if (llvm_name.starts_with("llvm.aarch64.neon.uaddlv.")
+        || llvm_name.starts_with("llvm.aarch64.neon.saddlv."))
+        && args.len() == 1
+        && let Some(in_shape) = SimdShape::from_layout(bx, args[0].layout)
+        && let WzType::Ir(res_ir) = ret_ty
+        && in_shape.lanes >= 2
+        && !in_shape.elem_is_float
+        && matches!(res_ir, TypeId::I16 | TypeId::I32 | TypeId::I64)
+        && in_shape.elem_ir.byte_size(8).unwrap_or(u32::MAX) <= res_ir.byte_size(8).unwrap_or(0)
+    {
+        let is_signed = llvm_name.starts_with("llvm.aarch64.neon.saddlv.");
+        let ext_op = if is_signed {
+            Opcode::SExt
+        } else {
+            Opcode::ZExt
+        };
+        let src_raw = read_simd_val(bx, args[0], in_shape);
+        let lanes = unpack_lanes(bx, src_raw, in_shape);
+        let mut cur: Vec<ValueId> = lanes
+            .into_iter()
+            .map(|lane| {
+                if in_shape.elem_ir == res_ir {
+                    lane
+                } else {
+                    bx.emit_inst(ext_op, res_ir, &[lane.raw()], 0, InstFlags::NONE)
+                }
+            })
+            .collect();
+        while cur.len() > 1 {
+            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+            let mut it = cur.into_iter();
+            while let Some(a) = it.next() {
+                if let Some(b) = it.next() {
+                    let sum = bx.emit_inst(
+                        Opcode::Add,
+                        res_ir,
+                        &[a.raw(), b.raw()],
+                        0,
+                        InstFlags::NONE,
+                    );
+                    next.push(sum);
+                } else {
+                    next.push(a);
+                }
+            }
+            cur = next;
+        }
+        if let Some(total) = cur.into_iter().next() {
+            return Some(bx.ssa(total, res_ir));
+        }
+    }
+
+    // ARMv8 Cryptography Extension (`llvm.aarch64.crypto.{aes*,sha1*,sha256*,sha512*}`).
+    if let Some(op_name) = llvm_name.strip_prefix("llvm.aarch64.crypto.")
+        && bx.cx().target.arch == wz_target::Arch::AArch64
+        && let WzType::Ir(ret_ir) = ret_ty
+    {
+        let opts = AsmOptions {
+            pure_asm: true,
+            nomem: true,
+            nostack: true,
+            preserves_flags: true,
+            ..AsmOptions::default()
+        };
+        let read_v = |bx: &mut WzBuilder<'a, 'tcx>, idx: usize, expected: TypeId| -> ValueId {
+            let raw = SimdShape::from_layout(bx, args[idx].layout)
+                .map(|s| read_simd_val(bx, args[idx], s))
+                .unwrap_or_else(|| args[idx].immediate());
+            bx.ensure_scalar(raw, expected)
+        };
+        match (op_name, args.len()) {
+            ("aesmc" | "aesimc", 1) if ret_ir.is_vec() => {
+                let v0 = read_v(bx, 0, ret_ir);
+                let asm = AsmData {
+                    template: format!("{op_name} {{0:v}}.16b, {{1:v}}.16b"),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: ret_ir,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v0,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                };
+                if let Some(res) = bx.emit_inline_asm(ret_ir, asm) {
+                    return Some(bx.ssa(res, ret_ir));
+                }
+            }
+            ("sha1h", 1) if ret_ir == TypeId::I32 => {
+                let v0 = bx.ensure_scalar(args[0].immediate(), TypeId::I32);
+                let asm = AsmData {
+                    template: "sha1h {0:s}, {1:s}".to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I32,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v0,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                };
+                if let Some(res) = bx.emit_inline_asm(TypeId::I32, asm) {
+                    return Some(bx.ssa(res, TypeId::I32));
+                }
+            }
+            ("aese" | "aesd" | "sha1su1" | "sha256su0" | "sha512su0", 2) if ret_ir.is_vec() => {
+                let arr = match op_name {
+                    "aese" | "aesd" => "16b",
+                    "sha512su0" => "2d",
+                    _ => "4s",
+                };
+                let v0 = read_v(bx, 0, ret_ir);
+                let v1 = read_v(bx, 1, ret_ir);
+                let asm = AsmData {
+                    template: format!("{op_name} {{0:v}}.{arr}, {{1:v}}.{arr}"),
+                    operands: vec![
+                        AsmOperandKind::InOut {
+                            constraint: "vreg".to_owned(),
+                            in_value: v0,
+                            out_ty: ret_ir,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v1,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                };
+                if let Some(res) = bx.emit_inline_asm(ret_ir, asm) {
+                    return Some(bx.ssa(res, ret_ir));
+                }
+            }
+            ("sha1c" | "sha1p" | "sha1m", 3) if ret_ir.is_vec() => {
+                let v0 = read_v(bx, 0, ret_ir);
+                let v1 = bx.ensure_scalar(args[1].immediate(), TypeId::I32);
+                let v2 = read_v(bx, 2, ret_ir);
+                let asm = AsmData {
+                    template: format!("{op_name} {{0:q}}, {{1:s}}, {{2:v}}.4s"),
+                    operands: vec![
+                        AsmOperandKind::InOut {
+                            constraint: "vreg".to_owned(),
+                            in_value: v0,
+                            out_ty: ret_ir,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v1,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v2,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                };
+                if let Some(res) = bx.emit_inline_asm(ret_ir, asm) {
+                    return Some(bx.ssa(res, ret_ir));
+                }
+            }
+            (
+                "sha1su0" | "sha256h" | "sha256h2" | "sha256su1" | "sha512h" | "sha512h2"
+                | "sha512su1",
+                3,
+            ) if ret_ir.is_vec() => {
+                let template = match op_name {
+                    "sha1su0" | "sha256su1" => format!("{op_name} {{0:v}}.4s, {{1:v}}.4s, {{2:v}}.4s"),
+                    "sha256h" | "sha256h2" => format!("{op_name} {{0:q}}, {{1:q}}, {{2:v}}.4s"),
+                    "sha512h" | "sha512h2" => format!("{op_name} {{0:q}}, {{1:q}}, {{2:v}}.2d"),
+                    _ => format!("{op_name} {{0:v}}.2d, {{1:v}}.2d, {{2:v}}.2d"),
+                };
+                let v0 = read_v(bx, 0, ret_ir);
+                let v1 = read_v(bx, 1, ret_ir);
+                let v2 = read_v(bx, 2, ret_ir);
+                let asm = AsmData {
+                    template,
+                    operands: vec![
+                        AsmOperandKind::InOut {
+                            constraint: "vreg".to_owned(),
+                            in_value: v0,
+                            out_ty: ret_ir,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v1,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v2,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: opts,
+                };
+                if let Some(res) = bx.emit_inline_asm(ret_ir, asm) {
+                    return Some(bx.ssa(res, ret_ir));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if (llvm_name.contains(".sqrt.")
+        || llvm_name.contains("sqrtps")
+        || llvm_name.contains("sqrtpd"))
+        && args.len() == 1
+        && let WzType::Ir(vty) = ret_ty
+        && (vty.is_float() || vty.is_float_vec())
+    {
+        let a = bx.ensure_scalar(args[0].immediate(), vty);
+        let r = bx.emit_inst(Opcode::FSqrt, vty, &[a.raw()], 0, InstFlags::NONE);
+        return Some(bx.ssa(r, vty));
+    }
+
+    None
+}

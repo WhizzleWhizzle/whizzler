@@ -1,0 +1,71 @@
+00000 f9400020 ldr x0, [x1]
+00004 f9400420 ldr x0, [x1, #0x8]
+00008 f97fffe0 ldr x0, [sp, #0x7ff8]
+0000c b97ffc20 ldr w0, [x1, #0x3ffc]
+00010 797ffc20 ldrh w0, [x1, #0x1ffe]
+00014 397ffc20 ldrb w0, [x1, #0xfff]
+00018 39c00420 ldrsb w0, [x1, #0x1]
+0001c 39800420 ldrsb x0, [x1, #0x1]
+00020 79c00420 ldrsh w0, [x1, #0x2]
+00024 79800420 ldrsh x0, [x1, #0x2]
+00028 b9800420 ldrsw x0, [x1, #0x4]
+0002c f9000820 str x0, [x1, #0x10]
+00030 b90007ff str wzr, [sp, #0x4]
+00034 79000062 strh w2, [x3]
+00038 39001c62 strb w2, [x3, #0x7]
+0003c f8500020 ldur x0, [x1, #-0x100]
+00040 f84ff020 ldur x0, [x1, #0xff]
+00044 b85ff020 ldur w0, [x1, #-0x1]
+00048 f81f83e0 stur x0, [sp, #-0x8]
+0004c b8803020 ldursw x0, [x1, #0x3]
+00050 789fe020 ldursh x0, [x1, #-0x2]
+00054 38001020 sturb w0, [x1, #0x1]
+00058 f8410c20 ldr x0, [x1, #0x10]!
+0005c f8500420 ldr x0, [x1], #-0x100
+00060 f81f0ffe str x30, [sp, #-0x10]!
+00064 b80ff462 str w2, [x3], #0xff
+00068 38401462 ldrb w2, [x3], #0x1
+0006c f8626820 ldr x0, [x1, x2]
+00070 f8627820 ldr x0, [x1, x2, lsl #3]
+00074 b8625820 ldr w0, [x1, w2, uxtw #2]
+00078 b862c820 ldr w0, [x1, w2, sxtw]
+0007c 7862f820 ldrh w0, [x1, x2, sxtx #1]
+00080 38627820 ldrb w0, [x1, x2, lsl #0]
+00084 f8225be0 str x0, [sp, w2, uxtw #3]
+00088 b8a27820 ldrsw x0, [x1, x2, lsl #2]
+0008c 3d400420 ldr b0, [x1, #0x1]
+00090 7d400420 ldr h0, [x1, #0x2]
+00094 bd7ffc20 ldr s0, [x1, #0x3ffc]
+00098 fd7fffff ldr d31, [sp, #0x7ff8]
+0009c 3dfffc20 ldr q0, [x1, #0xfff0]
+000a0 3d8007e1 str q1, [sp, #0x10]
+000a4 fc1f8041 stur d1, [x2, #-0x8]
+000a8 3cc10441 ldr q1, [x2], #0x10
+000ac bc1fcc41 str s1, [x2, #-0x4]!
+000b0 fc637841 ldr d1, [x2, x3, lsl #3]
+000b4 3ce37841 ldr q1, [x2, x3, lsl #4]
+000b8 a8c17bfd ldp x29, x30, [sp], #0x10
+000bc a9bf7bfd stp x29, x30, [sp, #-0x10]!
+000c0 a91fd3f3 stp x19, x20, [sp, #0x1f8]
+000c4 a96053f3 ldp x19, x20, [sp, #-0x200]
+000c8 295f8440 ldp w0, w1, [x2, #0xfc]
+000cc 29200440 stp w0, w1, [x2, #-0x100]
+000d0 69410440 ldpsw x0, x1, [x2, #0x8]
+000d4 a9007c1f stp xzr, xzr, [x0]
+000d8 6d4127e8 ldp d8, d9, [sp, #0x10]
+000dc 6da027e8 stp d8, d9, [sp, #-0x200]!
+000e0 2cc10400 ldp s0, s1, [x0], #0x8
+000e4 ad1f8400 stp q0, q1, [x0, #0x3f0]
+000e8 ad600c02 ldp q2, q3, [x0, #-0x400]
+000ec 58000040 ldr x0, 0xf4
+000f0 187fffe1 ldr w1, 0x1000ec
+000f4 98000002 ldrsw x2, 0xf4
+000f8 5c000080 ldr d0, 0x108
+000fc 9c000101 ldr q1, 0x11c
+00100 1c000022 ldr s2, 0x104
+00104 10000000 adr x0, 0x104
+00108 707fffe0 adr x0, 0x100107
+0010c 70000001 adr x1, 0x10f
+00110 90000000 adrp x0, 0x0
+00114 b0000010 adrp x16, 0x1000
+00118 f07ffff0 adrp x16, 0xfffff000

@@ -1,0 +1,18 @@
+00000 d2800000 mov x0, #0x0
+00004 d29fffe0 mov x0, #0xffff
+00008 d2a00020 mov x0, #0x10000
+0000c d2ffffe1 mov x1, #-0x1000000000000
+00010 d2c24681 mov x1, #0x123400000000
+00014 52bfffe2 mov w2, #-0x10000
+00018 d2a00001 movz x1, #0x0, lsl #16
+0001c 92800000 mov x0, #-0x1
+00020 92824680 mov x0, #-0x1235
+00024 12800000 mov w0, #-0x1
+00028 129fffe0 movn w0, #0xffff
+0002c 92ffffe3 mov x3, #0xffffffffffff
+00030 f2800000 movk x0, #0x0
+00034 f2b7dde0 movk x0, #0xbeef, lsl #16
+00038 f2dbd5a0 movk x0, #0xdead, lsl #32
+0003c f2fffffe movk x30, #0xffff, lsl #48
+00040 72b00007 movk w7, #0x8000, lsl #16
+00044 d28000bf mov xzr, #0x5
