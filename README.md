@@ -6,12 +6,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-446da0.svg?style=flat-square" alt="Platforms" />
-  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-303743.svg?style=flat-square" alt="Release v1.0.0" /></a>
+  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/release-v1.0.2-303743.svg?style=flat-square" alt="Release v1.0.2" /></a>
 </p>
 
 <p align="center">
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0">Downloads (v1.0.0)</a>
+  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2">Downloads (v1.0.2)</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
   &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
   &nbsp;·&nbsp; <a href="docs/compiler-internals.md">Internals</a>
@@ -39,15 +39,15 @@ curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/i
 irm https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.ps1 | iex
 ```
 
-### Direct Binary Downloads (`v1.0.0`)
+### Direct Binary Downloads (`v1.0.2`)
 
 | Platform | Target | Archive |
 |---|---|---|
-| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.0-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-aarch64-apple-darwin.tar.gz) |
-| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.0-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-x86_64-unknown-linux-gnu.tar.gz) |
-| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.0-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/whizzler-v1.0.0-x86_64-pc-windows-msvc.tar.gz) |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.2-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-aarch64-apple-darwin.tar.gz) |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.2-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-x86_64-unknown-linux-gnu.tar.gz) |
+| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.2-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-x86_64-pc-windows-msvc.tar.gz) |
 
-Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.0/SHA256SUMS.txt) · [All v1.0.0 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.0).
+Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/SHA256SUMS.txt) · [All v1.0.2 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2).
 
 Run Whizzler in any existing Rust workspace — your `Cargo.toml` and `Cargo.lock` stay untouched:
 
