@@ -99,6 +99,7 @@ impl ModulePass for InlinePass {
 #[derive(Clone, Copy)]
 struct CalleeSummary {
     basic_ok: bool,
+    has_calls: bool,
     has_may_unwind_asm: bool,
     has_invalid_resume: bool,
     has_itanium_eh: bool,
@@ -112,6 +113,7 @@ struct CalleeSummary {
 fn summarize_callee(callee: &Function) -> CalleeSummary {
     let fail = CalleeSummary {
         basic_ok: false,
+        has_calls: false,
         has_may_unwind_asm: false,
         has_invalid_resume: false,
         has_itanium_eh: false,
@@ -143,6 +145,7 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
         }
     }
 
+    let mut has_calls = false;
     let mut has_may_unwind_asm = false;
     let mut has_itanium_eh = false;
     let mut has_resume = false;
@@ -165,6 +168,7 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
                     has_itanium_eh = true;
                 }
                 Opcode::Invoke | Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
+                    has_calls = true;
                     if callee
                         .aux_calls
                         .get(inst.aux as usize)
@@ -202,6 +206,7 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
 
     CalleeSummary {
         basic_ok: true,
+        has_calls,
         has_may_unwind_asm,
         has_invalid_resume: false,
         has_itanium_eh,
@@ -410,6 +415,24 @@ fn inline_into_caller(
                     } else if call_site_tier == Tier::Default {
                         threshold = threshold.max(800);
                     }
+                } else if cfg.level == OptLevel::Aggressive
+                    && matches!(call_site_tier, Tier::Hot | Tier::Default)
+                    && !summary.has_calls
+                    && caller_site_count <= 2
+                    && callee_inst_count <= 450
+                    && call_arg_operands(caller, &call_inst)
+                        .iter()
+                        .any(|&raw_arg| {
+                            let v = ValueId::new(raw_arg);
+                            crate::analysis::ptr_base_slot(caller, v).is_some()
+                                || const_int_of(caller, v).is_some()
+                        })
+                {
+                    // Single-/dual-caller leaf helper taking a local StackSlot (`sret` or
+                    // out-param) or constant arg (e.g. `zmij::to_decimal`): inlining drops
+                    // call + stack-slot roundtrip overhead and folds constant mode flags
+                    // without inflating call-heavy recursive functions.
+                    threshold = threshold.max(1400);
                 }
                 let cost_insts = if let Some(cached) = summary.cost_insts {
                     cached as u32
@@ -3423,5 +3446,132 @@ mod tests {
                 .expect("inlined TailCall must preserve exact runtime semantics");
             }
         }
+    }
+
+    #[test]
+    fn inline_aggressive_inlines_dual_caller_leaf_sret_but_not_non_leaf() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let helper_ext = mb.declare_extern(
+            "opaque_side_effect",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+
+        // Leaf helper (~160 cost insts -> base cost 640 > 320 default Aggressive budget, <= 1400).
+        let leaf_sret = mb.declare_function(
+            "leaf_to_decimal_like",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(leaf_sret);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let is_normal = fb.param(2);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..160 {
+                acc = fb.add(acc, c1);
+            }
+            let z = fb.cast(Opcode::ZExt, is_normal, TypeId::I64);
+            let res = fb.add(acc, z);
+            fb.store(out_ptr, res, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        // Identical-sized non-leaf helper (has 1 call -> must NOT get leaf bonus).
+        let non_leaf_sret = mb.declare_function(
+            "non_leaf_same_size",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(non_leaf_sret);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let is_normal = fb.param(2);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = fb.call(helper_ext, &[x], TypeId::I64, None, None).unwrap();
+            for _ in 0..159 {
+                acc = fb.add(acc, c1);
+            }
+            let z = fb.cast(Opcode::ZExt, is_normal, TypeId::I64);
+            let res = fb.add(acc, z);
+            fb.store(out_ptr, res, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        // Caller calls each helper twice (so caller_site_count == 2).
+        let caller = mb.declare_function(
+            "caller_dual_sret",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let s1 = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+            let t = fb.const_int(TypeId::I1, 1);
+            let f = fb.const_int(TypeId::I1, 0);
+            fb.call(leaf_sret, &[p0, x, t], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.call(leaf_sret, &[p0, a, f], TypeId::VOID, None, None);
+            let b = fb.load(p0, TypeId::I64, 8);
+            fb.call(non_leaf_sret, &[p1, x, t], TypeId::VOID, None, None);
+            let c = fb.load(p1, TypeId::I64, 8);
+            fb.call(non_leaf_sret, &[p1, c, f], TypeId::VOID, None, None);
+            let d = fb.load(p1, TypeId::I64, 8);
+            let sum = fb.add(b, d);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut after, &cfg, &mut cache, None).unwrap();
+        verify_module(&after).expect("post-inline module must verify");
+
+        let cf = after.defined_func(caller).unwrap();
+        let mut leaf_calls = 0usize;
+        let mut non_leaf_calls = 0usize;
+        for bi in 0..cf.blocks.len() {
+            for iid in cf.block_insts(BlockId::from_usize(bi)) {
+                let inst = cf.insts[iid.index()];
+                if inst.op == Opcode::Call
+                    && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                {
+                    if cid == leaf_sret {
+                        leaf_calls += 1;
+                    } else if cid == non_leaf_sret {
+                        non_leaf_calls += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            leaf_calls, 0,
+            "dual-caller leaf StackSlot/const helper must inline under -O3"
+        );
+        assert_eq!(
+            non_leaf_calls, 2,
+            "dual-caller non-leaf helper of same size must NOT receive leaf bonus"
+        );
     }
 }

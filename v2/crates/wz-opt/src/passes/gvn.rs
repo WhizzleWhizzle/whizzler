@@ -17,8 +17,9 @@ use crate::analysis::{
     ptr_is_heap_alloc,
 };
 use crate::passes::util::{
-    batch_unlink_insts_clean, const_int_of, insert_const_int_before, mask_bits,
-    remove_phi_incoming, sign_extend_bits,
+    batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
+    insert_const_int_at_block_top, insert_const_int_before, mask_bits, remove_phi_incoming,
+    replace_use_in_inst, sign_extend_bits,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -82,8 +83,13 @@ struct MemEntry {
     val: ValueId,
 }
 
+enum EdgeFact {
+    Bool(ValueId, bool),
+    EqConst(ValueId, TypeId, u128),
+}
+
 enum WalkEvent {
-    Enter(BlockId, Option<(ValueId, bool)>),
+    Enter(BlockId, Option<EdgeFact>),
     Leave,
 }
 
@@ -126,6 +132,13 @@ impl FunctionPass for GvnPass {
         let mut known_bools: FxHashMap<ValueId, bool> = FxHashMap::default();
         let mut bool_undo: Vec<(ValueId, Option<bool>)> = Vec::new();
         let mut bool_marks: Vec<usize> = Vec::new();
+        type KnownConstEntry = (BlockId, TypeId, u128);
+        let mut known_consts: FxHashMap<ValueId, KnownConstEntry> = FxHashMap::default();
+        let mut const_undo: Vec<(ValueId, Option<KnownConstEntry>)> = Vec::new();
+        let mut const_marks: Vec<usize> = Vec::new();
+        let mut eq_const_rewrites: Vec<(InstId, ValueId, BlockId, TypeId, u128)> = Vec::new();
+        let mut phi_const_rewrites: Vec<(InstId, BlockId, ValueId, BlockId, TypeId, u128)> =
+            Vec::new();
         let mut known_cmps: FxHashMap<ExprKey, bool> = FxHashMap::default();
         let mut cmp_undo: Vec<(ExprKey, Option<bool>)> = Vec::new();
         let mut cmp_marks: Vec<usize> = Vec::new();
@@ -170,6 +183,20 @@ impl FunctionPass for GvnPass {
                             }
                         }
                     }
+                    if let Some(mark) = const_marks.pop() {
+                        while const_undo.len() > mark {
+                            if let Some((v, prev)) = const_undo.pop() {
+                                match prev {
+                                    Some(entry) => {
+                                        known_consts.insert(v, entry);
+                                    }
+                                    None => {
+                                        known_consts.remove(&v);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(mark) = cmp_marks.pop() {
                         while cmp_undo.len() > mark {
                             if let Some((k, prev)) = cmp_undo.pop() {
@@ -189,19 +216,30 @@ impl FunctionPass for GvnPass {
                     scope_marks.push(undo_log.len());
                     div_marks.push(div_undo.len());
                     bool_marks.push(bool_undo.len());
+                    const_marks.push(const_undo.len());
                     cmp_marks.push(cmp_undo.len());
 
-                    if let Some((cond, truth)) = edge_pred {
-                        let prev = known_bools.insert(cond, truth);
-                        bool_undo.push((cond, prev));
-                        if let Some(key) = val_to_cmp_key.get(&cond).cloned() {
-                            let prev_k = known_cmps.insert(key.clone(), truth);
-                            cmp_undo.push((key.clone(), prev_k));
-                            if let Some(inv) = invert_icmp_key(&key) {
-                                let prev_inv = known_cmps.insert(inv.clone(), !truth);
-                                cmp_undo.push((inv, prev_inv));
+                    match edge_pred {
+                        Some(EdgeFact::Bool(cond, truth)) => {
+                            let prev = known_bools.insert(cond, truth);
+                            bool_undo.push((cond, prev));
+                            if let Some(key) = val_to_cmp_key.get(&cond).cloned() {
+                                let prev_k = known_cmps.insert(key.clone(), truth);
+                                cmp_undo.push((key.clone(), prev_k));
+                                if let Some(inv) = invert_icmp_key(&key) {
+                                    let prev_inv = known_cmps.insert(inv.clone(), !truth);
+                                    cmp_undo.push((inv, prev_inv));
+                                }
                             }
                         }
+                        Some(EdgeFact::EqConst(key, ty, case_val))
+                            if !known_consts.contains_key(&key)
+                                && !block_has_eh_pad(func, bb) =>
+                        {
+                            let prev = known_consts.insert(key, (bb, ty, case_val));
+                            const_undo.push((key, prev));
+                        }
+                        Some(EdgeFact::EqConst(..)) | None => {}
                     }
 
                     // Inherit memory forwarding state from immediate dominator only when
@@ -223,6 +261,7 @@ impl FunctionPass for GvnPass {
                     };
 
                     let mut outgoing_branch: Option<(ValueId, BlockId, BlockId)> = None;
+                    let mut outgoing_switch: Option<(ValueId, TypeId, BlockId, u16)> = None;
 
                     for inst_id in func.block_insts(bb) {
                         let inst = func.insts[inst_id.index()];
@@ -242,8 +281,28 @@ impl FunctionPass for GvnPass {
                             {
                                 replacements[inst.result.index()] = Some(unique);
                                 dead_insts.push(inst_id);
+                            } else if !known_consts.is_empty() {
+                                func.for_each_phi_incoming(&inst, |inc_pred, raw_v| {
+                                    let vr = resolve_val(&replacements, raw_v);
+                                    if let Some(&(dom_root, ty, c)) = known_consts.get(&vr)
+                                        && dom.dominates(dom_root, inc_pred)
+                                    {
+                                        phi_const_rewrites
+                                            .push((inst_id, inc_pred, vr, dom_root, ty, c));
+                                    }
+                                });
                             }
                             continue;
+                        }
+
+                        // Record dominated `Switch`-case equality constant rewrites for non-Phi uses.
+                        if !known_consts.is_empty() {
+                            for_each_inst_value_use(func, &inst, |u| {
+                                let ur = resolve_val(&replacements, u);
+                                if let Some(&(dom_root, ty, c)) = known_consts.get(&ur) {
+                                    eq_const_rewrites.push((inst_id, ur, dom_root, ty, c));
+                                }
+                            });
                         }
 
                         // 1b. Fold dominated Select or Branch using dominating branch predicates.
@@ -287,6 +346,20 @@ impl FunctionPass for GvnPass {
                                     branches_to_fold.push((bb, inst_id, taken, not_taken));
                                 } else if then_bb != else_bb {
                                     outgoing_branch = Some((c, then_bb, else_bb));
+                                }
+                            }
+                            continue;
+                        }
+                        if inst.op == Opcode::Switch {
+                            let ops = func.inst_raw_operands(&inst);
+                            if ops.len() >= 2 {
+                                let key = resolve_val(&replacements, ValueId::new(ops[0]));
+                                let default_bb = BlockId::new(ops[1]);
+                                if const_int_of(func, key).is_none()
+                                    && let Some(key_ty) = func.value_type(key)
+                                    && key_ty.int_bits().is_some()
+                                {
+                                    outgoing_switch = Some((key, key_ty, default_bb, inst.aux));
                                 }
                             }
                             continue;
@@ -752,7 +825,14 @@ impl FunctionPass for GvnPass {
                                 .iter()
                                 .all(|&p| p == bb || dom.dominates(child, p))
                         {
-                            Some((c, child == then_bb))
+                            Some(EdgeFact::Bool(c, child == then_bb))
+                        } else if let Some((key, key_ty, default_bb, sw_aux)) = outgoing_switch
+                            && child != default_bb
+                            && cfg_info.preds(child) == [bb]
+                            && let Some(case_val) =
+                                unique_switch_case_val(func, key_ty, sw_aux, child)
+                        {
+                            Some(EdgeFact::EqConst(key, key_ty, case_val))
                         } else {
                             None
                         };
@@ -766,6 +846,8 @@ impl FunctionPass for GvnPass {
             && branches_to_fold.is_empty()
             && rems_to_rewrite.is_empty()
             && !hoisted_div
+            && eq_const_rewrites.is_empty()
+            && phi_const_rewrites.is_empty()
         {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -839,6 +921,55 @@ impl FunctionPass for GvnPass {
         if !dead_insts.is_empty() {
             apply_replacements(func, &replacements);
             batch_unlink_insts_clean(func, &dead_insts);
+        }
+
+        // Apply dominator-scoped `Switch`-case constant replacements.
+        if !eq_const_rewrites.is_empty() || !phi_const_rewrites.is_empty() {
+            let mut const_cache: FxHashMap<(BlockId, TypeId, u128), ValueId> = FxHashMap::default();
+            for (use_iid, raw_old_val, dom_root, ty, c) in eq_const_rewrites {
+                if func.inst_links[use_iid.index()].block.is_invalid() {
+                    continue;
+                }
+                let old_val = resolve_val(&replacements, raw_old_val);
+                let c_val = *const_cache
+                    .entry((dom_root, ty, c))
+                    .or_insert_with(|| insert_const_int_at_block_top(func, dom_root, ty, c));
+                replace_use_in_inst(func, use_iid, old_val, c_val);
+            }
+            for (phi_iid, inc_pred, raw_old_val, dom_root, ty, c) in phi_const_rewrites {
+                if func.inst_links[phi_iid.index()].block.is_invalid() {
+                    continue;
+                }
+                let old_val = resolve_val(&replacements, raw_old_val);
+                let inst = func.insts[phi_iid.index()];
+                let (start, len) = operand_pool_range(func, &inst);
+                let mut i = 0;
+                let mut has_match = false;
+                while i + 1 < len {
+                    if BlockId::new(func.operand_pool[start + i]) == inc_pred
+                        && ValueId::new(func.operand_pool[start + i + 1]) == old_val
+                    {
+                        has_match = true;
+                        break;
+                    }
+                    i += 2;
+                }
+                if !has_match {
+                    continue;
+                }
+                let c_val = *const_cache
+                    .entry((dom_root, ty, c))
+                    .or_insert_with(|| insert_const_int_at_block_top(func, dom_root, ty, c));
+                let mut j = 0;
+                while j + 1 < len {
+                    if BlockId::new(func.operand_pool[start + j]) == inc_pred
+                        && ValueId::new(func.operand_pool[start + j + 1]) == old_val
+                    {
+                        func.operand_pool[start + j + 1] = c_val.raw();
+                    }
+                    j += 2;
+                }
+            }
         }
 
         if !branches_to_fold.is_empty() {
@@ -992,6 +1123,33 @@ fn hoist_same_block_div_before_rem(func: &mut Function) -> bool {
         }
     }
     moved_any
+}
+
+fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
+    func.block_insts(bb)
+        .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+}
+
+fn unique_switch_case_val(
+    func: &Function,
+    key_ty: TypeId,
+    sw_aux: u16,
+    target: BlockId,
+) -> Option<u128> {
+    let bits = key_ty.int_bits()?;
+    let sw = func.aux_switches.get(sw_aux as usize)?;
+    let mut found: Option<u128> = None;
+    for &(raw_val, tgt) in &sw.cases {
+        if tgt == target {
+            let masked = mask_bits(raw_val, bits);
+            match found {
+                None => found = Some(masked),
+                Some(prev) if prev == masked => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 fn lookup_known_bool(
@@ -2179,5 +2337,120 @@ mod tests {
                 "escaped NO_ALIAS param must reload 99 after indirect mutation, never forward stale 7"
             );
         }
+    }
+
+    #[test]
+    fn gvn_propagates_unique_switch_case_constant_to_dominated_uses() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ro_area = mb.add_data(
+            "RO_AREA",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"areaName".to_vec(),
+        );
+        let memcmp_fn = mb.declare_extern(
+            "memcmp",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "switch_case_eq_prop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (case_8, case_8_dom, shared, def_bb);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let len = fb.param(1);
+            let entry = fb.create_block();
+            case_8 = fb.create_block();
+            case_8_dom = fb.create_block();
+            shared = fb.create_block();
+            def_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.switch(
+                len,
+                def_bb,
+                vec![(8, case_8), (4, shared), (12, shared)],
+            );
+
+            fb.switch_to_block(case_8);
+            let lit = fb.addr_of_data(ro_area);
+            let cmp = fb
+                .call(memcmp_fn, &[p, lit, len], TypeId::I32, None, None)
+                .unwrap();
+            let zero = fb.const_zero(TypeId::I32);
+            let is_eq = fb.icmp(ICmpPred::Eq, cmp, zero);
+            fb.branch(is_eq, case_8_dom, def_bb);
+
+            fb.switch_to_block(case_8_dom);
+            let one = fb.const_int(TypeId::I64, 1);
+            let plus1 = fb.add(len, one);
+            fb.ret(&[plus1]);
+
+            fb.switch_to_block(shared);
+            let two = fb.const_int(TypeId::I64, 2);
+            let plus2 = fb.add(len, two);
+            fb.ret(&[plus2]);
+
+            fb.switch_to_block(def_bb);
+            fb.ret(&[len]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut module, None).unwrap();
+        wz_ir::verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        let call_iid = f
+            .block_insts(case_8)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Call)
+            .expect("memcmp call must remain in case_8");
+        let len_arg = ValueId::new(f.inst_raw_operands(&f.insts[call_iid.index()])[2]);
+        assert_eq!(
+            const_int_of(f, len_arg),
+            Some((8, 64)),
+            "unique switch case_8 must replace memcmp length arg with constant 8"
+        );
+
+        let add_dom = f
+            .block_insts(case_8_dom)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Add)
+            .expect("add in dominated block must exist");
+        let lhs_dom = ValueId::new(f.inst_raw_operands(&f.insts[add_dom.index()])[0]);
+        assert_eq!(
+            const_int_of(f, lhs_dom),
+            Some((8, 64)),
+            "dominated block must also see len == 8"
+        );
+
+        let add_shared = f
+            .block_insts(shared)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Add)
+            .expect("add in shared block must exist");
+        let lhs_shared = ValueId::new(f.inst_raw_operands(&f.insts[add_shared.index()])[0]);
+        assert_eq!(
+            const_int_of(f, lhs_shared),
+            None,
+            "shared switch target (4 and 12) must NOT replace len with a constant"
+        );
+
+        let def_ret = f.insts[f.blocks[def_bb.index()].last_inst.index()];
+        let def_val = ValueId::new(f.inst_raw_operands(&def_ret)[0]);
+        assert_eq!(
+            const_int_of(f, def_val),
+            None,
+            "default_bb (also reachable from case_8) must NOT replace len with a constant"
+        );
     }
 }

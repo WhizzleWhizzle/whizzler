@@ -73,6 +73,17 @@ pub(crate) struct CcmpMatch {
     pub b2: ValueId,
 }
 
+/// Matched `(hi + zext(icmp(ult, a + b, a)))` add-with-carry pattern -> `adds` + `cinc hs`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AddCarryCincMatch {
+    pub hi: ValueId,
+    pub sum: ValueId,
+    pub sum_bits: u8,
+    pub cmp_other: ValueId,
+    pub fused_icmp: ValueId,
+    pub fused_zext: ValueId,
+}
+
 /// Matched `Or`-chain of `3..=16` single-use same-block `ICmp::Eq(x, ConstInt(k))`
 /// on the same scalar value `x` (`bits <= 64`, `max_k - min_k <= 63`).
 #[derive(Clone, Debug)]
@@ -223,6 +234,18 @@ impl Lower<'_> {
                 let cond2 = self.emit_ccmp_flags(cc)?;
                 let d = self.cset(cond2);
                 self.set1(res, d);
+                return Ok(());
+            }
+            if op == Opcode::Add
+                && let Some(ac) = self.match_add_carry_cinc(bb, inst)
+            {
+                let d = self.emit_add_carry_cinc(ac, bits)?;
+                let r = if self.is_low_bits_only(res) {
+                    d
+                } else {
+                    self.zext_subword(d, bits)
+                };
+                self.set1(res, r);
                 return Ok(());
             }
             if let Some(bf) = self.match_bitfield_op(bb, inst) {
@@ -705,7 +728,12 @@ impl Lower<'_> {
                 src,
             )
         } else {
-            let rb = self.reg(b)?;
+            let b_amt = if bits == 32 || bits == 64 {
+                self.strip_shift_mask(b, bits)
+            } else {
+                b
+            };
+            let rb = self.reg(b_amt)?;
             let sh = match op {
                 Opcode::Shl => Shift::Lsl,
                 Opcode::LShr => Shift::Lsr,
@@ -714,6 +742,52 @@ impl Lower<'_> {
             self.rrr(|d, x, y| A64Inst::shift_reg(sh, size, d, x, y), src, rb)
         };
         Ok(if fix { self.zext_from(d, bits) } else { d })
+    }
+
+    /// Strips redundant shift-count masks (`& 63` / `& 0xff` for 64-bit, `& 31` / `& 63` for
+    /// 32-bit) and widening/preserving casts since ARM64 `lslv`/`lsrv`/`asrv` natively mask
+    /// the shift amount by `bits - 1`. Never strips masks narrower than `bits - 1`.
+    fn strip_shift_mask(&self, mut v: ValueId, bits: u8) -> ValueId {
+        let need_mask = u64::from(bits - 1);
+        let need_bits = if bits == 64 { 6u8 } else { 5u8 };
+        for _ in 0..4 {
+            let Some(def) = self.def_inst(v) else {
+                break;
+            };
+            let ops = self.f.inst_raw_operands(def);
+            let next = match def.op {
+                Opcode::And if ops.len() == 2 => {
+                    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    if let Some(c) = self.ir_const_int(b)
+                        && (c as u64) & need_mask == need_mask
+                    {
+                        Some(a)
+                    } else if let Some(c) = self.ir_const_int(a)
+                        && (c as u64) & need_mask == need_mask
+                    {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                }
+                Opcode::ZExt if ops.len() == 1 => {
+                    let inner = ValueId::new(ops[0]);
+                    int_bits(self.ty(inner)).is_some().then_some(inner)
+                }
+                Opcode::Trunc if ops.len() == 1 => {
+                    let inner = ValueId::new(ops[0]);
+                    (int_bits(self.ty(v)).is_some_and(|tb| tb >= need_bits)
+                        && int_bits(self.ty(inner)).is_some())
+                    .then_some(inner)
+                }
+                _ => None,
+            };
+            match next {
+                Some(cand) if !self.is_fused(cand) => v = cand,
+                _ => break,
+            }
+        }
+        v
     }
 
     fn rotate(&mut self, left: bool, bits: u8, ra: VReg, b: ValueId) -> Result<VReg, CodegenError> {
@@ -892,6 +966,150 @@ impl Lower<'_> {
     }
 
     // ---------------------------------------------------------------- compares
+
+    /// Matches `Add(hi, ZExt(ICmp(Ult, sum, a)))` (or commuted `Add`, `Ugt`, `b`) where
+    /// `sum = Add(a, b)` in the same block (`32`/`64`-bit), folding carry-out into
+    /// `adds` + `cinc hi_out, hi, hs` (or `cmp sum, a; cinc hi_out, hi, lo` when separated).
+    pub(crate) fn match_add_carry_cinc(&self, bb: BlockId, inst: &Inst) -> Option<AddCarryCincMatch> {
+        if inst.op != Opcode::Add || !inst.result.is_valid() {
+            return None;
+        }
+        let hi_bits = int_bits(self.ty(inst.result))?;
+        if !(8..=64).contains(&hi_bits) {
+            return None;
+        }
+        let ops = self.f.inst_raw_operands(inst);
+        if ops.len() != 2 {
+            return None;
+        }
+        let (x, y) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        let try_arm = |hi: ValueId, carry: ValueId| -> Option<AddCarryCincMatch> {
+            if self.is_fused(hi) || !self.is_single_use_in_block(carry, bb) {
+                return None;
+            }
+            let cdef = self.def_inst(carry)?;
+            if cdef.op != Opcode::ZExt {
+                return None;
+            }
+            let zops = self.f.inst_raw_operands(cdef);
+            let icmp_v = ValueId::new(*zops.first()?);
+            if !self.is_single_use_in_block(icmp_v, bb) {
+                return None;
+            }
+            let fused_zext = carry;
+            let idef = self.def_inst(icmp_v)?;
+            if idef.op != Opcode::ICmp {
+                return None;
+            }
+            let pred = ICmpPred::from_u16(idef.aux)?;
+            let iops = self.f.inst_raw_operands(idef);
+            if iops.len() != 2 {
+                return None;
+            }
+            let (ia, ib) = (ValueId::new(iops[0]), ValueId::new(iops[1]));
+            let (sum, cmp_other) = match pred {
+                ICmpPred::Ult => (ia, ib),
+                ICmpPred::Ugt => (ib, ia),
+                _ => return None,
+            };
+            if self.is_fused(sum) || self.is_fused(cmp_other) || !self.in_block(sum, bb) {
+                return None;
+            }
+            let sum_bits = int_bits(self.ty(sum))?;
+            if !matches!(sum_bits, 32 | 64) {
+                return None;
+            }
+            let sdef = self.def_inst(sum)?;
+            if sdef.op != Opcode::Add {
+                return None;
+            }
+            let sops = self.f.inst_raw_operands(sdef);
+            if sops.len() != 2 {
+                return None;
+            }
+            let (sa, sb) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
+            if cmp_other != sa && cmp_other != sb {
+                return None;
+            }
+            Some(AddCarryCincMatch {
+                hi,
+                sum,
+                sum_bits,
+                cmp_other,
+                fused_icmp: icmp_v,
+                fused_zext,
+            })
+        };
+        try_arm(x, y).or_else(|| try_arm(y, x))
+    }
+
+    /// If `sum`'s `Add` instruction was just emitted as the last `VInst`, upgrades it in
+    /// place to `Adds` so `C` holds the exact unsigned carry-out (`Cond::Hs`).
+    fn try_upgrade_last_add_to_adds(&mut self, sum: ValueId, sum_bits: u8) -> bool {
+        let Some(&super::ValState::Reg1(rsum)) = self.vals.get(sum.index()) else {
+            return false;
+        };
+        let def_id = self.f.values[sum.index()].def;
+        let expected_sz = sz(sum_bits);
+        let Some(last) = self.vc.insts.last_mut() else {
+            return false;
+        };
+        if last.ir_inst != Some(def_id) || last.ops_len == 0 {
+            return false;
+        }
+        if self.vc.ops.get(last.ops_start as usize) != Some(&Operand::Def(rsum, Constraint::AnyReg))
+        {
+            return false;
+        }
+        match &mut last.kind {
+            MKind::Real(A64Inst::AddSubImm {
+                op: op @ AddSubOp::Add,
+                size,
+                rd,
+                ..
+            }) if *size == expected_sz && !rd.is_sp() && !rd.is_zr() => {
+                *op = AddSubOp::Adds;
+                true
+            }
+            MKind::Real(A64Inst::AddSubShifted {
+                op: op @ AddSubOp::Add,
+                size,
+                rd,
+                ..
+            }) if *size == expected_sz && !rd.is_sp() && !rd.is_zr() => {
+                *op = AddSubOp::Adds;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_add_carry_cinc(&mut self, ac: AddCarryCincMatch, hi_bits: u8) -> Result<VReg, CodegenError> {
+        let hi_size = sz(hi_bits);
+        let hi_is_zero = self.const_int(ac.hi) == Some(0);
+        let hi_ready = hi_is_zero
+            || matches!(self.vals.get(ac.hi.index()), Some(super::ValState::Reg1(_)));
+        if hi_ready && self.try_upgrade_last_add_to_adds(ac.sum, ac.sum_bits) {
+            let d = self.new_g();
+            if hi_is_zero {
+                self.real(|o| A64Inst::cset(hi_size, o.dg(d), Cond::Hs));
+            } else {
+                let rhi = self.reg(ac.hi)?;
+                self.real(|o| A64Inst::cinc(hi_size, o.dg(d), o.ug(rhi), Cond::Hs));
+            }
+            return Ok(d);
+        }
+        let rhi_opt = if hi_is_zero { None } else { Some(self.reg(ac.hi)?) };
+        let rsum = self.reg(ac.sum)?;
+        let rother = self.reg(ac.cmp_other)?;
+        self.real(|o| A64Inst::cmp(sz(ac.sum_bits), o.ug(rsum), o.ug(rother)));
+        let d = self.new_g();
+        match rhi_opt {
+            None => self.real(|o| A64Inst::cset(hi_size, o.dg(d), Cond::Lo)),
+            Some(rhi) => self.real(|o| A64Inst::cinc(hi_size, o.dg(d), o.ug(rhi), Cond::Lo)),
+        }
+        Ok(d)
+    }
 
     /// Matches single-use same-block `And(x, y)` compared `Eq|Ne` against `0` (`bits <= 64`)
     /// for `tst` (`ands zr, ...`).
@@ -1868,31 +2086,84 @@ impl Lower<'_> {
                 vec![lo, hi]
             }
             _ => {
-                let ra = self.regs(a)?;
-                let rb = self.regs(b)?;
-                let (a0, a1, b0, b1) = (ra[0], ra[1], rb[0], rb[1]);
                 match op {
                     Opcode::Add | Opcode::Sub => {
-                        let (o1, o2) = if op == Opcode::Add {
+                        let is_add = op == Opcode::Add;
+                        let (a, b) = if is_add
+                            && self.i128_hi_is_zero(a)
+                            && !self.i128_hi_is_zero(b)
+                        {
+                            (b, a)
+                        } else {
+                            (a, b)
+                        };
+                        let a_hi_zero = self.i128_hi_is_zero(a);
+                        let b_hi_zero = self.i128_hi_is_zero(b);
+                        let b0_imm = self.const_int(b).and_then(|c| addsub_imm(c as u64));
+                        let (a0, a1_opt) = if a_hi_zero {
+                            (self.reg(a)?, None)
+                        } else {
+                            let ra = self.regs(a)?;
+                            (ra[0], Some(ra[1]))
+                        };
+                        // Resolve all `b` registers BEFORE emitting flag-setting `adds`/`subs`.
+                        let (b0_opt, b1_opt) = match (b0_imm.is_some(), b_hi_zero) {
+                            (true, true) => (None, None),
+                            (false, true) => (Some(self.reg(b)?), None),
+                            (true, false) => (None, Some(self.regs(b)?[1])),
+                            (false, false) => {
+                                let rb = self.regs(b)?;
+                                (Some(rb[0]), Some(rb[1]))
+                            }
+                        };
+                        let (o1, o2) = if is_add {
                             (AddSubOp::Adds, CarryOp::Adc)
                         } else {
                             (AddSubOp::Subs, CarryOp::Sbc)
                         };
-                        let lo = self.rrr(|d, x, y| A64Inst::add_reg(o1, Size::X, d, x, y), a0, b0);
-                        let hi = self.rrr(
-                            |d, x, y| A64Inst::AddSubCarry {
-                                op: o2,
+                        let lo = if let Some((imm12, lsl12)) = b0_imm {
+                            let d = self.new_g();
+                            self.real(|o| A64Inst::AddSubImm {
+                                op: o1,
                                 size: Size::X,
-                                rd: d,
-                                rn: x,
-                                rm: y,
-                            },
-                            a1,
-                            b1,
-                        );
+                                rd: o.dg(d),
+                                rn: o.ug(a0),
+                                imm12,
+                                lsl12,
+                            });
+                            d
+                        } else {
+                            let b0 = b0_opt.expect("non-imm b0");
+                            self.rrr(|d, x, y| A64Inst::add_reg(o1, Size::X, d, x, y), a0, b0)
+                        };
+                        let hi = {
+                            let d = self.new_g();
+                            self.real(|o| {
+                                let rd = o.dg(d);
+                                let rn = match a1_opt {
+                                    Some(r) => o.ug(r),
+                                    None => Gpr::ZR,
+                                };
+                                let rm = match b1_opt {
+                                    Some(r) => o.ug(r),
+                                    None => Gpr::ZR,
+                                };
+                                A64Inst::AddSubCarry {
+                                    op: o2,
+                                    size: Size::X,
+                                    rd,
+                                    rn,
+                                    rm,
+                                }
+                            });
+                            d
+                        };
                         vec![lo, hi]
                     }
                     Opcode::Mul => {
+                        let ra = self.regs(a)?;
+                        let rb = self.regs(b)?;
+                        let (a0, a1, b0, b1) = (ra[0], ra[1], rb[0], rb[1]);
                         let a_hi_zero = self.i128_hi_is_zero(a);
                         let b_hi_zero = self.i128_hi_is_zero(b);
                         let lo = self.rrr(|d, x, y| A64Inst::mul(Size::X, d, x, y), a0, b0);
@@ -1906,6 +2177,9 @@ impl Lower<'_> {
                         vec![lo, hi]
                     }
                     Opcode::And | Opcode::Or | Opcode::Xor => {
+                        let ra = self.regs(a)?;
+                        let rb = self.regs(b)?;
+                        let (a0, a1, b0, b1) = (ra[0], ra[1], rb[0], rb[1]);
                         let lop = match op {
                             Opcode::And => LogicOp::And,
                             Opcode::Or => LogicOp::Orr,
@@ -2157,20 +2431,27 @@ impl Lower<'_> {
         let out = match op {
             Opcode::AddOverflow | Opcode::SubOverflow => {
                 let add = op == Opcode::AddOverflow;
+                let a_hi_zero = self.i128_hi_is_zero(a);
+                let b_hi_zero = self.i128_hi_is_zero(b);
                 let o1 = if add { AddSubOp::Adds } else { AddSubOp::Subs };
                 let o2 = if add { CarryOp::Adcs } else { CarryOp::Sbcs };
                 let lo = self.rrr(|d, p, q| A64Inst::add_reg(o1, x, d, p, q), a0, b0);
-                let hi = self.rrr(
-                    |d, p, q| A64Inst::AddSubCarry {
-                        op: o2,
-                        size: x,
-                        rd: d,
-                        rn: p,
-                        rm: q,
-                    },
-                    a1,
-                    b1,
-                );
+                let hi = {
+                    let d = self.new_g();
+                    self.real(|o| {
+                        let rd = o.dg(d);
+                        let rn = if a_hi_zero { Gpr::ZR } else { o.ug(a1) };
+                        let rm = if b_hi_zero { Gpr::ZR } else { o.ug(b1) };
+                        A64Inst::AddSubCarry {
+                            op: o2,
+                            size: x,
+                            rd,
+                            rn,
+                            rm,
+                        }
+                    });
+                    d
+                };
                 let cond = match (add, signed) {
                     (_, true) => Cond::Vs,
                     (true, false) => Cond::Hs,

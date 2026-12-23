@@ -2,8 +2,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, EhAux, FuncId, Function, ICmpPred, Inst, InstFlags,
-    InstId, InstLink, Module, Opcode, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncId, Function, ICmpPred,
+    Inst, InstFlags, InstId, InstLink, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
@@ -101,7 +101,8 @@ impl FunctionPass for LicmPass {
                                 !inst.flags.contains(InstFlags::VOLATILE)
                                     && (guaranteed
                                         || load_provably_safe_at_preheader(
-                                            func, &cfg_info, &dom, ph, inst_id, ptr_bytes,
+                                            func, module, &cfg_info, &dom, ph, inst_id, ptr_bytes,
+                                            effects,
                                         ))
                                     && load_is_loop_memory_invariant(
                                         func,
@@ -707,6 +708,7 @@ fn try_promote_loop_fields(
             load_align,
             store_align,
             barriers,
+            read_only_fallback,
         } = info;
 
         // Collect distinct exiting edges `(exiting_bb, exit_bb)`.
@@ -727,9 +729,10 @@ fn try_promote_loop_fields(
 
         // Compute `DirtyState` fixed point across the loop DAG to decide whether any exit
         // edge or flush barrier needs a runtime `dirty: i1` guard (skipping writes when no
-        // store ran).
+        // store ran). Read-side-only promotion keeps every Store in place, so no dirty
+        // tracking or exit writeback is needed.
         let mut need_dirty = false;
-        if !is_writable_slot {
+        if !read_only_fallback && !is_writable_slot {
             let mut dirty_in: FxHashMap<BlockId, DirtyState> = FxHashMap::default();
             let mut dirty_out: FxHashMap<BlockId, DirtyState> = FxHashMap::default();
             dirty_in.insert(lp.header, DirtyState::False);
@@ -949,9 +952,11 @@ fn try_promote_loop_fields(
                             resolved = next;
                         }
                         cur_val = resolved;
-                        cur_dirty = DirtyState::True;
-                        cur_dirty_val = c_true;
-                        to_unlink.push(iid);
+                        if !read_only_fallback {
+                            cur_dirty = DirtyState::True;
+                            cur_dirty_val = c_true;
+                            to_unlink.push(iid);
+                        }
                         any_store = true;
                     }
                     Opcode::Call | Opcode::Invoke if barriers.contains(&iid) => {
@@ -1031,53 +1036,89 @@ fn try_promote_loop_fields(
             unlink_inst_clean(func, iid);
         }
 
-        // 6a. Emit exit writeback stores on every exit edge.
+        // 6a. Emit exit writeback stores on every exit edge (skipped for read-side-only
+        //     promotion, where original Stores stayed in place inside the loop).
         let mut split_any = false;
-        for (exiting_bb, exit_bb) in exit_edges {
-            // If `exiting_bb` ends in a barrier `Invoke`, we already flushed right before
-            // the `Invoke`, so memory is exact on both `normal_bb` and `unwind_bb` (and
-            // we must never attempt to split an EH unwind edge).
-            let last = func.blocks[exiting_bb.index()].last_inst;
-            if last.is_valid() && barriers.contains(&last) {
-                continue;
-            }
-            let val_out = block_out_val[&exiting_bb];
-            let dirty_out = block_out_dirty
-                .get(&exiting_bb)
-                .copied()
-                .unwrap_or(DirtyState::False);
-            if !is_writable_slot && dirty_out == DirtyState::False {
-                continue;
-            }
-            if is_writable_slot || dirty_out == DirtyState::True {
-                let wb_align = if is_writable_slot {
-                    load_align.min(store_align)
+        let mut split_in_loop = false;
+        if !read_only_fallback {
+            for (exiting_bb, exit_bb) in exit_edges {
+                // If `exiting_bb` ends in a barrier `Invoke`, we already flushed right before
+                // the `Invoke`, so memory is exact on both `normal_bb` and `unwind_bb` (and
+                // we must never attempt to split an EH unwind edge).
+                let last = func.blocks[exiting_bb.index()].last_inst;
+                if last.is_valid() && barriers.contains(&last) {
+                    continue;
+                }
+                let val_out = block_out_val[&exiting_bb];
+                let dirty_out = block_out_dirty
+                    .get(&exiting_bb)
+                    .copied()
+                    .unwrap_or(DirtyState::False);
+                if !is_writable_slot && dirty_out == DirtyState::False {
+                    continue;
+                }
+                if is_writable_slot || dirty_out == DirtyState::True {
+                    let wb_align = if is_writable_slot {
+                        load_align.min(store_align)
+                    } else {
+                        store_align
+                    };
+                    if cur_cfg.preds(exit_bb).len() == 1 {
+                        insert_store_after_phis(func, exit_bb, ptr, val_out, wb_align);
+                    } else {
+                        let pad_bb = func.create_block();
+                        func.blocks[pad_bb.index()].cold = func.blocks[exit_bb.index()].cold;
+                        emit_store_at_end(func, pad_bb, ptr, val_out, wb_align);
+                        emit_jump_at_end(func, pad_bb, exit_bb);
+                        replace_terminator_target(func, exiting_bb, exit_bb, pad_bb);
+                        rename_phi_pred(func, exit_bb, exiting_bb, pad_bb);
+                        *cfg_changed = true;
+                        split_any = true;
+                    }
                 } else {
-                    store_align
-                };
-                if cur_cfg.preds(exit_bb).len() == 1 {
-                    insert_store_after_phis(func, exit_bb, ptr, val_out, wb_align);
-                } else {
-                    let pad_bb = func.create_block();
-                    func.blocks[pad_bb.index()].cold = func.blocks[exit_bb.index()].cold;
-                    emit_store_at_end(func, pad_bb, ptr, val_out, wb_align);
-                    emit_jump_at_end(func, pad_bb, exit_bb);
-                    replace_terminator_target(func, exiting_bb, exit_bb, pad_bb);
-                    rename_phi_pred(func, exit_bb, exiting_bb, pad_bb);
+                    // Conditional writeback: `if dirty_val { *ptr = val_out; }`.
+                    let dv = block_out_dirty_val[&exiting_bb];
+                    let check_bb = func.create_block();
+                    let store_bb = func.create_block();
+                    func.blocks[check_bb.index()].cold = func.blocks[exit_bb.index()].cold;
+                    func.blocks[store_bb.index()].cold = func.blocks[exit_bb.index()].cold;
+                    let (b_start, b_len) =
+                        func.push_operands(&[dv.raw(), store_bb.raw(), exit_bb.raw()]);
+                    func.append_inst(
+                        check_bb,
+                        Inst {
+                            op: Opcode::Branch,
+                            flags: InstFlags::NONE,
+                            result: ValueId::INVALID,
+                            ops_start: b_start,
+                            ops_len: b_len,
+                            aux: 0,
+                        },
+                    );
+                    emit_store_at_end(func, store_bb, ptr, val_out, store_align);
+                    emit_jump_at_end(func, store_bb, exit_bb);
+                    replace_terminator_target(func, exiting_bb, exit_bb, check_bb);
+                    rewrite_phi_pred_pair(func, exit_bb, exiting_bb, check_bb, store_bb);
                     *cfg_changed = true;
                     split_any = true;
                 }
-            } else {
-                // Conditional writeback: `if dirty_val { *ptr = val_out; }`.
-                let dv = block_out_dirty_val[&exiting_bb];
-                let check_bb = func.create_block();
+            }
+
+            // 6b. Materialize any conditional flushes before barrier Calls/Invokes by
+            //     splitting the barrier block right before the Call/Invoke.
+            split_in_loop = !cond_flushes.is_empty();
+            for (call_iid, flush_val, dirty_v) in cond_flushes.into_iter().rev() {
+                let orig_bb = func.inst_links[call_iid.index()].block;
+                let cont_bb = split_block_before(func, orig_bb, call_iid);
                 let store_bb = func.create_block();
-                func.blocks[check_bb.index()].cold = func.blocks[exit_bb.index()].cold;
-                func.blocks[store_bb.index()].cold = func.blocks[exit_bb.index()].cold;
+                func.blocks[store_bb.index()].cold = func.blocks[orig_bb.index()].cold;
+                func.blocks[store_bb.index()].region = func.blocks[orig_bb.index()].region;
+                emit_store_at_end(func, store_bb, ptr, flush_val, store_align);
+                emit_jump_at_end(func, store_bb, cont_bb);
                 let (b_start, b_len) =
-                    func.push_operands(&[dv.raw(), store_bb.raw(), exit_bb.raw()]);
+                    func.push_operands(&[dirty_v.raw(), store_bb.raw(), cont_bb.raw()]);
                 func.append_inst(
-                    check_bb,
+                    orig_bb,
                     Inst {
                         op: Opcode::Branch,
                         flags: InstFlags::NONE,
@@ -1087,40 +1128,9 @@ fn try_promote_loop_fields(
                         aux: 0,
                     },
                 );
-                emit_store_at_end(func, store_bb, ptr, val_out, store_align);
-                emit_jump_at_end(func, store_bb, exit_bb);
-                replace_terminator_target(func, exiting_bb, exit_bb, check_bb);
-                rewrite_phi_pred_pair(func, exit_bb, exiting_bb, check_bb, store_bb);
                 *cfg_changed = true;
                 split_any = true;
             }
-        }
-
-        // 6b. Materialize any conditional flushes before barrier Calls/Invokes by
-        //     splitting the barrier block right before the Call/Invoke.
-        let split_in_loop = !cond_flushes.is_empty();
-        for (call_iid, flush_val, dirty_v) in cond_flushes.into_iter().rev() {
-            let orig_bb = func.inst_links[call_iid.index()].block;
-            let cont_bb = split_block_before(func, orig_bb, call_iid);
-            let store_bb = func.create_block();
-            func.blocks[store_bb.index()].cold = func.blocks[orig_bb.index()].cold;
-            func.blocks[store_bb.index()].region = func.blocks[orig_bb.index()].region;
-            emit_store_at_end(func, store_bb, ptr, flush_val, store_align);
-            emit_jump_at_end(func, store_bb, cont_bb);
-            let (b_start, b_len) = func.push_operands(&[dirty_v.raw(), store_bb.raw(), cont_bb.raw()]);
-            func.append_inst(
-                orig_bb,
-                Inst {
-                    op: Opcode::Branch,
-                    flags: InstFlags::NONE,
-                    result: ValueId::INVALID,
-                    ops_start: b_start,
-                    ops_len: b_len,
-                    aux: 0,
-                },
-            );
-            *cfg_changed = true;
-            split_any = true;
         }
 
         promoted_count += 1;
@@ -1140,6 +1150,10 @@ struct FieldPromoteInfo {
     load_align: u32,
     store_align: u32,
     barriers: FxHashSet<InstId>,
+    /// When `true`, another `Load` in the loop may alias `ptr` (while no other `Store`,
+    /// memory intrinsic, or writing `Call` may alias it). Promote reads via a preheader
+    /// `Load` + header `Phi`, keeping `Store(val, ptr)` in place so aliasing loads stay exact.
+    read_only_fallback: bool,
 }
 
 /// Validates that `(ptr, ty)` can be soundly promoted to an SSA loop-carried value in `lp`.
@@ -1173,6 +1187,7 @@ fn check_field_promotable(
     let mut min_store_align = u32::MAX;
     let mut may_have_stored_out: FxHashMap<BlockId, bool> = FxHashMap::default();
     let mut has_guaranteed_initial_load = false;
+    let mut has_aliasing_other_load = false;
     let mut barriers: FxHashSet<InstId> = FxHashSet::default();
 
     for &bb in topo {
@@ -1221,7 +1236,9 @@ fn check_field_promotable(
                             func, module, escapes, param_safe, ptr, size, lp_val, lsz,
                         ) != AliasResult::NoAlias
                         {
-                            return None;
+                            // Keep `Store(val, ptr)` in place so the aliasing read sees
+                            // exact updated memory, while still promoting `Load(ptr)`.
+                            has_aliasing_other_load = true;
                         }
                     }
                 }
@@ -1408,10 +1425,14 @@ fn check_field_promotable(
     if !has_load || !has_store || !has_guaranteed_initial_load {
         return None;
     }
+    if has_aliasing_other_load && !barriers.is_empty() {
+        return None;
+    }
     Some(FieldPromoteInfo {
         load_align: min_load_align.max(1),
         store_align: min_store_align.max(1),
         barriers,
+        read_only_fallback: has_aliasing_other_load,
     })
 }
 
@@ -2091,13 +2112,85 @@ fn has_trapping_or_diverging_before(
     false
 }
 
-fn inst_may_invalidate_deref(func: &Function, inst: &Inst) -> bool {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DerefBase {
+    Val(ValueId),
+    Slot(SlotId),
+    Global(DataId),
+}
+
+fn strip_ptr_const_offset(func: &Function, mut ptr: ValueId) -> (DerefBase, i128) {
+    let mut off: i128 = 0;
+    for _ in 0..16 {
+        let Some(meta) = func.value_meta(ptr) else {
+            return (DerefBase::Val(ptr), off);
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return (DerefBase::Val(ptr), off);
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            return (DerefBase::Val(ptr), off);
+        };
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::AddrOfSlot => {
+                if let Some(&slot_raw) = ops.first() {
+                    return (DerefBase::Slot(SlotId::new(slot_raw)), off);
+                }
+                break;
+            }
+            Opcode::AddrOfGlobal => {
+                if !inst.flags.contains(InstFlags::GLOBAL_IS_FUNC)
+                    && let Some(&did_raw) = ops.first()
+                {
+                    return (DerefBase::Global(DataId::new(did_raw)), off);
+                }
+                break;
+            }
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                let Some((c, w)) = const_int_of(func, ValueId::new(ops[1])) else {
+                    break;
+                };
+                let Some(next_off) = off.checked_add(crate::passes::util::sign_extend_bits(c, w))
+                else {
+                    break;
+                };
+                off = next_off;
+                ptr = ValueId::new(ops[0]);
+            }
+            Opcode::Bitcast if !ops.is_empty() => {
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => break,
+        }
+    }
+    (DerefBase::Val(ptr), off)
+}
+
+fn inst_may_invalidate_deref(
+    func: &Function,
+    inst: &Inst,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> bool {
     match inst.op {
-        Opcode::LifetimeStart
-        | Opcode::LifetimeEnd
-        | Opcode::Call
-        | Opcode::Invoke
-        | Opcode::IndirectCall => true,
+        Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::IndirectCall => true,
+        Opcode::Call | Opcode::Invoke => {
+            let readonly_call = func
+                .aux_calls
+                .get(inst.aux as usize)
+                .and_then(|cd| match cd.target {
+                    CallTarget::Direct(callee) => effects.and_then(|m| m.get(&callee)),
+                    _ => None,
+                })
+                .is_some_and(|s| {
+                    s.readonly
+                        && !matches!(
+                            s.alloc_kind,
+                            Some(AllocatorKind::Dealloc | AllocatorKind::Realloc)
+                        )
+                });
+            !readonly_call
+        }
         Opcode::InlineAsm => !func
             .aux_asm
             .get(inst.aux as usize)
@@ -2107,17 +2200,22 @@ fn inst_may_invalidate_deref(func: &Function, inst: &Inst) -> bool {
 }
 
 /// Returns `true` iff `load_id` is provably safe (dereferenceable, aligned, initialized)
-/// at the end of `ph` because an identical-pointer non-volatile `Load` of `>= load_size`
-/// and `>= load_align` already executed in a dominating block `load_bb` and NO path in
-/// `cfg_info` from `load_bb` to the end of `ph` executes a `Call`/`Invoke`/`IndirectCall`,
-/// `LifetimeStart`/`LifetimeEnd`, or memory-affecting `InlineAsm`.
+/// at the end of `ph`, either because:
+/// - it reads an in-bounds immutable `.rodata` global, or
+/// - a dominating non-volatile `Load`/`Store` covering the same `(base, off, size)` with
+///   compatible alignment executed in `load_bb` with no intervening invalidating instruction
+///   (`Call`/`Invoke` not proven `readonly`, `IndirectCall`, `LifetimeStart`/`LifetimeEnd`,
+///   or memory-affecting `InlineAsm`).
+#[allow(clippy::too_many_arguments)]
 fn load_provably_safe_at_preheader(
     func: &Function,
+    module: Option<&Module>,
     cfg_info: &CfgInfo,
     dom: &DomTree,
     ph: BlockId,
     load_id: InstId,
     ptr_bytes: u32,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) -> bool {
     let inst = func.insts[load_id.index()];
     let ops = func.inst_raw_operands(&inst);
@@ -2129,9 +2227,64 @@ fn load_provably_safe_at_preheader(
     let Some(size) = func.value_type(inst.result).and_then(|t| t.byte_size(ptr_bytes)) else {
         return false;
     };
+    let (target_base, target_off) = strip_ptr_const_offset(func, ptr);
+    let Some(target_end) = target_off.checked_add(i128::from(size)) else {
+        return false;
+    };
+
+    // Immutable in-bounds `.rodata` loads (including V128 constants) never fault,
+    // provided the offset also satisfies the load's alignment requirement.
+    if let DerefBase::Global(did) = target_base
+        && let Some(m) = module
+        && let Some(obj) = m.data_objects.get(did.index())
+        && obj.section == DataSection::Rodata
+        && !obj.writable
+        && target_off >= 0
+        && target_end <= obj.bytes.len() as i128
+        && align <= obj.align.max(1)
+        && target_off % i128::from(align) == 0
+    {
+        return true;
+    }
+
+    let inst_proves_deref = |i: &Inst| -> bool {
+        if i.flags.contains(InstFlags::VOLATILE) {
+            return false;
+        }
+        let iops = func.inst_raw_operands(i);
+        let (other_ptr, other_ty, other_align) = match i.op {
+            Opcode::Load if iops.len() >= 2 => (
+                ValueId::new(iops[0]),
+                func.value_type(i.result),
+                iops[1].max(1),
+            ),
+            Opcode::Store if iops.len() >= 3 => (
+                ValueId::new(iops[0]),
+                func.value_type(ValueId::new(iops[1])),
+                iops[2].max(1),
+            ),
+            _ => return false,
+        };
+        let Some(other_sz) = other_ty.and_then(|t| t.byte_size(ptr_bytes)) else {
+            return false;
+        };
+        if other_align < align {
+            return false;
+        }
+        let (other_base, other_off) = strip_ptr_const_offset(func, other_ptr);
+        if other_base != target_base {
+            return false;
+        }
+        let Some(other_end) = other_off.checked_add(i128::from(other_sz)) else {
+            return false;
+        };
+        other_off <= target_off
+            && other_end >= target_end
+            && (target_off - other_off) % i128::from(align) == 0
+    };
 
     // Walk up the dominator tree from `ph` to find the nearest dominating block `load_bb`
-    // where a qualifying `Load` executes with no subsequent invalidating instruction in `load_bb`.
+    // where a qualifying `Load`/`Store` executes with no subsequent invalidating instruction.
     let mut load_bb: Option<BlockId> = None;
     let mut cur = ph;
     loop {
@@ -2139,19 +2292,9 @@ fn load_provably_safe_at_preheader(
         let mut invalidated_here = false;
         for iid in func.block_insts(cur) {
             let i = func.insts[iid.index()];
-            let iops = func.inst_raw_operands(&i);
-            if i.op == Opcode::Load
-                && !i.flags.contains(InstFlags::VOLATILE)
-                && iops.len() >= 2
-                && ValueId::new(iops[0]) == ptr
-                && iops[1].max(1) >= align
-                && func
-                    .value_type(i.result)
-                    .and_then(|t| t.byte_size(ptr_bytes))
-                    .is_some_and(|sz| sz >= size)
-            {
+            if inst_proves_deref(&i) {
                 proven_here = true;
-            } else if inst_may_invalidate_deref(func, &i) {
+            } else if inst_may_invalidate_deref(func, &i, effects) {
                 proven_here = false;
                 invalidated_here = true;
             }
@@ -2194,7 +2337,7 @@ fn load_provably_safe_at_preheader(
     }
     while let Some(bb) = worklist.pop() {
         for iid in func.block_insts(bb) {
-            if inst_may_invalidate_deref(func, &func.insts[iid.index()]) {
+            if inst_may_invalidate_deref(func, &func.insts[iid.index()], effects) {
                 return false;
             }
         }
@@ -4301,5 +4444,278 @@ mod tests {
                 "escaped/stored NO_ALIAS param load must NOT hoist past mutating call"
             );
         }
+    }
+
+    #[test]
+    fn licm_read_side_field_promotion_keeps_store_when_other_load_may_alias() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "ws_skip_read_side_promote",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, hdr, body);
+        {
+            let mut fb = mb.build_function(fid);
+            let idx_ptr = fb.param(0);
+            let slice_ptr = fb.param(1);
+            let len = fb.param(2);
+            ph = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c32 = fb.const_int(TypeId::I8, 32);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let idx = fb.load(idx_ptr, TypeId::I64, 8);
+            let in_bounds = fb.icmp(ICmpPred::Ult, idx, len);
+            fb.branch(in_bounds, body, exit);
+
+            fb.switch_to_block(body);
+            let bp = fb.ptr_offset(slice_ptr, idx);
+            let b = fb.load(bp, TypeId::I8, 1);
+            let is_space = fb.icmp(ICmpPred::Eq, b, c32);
+            let next = fb.add(idx, c1);
+            fb.store(idx_ptr, next, 8);
+            fb.branch(is_space, hdr, exit);
+
+            fb.switch_to_block(exit);
+            let out = fb.load(idx_ptr, TypeId::I64, 8);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let before = mb.finish();
+        let mut after = before.clone();
+        let mut analyses = FunctionAnalysisCache::new();
+        LicmPass
+            .run(after.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        wz_ir::verify_module(&after).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "read-side promotion must hoist initial idx_ptr Load to preheader"
+        );
+        assert_eq!(
+            f.block_insts(hdr)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "header idx_ptr Load must be replaced by loop-carried Phi"
+        );
+        assert_eq!(
+            f.block_insts(body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+                .count(),
+            1,
+            "Store(idx_ptr, next) must stay in place for aliasing loads"
+        );
+
+        let run_case = |m: &Module, buf: &[u8], init_idx: i64| -> i64 {
+            let mut interp = wz_ir::Interpreter::new(m, wz_ir::InterpConfig::default());
+            let ip = interp
+                .memory_mut()
+                .alloc_external(&init_idx.to_le_bytes(), 8, true);
+            let sp = interp.memory_mut().alloc_external(buf, 1, false);
+            let res = interp
+                .run(
+                    fid,
+                    &[
+                        wz_ir::InterpValue::Ptr(ip),
+                        wz_ir::InterpValue::Ptr(sp),
+                        wz_ir::InterpValue::i64(buf.len() as i64),
+                    ],
+                )
+                .unwrap();
+            match res.status {
+                wz_ir::InterpStatus::Returned(vs) => match vs[0] {
+                    wz_ir::InterpValue::Int { bits, .. } => bits as i64,
+                    _ => panic!("expected int return"),
+                },
+                other => panic!("unexpected status: {other:?}"),
+            }
+        };
+        assert_eq!(run_case(&before, b"   x", 0), run_case(&after, b"   x", 0));
+        assert_eq!(run_case(&before, b"    ", 0), run_case(&after, b"    ", 0));
+        assert_eq!(run_case(&before, b"a   ", 0), run_case(&after, b"a   ", 0));
+    }
+
+    #[test]
+    fn licm_hoists_v128_rodata_and_offset_proven_load_across_readonly_call() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let ro_vec = mb.add_data("RO_V128", 16, DataSection::Rodata, vec![0x20u8; 16]);
+        let memcmp_fn = mb.declare_extern(
+            "memcmp",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "hoist_neon_and_self_load",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, hdr, body);
+        {
+            let mut fb = mb.build_function(fid);
+            let self_ptr = fb.param(0);
+            let hay_ptr = fb.param(1);
+            let n = fb.param(2);
+            ph = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            // Load [self + 16] before the loop via one PtrOffset ValueId, then invoke
+            // readonly `memcmp` before entering the loop.
+            let pre_off = fb.ptr_offset(self_ptr, c16);
+            let _pre_v = fb.load(pre_off, TypeId::V128_I8, 16);
+            let _cmp0 = fb.call(memcmp_fn, &[self_ptr, hay_ptr, one], TypeId::I32, None, None);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            // Distinct PtrOffset ValueId targeting the same [self + 16] address.
+            let body_off = fb.ptr_offset(self_ptr, c16);
+            let _v_self = fb.load(body_off, TypeId::V128_I8, 16);
+            // Immutable V128 .rodata constant load inside unrotated loop body.
+            let ro_ptr = fb.addr_of_data(ro_vec);
+            let _v_ro = fb.load(ro_ptr, TypeId::V128_I8, 16);
+            // Readonly memcmp inside the loop body.
+            let cmpr = fb
+                .call(memcmp_fn, &[self_ptr, hay_ptr, one], TypeId::I32, None, None)
+                .unwrap();
+            let cmp64 = fb.cast(Opcode::ZExt, cmpr, TypeId::I64);
+            let next_acc = fb.add(acc, cmp64);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, next_acc);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut mod_cache = crate::pipeline::AnalysisCache::new();
+        let eff = mod_cache.effects_arc(&m);
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_module_effects(Some(eff));
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "both V128 .rodata and offset-proven V128 self loads must hoist out of unrotated loop"
+        );
+        assert_eq!(
+            f.block_insts(ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            3,
+            "preheader must hold original pre_v plus both hoisted V128 loads"
+        );
+    }
+
+    #[test]
+    fn licm_rejects_misaligned_rodata_speculative_hoist() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let ro_vec = mb.add_data("ro_aligned_32", 16, DataSection::Rodata, vec![0xABu8; 32]);
+        let fid = mb.declare_function(
+            "f",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, hdr, body);
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            ph = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            // Offset 1 with align=16 on a 16-byte aligned 32-byte .rodata global
+            // is misaligned and must NOT be speculatively hoisted into `ph`.
+            let ro_ptr = fb.addr_of_data(ro_vec);
+            let mis_ptr = fb.ptr_offset(ro_ptr, one);
+            let _v_mis = fb.load(mis_ptr, TypeId::V128_I8, 16);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "misaligned .rodata load must stay in loop body and not hoist speculatively"
+        );
+        assert_eq!(
+            f.block_insts(ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "preheader must not receive a misaligned speculative .rodata load"
+        );
     }
 }

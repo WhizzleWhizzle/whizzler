@@ -32,6 +32,43 @@ pub struct MachCfg {
     pub edge_target: HashMap<(u32, u32), u32>,
     /// Reachable IR predecessors of each IR block.
     pub ir_preds: Vec<Vec<BlockId>>,
+    /// Immediate dominator of each machine block (empty at `-O0`/`-O1`).
+    pub idom: Vec<u32>,
+}
+
+impl MachCfg {
+    /// Returns `true` if machine block `a` dominates machine block `b`.
+    pub fn dominates(&self, a: u32, mut b: u32) -> bool {
+        if self.idom.is_empty() {
+            return a == 0 || a == b;
+        }
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 {
+                return false;
+            }
+            b = self.idom[b as usize];
+        }
+    }
+
+    /// Returns the deepest common dominator of machine blocks `a` and `b`
+    /// (requires valid RPO ordering where `idom[x] < x` for all `x > 0`).
+    pub fn common_dominator(&self, mut a: u32, mut b: u32) -> u32 {
+        if self.idom.is_empty() {
+            return 0;
+        }
+        while a != b {
+            while a > b {
+                a = self.idom[a as usize];
+            }
+            while b > a {
+                b = self.idom[b as usize];
+            }
+        }
+        a
+    }
 }
 
 /// Unique IR successors of `bb` in terminator order.
@@ -295,9 +332,10 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             ir_to_m,
             edge_target,
             ir_preds,
+            idom: Vec::new(),
         });
     }
-    let idom = dominators(&blocks);
+    let mut idom = dominators(&blocks);
     compute_loop_depth_with_idom(&mut blocks, &idom);
 
     let mcount = blocks.len();
@@ -489,8 +527,17 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                 .all(|b| new_blocks[b].preds.iter().any(|&p| (p as usize) < b)),
             "hot-trace CFG layout must preserve valid RPO"
         );
+        let mut new_idom = vec![0u32; mcount];
+        for (old_b, &parent) in idom.iter().enumerate() {
+            new_idom[remap[old_b] as usize] = remap[parent as usize];
+        }
+        idom = new_idom;
         blocks = new_blocks;
     }
+    debug_assert!(
+        (1..blocks.len()).all(|b| idom[b] < b as u32),
+        "idom must strictly precede dominated blocks in RPO"
+    );
 
     let mut ir_to_m = vec![None; n];
     for b in 0..n {
@@ -507,6 +554,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         ir_to_m,
         edge_target,
         ir_preds,
+        idom,
     })
 }
 

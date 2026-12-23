@@ -391,12 +391,17 @@ impl VCode {
         self.eliminate_dead_insts_with_limit(false);
     }
 
-    /// Eliminates dead `VInst`s; when `single_pass` is true (`-O0`), performs one fast
-    /// reverse pass over RPO blocks instead of iterating to fixpoint.
+    /// Eliminates dead `VInst`s and dead `VBlock::phis`; when `single_pass` is true (`-O0`),
+    /// performs one fast reverse refcount pass instead of full mark-and-sweep.
     pub fn eliminate_dead_insts_with_limit(&mut self, single_pass: bool) {
         let n_insts = self.insts.len();
         let n_vregs = self.classes.len();
         if n_insts == 0 || n_vregs == 0 {
+            return;
+        }
+
+        if !single_pass {
+            self.eliminate_dead_mark_sweep();
             return;
         }
 
@@ -418,71 +423,218 @@ impl VCode {
 
         let mut dead = vec![false; n_insts];
         let mut any_dead = false;
-        loop {
-            let mut changed = false;
-            for bi in (0..self.blocks.len()).rev() {
-                let start = self.blocks[bi].start as usize;
-                let end = self.blocks[bi].end as usize;
-                for i in (start..end).rev() {
-                    if dead[i] {
-                        continue;
-                    }
-                    let vi = &self.insts[i];
-                    if vi.is_call || vi.kind.is_terminator() || !is_dce_safe_kind(&vi.kind) {
-                        continue;
-                    }
-                    let ops = self.inst_ops(i);
-                    let mut def_count = 0usize;
-                    let mut can_drop = true;
-                    for op in ops {
-                        match *op {
-                            Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) => {
-                                def_count += 1;
-                                if uses[v.index()] != 0 {
-                                    can_drop = false;
-                                    break;
-                                }
-                            }
-                            Operand::Def(_, Constraint::Fixed(_))
-                            | Operand::EarlyClobber(..)
-                            | Operand::CallClobberSet(_) => {
+        for bi in (0..self.blocks.len()).rev() {
+            let start = self.blocks[bi].start as usize;
+            let end = self.blocks[bi].end as usize;
+            for i in (start..end).rev() {
+                if dead[i] {
+                    continue;
+                }
+                let vi = &self.insts[i];
+                if vi.is_call || vi.kind.is_terminator() || !is_dce_safe_kind(&vi.kind) {
+                    continue;
+                }
+                let ops = self.inst_ops(i);
+                let mut def_count = 0usize;
+                let mut can_drop = true;
+                for op in ops {
+                    match *op {
+                        Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) => {
+                            def_count += 1;
+                            if uses[v.index()] != 0 {
                                 can_drop = false;
                                 break;
                             }
-                            Operand::Use(..) => {}
                         }
+                        Operand::Def(_, Constraint::Fixed(_))
+                        | Operand::EarlyClobber(..)
+                        | Operand::CallClobberSet(_) => {
+                            can_drop = false;
+                            break;
+                        }
+                        Operand::Use(..) => {}
                     }
-                    if def_count == 0 || !can_drop {
-                        continue;
+                }
+                if def_count == 0 || !can_drop {
+                    continue;
+                }
+                dead[i] = true;
+                any_dead = true;
+                let ops_start = vi.ops_start as usize;
+                let ops_end = ops_start + vi.ops_len as usize;
+                for k in ops_start..ops_end {
+                    match self.ops[k] {
+                        Operand::Use(v, _) => {
+                            uses[v.index()] = uses[v.index()].saturating_sub(1);
+                        }
+                        Operand::Def(v, _) => {
+                            self.remat[v.index()] = None;
+                        }
+                        _ => {}
                     }
-                    dead[i] = true;
-                    any_dead = true;
-                    changed = true;
-                    let ops_start = vi.ops_start as usize;
-                    let ops_end = ops_start + vi.ops_len as usize;
-                    for k in ops_start..ops_end {
-                        match self.ops[k] {
-                            Operand::Use(v, _) => {
-                                uses[v.index()] = uses[v.index()].saturating_sub(1);
-                            }
-                            Operand::Def(v, _) => {
-                                self.remat[v.index()] = None;
-                            }
-                            _ => {}
+                }
+            }
+        }
+
+        if any_dead {
+            self.compact_dead_insts(&dead);
+        }
+    }
+
+    /// Full mark-and-sweep DCE over pure side-effect-free `VInst`s and `VBlock::phis`.
+    /// Never removes calls, loads, stores, atomics, branches, flag-setters, fixed/early-clobber
+    /// defs, or inline asm; reclaims dead `Const`/`SymAddr`/ALU chains and dead phi cycles.
+    fn eliminate_dead_mark_sweep(&mut self) {
+        let n_insts = self.insts.len();
+        let n_vregs = self.classes.len();
+
+        let mut live_vreg = vec![false; n_vregs];
+        let mut live_inst = vec![false; n_insts];
+        let mut work: Vec<VReg> = Vec::new();
+
+        // Singly-linked def lists per vreg (handles both SSA single-def and rare multi-def).
+        let mut def_inst_head = vec![u32::MAX; n_vregs];
+        let mut def_inst_nodes: Vec<(u32, u32)> = Vec::new();
+        let mut def_phi_head = vec![u32::MAX; n_vregs];
+        let mut def_phi_nodes: Vec<(u32, u32, u32)> = Vec::new();
+
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            for (ki, &v) in blk.phis.iter().enumerate() {
+                let idx = v.index();
+                let next = def_phi_head[idx];
+                def_phi_head[idx] = def_phi_nodes.len() as u32;
+                def_phi_nodes.push((bi as u32, ki as u32, next));
+            }
+        }
+
+        for i in 0..n_insts {
+            let vi = &self.insts[i];
+            let ops = self.inst_ops(i);
+            let mut root = vi.is_call || vi.kind.is_terminator() || !is_dce_safe_kind(&vi.kind);
+            let mut def_count = 0usize;
+            if !root {
+                for op in ops {
+                    match *op {
+                        Operand::Def(_, Constraint::AnyReg | Constraint::Tied(_)) => {
+                            def_count += 1;
+                        }
+                        Operand::Def(_, Constraint::Fixed(_))
+                        | Operand::EarlyClobber(..)
+                        | Operand::CallClobberSet(_) => {
+                            root = true;
+                            break;
+                        }
+                        Operand::Use(..) => {}
+                    }
+                }
+                if def_count == 0 {
+                    root = true;
+                }
+            }
+            if root {
+                live_inst[i] = true;
+                for op in ops {
+                    if let Operand::Use(v, _) = *op
+                        && !live_vreg[v.index()]
+                    {
+                        live_vreg[v.index()] = true;
+                        work.push(v);
+                    }
+                }
+            } else {
+                for op in ops {
+                    if let Operand::Def(v, Constraint::AnyReg | Constraint::Tied(_)) = *op {
+                        let idx = v.index();
+                        let next = def_inst_head[idx];
+                        def_inst_head[idx] = def_inst_nodes.len() as u32;
+                        def_inst_nodes.push((i as u32, next));
+                    }
+                }
+            }
+        }
+
+        while let Some(v) = work.pop() {
+            let mut cur_i = def_inst_head[v.index()];
+            while cur_i != u32::MAX {
+                let (inst_idx, next) = def_inst_nodes[cur_i as usize];
+                cur_i = next;
+                let ii = inst_idx as usize;
+                if !live_inst[ii] {
+                    live_inst[ii] = true;
+                    for op in self.inst_ops(ii) {
+                        if let Operand::Use(u, _) = *op
+                            && !live_vreg[u.index()]
+                        {
+                            live_vreg[u.index()] = true;
+                            work.push(u);
                         }
                     }
                 }
             }
-            if single_pass || !changed {
-                break;
+            let mut cur_p = def_phi_head[v.index()];
+            while cur_p != u32::MAX {
+                let (bi, ki, next) = def_phi_nodes[cur_p as usize];
+                cur_p = next;
+                let blk = &self.blocks[bi as usize];
+                for inputs in &blk.phi_inputs {
+                    if let Some(&u) = inputs.get(ki as usize)
+                        && !live_vreg[u.index()]
+                    {
+                        live_vreg[u.index()] = true;
+                        work.push(u);
+                    }
+                }
             }
         }
 
-        if !any_dead {
-            return;
+        let mut dead = vec![false; n_insts];
+        let mut any_dead = false;
+        for i in 0..n_insts {
+            if !live_inst[i] {
+                dead[i] = true;
+                any_dead = true;
+                let vi = &self.insts[i];
+                let os = vi.ops_start as usize;
+                let oe = os + vi.ops_len as usize;
+                for k in os..oe {
+                    if let Operand::Def(v, _) = self.ops[k] {
+                        self.remat[v.index()] = None;
+                    }
+                }
+            }
         }
 
-        let mut new_insts = Vec::with_capacity(n_insts);
+        for blk in &mut self.blocks {
+            if blk.phis.is_empty() {
+                continue;
+            }
+            let keep: Vec<bool> = blk.phis.iter().map(|v| live_vreg[v.index()]).collect();
+            if keep.iter().all(|&k| k) {
+                continue;
+            }
+            let mut idx = 0usize;
+            blk.phis.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+            for inputs in &mut blk.phi_inputs {
+                let mut p_idx = 0usize;
+                inputs.retain(|_| {
+                    let k = keep[p_idx];
+                    p_idx += 1;
+                    k
+                });
+            }
+        }
+
+        if any_dead {
+            self.compact_dead_insts(&dead);
+        }
+    }
+
+    fn compact_dead_insts(&mut self, dead: &[bool]) {
+        let mut new_insts = Vec::with_capacity(self.insts.len());
         let mut new_ops = Vec::with_capacity(self.ops.len());
         for blk in &mut self.blocks {
             let new_start = new_insts.len() as u32;
@@ -530,6 +682,7 @@ fn is_dce_safe_a64_int(inst: &A64Inst) -> bool {
         A64Inst::AddSubImm { op, .. }
         | A64Inst::AddSubShifted { op, .. }
         | A64Inst::AddSubExtended { op, .. } => !op.sets_flags(),
+        A64Inst::AddSubCarry { op, .. } => !matches!(op, CarryOp::Adcs | CarryOp::Sbcs),
         A64Inst::LogicalShifted { op, .. } => !matches!(op, LogicOp::Ands | LogicOp::Bics),
         A64Inst::LogicalImm { op, .. } => op != crate::enc::LogicImmOp::Ands,
         A64Inst::MovWide { .. } | A64Inst::Adr { .. } | A64Inst::Adrp { .. } => true,
@@ -921,4 +1074,126 @@ pub fn use_fixed(v: VReg, p: PReg) -> Operand {
 /// Convenience: a fixed-register `Def`.
 pub fn def_fixed(v: VReg, p: PReg) -> Operand {
     Operand::Def(v, Constraint::Fixed(p))
+}
+
+#[cfg(test)]
+mod dce_tests {
+    use super::*;
+
+    #[test]
+    fn mark_sweep_drops_dead_const_symaddr_adrp_and_phi_cycles_but_keeps_roots() {
+        let mut vc = VCode::default();
+        let v_dead_const = vc.new_vreg(RegClass::Gpr64);
+        let v_dead_sym = vc.new_vreg(RegClass::Gpr64);
+        let v_dead_adrp = vc.new_vreg(RegClass::Gpr64);
+        let v_dead_mov = vc.new_vreg(RegClass::Gpr64);
+        let v_phi = vc.new_vreg(RegClass::Gpr64);
+        let v_phi_next = vc.new_vreg(RegClass::Gpr64);
+        let v_live_arg = vc.new_vreg(RegClass::Gpr64);
+        let v_cmp_lhs = vc.new_vreg(RegClass::Gpr64);
+
+        fn push_inst(vc: &mut VCode, kind: MKind, ops: &[Operand]) {
+            let start = vc.ops.len() as u32;
+            vc.ops.extend_from_slice(ops);
+            vc.insts.push(VInst {
+                kind,
+                ops_start: start,
+                ops_len: ops.len() as u16,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        }
+
+        // Block 0: entry with dead const, dead symaddr, dead adrp, dead movz, live arg, jump to 1.
+        let b0_start = vc.insts.len() as u32;
+        push_inst(&mut vc, MKind::Const { bits: 9 }, &[Operand::Def(v_dead_const, Constraint::AnyReg)]);
+        push_inst(
+            &mut vc,
+            MKind::SymAddr {
+                sym: SymRef(0),
+                addend: 0,
+                got: false,
+            },
+            &[Operand::Def(v_dead_sym, Constraint::AnyReg)],
+        );
+        push_inst(
+            &mut vc,
+            MKind::Real(A64Inst::Adrp {
+                rd: Gpr::new(0),
+                pages: 0,
+            }),
+            &[Operand::Def(v_dead_adrp, Constraint::AnyReg)],
+        );
+        push_inst(
+            &mut vc,
+            MKind::Real(A64Inst::MovWide {
+                op: crate::enc::MovWideOp::Movz,
+                size: Size::X,
+                rd: Gpr::new(0),
+                imm16: 0x22,
+                shift: 0,
+            }),
+            &[Operand::Def(v_dead_mov, Constraint::AnyReg)],
+        );
+        push_inst(&mut vc, MKind::Const { bits: 42 }, &[Operand::Def(v_live_arg, Constraint::AnyReg)]);
+        // Flag-setter root: must survive and keep `v_cmp_lhs` alive.
+        push_inst(&mut vc, MKind::Const { bits: 7 }, &[Operand::Def(v_cmp_lhs, Constraint::AnyReg)]);
+        push_inst(
+            &mut vc,
+            MKind::Real(A64Inst::cmp_imm(Size::X, Gpr::new(0), 7)),
+            &[Operand::Use(v_cmp_lhs, Constraint::AnyReg)],
+        );
+        push_inst(&mut vc, MKind::Jump { target: 1 }, &[]);
+        let b0_end = vc.insts.len() as u32;
+
+        // Block 1: dead self-referential phi cycle fed by `v_dead_const`, plus `ret`.
+        let b1_start = vc.insts.len() as u32;
+        push_inst(
+            &mut vc,
+            MKind::Real(A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::new(0), Gpr::new(1), 1)),
+            &[
+                Operand::Def(v_phi_next, Constraint::AnyReg),
+                Operand::Use(v_phi, Constraint::AnyReg),
+            ],
+        );
+        push_inst(&mut vc, MKind::Ret, &[use_fixed(v_live_arg, crate::regs::px(0))]);
+        let b1_end = vc.insts.len() as u32;
+
+        vc.blocks = vec![
+            VBlock {
+                start: b0_start,
+                end: b0_end,
+                succs: vec![Block(1)],
+                ..VBlock::default()
+            },
+            VBlock {
+                start: b1_start,
+                end: b1_end,
+                preds: vec![Block(0), Block(1)],
+                phis: vec![v_phi],
+                phi_inputs: vec![vec![v_dead_const], vec![v_phi_next]],
+                ..VBlock::default()
+            },
+        ];
+        vc.remat[v_dead_const.index()] = Some(RematKind::ConstInt(9));
+
+        vc.eliminate_dead_insts();
+
+        assert!(vc.blocks[1].phis.is_empty(), "dead phi cycle must be removed");
+        assert!(vc.remat[v_dead_const.index()].is_none());
+        // Remaining: live const 42, cmp_lhs const 7, cmp, jump, ret = 5 instructions.
+        assert_eq!(vc.insts.len(), 5, "expected only live insts left: {:?}", vc.insts);
+        assert!(matches!(vc.insts[0].kind, MKind::Const { bits: 42 }));
+        assert!(matches!(vc.insts[1].kind, MKind::Const { bits: 7 }));
+        assert!(matches!(
+            vc.insts[2].kind,
+            MKind::Real(A64Inst::AddSubImm {
+                op: AddSubOp::Subs,
+                ..
+            })
+        ));
+        assert!(matches!(vc.insts[3].kind, MKind::Jump { target: 1 }));
+        assert!(matches!(vc.insts[4].kind, MKind::Ret));
+    }
 }

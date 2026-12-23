@@ -481,6 +481,11 @@ pub enum VecBinOp {
     Smin,
     Umax,
     Umin,
+    /// Pairwise signed/unsigned max/min (`8b`/`16b`/`4h`/`8h`/`2s`/`4s`).
+    Smaxp,
+    Sminp,
+    Umaxp,
+    Uminp,
     Addp,
     /// Bitwise ops: arrangement must be `B8` or `B16`.
     And,

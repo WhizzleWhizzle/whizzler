@@ -260,6 +260,7 @@ pub fn emit_function_with_opt(
     }
 
     if !skip_opts {
+        e.a.peephole_redundant_zext_w();
         e.a.peephole_pair_ldst();
     }
 

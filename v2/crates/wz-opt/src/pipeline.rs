@@ -871,7 +871,21 @@ impl OptPipeline {
         }
         pipe.add_function_pass(ByteReductionsPass);
         pipe.add_function_pass(ScanUnrollPass);
-        pipe.add_function_pass(SwitchBitTestPass);
+        // Lower remaining unvectorized byte switches BEFORE LoopRotatePass and run
+        // LICM/InstCombine/GVN on modified functions so generated bitmasks (e.g.
+        // whitespace 0x800013) hoist out of loops even when LoopRotate does not fire.
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_then_cleanup(
+                SwitchBitTestPass,
+                vec![
+                    Box::new(LicmPass),
+                    Box::new(InstCombinePass),
+                    Box::new(GvnPass),
+                ],
+            );
+        } else {
+            pipe.add_function_pass(SwitchBitTestPass);
+        }
         // Rotate remaining unvectorized top-tested scalar loops AFTER SIMD vectorizers
         // (PrefixScan, FillMemset, ByteReductions, ScanUnroll) so top-tested SIMD shapes
         // stay intact while scalar loops still get bottom-tested backedges and LICM/GVN.

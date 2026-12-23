@@ -3,8 +3,8 @@
 //! min/max recognition (`06-wz-opt.md` §3.5).
 
 use wz_ir::{
-    AsmOperandKind, BlockId, DataId, DataSection, EhAux, Function, ICmpPred, Inst, InstFlags,
-    InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncEntry, Function, ICmpPred,
+    Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::passes::util::{
@@ -401,6 +401,12 @@ enum Action {
         ty: TypeId,
         val_bits: u128,
     },
+    LowerMemcmpEqZero {
+        p1: ValueId,
+        p2: ValueId,
+        len: usize,
+        res_ty: TypeId,
+    },
     CanonicalizeMinMax {
         cmp_id: InstId,
         new_pred: ICmpPred,
@@ -418,12 +424,17 @@ impl FunctionPass for InstCombinePass {
         &self,
         func: &mut Function,
         module: Option<&Module>,
-        _cfg: &OptPipelineConfig,
+        cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
+        let ptr_int_ty = if cfg.target.target.pointer_bytes() == 4 {
+            TypeId::I32
+        } else {
+            TypeId::I64
+        };
 
         let single_rpo = [BlockId::new(0)];
         let rpo: &[BlockId] = if func.blocks.len() == 1 {
@@ -789,6 +800,49 @@ impl FunctionPass for InstCombinePass {
                         record_user(u, dst, iid);
                         record_user(u, cval, iid);
                     }
+                    Action::LowerMemcmpEqZero {
+                        p1,
+                        p2,
+                        len,
+                        res_ty,
+                    } => {
+                        let old = inst.result;
+                        let (final_val, created) = lower_memcmp_eq_zero_before(
+                            func,
+                            module,
+                            iid,
+                            p1,
+                            p2,
+                            len,
+                            res_ty,
+                            ptr_int_ty,
+                            u,
+                            if *kb_computed {
+                                Some(&mut *kb_storage)
+                            } else {
+                                None
+                            },
+                        );
+                        replace_all_uses_with_users(func, u, old, final_val, &mut touched_buf);
+                        mark_removed_vr(old, removed_vr, any_removed_vr);
+                        func.unlink_inst(iid);
+                        for &c_iid in &created {
+                            push_dirty(c_iid, next_dirty, dirty_stamp);
+                        }
+                        for &u_iid in &touched_buf {
+                            push_dirty(u_iid, next_dirty, dirty_stamp);
+                        }
+                        if *kb_computed {
+                            kb_storage.propagate_from(func, u, &created, &mut |ref_iid| {
+                                push_dirty(ref_iid, next_dirty, dirty_stamp);
+                            });
+                            if !touched_buf.is_empty() {
+                                kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                                    push_dirty(ref_iid, next_dirty, dirty_stamp);
+                                });
+                            }
+                        }
+                    }
                     Action::CanonicalizeMinMax {
                         cmp_id,
                         new_pred,
@@ -944,6 +998,10 @@ fn try_combine_inst(
             ty: store_ty,
             val_bits,
         });
+    }
+
+    if inst.op == Opcode::Call {
+        return try_lower_memcmp_call(func, module, users, inst);
     }
 
     if inst.result.is_invalid() {
@@ -2252,6 +2310,16 @@ fn read_immutable_rodata_le(
     ptr: ValueId,
     byte_len: usize,
 ) -> Option<u128> {
+    read_immutable_rodata_le_at(func, module, ptr, 0, byte_len)
+}
+
+fn read_immutable_rodata_le_at(
+    func: &Function,
+    module: &Module,
+    ptr: ValueId,
+    extra_off: usize,
+    byte_len: usize,
+) -> Option<u128> {
     if !matches!(
         module.target.arch,
         wz_target::Arch::AArch64 | wz_target::Arch::X86_64
@@ -2275,16 +2343,373 @@ fn read_immutable_rodata_le(
     {
         return None;
     }
-    let end = off.checked_add(byte_len)?;
+    let start = off.checked_add(extra_off)?;
+    let end = start.checked_add(byte_len)?;
     if end > obj.bytes.len() {
         return None;
     }
-    let slice = &obj.bytes[off..end];
+    let slice = &obj.bytes[start..end];
     let mut val: u128 = 0;
     for (i, &b) in slice.iter().enumerate() {
         val |= u128::from(b) << (i * 8);
     }
     Some(val)
+}
+
+fn all_live_uses_are_eq_ne_zero(
+    func: &Function,
+    users: &mut Option<Vec<Vec<InstId>>>,
+    target: ValueId,
+) -> bool {
+    if target.is_invalid() {
+        return false;
+    }
+    let u = users.get_or_insert_with(|| build_user_lists(func));
+    if target.index() >= u.len() {
+        return false;
+    }
+    let mut saw_use = false;
+    for &u_iid in &u[target.index()] {
+        if func.inst_links[u_iid.index()].block.is_invalid() {
+            continue;
+        }
+        saw_use = true;
+        let u_inst = func.insts[u_iid.index()];
+        if u_inst.op != Opcode::ICmp
+            || !matches!(
+                ICmpPred::from_u16(u_inst.aux),
+                Some(ICmpPred::Eq | ICmpPred::Ne)
+            )
+        {
+            return false;
+        }
+        let u_ops = func.inst_raw_operands(&u_inst);
+        if u_ops.len() < 2 {
+            return false;
+        }
+        let lhs = ValueId::new(u_ops[0]);
+        let rhs = ValueId::new(u_ops[1]);
+        let ok = (lhs == target && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0))
+            || (rhs == target && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0));
+        if !ok {
+            return false;
+        }
+    }
+    saw_use
+}
+
+fn try_lower_memcmp_call(
+    func: &Function,
+    module: Option<&Module>,
+    users: &mut Option<Vec<Vec<InstId>>>,
+    inst: &Inst,
+) -> Option<Action> {
+    if inst.result.is_invalid() {
+        return None;
+    }
+    let m = module?;
+    let res_ty = func.value_type(inst.result)?;
+    if !res_ty.is_int() {
+        return None;
+    }
+    let cd = func.aux_calls.get(inst.aux as usize)?;
+    let CallTarget::Direct(callee_id) = cd.target else {
+        return None;
+    };
+    let Some(&FuncEntry::Extern(ext_idx)) = m.func_index.get(callee_id.index()) else {
+        return None;
+    };
+    let ext = m.extern_funcs.get(ext_idx as usize)?;
+    let canon = ext.name.strip_prefix('_').unwrap_or(ext.name.as_str());
+    if !matches!(canon, "memcmp" | "bcmp") {
+        return None;
+    }
+    if ext.sig.variadic
+        || ext.sig.params.len() != 3
+        || ext.sig.params[0] != TypeId::PTR
+        || ext.sig.params[1] != TypeId::PTR
+        || ext.sig.params[2].int_bits().is_none()
+        || ext.sig.returns.as_slice() != [res_ty]
+    {
+        return None;
+    }
+    let ops = func.inst_raw_operands(inst);
+    if ops.len() != 3 {
+        return None;
+    }
+    let p1 = ValueId::new(ops[0]);
+    let p2 = ValueId::new(ops[1]);
+    let len_v = ValueId::new(ops[2]);
+    if func.value_type(p1) != Some(TypeId::PTR) || func.value_type(p2) != Some(TypeId::PTR) {
+        return None;
+    }
+    let (n_raw, _) = const_int_of(func, len_v)?;
+    let n = usize::try_from(n_raw).ok()?;
+    if n > 32 {
+        return None;
+    }
+    if n == 0 {
+        return Some(Action::ReplaceWithConst(res_ty, 0));
+    }
+    if !all_live_uses_are_eq_ne_zero(func, users, inst.result) {
+        return None;
+    }
+    Some(Action::LowerMemcmpEqZero {
+        p1,
+        p2,
+        len: n,
+        res_ty,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_memcmp_eq_zero_before(
+    func: &mut Function,
+    module: Option<&Module>,
+    before: InstId,
+    p1: ValueId,
+    p2: ValueId,
+    len: usize,
+    res_ty: TypeId,
+    ptr_int_ty: TypeId,
+    users: &mut Vec<Vec<InstId>>,
+    mut kb: Option<&mut KnownBits>,
+) -> (ValueId, Vec<InstId>) {
+    let mut chunks_buf = [(0usize, TypeId::I8, 0usize); 4];
+    let count = match len {
+        1 => {
+            chunks_buf[0] = (0, TypeId::I8, 1);
+            1
+        }
+        2 => {
+            chunks_buf[0] = (0, TypeId::I16, 2);
+            1
+        }
+        3 => {
+            chunks_buf[0] = (0, TypeId::I16, 2);
+            chunks_buf[1] = (2, TypeId::I8, 1);
+            2
+        }
+        4 => {
+            chunks_buf[0] = (0, TypeId::I32, 4);
+            1
+        }
+        5..=7 => {
+            chunks_buf[0] = (0, TypeId::I32, 4);
+            chunks_buf[1] = (len - 4, TypeId::I32, 4);
+            2
+        }
+        8 => {
+            chunks_buf[0] = (0, TypeId::I64, 8);
+            1
+        }
+        9..=16 => {
+            chunks_buf[0] = (0, TypeId::I64, 8);
+            chunks_buf[1] = (len - 8, TypeId::I64, 8);
+            2
+        }
+        17..=24 => {
+            chunks_buf[0] = (0, TypeId::I64, 8);
+            chunks_buf[1] = (8, TypeId::I64, 8);
+            chunks_buf[2] = (len - 8, TypeId::I64, 8);
+            3
+        }
+        25..=32 => {
+            chunks_buf[0] = (0, TypeId::I64, 8);
+            chunks_buf[1] = (8, TypeId::I64, 8);
+            chunks_buf[2] = (16, TypeId::I64, 8);
+            chunks_buf[3] = (len - 8, TypeId::I64, 8);
+            4
+        }
+        _ => unreachable!("memcmp len capped to 1..=32"),
+    };
+    let chunks = &chunks_buf[..count];
+    let diff_ty = chunks[0].1;
+    let mut created: Vec<InstId> = Vec::with_capacity(count * 6 + 4);
+
+    let load_chunk = |func: &mut Function,
+                      users: &mut Vec<Vec<InstId>>,
+                      kb: &mut Option<&mut KnownBits>,
+                      created: &mut Vec<InstId>,
+                      base: ValueId,
+                      off: usize,
+                      ty: TypeId,
+                      blen: usize|
+     -> ValueId {
+        if let Some(bits) = module.and_then(|m| read_immutable_rodata_le_at(func, m, base, off, blen))
+        {
+            let cv = insert_const_int_before(func, before, ty, bits);
+            if let Some(k) = kb.as_deref_mut() {
+                k.set_const(cv, bits, ty);
+            }
+            return cv;
+        }
+        let ptr = if off == 0 {
+            base
+        } else {
+            let off_v = insert_const_int_before(func, before, ptr_int_ty, off as u128);
+            if let Some(k) = kb.as_deref_mut() {
+                k.set_const(off_v, off as u128, ptr_int_ty);
+            }
+            let est = func.insts.len() as u32;
+            let pv = func.alloc_value(est, TypeId::PTR, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[base.raw(), off_v.raw()]);
+            let piid = func.insert_inst_before(
+                before,
+                Inst {
+                    op: Opcode::PtrOffset,
+                    flags: InstFlags::NONE,
+                    result: pv,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            func.values[pv.index()].def = piid.raw();
+            record_user(users, base, piid);
+            record_user(users, off_v, piid);
+            created.push(piid);
+            pv
+        };
+        let est = func.insts.len() as u32;
+        let lv = func.alloc_value(est, ty, ValueFlags::NONE);
+        let (ops_start, ops_len) = func.push_operands(&[ptr.raw(), 1]);
+        let liid = func.insert_inst_before(
+            before,
+            Inst {
+                op: Opcode::Load,
+                flags: InstFlags::NONE,
+                result: lv,
+                ops_start,
+                ops_len,
+                aux: 0,
+            },
+        );
+        func.values[lv.index()].def = liid.raw();
+        record_user(users, ptr, liid);
+        created.push(liid);
+        lv
+    };
+
+    let mut diff_acc: Option<ValueId> = None;
+    for &(off, ty, blen) in chunks {
+        let a = load_chunk(func, users, &mut kb, &mut created, p1, off, ty, blen);
+        let b = load_chunk(func, users, &mut kb, &mut created, p2, off, ty, blen);
+        let est = func.insts.len() as u32;
+        let xv = func.alloc_value(est, ty, ValueFlags::NONE);
+        let (x_start, x_len) = func.push_operands(&[a.raw(), b.raw()]);
+        let xiid = func.insert_inst_before(
+            before,
+            Inst {
+                op: Opcode::Xor,
+                flags: InstFlags::NONE,
+                result: xv,
+                ops_start: x_start,
+                ops_len: x_len,
+                aux: 0,
+            },
+        );
+        func.values[xv.index()].def = xiid.raw();
+        record_user(users, a, xiid);
+        record_user(users, b, xiid);
+        created.push(xiid);
+
+        let term_v = if ty != diff_ty {
+            let est_z = func.insts.len() as u32;
+            let zv = func.alloc_value(est_z, diff_ty, ValueFlags::NONE);
+            let (z_start, z_len) = func.push_operands(&[xv.raw()]);
+            let ziid = func.insert_inst_before(
+                before,
+                Inst {
+                    op: Opcode::ZExt,
+                    flags: InstFlags::NONE,
+                    result: zv,
+                    ops_start: z_start,
+                    ops_len: z_len,
+                    aux: 0,
+                },
+            );
+            func.values[zv.index()].def = ziid.raw();
+            record_user(users, xv, ziid);
+            created.push(ziid);
+            zv
+        } else {
+            xv
+        };
+
+        diff_acc = Some(match diff_acc {
+            None => term_v,
+            Some(prev) => {
+                let est_o = func.insts.len() as u32;
+                let ov = func.alloc_value(est_o, diff_ty, ValueFlags::NONE);
+                let (o_start, o_len) = func.push_operands(&[prev.raw(), term_v.raw()]);
+                let oiid = func.insert_inst_before(
+                    before,
+                    Inst {
+                        op: Opcode::Or,
+                        flags: InstFlags::NONE,
+                        result: ov,
+                        ops_start: o_start,
+                        ops_len: o_len,
+                        aux: 0,
+                    },
+                );
+                func.values[ov.index()].def = oiid.raw();
+                record_user(users, prev, oiid);
+                record_user(users, term_v, oiid);
+                created.push(oiid);
+                ov
+            }
+        });
+    }
+
+    let diff = diff_acc.expect("non-empty memcmp chunk list");
+    let zero_v = insert_const_int_before(func, before, diff_ty, 0);
+    if let Some(k) = kb {
+        k.set_const(zero_v, 0, diff_ty);
+    }
+    let est_n = func.insts.len() as u32;
+    let neq_v = func.alloc_value(est_n, TypeId::I1, ValueFlags::NONE);
+    let (n_start, n_len) = func.push_operands(&[diff.raw(), zero_v.raw()]);
+    let niid = func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::ICmp,
+            flags: InstFlags::NONE,
+            result: neq_v,
+            ops_start: n_start,
+            ops_len: n_len,
+            aux: ICmpPred::Ne as u16,
+        },
+    );
+    func.values[neq_v.index()].def = niid.raw();
+    record_user(users, diff, niid);
+    record_user(users, zero_v, niid);
+    created.push(niid);
+
+    let final_v = if res_ty == TypeId::I1 {
+        neq_v
+    } else {
+        let est_r = func.insts.len() as u32;
+        let rv = func.alloc_value(est_r, res_ty, ValueFlags::NONE);
+        let (r_start, r_len) = func.push_operands(&[neq_v.raw()]);
+        let riid = func.insert_inst_before(
+            before,
+            Inst {
+                op: Opcode::ZExt,
+                flags: InstFlags::NONE,
+                result: rv,
+                ops_start: r_start,
+                ops_len: r_len,
+                aux: 0,
+            },
+        );
+        func.values[rv.index()].def = riid.raw();
+        record_user(users, neq_v, riid);
+        created.push(riid);
+        rv
+    };
+    (final_v, created)
 }
 
 fn is_sign_bit_lshr(func: &Function, v: ValueId) -> bool {
@@ -3921,6 +4346,179 @@ mod tests {
             assert!(
                 !ops.contains(&Opcode::ICmp),
                 "ICmp(Ne, LShr(x, 63), 0) must fold to Trunc and simplify under ZExt"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_inlines_memcmp_eq_zero_and_skips_ordering_cmp() {
+        fn memcmp_host(
+            mem: &mut wz_ir::ShadowMemory,
+            args: &[InterpValue],
+        ) -> Result<wz_ir::ExternAction, wz_ir::InterpError> {
+            let InterpValue::Ptr(p1) = args[0] else {
+                panic!("expected ptr arg0");
+            };
+            let InterpValue::Ptr(p2) = args[1] else {
+                panic!("expected ptr arg1");
+            };
+            let InterpValue::Int { bits, .. } = args[2] else {
+                panic!("expected int len");
+            };
+            let n = bits as usize;
+            let b1 = mem.read_alloc_bytes(p1.alloc.unwrap()).unwrap();
+            let b2 = mem.read_alloc_bytes(p2.alloc.unwrap()).unwrap();
+            let o1 = p1.offset as usize;
+            let o2 = p2.offset as usize;
+            let cmp = b1[o1..o1 + n].cmp(&b2[o2..o2 + n]);
+            let r = match cmp {
+                std::cmp::Ordering::Less => -1i32,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            Ok(wz_ir::ExternAction::Return(vec![InterpValue::i32(r)]))
+        }
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let needle_bytes = b"0123456789abcdefghijklmnopqrstuv";
+
+        for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 25, 32] {
+            let mut mb = ModuleBuilder::new(target);
+            let ro = if n == 0 {
+                mb.add_data("RO_LIT", 1, DataSection::Rodata, b"x".to_vec())
+            } else {
+                mb.add_data("RO_LIT", 1, DataSection::Rodata, needle_bytes[..n].to_vec())
+            };
+            let memcmp_fn = mb.declare_extern(
+                "memcmp",
+                wz_ir::Signature::new(
+                    vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                    vec![TypeId::I32],
+                    CallingConv::C,
+                ),
+            );
+            let fid = mb.declare_function(
+                "eq_rodata",
+                vec![TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let lit = fb.addr_of_data(ro);
+                let len = fb.const_int(TypeId::I64, n as u128);
+                let c = fb
+                    .call(memcmp_fn, &[p, lit, len], TypeId::I32, None, None)
+                    .unwrap();
+                let z = fb.const_zero(TypeId::I32);
+                let eq = fb.icmp(ICmpPred::Eq, c, z);
+                fb.ret(&[eq]);
+                fb.finish();
+            }
+
+            let before = mb.finish();
+            let mut after = before.clone();
+            let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Call),
+                "memcmp len={n} compared to 0 must be inlined"
+            );
+            if n > 0 {
+                // Ensure the `.rodata` operand was folded into a ConstInt rather than loaded.
+                let loads = f
+                    .block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count();
+                let expected_loads = match n {
+                    1 | 2 | 4 | 8 => 1,
+                    3 | 5..=7 | 9..=16 => 2,
+                    17..=24 => 3,
+                    25..=32 => 4,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    loads, expected_loads,
+                    "len={n} should load only the runtime pointer, folding .rodata side to ConstInt"
+                );
+            }
+
+            let mut samples: Vec<Vec<u8>> = vec![needle_bytes[..n].to_vec()];
+            if n > 0 {
+                let mut diff_first = needle_bytes[..n].to_vec();
+                diff_first[0] ^= 0x01;
+                samples.push(diff_first);
+                let mut diff_last = needle_bytes[..n].to_vec();
+                diff_last[n - 1] ^= 0x80;
+                samples.push(diff_last);
+            }
+            for buf in samples {
+                let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+                ib.register_extern("memcmp", memcmp_host);
+                let bp = ib.memory_mut().alloc_external(&buf, 1, false);
+                let ob = ib.run(fid, &[InterpValue::Ptr(bp)]).unwrap();
+
+                let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+                ia.register_extern("memcmp", memcmp_host);
+                let ap = ia.memory_mut().alloc_external(&buf, 1, false);
+                let oa = ia.run(fid, &[InterpValue::Ptr(ap)]).unwrap();
+                assert_eq!(ob.status, oa.status, "memcmp mismatch for len={n}");
+            }
+        }
+
+        // Negative test: ordering comparison (`< 0`) must NOT inline `memcmp`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let ro = mb.add_data("RO_AREA", 1, DataSection::Rodata, b"areaName".to_vec());
+            let memcmp_fn = mb.declare_extern(
+                "memcmp",
+                wz_ir::Signature::new(
+                    vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                    vec![TypeId::I32],
+                    CallingConv::C,
+                ),
+            );
+            let fid = mb.declare_function(
+                "lt_rodata",
+                vec![TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let lit = fb.addr_of_data(ro);
+                let len = fb.const_int(TypeId::I64, 8);
+                let c = fb
+                    .call(memcmp_fn, &[p, lit, len], TypeId::I32, None, None)
+                    .unwrap();
+                let z = fb.const_zero(TypeId::I32);
+                let lt = fb.icmp(ICmpPred::Slt, c, z);
+                fb.ret(&[lt]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Call),
+                "memcmp used in ordering comparison (< 0) must NOT be rewritten"
             );
         }
     }
