@@ -87,6 +87,59 @@ fn match_vec_movi_imm(lane: LaneType, bits: u64) -> Option<(VArr, u8, u8, bool)>
     }
 }
 
+/// Expands an integer `VecSplat(const)` into its 16-byte pattern whenever it can
+/// be materialized by a single NEON `movi`/`mvni` (byte-repeated, `i16`, or `i32`).
+pub(crate) fn vec_splat_const_bytes(lane: LaneType, bits: u64) -> Option<[u8; 16]> {
+    if !lane.is_int() {
+        return None;
+    }
+    let lb = lane.bytes() as usize;
+    let le = bits.to_le_bytes();
+    if le[..lb].iter().all(|&b| b == le[0]) {
+        return Some([le[0]; 16]);
+    }
+    if match_vec_movi_imm(lane, bits).is_some() {
+        let mut out = [0u8; 16];
+        for chunk in out.chunks_exact_mut(lb) {
+            chunk.copy_from_slice(&le[..lb]);
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Recognizes a 16-byte constant encodable as a single NEON `movi`/`mvni` instruction
+/// (all-zero, byte-repeated, or repeated `i16`/`i32` lane pattern).
+pub(crate) fn match_vec_movi_bytes(bytes: [u8; 16]) -> Option<(VArr, u8, u8, bool)> {
+    if bytes == [0u8; 16] {
+        return Some((VArr::D2, 0, 0, false));
+    }
+    if bytes.iter().all(|&b| b == bytes[0]) {
+        return Some((VArr::B16, bytes[0], 0, false));
+    }
+    let h0 = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .all(|&c| u16::from_le_bytes(c) == h0)
+        && let Some(m) = match_vec_movi_imm(LaneType::I16, u64::from(h0))
+    {
+        return Some(m);
+    }
+    let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&c| u32::from_le_bytes(c) == w0)
+        && let Some(m) = match_vec_movi_imm(LaneType::I32, u64::from(w0))
+    {
+        return Some(m);
+    }
+    None
+}
+
 /// Returns `true` if `v` is guaranteed to hold all-zeros (`0x00..00`) or
 /// all-ones (`0xFF..FF`) in every vector lane (`ICmp`/`FCmp` and bitwise
 /// combinations thereof).
@@ -121,6 +174,14 @@ impl Lower<'_> {
     // --------------------------------------------------------- helpers
 
     pub(crate) fn vconst(&mut self, bytes: [u8; 16]) -> VReg {
+        if !self.is_o0
+            && !self.cfg.blocks[self.cur as usize].cold
+            && let Some(&(def_mb, r)) = self.hoisted_vconsts.get(&bytes)
+            && (self.cur == def_mb || self.cfg.blocks[self.cur as usize].loop_depth > 0)
+            && self.cfg.dominates(def_mb, self.cur)
+        {
+            return r;
+        }
         if !self.is_o0
             && let Some(&(_, r)) = self.block_vconst_cache.iter().find(|&&(b, _)| b == bytes)
         {
@@ -349,29 +410,15 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
-        // Avoid `mov w/x, #imm; dup` for byte-repeated and `movi`/`mvni`-encodable constants.
+        // Avoid `mov w/x, #imm; dup` for byte-repeated and `movi`/`mvni`-encodable constants,
+        // routing them through `vconst` for per-block CSE and loop-invariant hoisting.
         if lane.is_int()
             && let Some(c) = self.const_int(scalar)
+            && let Some(bytes) = vec_splat_const_bytes(lane, c as u64)
         {
-            let lb = lane.bytes() as usize;
-            let le = (c as u64).to_le_bytes();
-            if le[..lb].iter().all(|&b| b == le[0]) {
-                let d = self.vconst([le[0]; 16]);
-                self.set(res, vec![d; chunks]);
-                return Ok(());
-            }
-            if let Some((m_arr, imm8, shift, invert)) = match_vec_movi_imm(lane, c as u64) {
-                let d = self.new_f();
-                self.real(|o| A64Inst::VecMovi {
-                    arr: m_arr,
-                    rd: o.dv(d),
-                    imm8,
-                    shift,
-                    invert,
-                });
-                self.set(res, vec![d; chunks]);
-                return Ok(());
-            }
+            let d = self.vconst(bytes);
+            self.set(res, vec![d; chunks]);
+            return Ok(());
         }
         let rs = self.reg(scalar)?;
         let d = self.new_f();

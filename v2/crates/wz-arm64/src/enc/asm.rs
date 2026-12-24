@@ -1372,6 +1372,339 @@ impl Assembler {
         self.items = new_items;
     }
 
+    /// Eliminates redundant `tst xN, #0x8888_8888_8888_8888` before `b.eq`/`b.ne` when `xN`
+    /// came from `fmov xN, dT` of `shrn vT.8b, vM.8h, #4` narrowing a known `0x00`/`0xFF`
+    /// vector comparison mask (every nibble is guaranteed `0x0` or `0xF`, so `cbz`/`cbnz xN`
+    /// is exact). Only rewrites `Item::Word` + `Item::Branch(BCond(Eq|Ne))` when fallthrough
+    /// is immediately a block boundary (`Item::Bind`) or unconditional `Item::Branch(B)`.
+    pub fn peephole_elide_shrn_tst_0x8888(&mut self) {
+        use super::inst::{LogicImmOp, LogicOp, VecShiftOp};
+        use super::regs::FpSize;
+        if self.items.len() < 3 {
+            return;
+        }
+        let shrn_base = encode(&A64Inst::VecShiftImm {
+            op: VecShiftOp::Shrn,
+            arr: VArr::B8,
+            rd: VReg::new(0),
+            rn: VReg::new(0),
+            shift: 4,
+        });
+        let fmov_d_x_base = encode(&A64Inst::FmovToGpr {
+            size: FpSize::D,
+            int_size: Size::X,
+            rd: Gpr::new(0),
+            rn: VReg::new(0),
+        });
+        let tst_8888_base = encode(
+            &A64Inst::logic_imm(
+                LogicImmOp::Ands,
+                Size::X,
+                Gpr::ZR,
+                Gpr::new(0),
+                0x8888_8888_8888_8888,
+            )
+            .expect("0x8888_8888_8888_8888 is a valid bitmask"),
+        );
+        let and_x_base = encode(&A64Inst::logic(
+            LogicOp::And,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            Gpr::new(0),
+        ));
+        let orr_x_base = encode(&A64Inst::logic(
+            LogicOp::Orr,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            Gpr::new(0),
+        ));
+        let eor_x_base = encode(&A64Inst::logic(
+            LogicOp::Eor,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            Gpr::new(0),
+        ));
+
+        let clear_dst_word = |w: u32, pure_v: &mut u32, nib_v: &mut u32, nib_g: &mut u32| {
+            let rd = w & 0x1F;
+            let rt2 = (w >> 10) & 0x1F;
+            // Whitelist only non-atomic scalar/vector load/store forms:
+            // 1. Unsigned-offset load/store.
+            if (w & 0x3B00_0000) == 0x3900_0000 {
+                let is_vec = (w & 0x0400_0000) != 0;
+                if is_vec {
+                    *pure_v &= !(1u32 << rd);
+                    *nib_v &= !(1u32 << rd);
+                } else if rd < 31 {
+                    *nib_g &= !(1u32 << rd);
+                }
+                return;
+            }
+            // 2. Unscaled / pre-index / post-index / unprivileged / reg-offset single load/store
+            //    (excluding LSE atomics and PAC LDRAA/LDRAB).
+            if (w & 0x3B00_0000) == 0x3800_0000
+                && ((w & 0x0020_0000) == 0 || (w & 0x0000_0C00) == 0x0000_0800)
+            {
+                let is_vec = (w & 0x0400_0000) != 0;
+                if is_vec {
+                    *pure_v &= !(1u32 << rd);
+                    *nib_v &= !(1u32 << rd);
+                } else if rd < 31 {
+                    *nib_g &= !(1u32 << rd);
+                }
+                // Pre-index / post-index writeback updates base register `Rn`.
+                if (w & 0x0020_0400) == 0x0000_0400 {
+                    let rn = (w >> 5) & 0x1F;
+                    if rn < 31 {
+                        *nib_g &= !(1u32 << rn);
+                    }
+                }
+                return;
+            }
+            // 3. Load/store pair (offset, pre-index, post-index, non-temporal).
+            if (w & 0x3A00_0000) == 0x2800_0000 {
+                let is_vec = (w & 0x0400_0000) != 0;
+                if is_vec {
+                    *pure_v &= !(1u32 << rd);
+                    *nib_v &= !(1u32 << rd);
+                    *pure_v &= !(1u32 << rt2);
+                    *nib_v &= !(1u32 << rt2);
+                } else {
+                    if rd < 31 {
+                        *nib_g &= !(1u32 << rd);
+                    }
+                    if rt2 < 31 {
+                        *nib_g &= !(1u32 << rt2);
+                    }
+                }
+                // Post-index (0b001) / pre-index (0b011) writeback updates base register `Rn`.
+                if matches!((w >> 23) & 0x7, 0b001 | 0b011) {
+                    let rn = (w >> 5) & 0x1F;
+                    if rn < 31 {
+                        *nib_g &= !(1u32 << rn);
+                    }
+                }
+                return;
+            }
+            if (w & 0x1C00_0000) == 0x1000_0000 || (w & 0x0E00_0000) == 0x0A00_0000 {
+                // Scalar integer data processing: clear destination GPR only.
+                if rd < 31 {
+                    *nib_g &= !(1u32 << rd);
+                }
+                return;
+            }
+            // Fail closed on all other instructions (LD1/ST1, exclusives, LSE atomics, etc.).
+            *pure_v = 0;
+            *nib_v = 0;
+            *nib_g = 0;
+        };
+
+        let update_state = |w: u32, pure_v: &mut u32, nib_v: &mut u32, nib_g: &mut u32| {
+            let rd = (w & 0x1F) as usize;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            let rm = ((w >> 16) & 0x1F) as usize;
+            if (w & 0xFFFF_FC00) == shrn_base {
+                let src_pure = ((*pure_v >> rn) & 1) != 0;
+                *pure_v &= !(1u32 << rd);
+                if src_pure {
+                    *nib_v |= 1u32 << rd;
+                } else {
+                    *nib_v &= !(1u32 << rd);
+                }
+                return;
+            }
+            if (w & 0xFFFF_FC00) == fmov_d_x_base {
+                if rd < 31 {
+                    if ((*nib_v >> rn) & 1) != 0 {
+                        *nib_g |= 1u32 << rd;
+                    } else {
+                        *nib_g &= !(1u32 << rd);
+                    }
+                }
+                return;
+            }
+            if (w & 0x9F20_0400) == 0x0E20_0400 {
+                let q = (w >> 30) & 1;
+                let u = (w >> 29) & 1;
+                let size = (w >> 22) & 3;
+                let opcode = (w >> 11) & 0x1F;
+                *nib_v &= !(1u32 << rd);
+                if q == 1 {
+                    let is_cmp = matches!(
+                        (u, opcode),
+                        (1, 0b10001) // cmeq
+                            | (0, 0b10001) // cmtst
+                            | (0, 0b00110) // cmgt
+                            | (1, 0b00110) // cmhi
+                            | (0, 0b00111) // cmge
+                            | (1, 0b00111) // cmhs
+                            | (1, 0b11100) // fcmge / fcmgt
+                    ) || (u == 0 && opcode == 0b11100 && size < 2); // fcmeq (exclude fmulx)
+                    if is_cmp {
+                        *pure_v |= 1u32 << rd;
+                        return;
+                    }
+                    let is_logic_closed = opcode == 0b00011
+                        && matches!((u, size), (0, 0) | (0, 1) | (0, 2) | (0, 3) | (1, 0));
+                    if is_logic_closed {
+                        if ((*pure_v >> rn) & 1) != 0 && ((*pure_v >> rm) & 1) != 0 {
+                            *pure_v |= 1u32 << rd;
+                        } else {
+                            *pure_v &= !(1u32 << rd);
+                        }
+                        return;
+                    }
+                }
+                *pure_v &= !(1u32 << rd);
+                return;
+            }
+            if (w & 0x9F3E_0C00) == 0x0E20_0800 {
+                let q = (w >> 30) & 1;
+                let u = (w >> 29) & 1;
+                let size = (w >> 22) & 3;
+                let opcode = (w >> 12) & 0x1F;
+                *nib_v &= !(1u32 << rd);
+                if q == 1 {
+                    let is_cmp_zero = matches!(
+                        (u, opcode),
+                        (0, 0b01001) // cmeq #0
+                            | (1, 0b01000) // cmge #0
+                            | (0, 0b01000) // cmgt #0
+                            | (1, 0b01001) // cmle #0
+                            | (0, 0b01010) // cmlt #0
+                    );
+                    if is_cmp_zero {
+                        *pure_v |= 1u32 << rd;
+                        return;
+                    }
+                    if u == 1 && size == 0 && opcode == 0b00101 {
+                        // `not.16b`
+                        if ((*pure_v >> rn) & 1) != 0 {
+                            *pure_v |= 1u32 << rd;
+                        } else {
+                            *pure_v &= !(1u32 << rd);
+                        }
+                        return;
+                    }
+                }
+                *pure_v &= !(1u32 << rd);
+                return;
+            }
+            let base_masked = w & 0xFFE0_FC00;
+            if (base_masked == and_x_base || base_masked == orr_x_base || base_masked == eor_x_base)
+                && rd < 31
+            {
+                if rn < 31
+                    && rm < 31
+                    && ((*nib_g >> rn) & 1) != 0
+                    && ((*nib_g >> rm) & 1) != 0
+                {
+                    *nib_g |= 1u32 << rd;
+                } else {
+                    *nib_g &= !(1u32 << rd);
+                }
+                return;
+            }
+            clear_dst_word(w, pure_v, nib_v, nib_g);
+        };
+
+        let n = self.items.len();
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut pure_v = 0u32;
+        let mut nib_v = 0u32;
+        let mut nib_g = 0u32;
+        let mut i = 0usize;
+        let mut changed = false;
+
+        while i < n {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            if i + 2 < n
+                && let Item::Word(w_tst) = self.items[i]
+                && (w_tst & 0xFFFF_FC1F) == tst_8888_base
+                && let Item::Branch {
+                    kind: BranchKind::BCond(cond @ (Cond::Eq | Cond::Ne)),
+                    target,
+                } = self.items[i + 1]
+                && matches!(
+                    self.items[i + 2],
+                    Item::Bind(_) | Item::Branch { kind: BranchKind::B, .. }
+                )
+            {
+                let rn = ((w_tst >> 5) & 0x1F) as usize;
+                if rn < 31 && ((nib_g >> rn) & 1) != 0 {
+                    if has_anchors {
+                        idx_map[i + 1] = new_items.len() as u32;
+                    }
+                    new_items.push(Item::Branch {
+                        kind: BranchKind::Cbz {
+                            nonzero: cond == Cond::Ne,
+                            size: Size::X,
+                            rt: Gpr::new(rn as u8),
+                        },
+                        target,
+                    });
+                    changed = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            match &self.items[i] {
+                Item::Word(w) => {
+                    update_state(*w, &mut pure_v, &mut nib_v, &mut nib_g);
+                }
+                Item::PinnedWord(_) => {
+                    pure_v = 0;
+                    nib_v = 0;
+                    nib_g = 0;
+                }
+                Item::PoolLoad { dst, .. } => match *dst {
+                    PoolDst::W(g) | PoolDst::X(g) => {
+                        if g.index() < 31 {
+                            nib_g &= !(1u32 << g.index());
+                        }
+                    }
+                    PoolDst::S(v) | PoolDst::D(v) | PoolDst::Q(v) => {
+                        pure_v &= !(1u32 << v.hw());
+                        nib_v &= !(1u32 << v.hw());
+                    }
+                },
+                _ => {
+                    pure_v = 0;
+                    nib_v = 0;
+                    nib_g = 0;
+                }
+            }
+            new_items.push(self.items[i].clone());
+            i += 1;
+        }
+        if !changed {
+            return;
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
     /// Post-regalloc peephole pass that removes redundant `mov wR, wR` (`orr wR, wzr, wR`)
     /// immediately following an `Item::Word` instruction that already guarantees bits `63..32`
     /// of `xR` are zero (any 32-bit GPR write such as `umov w`, `fmov w`, `ldrb`/`ldrh`/`ldr w`,
@@ -2113,6 +2446,59 @@ mod debug_anchor_tests {
         );
         // Debug anchors 1 and 2 collapse onto offset 0 (keeping latest ir_raw=2); anchor 99 tracks offset 52.
         assert_eq!(out.debug_offsets, vec![(2, 0), (99, 52)]);
+    }
+
+    #[test]
+    fn peephole_elides_tst_0x8888_after_shrn_of_vec_cmp_mask() {
+        use crate::enc::inst::{LogicImmOp, VecBinOp, VecShiftOp};
+        use crate::enc::regs::FpSize;
+
+        let mut a = Assembler::new();
+        let target = a.new_label();
+        let v0 = VReg::new(0);
+        let v1 = VReg::new(1);
+        let v2 = VReg::new(2);
+        let x9 = Gpr::new(9);
+        a.emit(A64Inst::vec(VecBinOp::Cmeq, VArr::B16, v2, v0, v1));
+        a.emit(A64Inst::VecShiftImm {
+            op: VecShiftOp::Shrn,
+            arr: VArr::B8,
+            rd: v2,
+            rn: v2,
+            shift: 4,
+        });
+        a.emit(A64Inst::FmovToGpr {
+            size: FpSize::D,
+            int_size: Size::X,
+            rd: x9,
+            rn: v2,
+        });
+        a.emit(
+            A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, x9, 0x8888_8888_8888_8888)
+                .unwrap(),
+        );
+        a.b_cond(Cond::Ne, target);
+        a.bind(target);
+        a.emit(A64Inst::ret());
+        a.peephole_elide_shrn_tst_0x8888();
+        let out = a.finish().unwrap();
+        let ws: Vec<u32> = out
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws.len(), 5, "tst #0x8888... + b.ne must fold to cbnz: {ws:#x?}");
+        assert_eq!(
+            ws[3],
+            encode(&A64Inst::Cbz {
+                nonzero: true,
+                size: Size::X,
+                rt: x9,
+                offset: 4,
+            })
+        );
     }
 
     #[test]

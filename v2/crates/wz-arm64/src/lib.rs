@@ -31,6 +31,7 @@ pub mod vcode;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wz_ir::{FuncEntry, FuncId, GlobalRef, Linkage as IrLinkage, Module};
@@ -271,8 +272,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         return Err(CodegenError::unsupported("module-level global_asm"));
     }
     let mi = isel::ModuleInfo::new(module, ctx);
-    let prepared_env = wz_regalloc::PreparedEnv::new(regs::env_for_os(module.target.os))
-        .map_err(|e| CodegenError::new(format!("wz-arm64: invalid regalloc env: {e}")))?;
+    let prepared_env = cached_prepared_env(module.target.os)?;
     // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
     // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
     // cache hits carry `code_end = 0` so cold-tail outlining safely skips them while still
@@ -311,7 +311,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             } else {
                 None
             };
-            let (cf, meta) = compile_one(&mi, &prepared_env, f, ctx, opt_level, alloc)
+            let (cf, meta) = compile_one(&mi, prepared_env, f, ctx, opt_level, alloc)
                 .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
                 hook.store(&sym_ctx, f, &cf, tok);
@@ -659,6 +659,25 @@ pub fn compile_module_to_jit_bundle(
     Ok(build_jit_patch_bundle(&jit_funcs, &jit_datas))
 }
 
+fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    static MACOS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+    static LINUX: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+    static WINDOWS: OnceLock<Result<wz_regalloc::PreparedEnv, String>> = OnceLock::new();
+    let slot = match os {
+        Os::MacOs => &MACOS,
+        Os::Linux => &LINUX,
+        Os::Windows => &WINDOWS,
+    };
+    match slot.get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::env_for_os(os)).map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(CodegenError::new(format!(
+            "wz-arm64: invalid regalloc env: {msg}"
+        ))),
+    }
+}
+
 fn compile_one(
     mi: &isel::ModuleInfo<'_>,
     env: &wz_regalloc::PreparedEnv,
@@ -740,6 +759,7 @@ fn compile_one(
         has_shrink_wrap: emitted.has_shrink_wrap,
         has_literal_pool: emitted.has_literal_pool,
         has_out_args: lowered.out_args > 0,
+        is_cold: f.meta.cold,
     };
     Ok((cf, meta))
 }
@@ -1108,8 +1128,16 @@ mod parallel_tests {
             fb.switch_to_block(fast);
             fb.ret(&[x]);
             fb.switch_to_block(slow);
-            let r = fb.call(ext_slow, &[x], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
+            let r0 = fb.call(ext_slow, &[x], TypeId::I64, None, None).unwrap();
+            let r1 = fb.call(ext_slow, &[r0], TypeId::I64, None, None).unwrap();
+            let r2 = fb.call(ext_slow, &[r1], TypeId::I64, None, None).unwrap();
+            let r3 = fb.call(ext_slow, &[r2], TypeId::I64, None, None).unwrap();
+            let r4 = fb.call(ext_slow, &[r3], TypeId::I64, None, None).unwrap();
+            let s1 = fb.add(r0, r1);
+            let s2 = fb.add(s1, r2);
+            let s3 = fb.add(s2, r3);
+            let s4 = fb.add(s3, r4);
+            fb.ret(&[s4]);
             fb.finish();
             fid
         };

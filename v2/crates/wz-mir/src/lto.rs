@@ -2437,9 +2437,10 @@ fn encode_dedup_func_ref(
     self_fid: FuncId,
     fid: FuncId,
     ctx: &DedupGlobalContext<'_>,
+    allow_self: bool,
     enc: &mut DedupEncoder,
 ) -> Option<()> {
-    if fid == self_fid {
+    if allow_self && fid == self_fid {
         enc.u8(DEDUP_TAG_SELF_FUNC);
         return Some(());
     }
@@ -2582,7 +2583,7 @@ fn encode_dedup_global_ref_inner(
     match gref {
         GlobalRef::Func(fid) => {
             enc.u8(0);
-            encode_dedup_func_ref(env.m, env.self_fid, fid, env.ctx, enc)
+            encode_dedup_func_ref(env.m, env.self_fid, fid, env.ctx, false, enc)
         }
         GlobalRef::Data(did) => {
             enc.u8(1);
@@ -2636,7 +2637,7 @@ fn canonicalize_func_for_dedup(
         None => enc.u8(0),
         Some(pers) => {
             enc.u8(1);
-            encode_dedup_func_ref(m, func.id, pers, ctx, &mut enc)?;
+            encode_dedup_func_ref(m, func.id, pers, ctx, false, &mut enc)?;
         }
     }
     enc.u32(m.meta.fn_aligns.get(&func.id).copied().unwrap_or(0));
@@ -2844,7 +2845,11 @@ fn canonicalize_func_for_dedup(
                     let cd = func.aux_calls.get(inst.aux as usize)?;
                     match &cd.target {
                         CallTarget::Direct(callee) => {
-                            encode_dedup_func_ref(m, func.id, *callee, ctx, &mut enc)?;
+                            let allow_self = matches!(
+                                inst.op,
+                                Opcode::Call | Opcode::TailCall | Opcode::Invoke
+                            );
+                            encode_dedup_func_ref(m, func.id, *callee, ctx, allow_self, &mut enc)?;
                         }
                         CallTarget::Indirect(sig) => {
                             enc.u8(DEDUP_TAG_INDIRECT_CALL);
@@ -2886,7 +2891,7 @@ fn canonicalize_func_for_dedup(
                         is_cleanup,
                         clauses,
                     } => {
-                        encode_dedup_func_ref(m, func.id, *personality, ctx, &mut enc)?;
+                        encode_dedup_func_ref(m, func.id, *personality, ctx, false, &mut enc)?;
                         enc.bool(*is_cleanup);
                         enc.u32(clauses.len() as u32);
                         for clause in clauses {
@@ -3207,6 +3212,13 @@ fn collect_pinned_func_names<'a>(
             pin_fid(ir, fid, &mut pinned);
         }
         for d in &ir.data_objects {
+            if d.name.starts_with("__wz_vtable_")
+                && is_local_linkage(d.linkage)
+                && d.section == DataSection::Rodata
+                && !d.writable
+            {
+                continue;
+            }
             for r in &d.relocs {
                 if let GlobalRef::Func(fid) = r.target {
                     pin_fid(ir, fid, &mut pinned);
@@ -4432,7 +4444,17 @@ pub fn merge_and_icf_post_late_partitions(
         let mut cache = wz_opt::pipeline::AnalysisCache::new();
         let icf_res = {
             use wz_opt::pipeline::ModulePass;
-            wz_opt::passes::BisimulationIcfPass.run(&mut merged_ir, &icf_cfg, &mut cache, None)
+            wz_opt::passes::InvokeToCallPass
+                .run(&mut merged_ir, &icf_cfg, &mut cache, None)
+                .and_then(|preserved| {
+                    cache.invalidate_module(preserved);
+                    wz_opt::passes::BisimulationIcfPass.run(
+                        &mut merged_ir,
+                        &icf_cfg,
+                        &mut cache,
+                        None,
+                    )
+                })
         };
         if has_meta {
             let mut name_to_fid: FxHashMap<&str, FuncId> =
@@ -10713,5 +10735,281 @@ mod tests {
             mk_mod(1, "_RNvCs1_test4eh_b", false, false, Some(true)),
         ];
         assert_eq!(dedup_identical_functions(&mut eh_inputs), 0);
+    }
+
+    #[test]
+    fn dedup_identical_functions_merges_direct_self_recursion_and_keeps_self_addr_distinct() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let rec_sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let ptr_sig = Signature::new(vec![], vec![TypeId::PTR], target.default_c_call_conv());
+
+        let mk_rec_mod = |m_idx: usize, rec_name: &str, caller_name: &str| {
+            let mut ir = Module::new(target);
+            let rec_fid = ir.define_function(rec_name, rec_sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(rec_fid).unwrap();
+                f.meta.linkage = Linkage::Internal;
+                f.meta.address_significant = false;
+                let mut b = FunctionBuilder::new(f);
+                let entry = b.create_block();
+                let base = b.create_block();
+                let step = b.create_block();
+                b.switch_to_block(entry);
+                let p = b.param(0);
+                let z = b.const_int(TypeId::I64, 0);
+                let is_zero = b.icmp(wz_ir::ICmpPred::Eq, p, z);
+                b.branch(is_zero, base, step);
+                b.switch_to_block(base);
+                b.ret(&[z]);
+                b.switch_to_block(step);
+                let neg_one = b.const_int(TypeId::I64, u64::MAX as u128);
+                let next = b.add(p, neg_one);
+                let r = b.call(rec_fid, &[next], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            let caller_fid = ir.define_function(caller_name, rec_sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(caller_fid).unwrap();
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p = b.param(0);
+                let r = b.call(rec_fid, &[p], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            (
+                rec_fid,
+                LtoInputModule {
+                    crate_name: format!("c{m_idx}"),
+                    is_local: false,
+                    ir,
+                    meta: WzModuleMeta {
+                        module_name: format!("m{m_idx}"),
+                        ..WzModuleMeta::default()
+                    },
+                },
+            )
+        };
+
+        let (rec0_fid, m0) = mk_rec_mod(0, "_RNvCs1_test3rec__wzm0_f0", "caller_0");
+        let (rec1_fid, m1) = mk_rec_mod(1, "_RNvCs1_test3rec__wzm1_f1", "caller_1");
+        let mut inputs = vec![m0, m1];
+        assert_eq!(dedup_identical_functions(&mut inputs), 1);
+        verify_module(&inputs[0].ir).expect("winner module must verify");
+        verify_module(&inputs[1].ir).expect("deduped caller module must verify");
+
+        let winner = &inputs[0]
+            .ir
+            .defined_func(rec0_fid)
+            .expect("winner must remain defined");
+        assert!(winner.name.starts_with("__wzdedup_"));
+        let has_self_call = winner.insts.iter().any(|inst| {
+            inst.op == Opcode::Call
+                && winner
+                    .aux_calls
+                    .get(inst.aux as usize)
+                    .is_some_and(|cd| cd.target == CallTarget::Direct(rec0_fid))
+        });
+        assert!(has_self_call, "winner must still recursively call itself");
+        let FuncEntry::Extern(ei) = inputs[1].ir.func_index[rec1_fid.index()] else {
+            panic!("duplicate recursive function must become an ExternFunc");
+        };
+        assert_eq!(inputs[1].ir.extern_funcs[ei as usize].name, winner.name);
+
+        // Partition variant must also deduplicate identical direct self-recursion.
+        let (_, pm0) = mk_rec_mod(0, "_RNvCs1_test3rec__wzm2_f11", "pcaller_0");
+        let (_, pm1) = mk_rec_mod(1, "_RNvCs1_test3rec__wzm4_f45", "pcaller_1");
+        let mut parts = vec![(pm0.ir, pm0.meta), (pm1.ir, pm1.meta)];
+        assert_eq!(dedup_identical_partition_functions(&mut parts), 1);
+        verify_module(&parts[0].0).expect("partition winner must verify");
+        verify_module(&parts[1].0).expect("partition caller must verify");
+
+        // `AddrOfGlobal(self)` must NOT be canonicalized as a self-call.
+        let mk_self_ptr_mod = |m_idx: usize, name: &str| {
+            let mut ir = Module::new(target);
+            let fid = ir.define_function(name, ptr_sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = Linkage::Internal;
+            f.meta.address_significant = false;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let fp = b.addr_of_func(fid);
+            b.ret(&[fp]);
+            b.finish();
+            LtoInputModule {
+                crate_name: format!("c{m_idx}"),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta {
+                    module_name: format!("m{m_idx}"),
+                    ..WzModuleMeta::default()
+                },
+            }
+        };
+        let mut self_ptr_inputs = vec![
+            mk_self_ptr_mod(0, "_RNvCs1_test7selfptr__wzm0_f0"),
+            mk_self_ptr_mod(1, "_RNvCs1_test7selfptr__wzm1_f1"),
+        ];
+        assert_eq!(dedup_identical_functions(&mut self_ptr_inputs), 0);
+    }
+
+    #[test]
+    fn collect_pinned_func_names_unpins_wz_vtable_slots_only() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], target.default_c_call_conv());
+        let mut ir = Module::new(target);
+        let mk_fn = |ir: &mut Module, name: &str| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = Linkage::Internal;
+            f.meta.address_significant = true;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let v = b.const_int(TypeId::I64, 7);
+            b.ret(&[v]);
+            b.finish();
+            fid
+        };
+        let vt_fn = mk_fn(&mut ir, "_RNvCs1_test7vt_slot");
+        let data_fn = mk_fn(&mut ir, "_RNvCs1_test7data_fn");
+
+        let vt = ir.add_data_object("__wz_vtable_test0", 8, DataSection::Rodata, vec![0u8; 8]);
+        ir.data_objects[vt.index()].linkage = Linkage::Internal;
+        ir.data_objects[vt.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(vt_fn), 0));
+
+        let user_vt_fn = mk_fn(&mut ir, "_RNvCs1_test7user_vt");
+        let user_vt = ir.add_data_object("__wz_vtable_user_ext", 8, DataSection::Rodata, vec![0u8; 8]);
+        ir.data_objects[user_vt.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(user_vt_fn), 0));
+
+        let non_vt = ir.add_data_object("NON_VTABLE_TBL", 8, DataSection::Rodata, vec![0u8; 8]);
+        ir.data_objects[non_vt.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(data_fn), 0));
+
+        let mut inputs = vec![LtoInputModule {
+            crate_name: "k".to_owned(),
+            is_local: true,
+            ir,
+            meta: WzModuleMeta {
+                module_name: "m0".to_owned(),
+                ..WzModuleMeta::default()
+            },
+        }];
+        let changed = mark_non_addr_taken_functions_unnamed_addr(&mut inputs, &FxHashSet::default());
+        assert_eq!(changed, 1);
+        assert!(
+            !inputs[0].ir.defined_func(vt_fn).unwrap().meta.address_significant,
+            "local rodata __wz_vtable_* relocation must not pin method slot identity"
+        );
+        assert!(
+            inputs[0].ir.defined_func(user_vt_fn).unwrap().meta.address_significant,
+            "external user __wz_vtable_* static must continue to pin function identity"
+        );
+        assert!(
+            inputs[0].ir.defined_func(data_fn).unwrap().meta.address_significant,
+            "non-vtable data relocation must continue to pin function identity"
+        );
+    }
+
+    #[test]
+    fn merge_and_icf_post_late_partitions_runs_invoke_to_call_cross_partition() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let pers_sig = Signature::new(vec![], vec![TypeId::I32], target.default_c_call_conv());
+
+        let mut p0 = Module::new(target);
+        let pers = p0.declare_extern_func("rust_eh_personality", pers_sig);
+        let p0_leaf_ext = p0.declare_extern_func("cross_nounwind_leaf", sig.clone());
+        let main_id = p0.define_function("main", sig.clone(), None);
+        {
+            let f = p0.defined_func_mut(main_id).unwrap();
+            f.meta.personality = Some(pers);
+            let mut b = FunctionBuilder::new(f);
+            let entry = b.create_block();
+            let normal = b.create_block();
+            let unwind = b.create_block();
+            b.switch_to_block(entry);
+            let p = b.param(0);
+            let (_, res) = b.invoke(p0_leaf_ext, &[p], TypeId::I64, normal, unwind, None, None);
+            let res = res.unwrap();
+            b.switch_to_block(normal);
+            b.ret(&[res]);
+            b.switch_to_block(unwind);
+            let (_, lp) = b.landingpad(TypeId::PTR, pers, true, Vec::new());
+            b.resume(lp);
+            b.finish();
+        }
+        let m0 = WzModuleMeta {
+            module_name: "k.wz_lto_p0".to_owned(),
+            ..WzModuleMeta::default()
+        };
+
+        let mut p1 = Module::new(target);
+        let leaf_id = p1.define_function("cross_nounwind_leaf", sig, None);
+        {
+            let f = p1.defined_func_mut(leaf_id).unwrap();
+            f.meta.linkage = Linkage::External;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            let one = b.const_int(TypeId::I64, 1);
+            let s = b.add(p, one);
+            b.ret(&[s]);
+            b.finish();
+        }
+        let m1 = WzModuleMeta {
+            module_name: "k.wz_lto_p1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+
+        let ext_roots: HashSet<String> = ["main".to_owned()].into_iter().collect();
+        let ext_roots_fx: FxHashSet<String> = ext_roots.iter().cloned().collect();
+        let (merged, _) = merge_and_icf_post_late_partitions(
+            vec![(p0, m0), (p1, m1)],
+            &ext_roots,
+            &ext_roots_fx,
+            OptLevel::Default,
+            1,
+        )
+        .expect("post-late merge + InvokeToCall + global ICF must succeed");
+
+        verify_module(&merged).expect("merged module must verify");
+        let main_fn = merged
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main must survive");
+        assert_eq!(
+            main_fn.insts.iter().filter(|i| i.op == Opcode::Invoke).count(),
+            0,
+            "cross-partition nounwind Invoke must collapse to Call after merge"
+        );
+        assert_eq!(
+            main_fn.insts.iter().filter(|i| i.op == Opcode::LandingPad).count(),
+            0,
+            "orphaned LandingPad must be pruned after InvokeToCall"
+        );
+        assert_eq!(
+            main_fn.insts.iter().filter(|i| i.op == Opcode::Call).count(),
+            1
+        );
+        assert_eq!(main_fn.meta.personality, None);
     }
 }

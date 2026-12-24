@@ -1509,10 +1509,18 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                 meta.calling_conv = CallingConv::Naked;
             }
         }
-        // Rust `drop_in_place` glue pointers have explicitly non-unique identity.
+        // Rust `drop_in_place` glue and compiler-synthesized shims (matching
+        // `rustc_codegen_llvm`'s `UnnamedAddr::Global` policy; `Reify` stays conservative)
+        // have non-unique identity under `core::ptr::fn_addr_eq`.
         if matches!(
             instance.def,
-            ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
+            ty::InstanceKind::Shim(
+                ty::ShimKind::DropGlue(..)
+                    | ty::ShimKind::Clone(..)
+                    | ty::ShimKind::ClosureOnce { .. }
+                    | ty::ShimKind::FnPtr(..)
+                    | ty::ShimKind::VTable(..)
+            )
         ) && attrs_ref.is_none_or(|a| {
             !a.flags.contains(CodegenFnAttrFlags::USED_COMPILER)
                 && !a.flags.contains(CodegenFnAttrFlags::USED_LINKER)

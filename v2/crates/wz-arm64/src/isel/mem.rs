@@ -423,6 +423,12 @@ impl Lower<'_> {
         if !same_block && !self.is_reg_off_mem_only(ptr) {
             return Ok(None);
         }
+        if same_block
+            && self.use_count(ptr) > 1
+            && self.is_reg_off_no_same_block_fold(ptr)
+        {
+            return Ok(None);
+        }
         let Some(def) = self.def_inst(ptr) else {
             return Ok(None);
         };
@@ -817,35 +823,38 @@ impl Lower<'_> {
                 }
                 return Ok(());
             }
-            // Non-volatile constant-length `memcpy` of 16..=64 bytes lowers to NEON Q
-            // loads strictly followed by Q stores (paired into `ldp q`/`stp q` by
-            // `peephole_pair_ldst`), avoiding 2x scalar GPR load/store traffic on
-            // 32/48/64-byte copies while staying safe for unaligned or overlapping tails.
-            if !overlap && !volatile && (16..=64).contains(&n) {
+            // Non-volatile constant-length `memcpy` of 16..=128 bytes lowers to NEON Q
+            // loads strictly followed by Q stores in waves of up to 4 Q registers
+            // (paired into `ldp q`/`stp q` by `peephole_pair_ldst`), keeping FP pressure
+            // bounded while avoiding scalar GPR traffic on 32..=128-byte copies.
+            if !overlap && !volatile && (16..=128).contains(&n) {
                 let bytes = n as i64;
                 let saddr = self.addr_of(src)?;
                 let daddr = self.addr_of(dst)?;
-                let mut offsets = [0i64; 4];
-                let mut count = 0usize;
                 let mut off = 0i64;
-                while bytes - off >= 16 {
-                    offsets[count] = off;
-                    count += 1;
-                    off += 16;
-                }
-                if off < bytes {
-                    offsets[count] = bytes - 16;
-                    count += 1;
-                }
-                let mut qs = [None; 4];
-                for (&o, slot) in offsets[..count].iter().zip(&mut qs[..count]) {
-                    let q = self.new_f();
-                    *slot = Some(q);
-                    self.mem(true, MemOp::Fp(FpMemSize::Q), q, &saddr, o);
-                }
-                for (&o, &q_opt) in offsets[..count].iter().zip(&qs[..count]) {
-                    if let Some(q) = q_opt {
-                        self.mem(false, MemOp::Fp(FpMemSize::Q), q, &daddr, o);
+                while off < bytes {
+                    let mut offsets = [0i64; 4];
+                    let mut count = 0usize;
+                    while count < 4 && bytes - off >= 16 {
+                        offsets[count] = off;
+                        count += 1;
+                        off += 16;
+                    }
+                    if count < 4 && off < bytes {
+                        offsets[count] = bytes - 16;
+                        count += 1;
+                        off = bytes;
+                    }
+                    let mut qs = [None; 4];
+                    for (&o, slot) in offsets[..count].iter().zip(&mut qs[..count]) {
+                        let q = self.new_f();
+                        *slot = Some(q);
+                        self.mem(true, MemOp::Fp(FpMemSize::Q), q, &saddr, o);
+                    }
+                    for (&o, &q_opt) in offsets[..count].iter().zip(&qs[..count]) {
+                        if let Some(q) = q_opt {
+                            self.mem(false, MemOp::Fp(FpMemSize::Q), q, &daddr, o);
+                        }
                     }
                 }
                 return Ok(());
@@ -890,7 +899,7 @@ impl Lower<'_> {
             self.emit(
                 MKind::InlineCopyDyn {
                     sym,
-                    inline_fast: in_loop || (aggressive && self.f.insts.len() <= 200),
+                    inline_fast: in_loop || (aggressive && self.f.insts.len() <= 450),
                 },
                 o,
             );
@@ -926,6 +935,10 @@ impl Lower<'_> {
                     None
                 }
             };
+            if b == Some(0) && n >= 64 {
+                let q = self.new_f();
+                o.raw(Operand::EarlyClobber(q, Constraint::AnyReg));
+            }
             self.emit(MKind::InlineFill { len: n as u32, byte: b }, o);
             return Ok(());
         }
@@ -1724,5 +1737,126 @@ mod tests {
             )),
             "non-loop -O2 memcpy should keep compact helper call"
         );
+    }
+
+    #[test]
+    fn memcpy_96b_uses_neon_q_waves_and_memset_64b_zero_uses_q_pair() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "mem_q_waves",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, src) = (fb.param(0), fb.param(1));
+            let c96 = fb.const_int(TypeId::I64, 96);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let c0 = fb.const_int(TypeId::I8, 0);
+            fb.memcpy(dst, src, c96, 1, false);
+            fb.memset(dst, c0, c64, 1, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = crate::compile_module_with_opt(&m, &ctx, OptLevel::Aggressive)
+            .expect("compile mem_q_waves");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let ldp_q = ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD40_0000).count();
+        let stp_q = ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD00_0000).count();
+        assert_eq!(ldp_q, 3, "96B memcpy should emit 3 ldp q pairs: {ws:#x?}");
+        assert_eq!(stp_q, 5, "96B memcpy (3) + 64B zero memset (2) should emit 5 stp q pairs: {ws:#x?}");
+        let movi_zero_2d = crate::enc::encode(&A64Inst::VecMovi {
+            arr: crate::enc::VArr::D2,
+            rd: crate::enc::VReg::new(0),
+            imm8: 0,
+            shift: 0,
+            invert: false,
+        });
+        assert!(
+            ws.iter().any(|&w| (w & 0xFFFF_FFE0) == movi_zero_2d),
+            "64B zero memset should emit movi.2d v, #0: {ws:#x?}"
+        );
+    }
+
+    #[test]
+    fn multi_use_same_block_ptr_offset_keeps_base_materialized_for_ldp_q() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "ptr_multi_use_ldp",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::V128_I8],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (base, idx) = (fb.param(0), fb.param(1));
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let c48 = fb.const_int(TypeId::I64, 48);
+            let p0 = fb.ptr_offset(base, idx);
+            let p1 = fb.ptr_offset(p0, c16);
+            let p2 = fb.ptr_offset(p0, c32);
+            let p3 = fb.ptr_offset(p0, c48);
+            let v0 = fb.load(p0, TypeId::V128_I8, 1);
+            let v1 = fb.load(p1, TypeId::V128_I8, 1);
+            let v2 = fb.load(p2, TypeId::V128_I8, 1);
+            let v3 = fb.load(p3, TypeId::V128_I8, 1);
+            let s01 = fb.add(v0, v1);
+            let s23 = fb.add(v2, v3);
+            let s = fb.add(s01, s23);
+            fb.ret(&[s]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = crate::compile_module_with_opt(&m, &ctx, OptLevel::Default)
+            .expect("compile ptr_multi_use_ldp");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let ldp_q = ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD40_0000).count();
+        assert_eq!(ldp_q, 2, "expected 2 paired ldp q instructions from shared base: {ws:#x?}");
     }
 }

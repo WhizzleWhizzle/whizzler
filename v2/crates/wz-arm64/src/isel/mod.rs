@@ -19,6 +19,8 @@ mod int;
 mod mem;
 mod simd;
 
+pub(crate) use simd::match_vec_movi_bytes;
+
 use std::collections::HashMap;
 
 use wz_ir::{
@@ -266,6 +268,10 @@ pub(crate) struct Lower<'a> {
     /// Non-constant `PtrOffset` / `Add` values whose every use across reachable blocks is the
     /// address operand of a scalar `Load`/`Store` (safe to fold cross-block so DCE kills them).
     pub(crate) reg_off_mem_only: Vec<bool>,
+    /// Values defined in a block that also have a `PtrOffset(_, const)` or non-foldable
+    /// sibling use in that same block (multi-use `PtrOffset`/`Add` should stay materialized
+    /// so paired loads/stores can share the base address).
+    pub(crate) reg_off_no_same_block_fold: Vec<bool>,
     /// `i8`/`i16` values whose every use across reachable blocks ignores upper bits
     /// (e.g. `Store` value, same-width `Add`/`Sub`/`Mul`, or narrower `Trunc`), so
     /// redundant subword `and #0xff`/`#0xffff` masks can be elided.
@@ -281,6 +287,11 @@ pub(crate) struct Lower<'a> {
     /// Pre-materialized hoisted constant `u64 -> (def_mblock, VReg)` (only reused in blocks
     /// strictly dominated by `def_mblock`).
     hoisted_imms: HashMap<u64, (MBlock, VReg)>,
+    /// Loop-invariant constant 16-byte vector patterns (`ConstVec` / `VecSplat(const)`)
+    /// keyed by dominating machine block where each constant should be hoisted.
+    hoisted_vconsts_plan: HashMap<MBlock, Vec<[u8; 16]>>,
+    /// Pre-materialized hoisted vector constants `[u8; 16] -> (def_mblock, VReg)`.
+    hoisted_vconsts: HashMap<[u8; 16], (MBlock, VReg)>,
     pub frame_objs: Vec<FrameObj>,
     pub out_args: u32,
     ret_regs: Vec<Vec<PReg>>,
@@ -371,10 +382,13 @@ pub fn lower_function_with_opt(
         uses: vec![0; nv],
         fused: vec![false; nv],
         reg_off_mem_only: vec![false; nv],
+        reg_off_no_same_block_fold: vec![false; nv],
         low_bits_only: vec![false; nv],
         shrn_movemask_vals: vec![false; nv],
         hoisted_imms_plan: HashMap::new(),
         hoisted_imms: HashMap::new(),
+        hoisted_vconsts_plan: HashMap::new(),
+        hoisted_vconsts: HashMap::new(),
         frame_objs: f
             .slots
             .iter()
@@ -555,7 +569,7 @@ impl<'a> Lower<'a> {
                         if res.is_valid() && self.uses[res.index()] == 0 {
                             continue;
                         }
-                        if inst.op == Opcode::Or
+                        if matches!(inst.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(bb, inst)
                         {
                             for fv in bm.fused {
@@ -915,6 +929,151 @@ impl<'a> Lower<'a> {
             self.hoisted_imms_plan.entry(dom).or_default().push(val);
             placed += 1;
         }
+
+        // Hoist non-zero loop-invariant `ConstVec` chunks and `movi`/`mvni`-encodable
+        // `VecSplat(const)` patterns out of call-free hot loops with `remat = None` so
+        // `wz-regalloc` keeps them pinned in vector registers instead of rematerializing
+        // `movi` inside the loop body.
+        let mut block_has_vec_clobber = vec![false; self.cfg.blocks.len()];
+        let mut has_vec_loop_call = false;
+        let mut vconst_stats: HashMap<[u8; 16], Vec<MBlock>> = HashMap::new();
+        let record_vdef = |def: &Inst, mb: MBlock, stats: &mut HashMap<[u8; 16], Vec<MBlock>>| {
+            let mut push = |bytes: [u8; 16]| {
+                if bytes == [0u8; 16] {
+                    return;
+                }
+                let entry = stats.entry(bytes).or_default();
+                if !entry.contains(&mb) {
+                    entry.push(mb);
+                }
+            };
+            match def.op {
+                Opcode::ConstVec => {
+                    if let Some(wz_ir::ConstData::Vec { bytes, len }) =
+                        f.aux_consts.get(def.ops_start as usize)
+                    {
+                        let nbytes = usize::from(*len);
+                        if matches!(nbytes, 16 | 32 | 64) {
+                            for &chunk in bytes[..nbytes].as_chunks::<16>().0 {
+                                push(chunk);
+                            }
+                        }
+                    }
+                }
+                Opcode::VecSplat => {
+                    let sops = f.inst_raw_operands(def);
+                    if let Some(&s_raw) = sops.first()
+                        && let Some(c) = self.ir_const_int(ValueId::new(s_raw))
+                        && let Ok((_, lane, _, _, _)) = simd::vec_neon_info(self.ty(def.result))
+                        && let Some(bytes) = simd::vec_splat_const_bytes(lane, c as u64)
+                    {
+                        push(bytes);
+                    }
+                }
+                _ => {}
+            }
+        };
+        for (b, _) in f.blocks.iter().enumerate() {
+            let Some(mb) = self.cfg.ir_to_m[b] else {
+                continue;
+            };
+            let is_hot_loop = !self.cfg.blocks[mb as usize].cold
+                && self.cfg.blocks[mb as usize].loop_depth > 0;
+            for iid in f.block_insts(BlockId::from_usize(b)) {
+                let inst = &f.insts[iid.index()];
+                let ops = f.inst_raw_operands(inst);
+                let clobbers_vec = matches!(
+                    inst.op,
+                    Opcode::Call | Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm
+                ) || (matches!(
+                    inst.op,
+                    Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
+                ) && (ops.len() < 3
+                    || self
+                        .ir_const_int(ValueId::new(ops[2]))
+                        .is_none_or(|n| n > 128)));
+                if clobbers_vec {
+                    block_has_vec_clobber[mb as usize] = true;
+                    if is_hot_loop {
+                        has_vec_loop_call = true;
+                    }
+                }
+                if !is_hot_loop {
+                    continue;
+                }
+                if inst.op != Opcode::ICmp
+                    && inst.result.is_valid()
+                    && (self.fused[inst.result.index()]
+                        || (is_pure(inst.op) && self.uses[inst.result.index()] == 0))
+                {
+                    continue;
+                }
+                if matches!(inst.op, Opcode::ConstVec | Opcode::VecSplat) {
+                    record_vdef(inst, mb, &mut vconst_stats);
+                    continue;
+                }
+                if matches!(inst.op, Opcode::Shl | Opcode::LShr | Opcode::AShr) && ops.len() >= 2 {
+                    let lhs = ValueId::new(ops[0]);
+                    if self.ty(lhs).is_vec()
+                        && let Some(def) = self.def_inst(lhs)
+                    {
+                        record_vdef(def, mb, &mut vconst_stats);
+                    }
+                    continue;
+                }
+                for_each_value_operand(f, inst, |v| {
+                    if self.ty(v).is_vec()
+                        && let Some(def) = self.def_inst(v)
+                    {
+                        record_vdef(def, mb, &mut vconst_stats);
+                    }
+                });
+            }
+        }
+        if !has_vec_loop_call && !vconst_stats.is_empty() {
+            let mut vcands: Vec<(usize, [u8; 16], Vec<MBlock>)> = vconst_stats
+                .into_iter()
+                .map(|(bytes, ubs)| (ubs.len(), bytes, ubs))
+                .collect();
+            vcands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let v_cap = if has_calls { 4 } else { 6 };
+            let mut v_placed = 0usize;
+            for (_nblocks, bytes, use_blocks) in vcands {
+                if v_placed >= v_cap {
+                    break;
+                }
+                if use_blocks.is_empty() {
+                    continue;
+                }
+                let mut dom = use_blocks[0];
+                for &ub in &use_blocks[1..] {
+                    dom = self.cfg.common_dominator(dom, ub);
+                }
+                while dom != 0 && self.cfg.blocks[dom as usize].loop_depth > 0 {
+                    dom = self.cfg.idom[dom as usize];
+                }
+                if self.cfg.blocks[dom as usize].cold || block_has_vec_clobber[dom as usize] {
+                    continue;
+                }
+                let path_has_clobber = use_blocks.iter().any(|&ub| {
+                    let mut cur = ub;
+                    loop {
+                        if block_has_vec_clobber[cur as usize] {
+                            return true;
+                        }
+                        if cur == dom || cur == 0 {
+                            return false;
+                        }
+                        cur = self.cfg.idom[cur as usize];
+                    }
+                });
+                if path_has_clobber {
+                    continue;
+                }
+                self.hoisted_vconsts_plan.entry(dom).or_default().push(bytes);
+                v_placed += 1;
+            }
+        }
     }
 
     /// Marks `i8`/`i16` values whose every live use across reachable blocks ignores bits above
@@ -1198,7 +1357,8 @@ impl<'a> Lower<'a> {
             if self.cfg.ir_to_m[b].is_none() {
                 continue;
             }
-            for iid in f.block_insts(BlockId::from_usize(b)) {
+            let bb = BlockId::from_usize(b);
+            for iid in f.block_insts(bb) {
                 let inst = &f.insts[iid.index()];
                 let ops = f.inst_raw_operands(inst);
                 match inst.op {
@@ -1209,6 +1369,9 @@ impl<'a> Lower<'a> {
                         }
                         if !inst.result.is_valid() || !is_scalar_mem_ty(self.ty(inst.result)) {
                             non_scalar_mem_use[ptr.index()] = true;
+                            if self.in_block(ptr, bb) {
+                                self.reg_off_no_same_block_fold[ptr.index()] = true;
+                            }
                         }
                     }
                     Opcode::Store if ops.len() >= 2 => {
@@ -1219,8 +1382,14 @@ impl<'a> Lower<'a> {
                         }
                         reg_needed[val.index()] = true;
                         non_scalar_mem_use[val.index()] = true;
+                        if self.in_block(val, bb) {
+                            self.reg_off_no_same_block_fold[val.index()] = true;
+                        }
                         if !is_scalar_mem_ty(self.ty(val)) {
                             non_scalar_mem_use[ptr.index()] = true;
+                            if self.in_block(ptr, bb) {
+                                self.reg_off_no_same_block_fold[ptr.index()] = true;
+                            }
                         }
                     }
                     Opcode::Memcpy | Opcode::Memmove if ops.len() >= 3 => {
@@ -1244,6 +1413,9 @@ impl<'a> Lower<'a> {
                                 if let Some(slot) = non_scalar_mem_use.get_mut(v.index()) {
                                     *slot = true;
                                 }
+                                if self.in_block(v, bb) {
+                                    self.reg_off_no_same_block_fold[v.index()] = true;
+                                }
                             });
                         }
                     }
@@ -1259,6 +1431,12 @@ impl<'a> Lower<'a> {
                         reg_needed[b.index()] = true;
                         non_scalar_mem_use[a.index()] = true;
                         non_scalar_mem_use[b.index()] = true;
+                        if self.in_block(a, bb) {
+                            self.reg_off_no_same_block_fold[a.index()] = true;
+                        }
+                        if self.in_block(b, bb) {
+                            self.reg_off_no_same_block_fold[b.index()] = true;
+                        }
                         if inst.result.is_valid()
                             && int_bits(self.ty(inst.result)) == Some(64)
                             && self.ir_const_int(a).is_none()
@@ -1272,6 +1450,9 @@ impl<'a> Lower<'a> {
                         let off = ValueId::new(ops[1]);
                         non_scalar_mem_use[base.index()] = true;
                         non_scalar_mem_use[off.index()] = true;
+                        if self.in_block(base, bb) {
+                            self.reg_off_no_same_block_fold[base.index()] = true;
+                        }
                         if inst.result.is_valid()
                             && self
                                 .const_offset(off)
@@ -1282,6 +1463,9 @@ impl<'a> Lower<'a> {
                         } else {
                             reg_needed[base.index()] = true;
                             reg_needed[off.index()] = true;
+                            if self.in_block(off, bb) {
+                                self.reg_off_no_same_block_fold[off.index()] = true;
+                            }
                             if inst.result.is_valid() {
                                 reg_off_candidates.push(inst.result);
                             }
@@ -1294,6 +1478,9 @@ impl<'a> Lower<'a> {
                             }
                             if let Some(slot) = non_scalar_mem_use.get_mut(v.index()) {
                                 *slot = true;
+                            }
+                            if self.in_block(v, bb) {
+                                self.reg_off_no_same_block_fold[v.index()] = true;
                             }
                         });
                     }
@@ -1562,16 +1749,26 @@ impl<'a> Lower<'a> {
         if self.is_o0 {
             return;
         }
-        let Some(plan) = self.hoisted_imms_plan.remove(&mb) else {
-            return;
-        };
-        for bits in plan {
-            let d = self.new_g();
-            self.vc.remat[d.index()] = Some(RematKind::ConstInt(bits));
-            let mut o = OpList::default();
-            o.dg(d);
-            self.emit(MKind::Const { bits }, o);
-            self.hoisted_imms.insert(bits, (mb, d));
+        if let Some(plan) = self.hoisted_imms_plan.remove(&mb) {
+            for bits in plan {
+                let d = self.new_g();
+                self.vc.remat[d.index()] = Some(RematKind::ConstInt(bits));
+                let mut o = OpList::default();
+                o.dg(d);
+                self.emit(MKind::Const { bits }, o);
+                self.hoisted_imms.insert(bits, (mb, d));
+            }
+        }
+        if let Some(vplan) = self.hoisted_vconsts_plan.remove(&mb) {
+            for bytes in vplan {
+                let d = self.new_f();
+                // Leave `remat` as `None` so `wz-regalloc` keeps hoisted vector constants
+                // pinned across the loop instead of rematerializing `movi` inside the loop.
+                let mut o = OpList::default();
+                o.dv(d);
+                self.emit(MKind::VConst { bytes }, o);
+                self.hoisted_vconsts.insert(bytes, (mb, d));
+            }
         }
     }
 
@@ -2042,6 +2239,14 @@ impl<'a> Lower<'a> {
     #[inline]
     pub(crate) fn is_reg_off_mem_only(&self, v: ValueId) -> bool {
         self.reg_off_mem_only.get(v.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn is_reg_off_no_same_block_fold(&self, v: ValueId) -> bool {
+        self.reg_off_no_same_block_fold
+            .get(v.index())
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -7560,6 +7765,117 @@ mod tests {
                 invert: false,
             })),
             "expected `movi v.4s, #100` without GPR bounce: {ws_splat:#x?}"
+        );
+    }
+
+    #[test]
+    fn hoisted_vconsts_pin_loop_vec_splats_outside_loop() {
+        use crate::enc::{VArr, encode};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let fid = m.define_function(
+            "memchr2_hoist_test",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let hdr = f.create_block();
+            let exit = f.create_block();
+            let (ptr, len) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let p = fb.ptr_offset(ptr, i);
+            let v = fb.load(p, TypeId::V128_I8, 1);
+            let cq = fb.const_int(TypeId::I8, 0x22);
+            let cb = fb.const_int(TypeId::I8, 0x5c);
+            let vq = fb.vec_splat(cq, TypeId::V128_I8);
+            let vb = fb.vec_splat(cb, TypeId::V128_I8);
+            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
+            let eq2 = fb.icmp(wz_ir::ICmpPred::Eq, v, vb);
+            let any = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, eq1, eq2);
+            let mm = fb.vec_movemask(any, TypeId::I16);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c0_16 = fb.const_int(TypeId::I16, 0);
+            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
+            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
+            let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
+            let done = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, mz, oob);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(phi_i, hdr, ni);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[ni]);
+        }
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower memchr2_hoist_test");
+        let entry_blk = &lowered.vcode.blocks[0];
+        let hdr_blk = &lowered.vcode.blocks[1];
+        let count_vconst = |blk: &crate::vcode::VBlock, byte: u8| {
+            lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                .iter()
+                .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [byte; 16]))
+                .count()
+        };
+        assert_eq!(count_vconst(entry_blk, 0x22), 1, "0x22 must be hoisted into entry");
+        assert_eq!(count_vconst(entry_blk, 0x5c), 1, "0x5c must be hoisted into entry");
+        assert_eq!(count_vconst(hdr_blk, 0x22), 0, "0x22 must not remain inside loop");
+        assert_eq!(count_vconst(hdr_blk, 0x5c), 0, "0x5c must not remain inside loop");
+        let compiled = crate::compile_module_with_opt(&m, &ctx, OptLevel::Default)
+            .expect("compile memchr2_hoist_test");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let movi_22 = encode(&A64Inst::VecMovi {
+            arr: VArr::B16,
+            rd: crate::enc::VReg::new(0),
+            imm8: 0x22,
+            shift: 0,
+            invert: false,
+        });
+        let movi_5c = encode(&A64Inst::VecMovi {
+            arr: VArr::B16,
+            rd: crate::enc::VReg::new(0),
+            imm8: 0x5c,
+            shift: 0,
+            invert: false,
+        });
+        assert_eq!(
+            ws.iter().filter(|&&w| (w & 0xFFFF_FFE0) == movi_22).count(),
+            1,
+            "movi.16b #0x22 must appear exactly once (not duplicated or rematted): {ws:#x?}"
+        );
+        assert_eq!(
+            ws.iter().filter(|&&w| (w & 0xFFFF_FFE0) == movi_5c).count(),
+            1,
+            "movi.16b #0x5c must appear exactly once (not duplicated or rematted): {ws:#x?}"
         );
     }
 }

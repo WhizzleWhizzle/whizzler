@@ -427,6 +427,9 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
     // has a strictly earlier `keep_early` predecessor in the initial RPO, the smallest
     // unplaced `keep_early` block is always ready — so the loop can never deadlock.
     let early_count = keep_early.iter().filter(|&&k| k).count();
+    let has_loops = blocks.iter().any(|b| b.loop_depth > 0);
+    let is_leaf_exit =
+        |b: usize| has_loops && blocks[b].loop_depth == 0 && blocks[b].succs.is_empty();
     let mut placed = vec![false; mcount];
     let mut new_order: Vec<usize> = Vec::with_capacity(mcount);
     placed[0] = true;
@@ -445,7 +448,9 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         let has_ready_in_cur_loop = cur_depth > 0
             && (1..mcount).any(|b| blocks[b].loop_depth >= cur_depth && is_ready(b, &placed));
 
-        // 1. Try to extend the current hot trace through a ready successor of `cur`.
+        // 1. Try to extend the current hot trace through a ready successor of `cur`,
+        //    deferring non-loop leaf `ret` exit blocks until after loops so compact loops
+        //    do not pay extra jumps over early returns.
         let next_on_trace = blocks[cur]
             .succs
             .iter()
@@ -459,6 +464,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                     !blocks[s].cold,
                     w,
                     in_loop,
+                    !is_leaf_exit(s),
                     blocks[s].loop_depth,
                     std::cmp::Reverse(s),
                 )
@@ -468,7 +474,8 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             s
         } else {
             // 2. Trace ended: pick the highest-priority ready seed in `keep_early`,
-            //    staying within the current loop nesting depth while work remains.
+            //    staying within the current loop nesting depth while work remains and
+            //    placing loops before non-loop leaf `ret` exits.
             (1..mcount)
                 .filter(|&b| is_ready(b, &placed))
                 .max_by_key(|&b| {
@@ -484,6 +491,8 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                         stay_in_loop,
                         !blocks[b].cold,
                         max_in_w,
+                        !is_leaf_exit(b),
+                        blocks[b].loop_depth,
                         std::cmp::Reverse(b),
                     )
                 })
@@ -814,5 +823,56 @@ mod tests {
             cfg.blocks.len() - 1,
             "cold block must be at tail"
         );
+    }
+
+    #[test]
+    fn loop_layout_defers_early_leaf_ret_exit_after_loop() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let fid = m.define_function("early_ret_before_loop", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let early_ret = f.create_block();
+        let pre = f.create_block();
+        let hdr = f.create_block();
+        let exit = f.create_block();
+        let n = f.params[0];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let is_zero = fb.icmp(ICmpPred::Eq, n, zero);
+            // Place `early_ret` as the `then` successor so it precedes `pre` in RPO.
+            fb.branch(is_zero, early_ret, pre);
+
+            fb.switch_to_block(early_ret);
+            fb.ret(&[zero]);
+
+            fb.switch_to_block(pre);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (phi_inst, i) = fb.phi(TypeId::I64, &[(pre, zero)]);
+            let next = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            let done = fb.icmp(ICmpPred::Sge, next, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(phi_inst, hdr, next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[next]);
+        }
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_pre = cfg.ir_to_m[pre.index()].unwrap();
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_early = cfg.ir_to_m[early_ret.index()].unwrap();
+        let m_exit = cfg.ir_to_m[exit.index()].unwrap();
+        assert_eq!(m_pre, 1, "loop preheader should immediately follow entry");
+        assert_eq!(m_hdr, 2, "loop header should immediately follow preheader");
+        assert!(m_early > m_hdr, "early leaf ret must be placed after loop: early={m_early}, hdr={m_hdr}");
+        assert!(m_exit > m_hdr, "loop exit ret must be placed after loop: exit={m_exit}, hdr={m_hdr}");
     }
 }

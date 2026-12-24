@@ -95,7 +95,8 @@ pub(crate) struct AddCarryCincMatch {
 }
 
 /// Matched `Or`-chain of `3..=16` single-use same-block `ICmp::Eq(x, ConstInt(k))`
-/// on the same scalar value `x` (`bits <= 64`, `max_k - min_k <= 63`).
+/// on the same scalar value `x` (`bits <= 64`, `max_k - min_k <= 63`), or
+/// `SwitchBitTestPass`'s `select`-guarded bitmask test (`and(ult(x, span), ne(and(lshr(mask, select(in_rng, x, 0)), 1), 0))`).
 #[derive(Clone, Debug)]
 pub(crate) struct OrBitmaskMatch {
     pub x: ValueId,
@@ -103,6 +104,8 @@ pub(crate) struct OrBitmaskMatch {
     pub min_k: u64,
     pub span: u64,
     pub mask: u64,
+    pub mask_reg: Option<ValueId>,
+    pub exclusive_span: bool,
     pub fused: Vec<ValueId>,
 }
 
@@ -3052,8 +3055,12 @@ impl Lower<'_> {
 
     /// Matches a tree of `Opcode::Or` (`TypeId::I1`) whose leaves are `3..=16` single-use
     /// same-block `ICmp::Eq(x, ConstInt(k))` (or commuted) on the same scalar value `x`
-    /// (`bits <= 64`), with at least 3 distinct keys and `max_k - min_k <= 63`.
+    /// (`bits <= 64`), with at least 3 distinct keys and `max_k - min_k <= 63`, or
+    /// `SwitchBitTestPass`'s `select`-guarded bitmask DAG rooted at `Opcode::And`.
     pub(crate) fn match_or_bitmask_inst(&self, bb: BlockId, inst: &Inst) -> Option<OrBitmaskMatch> {
+        if inst.op == Opcode::And {
+            return self.match_select_bitmask_inst(bb, inst);
+        }
         if inst.op != Opcode::Or || !inst.result.is_valid() || self.ty(inst.result) != TypeId::I1 {
             return None;
         }
@@ -3139,18 +3146,177 @@ impl Lower<'_> {
             min_k,
             span,
             mask,
+            mask_reg: None,
+            exclusive_span: false,
             fused,
         })
     }
 
+    /// Matches `SwitchBitTestPass`'s poison-free `select`-guarded bitmask DAG:
+    /// ```text
+    /// in_rng  = ult(x, span)            // (or commuted ugt(span, x)), uses == 2 in bb
+    /// safe_sh = select(in_rng, x, 0)    // single-use in bb (allows transparent ZExt(x))
+    /// shr     = lshr(bitmask, safe_sh)  // single-use in bb (const or reg bitmask)
+    /// bit     = and(shr, 1)             // single-use in bb
+    /// bit_set = ne(bit, 0)              // single-use in bb
+    /// cond    = and(in_rng, bit_set)
+    /// ```
+    fn match_select_bitmask_inst(&self, bb: BlockId, inst: &Inst) -> Option<OrBitmaskMatch> {
+        if inst.op != Opcode::And || !inst.result.is_valid() || self.ty(inst.result) != TypeId::I1 {
+            return None;
+        }
+        let root_ops = self.f.inst_raw_operands(inst);
+        if root_ops.len() != 2 {
+            return None;
+        }
+        let try_match = |in_rng: ValueId, bit_set: ValueId| -> Option<OrBitmaskMatch> {
+            if self.uses.get(in_rng.index()).copied().unwrap_or(0) != 2
+                || !self.in_block(in_rng, bb)
+                || !self.is_single_use_in_block(bit_set, bb)
+                || in_rng == bit_set
+            {
+                return None;
+            }
+            // bit_set = ne(bit, 0)
+            let bs_def = self.def_inst(bit_set)?;
+            if bs_def.op != Opcode::ICmp || ICmpPred::from_u16(bs_def.aux)? != ICmpPred::Ne {
+                return None;
+            }
+            let bs_ops = self.f.inst_raw_operands(bs_def);
+            if bs_ops.len() != 2 {
+                return None;
+            }
+            let (ba, bb_v) = (ValueId::new(bs_ops[0]), ValueId::new(bs_ops[1]));
+            let bit = if self.ir_const_int(bb_v) == Some(0) {
+                ba
+            } else if self.ir_const_int(ba) == Some(0) {
+                bb_v
+            } else {
+                return None;
+            };
+            if !self.is_single_use_in_block(bit, bb) {
+                return None;
+            }
+            // bit = and(shr, 1)
+            let bit_def = self.def_inst(bit)?;
+            if bit_def.op != Opcode::And {
+                return None;
+            }
+            let bit_ops = self.f.inst_raw_operands(bit_def);
+            if bit_ops.len() != 2 {
+                return None;
+            }
+            let (oa, ob) = (ValueId::new(bit_ops[0]), ValueId::new(bit_ops[1]));
+            let shr = if self.ir_const_int(ob) == Some(1) {
+                oa
+            } else if self.ir_const_int(oa) == Some(1) {
+                ob
+            } else {
+                return None;
+            };
+            if !self.is_single_use_in_block(shr, bb) {
+                return None;
+            }
+            // shr = lshr(bitmask, safe_sh)
+            let shr_def = self.def_inst(shr)?;
+            if shr_def.op != Opcode::LShr {
+                return None;
+            }
+            let shr_ops = self.f.inst_raw_operands(shr_def);
+            if shr_ops.len() != 2 {
+                return None;
+            }
+            let (mask_v, safe_sh) = (ValueId::new(shr_ops[0]), ValueId::new(shr_ops[1]));
+            if !self.is_single_use_in_block(safe_sh, bb) || self.ty(mask_v).is_vec() {
+                return None;
+            }
+            let mask_bits = int_bits(self.ty(mask_v))?;
+            if mask_bits > 64 {
+                return None;
+            }
+            // safe_sh = select(in_rng, x_sel, 0)
+            let sel_def = self.def_inst(safe_sh)?;
+            if sel_def.op != Opcode::Select {
+                return None;
+            }
+            let sel_ops = self.f.inst_raw_operands(sel_def);
+            if sel_ops.len() != 3
+                || ValueId::new(sel_ops[0]) != in_rng
+                || self.ir_const_int(ValueId::new(sel_ops[2])) != Some(0)
+            {
+                return None;
+            }
+            let x_sel = ValueId::new(sel_ops[1]);
+            // in_rng = ult(x, span) (or commuted ugt(span, x))
+            let rng_def = self.def_inst(in_rng)?;
+            if rng_def.op != Opcode::ICmp {
+                return None;
+            }
+            let rng_pred = ICmpPred::from_u16(rng_def.aux)?;
+            let rng_ops = self.f.inst_raw_operands(rng_def);
+            if rng_ops.len() != 2 {
+                return None;
+            }
+            let (ra, rb) = (ValueId::new(rng_ops[0]), ValueId::new(rng_ops[1]));
+            let (x, span_raw) = match rng_pred {
+                ICmpPred::Ult => (ra, self.ir_const_int(rb)?),
+                ICmpPred::Ugt => (rb, self.ir_const_int(ra)?),
+                _ => return None,
+            };
+            if self.ty(x).is_vec() || self.is_fused(x) {
+                return None;
+            }
+            let bits = int_bits(self.ty(x))?;
+            if bits > 64 || span_raw == 0 || span_raw > u128::from(mask_bits.min(64)) {
+                return None;
+            }
+            let mut fused = vec![in_rng, safe_sh, shr, bit, bit_set];
+            if x_sel != x {
+                if !self.is_single_use_in_block(x_sel, bb) {
+                    return None;
+                }
+                let xsel_def = self.def_inst(x_sel)?;
+                if xsel_def.op != Opcode::ZExt {
+                    return None;
+                }
+                let zops = self.f.inst_raw_operands(xsel_def);
+                if zops.len() != 1 || ValueId::new(zops[0]) != x {
+                    return None;
+                }
+                fused.push(x_sel);
+            }
+            let (mask, mask_reg) = match self.ir_const_int(mask_v) {
+                Some(c) => ((c as u64) & mask64(mask_bits), None),
+                None => {
+                    if self.is_fused(mask_v) {
+                        return None;
+                    }
+                    (0, Some(mask_v))
+                }
+            };
+            Some(OrBitmaskMatch {
+                x,
+                bits,
+                min_k: 0,
+                span: span_raw as u64,
+                mask,
+                mask_reg,
+                exclusive_span: true,
+                fused,
+            })
+        };
+        let (a, b) = (ValueId::new(root_ops[0]), ValueId::new(root_ops[1]));
+        try_match(a, b).or_else(|| try_match(b, a))
+    }
+
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
     ///
-    /// - Contiguous range (`mask == (1 << (span + 1)) - 1`):
-    ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Ls`.
-    /// - Sparse bitmask:
-    ///   `diff = x - min_k; bit = lsrv(imm(mask), diff); tmp = bit & 1;`
-    ///   `cmp diff, #span; ccmp tmp, #0, #0b0100 (Z=1), ls` -> `Cond::Ne`.
-    ///   When `diff >u span` (`Cond::Ls` false), `ccmp` forces `Z=1` so `Cond::Ne` is false
+    /// - Contiguous constant range (`mask == full_span_mask`):
+    ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
+    /// - Sparse constant or register bitmask:
+    ///   `diff = x - min_k; bit = lsrv(mask, diff); tmp = bit & 1;`
+    ///   `cmp diff, #span; ccmp tmp, #0, #0b0100 (Z=1), lo/ls` -> `Cond::Ne`.
+    ///   When `diff` is out of range, `ccmp` forces `Z=1` so `Cond::Ne` is false
     ///   even if `lsrv` wrapped `diff mod 64` onto a set bit.
     pub(crate) fn emit_or_bitmask_flags(&mut self, bm: &OrBitmaskMatch) -> Result<Cond, CodegenError> {
         let rx = self.reg(bm.x)?;
@@ -3175,14 +3341,24 @@ impl Lower<'_> {
             d
         };
 
-        let full_span_mask = u64::MAX >> (63 - bm.span);
-        if bm.mask == full_span_mask {
-            self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
-            return Ok(Cond::Ls);
+        let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
+        if bm.mask_reg.is_none() {
+            let full_span_mask = if bm.exclusive_span {
+                u64::MAX >> (64 - bm.span)
+            } else {
+                u64::MAX >> (63 - bm.span)
+            };
+            if bm.mask == full_span_mask {
+                self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
+                return Ok(cmp_cond);
+            }
         }
 
         // Materialize bit extraction BEFORE setting NZCV so nothing intervenes between `cmp` and `ccmp`.
-        let rmask = self.iconst(bm.mask);
+        let rmask = match bm.mask_reg {
+            Some(mv) => self.reg(mv)?,
+            None => self.iconst(bm.mask),
+        };
         let bit = self.rrr(
             |d, n, m| A64Inst::shift_reg(Shift::Lsr, Size::X, d, n, m),
             rmask,
@@ -3198,8 +3374,8 @@ impl Lower<'_> {
             size: Size::W,
             rn: o.ug(tmp),
             rhs: CcmpRhs::Imm(0),
-            nzcv: 0b0100, // Z=1 => Cond::Ne is false whenever diff >u span
-            cond: Cond::Ls,
+            nzcv: 0b0100, // Z=1 => Cond::Ne is false whenever diff is out of range
+            cond: cmp_cond,
         });
         Ok(Cond::Ne)
     }
@@ -4086,6 +4262,93 @@ mod bitfield_tests {
         let mi = ModuleInfo::new(&m, &ctx);
         let l_phi = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower");
         assert_eq!(count_madd(&l_phi), 1, "Phi(hi0, hi0) * wide must emit 1 madd");
+    }
+
+    #[test]
+    fn select_bitmask_dag_fuses_to_lsr_and_cmp_ccmp() {
+        use crate::ModuleCtx;
+        use crate::enc::{AddSubOp, Cond, CondCmpOp, DataProc2Op, LogicImmOp};
+        use crate::isel::{ModuleInfo, lower_function_with_opt};
+        use wz_ir::{FunctionMeta, ICmpPred, InstFlags, ModuleBuilder, TypeId};
+        use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sel_bittest",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let t_bb = fb.create_block();
+            let e_bb = fb.create_block();
+            let (x, mask) = (fb.param(0), fb.param(1));
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let in_rng = fb.icmp(ICmpPred::Ult, x, c64);
+            let safe_sh = fb.select(in_rng, x, c0);
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mask, safe_sh);
+            let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, c1);
+            let bit_set = fb.icmp(ICmpPred::Ne, bit, c0);
+            let cond = fb.binop(Opcode::And, InstFlags::NONE, in_rng, bit_set);
+            fb.branch(cond, t_bb, e_bb);
+            fb.switch_to_block(t_bb);
+            fb.ret(&[c1]);
+            fb.switch_to_block(e_bb);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta = FunctionMeta::new(target.features);
+        let ctx = ModuleCtx {
+            func_syms: &[crate::enc::SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower select bitmask");
+        let entry_blk = &lowered.vcode.blocks[0];
+        let entry_insts = &lowered.vcode.insts[entry_blk.start as usize..entry_blk.end as usize];
+        let real_ops: Vec<&A64Inst> = entry_insts
+            .iter()
+            .filter_map(|vi| match &vi.kind {
+                MKind::Real(inst) => Some(inst),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            real_ops.iter().any(|i| matches!(i, A64Inst::DataProc2 { op: DataProc2Op::Lsrv, size: Size::X, .. })),
+            "expected lsrv x: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(i, A64Inst::LogicalImm { op: LogicImmOp::And, size: Size::W, .. })),
+            "expected and w, #1: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(i, A64Inst::AddSubImm { op: AddSubOp::Subs, imm12: 64, .. })),
+            "expected cmp x, #64: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(i, A64Inst::CondCompare { op: CondCmpOp::Ccmp, cond: Cond::Lo, nzcv: 0b0100, .. })),
+            "expected ccmp lo, #4: {real_ops:?}"
+        );
+        assert!(
+            !real_ops.iter().any(|i| matches!(i, A64Inst::CondSelect { .. })),
+            "select must be fused away: {real_ops:?}"
+        );
     }
 }
 

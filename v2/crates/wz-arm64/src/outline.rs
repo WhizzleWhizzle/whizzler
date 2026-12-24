@@ -389,6 +389,7 @@ pub struct OutlineFuncMeta {
     pub has_shrink_wrap: bool,
     pub has_literal_pool: bool,
     pub has_out_args: bool,
+    pub(crate) is_cold: bool,
 }
 
 fn is_brk(w: u32) -> bool {
@@ -593,8 +594,9 @@ pub fn outline_module_tails(
 }
 
 /// Runs post-emission tail outlining restricted strictly to cold / noreturn
-/// panic and trap tails (`...; bl sym; brk/udf` and `...; brk/udf`).
-/// Normal returning epilogues (`...; ret`) are never modified.
+/// panic and trap tails (`...; bl sym; brk/udf` and `...; brk/udf`), plus
+/// returning epilogues (`...; ret`) strictly for functions marked `is_cold`.
+/// Non-cold returning epilogues are never modified.
 pub fn outline_module_cold_tails(
     functions: &mut [CompiledFunction],
     metas: &[OutlineFuncMeta],
@@ -646,7 +648,7 @@ fn outline_module_tails_impl(
         if n <= MIN_TAIL_INSTS {
             continue;
         }
-        let is_epilogue = !cold_tails_only && words[n - 1] == RET_WORD;
+        let is_epilogue = (!cold_tails_only || meta.is_cold) && words[n - 1] == RET_WORD;
         let ends_with_bl_trap = n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
         let is_noreturn = !is_epilogue
             && ends_with_bl_trap
@@ -1025,6 +1027,7 @@ mod tests {
                 has_shrink_wrap: false,
                 has_literal_pool: true,
                 has_out_args: false,
+                is_cold: false,
             };
             2
         ];
@@ -1117,6 +1120,7 @@ mod tests {
                 has_shrink_wrap: false,
                 has_literal_pool: false,
                 has_out_args: false,
+                is_cold: false,
             })
             .collect();
 
@@ -1287,7 +1291,8 @@ mod tests {
             "framed panic stub must never contain an sp-touching instruction"
         );
 
-        // Reject callers with `has_out_args: true` (framed stub shifts SP by -16).
+        // Reject callers with `has_out_args: true` (framed stub shifts SP by -16,
+        // which would corrupt outgoing stack args at `[sp, #0..]`).
         let mut outarg_funcs: Vec<CompiledFunction> = (0..4)
             .map(|id| mk(id, &panic_bytes, vec![panic_reloc.clone()]))
             .collect();
@@ -1311,6 +1316,34 @@ mod tests {
             .is_empty(),
             "framed panic outlining must skip functions with outgoing stack arguments"
         );
+
+        // Allow epilogue (`...; ret`) outlining in cold-tail mode strictly when `is_cold: true`.
+        let mut cold_epil_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| mk(id, &epil_bytes, Vec::new()))
+            .collect();
+        let cold_epil_metas: Vec<OutlineFuncMeta> = cold_epil_funcs
+            .iter()
+            .enumerate()
+            .map(|(i, cf)| OutlineFuncMeta {
+                code_end: cf.bytes.len() as u32,
+                prolog_end: 4,
+                is_cold: i < 2,
+                ..OutlineFuncMeta::default()
+            })
+            .collect();
+        let cold_epil_out = outline_module_cold_tails(
+            &mut cold_epil_funcs,
+            &cold_epil_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+        );
+        assert_eq!(cold_epil_out.len(), 1, "expected 1 cold epilogue stub");
+        assert!(cold_epil_out[0].name.starts_with("__wz_epil_"));
+        assert_eq!(cold_epil_funcs[0].bytes.len(), 8);
+        assert_eq!(cold_epil_funcs[1].bytes.len(), 8);
+        assert_eq!(cold_epil_funcs[2].bytes, epil_bytes, "non-cold epilogue must stay untouched");
+        assert_eq!(cold_epil_funcs[3].bytes, epil_bytes, "non-cold epilogue must stay untouched");
 
         // Reject FP (`x29`) loads (e.g. incoming stack args `[x29, #16]`) inside framed stubs.
         let ldr_fp_inarg = encode(&A64Inst::ldst(
@@ -1391,6 +1424,7 @@ mod tests {
             has_shrink_wrap: false,
             has_literal_pool: false,
             has_out_args: false,
+            is_cold: false,
         };
 
         // 1. Paired `adrp + add` panic sites with debug `inst_offsets` are outlined cleanly.

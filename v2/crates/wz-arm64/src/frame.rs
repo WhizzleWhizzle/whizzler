@@ -189,6 +189,7 @@ impl FrameLayout {
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
             && !is_cold
             && !layout.frameless
+            && layout.csr_size >= 32
             && os != Os::Windows
             && !l.force_fp
             && layout.realign == 0
@@ -317,4 +318,126 @@ fn block_is_shrink_wrap_clean(vc: &VCode, alloc: &AllocOutput, mb: MBlock) -> bo
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isel::Lowered;
+    use crate::regs::px;
+    use crate::vcode::{MKind, OpList, VBlock, VCode, VInst};
+    use wz_regalloc::{AllocOutput, Block, PRegSet};
+
+    fn make_two_succ_lowered() -> Lowered {
+        let mut vc = VCode::default();
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 1,
+            succs: vec![Block(1), Block(2)],
+            preds: vec![],
+            ..VBlock::default()
+        });
+        vc.blocks.push(VBlock {
+            start: 1,
+            end: 2,
+            succs: vec![],
+            preds: vec![Block(0)],
+            ..VBlock::default()
+        });
+        vc.blocks.push(VBlock {
+            start: 2,
+            end: 3,
+            succs: vec![],
+            preds: vec![Block(0)],
+            ..VBlock::default()
+        });
+        vc.insts.push(VInst {
+            kind: MKind::BrFlags {
+                cond: crate::enc::Cond::Eq,
+                taken: 1,
+                not_taken: 2,
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        let _ = OpList::default();
+        Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+        }
+    }
+
+    #[test]
+    fn shrink_wrap_requires_four_csrs_and_non_cold() {
+        let lowered = make_two_succ_lowered();
+        let mut small_cs = PRegSet::empty();
+        small_cs.insert(px(19)); // 1 GPR pair => csr_size == 16 (< 32)
+        let alloc_small = AllocOutput {
+            clobbered_callee_saved: small_cs,
+            inst_op_start: vec![0, 0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let layout_small = FrameLayout::compute_with_opt_and_cold(
+            &lowered,
+            &alloc_small,
+            Os::MacOs,
+            wz_target::OptLevel::Default,
+            false,
+        );
+        assert_eq!(layout_small.csr_size, 16);
+        assert!(layout_small.shrink_wrap.is_none(), "csr_size < 32 must not shrink-wrap");
+
+        let mut big_cs = PRegSet::empty();
+        big_cs.insert(px(19));
+        big_cs.insert(px(21)); // 2 GPR pairs => csr_size == 32
+        let alloc_big = AllocOutput {
+            clobbered_callee_saved: big_cs,
+            inst_op_start: vec![0, 0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let layout_big = FrameLayout::compute_with_opt_and_cold(
+            &lowered,
+            &alloc_big,
+            Os::MacOs,
+            wz_target::OptLevel::Default,
+            false,
+        );
+        assert_eq!(layout_big.csr_size, 32);
+        assert!(layout_big.shrink_wrap.is_some(), "csr_size >= 32 non-cold should shrink-wrap");
+
+        let layout_cold = FrameLayout::compute_with_opt_and_cold(
+            &lowered,
+            &alloc_big,
+            Os::MacOs,
+            wz_target::OptLevel::Default,
+            true,
+        );
+        assert!(layout_cold.shrink_wrap.is_none(), "cold functions must not shrink-wrap");
+    }
 }

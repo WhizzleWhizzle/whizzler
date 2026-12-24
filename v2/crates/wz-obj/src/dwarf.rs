@@ -196,29 +196,29 @@ pub(crate) struct BuiltDwarf {
 }
 
 /// Deterministic `.debug_str` string pool.
-struct DebugStrPool {
+struct DebugStrPool<'a> {
     bytes: Vec<u8>,
-    offsets: FxHashMap<String, u32>,
+    offsets: FxHashMap<&'a str, u32>,
 }
 
-impl DebugStrPool {
+impl<'a> DebugStrPool<'a> {
     fn new() -> Self {
         let mut offsets = FxHashMap::default();
-        offsets.insert(String::new(), 0);
+        offsets.insert("", 0);
         Self {
             bytes: vec![0],
             offsets,
         }
     }
 
-    fn intern(&mut self, s: &str) -> u32 {
+    fn intern(&mut self, s: &'a str) -> u32 {
         if let Some(&off) = self.offsets.get(s) {
             return off;
         }
         let off = self.bytes.len() as u32;
         self.bytes.extend_from_slice(s.as_bytes());
         self.bytes.push(0);
-        self.offsets.insert(s.to_owned(), off);
+        self.offsets.insert(s, off);
         off
     }
 }
@@ -629,36 +629,34 @@ fn build_line(
     };
 
     // Build deduplicated directory table deterministically.
-    let mut directories: Vec<String> = Vec::new();
-    let mut dir_index: FxHashMap<String, u64> = FxHashMap::default();
+    let mut directories: Vec<&str> = Vec::new();
+    let mut dir_index: FxHashMap<&str, u64> = FxHashMap::default();
     if debug_info.dwarf_version == DwarfVersion::V5 {
         // DWARF v5 requires index 0 to be the compilation directory.
-        directories.push(debug_info.comp_dir.clone());
-        dir_index.insert(debug_info.comp_dir.clone(), 0);
+        directories.push(debug_info.comp_dir.as_str());
+        dir_index.insert(debug_info.comp_dir.as_str(), 0);
     }
-    let mut intern_dir = |dir: &str| -> u64 {
-        if let Some(&idx) = dir_index.get(dir) {
-            return idx;
-        }
-        let idx = match debug_info.dwarf_version {
-            DwarfVersion::V4 => (directories.len() + 1) as u64, // v4: 0 = comp_dir, 1+ = table
-            DwarfVersion::V5 => directories.len() as u64,
-        };
-        directories.push(dir.to_owned());
-        dir_index.insert(dir.to_owned(), idx);
-        idx
-    };
 
-    let mut file_entries: Vec<(String, u64)> = Vec::new();
+    let mut file_entries: Vec<(&str, u64)> = Vec::new();
     if debug_info.files.is_empty() {
-        file_entries.push((debug_info.main_file.clone(), 0));
+        file_entries.push((debug_info.main_file.as_str(), 0));
     } else {
+        file_entries.reserve(debug_info.files.len());
         for f in &debug_info.files {
             let d_idx = match f.directory.as_deref() {
-                Some(d) if !d.is_empty() && d != debug_info.comp_dir => intern_dir(d),
+                Some(d) if !d.is_empty() && d != debug_info.comp_dir => {
+                    *dir_index.entry(d).or_insert_with(|| {
+                        let idx = match debug_info.dwarf_version {
+                            DwarfVersion::V4 => (directories.len() + 1) as u64, // v4: 0 = comp_dir, 1+ = table
+                            DwarfVersion::V5 => directories.len() as u64,
+                        };
+                        directories.push(d);
+                        idx
+                    })
+                }
                 _ => 0,
             };
-            file_entries.push((f.path.clone(), d_idx));
+            file_entries.push((f.path.as_str(), d_idx));
         }
     }
 
@@ -859,14 +857,14 @@ fn build_line(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_info(
+fn build_info<'a>(
     arch: Arch,
     emit_section_relocs: bool,
-    debug_info: &DebugInfo,
-    functions: &[DefinedFunction],
+    debug_info: &'a DebugInfo,
+    functions: &'a [DefinedFunction],
     single_text_range: Option<(ObjSymbolId, u32)>,
     ranges_ref: Option<(DwarfSectionKind, u32)>,
-    str_pool: &mut DebugStrPool,
+    str_pool: &mut DebugStrPool<'a>,
 ) -> (Vec<u8>, Vec<DwarfReloc>) {
     let mut bytes = Vec::new();
     let mut relocs = Vec::new();

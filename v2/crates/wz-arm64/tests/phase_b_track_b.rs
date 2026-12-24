@@ -831,11 +831,18 @@ fn callee_saved_shrink_wrapping_macho_and_elf() {
             b.ret(&[zret]);
 
             b.switch_to_block(slow);
-            // `r1` is live across the second call only inside `slow`, so callee-saved
-            // `x19` is needed strictly in `slow` (never in entry or `fast_ret`).
+            // `r1..=r4` are live across subsequent calls only inside `slow`, so 4 callee-saved
+            // registers (`x19..=x22`, `csr_size == 32`) are needed strictly in `slow` (never in
+            // `entry` or `fast_ret`), meeting the shrink-wrap profitability threshold.
             let r1 = b.call(slow_fn, &[x], TypeId::I64, None, None).unwrap();
             let r2 = b.call(slow_fn, &[r1], TypeId::I64, None, None).unwrap();
-            let out = b.add(r1, r2);
+            let r3 = b.call(slow_fn, &[r2], TypeId::I64, None, None).unwrap();
+            let r4 = b.call(slow_fn, &[r3], TypeId::I64, None, None).unwrap();
+            let r5 = b.call(slow_fn, &[r4], TypeId::I64, None, None).unwrap();
+            let s1 = b.add(r1, r2);
+            let s2 = b.add(r3, r4);
+            let s3 = b.add(s1, s2);
+            let out = b.add(s3, r5);
             b.ret(&[out]);
         }
 
@@ -1547,6 +1554,10 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
     // C. Shrink-wrapped functions must NOT be truncated or have their DWARF CFI corrupted by outlining.
     {
         let mut m = Module::new(target);
+        let helper_fn = m.declare_extern_func(
+            "sw_helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], cc),
+        );
         let panic_fn = m.declare_extern_func(
             "sw_panic",
             Signature::new(vec![TypeId::I64, TypeId::I64], vec![], cc),
@@ -1570,9 +1581,17 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
             b.ret(&[b.param(0)]);
 
             b.switch_to_block(fail_bb);
-            let a0 = b.const_int(TypeId::I64, 7);
-            let a1 = b.const_int(TypeId::I64, 9);
-            let _ = b.call(panic_fn, &[a0, a1], TypeId::VOID, None, None);
+            // Force 4 CSRs strictly inside `fail_bb` so shrink-wrapping activates
+            // (`csr_size >= 32`) while keeping an identical outlineable tail across all 4 functions.
+            let v1 = b.call(helper_fn, &[b.param(0)], TypeId::I64, None, None).unwrap();
+            let v2 = b.call(helper_fn, &[v1], TypeId::I64, None, None).unwrap();
+            let v3 = b.call(helper_fn, &[v2], TypeId::I64, None, None).unwrap();
+            let v4 = b.call(helper_fn, &[v3], TypeId::I64, None, None).unwrap();
+            let v5 = b.call(helper_fn, &[v4], TypeId::I64, None, None).unwrap();
+            let s1 = b.add(v1, v2);
+            let s2 = b.add(v3, v4);
+            let s3 = b.add(s1, s2);
+            let _ = b.call(panic_fn, &[s3, v5], TypeId::VOID, None, None);
             b.trap(TrapCode::BoundsCheck);
         }
 
