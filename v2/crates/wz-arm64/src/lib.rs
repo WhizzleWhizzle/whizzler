@@ -29,10 +29,130 @@ pub mod unwind;
 pub mod vcode;
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Fast non-cryptographic deterministic hasher (FxHash) avoiding SipHash / TLS RNG
+/// initialization on internal backend maps.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.add_to_hash(chunk);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            self.add_to_hash(chunk);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
+
+/// Dense `O(1)` bitset of provably-nounwind object symbols, with a sparse fallback
+/// for any symbol id beyond `DENSE_LIMIT`.
+pub(crate) struct NounwindSyms {
+    bits: Vec<u64>,
+    overflow: FxHashSet<SymRef>,
+}
+
+impl NounwindSyms {
+    const DENSE_LIMIT: usize = 1 << 20;
+
+    fn with_max_sym(max_sym: usize) -> Self {
+        let dense_len = max_sym.min(Self::DENSE_LIMIT);
+        let words = dense_len.div_ceil(64);
+        Self {
+            bits: vec![0u64; words],
+            overflow: FxHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, sym: SymRef) {
+        let idx = sym.0 as usize;
+        if idx < Self::DENSE_LIMIT {
+            let word = idx >> 6;
+            if word >= self.bits.len() {
+                self.bits.resize(word + 1, 0);
+            }
+            self.bits[word] |= 1u64 << (idx & 63);
+        } else {
+            self.overflow.insert(sym);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, sym: SymRef) -> bool {
+        let idx = sym.0 as usize;
+        if idx < Self::DENSE_LIMIT {
+            let word = idx >> 6;
+            self.bits
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+        } else {
+            !self.overflow.is_empty() && self.overflow.contains(&sym)
+        }
+    }
+}
 
 use wz_ir::{CallTarget, FuncEntry, FuncId, GlobalRef, Linkage as IrLinkage, Module, Opcode};
 use wz_obj::{ObjSymbolId, RelocKind, Relocation, UnwindRecord};
@@ -272,35 +392,44 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         return Err(CodegenError::unsupported("module-level global_asm"));
     }
     let mi = isel::ModuleInfo::new(module, ctx);
-    let nounwind_funcs = compute_nounwind_funcs(module);
-    let mut nounwind_syms: HashSet<SymRef> = HashSet::with_capacity(nounwind_funcs.len() + 5);
-    for fid in &nounwind_funcs {
-        nounwind_syms.insert(mi.func_syms[fid.index()]);
-    }
-    for ext in &module.extern_funcs {
-        if !matches!(
-            ext.linkage,
-            IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
-        ) && is_known_nounwind_symbol(&ext.name)
-        {
-            nounwind_syms.insert(mi.func_syms[ext.id.index()]);
+    let skip_nounwind = matches!(opt_level, OptLevel::None | OptLevel::Less);
+    let nounwind_syms = if skip_nounwind {
+        None
+    } else {
+        let nounwind_funcs = compute_nounwind_funcs(module);
+        let max_sym = (mi.next_free_sym as usize).max(mi.func_syms.len());
+        let mut syms = NounwindSyms::with_max_sym(max_sym);
+        for (di, &is_nw) in nounwind_funcs.iter().enumerate() {
+            if is_nw {
+                syms.insert(mi.func_syms[module.functions[di].id.index()]);
+            }
         }
-    }
-    for h in [
-        isel::HelperId::Memcpy,
-        isel::HelperId::Memmove,
-        isel::HelperId::Memset,
-        isel::HelperId::Chkstk,
-    ] {
-        let slot = &mi.helpers[h as usize];
-        if !slot.declared_by_module {
-            nounwind_syms.insert(slot.sym);
+        for ext in &module.extern_funcs {
+            if !matches!(
+                ext.linkage,
+                IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+            ) && is_known_nounwind_symbol(&ext.name)
+            {
+                syms.insert(mi.func_syms[ext.id.index()]);
+            }
         }
-    }
-    if let Some(copy_sym) = mi.copy_dyn_32_sym {
-        nounwind_syms.insert(copy_sym);
-    }
-    let nounwind_ref = &nounwind_syms;
+        for h in [
+            isel::HelperId::Memcpy,
+            isel::HelperId::Memmove,
+            isel::HelperId::Memset,
+            isel::HelperId::Chkstk,
+        ] {
+            let slot = &mi.helpers[h as usize];
+            if !slot.declared_by_module {
+                syms.insert(slot.sym);
+            }
+        }
+        if let Some(copy_sym) = mi.copy_dyn_32_sym {
+            syms.insert(copy_sym);
+        }
+        Some(syms)
+    };
+    let nounwind_ref = nounwind_syms.as_ref();
     let prepared_env = cached_prepared_env(module.target.os)?;
     // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
     // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
@@ -327,7 +456,9 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
 
     let compile_or_cached =
         |f: &wz_ir::Function,
-         alloc: &mut wz_regalloc::AllocOutput|
+         alloc: &mut wz_regalloc::AllocOutput,
+         o0_scratch: &mut wz_regalloc::O0Scratch,
+         lower_scratch: &mut isel::LowerScratch|
          -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
             let miss_token = if let Some(hook) = active_hook {
                 match hook.lookup(&sym_ctx, f) {
@@ -340,8 +471,18 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             } else {
                 None
             };
-            let (cf, meta) = compile_one(&mi, prepared_env, f, ctx, opt_level, nounwind_ref, alloc)
-                .map_err(|e| e.in_function(&f.name))?;
+            let (cf, meta) = compile_one(
+                &mi,
+                prepared_env,
+                f,
+                ctx,
+                opt_level,
+                nounwind_ref,
+                alloc,
+                o0_scratch,
+                lower_scratch,
+            )
+            .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
                 hook.store(&sym_ctx, f, &cf, tok);
             }
@@ -350,8 +491,10 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
 
     if !use_parallel {
         let mut alloc = wz_regalloc::AllocOutput::default();
+        let mut o0_scratch = wz_regalloc::O0Scratch::default();
+        let mut lower_scratch = isel::LowerScratch::default();
         for f in &module.functions {
-            let (cf, meta) = compile_or_cached(f, &mut alloc)?;
+            let (cf, meta) = compile_or_cached(f, &mut alloc, &mut o0_scratch, &mut lower_scratch)?;
             functions.push(cf);
             outline_metas.push(meta);
         }
@@ -373,6 +516,8 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
                     let mut alloc = wz_regalloc::AllocOutput::default();
+                    let mut o0_scratch = wz_regalloc::O0Scratch::default();
+                    let mut lower_scratch = isel::LowerScratch::default();
                     loop {
                         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                         if pos >= work_ref.len() {
@@ -380,7 +525,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                         }
                         let fi = work_ref[pos];
                         let f = &module.functions[fi];
-                        let res = compile_ref(f, &mut alloc);
+                        let res = compile_ref(f, &mut alloc, &mut o0_scratch, &mut lower_scratch);
                         local.push((fi, res));
                     }
                     local
@@ -389,6 +534,8 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
 
             let mut local = Vec::new();
             let mut alloc = wz_regalloc::AllocOutput::default();
+            let mut o0_scratch = wz_regalloc::O0Scratch::default();
+            let mut lower_scratch = isel::LowerScratch::default();
             loop {
                 let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                 if pos >= work_ref.len() {
@@ -396,7 +543,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 }
                 let fi = work_ref[pos];
                 let f = &module.functions[fi];
-                let res = compile_ref(f, &mut alloc);
+                let res = compile_ref(f, &mut alloc, &mut o0_scratch, &mut lower_scratch);
                 local.push((fi, res));
             }
 
@@ -571,7 +718,7 @@ pub fn compile_module_to_jit_bundle(
         Data(u32),
         External(String),
     }
-    let mut sym_targets: HashMap<u32, OwnedTarget> = HashMap::new();
+    let mut sym_targets: FxHashMap<u32, OwnedTarget> = FxHashMap::default();
 
     // Defined functions occupy bundle function indices `0..compiled.functions.len()`.
     for (bundle_idx, cf) in compiled.functions.iter().enumerate() {
@@ -763,8 +910,9 @@ fn is_known_nounwind_symbol(name: &str) -> bool {
 }
 
 /// Computes the exact, conservative set of defined functions in `module` that can
-/// never unwind (fixed-point via reverse-call-graph worklist in `O(V + E)` time).
-fn compute_nounwind_funcs(module: &Module) -> HashSet<FuncId> {
+/// never unwind (fixed-point via reverse-call-graph worklist in `O(V + E)` time),
+/// indexed by defined-function index (`0..module.functions.len()`).
+fn compute_nounwind_funcs(module: &Module) -> Vec<bool> {
     let n = module.functions.len();
     let mut nounwind = vec![true; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -850,27 +998,24 @@ fn compute_nounwind_funcs(module: &Module) -> HashSet<FuncId> {
         }
     }
 
-    let mut set = HashSet::new();
-    for (di, &is_nw) in nounwind.iter().enumerate() {
-        if is_nw {
-            set.insert(module.functions[di].id);
-        }
-    }
-    set
+    nounwind
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_one(
     mi: &isel::ModuleInfo<'_>,
     env: &wz_regalloc::PreparedEnv,
     f: &wz_ir::Function,
     ctx: &ModuleCtx<'_>,
     opt_level: OptLevel,
-    nounwind_syms: &HashSet<SymRef>,
+    nounwind_syms: Option<&NounwindSyms>,
     alloc: &mut wz_regalloc::AllocOutput,
+    o0_scratch: &mut wz_regalloc::O0Scratch,
+    lower_scratch: &mut isel::LowerScratch,
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
-    let lowered = isel::lower_function_with_opt(mi, f, opt_level)?;
+    let lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
     let is_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less) || ctx.patchable_min_prefix > 0;
     let opts = wz_regalloc::RegallocOptions {
         fast_path: true,
@@ -878,7 +1023,7 @@ fn compile_one(
         verify: ctx.verify_regalloc,
         validate_input: ctx.verify_regalloc,
     };
-    wz_regalloc::allocate_into_prepared(&lowered.vcode, env, &opts, alloc)
+    wz_regalloc::allocate_into_prepared_with_scratch(&lowered.vcode, env, &opts, o0_scratch, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
     let layout = frame::FrameLayout::compute_with_opt_and_cold(
         &lowered,
@@ -895,7 +1040,7 @@ fn compile_one(
         ctx.emit_debug,
         ctx.patchable_min_prefix,
         opt_level,
-        Some(nounwind_syms),
+        nounwind_syms,
     )?;
 
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()
@@ -946,6 +1091,7 @@ fn compile_one(
         non_code_ranges: emitted.asm.non_code_ranges,
         pc_rel_targets: emitted.asm.pc_rel_targets,
     };
+    lower_scratch.recycle(lowered);
     Ok((cf, meta))
 }
 
@@ -1567,5 +1713,28 @@ mod parallel_tests {
             "expected lp=0 gap between split invokes: {:?}",
             s_lsda.call_sites
         );
+    }
+
+    #[test]
+    fn nounwind_syms_dense_overflow_boundary() {
+        let limit = NounwindSyms::DENSE_LIMIT as u32;
+        let mut syms = NounwindSyms::with_max_sym(limit as usize + 128);
+        let probes = [
+            SymRef(0),
+            SymRef(63),
+            SymRef(64),
+            SymRef(limit - 1),
+            SymRef(limit),
+            SymRef(limit + 1),
+            SymRef(limit + 63),
+            SymRef(limit + 64),
+        ];
+        for &s in &probes {
+            assert!(!syms.contains(s), "unexpected initial hit for {s:?}");
+            syms.insert(s);
+            assert!(syms.contains(s), "missing inserted sym {s:?}");
+        }
+        assert!(!syms.contains(SymRef(limit + 2)));
+        assert!(!syms.contains(SymRef(limit - 2)));
     }
 }

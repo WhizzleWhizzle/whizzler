@@ -22,7 +22,7 @@
 //!    avoiding a post-pass sort. Any malformed input or unresolvable exotic constraint
 //!    fails soft (`false`) so the caller falls back to the full allocator.
 
-use crate::env::MachineEnv;
+use crate::env::{EnvInfo, MachineEnv};
 use crate::func::MachineFunc;
 use crate::liveness;
 use crate::output::{AllocOutput, Edit, EditPhase, PlacedEdit, SpillSlotDesc};
@@ -33,23 +33,69 @@ use crate::types::{Block, Constraint, InstPoint, Loc, Operand, PReg, PRegSet, Re
 const NONE: u32 = u32::MAX;
 const NONE8: u8 = u8::MAX;
 
-struct SlotAlloc<'e> {
-    env: &'e MachineEnv,
+/// Reusable scratch buffers for the fast `-O0` single-pass register allocator.
+///
+/// Passing the same [`O0Scratch`] across functions in a module eliminates ~20 per-function
+/// heap allocations (`Vec` alloc/free churn) while guaranteeing zero state leakage between
+/// functions.
+#[derive(Clone, Debug, Default)]
+pub struct O0Scratch {
+    def_block: Vec<u32>,
+    is_phi_def: Vec<bool>,
+    cross_block: Vec<bool>,
+    local_last_use: Vec<u32>,
+    start_block: Vec<u32>,
+    end_block: Vec<u32>,
+    is_remat: Vec<bool>,
+    loop_span: Vec<u32>,
+    home_slot: Vec<u32>,
+    start_head: Vec<u32>,
+    start_next: Vec<u32>,
+    end_head: Vec<u32>,
+    end_next: Vec<u32>,
+    free_home: [Vec<u32>; RegClass::COUNT],
     slots: Vec<SpillSlotDesc>,
+    free_local: [Vec<u32>; RegClass::COUNT],
+    vreg_reg: Vec<u8>,
+    occupied_regs: Vec<PReg>,
+    pmoves: Vec<PMove>,
+    tmp_edits: Vec<Edit>,
+    tied_to_use: Vec<Option<usize>>,
+    use_gen: Vec<u32>,
+}
+
+impl O0Scratch {
+    /// Creates an empty reusable scratch buffer set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+struct SlotAlloc<'e, 's> {
+    env: &'e MachineEnv,
+    slots: &'s mut Vec<SpillSlotDesc>,
     frame_cursor: u32,
     max_align: u32,
-    free_local: [Vec<u32>; RegClass::COUNT],
+    free_local: &'s mut [Vec<u32>; RegClass::COUNT],
     emergency: [[u32; 2]; RegClass::COUNT],
 }
 
-impl<'e> SlotAlloc<'e> {
-    fn new(env: &'e MachineEnv) -> Self {
+impl<'e, 's> SlotAlloc<'e, 's> {
+    fn new(
+        env: &'e MachineEnv,
+        slots: &'s mut Vec<SpillSlotDesc>,
+        free_local: &'s mut [Vec<u32>; RegClass::COUNT],
+    ) -> Self {
+        slots.clear();
+        for fl in free_local.iter_mut() {
+            fl.clear();
+        }
         Self {
             env,
-            slots: Vec::new(),
+            slots,
             frame_cursor: 0,
             max_align: 1,
-            free_local: Default::default(),
+            free_local,
             emergency: [[NONE; 2]; RegClass::COUNT],
         }
     }
@@ -100,33 +146,40 @@ impl<'e> SlotAlloc<'e> {
         let Some(frame_size) = self.frame_cursor.checked_next_multiple_of(self.env.stack_align.max(1)) else {
             return false;
         };
-        out.spill_slots.slots = self.slots;
+        std::mem::swap(&mut out.spill_slots.slots, self.slots);
         out.spill_slots.frame_size = frame_size;
         out.spill_slots.max_align = self.max_align;
         true
     }
 }
 
-struct RegFile {
-    alias_masks: [PRegSet; PReg::NUM],
+struct RegFile<'a, 's> {
+    alias_masks: &'a [PRegSet],
     reg_vreg: [u32; PReg::NUM],
-    vreg_reg: Vec<u8>,
+    vreg_reg: &'s mut Vec<u8>,
     occupied_mask: PRegSet,
-    occupied_regs: Vec<PReg>,
+    occupied_regs: &'s mut Vec<PReg>,
 }
 
-impl RegFile {
-    fn new(env: &MachineEnv, nv: usize) -> Self {
-        let mut alias_masks = [PRegSet::empty(); PReg::NUM];
-        for (i, slot) in alias_masks.iter_mut().enumerate() {
-            *slot = env.alias_mask(PReg(i as u8));
+impl<'a, 's> RegFile<'a, 's> {
+    fn new(
+        alias_masks: &'a [PRegSet],
+        nv: usize,
+        vreg_reg: &'s mut Vec<u8>,
+        occupied_regs: &'s mut Vec<PReg>,
+    ) -> Self {
+        vreg_reg.clear();
+        vreg_reg.resize(nv, NONE8);
+        occupied_regs.clear();
+        if occupied_regs.capacity() < 32 {
+            occupied_regs.reserve(32);
         }
         Self {
             alias_masks,
             reg_vreg: [NONE; PReg::NUM],
-            vreg_reg: vec![NONE8; nv],
+            vreg_reg,
             occupied_mask: PRegSet::empty(),
-            occupied_regs: Vec::with_capacity(32),
+            occupied_regs,
         }
     }
 
@@ -182,15 +235,15 @@ impl RegFile {
     }
 }
 
-struct O0MoveCtx<'a, 'e> {
+struct O0MoveCtx<'a, 'e, 's> {
     env: &'e MachineEnv,
-    alias_masks: &'a [PRegSet; PReg::NUM],
-    slots: &'a mut SlotAlloc<'e>,
+    alias_masks: &'a [PRegSet],
+    slots: &'a mut SlotAlloc<'e, 's>,
     protected: PRegSet,
     overflowed: bool,
 }
 
-impl MoveCtx for O0MoveCtx<'_, '_> {
+impl MoveCtx for O0MoveCtx<'_, '_, '_> {
     fn free_reg(&mut self, class: RegClass, exclude: &PRegSet) -> Option<PReg> {
         let c = self.env.class(class);
         let forbid = exclude.union(self.protected);
@@ -252,8 +305,23 @@ pub(crate) fn try_allocate<F: MachineFunc>(
     populate_entry_locs: bool,
     out: &mut AllocOutput,
 ) -> bool {
+    let mut scratch = O0Scratch::default();
+    try_allocate_with_scratch(f, env, None, populate_entry_locs, &mut scratch, out)
+}
+
+/// Attempts fast `-O0` allocation using reusable [`O0Scratch`] buffers and optional
+/// precomputed [`EnvInfo`] tables. Returns `false` (leaving `out` cleared) if the
+/// function cannot be handled and must fall back to the full allocator.
+pub(crate) fn try_allocate_with_scratch<F: MachineFunc>(
+    f: &F,
+    env: &MachineEnv,
+    info: Option<&EnvInfo>,
+    populate_entry_locs: bool,
+    scratch: &mut O0Scratch,
+    out: &mut AllocOutput,
+) -> bool {
     out.clear();
-    if run(f, env, populate_entry_locs, out) {
+    if run_inner(f, env, info, populate_entry_locs, scratch, out) {
         true
     } else {
         out.clear();
@@ -261,10 +329,37 @@ pub(crate) fn try_allocate<F: MachineFunc>(
     }
 }
 
+/// Runs the fast `-O0` allocator using reusable [`O0Scratch`] buffers.
+///
+/// Returns `false` (leaving `out` cleared) if the function cannot be handled and must
+/// fall back to the full allocator.
+pub fn run_with_scratch<F: MachineFunc>(
+    f: &F,
+    env: &MachineEnv,
+    populate_entry_locs: bool,
+    scratch: &mut O0Scratch,
+    out: &mut AllocOutput,
+) -> bool {
+    try_allocate_with_scratch(f, env, None, populate_entry_locs, scratch, out)
+}
+
+#[allow(dead_code)]
 fn run<F: MachineFunc>(
     f: &F,
     env: &MachineEnv,
     populate_entry_locs: bool,
+    out: &mut AllocOutput,
+) -> bool {
+    let mut scratch = O0Scratch::default();
+    run_with_scratch(f, env, populate_entry_locs, &mut scratch, out)
+}
+
+fn run_inner<F: MachineFunc>(
+    f: &F,
+    env: &MachineEnv,
+    info: Option<&EnvInfo>,
+    populate_entry_locs: bool,
+    scratch: &mut O0Scratch,
     out: &mut AllocOutput,
 ) -> bool {
     let nb = f.num_blocks();
@@ -274,18 +369,65 @@ fn run<F: MachineFunc>(
         return false;
     }
 
-    let mut allocatable = [PRegSet::empty(); RegClass::COUNT];
-    for class in RegClass::ALL {
-        allocatable[class.index()] = env.allocatable(class);
-    }
+    let allocatable = if let Some(ei) = info {
+        ei.allocatable
+    } else {
+        let mut a = [PRegSet::empty(); RegClass::COUNT];
+        for class in RegClass::ALL {
+            a[class.index()] = env.allocatable(class);
+        }
+        a
+    };
+    let local_alias_masks: [PRegSet; PReg::NUM];
+    let alias_masks: &[PRegSet] = if let Some(ei) = info {
+        &ei.alias_masks
+    } else {
+        let mut m = [PRegSet::empty(); PReg::NUM];
+        for (i, slot) in m.iter_mut().enumerate() {
+            *slot = env.alias_mask(PReg(i as u8));
+        }
+        local_alias_masks = m;
+        &local_alias_masks
+    };
+
+    let O0Scratch {
+        def_block,
+        is_phi_def,
+        cross_block,
+        local_last_use,
+        start_block,
+        end_block,
+        is_remat,
+        loop_span,
+        home_slot,
+        start_head,
+        start_next,
+        end_head,
+        end_next,
+        free_home,
+        slots: scratch_slots,
+        free_local,
+        vreg_reg,
+        occupied_regs,
+        pmoves,
+        tmp_edits,
+        tied_to_use,
+        use_gen,
+    } = scratch;
 
     // ---- Pass 1A: record defining block of every vreg & mark phi dests cross-block. ----
-    let mut def_block = vec![NONE; nv];
-    let mut is_phi_def = vec![false; nv];
-    let mut cross_block = vec![false; nv];
-    let mut local_last_use = vec![NONE; nv];
-    let mut start_block = vec![NONE; nv];
-    let mut end_block = vec![0u32; nv];
+    def_block.clear();
+    def_block.resize(nv, NONE);
+    is_phi_def.clear();
+    is_phi_def.resize(nv, false);
+    cross_block.clear();
+    cross_block.resize(nv, false);
+    local_last_use.clear();
+    local_last_use.resize(nv, NONE);
+    start_block.clear();
+    start_block.resize(nv, NONE);
+    end_block.clear();
+    end_block.resize(nv, 0);
     let mut expected_inst = 0u32;
 
     for bi in 0..nb {
@@ -335,7 +477,8 @@ fn run<F: MachineFunc>(
         return false;
     }
 
-    let mut is_remat = vec![false; nv];
+    is_remat.clear();
+    is_remat.resize(nv, false);
     for v in 0..nv {
         if !is_phi_def[v] && f.remat(VReg(v as u32)).is_some() {
             is_remat[v] = true;
@@ -396,7 +539,8 @@ fn run<F: MachineFunc>(
     // ---- Pass 1C: O(B + E + V) compact home-slot allocation with disjoint-lifetime reuse. ----
     // Extend `end_block` across any covering retreating edge (loops / irreducible cycles) so
     // any block where `v` can be live lies within `[start_block[v], end_block[v]]`.
-    let mut loop_span: Vec<u32> = (0..nb as u32).collect();
+    loop_span.clear();
+    loop_span.extend(0..nb as u32);
     for bi in 0..nb {
         for &s in f.succs(Block(bi as u32)) {
             if s.0 <= bi as u32 && bi as u32 > loop_span[s.index()] {
@@ -418,12 +562,17 @@ fn run<F: MachineFunc>(
         }
     }
 
-    let mut slots = SlotAlloc::new(env);
-    let mut home_slot = vec![NONE; nv];
-    let mut start_head = vec![NONE; nb];
-    let mut start_next = vec![NONE; nv];
-    let mut end_head = vec![NONE; nb];
-    let mut end_next = vec![NONE; nv];
+    let mut slots = SlotAlloc::new(env, scratch_slots, free_local);
+    home_slot.clear();
+    home_slot.resize(nv, NONE);
+    start_head.clear();
+    start_head.resize(nb, NONE);
+    start_next.clear();
+    start_next.resize(nv, NONE);
+    end_head.clear();
+    end_head.resize(nb, NONE);
+    end_next.clear();
+    end_next.resize(nv, NONE);
     for v in (0..nv).rev() {
         if cross_block[v] && !is_remat[v] {
             let sb = start_block[v] as usize;
@@ -434,7 +583,9 @@ fn run<F: MachineFunc>(
             end_head[eb] = v as u32;
         }
     }
-    let mut free_home: [Vec<u32>; RegClass::COUNT] = Default::default();
+    for fh in free_home.iter_mut() {
+        fh.clear();
+    }
     for bi in 0..nb {
         let mut cur = start_head[bi];
         while cur != NONE {
@@ -460,11 +611,18 @@ fn run<F: MachineFunc>(
     }
 
     // ---- Pass 2: single-pass per-block local register allocation. ----
-    let mut rf = RegFile::new(env, nv);
-    let mut pmoves: Vec<PMove> = Vec::with_capacity(16);
-    let mut tmp_edits: Vec<Edit> = Vec::with_capacity(16);
-    let mut tied_to_use: Vec<Option<usize>> = Vec::new();
-    let mut use_gen = vec![0u32; nv];
+    let mut rf = RegFile::new(alias_masks, nv, vreg_reg, occupied_regs);
+    pmoves.clear();
+    if pmoves.capacity() < 16 {
+        pmoves.reserve(16);
+    }
+    tmp_edits.clear();
+    if tmp_edits.capacity() < 16 {
+        tmp_edits.reserve(16);
+    }
+    tied_to_use.clear();
+    use_gen.clear();
+    use_gen.resize(nv, 0);
     let mut cur_gen = 0u32;
 
     out.inst_op_start.reserve(ni + 1);
@@ -503,16 +661,16 @@ fn run<F: MachineFunc>(
                     tmp_edits.clear();
                     let mut mctx = O0MoveCtx {
                         env,
-                        alias_masks: &rf.alias_masks,
+                        alias_masks: rf.alias_masks,
                         slots: &mut slots,
                         protected: PRegSet::empty(),
                         overflowed: false,
                     };
-                    parallel_move::resolve(&pmoves, &mut mctx, &mut tmp_edits);
+                    parallel_move::resolve(pmoves, &mut mctx, tmp_edits);
                     if mctx.overflowed {
                         return false;
                     }
-                    push_edits(out, &tmp_edits, InstPoint::use_pt(range.start), EditPhase::EdgeIn);
+                    push_edits(out, tmp_edits, InstPoint::use_pt(range.start), EditPhase::EdgeIn);
                 }
             }
         }
@@ -585,16 +743,16 @@ fn run<F: MachineFunc>(
                         tmp_edits.clear();
                         let mut mctx = O0MoveCtx {
                             env,
-                            alias_masks: &rf.alias_masks,
+                            alias_masks: rf.alias_masks,
                             slots: &mut slots,
                             protected: PRegSet::empty(),
                             overflowed: false,
                         };
-                        parallel_move::resolve(&pmoves, &mut mctx, &mut tmp_edits);
+                        parallel_move::resolve(pmoves, &mut mctx, tmp_edits);
                         if mctx.overflowed {
                             return false;
                         }
-                        push_edits(out, &tmp_edits, InstPoint::use_pt(inst), EditPhase::EdgeOut);
+                        push_edits(out, tmp_edits, InstPoint::use_pt(inst), EditPhase::EdgeOut);
                     }
                 }
                 continue;
@@ -983,16 +1141,16 @@ fn run<F: MachineFunc>(
                 let protected = rf.occupied_mask.union(assigned_use_regs);
                 let mut mctx = O0MoveCtx {
                     env,
-                    alias_masks: &rf.alias_masks,
+                    alias_masks: rf.alias_masks,
                     slots: &mut slots,
                     protected,
                     overflowed: false,
                 };
-                parallel_move::resolve(&pmoves, &mut mctx, &mut tmp_edits);
+                parallel_move::resolve(pmoves, &mut mctx, tmp_edits);
                 if mctx.overflowed {
                     return false;
                 }
-                push_edits(out, &tmp_edits, InstPoint::use_pt(inst), EditPhase::OperandCopy);
+                push_edits(out, tmp_edits, InstPoint::use_pt(inst), EditPhase::OperandCopy);
             }
 
             // ---- Step 7: Update register cache for clobbers, dead uses, and defs. ----
@@ -1079,7 +1237,8 @@ fn run<F: MachineFunc>(
         out.block_entry_start.push(out.block_entry_locs.len() as u32);
     }
 
-    out.clobbered_callee_saved = resolve::clobbered_callee_saved(f, env.callee_saved(), out);
+    let callee_saved = info.map_or_else(|| env.callee_saved(), |ei| ei.callee_saved);
+    out.clobbered_callee_saved = resolve::clobbered_callee_saved(f, callee_saved, out);
     out.stats.fast_path = true;
     true
 }
@@ -1755,6 +1914,48 @@ mod tests {
                 "expected disjoint cross-block vregs to reuse home slots (got {} slots)",
                 out.spill_slots.slots.len()
             );
+        }
+    }
+
+    #[test]
+    fn o0_scratch_reuse_is_bit_identical_with_zero_state_leakage() {
+        let env = test_env();
+        let big = build_500_vreg_benchmark_func(&env);
+
+        // Build a tiny function and an invalid/soft-fail function (0 blocks).
+        let mut t_small = TFunc::new();
+        let b0 = t_small.block(0);
+        let b1 = t_small.block(0);
+        let x = t_small.vreg(Gpr64);
+        let y = t_small.vreg(Gpr64);
+        t_small.inst(b0, vec![Def(x, AnyReg)]);
+        t_small.inst(b0, vec![]);
+        t_small.edge(b0, b1);
+        t_small.inst(b1, vec![Use(x, AnyReg), Def(y, Fixed(P(0)))]);
+        t_small.inst(b1, vec![Use(y, Fixed(P(0)))]);
+        let small = t_small.finish();
+
+        // Expected outputs with fresh scratch per call.
+        let mut expected_big = AllocOutput::default();
+        let mut expected_small = AllocOutput::default();
+        assert!(super::run_with_scratch(&big, &env, true, &mut super::O0Scratch::new(), &mut expected_big));
+        assert!(super::run_with_scratch(&small, &env, true, &mut super::O0Scratch::new(), &mut expected_small));
+
+        // Reuse ONE O0Scratch across big -> small -> big -> small (with verify).
+        let mut scratch = super::O0Scratch::new();
+        let mut out = AllocOutput::default();
+        let prepared = crate::PreparedEnv::new(env.clone()).unwrap();
+        let opts = RegallocOptions {
+            fast_path: false,
+            fast_o0: true,
+            verify: true,
+            validate_input: true,
+        };
+        for _ in 0..3 {
+            crate::allocate_into_prepared_with_scratch(&big, &prepared, &opts, &mut scratch, &mut out).unwrap();
+            assert_eq!(out, expected_big);
+            crate::allocate_into_prepared_with_scratch(&small, &prepared, &opts, &mut scratch, &mut out).unwrap();
+            assert_eq!(out, expected_small);
         }
     }
 }

@@ -23,8 +23,6 @@ mod simd;
 
 pub(crate) use simd::match_vec_movi_bytes;
 
-use std::collections::HashMap;
-
 use wz_ir::{
     AsmOperandKind, AtomicOrder, BlockId, DataSection, EhAux, EhClause, FuncEntry, Function,
     GlobalRef, Inst, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
@@ -39,7 +37,7 @@ use crate::enc::{
 };
 use crate::unwind::ItaniumLpDesc;
 use crate::vcode::{MBlock, MKind, OpList, VBlock, VCode, VInst, def_fixed};
-use crate::{CodegenError, ModuleCtx};
+use crate::{CodegenError, FxHashMap, ModuleCtx};
 
 /// A frame object (IR stack slot or backend temporary).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,27 +283,27 @@ pub(crate) struct Lower<'a> {
     /// Multi-instruction (`cost >= 2`) non-zero `u64` constants used inside non-cold loops,
     /// keyed by the dominating machine block (loop preheader / common dominator) where each
     /// constant should be hoisted.
-    hoisted_imms_plan: HashMap<MBlock, Vec<u64>>,
+    hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
     /// Pre-materialized hoisted constant `u64 -> (def_mblock, VReg)` (only reused in blocks
     /// strictly dominated by `def_mblock`).
-    hoisted_imms: HashMap<u64, (MBlock, VReg)>,
+    hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
     /// Loop-invariant constant 16-byte vector patterns (`ConstVec` / `VecSplat(const)`)
     /// keyed by dominating machine block where each constant should be hoisted.
-    hoisted_vconsts_plan: HashMap<MBlock, Vec<[u8; 16]>>,
+    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<[u8; 16]>>,
     /// Pre-materialized hoisted vector constants `[u8; 16] -> (def_mblock, VReg)`.
-    hoisted_vconsts: HashMap<[u8; 16], (MBlock, VReg)>,
+    hoisted_vconsts: FxHashMap<[u8; 16], (MBlock, VReg)>,
     pub frame_objs: Vec<FrameObj>,
     pub out_args: u32,
     ret_regs: Vec<Vec<PReg>>,
     /// Machine block being lowered.
     cur: MBlock,
     /// Pending block-head actions (keyed by machine block).
-    entry_actions: HashMap<MBlock, Vec<EntryAction>>,
+    entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
     /// Landing pads entered directly (single unwind edge): IR block -> (exn, sel).
-    lp_direct: HashMap<u32, (VReg, VReg)>,
+    lp_direct: FxHashMap<u32, (VReg, VReg)>,
     /// Landing pads entered through split edges: IR block -> 16-byte frame object
     /// receiving (exn, sel) from every edge.
-    lp_objs: HashMap<u32, u32>,
+    lp_objs: FxHashMap<u32, u32>,
     landing_pads: Vec<(MBlock, BlockId)>,
     itanium_personality: Option<SymRef>,
     itanium_landing_pads: Vec<(BlockId, ItaniumLpDesc)>,
@@ -314,7 +312,7 @@ pub(crate) struct Lower<'a> {
     /// Current IR instruction raw id while lowering block instructions (for debug line tables).
     cur_ir_inst: Option<u32>,
     /// Multi-output `InlineAsm` results (`TypeId::TOKEN`) mapped to their per-output VRegs.
-    pub(crate) multi_results: HashMap<ValueId, Vec<VReg>>,
+    pub(crate) multi_results: FxHashMap<ValueId, Vec<VReg>>,
     /// Whether 128-bit vector values exist (calls then also clobber `v8..=v15`,
     /// whose upper halves are not preserved by AAPCS64).
     pub has_v128: bool,
@@ -325,6 +323,52 @@ pub(crate) struct Lower<'a> {
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
     /// every intervening instruction strictly preserves NZCV.
     live_flags_state: Option<(ValueId, Cond, usize)>,
+}
+
+/// Reusable per-worker scratch buffers for instruction selection (`Lower` + `Lowered`).
+#[derive(Default)]
+pub struct LowerScratch {
+    vc: VCode,
+    block_remat_cache: Vec<(ValueId, VReg)>,
+    block_vconst_cache: Vec<([u8; 16], VReg)>,
+    vals: Vec<ValState>,
+    uses: Vec<u32>,
+    fused: Vec<bool>,
+    reg_off_mem_only: Vec<bool>,
+    reg_off_no_same_block_fold: Vec<bool>,
+    low_bits_only: Vec<bool>,
+    shrn_movemask_vals: Vec<bool>,
+    hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
+    hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
+    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<[u8; 16]>>,
+    hoisted_vconsts: FxHashMap<[u8; 16], (MBlock, VReg)>,
+    frame_objs: Vec<FrameObj>,
+    entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
+    lp_direct: FxHashMap<u32, (VReg, VReg)>,
+    lp_objs: FxHashMap<u32, u32>,
+    landing_pads: Vec<(MBlock, BlockId)>,
+    itanium_landing_pads: Vec<(BlockId, ItaniumLpDesc)>,
+    multi_results: FxHashMap<ValueId, Vec<VReg>>,
+}
+
+impl LowerScratch {
+    /// Recycles `Lowered` buffers back into `self` for the next function.
+    pub fn recycle(&mut self, mut lowered: Lowered) {
+        lowered.vcode.insts.clear();
+        lowered.vcode.ops.clear();
+        lowered.vcode.blocks.clear();
+        lowered.vcode.classes.clear();
+        lowered.vcode.remat.clear();
+        lowered.vcode.remat_tables.frame.clear();
+        lowered.vcode.remat_tables.sym.clear();
+        self.vc = lowered.vcode;
+        lowered.frame_objs.clear();
+        self.frame_objs = lowered.frame_objs;
+        lowered.landing_pads.clear();
+        self.landing_pads = lowered.landing_pads;
+        lowered.itanium_landing_pads.clear();
+        self.itanium_landing_pads = lowered.itanium_landing_pads;
+    }
 }
 
 #[allow(dead_code)]
@@ -354,6 +398,16 @@ pub fn lower_function_with_opt(
     f: &Function,
     opt_level: wz_target::OptLevel,
 ) -> Result<Lowered, CodegenError> {
+    let mut scratch = LowerScratch::default();
+    lower_function_with_opt_and_scratch(mi, f, opt_level, &mut scratch)
+}
+
+pub fn lower_function_with_opt_and_scratch(
+    mi: &ModuleInfo<'_>,
+    f: &Function,
+    opt_level: wz_target::OptLevel,
+    scratch: &mut LowerScratch,
+) -> Result<Lowered, CodegenError> {
     abi::check_cc(f.sig.calling_conv)?;
     if f.sig.variadic {
         return Err(CodegenError::unsupported("definition of a variadic function"));
@@ -372,45 +426,102 @@ pub fn lower_function_with_opt(
     let cfg = cfg::build_with_opt(f, opt_level)?;
     let ret_regs = abi::plan_rets(&f.sig.returns)?;
     let nv = if fast_o0 { 0 } else { f.values.len() };
+
+    let mut vc = std::mem::take(&mut scratch.vc);
+    vc.insts.clear();
+    vc.ops.clear();
+    vc.blocks.clear();
+    vc.classes.clear();
+    vc.remat.clear();
+    vc.remat_tables.frame.clear();
+    vc.remat_tables.sym.clear();
+
+    let mut block_remat_cache = std::mem::take(&mut scratch.block_remat_cache);
+    block_remat_cache.clear();
+    let mut block_vconst_cache = std::mem::take(&mut scratch.block_vconst_cache);
+    block_vconst_cache.clear();
+    let mut vals = std::mem::take(&mut scratch.vals);
+    vals.clear();
+    vals.resize(f.values.len(), ValState::Unset);
+    let mut uses = std::mem::take(&mut scratch.uses);
+    uses.clear();
+    uses.resize(nv, 0);
+    let mut fused = std::mem::take(&mut scratch.fused);
+    fused.clear();
+    fused.resize(nv, false);
+    let mut reg_off_mem_only = std::mem::take(&mut scratch.reg_off_mem_only);
+    reg_off_mem_only.clear();
+    reg_off_mem_only.resize(nv, false);
+    let mut reg_off_no_same_block_fold = std::mem::take(&mut scratch.reg_off_no_same_block_fold);
+    reg_off_no_same_block_fold.clear();
+    reg_off_no_same_block_fold.resize(nv, false);
+    let mut low_bits_only = std::mem::take(&mut scratch.low_bits_only);
+    low_bits_only.clear();
+    low_bits_only.resize(nv, false);
+    let mut shrn_movemask_vals = std::mem::take(&mut scratch.shrn_movemask_vals);
+    shrn_movemask_vals.clear();
+    shrn_movemask_vals.resize(nv, false);
+
+    let mut hoisted_imms_plan = std::mem::take(&mut scratch.hoisted_imms_plan);
+    hoisted_imms_plan.clear();
+    let mut hoisted_imms = std::mem::take(&mut scratch.hoisted_imms);
+    hoisted_imms.clear();
+    let mut hoisted_vconsts_plan = std::mem::take(&mut scratch.hoisted_vconsts_plan);
+    hoisted_vconsts_plan.clear();
+    let mut hoisted_vconsts = std::mem::take(&mut scratch.hoisted_vconsts);
+    hoisted_vconsts.clear();
+    let mut entry_actions = std::mem::take(&mut scratch.entry_actions);
+    entry_actions.clear();
+    let mut lp_direct = std::mem::take(&mut scratch.lp_direct);
+    lp_direct.clear();
+    let mut lp_objs = std::mem::take(&mut scratch.lp_objs);
+    lp_objs.clear();
+    let mut multi_results = std::mem::take(&mut scratch.multi_results);
+    multi_results.clear();
+
+    let mut frame_objs = std::mem::take(&mut scratch.frame_objs);
+    frame_objs.clear();
+    frame_objs.extend(f.slots.iter().map(|s| FrameObj {
+        size: s.size,
+        align: s.align.max(1),
+    }));
+    let mut landing_pads = std::mem::take(&mut scratch.landing_pads);
+    landing_pads.clear();
+    let mut itanium_landing_pads = std::mem::take(&mut scratch.itanium_landing_pads);
+    itanium_landing_pads.clear();
+
     let mut l = Lower {
         mi,
         f,
         cfg,
-        vc: VCode::default(),
+        vc,
         is_o0: fast_o0,
-        block_remat_cache: Vec::new(),
-        block_vconst_cache: Vec::new(),
-        vals: vec![ValState::Unset; f.values.len()],
-        uses: vec![0; nv],
-        fused: vec![false; nv],
-        reg_off_mem_only: vec![false; nv],
-        reg_off_no_same_block_fold: vec![false; nv],
-        low_bits_only: vec![false; nv],
-        shrn_movemask_vals: vec![false; nv],
-        hoisted_imms_plan: HashMap::new(),
-        hoisted_imms: HashMap::new(),
-        hoisted_vconsts_plan: HashMap::new(),
-        hoisted_vconsts: HashMap::new(),
-        frame_objs: f
-            .slots
-            .iter()
-            .map(|s| FrameObj {
-                size: s.size,
-                align: s.align.max(1),
-            })
-            .collect(),
+        block_remat_cache,
+        block_vconst_cache,
+        vals,
+        uses,
+        fused,
+        reg_off_mem_only,
+        reg_off_no_same_block_fold,
+        low_bits_only,
+        shrn_movemask_vals,
+        hoisted_imms_plan,
+        hoisted_imms,
+        hoisted_vconsts_plan,
+        hoisted_vconsts,
+        frame_objs,
         out_args: 0,
         ret_regs,
         cur: 0,
-        entry_actions: HashMap::new(),
-        lp_direct: HashMap::new(),
-        lp_objs: HashMap::new(),
-        landing_pads: Vec::new(),
+        entry_actions,
+        lp_direct,
+        lp_objs,
+        landing_pads,
         itanium_personality: None,
-        itanium_landing_pads: Vec::new(),
+        itanium_landing_pads,
         features,
         cur_ir_inst: None,
-        multi_results: HashMap::new(),
+        multi_results,
         has_v128: false,
         opt_level,
         live_flags_state: None,
@@ -419,7 +530,31 @@ pub fn lower_function_with_opt(
     if !fast_o0 {
         l.count_uses();
     }
-    l.lower_all()?;
+    let lower_res = l.lower_all();
+    scratch.block_remat_cache = l.block_remat_cache;
+    scratch.block_vconst_cache = l.block_vconst_cache;
+    scratch.vals = l.vals;
+    scratch.uses = l.uses;
+    scratch.fused = l.fused;
+    scratch.reg_off_mem_only = l.reg_off_mem_only;
+    scratch.reg_off_no_same_block_fold = l.reg_off_no_same_block_fold;
+    scratch.low_bits_only = l.low_bits_only;
+    scratch.shrn_movemask_vals = l.shrn_movemask_vals;
+    scratch.hoisted_imms_plan = l.hoisted_imms_plan;
+    scratch.hoisted_imms = l.hoisted_imms;
+    scratch.hoisted_vconsts_plan = l.hoisted_vconsts_plan;
+    scratch.hoisted_vconsts = l.hoisted_vconsts;
+    scratch.entry_actions = l.entry_actions;
+    scratch.lp_direct = l.lp_direct;
+    scratch.lp_objs = l.lp_objs;
+    scratch.multi_results = l.multi_results;
+    if let Err(err) = lower_res {
+        scratch.vc = l.vc;
+        scratch.frame_objs = l.frame_objs;
+        scratch.landing_pads = l.landing_pads;
+        scratch.itanium_landing_pads = l.itanium_landing_pads;
+        return Err(err);
+    }
     if !fast_o0 {
         l.vc.eliminate_dead_insts();
     }
@@ -641,7 +776,7 @@ impl<'a> Lower<'a> {
     fn plan_hoisted_loop_consts(&mut self) {
         let f = self.f;
         // Map `val -> (materialize_cost, loop_use_count, distinct_loop_mblocks, reg_only_alu)`.
-        let mut imm_stats: HashMap<u64, (u32, u32, Vec<MBlock>, bool)> = HashMap::new();
+        let mut imm_stats: FxHashMap<u64, (u32, u32, Vec<MBlock>, bool)> = FxHashMap::default();
         let mut has_calls = false;
         let mut has_loop_call = false;
 
@@ -938,8 +1073,8 @@ impl<'a> Lower<'a> {
         // `movi` inside the loop body.
         let mut block_has_vec_clobber = vec![false; self.cfg.blocks.len()];
         let mut has_vec_loop_call = false;
-        let mut vconst_stats: HashMap<[u8; 16], Vec<MBlock>> = HashMap::new();
-        let record_vdef = |def: &Inst, mb: MBlock, stats: &mut HashMap<[u8; 16], Vec<MBlock>>| {
+        let mut vconst_stats: FxHashMap<[u8; 16], Vec<MBlock>> = FxHashMap::default();
+        let record_vdef = |def: &Inst, mb: MBlock, stats: &mut FxHashMap<[u8; 16], Vec<MBlock>>| {
             let mut push = |bytes: [u8; 16]| {
                 if bytes == [0u8; 16] {
                     return;
@@ -2068,19 +2203,19 @@ impl<'a> Lower<'a> {
 
     fn lower_all(&mut self) -> Result<(), CodegenError> {
         let nb = self.cfg.blocks.len();
-        self.vc.blocks = (0..nb)
-            .map(|i| {
-                let b = &self.cfg.blocks[i];
-                VBlock {
-                    succs: b.succs.iter().map(|&s| wz_regalloc::Block(s)).collect(),
-                    preds: b.preds.iter().map(|&p| wz_regalloc::Block(p)).collect(),
-                    phi_inputs: vec![Vec::new(); b.preds.len()],
-                    loop_depth: b.loop_depth,
-                    cold: b.cold,
-                    ..VBlock::default()
-                }
-            })
-            .collect();
+        self.vc.blocks.clear();
+        self.vc.blocks.reserve(nb);
+        for i in 0..nb {
+            let b = &self.cfg.blocks[i];
+            self.vc.blocks.push(VBlock {
+                succs: b.succs.iter().map(|&s| wz_regalloc::Block(s)).collect(),
+                preds: b.preds.iter().map(|&p| wz_regalloc::Block(p)).collect(),
+                phi_inputs: vec![Vec::new(); b.preds.len()],
+                loop_depth: b.loop_depth,
+                cold: b.cold,
+                ..VBlock::default()
+            });
+        }
         // Phi destinations of multi-predecessor blocks are created up front so that
         // predecessors lowered earlier (forward edges) can name them.
         for mb in 0..nb {
@@ -3930,7 +4065,7 @@ pub(crate) fn g(n: u8) -> Gpr {
 }
 
 #[allow(dead_code)]
-pub(crate) type EdgeMap = HashMap<(u32, u32), u32>;
+pub(crate) type EdgeMap = FxHashMap<(u32, u32), u32>;
 
 #[cfg(test)]
 mod tests {

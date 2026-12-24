@@ -42,6 +42,64 @@ use crate::rustc_compat::{
     atomic_order_from_rustc, atomic_rmw_op_from_rustc, fcmp_pred_from_rustc, icmp_pred_from_rustc,
 };
 
+/// Stack-backed small buffer avoiding heap allocation on hot paths (call args, operand words).
+enum SmallBuf<T: Copy, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    #[inline]
+    fn new(zero: T) -> Self {
+        Self::Inline {
+            buf: [zero; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < N {
+                    buf[*len] = val;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(N * 2);
+                    vec.extend_from_slice(buf);
+                    vec.push(val);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(val),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
 /// SSA instruction builder for a single function within [`WzCodegenCx`].
 pub struct WzBuilder<'a, 'tcx> {
     pub cx: &'a WzCodegenCx<'tcx>,
@@ -131,56 +189,66 @@ impl<'a, 'tcx> StaticBuilderMethods for WzBuilder<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
-    /// Resolves the current writable block under an already-held `ModuleState` borrow,
-    /// redirecting trailing dead instructions to a detached unreachable block so no block
-    /// ever violates `wz-ir`'s terminator-last invariant.
+    /// Resolves the current writable block AND mutable [`wz_ir::Function`] in a single
+    /// `defined_func_mut` lookup under an already-held `ModuleState` borrow, redirecting
+    /// trailing dead instructions to a detached unreachable block so no block ever violates
+    /// `wz-ir`'s terminator-last invariant.
+    #[inline]
+    fn writable_block_and_func<'s>(
+        st: &'s mut crate::cx::ModuleState,
+        func_id: FuncId,
+        block: &mut BlockId,
+    ) -> (BlockId, &'s mut wz_ir::Function) {
+        let func = st.module.defined_func_mut(func_id).expect("defined func");
+        let cur_bb = *block;
+        let last = func.blocks[cur_bb.index()].last_inst;
+        if last.is_valid() && func.insts[last.index()].op.is_terminator() {
+            let fb = st.func_build.get_mut(&func_id).unwrap();
+            let sink = match fb.dead_sink_bb {
+                Some(sink) => {
+                    let l = func.blocks[sink.index()].last_inst;
+                    if l.is_valid() && func.insts[l.index()].op.is_terminator() {
+                        let new_sink = func.create_block();
+                        fb.dead_sink_bb = Some(new_sink);
+                        new_sink
+                    } else {
+                        sink
+                    }
+                }
+                None => {
+                    let new_sink = func.create_block();
+                    fb.dead_sink_bb = Some(new_sink);
+                    new_sink
+                }
+            };
+            *block = sink;
+            return (sink, func);
+        }
+        (cur_bb, func)
+    }
+
+    /// Resolves the current writable block under an already-held `ModuleState` borrow.
     #[inline]
     fn writable_block_in(
         st: &mut crate::cx::ModuleState,
         func_id: FuncId,
         block: &mut BlockId,
     ) -> BlockId {
-        let cur_bb = *block;
-        let is_terminated = {
-            let func = st.module.defined_func(func_id).expect("defined func");
-            let last = func.blocks[cur_bb.index()].last_inst;
-            last.is_valid() && func.insts[last.index()].op.is_terminator()
-        };
-        if is_terminated {
-            let need_new = match st.func_build[&func_id].dead_sink_bb {
-                Some(sink) => {
-                    let f = st.module.defined_func(func_id).unwrap();
-                    let l = f.blocks[sink.index()].last_inst;
-                    l.is_valid() && f.insts[l.index()].op.is_terminator()
-                }
-                None => true,
-            };
-            if need_new {
-                let sink = st
-                    .module
-                    .defined_func_mut(func_id)
-                    .unwrap()
-                    .create_block();
-                st.func_build.get_mut(&func_id).unwrap().dead_sink_bb = Some(sink);
-                *block = sink;
-            } else {
-                *block = st.func_build[&func_id].dead_sink_bb.unwrap();
-            }
-        }
-        *block
+        Self::writable_block_and_func(st, func_id, block).0
     }
 
     /// Looks up a `likely`/`unlikely`/`expect` boolean outcome hint attached to `start`
-    /// (peeling direct `Trunc`/`ZExt`/`Bitcast`/`Not`, boolean `Xor(_, 1)`, and `ICmp`
-    /// comparisons against `0`/`1`). Returns `Some(true)` if `start` is expected to evaluate
-    /// true/nonzero (`2000:1`) or `Some(false)` if expected false/zero (`1:2000`).
-    fn lookup_branch_hint(&self, start: ValueId) -> Option<bool> {
-        let st = self.cx.state.borrow();
-        let fb = st.func_build.get(&self.func)?;
+    /// under an already-held `ModuleState` borrow.
+    fn lookup_branch_hint_in(
+        st: &crate::cx::ModuleState,
+        func_id: FuncId,
+        start: ValueId,
+    ) -> Option<bool> {
+        let fb = st.func_build.get(&func_id)?;
         if fb.branch_hints.is_empty() {
             return None;
         }
-        let func = st.module.defined_func(self.func)?;
+        let func = st.module.defined_func(func_id)?;
         let const_int_val = |v: ValueId| -> Option<u128> {
             let meta = func.value_meta(v)?;
             if meta.flags.contains(ValueFlags::IS_PARAM) {
@@ -258,6 +326,15 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         None
     }
 
+    /// Looks up a `likely`/`unlikely`/`expect` boolean outcome hint attached to `start`
+    /// (peeling direct `Trunc`/`ZExt`/`Bitcast`/`Not`, boolean `Xor(_, 1)`, and `ICmp`
+    /// comparisons against `0`/`1`). Returns `Some(true)` if `start` is expected to evaluate
+    /// true/nonzero (`2000:1`) or `Some(false)` if expected false/zero (`1:2000`).
+    fn lookup_branch_hint(&self, start: ValueId) -> Option<bool> {
+        let st = self.cx.state.borrow();
+        Self::lookup_branch_hint_in(&st, self.func, start)
+    }
+
     pub fn writable_block(&mut self) -> BlockId {
         let mut st = self.cx.state.borrow_mut();
         Self::writable_block_in(&mut st, self.func, &mut self.block)
@@ -274,33 +351,103 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         )
     }
 
+    #[inline]
+    fn is_undef_or_poison_value_in(
+        st: &crate::cx::ModuleState,
+        cur_func: FuncId,
+        v: WzValue,
+    ) -> bool {
+        match v {
+            WzValue::Const(cid) => matches!(
+                st.consts.get(cid.0 as usize),
+                Some(ConstDef::Undef(_) | ConstDef::Poison(_))
+            ),
+            WzValue::Ssa { func, val, .. } if func == cur_func => {
+                let Some(f) = st.module.defined_func(func) else {
+                    return false;
+                };
+                let Some(meta) = f.value_meta(val) else {
+                    return false;
+                };
+                if meta.flags.contains(ValueFlags::IS_PARAM) {
+                    return false;
+                }
+                matches!(
+                    f.insts.get(meta.def as usize).map(|i| i.op),
+                    Some(Opcode::ConstUndef | Opcode::ConstPoison)
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// Returns `true` if `v` is statically known to be entirely `undef` / `poison`:
     /// either an interned undef/poison constant, or an SSA value of the current
     /// function defined directly by a `ConstUndef` / `ConstPoison` instruction.
     pub fn is_undef_or_poison_value(&self, v: WzValue) -> bool {
-        if self.is_undef_or_poison_const(v) {
-            return true;
+        match v {
+            WzValue::Const(_) | WzValue::Ssa { .. } => {
+                let st = self.cx.state.borrow();
+                Self::is_undef_or_poison_value_in(&st, self.func, v)
+            }
+            _ => false,
         }
-        let WzValue::Ssa { func, val, .. } = v else {
-            return false;
-        };
-        if func != self.func {
-            return false;
+    }
+
+    /// Returns `true` if `v` might unpack into compound aggregate/pair elements.
+    #[inline]
+    fn is_maybe_agg_in(st: &crate::cx::ModuleState, v: WzValue) -> bool {
+        match v {
+            WzValue::Zst | WzValue::SlotAddr { .. } => false,
+            WzValue::Agg(_) => true,
+            WzValue::Ssa { ty, .. } => match ty {
+                WzType::Ir(ir) => ir.is_pair(),
+                WzType::Agg(agg_id) => {
+                    !matches!(st.agg_types[agg_id.0 as usize], AggTypeDef::Opaque { .. })
+                }
+                WzType::Void => false,
+            },
+            WzValue::Const(cid) => match &st.consts[cid.0 as usize] {
+                ConstDef::Struct { .. } | ConstDef::SoftVec { .. } => true,
+                ConstDef::Zero(ty) | ConstDef::Undef(ty) | ConstDef::Poison(ty) => {
+                    matches!(ty, WzType::Agg(_)) || matches!(ty, WzType::Ir(ir) if ir.is_pair())
+                }
+                _ => false,
+            },
         }
-        let st = self.cx.state.borrow();
-        let Some(f) = st.module.defined_func(func) else {
-            return false;
-        };
-        let Some(meta) = f.value_meta(val) else {
-            return false;
-        };
-        if meta.flags.contains(ValueFlags::IS_PARAM) {
-            return false;
+    }
+
+    /// Fast pre-check (no `RefCell` borrow) that returns `false` when `v` is guaranteed
+    /// not to be an aggregate/pair.
+    #[inline]
+    fn may_be_agg_fast(v: WzValue) -> bool {
+        match v {
+            WzValue::Zst | WzValue::SlotAddr { .. } => false,
+            WzValue::Ssa { ty, .. } => match ty {
+                WzType::Ir(ir) => ir.is_pair(),
+                WzType::Agg(_) => true,
+                WzType::Void => false,
+            },
+            WzValue::Const(_) | WzValue::Agg(_) => true,
         }
-        matches!(
-            f.insts.get(meta.def as usize).map(|i| i.op),
-            Some(Opcode::ConstUndef | Opcode::ConstPoison)
-        )
+    }
+
+    /// Materializes `v` for an ABI boundary under an already-held `ModuleState` borrow for
+    /// all non-compound values. Returns `None` only for compound `Agg`/`Struct`/`SoftVec`.
+    #[inline]
+    fn try_materialize_abi_simple_in(
+        st: &mut crate::cx::ModuleState,
+        func_id: FuncId,
+        v: WzValue,
+    ) -> Option<ValueId> {
+        if Self::is_undef_or_poison_value_in(st, func_id, v)
+            && let WzType::Ir(ty) = st.val_ty_in(v)
+            && !ty.is_pair()
+            && ty != TypeId::VOID
+        {
+            return Some(st.materialize_hoisted_const(func_id, HoistedConstKey::Zero(ty)));
+        }
+        Self::try_materialize_simple_in(st, func_id, v)
     }
 
     /// Materializes `v` for an ABI boundary (call argument, return value, packed
@@ -310,14 +457,42 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     /// spill it to memory, where a store of an undefined value is rejected by the
     /// `wz-ir` interpreter. Aggregate-typed values are materialized unchanged.
     fn materialize_abi_ir(&mut self, v: WzValue) -> ValueId {
-        if self.is_undef_or_poison_value(v)
-            && let WzType::Ir(ty) = self.cx.val_ty(v)
-            && !ty.is_pair()
-            && ty != TypeId::VOID
-        {
-            return self.hoist_const_zero(ty);
+        match v {
+            WzValue::SlotAddr { slot, .. } => self
+                .cx
+                .state
+                .borrow_mut()
+                .materialize_slot_addr(self.func, slot),
+            WzValue::Zst => self
+                .cx
+                .state
+                .borrow_mut()
+                .materialize_hoisted_const(self.func, HoistedConstKey::Int(TypeId::I8, 0)),
+            WzValue::Ssa { func, val, ty } => {
+                if func == self.func
+                    && let WzType::Ir(ir_ty) = ty
+                    && !ir_ty.is_pair()
+                    && ir_ty != TypeId::VOID
+                {
+                    let mut st = self.cx.state.borrow_mut();
+                    if Self::is_undef_or_poison_value_in(&st, self.func, v) {
+                        return st
+                            .materialize_hoisted_const(self.func, HoistedConstKey::Zero(ir_ty));
+                    }
+                }
+                val
+            }
+            WzValue::Const(_) => {
+                {
+                    let mut st = self.cx.state.borrow_mut();
+                    if let Some(vid) = Self::try_materialize_abi_simple_in(&mut st, self.func, v) {
+                        return vid;
+                    }
+                }
+                self.materialize_compound_ir(v)
+            }
+            WzValue::Agg(_) => self.materialize_compound_ir(v),
         }
-        self.materialize_ir(v)
     }
 
     /// Records the current debug location (if any) for `inst` under an already-held
@@ -338,9 +513,12 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
     }
 
-    /// Emits a value-producing `wz-ir` instruction into the current writable block.
-    pub fn emit_val(
+    /// Emits a value-producing `wz-ir` instruction under an already-held `ModuleState` borrow.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_val_in(
         &mut self,
+        st: &mut crate::cx::ModuleState,
         op: Opcode,
         flags: InstFlags,
         ty: TypeId,
@@ -348,9 +526,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         words: &[u32],
         aux: u16,
     ) -> (InstId, ValueId) {
-        let mut st = self.cx.state.borrow_mut();
-        let bb = Self::writable_block_in(&mut st, self.func, &mut self.block);
-        let func = st.module.defined_func_mut(self.func).expect("defined func");
+        let (bb, func) = Self::writable_block_and_func(st, self.func, &mut self.block);
         let inst_id = InstId::from_usize(func.insts.len());
         let val_id = func.alloc_value(inst_id.raw(), ty, val_flags);
         let (ops_start, ops_len) = func.push_operands(words);
@@ -366,15 +542,21 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             },
         );
         debug_assert_eq!(actual, inst_id);
-        self.record_inst_dbg_loc_in(&mut st, actual);
+        self.record_inst_dbg_loc_in(st, actual);
         (actual, val_id)
     }
 
-    /// Emits a void `wz-ir` instruction into the current writable block.
-    pub fn emit_void(&mut self, op: Opcode, flags: InstFlags, words: &[u32], aux: u16) -> InstId {
-        let mut st = self.cx.state.borrow_mut();
-        let bb = Self::writable_block_in(&mut st, self.func, &mut self.block);
-        let func = st.module.defined_func_mut(self.func).expect("defined func");
+    /// Emits a void `wz-ir` instruction under an already-held `ModuleState` borrow.
+    #[inline]
+    fn emit_void_in(
+        &mut self,
+        st: &mut crate::cx::ModuleState,
+        op: Opcode,
+        flags: InstFlags,
+        words: &[u32],
+        aux: u16,
+    ) -> InstId {
+        let (bb, func) = Self::writable_block_and_func(st, self.func, &mut self.block);
         let (ops_start, ops_len) = func.push_operands(words);
         let inst = func.append_inst(
             bb,
@@ -388,9 +570,31 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             },
         );
         if !matches!(op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
-            self.record_inst_dbg_loc_in(&mut st, inst);
+            self.record_inst_dbg_loc_in(st, inst);
         }
         inst
+    }
+
+    /// Emits a value-producing `wz-ir` instruction into the current writable block.
+    #[inline]
+    pub fn emit_val(
+        &mut self,
+        op: Opcode,
+        flags: InstFlags,
+        ty: TypeId,
+        val_flags: ValueFlags,
+        words: &[u32],
+        aux: u16,
+    ) -> (InstId, ValueId) {
+        let mut st = self.cx.state.borrow_mut();
+        self.emit_val_in(&mut st, op, flags, ty, val_flags, words, aux)
+    }
+
+    /// Emits a void `wz-ir` instruction into the current writable block.
+    #[inline]
+    pub fn emit_void(&mut self, op: Opcode, flags: InstFlags, words: &[u32], aux: u16) -> InstId {
+        let mut st = self.cx.state.borrow_mut();
+        self.emit_void_in(&mut st, op, flags, words, aux)
     }
 
     /// Emits a value-producing `wz-ir` instruction into the current writable block (convenience).
@@ -489,36 +693,66 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         b: ValueId,
         mask: ShuffleMask,
     ) -> ValueId {
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let func = st.module.defined_func_mut(self.func).expect("defined func");
-            let idx = func.aux_shuffles.len() as u16;
-            func.aux_shuffles.push(mask);
-            idx
-        };
-        self.emit_inst(
-            Opcode::VecShuffle,
-            vty,
-            &[a.raw(), b.raw()],
-            aux,
-            InstFlags::NONE,
-        )
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_shuffles.len() as u16;
+        func.aux_shuffles.push(mask);
+        let inst_id = InstId::from_usize(func.insts.len());
+        let val_id = func.alloc_value(inst_id.raw(), vty, ValueFlags::NONE);
+        let (ops_start, ops_len) = func.push_operands(&[a.raw(), b.raw()]);
+        let actual = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::VecShuffle,
+                flags: InstFlags::NONE,
+                result: val_id,
+                ops_start,
+                ops_len,
+                aux,
+            },
+        );
+        debug_assert_eq!(actual, inst_id);
+        self.record_inst_dbg_loc_in(&mut st, actual);
+        val_id
     }
 
     /// Emits `Opcode::InlineAsm` storing `data` in `aux_asm`.
     pub fn emit_inline_asm(&mut self, res_ty: TypeId, data: AsmData) -> Option<ValueId> {
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let func = st.module.defined_func_mut(self.func).expect("defined func");
-            let idx = func.aux_asm.len() as u16;
-            func.aux_asm.push(data);
-            idx
-        };
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_asm.len() as u16;
+        func.aux_asm.push(data);
         if res_ty.is_void() {
-            self.emit_void(Opcode::InlineAsm, InstFlags::NONE, &[], aux);
+            let inst = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::InlineAsm,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: 0,
+                    ops_len: 0,
+                    aux,
+                },
+            );
+            self.record_inst_dbg_loc_in(&mut st, inst);
             None
         } else {
-            Some(self.emit_inst(Opcode::InlineAsm, res_ty, &[], aux, InstFlags::NONE))
+            let inst_id = InstId::from_usize(func.insts.len());
+            let val_id = func.alloc_value(inst_id.raw(), res_ty, ValueFlags::NONE);
+            let actual = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::InlineAsm,
+                    flags: InstFlags::NONE,
+                    result: val_id,
+                    ops_start: 0,
+                    ops_len: 0,
+                    aux,
+                },
+            );
+            debug_assert_eq!(actual, inst_id);
+            self.record_inst_dbg_loc_in(&mut st, actual);
+            Some(val_id)
         }
     }
 
@@ -529,56 +763,110 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         sig: Signature,
         args: &[ValueId],
     ) -> ValueId {
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let func = st.module.defined_func_mut(self.func).expect("defined func");
-            let idx = func.aux_calls.len() as u16;
-            func.aux_calls.push(CallData {
-                target: CallTarget::Direct(callee),
-                fixed_arg_count: if sig.variadic {
-                    Some(sig.params.len() as u16)
-                } else {
-                    None
-                },
-                funclet: None,
-            });
-            idx
+        let fixed_arg_count = if sig.variadic {
+            Some(sig.params.len() as u16)
+        } else {
+            None
         };
-        let words: Vec<u32> = args.iter().map(|v| v.raw()).collect();
         let res_ty = sig.call_result_type().unwrap_or(TypeId::VOID);
+        let mut words: SmallBuf<u32, 16> = SmallBuf::new(0);
+        for &v in args {
+            words.push(v.raw());
+        }
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_calls.len() as u16;
+        func.aux_calls.push(CallData {
+            target: CallTarget::Direct(callee),
+            fixed_arg_count,
+            funclet: None,
+        });
+        let (ops_start, ops_len) = func.push_operands(words.as_slice());
         if res_ty.is_void() {
-            self.emit_void(Opcode::Call, InstFlags::NONE, &words, aux);
+            let inst = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::Call,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            self.record_inst_dbg_loc_in(&mut st, inst);
             ValueId::INVALID
         } else {
-            self.emit_inst(Opcode::Call, res_ty, &words, aux, InstFlags::NONE)
+            let inst_id = InstId::from_usize(func.insts.len());
+            let val_id = func.alloc_value(inst_id.raw(), res_ty, ValueFlags::NONE);
+            let actual = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::Call,
+                    flags: InstFlags::NONE,
+                    result: val_id,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            debug_assert_eq!(actual, inst_id);
+            self.record_inst_dbg_loc_in(&mut st, actual);
+            val_id
         }
     }
 
     /// Emits an indirect IR call (void result).
     pub fn emit_indirect_ir_call(&mut self, callee_ptr: ValueId, sig: Signature, args: &[ValueId]) {
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let func = st.module.defined_func_mut(self.func).expect("defined func");
-            let idx = func.aux_calls.len() as u16;
-            func.aux_calls.push(CallData {
-                target: CallTarget::Indirect(sig.clone()),
-                fixed_arg_count: if sig.variadic {
-                    Some(sig.params.len() as u16)
-                } else {
-                    None
-                },
-                funclet: None,
-            });
-            idx
-        };
-        let mut words = Vec::with_capacity(1 + args.len());
-        words.push(callee_ptr.raw());
-        words.extend(args.iter().map(|v| v.raw()));
-        let res_ty = sig.call_result_type().unwrap_or(TypeId::VOID);
-        if res_ty.is_void() {
-            self.emit_void(Opcode::IndirectCall, InstFlags::NONE, &words, aux);
+        let fixed_arg_count = if sig.variadic {
+            Some(sig.params.len() as u16)
         } else {
-            let _ = self.emit_inst(Opcode::IndirectCall, res_ty, &words, aux, InstFlags::NONE);
+            None
+        };
+        let res_ty = sig.call_result_type().unwrap_or(TypeId::VOID);
+        let mut words: SmallBuf<u32, 16> = SmallBuf::new(0);
+        words.push(callee_ptr.raw());
+        for &v in args {
+            words.push(v.raw());
+        }
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_calls.len() as u16;
+        func.aux_calls.push(CallData {
+            target: CallTarget::Indirect(sig),
+            fixed_arg_count,
+            funclet: None,
+        });
+        let (ops_start, ops_len) = func.push_operands(words.as_slice());
+        if res_ty.is_void() {
+            let inst = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::IndirectCall,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            self.record_inst_dbg_loc_in(&mut st, inst);
+        } else {
+            let inst_id = InstId::from_usize(func.insts.len());
+            let val_id = func.alloc_value(inst_id.raw(), res_ty, ValueFlags::NONE);
+            let actual = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::IndirectCall,
+                    flags: InstFlags::NONE,
+                    result: val_id,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            debug_assert_eq!(actual, inst_id);
+            self.record_inst_dbg_loc_in(&mut st, actual);
         }
     }
 
@@ -592,71 +880,54 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
     }
 
-    /// Materializes any scalar/pointer/vector [`WzValue`] into a dominating `wz-ir` [`ValueId`].
-    pub fn materialize_ir(&mut self, v: WzValue) -> ValueId {
+    /// Materializes `v` under an already-held `ModuleState` borrow for all non-compound
+    /// values (`Ssa`, `SlotAddr`, `Zst`, and all scalar/vector/global `Const`s).
+    /// Returns `None` only for compound `Agg` / `ConstDef::Struct` / `ConstDef::SoftVec`.
+    #[inline]
+    fn try_materialize_simple_in(
+        st: &mut crate::cx::ModuleState,
+        func_id: FuncId,
+        v: WzValue,
+    ) -> Option<ValueId> {
         match v {
-            WzValue::Ssa { val, .. } => val,
-            WzValue::SlotAddr { slot, .. } => self
-                .cx
-                .state
-                .borrow_mut()
-                .materialize_slot_addr(self.func, slot),
+            WzValue::Ssa { val, .. } => Some(val),
+            WzValue::SlotAddr { slot, .. } => Some(st.materialize_slot_addr(func_id, slot)),
+            WzValue::Zst => Some(
+                st.materialize_hoisted_const(func_id, HoistedConstKey::Int(TypeId::I8, 0)),
+            ),
+            WzValue::Const(cid) => {
+                let key = match &st.consts[cid.0 as usize] {
+                    ConstDef::Int { ty, bits } => HoistedConstKey::Int(*ty, *bits),
+                    ConstDef::Float { ty, bits } => HoistedConstKey::Float(*ty, *bits),
+                    ConstDef::Zero(WzType::Ir(ty)) => HoistedConstKey::Zero(*ty),
+                    ConstDef::Undef(WzType::Ir(ty)) => HoistedConstKey::Undef(*ty),
+                    ConstDef::Poison(WzType::Ir(ty)) => HoistedConstKey::Poison(*ty),
+                    ConstDef::NullPtr => HoistedConstKey::Zero(TypeId::PTR),
+                    ConstDef::IntToPtr { addr } => HoistedConstKey::IntToPtr(*addr),
+                    ConstDef::GlobalAddr { gref, offset } => {
+                        HoistedConstKey::GlobalAddr(*gref, *offset)
+                    }
+                    ConstDef::Vec { ty, payload } => HoistedConstKey::Vec(*ty, payload.clone()),
+                    ConstDef::Zero(other) | ConstDef::Undef(other) | ConstDef::Poison(other) => {
+                        let ir = st.flatten_type_to_ir_in(*other);
+                        HoistedConstKey::Zero(ir)
+                    }
+                    ConstDef::Zst => HoistedConstKey::Int(TypeId::I8, 0),
+                    ConstDef::SoftVec { .. } | ConstDef::Struct { .. } => return None,
+                };
+                Some(st.materialize_hoisted_const(func_id, key))
+            }
+            WzValue::Agg(_) => None,
+        }
+    }
+
+    /// Cold path for materializing compound `Agg` / `ConstDef::Struct` / `ConstDef::SoftVec`.
+    #[cold]
+    fn materialize_compound_ir(&mut self, v: WzValue) -> ValueId {
+        match v {
             WzValue::Const(cid) => {
                 let def = self.cx.state.borrow().consts[cid.0 as usize].clone();
                 match def {
-                    ConstDef::Int { ty, bits } => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Int(ty, bits)),
-                    ConstDef::Float { ty, bits } => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Float(ty, bits)),
-                    ConstDef::Zero(WzType::Ir(ty)) => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Zero(ty)),
-                    ConstDef::Undef(WzType::Ir(ty)) => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Undef(ty)),
-                    ConstDef::Poison(WzType::Ir(ty)) => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Poison(ty)),
-                    ConstDef::NullPtr => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Zero(TypeId::PTR)),
-                    ConstDef::IntToPtr { addr } => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::IntToPtr(addr)),
-                    ConstDef::GlobalAddr { gref, offset } => {
-                        self.cx.state.borrow_mut().materialize_hoisted_const(
-                            self.func,
-                            HoistedConstKey::GlobalAddr(gref, offset),
-                        )
-                    }
-                    ConstDef::Vec { ty, payload } => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Vec(ty, payload)),
-                    ConstDef::Zero(other) | ConstDef::Undef(other) | ConstDef::Poison(other) => {
-                        let ir = self.cx.flatten_type_to_ir(other);
-                        self.cx
-                            .state
-                            .borrow_mut()
-                            .materialize_hoisted_const(self.func, HoistedConstKey::Zero(ir))
-                    }
                     ConstDef::SoftVec { ty, elems } => {
                         if elems.len() == 1 {
                             self.materialize_ir(elems[0])
@@ -691,11 +962,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                             }
                         }
                     }
-                    ConstDef::Zst => self
-                        .cx
-                        .state
-                        .borrow_mut()
-                        .materialize_hoisted_const(self.func, HoistedConstKey::Int(TypeId::I8, 0)),
+                    _ => unreachable!(),
                 }
             }
             WzValue::Agg(aid) => {
@@ -723,15 +990,27 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                     }
                 }
             }
-            WzValue::Zst => self
-                .cx
-                .state
-                .borrow_mut()
-                .materialize_hoisted_const(self.func, HoistedConstKey::Int(TypeId::I8, 0)),
+            _ => unreachable!(),
         }
     }
 
+    /// Materializes any scalar/pointer/vector [`WzValue`] into a dominating `wz-ir` [`ValueId`].
+    #[inline]
+    pub fn materialize_ir(&mut self, v: WzValue) -> ValueId {
+        if let WzValue::Ssa { val, .. } = v {
+            return val;
+        }
+        {
+            let mut st = self.cx.state.borrow_mut();
+            if let Some(vid) = Self::try_materialize_simple_in(&mut st, self.func, v) {
+                return vid;
+            }
+        }
+        self.materialize_compound_ir(v)
+    }
+
     /// Returns the `wz-ir` [`TypeId`] of an already-materialized [`ValueId`].
+    #[inline]
     pub fn ir_value_type(&self, val: ValueId) -> TypeId {
         let st = self.cx.state.borrow();
         st.module
@@ -740,81 +1019,64 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             .unwrap_or(TypeId::INVALID)
     }
 
-    /// Coerces an IR [`ValueId`] to `dst_ty` when widths/kinds need normalization
-    /// (e.g. `I32 -> I64` for byte counts, `I1 -> I8` for stores, `PTR <-> I64`).
-    pub fn coerce_ir_value(&mut self, val: ValueId, dst_ty: TypeId) -> ValueId {
-        let src_ty = self.ir_value_type(val);
+    /// Coerces an IR [`ValueId`] to `dst_ty` under an already-held `ModuleState` borrow.
+    #[inline]
+    fn coerce_ir_value_in(
+        &mut self,
+        st: &mut crate::cx::ModuleState,
+        val: ValueId,
+        dst_ty: TypeId,
+    ) -> ValueId {
+        let src_ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(val))
+            .unwrap_or(TypeId::INVALID);
         if src_ty == dst_ty {
             return val;
         }
-        if src_ty.is_int() && dst_ty.is_int() {
+        let op = if src_ty.is_int() && dst_ty.is_int() {
             let sb = src_ty.int_bits().unwrap();
             let db = dst_ty.int_bits().unwrap();
             if db > sb {
-                return self
-                    .emit_val(
-                        Opcode::ZExt,
-                        InstFlags::NONE,
-                        dst_ty,
-                        ValueFlags::NONE,
-                        &[val.raw()],
-                        0,
-                    )
-                    .1;
+                Opcode::ZExt
+            } else if db < sb {
+                Opcode::Trunc
+            } else {
+                return val;
             }
-            if db < sb {
-                return self
-                    .emit_val(
-                        Opcode::Trunc,
-                        InstFlags::NONE,
-                        dst_ty,
-                        ValueFlags::NONE,
-                        &[val.raw()],
-                        0,
-                    )
-                    .1;
+        } else if src_ty.is_ptr() && dst_ty.is_int() {
+            Opcode::PtrToInt
+        } else if src_ty.is_int() && dst_ty.is_ptr() {
+            Opcode::IntToPtr
+        } else {
+            let ptr_bits = self.cx.target.pointer_bits() as u32;
+            if src_ty.bit_width(ptr_bits).is_some()
+                && src_ty.bit_width(ptr_bits) == dst_ty.bit_width(ptr_bits)
+            {
+                Opcode::Bitcast
+            } else {
+                return val;
             }
-        }
-        if src_ty.is_ptr() && dst_ty.is_int() {
-            return self
-                .emit_val(
-                    Opcode::PtrToInt,
-                    InstFlags::NONE,
-                    dst_ty,
-                    ValueFlags::NONE,
-                    &[val.raw()],
-                    0,
-                )
-                .1;
-        }
-        if src_ty.is_int() && dst_ty.is_ptr() {
-            return self
-                .emit_val(
-                    Opcode::IntToPtr,
-                    InstFlags::NONE,
-                    dst_ty,
-                    ValueFlags::NONE,
-                    &[val.raw()],
-                    0,
-                )
-                .1;
-        }
-        let ptr_bits = self.cx.target.pointer_bits() as u32;
-        if src_ty.bit_width(ptr_bits).is_some()
-            && src_ty.bit_width(ptr_bits) == dst_ty.bit_width(ptr_bits)
-        {
-            return self
-                .emit_val(
-                    Opcode::Bitcast,
-                    InstFlags::NONE,
-                    dst_ty,
-                    ValueFlags::NONE,
-                    &[val.raw()],
-                    0,
-                )
-                .1;
-        }
-        val
+        };
+        self.emit_val_in(
+            st,
+            op,
+            InstFlags::NONE,
+            dst_ty,
+            ValueFlags::NONE,
+            &[val.raw()],
+            0,
+        )
+        .1
+    }
+
+    /// Coerces an IR [`ValueId`] to `dst_ty` when widths/kinds need normalization
+    /// (e.g. `I32 -> I64` for byte counts, `I1 -> I8` for stores, `PTR <-> I64`).
+    #[inline]
+    pub fn coerce_ir_value(&mut self, val: ValueId, dst_ty: TypeId) -> ValueId {
+        let mut st = self.cx.state.borrow_mut();
+        self.coerce_ir_value_in(&mut st, val, dst_ty)
     }
 
     /// Expands a compound (`Agg`, `Const::Struct`, `Const::SoftVec`, `Pair`, or zero/undef/poison
@@ -825,12 +1087,13 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let def = self.cx.state.borrow().agg_vals[aid.0 as usize].clone();
                 Some((def.ty, def.elems))
             }
-            WzValue::Ssa { val: vid, ty, .. } => {
-                if let WzType::Ir(ir) = ty
-                    && let Some((t0, t1)) = ir.pair_elements()
-                {
+            WzValue::Ssa { val: vid, ty, .. } => match ty {
+                WzType::Ir(ir) => {
+                    let (t0, t1) = ir.pair_elements()?;
+                    let mut st = self.cx.state.borrow_mut();
                     let e0 = self
-                        .emit_val(
+                        .emit_val_in(
+                            &mut st,
                             Opcode::ExtractResult,
                             InstFlags::NONE,
                             t0,
@@ -840,7 +1103,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                         )
                         .1;
                     let e1 = self
-                        .emit_val(
+                        .emit_val_in(
+                            &mut st,
                             Opcode::ExtractResult,
                             InstFlags::NONE,
                             t1,
@@ -849,9 +1113,9 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                             1,
                         )
                         .1;
-                    return Some((ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]));
+                    Some((ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]))
                 }
-                if let WzType::Agg(agg_id) = ty {
+                WzType::Agg(agg_id) => {
                     let is_opaque = matches!(
                         self.cx.state.borrow().agg_types[agg_id.0 as usize],
                         AggTypeDef::Opaque { .. }
@@ -863,18 +1127,58 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                             return Some((def.ty, def.elems));
                         }
                     }
+                    None
                 }
-                None
-            }
+                WzType::Void => None,
+            },
             WzValue::Const(cid) => {
-                let def = self.cx.state.borrow().consts[cid.0 as usize].clone();
-                match def {
-                    ConstDef::Struct { ty, fields, .. } => Some((ty, fields)),
-                    ConstDef::SoftVec { ty, elems } => Some((ty, elems)),
-                    ConstDef::Zero(ty) => self.splat_const_agg(ty, |cx, t| cx.const_null(t)),
-                    ConstDef::Undef(ty) => self.splat_const_agg(ty, |cx, t| cx.const_undef(t)),
-                    ConstDef::Poison(ty) => self.splat_const_agg(ty, |cx, t| cx.const_poison(t)),
-                    _ => None,
+                enum ConstAggAction {
+                    None,
+                    Elems(WzType, Vec<WzValue>),
+                    Zero(WzType),
+                    Undef(WzType),
+                    Poison(WzType),
+                }
+                let action = {
+                    let st = self.cx.state.borrow();
+                    match &st.consts[cid.0 as usize] {
+                        ConstDef::Struct { ty, fields, .. } => {
+                            ConstAggAction::Elems(*ty, fields.clone())
+                        }
+                        ConstDef::SoftVec { ty, elems } => {
+                            ConstAggAction::Elems(*ty, elems.clone())
+                        }
+                        ConstDef::Zero(ty)
+                            if matches!(ty, WzType::Agg(_))
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                        {
+                            ConstAggAction::Zero(*ty)
+                        }
+                        ConstDef::Undef(ty)
+                            if matches!(ty, WzType::Agg(_))
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                        {
+                            ConstAggAction::Undef(*ty)
+                        }
+                        ConstDef::Poison(ty)
+                            if matches!(ty, WzType::Agg(_))
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                        {
+                            ConstAggAction::Poison(*ty)
+                        }
+                        _ => ConstAggAction::None,
+                    }
+                };
+                match action {
+                    ConstAggAction::None => None,
+                    ConstAggAction::Elems(ty, elems) => Some((ty, elems)),
+                    ConstAggAction::Zero(ty) => self.splat_const_agg(ty, |cx, t| cx.const_null(t)),
+                    ConstAggAction::Undef(ty) => {
+                        self.splat_const_agg(ty, |cx, t| cx.const_undef(t))
+                    }
+                    ConstAggAction::Poison(ty) => {
+                        self.splat_const_agg(ty, |cx, t| cx.const_poison(t))
+                    }
                 }
             }
             _ => None,
@@ -919,7 +1223,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     /// Emits a binary same-type arithmetic/bitwise op supporting both native scalar/vector
     /// `TypeId` and `SoftVec` lane-wise fallback.
     fn emit_binop(&mut self, op: Opcode, flags: InstFlags, lhs: WzValue, rhs: WzValue) -> WzValue {
-        if let Some((ty, le)) = self.unpack_agg_elements(lhs)
+        if (Self::may_be_agg_fast(lhs) || Self::may_be_agg_fast(rhs))
+            && let Some((ty, le)) = self.unpack_agg_elements(lhs)
             && let Some((_, re)) = self.unpack_agg_elements(rhs)
         {
             let elems = le
@@ -929,26 +1234,63 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 .collect();
             return self.cx.state.borrow_mut().intern_agg_val(ty, elems);
         }
-        let a = self.materialize_ir(lhs);
-        let b_raw = self.materialize_ir(rhs);
-        let ty = self.ir_value_type(a);
-        let b = self.coerce_ir_value(b_raw, ty);
-        let (_, res) = self.emit_val(op, flags, ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0);
+        let mut st = self.cx.state.borrow_mut();
+        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(lhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(rhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(a))
+            .unwrap_or(TypeId::INVALID);
+        let b = self.coerce_ir_value_in(&mut st, b_raw, ty);
+        let (_, res) =
+            self.emit_val_in(&mut st, op, flags, ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0);
         self.ssa(res, ty)
     }
 
     /// Emits a unary same-type op supporting both native scalar/vector `TypeId` and `SoftVec`.
     fn emit_unop(&mut self, op: Opcode, flags: InstFlags, v: WzValue) -> WzValue {
-        if let Some((ty, elems)) = self.unpack_agg_elements(v) {
+        if Self::may_be_agg_fast(v)
+            && let Some((ty, elems)) = self.unpack_agg_elements(v)
+        {
             let out = elems
                 .into_iter()
                 .map(|e| self.emit_unop(op, flags, e))
                 .collect();
             return self.cx.state.borrow_mut().intern_agg_val(ty, out);
         }
-        let a = self.materialize_ir(v);
-        let ty = self.ir_value_type(a);
-        let (_, res) = self.emit_val(op, flags, ty, ValueFlags::NONE, &[a.raw()], 0);
+        let mut st = self.cx.state.borrow_mut();
+        let a = match Self::try_materialize_simple_in(&mut st, self.func, v) {
+            Some(vid) => vid,
+            None => {
+                drop(st);
+                let vid = self.materialize_ir(v);
+                st = self.cx.state.borrow_mut();
+                vid
+            }
+        };
+        let ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(a))
+            .unwrap_or(TypeId::INVALID);
+        let (_, res) = self.emit_val_in(&mut st, op, flags, ty, ValueFlags::NONE, &[a.raw()], 0);
         self.ssa(res, ty)
     }
 
@@ -1178,25 +1520,47 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         funclet: Option<&WzFunclet>,
         callee_instance: Option<Instance<'tcx>>,
     ) -> WzValue {
-        let sig_def = self.cx.fn_sig_def(llty);
         let funclet_tok = funclet.map(|f| self.materialize_ir(f.pad_token));
 
-        // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
-        let synthetic_sret_buf = if sig_def.synthetic_sret {
-            if let RetAbi::MultiCastSret { size, align, .. } = &sig_def.ret_abi {
-                let sz = Size::from_bytes(*size);
-                let al = Align::from_bytes(u64::from(*align)).unwrap_or(Align::EIGHT);
-                let buf = self.alloca(sz, al);
-                Some((buf, al))
+        // 0. Extract lightweight `Copy` metadata from `fn_sigs[llty]` and resolve direct callee
+        //    without cloning `WzFnSigDef` (which would clone 5+ heap `Vec`s per call!).
+        let (synthetic_sret_info, fixed_arg_count, logical_ret_ty, direct_callee) = {
+            let st = self.cx.state.borrow();
+            let sd = &st.fn_sigs[llty.0 as usize];
+            let sret_info = if sd.synthetic_sret {
+                if let RetAbi::MultiCastSret { size, align, .. } = sd.ret_abi {
+                    Some((size, align))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
+            };
+            let direct = if let WzValue::Const(cid) = fn_val {
+                match st.consts[cid.0 as usize] {
+                    ConstDef::GlobalAddr {
+                        gref: GlobalRef::Func(fid),
+                        offset: 0,
+                    } => Some(fid),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (sret_info, sd.fixed_arg_count, sd.logical_ret_ty, direct)
         };
 
-        // 2. Flatten arguments into exact `wz-ir` SSA `ValueId` list.
-        let mut ir_args: Vec<ValueId> = Vec::with_capacity(args.len() + 2);
+        // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
+        let synthetic_sret_buf = synthetic_sret_info.map(|(size, align)| {
+            let sz = Size::from_bytes(size);
+            let al = Align::from_bytes(u64::from(align)).unwrap_or(Align::EIGHT);
+            let buf = self.alloca(sz, al);
+            (buf, al)
+        });
+
+        // 2. Flatten arguments into stack-backed `SmallBuf<ValueId, 16>` (0 heap allocations
+        //    for <= 16 args), materializing non-aggregate arguments under a single borrow.
+        let mut ir_args: SmallBuf<ValueId, 16> = SmallBuf::new(ValueId::INVALID);
         if let Some((buf, _)) = synthetic_sret_buf {
             ir_args.push(self.materialize_ir(buf));
         }
@@ -1204,100 +1568,121 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             ir_args.push(self.materialize_ir(sret_ptr));
         }
 
-        for &arg in args {
-            if let Some((_, elems)) = self.unpack_agg_elements(arg) {
-                for e in elems {
-                    ir_args.push(self.materialize_abi_ir(e));
+        let mut arg_idx = 0usize;
+        while arg_idx < args.len() {
+            let mut needs_unpack = false;
+            {
+                let mut st = self.cx.state.borrow_mut();
+                while arg_idx < args.len() {
+                    let arg = args[arg_idx];
+                    if arg == WzValue::Zst {
+                        arg_idx += 1;
+                        continue;
+                    }
+                    if Self::is_maybe_agg_in(&st, arg) {
+                        needs_unpack = true;
+                        break;
+                    }
+                    if let Some(vid) = Self::try_materialize_abi_simple_in(&mut st, self.func, arg)
+                    {
+                        ir_args.push(vid);
+                        arg_idx += 1;
+                    } else {
+                        needs_unpack = true;
+                        break;
+                    }
                 }
-            } else if arg != WzValue::Zst {
-                ir_args.push(self.materialize_abi_ir(arg));
+            }
+            if needs_unpack {
+                let arg = args[arg_idx];
+                arg_idx += 1;
+                if let Some((_, elems)) = self.unpack_agg_elements(arg) {
+                    for e in elems {
+                        ir_args.push(self.materialize_abi_ir(e));
+                    }
+                } else if arg != WzValue::Zst {
+                    ir_args.push(self.materialize_abi_ir(arg));
+                }
             }
         }
 
-        // Coerce arguments against declared fixed signature parameter types so `verify_module`
-        // never observes e.g. `i1` passed where `i8` is expected or vice versa.
-        let direct_callee = self.try_direct_callee(fn_val);
-        let expected_sig: Signature = if let Some(callee_fid) = direct_callee {
-            let callee_sig = self
-                .cx
-                .state
-                .borrow()
-                .module
-                .func_signature(callee_fid)
-                .cloned();
-            callee_sig.unwrap_or_else(|| sig_def.ir_sig.clone())
-        } else {
-            sig_def.ir_sig.clone()
-        };
-
-        // Decide whether we can use `CallTarget::Direct(callee_fid)` or must use `Indirect`.
-        let use_direct = if let Some(callee_fid) = direct_callee {
-            let count_ok = if expected_sig.variadic {
-                ir_args.len() >= expected_sig.params.len()
-            } else {
-                ir_args.len() == expected_sig.params.len()
-            };
-            let ret_ok = expected_sig.returns == sig_def.ir_sig.returns;
-            if count_ok && ret_ok {
-                Some(callee_fid)
+        // 2a. Inspect declared callee vs callsite signature BY REFERENCE (zero `Signature` clone!)
+        //     to determine direct vs indirect call, collect any mismatched arg coercions, and
+        //     check `name.starts_with("llvm.")` BEFORE allocating a `String`!
+        let mut coercions: SmallBuf<(usize, TypeId), 16> = SmallBuf::new((0, TypeId::INVALID));
+        let (use_direct, ret_ir_ty, llvm_ret_ty, llvm_intrinsic_name) = {
+            let st = self.cx.state.borrow();
+            let call_sig = &st.fn_sigs[llty.0 as usize].ir_sig;
+            let callee_sig = direct_callee.and_then(|fid| st.module.func_signature(fid));
+            let expected_sig = callee_sig.unwrap_or(call_sig);
+            let use_direct = if let Some(callee_fid) = direct_callee {
+                let count_ok = if expected_sig.variadic {
+                    ir_args.len() >= expected_sig.params.len()
+                } else {
+                    ir_args.len() == expected_sig.params.len()
+                };
+                let ret_ok = expected_sig.returns == call_sig.returns;
+                if count_ok && ret_ok {
+                    Some(callee_fid)
+                } else {
+                    None
+                }
             } else {
                 None
+            };
+            let target_sig = if use_direct.is_some() {
+                expected_sig
+            } else {
+                call_sig
+            };
+            if let Some(cur_func) = st.module.defined_func(self.func) {
+                for (idx, &arg_vid) in ir_args.as_slice().iter().enumerate() {
+                    if let Some(&param_ty) = target_sig.params.get(idx) {
+                        let src_ty = cur_func.value_type(arg_vid).unwrap_or(TypeId::INVALID);
+                        if src_ty != param_ty {
+                            coercions.push((idx, param_ty));
+                        }
+                    }
+                }
             }
-        } else {
-            None
+            let ret_ir_ty = target_sig.call_result_type().unwrap_or(TypeId::VOID);
+            let llvm_ret_ty = target_sig.returns.first().copied().filter(|t| !t.is_void());
+            let llvm_name = direct_callee.and_then(|callee_fid| {
+                let name = st.module.func_name(callee_fid)?;
+                if name.starts_with("llvm.") {
+                    Some(name.to_owned())
+                } else {
+                    None
+                }
+            });
+            (use_direct, ret_ir_ty, llvm_ret_ty, llvm_name)
         };
 
-        let target_sig = if use_direct.is_some() {
-            &expected_sig
-        } else {
-            &sig_def.ir_sig
-        };
-        for (idx, arg_vid) in ir_args.iter_mut().enumerate() {
-            if let Some(&param_ty) = target_sig.params.get(idx) {
-                *arg_vid = self.coerce_ir_value(*arg_vid, param_ty);
+        if !coercions.as_slice().is_empty() {
+            let mut st = self.cx.state.borrow_mut();
+            let ir_slice = ir_args.as_mut_slice();
+            for &(idx, param_ty) in coercions.as_slice() {
+                ir_slice[idx] = self.coerce_ir_value_in(&mut st, ir_slice[idx], param_ty);
             }
         }
 
         // 2b. Intercept `#[link_name = "llvm.*"]` target intrinsics (e.g. `llvm.x86.sse2.pause`
         // from `core::hint::spin_loop`) before emitting an external call so they never leak to
         // the linker. Unknown `llvm.*` intrinsics fail closed rather than emitting unresolved symbols.
-        if let Some(callee_fid) = direct_callee {
-            let callee_name = self
-                .cx
-                .state
-                .borrow()
-                .module
-                .func_name(callee_fid)
-                .map(str::to_owned);
-            if let Some(ref name) = callee_name
-                && name.starts_with("llvm.")
-            {
-                let ret_ty = target_sig.returns.first().copied().filter(|t| !t.is_void());
-                if let Some(val) = self.try_lower_llvm_link_name_call(
-                    name,
-                    &ir_args,
-                    ret_ty,
-                    invoke_targets,
-                    is_tail,
-                ) {
-                    return val;
-                }
-                crate::llvm_intrinsics::fail_unsupported_llvm_intrinsic(self, name);
+        if let Some(ref name) = llvm_intrinsic_name {
+            if let Some(val) = self.try_lower_llvm_link_name_call(
+                name,
+                ir_args.as_slice(),
+                llvm_ret_ty,
+                invoke_targets,
+                is_tail,
+            ) {
+                return val;
             }
+            crate::llvm_intrinsics::fail_unsupported_llvm_intrinsic(self, name);
         }
 
-        // 3. Emit `TailCall`, `Invoke`, `Call`, or `IndirectCall`.
-        // Mark the synthetic sret scratch slot live right before the call/invoke (after
-        // any early `llvm.*` intrinsic interception) so `StackColoringPass` can pack it.
-        if !is_tail
-            && let Some((WzValue::SlotAddr { slot, .. }, _)) = synthetic_sret_buf
-        {
-            self.emit_void(Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
-        }
-        // Propagate `#[cold]` from rustc's `CodegenFnAttrFlags::COLD` to the callee's
-        // `FunctionMeta::cold` (when defined in this module) and mark non-entry blocks
-        // calling cold/noreturn/panic functions (and invoke unwind targets) as `cold`
-        // so downstream inlining and CFG layout keep hot paths tight.
+        // 3. Emit `TailCall`, `Invoke`, `Call`, or `IndirectCall` in a single `borrow_mut()`.
         let callee_is_cold_attr = callee_instance.is_some_and(|inst| {
             self.tcx().def_kind(inst.def_id()).has_codegen_attrs()
                 && self
@@ -1306,159 +1691,152 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                     .flags
                     .contains(CodegenFnAttrFlags::COLD)
         });
-        if callee_is_cold_attr && let Some(callee_fid) = use_direct {
-            let mut st = self.cx.state.borrow_mut();
-            if let Some(df) = st.module.defined_func_mut(callee_fid) {
-                df.meta.cold = true;
-            }
+
+        let mut st = self.cx.state.borrow_mut();
+
+        // Mark the synthetic sret scratch slot live right before the call/invoke (after
+        // any early `llvm.*` intrinsic interception) so `StackColoringPass` can pack it.
+        if !is_tail
+            && let Some((WzValue::SlotAddr { slot, .. }, _)) = synthetic_sret_buf
+        {
+            self.emit_void_in(&mut st, Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
+        }
+
+        // Propagate `#[cold]` from rustc's `CodegenFnAttrFlags::COLD` to the callee's
+        // `FunctionMeta::cold` (when defined in this module) and mark non-entry blocks
+        // calling cold/noreturn/panic functions (and invoke unwind targets) as `cold`
+        // so downstream inlining and CFG layout keep hot paths tight.
+        if callee_is_cold_attr
+            && let Some(callee_fid) = use_direct
+            && let Some(df) = st.module.defined_func_mut(callee_fid)
+        {
+            df.meta.cold = true;
         }
         if self.block.index() > 0 {
-            let mut st = self.cx.state.borrow_mut();
-            let is_cold_callee = callee_is_cold_attr
-                || use_direct.is_some_and(|callee_fid| match st.module.defined_func(callee_fid) {
-                    Some(df) => df.meta.cold || is_cold_or_panic_symbol(&df.name),
-                    None => st
-                        .module
-                        .func_name(callee_fid)
-                        .is_some_and(is_cold_or_panic_symbol),
-                });
-            if is_cold_callee && let Some(cur_f) = st.module.defined_func_mut(self.func) {
-                cur_f.blocks[self.block.index()].cold = true;
+            let already_cold = st
+                .module
+                .defined_func(self.func)
+                .is_some_and(|cur_f| cur_f.blocks[self.block.index()].cold);
+            if !already_cold {
+                let is_cold_callee = callee_is_cold_attr
+                    || use_direct.is_some_and(|callee_fid| {
+                        st.module
+                            .defined_func(callee_fid)
+                            .is_some_and(|df| df.meta.cold)
+                            || st.is_cold_or_panic_func(callee_fid)
+                    });
+                if is_cold_callee && let Some(cur_f) = st.module.defined_func_mut(self.func) {
+                    cur_f.blocks[self.block.index()].cold = true;
+                }
             }
         }
         if let Some((_, catch_bb)) = invoke_targets
             && catch_bb.block.index() > 0
+            && let Some(cur_f) = st.module.defined_func_mut(self.func)
         {
-            let mut st = self.cx.state.borrow_mut();
-            if let Some(cur_f) = st.module.defined_func_mut(self.func) {
-                cur_f.blocks[catch_bb.block.index()].cold = true;
-            }
+            cur_f.blocks[catch_bb.block.index()].cold = true;
         }
 
-        let ret_ir_ty = target_sig.call_result_type().unwrap_or(TypeId::VOID);
-
-        if is_tail {
-            let call_data = match use_direct {
-                Some(fid) => CallData {
-                    target: CallTarget::Direct(fid),
-                    fixed_arg_count: sig_def.fixed_arg_count,
-                    funclet: None,
-                },
-                None => CallData {
-                    target: CallTarget::Indirect(sig_def.ir_sig.clone()),
-                    fixed_arg_count: sig_def.fixed_arg_count,
-                    funclet: None,
-                },
-            };
-            let mut words = Vec::with_capacity(ir_args.len() + 1);
-            if use_direct.is_none() {
-                words.push(self.materialize_ir(fn_val).raw());
-            }
-            words.extend(ir_args.iter().map(|v| v.raw()));
-            let aux = {
-                let mut st = self.cx.state.borrow_mut();
-                let f = st.module.defined_func_mut(self.func).unwrap();
-                let aux = f.aux_calls.len() as u16;
-                f.aux_calls.push(call_data);
-                aux
-            };
-            self.emit_void(Opcode::TailCall, InstFlags::NONE, &words, aux);
-            return WzValue::Zst;
-        }
-
-        let call_res_opt: Option<ValueId> = if let Some((then_bb, catch_bb)) = invoke_targets {
-            let call_data = match use_direct {
-                Some(fid) => CallData {
-                    target: CallTarget::Direct(fid),
-                    fixed_arg_count: sig_def.fixed_arg_count,
-                    funclet: funclet_tok,
-                },
-                None => CallData {
-                    target: CallTarget::Indirect(sig_def.ir_sig.clone()),
-                    fixed_arg_count: sig_def.fixed_arg_count,
-                    funclet: funclet_tok,
-                },
-            };
-            let mut words = Vec::with_capacity(ir_args.len() + 3);
-            words.push(then_bb.block.raw());
-            words.push(catch_bb.block.raw());
-            if use_direct.is_none() {
-                words.push(self.materialize_ir(fn_val).raw());
-            }
-            words.extend(ir_args.iter().map(|v| v.raw()));
-            let aux = {
-                let mut st = self.cx.state.borrow_mut();
-                let f = st.module.defined_func_mut(self.func).unwrap();
-                let aux = f.aux_calls.len() as u16;
-                f.aux_calls.push(call_data);
-                aux
-            };
-            if ret_ir_ty.is_void() {
-                self.emit_void(Opcode::Invoke, InstFlags::NONE, &words, aux);
-                None
+        let indirect_callee_vid = if use_direct.is_none() {
+            if let Some(vid) = Self::try_materialize_simple_in(&mut st, self.func, fn_val) {
+                Some(vid)
             } else {
-                Some(
-                    self.emit_val(
-                        Opcode::Invoke,
-                        InstFlags::NONE,
-                        ret_ir_ty,
-                        ValueFlags::NONE,
-                        &words,
-                        aux,
-                    )
-                    .1,
-                )
+                drop(st);
+                let vid = self.materialize_ir(fn_val);
+                st = self.cx.state.borrow_mut();
+                Some(vid)
             }
         } else {
-            let (op, call_data, words) = match use_direct {
-                Some(fid) => (
-                    Opcode::Call,
-                    CallData {
-                        target: CallTarget::Direct(fid),
-                        fixed_arg_count: sig_def.fixed_arg_count,
-                        funclet: funclet_tok,
-                    },
-                    ir_args.iter().map(|v| v.raw()).collect::<Vec<_>>(),
-                ),
-                None => {
-                    let mut w = Vec::with_capacity(ir_args.len() + 1);
-                    w.push(self.materialize_ir(fn_val).raw());
-                    w.extend(ir_args.iter().map(|v| v.raw()));
-                    (
-                        Opcode::IndirectCall,
-                        CallData {
-                            target: CallTarget::Indirect(sig_def.ir_sig.clone()),
-                            fixed_arg_count: sig_def.fixed_arg_count,
-                            funclet: funclet_tok,
-                        },
-                        w,
-                    )
-                }
-            };
-            let aux = {
-                let mut st = self.cx.state.borrow_mut();
-                let f = st.module.defined_func_mut(self.func).unwrap();
-                let aux = f.aux_calls.len() as u16;
-                f.aux_calls.push(call_data);
-                aux
-            };
-            if ret_ir_ty.is_void() {
-                self.emit_void(op, InstFlags::NONE, &words, aux);
-                None
+            None
+        };
+
+        let call_data = match use_direct {
+            Some(fid) => CallData {
+                target: CallTarget::Direct(fid),
+                fixed_arg_count,
+                funclet: if is_tail { None } else { funclet_tok },
+            },
+            None => CallData {
+                target: CallTarget::Indirect(st.fn_sigs[llty.0 as usize].ir_sig.clone()),
+                fixed_arg_count,
+                funclet: if is_tail { None } else { funclet_tok },
+            },
+        };
+
+        let mut words: SmallBuf<u32, 16> = SmallBuf::new(0);
+        let op = if is_tail {
+            if let Some(vid) = indirect_callee_vid {
+                words.push(vid.raw());
+            }
+            for &v in ir_args.as_slice() {
+                words.push(v.raw());
+            }
+            Opcode::TailCall
+        } else if let Some((then_bb, catch_bb)) = invoke_targets {
+            words.push(then_bb.block.raw());
+            words.push(catch_bb.block.raw());
+            if let Some(vid) = indirect_callee_vid {
+                words.push(vid.raw());
+            }
+            for &v in ir_args.as_slice() {
+                words.push(v.raw());
+            }
+            Opcode::Invoke
+        } else {
+            if let Some(vid) = indirect_callee_vid {
+                words.push(vid.raw());
+            }
+            for &v in ir_args.as_slice() {
+                words.push(v.raw());
+            }
+            if use_direct.is_some() {
+                Opcode::Call
             } else {
-                Some(
-                    self.emit_val(
-                        op,
-                        InstFlags::NONE,
-                        ret_ir_ty,
-                        ValueFlags::NONE,
-                        &words,
-                        aux,
-                    )
-                    .1,
-                )
+                Opcode::IndirectCall
             }
         };
+
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_calls.len() as u16;
+        func.aux_calls.push(call_data);
+        let (ops_start, ops_len) = func.push_operands(words.as_slice());
+        let call_res_opt = if is_tail || ret_ir_ty.is_void() {
+            let inst = func.append_inst(
+                bb,
+                Inst {
+                    op,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            self.record_inst_dbg_loc_in(&mut st, inst);
+            None
+        } else {
+            let inst_id = InstId::from_usize(func.insts.len());
+            let val_id = func.alloc_value(inst_id.raw(), ret_ir_ty, ValueFlags::NONE);
+            let actual = func.append_inst(
+                bb,
+                Inst {
+                    op,
+                    flags: InstFlags::NONE,
+                    result: val_id,
+                    ops_start,
+                    ops_len,
+                    aux,
+                },
+            );
+            debug_assert_eq!(actual, inst_id);
+            self.record_inst_dbg_loc_in(&mut st, actual);
+            Some(val_id)
+        };
+        drop(st);
+
+        if is_tail {
+            return WzValue::Zst;
+        }
 
         // 4. Reload synthetic sret result if >2-unit CastTarget return.
         if let Some((buf, al)) = synthetic_sret_buf {
@@ -1467,59 +1845,36 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             if let Some((then_bb, _)) = invoke_targets {
                 let saved = self.block;
                 self.block = then_bb.block;
-                let loaded = self.load(sig_def.logical_ret_ty, buf, al);
+                let loaded = self.load(logical_ret_ty, buf, al);
                 if let WzValue::SlotAddr { slot, .. } = buf {
                     self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
                 }
                 self.block = saved;
                 return loaded;
             }
-            let loaded = self.load(sig_def.logical_ret_ty, buf, al);
+            let loaded = self.load(logical_ret_ty, buf, al);
             if let WzValue::SlotAddr { slot, .. } = buf {
                 self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
             }
             return loaded;
         }
 
-        // 5. Wrap direct/pair return value matching `sig_def.logical_ret_ty`.
+        // 5. Wrap direct/pair return value matching `logical_ret_ty`.
         let Some(res_vid) = call_res_opt else {
             return WzValue::Zst;
         };
 
-        if let WzType::Agg(agg_id) = sig_def.logical_ret_ty {
+        if let WzType::Agg(agg_id) = logical_ret_ty {
             // 2-unit CastTarget struct returned as an IR pair `(u0, u1)`.
             if let Some((t0, t1)) = ret_ir_ty.pair_elements() {
+                let saved = self.block;
                 if let Some((then_bb, _)) = invoke_targets {
-                    let saved = self.block;
                     self.block = then_bb.block;
-                    let e0 = self
-                        .emit_val(
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            t0,
-                            ValueFlags::NONE,
-                            &[res_vid.raw()],
-                            0,
-                        )
-                        .1;
-                    let e1 = self
-                        .emit_val(
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            t1,
-                            ValueFlags::NONE,
-                            &[res_vid.raw()],
-                            1,
-                        )
-                        .1;
-                    self.block = saved;
-                    return self.cx.state.borrow_mut().intern_agg_val(
-                        sig_def.logical_ret_ty,
-                        vec![self.ssa(e0, t0), self.ssa(e1, t1)],
-                    );
                 }
+                let mut st = self.cx.state.borrow_mut();
                 let e0 = self
-                    .emit_val(
+                    .emit_val_in(
+                        &mut st,
                         Opcode::ExtractResult,
                         InstFlags::NONE,
                         t0,
@@ -1529,7 +1884,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                     )
                     .1;
                 let e1 = self
-                    .emit_val(
+                    .emit_val_in(
+                        &mut st,
                         Opcode::ExtractResult,
                         InstFlags::NONE,
                         t1,
@@ -1538,10 +1894,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                         1,
                     )
                     .1;
-                return self.cx.state.borrow_mut().intern_agg_val(
-                    sig_def.logical_ret_ty,
-                    vec![self.ssa(e0, t0), self.ssa(e1, t1)],
-                );
+                self.block = saved;
+                return st.intern_agg_val(logical_ret_ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]);
             }
 
             // Direct-returned SoftVec / non-opaque aggregate packed into a single IR scalar (`I8..I128`).
@@ -1553,32 +1907,18 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 if let Some((then_bb, _)) = invoke_targets {
                     let saved = self.block;
                     self.block = then_bb.block;
-                    let unpacked = self.unpack_ir_to_agg(res_vid, sig_def.logical_ret_ty);
+                    let unpacked = self.unpack_ir_to_agg(res_vid, logical_ret_ty);
                     self.block = saved;
                     return unpacked;
                 }
-                return self.unpack_ir_to_agg(res_vid, sig_def.logical_ret_ty);
+                return self.unpack_ir_to_agg(res_vid, logical_ret_ty);
             }
         }
 
         WzValue::Ssa {
             func: self.func,
             val: res_vid,
-            ty: sig_def.logical_ret_ty,
-        }
-    }
-
-    fn try_direct_callee(&self, fn_val: WzValue) -> Option<FuncId> {
-        let WzValue::Const(cid) = fn_val else {
-            return None;
-        };
-        let st = self.cx.state.borrow();
-        match st.consts[cid.0 as usize] {
-            ConstDef::GlobalAddr {
-                gref: GlobalRef::Func(fid),
-                offset: 0,
-            } => Some(fid),
-            _ => None,
+            ty: logical_ret_ty,
         }
     }
 }
@@ -1638,33 +1978,40 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn ret(&mut self, v: Self::Value) {
-        let (expected_returns, synthetic_sret_param, ret_abi) = {
+        let (ret_len, ret0, ret1, synthetic_sret) = {
             let st = self.cx.state.borrow();
             let sig_id = st.func_sig_map[&self.func];
             let def = &st.fn_sigs[sig_id.0 as usize];
-            let sret_p = st.func_build[&self.func].synthetic_sret_param;
-            (def.ir_sig.returns.clone(), sret_p, def.ret_abi.clone())
+            let sret = st.func_build[&self.func].synthetic_sret_param.map(|p| {
+                let align = match def.ret_abi {
+                    RetAbi::MultiCastSret { align, .. } => align,
+                    _ => 8,
+                };
+                (p, align)
+            });
+            let rets = &def.ir_sig.returns;
+            (
+                rets.len(),
+                rets.first().copied().unwrap_or(TypeId::VOID),
+                rets.get(1).copied().unwrap_or(TypeId::VOID),
+                sret,
+            )
         };
 
-        if let Some(sret_ptr) = synthetic_sret_param {
-            let align = match ret_abi {
-                RetAbi::MultiCastSret { align, .. } => {
-                    Align::from_bytes(u64::from(align)).unwrap_or(Align::EIGHT)
-                }
-                _ => Align::EIGHT,
-            };
+        if let Some((sret_ptr, align_bytes)) = synthetic_sret {
+            let align = Align::from_bytes(u64::from(align_bytes)).unwrap_or(Align::EIGHT);
             let ptr_val = self.ssa(sret_ptr, TypeId::PTR);
             self.store(v, ptr_val, align);
             self.emit_void(Opcode::Return, InstFlags::NONE, &[], 0);
             return;
         }
 
-        if expected_returns.is_empty() {
+        if ret_len == 0 {
             self.emit_void(Opcode::Return, InstFlags::NONE, &[], 0);
             return;
         }
 
-        if expected_returns.len() == 2 {
+        if ret_len == 2 {
             let (e0, e1) = if let Some((_, elems)) = self.unpack_agg_elements(v)
                 && elems.len() >= 2
             {
@@ -1674,23 +2021,30 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 )
             } else {
                 let raw = self.materialize_ir(v);
-                let ty = self.ir_value_type(raw);
+                let mut st = self.cx.state.borrow_mut();
+                let ty = st
+                    .module
+                    .defined_func(self.func)
+                    .and_then(|f| f.value_type(raw))
+                    .unwrap_or(TypeId::INVALID);
                 if ty.is_pair() {
                     let a = self
-                        .emit_val(
+                        .emit_val_in(
+                            &mut st,
                             Opcode::ExtractResult,
                             InstFlags::NONE,
-                            expected_returns[0],
+                            ret0,
                             ValueFlags::NONE,
                             &[raw.raw()],
                             0,
                         )
                         .1;
                     let b = self
-                        .emit_val(
+                        .emit_val_in(
+                            &mut st,
                             Opcode::ExtractResult,
                             InstFlags::NONE,
-                            expected_returns[1],
+                            ret1,
                             ValueFlags::NONE,
                             &[raw.raw()],
                             1,
@@ -1698,23 +2052,21 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                         .1;
                     (a, b)
                 } else {
-                    let z = self.cx.state.borrow_mut().materialize_hoisted_const(
-                        self.func,
-                        HoistedConstKey::Zero(expected_returns[1]),
-                    );
+                    let z = st.materialize_hoisted_const(self.func, HoistedConstKey::Zero(ret1));
                     (raw, z)
                 }
             };
-            let e0 = self.coerce_ir_value(e0, expected_returns[0]);
-            let e1 = self.coerce_ir_value(e1, expected_returns[1]);
-            self.emit_void(Opcode::Return, InstFlags::NONE, &[e0.raw(), e1.raw()], 0);
+            let mut st = self.cx.state.borrow_mut();
+            let e0 = self.coerce_ir_value_in(&mut st, e0, ret0);
+            let e1 = self.coerce_ir_value_in(&mut st, e1, ret1);
+            self.emit_void_in(&mut st, Opcode::Return, InstFlags::NONE, &[e0.raw(), e1.raw()], 0);
             return;
         }
 
-        let expected_ty = expected_returns[0];
-        let val = self.pack_value_to_ir(v, expected_ty);
-        let val = self.coerce_ir_value(val, expected_ty);
-        self.emit_void(Opcode::Return, InstFlags::NONE, &[val.raw()], 0);
+        let val = self.pack_value_to_ir(v, ret0);
+        let mut st = self.cx.state.borrow_mut();
+        let val = self.coerce_ir_value_in(&mut st, val, ret0);
+        self.emit_void_in(&mut st, Opcode::Return, InstFlags::NONE, &[val.raw()], 0);
     }
 
     fn br(&mut self, dest: Self::BasicBlock) {
@@ -1727,23 +2079,37 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         then_llbb: Self::BasicBlock,
         else_llbb: Self::BasicBlock,
     ) {
-        let c = self.materialize_ir(cond);
-        let c = self.coerce_ir_value(c, TypeId::I1);
-        let hint = self.lookup_branch_hint(c);
-        let bb = self.writable_block();
-        self.emit_void(
-            Opcode::Branch,
-            InstFlags::NONE,
-            &[c.raw(), then_llbb.block.raw(), else_llbb.block.raw()],
-            0,
+        let mut st = self.cx.state.borrow_mut();
+        let c_raw = match Self::try_materialize_simple_in(&mut st, self.func, cond) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(cond);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let c = self.coerce_ir_value_in(&mut st, c_raw, TypeId::I1);
+        let hint = Self::lookup_branch_hint_in(&st, self.func, c);
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let (ops_start, ops_len) =
+            func.push_operands(&[c.raw(), then_llbb.block.raw(), else_llbb.block.raw()]);
+        let inst = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::Branch,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: 0,
+            },
         );
         if let Some(expected_true) = hint {
             let (tw, fw) = if expected_true { (2000, 1) } else { (1, 2000) };
-            let mut st = self.cx.state.borrow_mut();
-            if let Some(f) = st.module.defined_func_mut(self.func) {
-                f.set_branch_weight(bb, tw, fw);
-            }
+            func.set_branch_weight(bb, tw, fw);
         }
+        self.record_inst_dbg_loc_in(&mut st, inst);
     }
 
     fn switch(
@@ -1759,12 +2125,26 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             Some(w) => (1u128 << w) - 1,
             None => u128::MAX,
         };
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut case_vec = Vec::with_capacity(cases.len());
-        for (val, bb) in cases {
-            let masked = val & mask;
-            if seen.insert(masked) {
-                case_vec.push((masked, bb.block));
+        let n_cases = cases.len();
+        let mut case_vec = Vec::with_capacity(n_cases);
+        if n_cases <= 1 {
+            for (val, bb) in cases {
+                case_vec.push((val & mask, bb.block));
+            }
+        } else if n_cases <= 8 {
+            for (val, bb) in cases {
+                let masked = val & mask;
+                if case_vec.iter().all(|&(prev, _)| prev != masked) {
+                    case_vec.push((masked, bb.block));
+                }
+            }
+        } else {
+            let mut seen = rustc_hash::FxHashSet::default();
+            for (val, bb) in cases {
+                let masked = val & mask;
+                if seen.insert(masked) {
+                    case_vec.push((masked, bb.block));
+                }
             }
         }
         if case_vec.len() == 1
@@ -1773,57 +2153,76 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             && let Some(expected_true) = self.lookup_branch_hint(scrut)
         {
             let (case_val, case_bb) = case_vec[0];
+            let mut st = self.cx.state.borrow_mut();
             let cmp = if scrut_ty == TypeId::I1 {
                 if case_val == 1 {
                     scrut
                 } else {
-                    let c0 = self.hoist_const_int(TypeId::I1, 0);
-                    self.emit_inst(
+                    let c0 = st.materialize_hoisted_const(self.func, HoistedConstKey::Int(TypeId::I1, 0));
+                    self.emit_val_in(
+                        &mut st,
                         Opcode::ICmp,
+                        InstFlags::NONE,
                         TypeId::I1,
+                        ValueFlags::NONE,
                         &[scrut.raw(), c0.raw()],
                         ICmpPred::Eq as u16,
-                        InstFlags::NONE,
                     )
+                    .1
                 }
             } else {
-                let k = self.hoist_const_int(scrut_ty, case_val as u64);
-                self.emit_inst(
+                let k = st.materialize_hoisted_const(
+                    self.func,
+                    HoistedConstKey::Int(scrut_ty, u128::from(case_val as u64)),
+                );
+                self.emit_val_in(
+                    &mut st,
                     Opcode::ICmp,
+                    InstFlags::NONE,
                     TypeId::I1,
+                    ValueFlags::NONE,
                     &[scrut.raw(), k.raw()],
                     ICmpPred::Eq as u16,
-                    InstFlags::NONE,
                 )
+                .1
             };
-            let bb = self.writable_block();
-            self.emit_void(
-                Opcode::Branch,
-                InstFlags::NONE,
-                &[cmp.raw(), case_bb.raw(), else_llbb.block.raw()],
-                0,
+            let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+            let (ops_start, ops_len) =
+                func.push_operands(&[cmp.raw(), case_bb.raw(), else_llbb.block.raw()]);
+            let inst = func.append_inst(
+                bb,
+                Inst {
+                    op: Opcode::Branch,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
             );
             let case_expected = (case_val != 0) == expected_true;
             let (tw, fw) = if case_expected { (2000, 1) } else { (1, 2000) };
-            let mut st = self.cx.state.borrow_mut();
-            if let Some(f) = st.module.defined_func_mut(self.func) {
-                f.set_branch_weight(bb, tw, fw);
-            }
+            func.set_branch_weight(bb, tw, fw);
+            self.record_inst_dbg_loc_in(&mut st, inst);
             return;
         }
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let f = st.module.defined_func_mut(self.func).unwrap();
-            let aux = f.aux_switches.len() as u16;
-            f.aux_switches.push(SwitchData { cases: case_vec });
-            aux
-        };
-        self.emit_void(
-            Opcode::Switch,
-            InstFlags::NONE,
-            &[scrut.raw(), else_llbb.block.raw()],
-            aux,
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_switches.len() as u16;
+        func.aux_switches.push(SwitchData { cases: case_vec });
+        let (ops_start, ops_len) = func.push_operands(&[scrut.raw(), else_llbb.block.raw()]);
+        let inst = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::Switch,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux,
+            },
         );
+        self.record_inst_dbg_loc_in(&mut st, inst);
     }
 
     fn invoke(
@@ -2056,18 +2455,48 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             OverflowOp::Sub => Opcode::SubOverflow,
             OverflowOp::Mul => Opcode::MulOverflow,
         };
-        let a = self.materialize_ir(lhs);
-        let b_raw = self.materialize_ir(rhs);
-        let vty = self.ir_value_type(a);
-        let b = self.coerce_ir_value(b_raw, vty);
+        let mut st = self.cx.state.borrow_mut();
+        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(lhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(rhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let vty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(a))
+            .unwrap_or(TypeId::INVALID);
+        let b = self.coerce_ir_value_in(&mut st, b_raw, vty);
         let pair_ty = TypeId::pair(vty, TypeId::I1).expect("overflow pair type");
         let flags = if signed {
             InstFlags::SIGNED
         } else {
             InstFlags::NONE
         };
-        let (_, pair) = self.emit_val(op, flags, pair_ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0);
-        let (_, res) = self.emit_val(
+        let (_, pair) = self.emit_val_in(
+            &mut st,
+            op,
+            flags,
+            pair_ty,
+            ValueFlags::NONE,
+            &[a.raw(), b.raw()],
+            0,
+        );
+        let (_, res) = self.emit_val_in(
+            &mut st,
             Opcode::ExtractResult,
             InstFlags::NONE,
             vty,
@@ -2075,7 +2504,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             &[pair.raw()],
             0,
         );
-        let (_, ovf) = self.emit_val(
+        let (_, ovf) = self.emit_val_in(
+            &mut st,
             Opcode::ExtractResult,
             InstFlags::NONE,
             TypeId::I1,
@@ -2325,13 +2755,35 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
-        let base = self.materialize_ir(ptr);
-        let idx_raw = self.materialize_ir(index);
-        let idx_ty = self.ir_value_type(idx_raw);
+        let mut st = self.cx.state.borrow_mut();
+        let base = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(ptr);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let idx_raw = match Self::try_materialize_simple_in(&mut st, self.func, index) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(index);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let idx_ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(idx_raw))
+            .unwrap_or(TypeId::INVALID);
         let idx64 = match idx_ty.int_bits() {
             Some(64) => idx_raw,
             Some(w) if w < 64 => {
-                self.emit_val(
+                self.emit_val_in(
+                    &mut st,
                     Opcode::SExt,
                     InstFlags::NONE,
                     TypeId::I64,
@@ -2342,7 +2794,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 .1
             }
             Some(_) => {
-                self.emit_val(
+                self.emit_val_in(
+                    &mut st,
                     Opcode::Trunc,
                     InstFlags::NONE,
                     TypeId::I64,
@@ -2352,7 +2805,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 )
                 .1
             }
-            None => self.coerce_ir_value(idx_raw, TypeId::I64),
+            None => self.coerce_ir_value_in(&mut st, idx_raw, TypeId::I64),
         };
         let stride_bytes = stride.bytes();
         if stride_bytes == 0 {
@@ -2361,11 +2814,12 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         let byte_off = if stride_bytes == 1 {
             idx64
         } else if stride_bytes.is_power_of_two() {
-            let shift = self.cx.state.borrow_mut().materialize_hoisted_const(
+            let shift = st.materialize_hoisted_const(
                 self.func,
                 HoistedConstKey::Int(TypeId::I64, u128::from(stride_bytes.trailing_zeros())),
             );
-            self.emit_val(
+            self.emit_val_in(
+                &mut st,
                 Opcode::Shl,
                 InstFlags::NONE,
                 TypeId::I64,
@@ -2375,11 +2829,12 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             )
             .1
         } else {
-            let s = self.cx.state.borrow_mut().materialize_hoisted_const(
+            let s = st.materialize_hoisted_const(
                 self.func,
                 HoistedConstKey::Int(TypeId::I64, u128::from(stride_bytes)),
             );
-            self.emit_val(
+            self.emit_val_in(
+                &mut st,
                 Opcode::Mul,
                 InstFlags::NONE,
                 TypeId::I64,
@@ -2389,7 +2844,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             )
             .1
         };
-        let (_, res) = self.emit_val(
+        let (_, res) = self.emit_val_in(
+            &mut st,
             Opcode::PtrOffset,
             InstFlags::NONE,
             TypeId::PTR,
@@ -2603,7 +3059,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn icmp(&mut self, op: IntPredicate, lhs: Self::Value, rhs: Self::Value) -> Self::Value {
         let pred = icmp_pred_from_rustc(op);
-        if let Some((ty, le)) = self.unpack_agg_elements(lhs)
+        if (Self::may_be_agg_fast(lhs) || Self::may_be_agg_fast(rhs))
+            && let Some((ty, le)) = self.unpack_agg_elements(lhs)
             && let Some((_, re)) = self.unpack_agg_elements(rhs)
         {
             let count = le.len() as u64;
@@ -2628,12 +3085,34 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             }
             return self.build_vector_from_lanes(mask_ty, &out);
         }
-        let a = self.materialize_ir(lhs);
-        let b_raw = self.materialize_ir(rhs);
-        let a_ty = self.ir_value_type(a);
-        let b = self.coerce_ir_value(b_raw, a_ty);
+        let mut st = self.cx.state.borrow_mut();
+        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(lhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(rhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let a_ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(a))
+            .unwrap_or(TypeId::INVALID);
+        let b = self.coerce_ir_value_in(&mut st, b_raw, a_ty);
         let res_ty = a_ty.vec_mask_type().unwrap_or(TypeId::I1);
-        let (_, res) = self.emit_val(
+        let (_, res) = self.emit_val_in(
+            &mut st,
             Opcode::ICmp,
             InstFlags::NONE,
             res_ty,
@@ -2681,7 +3160,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 return self.cx.const_bool(const_val);
             }
         };
-        if let Some((ty, le)) = self.unpack_agg_elements(lhs)
+        if (Self::may_be_agg_fast(lhs) || Self::may_be_agg_fast(rhs))
+            && let Some((ty, le)) = self.unpack_agg_elements(lhs)
             && let Some((_, re)) = self.unpack_agg_elements(rhs)
         {
             let count = le.len() as u64;
@@ -2705,12 +3185,34 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             }
             return self.build_vector_from_lanes(mask_ty, &out);
         }
-        let a = self.materialize_ir(lhs);
-        let b_raw = self.materialize_ir(rhs);
-        let a_ty = self.ir_value_type(a);
-        let b = self.coerce_ir_value(b_raw, a_ty);
+        let mut st = self.cx.state.borrow_mut();
+        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(lhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(rhs);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let a_ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(a))
+            .unwrap_or(TypeId::INVALID);
+        let b = self.coerce_ir_value_in(&mut st, b_raw, a_ty);
         let res_ty = a_ty.vec_mask_type().unwrap_or(TypeId::I1);
-        let (_, res) = self.emit_val(
+        let (_, res) = self.emit_val_in(
+            &mut st,
             Opcode::FCmp,
             InstFlags::NONE,
             res_ty,
@@ -2859,7 +3361,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         }
 
         // Scalar condition selecting aggregate / pair / SoftVec element-wise.
-        if let Some((ty, te)) = self.unpack_agg_elements(then_val)
+        if (Self::may_be_agg_fast(then_val) || Self::may_be_agg_fast(else_val))
+            && let Some((ty, te)) = self.unpack_agg_elements(then_val)
             && let Some((_, ee)) = self.unpack_agg_elements(else_val)
         {
             let elems = te
@@ -2870,13 +3373,43 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             return self.cx.state.borrow_mut().intern_agg_val(ty, elems);
         }
 
-        let c = self.materialize_ir(cond);
-        let c = self.coerce_ir_value(c, TypeId::I1);
-        let t = self.materialize_ir(then_val);
-        let e_raw = self.materialize_ir(else_val);
-        let ty = self.ir_value_type(t);
-        let e = self.coerce_ir_value(e_raw, ty);
-        let (_, res) = self.emit_val(
+        let mut st = self.cx.state.borrow_mut();
+        let c_raw = match Self::try_materialize_simple_in(&mut st, self.func, cond) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(cond);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let c = self.coerce_ir_value_in(&mut st, c_raw, TypeId::I1);
+        let t = match Self::try_materialize_simple_in(&mut st, self.func, then_val) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(then_val);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let e_raw = match Self::try_materialize_simple_in(&mut st, self.func, else_val) {
+            Some(v) => v,
+            None => {
+                drop(st);
+                let v = self.materialize_ir(else_val);
+                st = self.cx.state.borrow_mut();
+                v
+            }
+        };
+        let ty = st
+            .module
+            .defined_func(self.func)
+            .and_then(|f| f.value_type(t))
+            .unwrap_or(TypeId::INVALID);
+        let e = self.coerce_ir_value_in(&mut st, e_raw, ty);
+        let (_, res) = self.emit_val_in(
+            &mut st,
             Opcode::Select,
             InstFlags::NONE,
             ty,
@@ -3522,26 +4055,31 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn cleanup_landing_pad(&mut self, pers_fn: Self::Function) -> (Self::Value, Self::Value) {
         let lp_ty = TypeId::pair(TypeId::PTR, TypeId::I32).expect("landingpad pair");
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let f = st.module.defined_func_mut(self.func).unwrap();
-            let aux = f.aux_eh.len() as u16;
-            f.aux_eh.push(EhAux::LandingPad {
-                personality: pers_fn,
-                is_cleanup: true,
-                clauses: Vec::new(),
-            });
-            aux
-        };
-        let (_, lp) = self.emit_val(
-            Opcode::LandingPad,
-            InstFlags::NONE,
-            lp_ty,
-            ValueFlags::NONE,
-            &[],
-            aux,
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_eh.len() as u16;
+        func.aux_eh.push(EhAux::LandingPad {
+            personality: pers_fn,
+            is_cleanup: true,
+            clauses: Vec::new(),
+        });
+        let inst_id = InstId::from_usize(func.insts.len());
+        let lp = func.alloc_value(inst_id.raw(), lp_ty, ValueFlags::NONE);
+        let actual = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::LandingPad,
+                flags: InstFlags::NONE,
+                result: lp,
+                ops_start: 0,
+                ops_len: 0,
+                aux,
+            },
         );
-        let (_, exn) = self.emit_val(
+        debug_assert_eq!(actual, inst_id);
+        self.record_inst_dbg_loc_in(&mut st, actual);
+        let (_, exn) = self.emit_val_in(
+            &mut st,
             Opcode::ExtractResult,
             InstFlags::NONE,
             TypeId::PTR,
@@ -3549,7 +4087,8 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             &[lp.raw()],
             0,
         );
-        let (_, sel) = self.emit_val(
+        let (_, sel) = self.emit_val_in(
+            &mut st,
             Opcode::ExtractResult,
             InstFlags::NONE,
             TypeId::I32,
@@ -3562,25 +4101,29 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn filter_landing_pad(&mut self, pers_fn: Self::Function) {
         let lp_ty = TypeId::pair(TypeId::PTR, TypeId::I32).expect("landingpad pair");
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let f = st.module.defined_func_mut(self.func).unwrap();
-            let aux = f.aux_eh.len() as u16;
-            f.aux_eh.push(EhAux::LandingPad {
-                personality: pers_fn,
-                is_cleanup: false,
-                clauses: vec![EhClause::Filter(Vec::new())],
-            });
-            aux
-        };
-        self.emit_val(
-            Opcode::LandingPad,
-            InstFlags::NONE,
-            lp_ty,
-            ValueFlags::NONE,
-            &[],
-            aux,
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_eh.len() as u16;
+        func.aux_eh.push(EhAux::LandingPad {
+            personality: pers_fn,
+            is_cleanup: false,
+            clauses: vec![EhClause::Filter(Vec::new())],
+        });
+        let inst_id = InstId::from_usize(func.insts.len());
+        let lp = func.alloc_value(inst_id.raw(), lp_ty, ValueFlags::NONE);
+        let actual = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::LandingPad,
+                flags: InstFlags::NONE,
+                result: lp,
+                ops_start: 0,
+                ops_len: 0,
+                aux,
+            },
         );
+        debug_assert_eq!(actual, inst_id);
+        self.record_inst_dbg_loc_in(&mut st, actual);
     }
 
     fn resume(&mut self, exn0: Self::Value, _exn1: Self::Value) {
@@ -3590,7 +4133,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn cleanup_pad(&mut self, parent: Option<Self::Value>, args: &[Self::Value]) -> Self::Funclet {
         let mut flags = InstFlags::NONE;
-        let mut words = Vec::with_capacity(args.len() + usize::from(parent.is_some()));
+        let mut words: SmallBuf<u32, 8> = SmallBuf::new(0);
         if let Some(p) = parent {
             flags = InstFlags::HAS_PARENT_PAD;
             words.push(self.materialize_ir(p).raw());
@@ -3603,7 +4146,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             flags,
             TypeId::TOKEN,
             ValueFlags::NONE,
-            &words,
+            words.as_slice(),
             0,
         );
         WzFunclet {
@@ -3627,7 +4170,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 
     fn catch_pad(&mut self, parent: Self::Value, args: &[Self::Value]) -> Self::Funclet {
         let sw = self.materialize_ir(parent);
-        let mut words = Vec::with_capacity(1 + args.len());
+        let mut words: SmallBuf<u32, 8> = SmallBuf::new(0);
         words.push(sw.raw());
         for &a in args {
             words.push(self.materialize_ir(a).raw());
@@ -3637,7 +4180,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             InstFlags::NONE,
             TypeId::TOKEN,
             ValueFlags::NONE,
-            &words,
+            words.as_slice(),
             0,
         );
         WzFunclet {
@@ -3652,25 +4195,29 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         handlers: &[Self::BasicBlock],
     ) -> Self::Value {
         let parent_pad = parent.map(|p| self.materialize_ir(p));
-        let aux = {
-            let mut st = self.cx.state.borrow_mut();
-            let f = st.module.defined_func_mut(self.func).unwrap();
-            let aux = f.aux_eh.len() as u16;
-            f.aux_eh.push(EhAux::CatchSwitch {
-                parent_pad,
-                handlers: handlers.iter().map(|b| b.block).collect(),
-                unwind_dest: unwind.map(|b| b.block),
-            });
-            aux
-        };
-        let (_, tok) = self.emit_val(
-            Opcode::CatchSwitch,
-            InstFlags::NONE,
-            TypeId::TOKEN,
-            ValueFlags::NONE,
-            &[],
-            aux,
+        let mut st = self.cx.state.borrow_mut();
+        let (bb, func) = Self::writable_block_and_func(&mut st, self.func, &mut self.block);
+        let aux = func.aux_eh.len() as u16;
+        func.aux_eh.push(EhAux::CatchSwitch {
+            parent_pad,
+            handlers: handlers.iter().map(|b| b.block).collect(),
+            unwind_dest: unwind.map(|b| b.block),
+        });
+        let inst_id = InstId::from_usize(func.insts.len());
+        let tok = func.alloc_value(inst_id.raw(), TypeId::TOKEN, ValueFlags::NONE);
+        let actual = func.append_inst(
+            bb,
+            Inst {
+                op: Opcode::CatchSwitch,
+                flags: InstFlags::NONE,
+                result: tok,
+                ops_start: 0,
+                ops_len: 0,
+                aux,
+            },
         );
+        debug_assert_eq!(actual, inst_id);
+        self.record_inst_dbg_loc_in(&mut st, actual);
         self.ssa(tok, TypeId::TOKEN)
     }
 
@@ -3900,9 +4447,19 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         match ty {
             WzType::Void => WzValue::Zst,
             WzType::Ir(ir_ty) if ir_ty.is_memory_type() => {
-                let p = self.materialize_ir(ptr);
+                let mut st = self.cx.state.borrow_mut();
+                let p = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
+                    Some(v) => v,
+                    None => {
+                        drop(st);
+                        let v = self.materialize_ir(ptr);
+                        st = self.cx.state.borrow_mut();
+                        v
+                    }
+                };
                 let al = to_ir_align(align).bytes();
-                let (_, res) = self.emit_val(
+                let (_, res) = self.emit_val_in(
+                    &mut st,
                     Opcode::Load,
                     flags,
                     ir_ty,
@@ -4008,19 +4565,45 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         // This check runs at every recursion level, so pair halves and aggregate
         // fields that are undef are skipped individually while defined ones are
         // still written. Volatile stores are kept; atomic stores never reach here.
-        if !flags.contains(InstFlags::VOLATILE) && self.is_undef_or_poison_value(val) {
-            return;
-        }
-        let val_ty = self.cx.val_ty(val);
+        let val_ty = {
+            let mut st = self.cx.state.borrow_mut();
+            if !flags.contains(InstFlags::VOLATILE)
+                && Self::is_undef_or_poison_value_in(&st, self.func, val)
+            {
+                return;
+            }
+            let val_ty = st.val_ty_in(val);
+            if let WzType::Ir(ir_ty) = val_ty
+                && ir_ty.is_memory_type()
+            {
+                let p = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
+                    Some(v) => v,
+                    None => {
+                        drop(st);
+                        let v = self.materialize_ir(ptr);
+                        st = self.cx.state.borrow_mut();
+                        v
+                    }
+                };
+                let v = match Self::try_materialize_simple_in(&mut st, self.func, val) {
+                    Some(v) => v,
+                    None => {
+                        drop(st);
+                        let v = self.materialize_ir(val);
+                        st = self.cx.state.borrow_mut();
+                        v
+                    }
+                };
+                let v = self.coerce_ir_value_in(&mut st, v, ir_ty);
+                let al = to_ir_align(align).bytes();
+                self.emit_void_in(&mut st, Opcode::Store, flags, &[p.raw(), v.raw(), al], 0);
+                return;
+            }
+            val_ty
+        };
         match val_ty {
             WzType::Void => {}
-            WzType::Ir(ir_ty) if ir_ty.is_memory_type() => {
-                let p = self.materialize_ir(ptr);
-                let v = self.materialize_ir(val);
-                let v = self.coerce_ir_value(v, ir_ty);
-                let al = to_ir_align(align).bytes();
-                self.emit_void(Opcode::Store, flags, &[p.raw(), v.raw(), al], 0);
-            }
+            WzType::Ir(ir_ty) if ir_ty.is_memory_type() => unreachable!(),
             WzType::Ir(pair_ty) if pair_ty.is_pair() => {
                 let (t0, t1) = pair_ty.pair_elements().unwrap();
                 let (s0, _) = self.cx.state.borrow().type_size_align(WzType::Ir(t0));
@@ -4352,28 +4935,4 @@ const fn int_ty_for_bits(bits: u32) -> Option<TypeId> {
         128 => Some(TypeId::I128),
         _ => None,
     }
-}
-
-/// Returns `true` for standard panic / assert / abort / OOM symbol names whose
-/// call blocks should be marked `cold` during MIR lowering.
-fn is_cold_or_panic_symbol(name: &str) -> bool {
-    name.contains("panicking")
-        || name.contains("panic_bounds_check")
-        || name.contains("panic_fmt")
-        || name.contains("panic_const")
-        || name.contains("panic_nounwind")
-        || name.contains("panic_in_cleanup")
-        || name.contains("begin_unwind")
-        || name.contains("rust_panic")
-        || name.contains("capacity_overflow")
-        || name.contains("slice_index_fail")
-        || name.contains("slice_end_index_len_fail")
-        || name.contains("slice_start_index_len_fail")
-        || name.contains("unwrap_failed")
-        || name.contains("expect_failed")
-        || name.contains("unreachable_default_msg")
-        || name.contains("drop_slow")
-        || name.contains("handle_alloc_error")
-        || ((name.contains("raw_vec") || name.contains("RawVec")) && name.contains("handle_error"))
-        || matches!(name, "abort" | "_abort" | "__rust_start_panic")
 }

@@ -122,8 +122,8 @@ pub struct FuncBuildState {
     pub entry_jmp: InstId,
     /// First MIR block (`bb1`).
     pub start_bb: BlockId,
-    /// Cached `AddrOfSlot` SSA pointers hoisted into `bb0`.
-    pub slot_addrs: FxHashMap<SlotId, ValueId>,
+    /// Cached `AddrOfSlot` SSA pointers hoisted into `bb0` (dense table indexed by `SlotId`).
+    pub slot_addrs: Vec<ValueId>,
     /// Cached hoisted constant SSA values in `bb0`.
     pub hoisted_consts: FxHashMap<HoistedConstKey, ValueId>,
     /// Optional detached dead-code sink block for instructions emitted after a terminator.
@@ -192,6 +192,9 @@ pub struct ModuleState {
     pub fn_aligns: FxHashMap<FuncId, u32>,
     pub data_aliases: Vec<(DataId, DataId, Linkage, Visibility)>,
     pub used_symbols: Vec<String>,
+    /// Dense per-`FuncId` cache for `is_cold_or_panic_symbol(name)`:
+    /// `0` = uncached, `1` = not cold/panic, `2` = cold/panic.
+    pub(crate) func_cold_symbol_cache: Vec<u8>,
 }
 
 impl ModuleState {
@@ -225,17 +228,22 @@ impl ModuleState {
             fn_aligns: FxHashMap::default(),
             data_aliases: Vec::new(),
             used_symbols: Vec::new(),
+            func_cold_symbol_cache: Vec::new(),
         }
     }
 
+    #[inline]
     pub fn intern_agg_type(&mut self, def: AggTypeDef) -> WzType {
-        if let Some(&id) = self.agg_type_map.get(&def) {
-            return WzType::Agg(id);
+        use std::collections::hash_map::Entry;
+        match self.agg_type_map.entry(def) {
+            Entry::Occupied(e) => WzType::Agg(*e.get()),
+            Entry::Vacant(e) => {
+                let id = AggTypeId(self.agg_types.len() as u32);
+                self.agg_types.push(e.key().clone());
+                e.insert(id);
+                WzType::Agg(id)
+            }
         }
-        let id = AggTypeId(self.agg_types.len() as u32);
-        self.agg_types.push(def.clone());
-        self.agg_type_map.insert(def, id);
-        WzType::Agg(id)
     }
 
     pub fn intern_fn_sig(&mut self, def: WzFnSigDef) -> WzFnSig {
@@ -244,17 +252,93 @@ impl ModuleState {
         id
     }
 
+    #[inline]
     pub fn intern_const(&mut self, def: ConstDef) -> WzValue {
         if matches!(def, ConstDef::Zst) {
             return WzValue::Zst;
         }
-        if let Some(&id) = self.const_map.get(&def) {
-            return WzValue::Const(id);
+        use std::collections::hash_map::Entry;
+        match self.const_map.entry(def) {
+            Entry::Occupied(e) => WzValue::Const(*e.get()),
+            Entry::Vacant(e) => {
+                let id = ConstId(self.consts.len() as u32);
+                self.consts.push(e.key().clone());
+                e.insert(id);
+                WzValue::Const(id)
+            }
         }
-        let id = ConstId(self.consts.len() as u32);
-        self.consts.push(def.clone());
-        self.const_map.insert(def, id);
-        WzValue::Const(id)
+    }
+
+    /// Resolves the [`WzType`] of `v` under an already-held [`ModuleState`] reference.
+    #[inline]
+    pub(crate) fn val_ty_in(&self, v: WzValue) -> WzType {
+        match v {
+            WzValue::Zst => WzType::Void,
+            WzValue::Ssa { ty, .. } => ty,
+            WzValue::SlotAddr { .. } => WzType::Ir(TypeId::PTR),
+            WzValue::Const(cid) => match &self.consts[cid.0 as usize] {
+                ConstDef::Int { ty, .. }
+                | ConstDef::Float { ty, .. }
+                | ConstDef::Vec { ty, .. } => WzType::Ir(*ty),
+                ConstDef::Zero(ty)
+                | ConstDef::Undef(ty)
+                | ConstDef::Poison(ty)
+                | ConstDef::Struct { ty, .. }
+                | ConstDef::SoftVec { ty, .. } => *ty,
+                ConstDef::NullPtr | ConstDef::IntToPtr { .. } | ConstDef::GlobalAddr { .. } => {
+                    WzType::Ir(TypeId::PTR)
+                }
+                ConstDef::Zst => WzType::Void,
+            },
+            WzValue::Agg(aid) => self.agg_vals[aid.0 as usize].ty,
+        }
+    }
+
+    /// Converts a [`WzType`] into a single representable `wz-ir` [`TypeId`] under an
+    /// already-held [`ModuleState`] reference.
+    #[inline]
+    pub(crate) fn flatten_type_to_ir_in(&self, ty: WzType) -> TypeId {
+        match ty {
+            WzType::Void => TypeId::VOID,
+            WzType::Ir(t) => t,
+            WzType::Agg(id) => match &self.agg_types[id.0 as usize] {
+                AggTypeDef::SoftVec { elem, count } => {
+                    let bytes = elem
+                        .byte_size(self.target.pointer_bytes() as u32)
+                        .unwrap_or(1) as u64
+                        * *count;
+                    match bytes {
+                        0 | 1 => TypeId::I8,
+                        2 => TypeId::I16,
+                        3 | 4 => TypeId::I32,
+                        5..=8 => TypeId::I64,
+                        9..=16 => TypeId::I128,
+                        _ => TypeId::PTR,
+                    }
+                }
+                _ => TypeId::PTR,
+            },
+        }
+    }
+
+    /// Cached check for whether `fid`'s symbol name matches a cold/panic/OOM helper.
+    #[inline]
+    pub(crate) fn is_cold_or_panic_func(&mut self, fid: FuncId) -> bool {
+        let idx = fid.index();
+        if let Some(&cached) = self.func_cold_symbol_cache.get(idx)
+            && cached != 0
+        {
+            return cached == 2;
+        }
+        let cold = self
+            .module
+            .func_name(fid)
+            .is_some_and(is_cold_or_panic_symbol);
+        if idx >= self.func_cold_symbol_cache.len() {
+            self.func_cold_symbol_cache.resize(idx + 1, 0);
+        }
+        self.func_cold_symbol_cache[idx] = if cold { 2 } else { 1 };
+        cold
     }
 
     pub fn intern_agg_val(&mut self, ty: WzType, elems: Vec<WzValue>) -> WzValue {
@@ -308,56 +392,58 @@ impl ModuleState {
     /// Ensures a defined function has its `bb0` prologue + `bb1` start block initialized,
     /// returning the [`BlockId`] to expose to `rustc_codegen_ssa`.
     pub fn append_block(&mut self, func_id: FuncId) -> BlockId {
-        if !self.func_build.contains_key(&func_id) {
-            let fn_sig = self.func_sig_map[&func_id];
-            let synthetic_sret = self.fn_sigs[fn_sig.0 as usize].synthetic_sret;
-            let f = self
-                .module
-                .defined_func_mut(func_id)
-                .expect("append_block on non-defined function");
-            let entry_bb = f.create_block();
-            debug_assert_eq!(entry_bb, BlockId::new(0));
-            let start_bb = f.create_block();
-            debug_assert_eq!(start_bb, BlockId::new(1));
-            let (ops_start, ops_len) = f.push_operands(&[start_bb.raw()]);
-            let entry_jmp = f.append_inst(
-                entry_bb,
-                Inst {
-                    op: Opcode::Jump,
-                    flags: InstFlags::NONE,
-                    result: ValueId::INVALID,
-                    ops_start,
-                    ops_len,
-                    aux: 0,
-                },
-            );
-            let synthetic_sret_param = if synthetic_sret {
-                f.params.first().copied()
-            } else {
-                None
-            };
-            self.func_build.insert(
-                func_id,
-                FuncBuildState {
+        use std::collections::hash_map::Entry;
+        match self.func_build.entry(func_id) {
+            Entry::Vacant(e) => {
+                let fn_sig = self.func_sig_map[&func_id];
+                let synthetic_sret = self.fn_sigs[fn_sig.0 as usize].synthetic_sret;
+                let f = self
+                    .module
+                    .defined_func_mut(func_id)
+                    .expect("append_block on non-defined function");
+                let entry_bb = f.create_block();
+                debug_assert_eq!(entry_bb, BlockId::new(0));
+                let start_bb = f.create_block();
+                debug_assert_eq!(start_bb, BlockId::new(1));
+                let (ops_start, ops_len) = f.push_operands(&[start_bb.raw()]);
+                let entry_jmp = f.append_inst(
+                    entry_bb,
+                    Inst {
+                        op: Opcode::Jump,
+                        flags: InstFlags::NONE,
+                        result: ValueId::INVALID,
+                        ops_start,
+                        ops_len,
+                        aux: 0,
+                    },
+                );
+                let synthetic_sret_param = if synthetic_sret {
+                    f.params.first().copied()
+                } else {
+                    None
+                };
+                e.insert(FuncBuildState {
                     fn_sig,
                     entry_bb,
                     entry_jmp,
                     start_bb,
-                    slot_addrs: FxHashMap::default(),
+                    slot_addrs: Vec::new(),
                     hoisted_consts: FxHashMap::default(),
                     dead_sink_bb: None,
                     synthetic_sret_param,
                     branch_hints: FxHashMap::default(),
-                },
-            );
-            self.defined_body_started.insert(func_id);
-            return start_bb;
+                });
+                self.defined_body_started.insert(func_id);
+                start_bb
+            }
+            Entry::Occupied(_) => {
+                let f = self
+                    .module
+                    .defined_func_mut(func_id)
+                    .expect("append_block on non-defined function");
+                f.create_block()
+            }
         }
-        let f = self
-            .module
-            .defined_func_mut(func_id)
-            .expect("append_block on non-defined function");
-        f.create_block()
     }
 
     /// Inserts a constant or `AddrOfSlot` instruction directly into `bb0` right before `entry_jmp`,
@@ -375,22 +461,7 @@ impl ModuleState {
     ) -> ValueId {
         let entry_jmp = self.func_build[&func_id].entry_jmp;
         let f = self.module.defined_func_mut(func_id).expect("defined func");
-        let inst_id = InstId::from_usize(f.insts.len());
-        let val_id = f.alloc_value(inst_id.raw(), ty, val_flags);
-        let (ops_start, ops_len) = f.push_operands(words);
-        let actual = f.insert_inst_before(
-            entry_jmp,
-            Inst {
-                op,
-                flags,
-                result: val_id,
-                ops_start,
-                ops_len,
-                aux,
-            },
-        );
-        debug_assert_eq!(actual, inst_id);
-        val_id
+        hoist_in_entry_fn(f, entry_jmp, op, flags, ty, val_flags, words, aux)
     }
 
     /// Hoists a `ConstData` instruction (`ConstInt`, `ConstFloat`, `ConstVec`) into `bb0`.
@@ -403,32 +474,23 @@ impl ModuleState {
     ) -> ValueId {
         let entry_jmp = self.func_build[&func_id].entry_jmp;
         let f = self.module.defined_func_mut(func_id).expect("defined func");
-        let const_idx = f.aux_consts.len() as u32;
-        f.aux_consts.push(data);
-        let inst_id = InstId::from_usize(f.insts.len());
-        let val_id = f.alloc_value(inst_id.raw(), ty, ValueFlags::CONST);
-        let actual = f.insert_inst_before(
-            entry_jmp,
-            Inst {
-                op,
-                flags: InstFlags::NONE,
-                result: val_id,
-                ops_start: const_idx,
-                ops_len: 0,
-                aux: 0,
-            },
-        );
-        debug_assert_eq!(actual, inst_id);
-        val_id
+        hoist_const_data_fn(f, entry_jmp, op, ty, data)
     }
 
     /// Hoists (or retrieves cached) `AddrOfSlot(slot)` in `bb0`.
+    #[inline]
     pub fn materialize_slot_addr(&mut self, func_id: FuncId, slot: SlotId) -> ValueId {
-        if let Some(&existing) = self.func_build[&func_id].slot_addrs.get(&slot) {
+        let fb = self.func_build.get_mut(&func_id).expect("func_build");
+        let idx = slot.index();
+        if let Some(&existing) = fb.slot_addrs.get(idx)
+            && existing.is_valid()
+        {
             return existing;
         }
-        let val = self.hoist_in_entry(
-            func_id,
+        let f = self.module.defined_func_mut(func_id).expect("defined func");
+        let val = hoist_in_entry_fn(
+            f,
+            fb.entry_jmp,
             Opcode::AddrOfSlot,
             InstFlags::NONE,
             TypeId::PTR,
@@ -436,81 +498,50 @@ impl ModuleState {
             &[slot.raw()],
             0,
         );
-        self.func_build
-            .get_mut(&func_id)
-            .unwrap()
-            .slot_addrs
-            .insert(slot, val);
+        if idx >= fb.slot_addrs.len() {
+            fb.slot_addrs.resize(idx + 1, ValueId::INVALID);
+        }
+        fb.slot_addrs[idx] = val;
         val
     }
 
-    /// Hoists (or retrieves cached) a scalar/vector/global constant into `bb0`.
-    pub fn materialize_hoisted_const(&mut self, func_id: FuncId, key: HoistedConstKey) -> ValueId {
-        if let Some(&existing) = self.func_build[&func_id].hoisted_consts.get(&key) {
-            return existing;
-        }
-        let val = match key.clone() {
-            HoistedConstKey::Int(ty, bits) => {
-                let masked = match ty.int_bits() {
-                    Some(128) => bits,
-                    Some(w) => bits & ((1u128 << w) - 1),
-                    None => bits,
-                };
-                self.hoist_const_data(func_id, Opcode::ConstInt, ty, ConstData::Int(masked))
-            }
-            HoistedConstKey::Float(ty, bits) => {
-                self.hoist_const_data(func_id, Opcode::ConstFloat, ty, ConstData::Float(bits))
-            }
-            HoistedConstKey::Zero(ty) => self.hoist_in_entry(
-                func_id,
-                Opcode::ConstZero,
-                InstFlags::NONE,
-                ty,
-                ValueFlags::CONST,
-                &[],
-                0,
-            ),
-            HoistedConstKey::Undef(ty) => self.hoist_in_entry(
-                func_id,
-                Opcode::ConstUndef,
-                InstFlags::NONE,
-                ty,
-                ValueFlags::NONE,
-                &[],
-                0,
-            ),
-            HoistedConstKey::Poison(ty) => self.hoist_in_entry(
-                func_id,
-                Opcode::ConstPoison,
-                InstFlags::NONE,
-                ty,
-                ValueFlags::NONE,
-                &[],
-                0,
-            ),
-            HoistedConstKey::Vec(ty, ref payload) => {
-                let (bytes, len) = **payload;
-                self.hoist_const_data(func_id, Opcode::ConstVec, ty, ConstData::Vec { bytes, len })
-            }
+    fn materialize_hoisted_const_in(
+        f: &mut wz_ir::Function,
+        fb: &mut FuncBuildState,
+        key: HoistedConstKey,
+    ) -> ValueId {
+        use std::collections::hash_map::Entry;
+        match key {
             HoistedConstKey::IntToPtr(addr) => {
-                let raw = self.materialize_hoisted_const(
-                    func_id,
+                if let Some(&existing) = fb.hoisted_consts.get(&key) {
+                    return existing;
+                }
+                let raw = Self::materialize_hoisted_const_in(
+                    f,
+                    fb,
                     HoistedConstKey::Int(TypeId::I64, addr & u64::MAX as u128),
                 );
-                self.hoist_in_entry(
-                    func_id,
+                let val = hoist_in_entry_fn(
+                    f,
+                    fb.entry_jmp,
                     Opcode::IntToPtr,
                     InstFlags::NONE,
                     TypeId::PTR,
                     ValueFlags::NONE,
                     &[raw.raw()],
                     0,
-                )
+                );
+                fb.hoisted_consts.insert(key, val);
+                val
             }
-            HoistedConstKey::GlobalAddr(gref, offset) => {
+            HoistedConstKey::GlobalAddr(gref, offset) if offset != 0 => {
+                if let Some(&existing) = fb.hoisted_consts.get(&key) {
+                    return existing;
+                }
                 let base = match gref {
-                    GlobalRef::Data(did) => self.hoist_in_entry(
-                        func_id,
+                    GlobalRef::Data(did) => hoist_in_entry_fn(
+                        f,
+                        fb.entry_jmp,
                         Opcode::AddrOfGlobal,
                         InstFlags::NONE,
                         TypeId::PTR,
@@ -518,8 +549,9 @@ impl ModuleState {
                         &[did.raw()],
                         0,
                     ),
-                    GlobalRef::Func(fid) => self.hoist_in_entry(
-                        func_id,
+                    GlobalRef::Func(fid) => hoist_in_entry_fn(
+                        f,
+                        fb.entry_jmp,
                         Opcode::AddrOfGlobal,
                         InstFlags::GLOBAL_IS_FUNC,
                         TypeId::PTR,
@@ -528,31 +560,130 @@ impl ModuleState {
                         0,
                     ),
                 };
-                if offset == 0 {
-                    base
-                } else {
-                    let off_val = self.materialize_hoisted_const(
-                        func_id,
-                        HoistedConstKey::Int(TypeId::I64, (offset as u64) as u128),
-                    );
-                    self.hoist_in_entry(
-                        func_id,
-                        Opcode::PtrOffset,
-                        InstFlags::NONE,
-                        TypeId::PTR,
-                        ValueFlags::NONE,
-                        &[base.raw(), off_val.raw()],
-                        0,
-                    )
+                let off_val = Self::materialize_hoisted_const_in(
+                    f,
+                    fb,
+                    HoistedConstKey::Int(TypeId::I64, (offset as u64) as u128),
+                );
+                let val = hoist_in_entry_fn(
+                    f,
+                    fb.entry_jmp,
+                    Opcode::PtrOffset,
+                    InstFlags::NONE,
+                    TypeId::PTR,
+                    ValueFlags::NONE,
+                    &[base.raw(), off_val.raw()],
+                    0,
+                );
+                fb.hoisted_consts.insert(key, val);
+                val
+            }
+            other => {
+                let entry_jmp = fb.entry_jmp;
+                match fb.hoisted_consts.entry(other) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        let val = match e.key() {
+                            HoistedConstKey::Int(ty, bits) => {
+                                let ty = *ty;
+                                let bits = *bits;
+                                let masked = match ty.int_bits() {
+                                    Some(128) => bits,
+                                    Some(w) => bits & ((1u128 << w) - 1),
+                                    None => bits,
+                                };
+                                hoist_const_data_fn(
+                                    f,
+                                    entry_jmp,
+                                    Opcode::ConstInt,
+                                    ty,
+                                    ConstData::Int(masked),
+                                )
+                            }
+                            HoistedConstKey::Float(ty, bits) => hoist_const_data_fn(
+                                f,
+                                entry_jmp,
+                                Opcode::ConstFloat,
+                                *ty,
+                                ConstData::Float(*bits),
+                            ),
+                            HoistedConstKey::Zero(ty) => hoist_in_entry_fn(
+                                f,
+                                entry_jmp,
+                                Opcode::ConstZero,
+                                InstFlags::NONE,
+                                *ty,
+                                ValueFlags::CONST,
+                                &[],
+                                0,
+                            ),
+                            HoistedConstKey::Undef(ty) => hoist_in_entry_fn(
+                                f,
+                                entry_jmp,
+                                Opcode::ConstUndef,
+                                InstFlags::NONE,
+                                *ty,
+                                ValueFlags::NONE,
+                                &[],
+                                0,
+                            ),
+                            HoistedConstKey::Poison(ty) => hoist_in_entry_fn(
+                                f,
+                                entry_jmp,
+                                Opcode::ConstPoison,
+                                InstFlags::NONE,
+                                *ty,
+                                ValueFlags::NONE,
+                                &[],
+                                0,
+                            ),
+                            HoistedConstKey::Vec(ty, payload) => {
+                                let (bytes, len) = **payload;
+                                hoist_const_data_fn(
+                                    f,
+                                    entry_jmp,
+                                    Opcode::ConstVec,
+                                    *ty,
+                                    ConstData::Vec { bytes, len },
+                                )
+                            }
+                            HoistedConstKey::GlobalAddr(gref, _) => match *gref {
+                                GlobalRef::Data(did) => hoist_in_entry_fn(
+                                    f,
+                                    entry_jmp,
+                                    Opcode::AddrOfGlobal,
+                                    InstFlags::NONE,
+                                    TypeId::PTR,
+                                    ValueFlags::NON_NULL,
+                                    &[did.raw()],
+                                    0,
+                                ),
+                                GlobalRef::Func(fid) => hoist_in_entry_fn(
+                                    f,
+                                    entry_jmp,
+                                    Opcode::AddrOfGlobal,
+                                    InstFlags::GLOBAL_IS_FUNC,
+                                    TypeId::PTR,
+                                    ValueFlags::NON_NULL,
+                                    &[fid.raw()],
+                                    0,
+                                ),
+                            },
+                            HoistedConstKey::IntToPtr(_) => unreachable!(),
+                        };
+                        *e.insert(val)
+                    }
                 }
             }
-        };
-        self.func_build
-            .get_mut(&func_id)
-            .unwrap()
-            .hoisted_consts
-            .insert(key, val);
-        val
+        }
+    }
+
+    /// Hoists (or retrieves cached) a scalar/vector/global constant into `bb0`.
+    #[inline]
+    pub fn materialize_hoisted_const(&mut self, func_id: FuncId, key: HoistedConstKey) -> ValueId {
+        let fb = self.func_build.get_mut(&func_id).expect("func_build");
+        let f = self.module.defined_func_mut(func_id).expect("defined func");
+        Self::materialize_hoisted_const_in(f, fb, key)
     }
 
     /// Finalizes every defined function (ensuring every block is non-empty and ends
@@ -943,10 +1074,10 @@ impl<'tcx> WzCodegenCx<'tcx> {
 
     /// Attempts to read a constant vector of `u32` lane indices from an interned constant.
     pub fn try_read_const_u32_vec(&self, cid: ConstId, lanes: u32) -> Option<Vec<u32>> {
-        let def = self.state.borrow().consts[cid.0 as usize].clone();
-        match def {
+        let st = self.state.borrow();
+        match &st.consts[cid.0 as usize] {
             ConstDef::Vec { payload, .. } => {
-                let (bytes, len) = *payload;
+                let (bytes, len) = **payload;
                 let needed = (lanes as usize) * 4;
                 if (len as usize) < needed {
                     return None;
@@ -963,10 +1094,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
                     return None;
                 }
                 let mut out = Vec::with_capacity(elems.len());
-                for e in elems {
+                for &e in elems {
                     if let WzValue::Const(ecid) = e
-                        && let ConstDef::Int { bits, .. } =
-                            self.state.borrow().consts[ecid.0 as usize]
+                        && let ConstDef::Int { bits, .. } = st.consts[ecid.0 as usize]
                     {
                         out.push(bits as u32);
                         continue;
@@ -1161,9 +1291,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
             return did;
         }
         let instance = Instance::mono(self.tcx, def_id);
-        let symbol_name = self
-            .normalize_symbol_name(self.tcx.symbol_name(instance).name)
-            .to_owned();
+        let symbol_name = self.normalize_symbol_name(self.tcx.symbol_name(instance).name);
         let is_nested = matches!(
             self.tcx.def_kind(def_id),
             rustc_hir::def::DefKind::Static { nested: true, .. }
@@ -1191,7 +1319,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 .unwrap_or(Linkage::External)
         };
 
-        let existing_opt = self.state.borrow().data_by_name.get(&symbol_name).copied();
+        let existing_opt = self.state.borrow().data_by_name.get(symbol_name).copied();
         if let Some(existing) = existing_opt {
             self.state
                 .borrow_mut()
@@ -1243,7 +1371,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
         };
 
         let mut st = self.state.borrow_mut();
-        if let Some(&existing) = st.data_by_name.get(&symbol_name) {
+        if let Some(&existing) = st.data_by_name.get(symbol_name) {
             st.static_by_def_id.insert(def_id, existing);
             return existing;
         }
@@ -1253,14 +1381,14 @@ impl<'tcx> WzCodegenCx<'tcx> {
         };
         let did = st
             .module
-            .add_data_object(symbol_name.clone(), eff_align, section, init_bytes);
+            .add_data_object(symbol_name, eff_align, section, init_bytes);
         {
             let obj = &mut st.module.data_objects[did.index()];
             obj.linkage = eff_linkage;
             obj.writable = !matches!(section, DataSection::Rodata);
         }
         st.extern_data.insert(did);
-        st.data_by_name.insert(symbol_name, did);
+        st.data_by_name.insert(symbol_name.to_owned(), did);
         st.static_by_def_id.insert(def_id, did);
         did
     }
@@ -1536,10 +1664,11 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         let sig_id = st.intern_fn_sig(sig_def);
         let fid = st.module.define_function(symbol_name, ir_sig, Some(meta));
         {
-            let param_abis = st.fn_sigs[sig_id.0 as usize].param_abis.clone();
-            if let Some(f) = st.module.defined_func_mut(fid) {
+            let st_ref = &mut *st;
+            let param_abis = &st_ref.fn_sigs[sig_id.0 as usize].param_abis;
+            if let Some(f) = st_ref.module.defined_func_mut(fid) {
                 let mut ir_idx = 0usize;
-                for pabi in &param_abis {
+                for pabi in param_abis {
                     match pabi {
                         crate::repr::ParamAbi::SRet { .. } => {
                             if let Some(&vid) = f.params.get(ir_idx) {
@@ -1779,6 +1908,96 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
     fn intrinsic_call_expects_place_always(&self, _name: rustc_span::Symbol) -> bool {
         false
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn hoist_in_entry_fn(
+    f: &mut wz_ir::Function,
+    entry_jmp: InstId,
+    op: Opcode,
+    flags: InstFlags,
+    ty: TypeId,
+    val_flags: ValueFlags,
+    words: &[u32],
+    aux: u16,
+) -> ValueId {
+    let inst_id = InstId::from_usize(f.insts.len());
+    let val_id = f.alloc_value(inst_id.raw(), ty, val_flags);
+    let (ops_start, ops_len) = f.push_operands(words);
+    let actual = f.insert_inst_before(
+        entry_jmp,
+        Inst {
+            op,
+            flags,
+            result: val_id,
+            ops_start,
+            ops_len,
+            aux,
+        },
+    );
+    debug_assert_eq!(actual, inst_id);
+    val_id
+}
+
+#[inline]
+fn hoist_const_data_fn(
+    f: &mut wz_ir::Function,
+    entry_jmp: InstId,
+    op: Opcode,
+    ty: TypeId,
+    data: ConstData,
+) -> ValueId {
+    let const_idx = f.aux_consts.len() as u32;
+    f.aux_consts.push(data);
+    let inst_id = InstId::from_usize(f.insts.len());
+    let val_id = f.alloc_value(inst_id.raw(), ty, ValueFlags::CONST);
+    let actual = f.insert_inst_before(
+        entry_jmp,
+        Inst {
+            op,
+            flags: InstFlags::NONE,
+            result: val_id,
+            ops_start: const_idx,
+            ops_len: 0,
+            aux: 0,
+        },
+    );
+    debug_assert_eq!(actual, inst_id);
+    val_id
+}
+
+/// Returns `true` for standard panic / assert / abort / OOM symbol names whose
+/// call blocks should be marked `cold` during MIR lowering.
+pub(crate) fn is_cold_or_panic_symbol(name: &str) -> bool {
+    if name.contains("panic")
+        && (name.contains("panicking")
+            || name.contains("panic_bounds_check")
+            || name.contains("panic_fmt")
+            || name.contains("panic_const")
+            || name.contains("panic_nounwind")
+            || name.contains("panic_in_cleanup")
+            || name.contains("rust_panic")
+            || name == "__rust_start_panic")
+    {
+        return true;
+    }
+    if name.contains("fail")
+        && (name.contains("slice_index_fail")
+            || name.contains("slice_end_index_len_fail")
+            || name.contains("slice_start_index_len_fail")
+            || name.contains("unwrap_failed")
+            || name.contains("expect_failed"))
+    {
+        return true;
+    }
+    name.contains("begin_unwind")
+        || name.contains("capacity_overflow")
+        || name.contains("unreachable_default_msg")
+        || name.contains("drop_slow")
+        || name.contains("handle_alloc_error")
+        || ((name.contains("raw_vec") || name.contains("RawVec")) && name.contains("handle_error"))
+        || matches!(name, "abort" | "_abort")
 }
 
 #[inline]

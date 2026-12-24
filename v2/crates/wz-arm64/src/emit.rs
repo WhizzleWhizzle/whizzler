@@ -5,8 +5,6 @@
 //! constants inside edits and pseudos); `x16` is the allocator's scratch and is
 //! only used here *inside* a single pseudo instruction (never across edits).
 
-use std::collections::HashSet;
-
 use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
 use wz_obj::{UNWIND_ARM64_MODE_FRAMELESS, UnwindRecord, WinArm64UnwindData};
 use wz_regalloc::{
@@ -15,7 +13,7 @@ use wz_regalloc::{
 };
 use wz_target::{ObjectFormat, OptLevel, Os};
 
-use crate::{CodegenError, OutlinedFunction};
+use crate::{CodegenError, FxHashMap, NounwindSyms, OutlinedFunction};
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
@@ -85,7 +83,7 @@ struct Emitter<'a> {
     post_index: Vec<Option<i16>>,
     pair_inst: Vec<Option<A64Inst>>,
     copy_dyn_32_sym: Option<SymRef>,
-    nounwind_syms: Option<&'a HashSet<SymRef>>,
+    nounwind_syms: Option<&'a NounwindSyms>,
     has_inline_asm: bool,
     dedup_traps: bool,
     opt_cache_enabled: bool,
@@ -151,7 +149,7 @@ pub fn emit_function_with_opt_and_nounwind(
     emit_debug: bool,
     patchable_min_prefix: usize,
     opt_level: OptLevel,
-    nounwind_syms: Option<&HashSet<SymRef>>,
+    nounwind_syms: Option<&NounwindSyms>,
 ) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
     let skip_opts = matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0;
@@ -179,73 +177,75 @@ pub fn emit_function_with_opt_and_nounwind(
     // Forward empty jump-only blocks (such as critical-edge split blocks whose phi
     // copies all coalesced to nothing) directly to their final target so loop
     // back-edges never bounce through a trampoline `b`.
-    let mut empty_jump_target: Vec<Option<usize>> = vec![None; nb];
-    for (b, slot) in empty_jump_target.iter_mut().enumerate().skip(1) {
-        if l.landing_pads.iter().any(|&(m, _)| m as usize == b) {
-            continue;
-        }
-        if let Some(sw) = layout.shrink_wrap
-            && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
-        {
-            continue;
-        }
-        let blk = &l.vcode.blocks[b];
-        let edits_noop = |pt: InstPoint| {
-            alloc.edits_at(pt).iter().all(|pe| {
-                matches!(pe.edit, Edit::Move { from, to, .. } if from == to)
-            })
-        };
-        if blk.end > blk.start {
-            let last_i = blk.end - 1;
-            let prefix_empty = (blk.start..last_i).all(|pi| {
-                if !edits_noop(InstPoint::use_pt(Inst(pi)))
-                    || !edits_noop(InstPoint::def_pt(Inst(pi)))
-                {
-                    return false;
-                }
-                if dead_remat.get(pi as usize).copied().unwrap_or(false) {
-                    return true;
-                }
-                match &l.vcode.insts[pi as usize].kind {
-                    MKind::Nop => true,
-                    MKind::Real(t) => {
-                        let allocs = alloc.inst_allocs(Inst(pi));
-                        let g = |r: Gpr| gpr(allocs[r.index() as usize]);
-                        let v = |r: VReg| vreg(allocs[r.hw() as usize]);
-                        is_noop_self_copy(&map_regs(t, &g, &v))
-                    }
-                    _ => false,
-                }
-            });
-            if prefix_empty
-                && let MKind::Jump { target } = l.vcode.insts[last_i as usize].kind
-                && target as usize != b
-                && edits_noop(InstPoint::use_pt(Inst(last_i)))
-                && edits_noop(InstPoint::def_pt(Inst(last_i)))
-            {
-                *slot = Some(target as usize);
-            }
-        }
-    }
     let mut skip_block = vec![false; nb];
     let mut resolved_target: Vec<usize> = (0..nb).collect();
-    for b in 1..nb {
-        if empty_jump_target[b].is_none() {
-            continue;
-        }
-        let mut cur = b;
-        let mut steps = 0usize;
-        while let Some(nxt) = empty_jump_target[cur] {
-            cur = nxt;
-            steps += 1;
-            if steps >= nb || cur == b {
-                cur = b;
-                break;
+    if !skip_opts {
+        let mut empty_jump_target: Vec<Option<usize>> = vec![None; nb];
+        for (b, slot) in empty_jump_target.iter_mut().enumerate().skip(1) {
+            if l.landing_pads.iter().any(|&(m, _)| m as usize == b) {
+                continue;
+            }
+            if let Some(sw) = layout.shrink_wrap
+                && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
+            {
+                continue;
+            }
+            let blk = &l.vcode.blocks[b];
+            let edits_noop = |pt: InstPoint| {
+                alloc.edits_at(pt).iter().all(|pe| {
+                    matches!(pe.edit, Edit::Move { from, to, .. } if from == to)
+                })
+            };
+            if blk.end > blk.start {
+                let last_i = blk.end - 1;
+                let prefix_empty = (blk.start..last_i).all(|pi| {
+                    if !edits_noop(InstPoint::use_pt(Inst(pi)))
+                        || !edits_noop(InstPoint::def_pt(Inst(pi)))
+                    {
+                        return false;
+                    }
+                    if dead_remat.get(pi as usize).copied().unwrap_or(false) {
+                        return true;
+                    }
+                    match &l.vcode.insts[pi as usize].kind {
+                        MKind::Nop => true,
+                        MKind::Real(t) => {
+                            let allocs = alloc.inst_allocs(Inst(pi));
+                            let g = |r: Gpr| gpr(allocs[r.index() as usize]);
+                            let v = |r: VReg| vreg(allocs[r.hw() as usize]);
+                            is_noop_self_copy(&map_regs(t, &g, &v))
+                        }
+                        _ => false,
+                    }
+                });
+                if prefix_empty
+                    && let MKind::Jump { target } = l.vcode.insts[last_i as usize].kind
+                    && target as usize != b
+                    && edits_noop(InstPoint::use_pt(Inst(last_i)))
+                    && edits_noop(InstPoint::def_pt(Inst(last_i)))
+                {
+                    *slot = Some(target as usize);
+                }
             }
         }
-        if cur != b {
-            skip_block[b] = true;
-            resolved_target[b] = cur;
+        for b in 1..nb {
+            if empty_jump_target[b].is_none() {
+                continue;
+            }
+            let mut cur = b;
+            let mut steps = 0usize;
+            while let Some(nxt) = empty_jump_target[cur] {
+                cur = nxt;
+                steps += 1;
+                if steps >= nb || cur == b {
+                    cur = b;
+                    break;
+                }
+            }
+            if cur != b {
+                skip_block[b] = true;
+                resolved_target[b] = cur;
+            }
         }
     }
 
@@ -254,7 +254,7 @@ pub fn emit_function_with_opt_and_nounwind(
     // jump to `pad`). Redirecting identical split blocks to a single canonical block removes
     // duplicate trampoline stubs from `__TEXT,__text` AND gives consecutive invokes the same
     // landing-pad offset so `unwind.rs` coalesces their LSDA call-site entries.
-    if !l.landing_pads.is_empty() && patchable_min_prefix == 0 {
+    if !skip_opts && !l.landing_pads.is_empty() && patchable_min_prefix == 0 {
         #[derive(PartialEq, Eq, Hash)]
         enum LpStep {
             Edit(Edit),
@@ -290,7 +290,7 @@ pub fn emit_function_with_opt_and_nounwind(
             target: usize,
             steps: Vec<LpStep>,
         }
-        let mut seen_lp: std::collections::HashMap<LpSig, usize> = std::collections::HashMap::new();
+        let mut seen_lp: FxHashMap<LpSig, usize> = FxHashMap::default();
         for &(m_blk, pad_ir) in &l.landing_pads {
             let b = m_blk as usize;
             if b == 0 || skip_block[b] {
@@ -1192,7 +1192,7 @@ impl Emitter<'_> {
 
     #[inline]
     fn is_nounwind_sym(&self, sym: SymRef) -> bool {
-        self.nounwind_syms.is_some_and(|set| set.contains(&sym))
+        self.nounwind_syms.is_some_and(|set| set.contains(sym))
     }
 
     #[inline]

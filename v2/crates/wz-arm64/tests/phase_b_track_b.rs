@@ -321,7 +321,7 @@ fn neon_v128_types_and_core_ops() {
     assert!(parsed.symbols().any(|s| s.name() == Ok("_neon_all_lanes")));
 
     // Verify V256 / V512 lower cleanly across multiple 128-bit NEON chunks,
-    // while V128_F16 still fails closed cleanly with `CodegenError::unsupported`.
+    // and V128_F16 compiles cleanly via 128-bit Q-register ABI.
     for wide_ty in [TypeId::V256_I32, TypeId::V256_I8, TypeId::V512_I8] {
         let mut wide_m = Module::new(target);
         let sig = Signature::new(vec![wide_ty], vec![wide_ty], cc);
@@ -349,10 +349,10 @@ fn neon_v128_types_and_core_ops() {
         assert!(!compiled.functions[0].bytes.is_empty());
     }
     {
-        let mut bad_m = Module::new(target);
+        let mut fp16_m = Module::new(target);
         let sig = Signature::new(vec![TypeId::V128_F16], vec![TypeId::V128_F16], cc);
-        let fid = bad_m.define_function("bad_fp16", sig, Some(darwin_meta(Arm64Features::apple_silicon())));
-        let mut b = FunctionBuilder::new(bad_m.defined_func_mut(fid).unwrap());
+        let fid = fp16_m.define_function("pass_fp16", sig, Some(darwin_meta(Arm64Features::apple_silicon())));
+        let mut b = FunctionBuilder::new(fp16_m.defined_func_mut(fid).unwrap());
         let bb = b.create_block();
         b.switch_to_block(bb);
         let p = b.param(0);
@@ -370,11 +370,8 @@ fn neon_v128_types_and_core_ops() {
             patchable_min_prefix: 0,
             outline_size_opt: false,
         };
-        let err = compile_module(&bad_m, &ctx).expect_err("V128_F16 must fail closed");
-        assert!(
-            err.message.contains("unsupported"),
-            "expected unsupported error, got: {err}"
-        );
+        let compiled = compile_module(&fp16_m, &ctx).expect("V128_F16 must compile via Q-register ABI");
+        assert!(!compiled.functions[0].bytes.is_empty());
     }
 }
 

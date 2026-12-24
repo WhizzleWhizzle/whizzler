@@ -46,6 +46,7 @@ use std::sync::OnceLock;
 pub use env::{ClassRegs, MachineEnv};
 pub use error::{RegallocError, RegallocVerifyError, VerifyErrorKind};
 pub use func::MachineFunc;
+pub use o0_alloc::O0Scratch;
 pub use output::{AllocOutput, AllocStats, Edit, EditPhase, PlacedEdit, SpillSlotDesc, SpillSlotTable};
 pub use types::{
     Block, Constraint, Inst, InstPoint, InstRange, Loc, Operand, PReg, PRegSet, PRegSetIter, RegClass, RematKind,
@@ -135,13 +136,33 @@ pub fn allocate_into_prepared<F: MachineFunc>(
     opts: &RegallocOptions,
     out: &mut AllocOutput,
 ) -> Result<(), RegallocError> {
+    let mut scratch = O0Scratch::default();
+    allocate_into_prepared_with_scratch(func, prepared, opts, &mut scratch, out)
+}
+
+/// Allocates registers for `func` into `out` using a pre-validated [`PreparedEnv`] and
+/// reusable [`O0Scratch`] buffers to avoid per-function heap allocations at `-O0`.
+pub fn allocate_into_prepared_with_scratch<F: MachineFunc>(
+    func: &F,
+    prepared: &PreparedEnv,
+    opts: &RegallocOptions,
+    scratch: &mut O0Scratch,
+    out: &mut AllocOutput,
+) -> Result<(), RegallocError> {
     let verify_now = opts.verify || verify_enabled();
     let handled = (opts.fast_path && fast_path::try_allocate(func, &prepared.env, out))
         || (opts.fast_o0 && {
             if opts.validate_input || verify_now {
                 func::validate(func, &prepared.env)?;
             }
-            o0_alloc::try_allocate(func, &prepared.env, verify_now, out)
+            o0_alloc::try_allocate_with_scratch(
+                func,
+                &prepared.env,
+                Some(&prepared.info),
+                verify_now,
+                scratch,
+                out,
+            )
         });
     if !handled {
         allocate_full_with_info(
