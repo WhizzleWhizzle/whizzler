@@ -179,9 +179,15 @@ pub(super) fn rule_engine(
         Trust::Untrusted(why) if stance.allow_untrusted => Some(why),
         Trust::Untrusted(why) => return refuse(lines::reason_untrusted(plugin, &why), Some(lines::HINT_UNTRUSTED.to_string())),
     };
-    let marker = facts.marker(plugin);
     let linked_driver = facts.linked_driver(plugin);
     let sysroot_drivers = facts.sysroot_drivers(&pick.sysroot);
+    // Only read the `.rustc-version` marker when driver-tag matching cannot decide
+    // (missing driver/sysroot tags or mismatch needing the marker's toolchain name).
+    let need_marker = match linked_driver.as_deref() {
+        Some(driver) if !sysroot_drivers.is_empty() => !sysroot_drivers.iter().any(|tag| tag == driver),
+        _ => true,
+    };
+    let marker = need_marker.then(|| facts.marker(plugin)).flatten();
     if let Err(plugin_tc) = driver_fit(linked_driver.as_deref(), &sysroot_drivers, marker.as_ref(), pick) {
         let plugin_tc = if plugin_tc.starts_with("rustc_driver-") { facts.name_of_driver(&plugin_tc).unwrap_or(plugin_tc) } else { plugin_tc };
         return refuse(lines::reason_mismatch(&plugin_tc, &pick.display_name()), Some(lines::hint_mismatch(&plugin_tc)));

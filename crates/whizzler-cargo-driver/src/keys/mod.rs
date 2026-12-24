@@ -161,15 +161,15 @@ pub fn setup_print(facts: &SetupFacts<'_>) -> String {
 
 /// The tracked environment of the configuration ID, sorted by name: registered
 /// `AffectsCodegen` `WHIZZLER_*` variables and every `*_DEPLOYMENT_TARGET`.
-fn setup_shaping_env(env: &ConductorEnv) -> Vec<(String, Vec<u8>)> {
-    let mut out: Vec<(String, Vec<u8>)> = env
-        .pairs()
-        .into_iter()
+fn setup_shaping_env(env: &ConductorEnv) -> Vec<(&str, &[u8])> {
+    let mut out: Vec<(&str, &[u8])> = env
+        .as_pairs()
+        .iter()
         .filter_map(|(name, value)| {
-            let name = name.to_str()?.to_string();
-            let keyed = (name.starts_with("WHIZZLER_") && affects_codegen(&name))
+            let name = name.to_str()?;
+            let keyed = (name.starts_with("WHIZZLER_") && affects_codegen(name))
                 || (name.ends_with(names::DEPLOYMENT_TARGET_SUFFIX) && !name.starts_with("__"));
-            keyed.then(|| (name, value.as_encoded_bytes().to_vec()))
+            keyed.then_some((name, value.as_encoded_bytes()))
         })
         .collect();
     out.sort();
