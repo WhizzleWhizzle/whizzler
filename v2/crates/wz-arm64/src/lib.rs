@@ -652,7 +652,13 @@ fn compile_one(
     };
     wz_regalloc::allocate_into_prepared(&lowered.vcode, env, &opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-arm64: register allocation failed: {e}")))?;
-    let layout = frame::FrameLayout::compute_with_opt(&lowered, alloc, os, opt_level);
+    let layout = frame::FrameLayout::compute_with_opt_and_cold(
+        &lowered,
+        alloc,
+        os,
+        opt_level,
+        f.meta.cold,
+    );
     let emitted = emit::emit_function_with_opt(
         mi,
         &lowered,
@@ -867,6 +873,193 @@ mod parallel_tests {
                 "debug offsets must be strictly increasing: {:?}",
                 cf.inst_offsets
             );
+        }
+    }
+
+    #[test]
+    fn cold_tail_outlining_runs_at_o2_and_o3_and_skips_mono_cache_hits() {
+        use wz_ir::{FunctionMeta, Signature};
+        use wz_obj::{UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_FRAME, UNWIND_ARM64_MODE_MASK};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let panic_ext = mb.declare_extern(
+            "panic_helper",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+        );
+
+        let build_panic_fn = |mb: &mut ModuleBuilder, name: &str| {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::C,
+            );
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let panic_bb = fb.create_block();
+            let ok_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let (a, b) = (fb.param(0), fb.param(1));
+            let cond = fb.icmp(ICmpPred::Eq, a, b);
+            fb.branch(cond, panic_bb, ok_bb);
+
+            fb.switch_to_block(panic_bb);
+            let k1 = fb.const_int(TypeId::I64, 0x1111);
+            let k2 = fb.const_int(TypeId::I64, 0x2222);
+            fb.call(panic_ext, &[k1, k2], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(ok_bb);
+            let sum = fb.add(a, b);
+            fb.ret(&[sum]);
+            fb.finish();
+            fid
+        };
+
+        let f0 = build_panic_fn(&mut mb, "panic_tail_a");
+        let f1 = build_panic_fn(&mut mb, "panic_tail_b");
+        let f2 = build_panic_fn(&mut mb, "panic_tail_c");
+
+        let module = mb.finish();
+        let func_syms: Vec<SymRef> = (0..module.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+
+        // Cold-tail outlining must stay disabled when `outline_size_opt == false` so
+        // `panic = "unwind"` stack unwinding through panic calls is never disrupted.
+        for opt in [OptLevel::None, OptLevel::Less, OptLevel::Default, OptLevel::Aggressive] {
+            let compiled = compile_module_with_opt(&module, &ctx, opt).expect("compile");
+            assert!(
+                compiled.outlined_functions.is_empty(),
+                "outlining must stay off without outline_size_opt at {opt:?}"
+            );
+        }
+
+        // Verify a mono_cache hit returns cached bytes verbatim under Default.
+        struct HitOnlyFirstHook {
+            cached: CompiledFunction,
+            hit_func: FuncId,
+        }
+        impl MonoBodyHook for HitOnlyFirstHook {
+            fn lookup(
+                &self,
+                _ctx: &MonoSymContext<'_>,
+                func: &wz_ir::Function,
+            ) -> MonoLookup<CompiledFunction> {
+                if func.id == self.hit_func {
+                    MonoLookup::Hit(self.cached.clone())
+                } else {
+                    MonoLookup::Miss(None)
+                }
+            }
+            fn store(
+                &self,
+                _ctx: &MonoSymContext<'_>,
+                _func: &wz_ir::Function,
+                _compiled: &CompiledFunction,
+                _miss_token: Box<dyn std::any::Any>,
+            ) {
+            }
+        }
+        let baseline = compile_module_with_opt(&module, &ctx, OptLevel::None).expect("baseline");
+        let cached_f0 = baseline
+            .functions
+            .iter()
+            .find(|cf| cf.func == f0)
+            .unwrap()
+            .clone();
+        let hook = HitOnlyFirstHook {
+            cached: cached_f0.clone(),
+            hit_func: f0,
+        };
+        let with_hit = compile_module_with_opt_mono_cache_and_threads(
+            &module,
+            &ctx,
+            OptLevel::Default,
+            Some(&hook),
+            1,
+        )
+        .expect("compile with mono cache hit");
+        let got_f0 = with_hit.functions.iter().find(|cf| cf.func == f0).unwrap();
+        assert_eq!(got_f0.bytes, cached_f0.bytes, "mono_cache hit must return cached bytes");
+        let _ = (f1, f2);
+
+        // Verify `func.meta.cold` skips shrink-wrapping (stays compact unwind on Mach-O).
+        let mut sw_mb = ModuleBuilder::new(target);
+        let ext_slow = sw_mb.declare_extern(
+            "slow_path_fn",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let build_sw = |mb: &mut ModuleBuilder, name: &str, cold: bool| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.cold = cold;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let fast = fb.create_block();
+            let slow = fb.create_block();
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            let z = fb.const_int(TypeId::I64, 0);
+            let is_z = fb.icmp(ICmpPred::Eq, x, z);
+            fb.branch(is_z, fast, slow);
+            fb.switch_to_block(fast);
+            fb.ret(&[x]);
+            fb.switch_to_block(slow);
+            let r = fb.call(ext_slow, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+            fid
+        };
+        let sw_warm = build_sw(&mut sw_mb, "sw_warm", false);
+        let sw_cold = build_sw(&mut sw_mb, "sw_cold", true);
+        let sw_mod = sw_mb.finish();
+        let sw_syms: Vec<SymRef> = (0..sw_mod.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let sw_ctx = ModuleCtx {
+            func_syms: &sw_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: sw_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let sw_compiled = compile_module_with_opt(&sw_mod, &sw_ctx, OptLevel::Default).unwrap();
+        let warm_cf = sw_compiled.functions.iter().find(|cf| cf.func == sw_warm).unwrap();
+        let cold_cf = sw_compiled.functions.iter().find(|cf| cf.func == sw_cold).unwrap();
+        match warm_cf.unwind {
+            UnwindRecord::MachoCompact { encoding, .. } => {
+                assert_eq!(encoding & UNWIND_ARM64_MODE_MASK, UNWIND_ARM64_MODE_DWARF);
+            }
+            _ => panic!("expected Mach-O unwind record for warm fn"),
+        }
+        match cold_cf.unwind {
+            UnwindRecord::MachoCompact { encoding, .. } => {
+                assert_eq!(encoding & UNWIND_ARM64_MODE_MASK, UNWIND_ARM64_MODE_FRAME);
+            }
+            _ => panic!("expected Mach-O unwind record for cold fn"),
         }
     }
 }

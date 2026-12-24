@@ -96,6 +96,16 @@ impl FrameLayout {
         os: Os,
         opt_level: wz_target::OptLevel,
     ) -> Self {
+        Self::compute_with_opt_and_cold(l, alloc, os, opt_level, false)
+    }
+
+    pub fn compute_with_opt_and_cold(
+        l: &Lowered,
+        alloc: &AllocOutput,
+        os: Os,
+        opt_level: wz_target::OptLevel,
+        is_cold: bool,
+    ) -> Self {
         let cs = alloc.clobbered_callee_saved;
         let gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
             .iter()
@@ -177,6 +187,7 @@ impl FrameLayout {
         };
 
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
+            && !is_cold
             && !layout.frameless
             && os != Os::Windows
             && !l.force_fp

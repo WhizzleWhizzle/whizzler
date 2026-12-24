@@ -92,9 +92,11 @@ use crate::cx::{WzCodegenCx, WzModule};
 use crate::debuginfo::{COVERAGE_UNSUPPORTED_MSG, DebugUnitInfo};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
-    LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_identical_functions,
-    gc_dead_module_items, import_immutable_rodata_into_partitions, import_thin_functions,
-    internalize_partition_module, internalize_thin_module_with_keep, is_object_member_name,
+    LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
+    dedup_identical_functions, dedup_identical_partition_functions, gc_dead_module_items,
+    import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
+    internalize_thin_module_with_keep, is_object_member_name,
+    mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
     merge_lto_modules, module_inst_weight, parse_ar_members,
     partition_modules_balanced_disambiguated, recompute_partitions_extern_nounwind,
     select_reachable_modules, select_reachable_modules_with_dedup,
@@ -1516,14 +1518,17 @@ fn build_object_module_with_meta(
         };
         let section_override =
             wz_meta.and_then(|m| m.data_link_sections.get(&DataId(idx as u32)).cloned());
-        let is_safe_anon_rodata = section == SectionKind::Rodata
-            && linkage == ObjLinkage::Local
-            && section_override.is_none()
-            && !used_set.contains(d.name.as_str())
-            && (d.name.starts_with("__wz_str_")
-                || d.name.starts_with("__wz_rodata_")
-                || d.name.starts_with("__wz_lut_")
-                || d.name.starts_with("__wz_typeid_"));
+        let is_safe_anon_rodata =
+            matches!(section, SectionKind::Rodata | SectionKind::DataRelRo)
+                && linkage == ObjLinkage::Local
+                && section_override.is_none()
+                && !used_set.contains(d.name.as_str())
+                && (d.name.starts_with("__wz_str_")
+                    || d.name.starts_with("__wz_rodata_")
+                    || d.name.starts_with("__wz_lut_")
+                    || d.name.starts_with("__wz_typeid_")
+                    || d.name.starts_with("__wz_vtable_")
+                    || d.name.starts_with("__wz_thin_ro_"));
         if used_set.contains(d.name.as_str()) {
             obj.retained_symbols.push(id);
         }
@@ -2123,7 +2128,7 @@ impl Arm64Emitter {
             demote_available_externally(module)
         };
         let module: &IrModule = &module;
-        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled() {
+        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled_for(opts.opt_level) {
             active_content_cache()
         } else {
             None
@@ -2478,6 +2483,21 @@ fn is_mono_cache_enabled() -> bool {
         Some(v) => wz_runtime::keyword_flag_default_on(v),
         None => true,
     }
+}
+
+/// At `-O0`, disable `mono_cache` by default (avoiding canonicalize/BLAKE3/cache-lock
+/// overhead on cold debug builds) unless `WHIZZLER_ENABLE_MONO_CACHE=1` is explicitly set.
+fn is_mono_cache_enabled_for(opt_level: OptLevel) -> bool {
+    if !is_mono_cache_enabled() {
+        return false;
+    }
+    if opt_level == OptLevel::None {
+        return std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
+            .ok()
+            .as_deref()
+            .is_some_and(wz_runtime::keyword_flag_is_on);
+    }
+    true
 }
 
 macro_rules! map_reloc_kinds {
@@ -3653,7 +3673,7 @@ impl X86_64Emitter {
         let module: &IrModule = &module;
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
-        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled() {
+        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled_for(opts.opt_level) {
             active_content_cache()
         } else {
             None
@@ -3972,17 +3992,42 @@ pub fn registered_pipeline() -> (Arc<dyn ModuleOptimizer>, Arc<dyn CodegenEmitte
     (Arc::clone(&guard.optimizer), Arc::clone(&guard.emitter))
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LatestPointerStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[cfg(unix)]
+fn read_latest_stamp(dir: &std::path::Path) -> Option<LatestPointerStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(dir.join("latest")).ok()?;
+    Some(LatestPointerStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 #[derive(Default)]
 struct GlobalCacheState {
     cache: Option<Arc<ContentCache>>,
     dir: Option<PathBuf>,
     ram_bytes: usize,
+    #[cfg(unix)]
+    latest_stamp: Option<Option<LatestPointerStamp>>,
 }
 
 fn global_content_cache() -> &'static RwLock<GlobalCacheState> {
     static CACHE: OnceLock<RwLock<GlobalCacheState>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let dir = parse_cache_dir_from_env();
+        #[cfg(unix)]
+        let latest_stamp = dir.as_deref().map(read_latest_stamp);
         let initial = dir.as_deref().and_then(|d| {
             open_mono_cache_at(d, DEFAULT_RAM_LRU_BYTES).map(Arc::new)
         });
@@ -3990,6 +4035,8 @@ fn global_content_cache() -> &'static RwLock<GlobalCacheState> {
             cache: initial,
             dir,
             ram_bytes: DEFAULT_RAM_LRU_BYTES,
+            #[cfg(unix)]
+            latest_stamp,
         })
     })
 }
@@ -4027,6 +4074,8 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
     let Some(dir) = cache_dir else {
         return;
     };
+    #[cfg(unix)]
+    let mut pending_stamp: Option<Option<LatestPointerStamp>> = None;
     let reload_existing = {
         let guard = global_content_cache()
             .read()
@@ -4034,6 +4083,17 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
         if guard.dir.as_deref() == Some(dir)
             && let Some(ref c) = guard.cache
         {
+            if c.store_dir().is_none() {
+                return;
+            }
+            #[cfg(unix)]
+            {
+                let stamp = read_latest_stamp(dir);
+                if guard.latest_stamp == Some(stamp) {
+                    return;
+                }
+                pending_stamp = Some(stamp);
+            }
             Some(Arc::clone(c))
         } else {
             None
@@ -4041,6 +4101,13 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
     };
     if let Some(c) = reload_existing {
         c.reload();
+        #[cfg(unix)]
+        if let Some(stamp) = pending_stamp
+            && let Ok(mut guard) = global_content_cache().write()
+            && guard.dir.as_deref() == Some(dir)
+        {
+            guard.latest_stamp = Some(stamp);
+        }
         return;
     }
     let ram_bytes = {
@@ -4053,12 +4120,18 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
             DEFAULT_RAM_LRU_BYTES
         }
     };
+    #[cfg(unix)]
+    let stamp = read_latest_stamp(dir);
     let opened = open_mono_cache_at(dir, ram_bytes).map(Arc::new);
     if let Ok(mut guard) = global_content_cache().write() {
         if guard.dir.as_deref() != Some(dir) || guard.cache.is_none() {
             guard.dir = Some(dir.to_path_buf());
             guard.ram_bytes = ram_bytes;
             guard.cache = opened;
+            #[cfg(unix)]
+            {
+                guard.latest_stamp = Some(stamp);
+            }
         }
     }
 }
@@ -4214,6 +4287,10 @@ pub fn enable_ram_body_cache(max_bytes: usize) {
         if let Some(ref c) = guard.cache {
             c.set_ram_max_bytes(budget);
         } else if let Some(dir) = parse_cache_dir_from_env() {
+            #[cfg(unix)]
+            {
+                guard.latest_stamp = Some(read_latest_stamp(&dir));
+            }
             guard.cache = open_mono_cache_at(&dir, budget).map(Arc::new);
             guard.dir = Some(dir);
         } else {
@@ -4240,10 +4317,14 @@ pub fn reset_daemon_state() {
         c.clear_ram();
     }
     let disk_cache = {
-        let guard = global_content_cache()
-            .read()
+        let mut guard = global_content_cache()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.dir.is_some() {
+            #[cfg(unix)]
+            {
+                guard.latest_stamp = None;
+            }
             guard.cache.as_ref().map(Arc::clone)
         } else {
             if let Some(ref c) = guard.cache {
@@ -5159,7 +5240,8 @@ pub struct WzBackendEnv {
     pub x86_64_emitter: bool,
     /// `WHIZZLER_LTO` mode override (`None` when unset).
     pub lto_mode: Option<WzLtoMode>,
-    /// `WHIZZLER_LAZY_LIBS` (default enabled; `0` opts out to eager `.rlib`s).
+    /// `WHIZZLER_LAZY_LIBS` (default enabled; `0` opts out to eager `.rlib`s;
+    /// `deps` keeps transitive dependencies lazy while primary packages stay eager).
     pub lazy_libs: bool,
     /// `WHIZZLER_DEV_LAZY` (default disabled; `1` enables lazy `.rlib`s at `-O0`).
     pub dev_lazy: bool,
@@ -5225,9 +5307,10 @@ impl WzBackendEnv {
             Some(v) => match v.trim().to_ascii_lowercase().as_str() {
                 "" | "1" | "true" => true,
                 "0" | "false" => false,
+                "deps" => lookup("CARGO_PRIMARY_PACKAGE").is_none(),
                 other => {
                     return Err(format!(
-                        "invalid WHIZZLER_LAZY_LIBS value `{other}` (expected `0`, `1`, `true`, or `false`)"
+                        "invalid WHIZZLER_LAZY_LIBS value `{other}` (expected `0`, `1`, `true`, `false`, or `deps`)"
                     ));
                 }
             },
@@ -5779,7 +5862,7 @@ impl CodegenBackend for WzCodegenBackend {
         let env = WzBackendEnv::from_process_env()
             .unwrap_or_else(|e| sess.dcx().fatal(format!("wz-mir: {e}")));
         let target = target_spec_from_rustc(&sess.target);
-        if is_mono_cache_enabled() {
+        if is_mono_cache_enabled_for(opt_level_from_rustc(sess.opts.optimize)) {
             sync_content_cache_dir(env.cache_dir.as_deref());
         }
         if env.ir_only_emitter {
@@ -6351,7 +6434,7 @@ fn emit_module_artifacts(
         // `.obj` files never evict or slow publication of compact `WFC6_NS_MONO_BODY` entries.
         let obj_cache = active_object_cache();
         let need_mono = artifact_kind != ObjectArtifactKind::LazyStubWithWzir
-            && is_mono_cache_enabled()
+            && is_mono_cache_enabled_for(opts.opt_level)
             && active_content_cache().is_some();
         let build_id = if obj_cache.is_some() || need_mono {
             compiler_build_id(tm.settings.rustc_version)
@@ -7423,6 +7506,9 @@ fn materialize_cross_crate_lto(
         already_done.sort_by_key(|(i, _)| *i);
         reachable = already_done.into_iter().map(|(_, im)| im).collect();
         let t_dedup = std::time::Instant::now();
+        let ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
+        let _unnamed_marked =
+            mark_non_addr_taken_functions_unnamed_addr(&mut reachable, &ext_roots_fx);
         dedup_removed = dedup_identical_functions(&mut reachable);
         dedup_ms = t_dedup.elapsed().as_millis();
         total_live_funcs = reachable.iter().map(|m| m.ir.functions.len()).sum();
@@ -7568,7 +7654,7 @@ fn write_native_object_cached(
 ) -> Result<(), String> {
     let emitter = tm.emitter.as_ref();
     let obj_cache = active_object_cache();
-    let need_mono = is_mono_cache_enabled() && active_content_cache().is_some();
+    let need_mono = is_mono_cache_enabled_for(opts.opt_level) && active_content_cache().is_some();
     let build_id = if obj_cache.is_some() || need_mono {
         compiler_build_id(tm.settings.rustc_version)
     } else {
@@ -8265,8 +8351,10 @@ fn emit_partitions_parallel(
     work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let post_early_nounwind: Option<Arc<FxHashSet<String>>>;
-    let ready_for_emit: Vec<(usize, usize, IrModule, WzModuleMeta)> =
-        if tm.opt_level != OptLevel::None {
+    let (ready_for_emit, post_early_roots_owned): (
+        Vec<(usize, usize, IrModule, WzModuleMeta)>,
+        Option<std::collections::HashSet<String>>,
+    ) = if tm.opt_level != OptLevel::None {
             let pre_early_nounwind = thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
             let pending_early = Mutex::new(
                 work_items
@@ -8336,7 +8424,41 @@ fn emit_partitions_parallel(
             for (_, res) in early_pairs {
                 post_early.push(res?);
             }
-            post_early_nounwind = if thin_ctx.is_some() && n >= 2 {
+            let mut post_early_roots_owned: Option<std::collections::HashSet<String>> =
+                exact_roots_post_dce.cloned();
+            let post_early_ext_roots: Option<FxHashSet<String>> =
+                if let Some((_, roots, _)) = thin_ctx {
+                    Some(roots.iter().cloned().collect())
+                } else {
+                    exact_roots_post_dce.map(|roots| roots.iter().cloned().collect())
+                };
+            if let Some(ref ext_roots_fx) = post_early_ext_roots {
+                mark_partition_non_addr_taken_unnamed_addr(&mut post_early, ext_roots_fx);
+            }
+            post_early_nounwind = if post_early_ext_roots.is_some() && n >= 2 {
+                let dedup_f = dedup_identical_partition_functions(&mut post_early);
+                let dedup_d = dedup_cross_partition_rodata(&mut post_early);
+                if (dedup_f > 0 || dedup_d > 0)
+                    && let Some(ref mut roots_set) = post_early_roots_owned
+                {
+                    for (ir, meta) in &post_early {
+                        for f in &ir.functions {
+                            if f.meta.linkage == IrLinkage::External
+                                && f.name.contains("__wzdedup")
+                            {
+                                roots_set.insert(f.name.clone());
+                            }
+                        }
+                        for (di, d) in ir.data_objects.iter().enumerate() {
+                            if d.linkage == IrLinkage::External
+                                && !meta.extern_data.contains(&wz_ir::DataId::from_usize(di))
+                                && d.name.starts_with("__wz_shrod_")
+                            {
+                                roots_set.insert(d.name.clone());
+                            }
+                        }
+                    }
+                }
                 recompute_partitions_extern_nounwind(&post_early, &[], 8)
             } else {
                 pre_early_nounwind
@@ -8350,11 +8472,12 @@ fn emit_partitions_parallel(
                 })
                 .collect();
             items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            items
+            (items, post_early_roots_owned)
         } else {
             post_early_nounwind = None;
-            work_items
+            (work_items, exact_roots_post_dce.cloned())
         };
+    let effective_post_dce_roots = post_early_roots_owned.as_ref();
 
     let pending = Mutex::new(
         ready_for_emit
@@ -8399,7 +8522,7 @@ fn emit_partitions_parallel(
                             gc_dead_module_items(
                                 &mut wz_mod.ir,
                                 &mut post_meta,
-                                exact_roots_post_dce,
+                                effective_post_dce_roots,
                             );
                             post_meta.apply_to(&mut wz_mod);
                         }
@@ -9321,6 +9444,37 @@ mod tests {
         assert!(parse(&[("WHIZZLER_LTO", "bogus")]).is_err());
         assert!(parse(&[("WHIZZLER_LAZY_LIBS", "maybe")]).is_err());
         assert!(parse(&[("WHIZZLER_DEV_LAZY", "maybe")]).is_err());
+    }
+
+    #[test]
+    fn lazy_libs_deps_mode_keeps_primary_package_eager_and_deps_lazy() {
+        let parse = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            WzBackendEnv::parse(move |k| {
+                owned.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
+            })
+        };
+        assert!(parse(&[]).unwrap().lazy_libs);
+        assert!(parse(&[("WHIZZLER_LAZY_LIBS", "1")]).unwrap().lazy_libs);
+        assert!(parse(&[("WHIZZLER_LAZY_LIBS", "true")]).unwrap().lazy_libs);
+        assert!(!parse(&[("WHIZZLER_LAZY_LIBS", "0")]).unwrap().lazy_libs);
+        assert!(!parse(&[("WHIZZLER_LAZY_LIBS", "false")]).unwrap().lazy_libs);
+        for val in ["deps", "DEPS", "Deps"] {
+            assert!(
+                parse(&[("WHIZZLER_LAZY_LIBS", val)]).unwrap().lazy_libs,
+                "transitive dep with WHIZZLER_LAZY_LIBS={val} must stay lazy"
+            );
+            assert!(
+                !parse(&[("WHIZZLER_LAZY_LIBS", val), ("CARGO_PRIMARY_PACKAGE", "1")])
+                    .unwrap()
+                    .lazy_libs,
+                "primary package with WHIZZLER_LAZY_LIBS={val} must stay eager"
+            );
+        }
+        assert!(parse(&[("WHIZZLER_LAZY_LIBS", "invalid")]).is_err());
     }
 
     #[test]

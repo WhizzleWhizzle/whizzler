@@ -433,6 +433,8 @@ fn is_unnamed_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_rodata_")
         || name.starts_with("__wz_lut_")
         || name.starts_with("__wz_typeid_")
+        || name.starts_with("__wz_vtable_")
+        || name.starts_with("__wz_thin_ro_")
         || name.starts_with("anon.")
         || name.starts_with(".L")
 }
@@ -1069,6 +1071,20 @@ fn is_externally_visible_linkage(linkage: Linkage) -> bool {
     )
 }
 
+fn live_inst_count_at_least(func: &Function, min_insts: usize) -> bool {
+    let cfg = CfgInfo::compute(func);
+    let mut inst_count = 0usize;
+    for &bb in cfg.rpo() {
+        for _ in func.block_insts(bb) {
+            inst_count += 1;
+            if inst_count >= min_insts {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn can_emit_tail_call_thunk(dup: &Function, canon: &Function) -> bool {
     if dup.sig.variadic || canon.sig.variadic {
         return false;
@@ -1089,17 +1105,7 @@ fn can_emit_tail_call_thunk(dup: &Function, canon: &Function) -> bool {
     }
     // Skip functions already at <= 1 instruction (e.g. a single `Return` or existing `TailCall` thunk)
     // so thunk replacement always strictly reduces body size and stays idempotent.
-    let cfg = CfgInfo::compute(dup);
-    let mut inst_count = 0usize;
-    for &bb in cfg.rpo() {
-        for _ in dup.block_insts(bb) {
-            inst_count += 1;
-            if inst_count >= 2 {
-                return true;
-            }
-        }
-    }
-    false
+    live_inst_count_at_least(dup, 2)
 }
 
 fn build_tail_call_thunk(dup: &Function, canon_id: FuncId) -> Function {
@@ -1270,7 +1276,8 @@ fn collect_actually_addr_taken_funcs(module: &Module) -> FxHashSet<FuncId> {
 }
 
 fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>) -> FoldOutcome {
-    let fold_addr_sig_thunks = optimize_for_size(level);
+    let is_size_opt = optimize_for_size(level);
+    let is_speed_opt = matches!(level, OptLevel::Default | OptLevel::Aggressive);
     let addr_taken = collect_actually_addr_taken_funcs(module);
     let data_names: FxHashSet<String> = module
         .data_objects
@@ -1342,7 +1349,12 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
                 if !dup_fn.meta.cold {
                     warm_canons.insert(target_canon);
                 }
-            } else if fold_addr_sig_thunks && can_emit_tail_call_thunk(dup_fn, canon_fn) {
+            } else if can_emit_tail_call_thunk(dup_fn, canon_fn)
+                && (is_size_opt
+                    || (is_speed_opt
+                        && !dup_fn.meta.always_inline
+                        && live_inst_count_at_least(dup_fn, 24)))
+            {
                 thunk_map.insert(dup_id, canon_id);
                 touched_canons.insert(canon_id);
                 if !dup_fn.meta.cold {
@@ -2310,5 +2322,79 @@ mod tests {
             2,
             "functions returning distinct Internal user statics S1/S2 must NOT fold"
         );
+    }
+
+    #[test]
+    fn large_addr_sig_duplicates_fold_to_tailcall_thunk_at_o2_and_o3() {
+        let build_large = |mb: &mut ModuleBuilder, name: &str, always_inline: bool| {
+            let mut meta = FunctionMeta::new(test_target().features);
+            meta.address_significant = true;
+            meta.linkage = Linkage::External;
+            meta.always_inline = always_inline;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 3);
+            let mut acc = x;
+            for _ in 0..26 {
+                acc = fb.add(acc, c1);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+            fid
+        };
+
+        for level in [OptLevel::Default, OptLevel::Aggressive] {
+            let mut mb = ModuleBuilder::new(test_target());
+            let f1 = build_large(&mut mb, "large_a", false);
+            let f2 = build_large(&mut mb, "large_b", false);
+            let check = mb.declare_function(
+                "check",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(check);
+                let x = fb.param(0);
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let pa = fb.addr_of_func(f1);
+                let pb = fb.addr_of_func(f2);
+                let neq = fb.icmp(ICmpPred::Ne, pa, pb);
+                let neq64 = fb.cast(Opcode::ZExt, neq, TypeId::I64);
+                let r2 = fb.call(f2, &[x], TypeId::I64, None, None).unwrap();
+                let out = fb.add(r2, neq64);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+
+            let mut cfg = OptPipelineConfig::for_level(level, test_target());
+            cfg.verify_each = true;
+            let mut pipe = OptPipeline::empty(cfg);
+            pipe.add_module_pass(BisimulationIcfPass);
+            pipe.run_module(&mut module, None).unwrap();
+            verify_module(&module).unwrap();
+
+            let fn_b = module.defined_func(f2).unwrap();
+            let insts: Vec<_> = fn_b.block_insts(BlockId::new(0)).collect();
+            assert_eq!(insts.len(), 1, "large addr_sig dup must become TailCall thunk at {level:?}");
+            assert_eq!(fn_b.insts[insts[0].index()].op, Opcode::TailCall);
+
+            let mut interp = Interpreter::new(&module, InterpConfig::default());
+            let out = interp.run(check, &[InterpValue::int(10, 64)]).unwrap();
+            assert_eq!(
+                out.status,
+                InterpStatus::Returned(vec![InterpValue::int(10 + 26 * 3 + 1, 64)])
+            );
+        }
     }
 }

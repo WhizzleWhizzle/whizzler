@@ -110,78 +110,37 @@ pub(crate) fn prepare_module<'a>(
 
     // 3. Optional read-only data / literal pool folding (runs BEFORE ICF so functions
     //    referencing deduplicated constants become identical and eligible for ICF!).
+    //    Pass 1 folds plain immutable rodata/literal sections and remaps references;
+    //    Pass 2 folds non-cyclic `DataRelRo` objects (e.g. `panic::Location`, vtables,
+    //    and `&'static str` slice structs) in a bounded fixpoint so entries referencing
+    //    folded `Rodata` strings (or earlier folded `DataRelRo`s) collapse cleanly.
     if options.fold_rodata {
-        let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-        let mut groups: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-
-        for (idx, obj) in data.iter().enumerate() {
-            if obj.section.is_foldable_rodata()
-                && obj.section_override.is_none()
-                && obj.comdat.is_none()
-                && obj.zero_fill_len == 0
-                && obj.symbol.linkage != Linkage::Common
-                && obj.symbol.linkage != Linkage::Weak
-            {
-                let fp = fingerprint_data(obj);
-                groups.entry(fp).or_default().push(idx);
-            }
-        }
-
-        let mut removed = vec![false; data.len()];
-        let mut data_alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-        for indices in groups.values() {
-            if indices.len() <= 1 {
-                continue;
-            }
-            let canonical_idx = indices
-                .iter()
-                .copied()
-                .find(|&i| data[i].address_significant)
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .copied()
-                        .find(|&i| data[i].symbol.linkage == Linkage::Global)
-                })
-                .unwrap_or(indices[0]);
-            let canonical_id = data[canonical_idx].symbol.id;
-
-            for &idx in indices {
-                if idx == canonical_idx || data[idx].address_significant {
-                    continue;
-                }
-                // On Mach-O, ld64 forbids multiple non-local symbols at the same offset
-                // in fixed-width literal sections (__literal4/__literal8/__literal16).
-                if format == ObjectFormat::MachO
-                    && data[idx].section.literal_width().is_some()
-                    && data[idx].symbol.linkage != Linkage::Local
-                {
-                    continue;
-                }
-
-                removed[idx] = true;
-                data_alias_target_remap.insert(data[idx].symbol.id, canonical_id);
-                if data[idx].symbol.linkage == Linkage::Local {
-                    remap.insert(data[idx].symbol.id, canonical_id);
-                } else {
-                    data_aliases.push(SymbolAlias {
-                        symbol: data[idx].symbol.clone(),
-                        target: canonical_id,
-                    });
-                }
-            }
-        }
-
-        if removed.iter().any(|&r| r) {
-            let mut keep_iter = removed.into_iter();
-            data.retain(|_| !keep_iter.next().unwrap_or(false));
-            if !data_alias_target_remap.is_empty() {
-                for alias in &mut data_aliases {
-                    alias.target = resolve_remap(&data_alias_target_remap, alias.target);
-                }
-            }
-            if !remap.is_empty() {
-                apply_symbol_remap(&remap, &mut functions, &mut data, &mut personality);
+        let retained_set: FxHashSet<ObjSymbolId> =
+            module.retained_symbols.iter().copied().collect();
+        let mut canon_target_map: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+        fold_data_pass(
+            format,
+            &retained_set,
+            false,
+            &mut canon_target_map,
+            &mut functions,
+            &mut data,
+            &mut data_aliases,
+            &mut personality,
+        );
+        for _ in 0..8 {
+            let changed = fold_data_pass(
+                format,
+                &retained_set,
+                true,
+                &mut canon_target_map,
+                &mut functions,
+                &mut data,
+                &mut data_aliases,
+                &mut personality,
+            );
+            if !changed {
+                break;
             }
         }
     }
@@ -440,8 +399,272 @@ fn custom_section_str(section: &SectionKind) -> &str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fold_data_pass(
+    format: ObjectFormat,
+    retained_set: &FxHashSet<ObjSymbolId>,
+    datarelro_pass: bool,
+    canon_target_map: &mut FxHashMap<ObjSymbolId, ObjSymbolId>,
+    functions: &mut [DefinedFunction],
+    data: &mut Vec<DataObject>,
+    data_aliases: &mut Vec<SymbolAlias>,
+    personality: &mut Option<ObjSymbolId>,
+) -> bool {
+    let cyclic = if datarelro_pass {
+        find_datarelro_cycle_members(data)
+    } else {
+        FxHashSet::default()
+    };
+
+    let mut groups: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (idx, obj) in data.iter().enumerate() {
+        let sec_match = if datarelro_pass {
+            obj.section == SectionKind::DataRelRo
+                && !obj.bytes.is_empty()
+                && !cyclic.contains(&obj.symbol.id)
+        } else {
+            obj.section.is_foldable_rodata() && obj.section != SectionKind::DataRelRo
+        };
+        if sec_match
+            && obj.section_override.is_none()
+            && obj.comdat.is_none()
+            && obj.zero_fill_len == 0
+            && obj.symbol.linkage != Linkage::Common
+            && obj.symbol.linkage != Linkage::Weak
+        {
+            let fp = fingerprint_data(obj, canon_target_map);
+            groups.entry(fp).or_default().push(idx);
+        }
+    }
+
+    let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+    let mut data_alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+    let mut removed = vec![false; data.len()];
+
+    for indices in groups.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        // Verify exact content + relocation equality within each hash bucket.
+        let mut eq_classes: Vec<Vec<usize>> = Vec::new();
+        for &idx in indices {
+            if let Some(cls) = eq_classes
+                .iter_mut()
+                .find(|c| data_fold_eq(&data[c[0]], &data[idx], canon_target_map))
+            {
+                cls.push(idx);
+            } else {
+                eq_classes.push(vec![idx]);
+            }
+        }
+        for eq_indices in eq_classes {
+            if eq_indices.len() <= 1 {
+                continue;
+            }
+            let canonical_idx = eq_indices
+                .iter()
+                .copied()
+                .find(|&i| data[i].address_significant)
+                .or_else(|| {
+                    eq_indices
+                        .iter()
+                        .copied()
+                        .find(|&i| retained_set.contains(&data[i].symbol.id))
+                })
+                .or_else(|| {
+                    eq_indices
+                        .iter()
+                        .copied()
+                        .find(|&i| data[i].symbol.linkage == Linkage::Global)
+                })
+                .unwrap_or(eq_indices[0]);
+            let canonical_id = data[canonical_idx].symbol.id;
+
+            for &idx in &eq_indices {
+                if idx == canonical_idx
+                    || data[idx].address_significant
+                    || retained_set.contains(&data[idx].symbol.id)
+                {
+                    continue;
+                }
+                // On Mach-O, ld64 forbids multiple non-local symbols at the same offset
+                // in fixed-width literal sections (__literal4/__literal8/__literal16).
+                if format == ObjectFormat::MachO
+                    && data[idx].section.literal_width().is_some()
+                    && data[idx].symbol.linkage != Linkage::Local
+                {
+                    continue;
+                }
+
+                removed[idx] = true;
+                data_alias_target_remap.insert(data[idx].symbol.id, canonical_id);
+                // On ELF PIC, `Global` symbols with `Default` visibility are dynamically
+                // interposable, so only record canonical equivalence for `Local` symbols or
+                // provably non-interposable targets.
+                if data[idx].symbol.linkage == Linkage::Local
+                    || format != ObjectFormat::Elf
+                    || (data[idx].symbol.visibility != crate::model::Visibility::Default
+                        && data[canonical_idx].symbol.visibility != crate::model::Visibility::Default)
+                {
+                    canon_target_map.insert(data[idx].symbol.id, canonical_id);
+                }
+                if data[idx].symbol.linkage == Linkage::Local {
+                    remap.insert(data[idx].symbol.id, canonical_id);
+                } else {
+                    data_aliases.push(SymbolAlias {
+                        symbol: data[idx].symbol.clone(),
+                        target: canonical_id,
+                    });
+                }
+            }
+        }
+    }
+
+    if !removed.iter().any(|&r| r) {
+        return false;
+    }
+    let mut keep_iter = removed.into_iter();
+    data.retain(|_| !keep_iter.next().unwrap_or(false));
+    if !data_alias_target_remap.is_empty() {
+        for alias in data_aliases {
+            alias.target = resolve_remap(&data_alias_target_remap, alias.target);
+        }
+    }
+    if !remap.is_empty() {
+        apply_symbol_remap(&remap, functions, data, personality);
+    }
+    true
+}
+
+/// Identifies `DataRelRo` symbols participating in a multi-node relocation cycle
+/// (Tarjan SCC with `scc.len() >= 2`). Self-relocations are already canonicalized
+/// via `u64::MAX` / `None` and remain safe to fold.
+fn find_datarelro_cycle_members(data: &[DataObject]) -> FxHashSet<ObjSymbolId> {
+    let mut sym_to_node: FxHashMap<ObjSymbolId, usize> = FxHashMap::default();
+    let mut node_syms: Vec<ObjSymbolId> = Vec::new();
+    let mut node_data_idx: Vec<usize> = Vec::new();
+    for (idx, obj) in data.iter().enumerate() {
+        if obj.section == SectionKind::DataRelRo {
+            let node = node_syms.len();
+            sym_to_node.insert(obj.symbol.id, node);
+            node_syms.push(obj.symbol.id);
+            node_data_idx.push(idx);
+        }
+    }
+    let n = node_syms.len();
+    if n < 2 {
+        return FxHashSet::default();
+    }
+
+    struct Tarjan<'a> {
+        data: &'a [DataObject],
+        sym_to_node: &'a FxHashMap<ObjSymbolId, usize>,
+        node_syms: &'a [ObjSymbolId],
+        node_data_idx: &'a [usize],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        cyclic: FxHashSet<ObjSymbolId>,
+    }
+
+    impl Tarjan<'_> {
+        fn strongconnect(&mut self, v: usize) {
+            let v_idx = self.index;
+            self.index += 1;
+            self.indices[v] = Some(v_idx);
+            self.lowlink[v] = v_idx;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+
+            let obj = &self.data[self.node_data_idx[v]];
+            for r in &obj.relocs {
+                if let Some(&w) = self.sym_to_node.get(&r.symbol) {
+                    if self.indices[w].is_none() {
+                        self.strongconnect(w);
+                        self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                    } else if self.on_stack[w] {
+                        self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap());
+                    }
+                }
+            }
+
+            if self.lowlink[v] == v_idx {
+                let mut scc = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    scc.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if scc.len() >= 2 {
+                    for u in scc {
+                        self.cyclic.insert(self.node_syms[u]);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut state = Tarjan {
+        data,
+        sym_to_node: &sym_to_node,
+        node_syms: &node_syms,
+        node_data_idx: &node_data_idx,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        cyclic: FxHashSet::default(),
+    };
+    for v in 0..n {
+        if state.indices[v].is_none() {
+            state.strongconnect(v);
+        }
+    }
+    state.cyclic
+}
+
+fn data_fold_eq(
+    a: &DataObject,
+    b: &DataObject,
+    canon_target_map: &FxHashMap<ObjSymbolId, ObjSymbolId>,
+) -> bool {
+    if a.section != b.section
+        || a.align != b.align
+        || a.bytes != b.bytes
+        || a.relocs.len() != b.relocs.len()
+    {
+        return false;
+    }
+    let norm_sym = |sym: ObjSymbolId, self_id: ObjSymbolId| -> Option<ObjSymbolId> {
+        let resolved = resolve_remap(canon_target_map, sym);
+        if resolved == self_id {
+            None
+        } else {
+            Some(resolved)
+        }
+    };
+    let mut ra: Vec<_> = a
+        .relocs
+        .iter()
+        .map(|r| (r.offset, r.kind, r.addend, norm_sym(r.symbol, a.symbol.id)))
+        .collect();
+    let mut rb: Vec<_> = b
+        .relocs
+        .iter()
+        .map(|r| (r.offset, r.kind, r.addend, norm_sym(r.symbol, b.symbol.id)))
+        .collect();
+    ra.sort_unstable();
+    rb.sort_unstable();
+    ra == rb
+}
+
 fn resolve_remap(remap: &FxHashMap<ObjSymbolId, ObjSymbolId>, mut id: ObjSymbolId) -> ObjSymbolId {
-    for _ in 0..8 {
+    for _ in 0..64 {
         match remap.get(&id) {
             Some(&next) if next != id => id = next,
             _ => break,
@@ -542,7 +765,10 @@ fn remap_seh(remap: &FxHashMap<ObjSymbolId, ObjSymbolId>, seh: &mut MsvcSehFuncI
     }
 }
 
-fn fingerprint_data(obj: &DataObject) -> [u8; 32] {
+fn fingerprint_data(
+    obj: &DataObject,
+    canon_target_map: &FxHashMap<ObjSymbolId, ObjSymbolId>,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"WZ_RODATA_V1");
     h.update(&[obj.section.canonical_rank()]);
@@ -550,16 +776,25 @@ fn fingerprint_data(obj: &DataObject) -> [u8; 32] {
     h.update(&(obj.bytes.len() as u64).to_le_bytes());
     h.update(&obj.bytes);
     h.update(&(obj.relocs.len() as u64).to_le_bytes());
-    for r in &obj.relocs {
-        h.update(&r.offset.to_le_bytes());
-        h.update(&(r.kind as u32).to_le_bytes());
-        let sym_key = if r.symbol == obj.symbol.id {
-            u64::MAX
-        } else {
-            u64::from(r.symbol.0)
-        };
+    let mut norm_relocs: Vec<(u32, u32, i64, u64)> = obj
+        .relocs
+        .iter()
+        .map(|r| {
+            let resolved = resolve_remap(canon_target_map, r.symbol);
+            let sym_key = if resolved == obj.symbol.id {
+                u64::MAX
+            } else {
+                u64::from(resolved.0)
+            };
+            (r.offset, r.kind as u32, r.addend, sym_key)
+        })
+        .collect();
+    norm_relocs.sort_unstable();
+    for (offset, kind, addend, sym_key) in norm_relocs {
+        h.update(&offset.to_le_bytes());
+        h.update(&kind.to_le_bytes());
         h.update(&sym_key.to_le_bytes());
-        h.update(&r.addend.to_le_bytes());
+        h.update(&addend.to_le_bytes());
     }
     *h.finalize().as_bytes()
 }
@@ -1012,5 +1247,176 @@ mod tests {
         assert_eq!(prepared.functions[1].symbol.name, "zeta_fn");
         assert_eq!(prepared.functions[1].line_entries[0].code_offset, 0);
         assert_eq!(prepared.functions[1].line_entries[1].code_offset, 4);
+    }
+
+    #[test]
+    fn fold_rodata_collapses_datarelro_referencing_folded_rodata_and_preserves_addr_sig_and_cycles() {
+        use crate::model::{RelocKind, Relocation, SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut module = ObjectModule::new(target);
+
+        let mk_data = |id: u32,
+                       name: &str,
+                       section: SectionKind,
+                       linkage: Linkage,
+                       bytes: Vec<u8>,
+                       relocs: Vec<Relocation>,
+                       address_significant: bool| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section,
+            bytes,
+            zero_fill_len: 0,
+            align: 8,
+            relocs,
+            address_significant,
+            comdat: None,
+            section_override: None,
+        };
+
+        // Two identical filename strings in Rodata (1 & 2 -> folded in pass 1).
+        module.data.push(mk_data(
+            1,
+            "__wz_str_a",
+            SectionKind::Rodata,
+            Linkage::Local,
+            b"src/main.rs".to_vec(),
+            Vec::new(),
+            false,
+        ));
+        module.data.push(mk_data(
+            2,
+            "__wz_str_b",
+            SectionKind::Rodata,
+            Linkage::Local,
+            b"src/main.rs".to_vec(),
+            Vec::new(),
+            false,
+        ));
+        // Two identical Global non-addr-sig `panic::Location`-like DataRelRo entries (3 & 4)
+        // referencing the two folded strings (1 & 2) -> must collapse into one in pass 2!
+        let loc_rel = |sym: u32| {
+            vec![Relocation {
+                offset: 0,
+                symbol: ObjSymbolId(sym),
+                kind: RelocKind::Abs64,
+                addend: 0,
+            }]
+        };
+        module.data.push(mk_data(
+            3,
+            "__wz_loc_a",
+            SectionKind::DataRelRo,
+            Linkage::Local,
+            vec![0; 16],
+            loc_rel(1),
+            false,
+        ));
+        module.data.push(mk_data(
+            4,
+            "__wz_loc_b",
+            SectionKind::DataRelRo,
+            Linkage::Local,
+            vec![0; 16],
+            loc_rel(2),
+            false,
+        ));
+        // Two identical Global `DataRelRo` entries where both are `address_significant` (5 & 6)
+        // -> must remain distinct!
+        module.data.push(mk_data(
+            5,
+            "ADDR_SIG_VT_A",
+            SectionKind::DataRelRo,
+            Linkage::Global,
+            vec![7; 16],
+            loc_rel(1),
+            true,
+        ));
+        module.data.push(mk_data(
+            6,
+            "ADDR_SIG_VT_B",
+            SectionKind::DataRelRo,
+            Linkage::Global,
+            vec![7; 16],
+            loc_rel(2),
+            true,
+        ));
+        // One retained non-addr-sig `DataRelRo` matching `__wz_loc_a` (7) -> must NOT be removed!
+        module.data.push(mk_data(
+            7,
+            "RETAINED_LOC",
+            SectionKind::DataRelRo,
+            Linkage::Local,
+            vec![0; 16],
+            loc_rel(1),
+            false,
+        ));
+        module.retained_symbols.push(ObjSymbolId(7));
+        // A 2-node `DataRelRo` cycle (8 <-> 9) and an identical 2-node cycle (10 <-> 11)
+        // -> must be skipped safely without folding.
+        module.data.push(mk_data(8, "cyc_a1", SectionKind::DataRelRo, Linkage::Local, vec![1; 8], loc_rel(9), false));
+        module.data.push(mk_data(9, "cyc_a2", SectionKind::DataRelRo, Linkage::Local, vec![1; 8], loc_rel(8), false));
+        module.data.push(mk_data(10, "cyc_b1", SectionKind::DataRelRo, Linkage::Local, vec![1; 8], loc_rel(11), false));
+        module.data.push(mk_data(11, "cyc_b2", SectionKind::DataRelRo, Linkage::Local, vec![1; 8], loc_rel(10), false));
+
+        // Add a function referencing folded `__wz_loc_b` (4) to verify reloc remapping.
+        module.functions.push(DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(20),
+                name: "user_fn".to_owned(),
+                linkage: Linkage::Global,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: vec![Relocation {
+                offset: 0,
+                symbol: ObjSymbolId(4),
+                kind: RelocKind::Arm64Page21,
+                addend: 0,
+            }],
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+
+        let opts = ObjectOptions {
+            fold_rodata: true,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let prepared = prepare_module(&target, &module, &opts);
+        let kept_ids: FxHashSet<u32> = prepared.data.iter().map(|d| d.symbol.id.0).collect();
+
+        // Only one filename string survives (1).
+        assert!(kept_ids.contains(&1));
+        assert!(!kept_ids.contains(&2));
+        // Non-addr-sig `loc_a` (3) and `loc_b` (4) fold onto retained `RETAINED_LOC` (7).
+        assert!(kept_ids.contains(&7));
+        assert!(!kept_ids.contains(&3));
+        assert!(!kept_ids.contains(&4));
+        assert_eq!(prepared.functions[0].relocs[0].symbol, ObjSymbolId(7));
+        // Both address_significant vtables remain distinct.
+        assert!(kept_ids.contains(&5));
+        assert!(kept_ids.contains(&6));
+        // All cyclic DataRelRo entries remain intact.
+        for cyc_id in [8, 9, 10, 11] {
+            assert!(kept_ids.contains(&cyc_id), "cyclic DataRelRo {cyc_id} must not be folded");
+        }
     }
 }

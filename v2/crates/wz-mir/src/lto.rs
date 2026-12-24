@@ -2395,6 +2395,8 @@ fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_rodata_")
         || name.starts_with("__wz_lut_")
         || name.starts_with("__wz_typeid_")
+        || name.starts_with("__wz_vtable_")
+        || name.starts_with("__wz_thin_ro_")
         || name.starts_with("anon.")
         || name.starts_with(".L")
 }
@@ -3107,6 +3109,343 @@ enum DedupGroupKey<'a> {
     },
 }
 
+/// Collects the global set of function symbol names whose address is taken or whose
+/// identity is pinned anywhere across `mods`, plus `external_roots` and `used_symbols`.
+fn collect_pinned_func_names<'a>(
+    mods: impl IntoIterator<Item = (&'a Module, &'a WzModuleMeta)>,
+    external_roots: &FxHashSet<String>,
+) -> FxHashSet<String> {
+    let mut pinned: FxHashSet<String> = FxHashSet::default();
+    for root in external_roots {
+        pinned.insert(root.clone());
+        for var in root_name_variants(root) {
+            pinned.insert(var.to_owned());
+        }
+    }
+
+    let pin_fid = |ir: &Module, fid: FuncId, pinned: &mut FxHashSet<String>| {
+        match ir.func_index.get(fid.index()).copied() {
+            Some(FuncEntry::Defined(fi)) => {
+                if let Some(f) = ir.functions.get(fi as usize) {
+                    pinned.insert(f.name.clone());
+                }
+            }
+            Some(FuncEntry::Extern(ei)) => {
+                if let Some(ext) = ir.extern_funcs.get(ei as usize) {
+                    pinned.insert(ext.name.clone());
+                }
+            }
+            None => {}
+        }
+    };
+
+    let mods: Vec<(&'a Module, &'a WzModuleMeta)> = mods.into_iter().collect();
+    let all_global_asm: Vec<&str> = mods
+        .iter()
+        .flat_map(|(ir, _)| ir.global_asm.iter().map(String::as_str))
+        .collect();
+
+    for &(ir, meta) in &mods {
+        for u in &meta.used_symbols {
+            pinned.insert(u.clone());
+            for var in root_name_variants(u) {
+                pinned.insert(var.to_owned());
+            }
+        }
+        for &fid in meta.fn_link_sections.keys() {
+            pin_fid(ir, fid, &mut pinned);
+        }
+        for d in &ir.data_objects {
+            for r in &d.relocs {
+                if let GlobalRef::Func(fid) = r.target {
+                    pin_fid(ir, fid, &mut pinned);
+                }
+            }
+        }
+        for a in &ir.aliases {
+            pinned.insert(a.name.clone());
+            pin_fid(ir, a.target, &mut pinned);
+        }
+        for f in &ir.functions {
+            if f.meta.pin_identity || !is_rust_mangled(&f.name) {
+                pinned.insert(f.name.clone());
+            }
+            if let Some(pers) = f.meta.personality {
+                pin_fid(ir, pers, &mut pinned);
+            }
+            if !all_global_asm.is_empty()
+                && all_global_asm.iter().any(|asm| asm.contains(f.name.as_str()))
+            {
+                pinned.insert(f.name.clone());
+            }
+            for bi in 0..f.blocks.len() {
+                for iid in f.block_insts(BlockId::from_usize(bi)) {
+                    let inst = f.insts[iid.index()];
+                    match inst.op {
+                        Opcode::AddrOfGlobal
+                            if inst.ops_len == 1
+                                && inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) =>
+                        {
+                            let raw = f.operand_pool[inst.ops_start as usize];
+                            pin_fid(ir, FuncId::new(raw), &mut pinned);
+                        }
+                        Opcode::LandingPad | Opcode::CatchSwitch => {
+                            if let Some(EhAux::LandingPad {
+                                personality,
+                                clauses,
+                                ..
+                            }) = f.aux_eh.get(inst.aux as usize)
+                            {
+                                pin_fid(ir, *personality, &mut pinned);
+                                for clause in clauses {
+                                    match *clause {
+                                        EhClause::Catch(GlobalRef::Func(fid)) => {
+                                            pin_fid(ir, fid, &mut pinned);
+                                        }
+                                        EhClause::Filter(ref gs) => {
+                                            for &g in gs {
+                                                if let GlobalRef::Func(fid) = g {
+                                                    pin_fid(ir, fid, &mut pinned);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::InlineAsm => {
+                            if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
+                                for op in &asm.operands {
+                                    if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {
+                                        pin_fid(ir, fid, &mut pinned);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    pinned
+}
+
+fn apply_non_addr_taken_unnamed_addr(ir: &mut Module, pinned: &FxHashSet<String>) -> usize {
+    let mut changed = 0usize;
+    for f in &mut ir.functions {
+        if f.meta.address_significant
+            && is_rust_mangled(&f.name)
+            && !f.meta.pin_identity
+            && !matches!(
+                f.meta.linkage,
+                Linkage::WeakAny
+                    | Linkage::LinkOnceAny
+                    | Linkage::Common
+                    | Linkage::AvailableExternally
+            )
+            && !pinned.contains(f.name.as_str())
+        {
+            f.meta.address_significant = false;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Clears `FunctionMeta::address_significant` on every Rust-mangled defined function whose
+/// address is never taken and whose identity is not pinned anywhere across `inputs` or
+/// `external_roots`. Direct calls (`Call`/`TailCall`/`Invoke`) do not pin identity.
+pub fn mark_non_addr_taken_functions_unnamed_addr(
+    inputs: &mut [LtoInputModule],
+    external_roots: &FxHashSet<String>,
+) -> usize {
+    let pinned =
+        collect_pinned_func_names(inputs.iter().map(|m| (&m.ir, &m.meta)), external_roots);
+    let mut changed = 0usize;
+    for m in inputs {
+        changed += apply_non_addr_taken_unnamed_addr(&mut m.ir, &pinned);
+    }
+    changed
+}
+
+/// Partition variant of [`mark_non_addr_taken_functions_unnamed_addr`].
+pub fn mark_partition_non_addr_taken_unnamed_addr(
+    partitions: &mut [(Module, WzModuleMeta)],
+    external_roots: &FxHashSet<String>,
+) -> usize {
+    let pinned =
+        collect_pinned_func_names(partitions.iter().map(|(ir, meta)| (ir, meta)), external_roots);
+    let mut changed = 0usize;
+    for (ir, _) in partitions {
+        changed += apply_non_addr_taken_unnamed_addr(ir, &pinned);
+    }
+    changed
+}
+
+/// Partition variant of [`dedup_identical_functions`], wrapping/unwrapping
+/// [`LtoInputModule`] via `std::mem` swaps with zero module clones.
+pub fn dedup_identical_partition_functions(partitions: &mut [(Module, WzModuleMeta)]) -> usize {
+    if partitions.len() < 2 {
+        return 0;
+    }
+    let placeholder_target = partitions[0].0.target;
+    let mut inputs: Vec<LtoInputModule> = partitions
+        .iter_mut()
+        .map(|(ir, meta)| LtoInputModule {
+            crate_name: String::new(),
+            is_local: false,
+            ir: std::mem::replace(ir, Module::new(placeholder_target)),
+            meta: std::mem::take(meta),
+        })
+        .collect();
+    let removed = dedup_identical_functions(&mut inputs);
+    for (dst, src) in partitions.iter_mut().zip(inputs) {
+        dst.0 = src.ir;
+        dst.1 = src.meta;
+    }
+    removed
+}
+
+/// Deduplicates identical local (`Internal`/`Private`) unnamed immutable reloc-free
+/// `.rodata` objects (`bytes.len() >= 16`) across ThinLTO partitions.
+///
+/// The first partition's copy is promoted to a unique hidden `External` symbol
+/// `__wz_shrod_{hash16}` with `align = max_align`, while at most one matching copy in
+/// each other partition is rewritten into an `AvailableExternally` declaration (bytes
+/// kept intact for `late` optimization, inserted into `extern_data`, and demoted to an
+/// empty `External` reference before object emission).
+pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -> usize {
+    if partitions.len() < 2 {
+        return 0;
+    }
+    let mut reserved_names: FxHashSet<String> = FxHashSet::default();
+    for (ir, _) in partitions.iter() {
+        for f in &ir.functions {
+            reserved_names.insert(f.name.clone());
+        }
+        for a in &ir.aliases {
+            reserved_names.insert(a.name.clone());
+        }
+        for e in &ir.extern_funcs {
+            reserved_names.insert(e.name.clone());
+        }
+        for d in &ir.data_objects {
+            reserved_names.insert(d.name.clone());
+        }
+    }
+
+    let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize)>> = FxHashMap::default();
+    let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
+    for (pi, (ir, meta)) in partitions.iter().enumerate() {
+        let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
+        for &(aid, tid, _, _) in &meta.data_aliases {
+            alias_ids.insert(aid);
+            alias_ids.insert(tid);
+        }
+        let used_set: FxHashSet<&str> = meta.used_symbols.iter().map(String::as_str).collect();
+        let has_global_asm = !ir.global_asm.is_empty();
+        for (di, d) in ir.data_objects.iter().enumerate() {
+            let did = DataId::from_usize(di);
+            if !is_local_linkage(d.linkage)
+                || d.writable
+                || d.section != DataSection::Rodata
+                || !d.relocs.is_empty()
+                || d.bytes.len() < 16
+                || meta.extern_data.contains(&did)
+                || alias_ids.contains(&did)
+                || used_set.contains(d.name.as_str())
+                || meta.data_link_sections.contains_key(&did)
+                || !is_unnamed_dedup_rodata_name(&d.name)
+                || (has_global_asm
+                    && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
+            {
+                continue;
+            }
+            let digest = *blake3::hash(&d.bytes).as_bytes();
+            let key = (d.bytes.len(), digest);
+            if let Some(members) = hash_groups.get_mut(&key) {
+                members.push((pi, di));
+            } else {
+                hash_groups.insert(key, vec![(pi, di)]);
+                group_order.push(key);
+            }
+        }
+    }
+
+    let mut promoted: Vec<(usize, usize, String, u32)> = Vec::new();
+    let mut replaced: Vec<(usize, usize, String, u32)> = Vec::new();
+    for key in group_order {
+        let members = &hash_groups[&key];
+        if members.len() < 2 {
+            continue;
+        }
+        // Group strictly by exact bytes so a hash collision could never merge distinct payloads.
+        let mut exact_clusters: Vec<Vec<(usize, usize)>> = Vec::new();
+        for &(pi, di) in members {
+            let bytes = partitions[pi].0.data_objects[di].bytes.as_slice();
+            if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
+                let (p0, d0) = c[0];
+                partitions[p0].0.data_objects[d0].bytes.as_slice() == bytes
+            }) {
+                cluster.push((pi, di));
+            } else {
+                exact_clusters.push(vec![(pi, di)]);
+            }
+        }
+
+        let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
+        let hex16 = &digest_hex[..16];
+        for cluster in exact_clusters {
+            let (p_can, d_can) = cluster[0];
+            if !cluster.iter().any(|&(pi, _)| pi != p_can) {
+                continue;
+            }
+            let max_align = cluster
+                .iter()
+                .map(|&(pi, di)| partitions[pi].0.data_objects[di].align)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut cand = format!("__wz_shrod_{hex16}");
+            let mut suffix = 1u32;
+            while !reserved_names.insert(cand.clone()) {
+                cand = format!("__wz_shrod_{hex16}_{suffix}");
+                suffix += 1;
+            }
+            promoted.push((p_can, d_can, cand.clone(), max_align));
+            let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
+            for &(pi, di) in &cluster[1..] {
+                if pi == p_can || !redirected_parts.insert(pi) {
+                    continue;
+                }
+                replaced.push((pi, di, cand.clone(), max_align));
+            }
+        }
+    }
+
+    for (p_can, d_can, canon_name, max_align) in promoted {
+        let obj = &mut partitions[p_can].0.data_objects[d_can];
+        obj.name = canon_name;
+        obj.linkage = Linkage::External;
+        obj.visibility = Visibility::Hidden;
+        obj.align = max_align;
+    }
+    let deduped = replaced.len();
+    for (pi, di, canon_name, max_align) in replaced {
+        let obj = &mut partitions[pi].0.data_objects[di];
+        obj.name = canon_name;
+        obj.linkage = Linkage::AvailableExternally;
+        obj.visibility = Visibility::Hidden;
+        obj.section = DataSection::Rodata;
+        obj.writable = false;
+        obj.align = max_align;
+        partitions[pi].1.extern_data.insert(DataId::from_usize(di));
+    }
+    deduped
+}
+
 /// Cross-module structural deduplication of identical post-optimization
 /// `Internal`/`Private` Rust-mangled functions (including `__wzm`-disambiguated
 /// copies and identical non-`address_significant` monomorphizations such as
@@ -3159,7 +3498,7 @@ fn dedup_rust_locals_inner(
         return 0;
     }
 
-    const MAX_DEDUP_ROUNDS: usize = 3;
+    const MAX_DEDUP_ROUNDS: usize = 6;
     const PARALLEL_GROUP_THRESHOLD: usize = 16;
 
     // Precompute per-module invariants (aliases, `used_symbols`, and local data names
@@ -3197,8 +3536,8 @@ fn dedup_rust_locals_inner(
 
     let mut total_removed = 0usize;
 
-    // Run up to 3 bottom-up fixpoint rounds so promoting leaf helpers in round 1
-    // unblocks callers referencing them in rounds 2 and 3.
+    // Run up to 6 bottom-up fixpoint rounds so promoting leaf helpers in earlier rounds
+    // unblocks callers referencing them in later rounds.
     for _round in 0..MAX_DEDUP_ROUNDS {
         let mut promoted: Vec<((usize, usize), String)> = Vec::new();
         let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
@@ -5456,7 +5795,11 @@ fn split_single_module(
                 let d = opt.as_ref().unwrap();
                 let did = DataId::from_usize(di);
                 let is_def = !old_ext_data.contains(&did) || data_alias_idx.contains_key(&did);
-                let stub_linkage = if is_def { Linkage::External } else { d.linkage };
+                let stub_linkage = if is_def || d.linkage == Linkage::AvailableExternally {
+                    Linkage::External
+                } else {
+                    d.linkage
+                };
                 (
                     d.name.clone(),
                     d.align,
@@ -7831,5 +8174,258 @@ mod tests {
         let (merged, _) = merge_lto_modules(reachable, Some(&roots)).unwrap();
         verify_module(&merged).expect("merged post-dedup module must verify");
         assert!(merged.extern_funcs.is_empty());
+    }
+
+    #[test]
+    fn mark_non_addr_taken_functions_unnamed_addr_preserves_all_addr_takes() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let mk_fn = |ir: &mut Module, name: &str| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            b.ret(&[p]);
+            b.finish();
+            fid
+        };
+
+        // Module 0: defines candidate functions covering every pinning category.
+        let mut m0 = Module::new(target);
+        let _direct = mk_fn(&mut m0, "_RNvCs1_test6direct");
+        let _ext_addr = mk_fn(&mut m0, "_RNvCs1_test8ext_addr");
+        let reloc_fn = mk_fn(&mut m0, "_RNvCs1_test8reloc_fn");
+        let alias_tgt = mk_fn(&mut m0, "_RNvCs1_test9alias_tgt");
+        let _root_fn = mk_fn(&mut m0, "_RNvCs1_test7root_fn");
+        let _c_abi = mk_fn(&mut m0, "c_abi_fn");
+        let _lp_fn = mk_fn(&mut m0, "_RNvCs1_test5lp_fn");
+
+        m0.add_alias(
+            "_RNvCs1_test10alias_name",
+            alias_tgt,
+            Linkage::External,
+            Visibility::Default,
+        );
+        let did = m0.add_data_object("tbl", 8, DataSection::Rodata, vec![0u8; 8]);
+        m0.data_objects[did.index()].relocs.push(DataReloc {
+            offset: 0,
+            target: GlobalRef::Func(reloc_fn),
+            addend: 0,
+            kind: wz_ir::DataRelocKind::AbsPtr,
+        });
+        // Direct call must NOT pin `_RNvCs1_test6direct`.
+        let direct_fid = m0
+            .functions
+            .iter()
+            .find(|f| f.name == "_RNvCs1_test6direct")
+            .unwrap()
+            .id;
+        let caller = m0.define_function("_RNvCs1_test6caller", sig.clone(), None);
+        {
+            let f = m0.defined_func_mut(caller).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            let r = b.call(direct_fid, &[p], TypeId::I64, None, None).unwrap();
+            b.ret(&[r]);
+            b.finish();
+        }
+
+        // Module 1: takes the address of `_RNvCs1_test8ext_addr` via an `ExternFunc`
+        // and references `_RNvCs1_test5lp_fn` in a `LandingPad` catch clause.
+        let mut m1 = Module::new(target);
+        let ext_addr_ref = m1.declare_extern_func("_RNvCs1_test8ext_addr", sig.clone());
+        let lp_ref = m1.declare_extern_func("_RNvCs1_test5lp_fn", sig.clone());
+        let pers = m1.declare_extern_func("rust_eh_personality", sig.clone());
+        let taker = m1.define_function("entry_taker", sig.clone(), None);
+        {
+            let f = m1.defined_func_mut(taker).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let _fp = b.addr_of_func(ext_addr_ref);
+            let p = b.param(0);
+            let lp_bb = b.create_block();
+            b.ret(&[p]);
+            b.finish();
+            f.aux_eh.push(EhAux::LandingPad {
+                personality: pers,
+                is_cleanup: false,
+                clauses: vec![EhClause::Catch(GlobalRef::Func(lp_ref))],
+            });
+            let (os, ol) = f.push_operands(&[]);
+            f.append_inst(
+                lp_bb,
+                wz_ir::Inst {
+                    op: Opcode::LandingPad,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: os,
+                    ops_len: ol,
+                    aux: 0,
+                },
+            );
+        }
+
+        let mut inputs = vec![
+            LtoInputModule {
+                crate_name: "c0".to_owned(),
+                is_local: false,
+                ir: m0,
+                meta: WzModuleMeta {
+                    module_name: "c0.0".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            },
+            LtoInputModule {
+                crate_name: "c1".to_owned(),
+                is_local: false,
+                ir: m1,
+                meta: WzModuleMeta {
+                    module_name: "c1.0".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            },
+        ];
+        let mut ext_roots = FxHashSet::default();
+        ext_roots.insert("_RNvCs1_test7root_fn".to_owned());
+
+        let marked = mark_non_addr_taken_functions_unnamed_addr(&mut inputs, &ext_roots);
+        assert_eq!(marked, 2, "only direct + caller should lose addr-sig");
+
+        let addr_sig_of = |name: &str| {
+            inputs[0]
+                .ir
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .meta
+                .address_significant
+        };
+        assert!(!addr_sig_of("_RNvCs1_test6direct"));
+        assert!(!addr_sig_of("_RNvCs1_test6caller"));
+        assert!(addr_sig_of("_RNvCs1_test8ext_addr"));
+        assert!(addr_sig_of("_RNvCs1_test8reloc_fn"));
+        assert!(addr_sig_of("_RNvCs1_test9alias_tgt"));
+        assert!(addr_sig_of("_RNvCs1_test7root_fn"));
+        assert!(addr_sig_of("c_abi_fn"));
+        assert!(addr_sig_of("_RNvCs1_test5lp_fn"));
+    }
+
+    #[test]
+    fn dedup_cross_partition_rodata_dedups_anonymous_and_preserves_user_and_used() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let ro_payload: Vec<u8> = (0u8..32).collect();
+        let vtable_payload: Vec<u8> = (100u8..124).collect();
+        let user_payload: Vec<u8> = (40u8..72).collect();
+        let used_payload: Vec<u8> = (80u8..112).collect();
+        let tiny_payload: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+
+        let mut p0 = Module::new(target);
+        let p0_ro = p0.add_data_object("__wz_rodata_a", 8, DataSection::Rodata, ro_payload.clone());
+        let p0_vt =
+            p0.add_data_object("__wz_vtable_a", 8, DataSection::Rodata, vtable_payload.clone());
+        let p0_user = p0.add_data_object("MY_STATIC", 8, DataSection::Rodata, user_payload.clone());
+        let p0_used =
+            p0.add_data_object("__wz_lut_used", 8, DataSection::Rodata, used_payload.clone());
+        let p0_tiny =
+            p0.add_data_object("__wz_str_tiny", 1, DataSection::Rodata, tiny_payload.clone());
+        for did in [p0_ro, p0_vt, p0_user, p0_used, p0_tiny] {
+            p0.data_objects[did.index()].linkage = Linkage::Internal;
+        }
+        let mut m0 = WzModuleMeta::default();
+        m0.used_symbols.push("__wz_lut_used".to_owned());
+
+        let mut p1 = Module::new(target);
+        let p1_ro =
+            p1.add_data_object("__wz_rodata_b", 16, DataSection::Rodata, ro_payload.clone());
+        let p1_vt =
+            p1.add_data_object("__wz_vtable_b", 8, DataSection::Rodata, vtable_payload.clone());
+        let p1_user = p1.add_data_object("MY_STATIC", 8, DataSection::Rodata, user_payload);
+        let p1_used = p1.add_data_object("__wz_lut_used", 8, DataSection::Rodata, used_payload);
+        let p1_tiny = p1.add_data_object("__wz_str_tiny", 1, DataSection::Rodata, tiny_payload);
+        for did in [p1_ro, p1_vt, p1_user, p1_used, p1_tiny] {
+            p1.data_objects[did.index()].linkage = Linkage::Internal;
+        }
+        let m1 = WzModuleMeta::default();
+
+        let mut partitions = vec![(p0, m0), (p1, m1)];
+        let deduped = dedup_cross_partition_rodata(&mut partitions);
+        assert_eq!(deduped, 2, "expected __wz_rodata and __wz_vtable to dedup");
+
+        // Canonical copies in partition 0 are hidden External with max alignment.
+        let can_ro = &partitions[0].0.data_objects[p0_ro.index()];
+        assert!(can_ro.name.starts_with("__wz_shrod_"));
+        assert_eq!(can_ro.linkage, Linkage::External);
+        assert_eq!(can_ro.visibility, Visibility::Hidden);
+        assert_eq!(can_ro.align, 16);
+        assert!(!partitions[0].1.extern_data.contains(&p0_ro));
+
+        let can_vt = &partitions[0].0.data_objects[p0_vt.index()];
+        assert!(can_vt.name.starts_with("__wz_shrod_"));
+        assert_eq!(can_vt.linkage, Linkage::External);
+        assert_eq!(can_vt.visibility, Visibility::Hidden);
+
+        // Duplicate copies in partition 1 remain AvailableExternally with bytes intact until demote.
+        let dup_ro = &partitions[1].0.data_objects[p1_ro.index()];
+        assert_eq!(dup_ro.name, can_ro.name);
+        assert_eq!(dup_ro.linkage, Linkage::AvailableExternally);
+        assert_eq!(dup_ro.visibility, Visibility::Hidden);
+        assert_eq!(dup_ro.align, 16);
+        assert_eq!(dup_ro.bytes, ro_payload);
+        assert!(partitions[1].1.extern_data.contains(&p1_ro));
+
+        let dup_vt = &partitions[1].0.data_objects[p1_vt.index()];
+        assert_eq!(dup_vt.name, can_vt.name);
+        assert_eq!(dup_vt.linkage, Linkage::AvailableExternally);
+        assert_eq!(dup_vt.bytes, vtable_payload);
+        assert!(partitions[1].1.extern_data.contains(&p1_vt));
+
+        // User static, used LUT, and tiny <16B object are preserved untouched.
+        assert_eq!(
+            partitions[0].0.data_objects[p0_user.index()].linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_user.index()].name,
+            "MY_STATIC"
+        );
+        assert_eq!(
+            partitions[0].0.data_objects[p0_used.index()].linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_used.index()].linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_tiny.index()].linkage,
+            Linkage::Internal
+        );
+
+        // Simulate pre-emission `demote_available_externally_in_place` and verify cleanly.
+        for d in &mut partitions[1].0.data_objects {
+            if d.linkage == Linkage::AvailableExternally {
+                d.bytes.clear();
+                d.relocs.clear();
+                d.linkage = Linkage::External;
+            }
+        }
+        assert!(partitions[1].0.data_objects[p1_ro.index()].bytes.is_empty());
+        assert_eq!(
+            partitions[1].0.data_objects[p1_ro.index()].linkage,
+            Linkage::External
+        );
+        assert!(partitions[1].1.extern_data.contains(&p1_ro));
+        verify_module(&partitions[0].0).expect("partition 0 must verify");
+        verify_module(&partitions[1].0).expect("partition 1 must verify");
     }
 }

@@ -145,8 +145,11 @@ impl<'tcx> WzCodegenCx<'tcx> {
             }
             return existing;
         }
-        let prefix = kind.unwrap_or("rodata");
-        let name = st.next_anon_name(prefix);
+        let name = match kind {
+            Some("str" | "vtable" | "typeid" | "rodata") => st.next_anon_name(kind.unwrap()),
+            Some(other) => st.next_anon_name(&format!("rodata_{other}")),
+            None => st.next_anon_name("rodata"),
+        };
         let did = st.module.add_data_object(
             name.clone(),
             align.max(1),

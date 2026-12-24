@@ -562,7 +562,12 @@ impl SectionKind {
     pub const fn is_foldable_rodata(&self) -> bool {
         matches!(
             self,
-            Self::Rodata | Self::RodataCString | Self::Literal4 | Self::Literal8 | Self::Literal16
+            Self::Rodata
+                | Self::RodataCString
+                | Self::Literal4
+                | Self::Literal8
+                | Self::Literal16
+                | Self::DataRelRo
         )
     }
 

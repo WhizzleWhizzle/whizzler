@@ -1167,14 +1167,69 @@ impl<'tcx> WzCodegenCx<'tcx> {
         } else {
             DataSection::Rodata
         };
+        let attrs = if is_nested {
+            None
+        } else {
+            Some(self.tcx.codegen_fn_attrs(def_id))
+        };
         let ext_linkage = if is_nested {
             Linkage::Internal
         } else {
-            let attrs = self.tcx.codegen_fn_attrs(def_id);
             attrs
-                .linkage
+                .and_then(|a| a.linkage)
                 .map(linkage_from_rustc)
                 .unwrap_or(Linkage::External)
+        };
+
+        let existing_opt = self.state.borrow().data_by_name.get(&symbol_name).copied();
+        if let Some(existing) = existing_opt {
+            self.state
+                .borrow_mut()
+                .static_by_def_id
+                .insert(def_id, existing);
+            return existing;
+        }
+
+        // For cross-crate/cross-CGU immutable `.rodata` statics (e.g. lookup tables such as
+        // `serde_json::ser::ESCAPE`), materialize small fully-initialized reloc-free payloads
+        // as `AvailableExternally` so optimization passes can inspect their bytes while keeping
+        // the symbol in `extern_data` (demoted back to empty `External` before emission).
+        let avail_rodata = if self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+            && !is_nested
+            && !self.tcx.is_foreign_item(def_id)
+            && section == DataSection::Rodata
+            && !is_writable
+            && !is_tls
+            && ext_linkage == Linkage::External
+            && attrs.is_some_and(|a| a.link_section.is_none())
+            && let Ok(alloc) = self.tcx.eval_static_initializer(def_id)
+            && alloc.inner().mutability == rustc_ast::Mutability::Not
+        {
+            let (auth_align, auth_writable) = self.static_align_and_writable(def_id, Some(alloc));
+            let inner = alloc.inner();
+            if !auth_writable
+                && inner.len() > 0
+                && inner.len() <= 512
+                && inner.provenance().ptrs().is_empty()
+                && inner
+                    .init_mask()
+                    .is_range_initialized(rustc_middle::mir::interpret::AllocRange {
+                        start: rustc_abi::Size::ZERO,
+                        size: inner.size(),
+                    })
+                    .is_ok()
+            {
+                Some((
+                    inner
+                        .inspect_with_uninit_and_ptr_outside_interpreter(0..inner.len())
+                        .to_vec(),
+                    auth_align.max(1),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let mut st = self.state.borrow_mut();
@@ -1182,12 +1237,16 @@ impl<'tcx> WzCodegenCx<'tcx> {
             st.static_by_def_id.insert(def_id, existing);
             return existing;
         }
+        let (init_bytes, eff_align, eff_linkage) = match avail_rodata {
+            Some((bytes, auth_align)) => (bytes, auth_align, Linkage::AvailableExternally),
+            None => (Vec::new(), align, ext_linkage),
+        };
         let did = st
             .module
-            .add_data_object(symbol_name.clone(), align, section, Vec::new());
+            .add_data_object(symbol_name.clone(), eff_align, section, init_bytes);
         {
             let obj = &mut st.module.data_objects[did.index()];
-            obj.linkage = ext_linkage;
+            obj.linkage = eff_linkage;
             obj.writable = !matches!(section, DataSection::Rodata);
         }
         st.extern_data.insert(did);
@@ -1304,10 +1363,20 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             let mut st = self.state.borrow_mut();
             if let Some(&existing) = st.data_by_name.get(symbol_name) {
                 st.static_by_def_id.insert(def_id, existing);
+                let was_avail_extern = st.module.data_objects[existing.index()].linkage
+                    == Linkage::AvailableExternally;
                 if is_extern_only {
                     st.extern_data.insert(existing);
+                } else if was_avail_extern {
+                    // Clear any speculative `AvailableExternally` rodata preview before
+                    // `codegen_static` materializes the authoritative local definition.
+                    st.extern_data.remove(&existing);
                 }
                 let obj = &mut st.module.data_objects[existing.index()];
+                if was_avail_extern && ir_linkage != Linkage::AvailableExternally {
+                    obj.bytes.clear();
+                    obj.relocs.clear();
+                }
                 obj.linkage = ir_linkage;
                 obj.visibility = visibility_from_rustc(visibility);
                 obj.align = align;
@@ -1429,6 +1498,17 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
             if a.flags.contains(CodegenFnAttrFlags::NAKED) {
                 meta.calling_conv = CallingConv::Naked;
             }
+        }
+        // Rust `drop_in_place` glue pointers have explicitly non-unique identity.
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
+        ) && attrs_ref.is_none_or(|a| {
+            !a.flags.contains(CodegenFnAttrFlags::USED_COMPILER)
+                && !a.flags.contains(CodegenFnAttrFlags::USED_LINKER)
+                && a.link_section.is_none()
+        }) {
+            meta.address_significant = false;
         }
 
         let mut st = self.state.borrow_mut();
