@@ -1,8 +1,8 @@
 //! Shared, sound IR mutation and value-inspection helpers for `wz-opt` passes.
 
 use wz_ir::{
-    AsmOperandKind, BlockId, ConstData, EhAux, Function, Inst, InstFlags, InstId, Opcode, TypeId,
-    ValueFlags, ValueId,
+    AsmOperandKind, BlockId, ConstData, DataId, DataSection, EhAux, Function, Inst, InstFlags,
+    InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
 /// Invokes `f` for every [`ValueId`] operand read by `inst` (excluding `BlockId`,
@@ -914,6 +914,111 @@ pub fn replace_terminator_target(
         }
         _ => {}
     }
+}
+
+/// Resolves `ptr` through up to 8 constant `PtrOffset`/`Bitcast` steps back to a static
+/// data global `(DataId, byte_offset)`.
+pub(crate) fn resolve_rodata_ptr(func: &Function, mut ptr: ValueId) -> Option<(DataId, usize)> {
+    let mut offset: i128 = 0;
+    for _ in 0..8 {
+        let meta = func.value_meta(ptr)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let def = func.insts.get(meta.def as usize)?;
+        match def.op {
+            Opcode::AddrOfGlobal => {
+                if def.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                    return None;
+                }
+                let raw = *func.inst_raw_operands(def).first()?;
+                let off_usize = usize::try_from(offset).ok()?;
+                return Some((DataId::new(raw), off_usize));
+            }
+            Opcode::PtrOffset => {
+                let pops = func.inst_raw_operands(def);
+                if pops.len() < 2 {
+                    return None;
+                }
+                let (c, w) = const_int_of(func, ValueId::new(pops[1]))?;
+                offset = offset.checked_add(sign_extend_bits(c, w))?;
+                ptr = ValueId::new(pops[0]);
+            }
+            Opcode::Bitcast => {
+                let bops = func.inst_raw_operands(def);
+                ptr = ValueId::new(*bops.first()?);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolves `ptr` to an in-bounds byte slice inside a reloc-free immutable `DataSection::Rodata`
+/// object (`AArch64` / `X86_64` little-endian targets).
+pub(crate) fn resolve_immutable_rodata_slice<'m>(
+    func: &Function,
+    module: &'m Module,
+    ptr: ValueId,
+    extra_off: usize,
+    byte_len: usize,
+) -> Option<&'m [u8]> {
+    if !matches!(
+        module.target.arch,
+        wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+    ) {
+        return None;
+    }
+    let (did, off) = resolve_rodata_ptr(func, ptr)?;
+    let obj = module.data_objects.get(did.index())?;
+    if obj.section != DataSection::Rodata
+        || obj.writable
+        || !obj.relocs.is_empty()
+        || obj.bytes.is_empty()
+        || !matches!(
+            obj.linkage,
+            Linkage::Internal
+                | Linkage::Private
+                | Linkage::External
+                | Linkage::LinkOnceOdr
+                | Linkage::WeakOdr
+                | Linkage::AvailableExternally
+        )
+    {
+        return None;
+    }
+    let start = off.checked_add(extra_off)?;
+    let end = start.checked_add(byte_len)?;
+    obj.bytes.get(start..end)
+}
+
+/// Reads `byte_len` (`<= 16`) little-endian bytes from an immutable `Rodata` pointer at `extra_off`.
+pub(crate) fn read_immutable_rodata_le_at(
+    func: &Function,
+    module: &Module,
+    ptr: ValueId,
+    extra_off: usize,
+    byte_len: usize,
+) -> Option<u128> {
+    if byte_len > 16 {
+        return None;
+    }
+    let slice = resolve_immutable_rodata_slice(func, module, ptr, extra_off, byte_len)?;
+    let mut val: u128 = 0;
+    for (i, &b) in slice.iter().enumerate() {
+        val |= u128::from(b) << (i * 8);
+    }
+    Some(val)
+}
+
+/// Reads `byte_len` (`<= 16`) little-endian bytes from an immutable `Rodata` pointer.
+pub(crate) fn read_immutable_rodata_le(
+    func: &Function,
+    module: &Module,
+    ptr: ValueId,
+    byte_len: usize,
+) -> Option<u128> {
+    read_immutable_rodata_le_at(func, module, ptr, 0, byte_len)
 }
 
 #[cfg(test)]

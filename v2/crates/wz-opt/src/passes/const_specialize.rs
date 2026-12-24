@@ -20,8 +20,10 @@ use crate::Tier;
 use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with};
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
-/// Maximum live instruction count of a callee eligible for cloning.
+/// Maximum live instruction count of a callee eligible for cloning at `Tier::Hot`.
 const MAX_CALLEE_INSTS: usize = 450;
+/// Tight live instruction cap for `Tier::Default` specialization sites to prevent code bloat.
+const MAX_CALLEE_INSTS_DEFAULT_TIER: usize = 80;
 /// Maximum specialized clones created per original callee.
 const MAX_CLONES_PER_CALLEE: usize = 2;
 /// Maximum total specialized clones created across one module run.
@@ -82,7 +84,7 @@ impl ModulePass for ConstSpecializePass {
                     continue;
                 }
                 let bb = BlockId::from_usize(bi);
-                let mut checked_cold_tier = false;
+                let mut block_tier: Option<Tier> = None;
                 for iid in caller.block_insts(bb) {
                     let inst = caller.insts[iid.index()];
                     if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
@@ -100,9 +102,9 @@ impl ModulePass for ConstSpecializePass {
                     let Some(callee) = module.defined_func(callee_id) else {
                         continue;
                     };
-                    if !is_callee_eligible(callee) {
+                    let Some(callee_live_insts) = callee_eligible_live_insts(callee) else {
                         continue;
-                    }
+                    };
                     let args = call_arg_slice(caller, &inst);
                     if args.len() != callee.params.len() {
                         continue;
@@ -127,16 +129,17 @@ impl ModulePass for ConstSpecializePass {
                         }
                     }
                     if types_match && !spec_args.is_empty() {
-                        if cfg.cold_tier_enabled && !checked_cold_tier {
-                            checked_cold_tier = true;
-                            if analyses
+                        let tier = *block_tier.get_or_insert_with(|| {
+                            analyses
                                 .func_cache(caller_id)
                                 .cold_tiers(caller, Some(module))
                                 .tier(bb)
-                                == Tier::Cold
-                            {
-                                break;
-                            }
+                        });
+                        if cfg.cold_tier_enabled && tier == Tier::Cold {
+                            break;
+                        }
+                        if tier != Tier::Hot && callee_live_insts > MAX_CALLEE_INSTS_DEFAULT_TIER {
+                            continue;
                         }
                         candidates.push((caller_id, iid, callee_id, spec_args));
                     }
@@ -229,19 +232,19 @@ fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
     }
 }
 
-fn is_callee_eligible(callee: &Function) -> bool {
+fn callee_eligible_live_insts(callee: &Function) -> Option<usize> {
     if callee.blocks.is_empty()
         || callee.sig.variadic
         || callee.meta.no_inline
         || callee.meta.calling_conv == CallingConv::Naked
         || !matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
     {
-        return false;
+        return None;
     }
     let live_insts: usize = (0..callee.blocks.len())
         .map(|bi| callee.block_insts(BlockId::from_usize(bi)).count())
         .sum();
-    live_insts > 0 && live_insts <= MAX_CALLEE_INSTS
+    (live_insts > 0 && live_insts <= MAX_CALLEE_INSTS).then_some(live_insts)
 }
 
 /// Returns `true` when `param` flows within 2 pure hops into a branch, switch,
@@ -470,5 +473,154 @@ mod tests {
                 sf.name
             );
         }
+    }
+
+    #[test]
+    fn const_specialize_caps_default_tier_callee_size_while_keeping_hot_budget() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let helper_id = mb.declare_function(
+            "large_branching_helper",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper_id);
+            let bb0 = fb.create_block();
+            let then_bb = fb.create_block();
+            let else_bb = fb.create_block();
+            fb.switch_to_block(bb0);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            fb.branch(flag, then_bb, else_bb);
+
+            fb.switch_to_block(then_bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..95 {
+                acc = fb.binop(Opcode::Add, InstFlags::NONE, acc, c1);
+            }
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(else_bb);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let r2 = fb.binop(Opcode::Mul, InstFlags::NONE, x, c2);
+            fb.ret(&[r2]);
+        }
+
+        let default_caller = mb.declare_function(
+            "default_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(default_caller);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let t = fb.const_int(TypeId::I1, 1);
+            let r = fb
+                .call(helper_id, &[fb.param(0), t], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[r]);
+        }
+
+        let mut default_only = mb.finish();
+        default_only
+            .defined_func_mut(helper_id)
+            .unwrap()
+            .meta
+            .linkage = Linkage::Internal;
+        verify_module(&default_only).unwrap();
+
+        let cfg_o3 = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        ConstSpecializePass
+            .run(&mut default_only, &cfg_o3, &mut cache, None)
+            .unwrap();
+        assert_eq!(
+            default_only.functions.len(),
+            2,
+            "Tier::Default must NOT specialize >80-inst callee"
+        );
+
+        // Now call the same >80-inst callee inside a loop (`Tier::Hot`).
+        let mut mb2 = ModuleBuilder::new(target);
+        let h2 = mb2.declare_function(
+            "large_branching_helper_hot",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb2.build_function(h2);
+            let bb0 = fb.create_block();
+            let then_bb = fb.create_block();
+            let else_bb = fb.create_block();
+            fb.switch_to_block(bb0);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            fb.branch(flag, then_bb, else_bb);
+
+            fb.switch_to_block(then_bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..95 {
+                acc = fb.binop(Opcode::Add, InstFlags::NONE, acc, c1);
+            }
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(else_bb);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let r2 = fb.binop(Opcode::Mul, InstFlags::NONE, x, c2);
+            fb.ret(&[r2]);
+        }
+        let hot_caller = mb2.declare_function(
+            "hot_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb2.build_function(hot_caller);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            let n = fb.param(0);
+            fb.switch_to_block(ph);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let t = fb.const_int(TypeId::I1, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let more = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let next_a = fb.call(h2, &[acc, t], TypeId::I64, None, None).unwrap();
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            fb.add_phi_incoming(ip, body, next_i);
+            fb.add_phi_incoming(ap, body, next_a);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+        }
+        let mut hot_mod = mb2.finish();
+        hot_mod.defined_func_mut(h2).unwrap().meta.linkage = Linkage::Internal;
+        verify_module(&hot_mod).unwrap();
+
+        let mut hot_cache = AnalysisCache::new();
+        ConstSpecializePass
+            .run(&mut hot_mod, &cfg_o3, &mut hot_cache, None)
+            .unwrap();
+        assert_eq!(
+            hot_mod.functions.len(),
+            3,
+            "Tier::Hot loop site must retain full 450-inst specialization budget"
+        );
     }
 }

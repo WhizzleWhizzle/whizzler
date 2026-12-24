@@ -204,7 +204,7 @@ impl HeapOptSummary {
                             continue;
                         }
                         let mut visited = FxHashSet::default();
-                        if callee_does_not_capture_param(module, cid, arg_idx, &mut visited, 5) {
+                        if callee_does_not_capture_param(module, cid, arg_idx, &mut visited, 8) {
                             summary.nocapture_params.insert((cid, arg_idx));
                         }
                     }
@@ -281,7 +281,7 @@ fn check_callee_does_not_capture_param(
         s.nocapture_params.contains(&(callee_id, param_idx))
     } else {
         let mut visited: FxHashSet<(FuncId, usize)> = FxHashSet::default();
-        callee_does_not_capture_param(module, callee_id, param_idx, &mut visited, 5)
+        callee_does_not_capture_param(module, callee_id, param_idx, &mut visited, 8)
     }
 }
 
@@ -6198,7 +6198,7 @@ fn callee_does_not_capture_param(
                     return false;
                 }
             }
-            Opcode::Call | Opcode::Invoke => {
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
                 if depth == 0 {
                     return false;
                 }

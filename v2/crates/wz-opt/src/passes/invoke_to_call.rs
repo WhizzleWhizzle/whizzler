@@ -205,6 +205,12 @@ pub(crate) fn is_known_nounwind_symbol(name: &str) -> bool {
     if classify_allocator_symbol(name).is_some() {
         return true;
     }
+    if matches!(
+        name,
+        "_Unwind_GetIP" | "__Unwind_GetIP" | "___chkstk_darwin" | "__chkstk_darwin"
+    ) {
+        return true;
+    }
     let c_name = name.strip_prefix('_').unwrap_or(name);
     if matches!(
         c_name,
@@ -212,7 +218,20 @@ pub(crate) fn is_known_nounwind_symbol(name: &str) -> bool {
             | "memmove"
             | "memset"
             | "memcmp"
+            | "memchr"
+            | "memrchr"
+            | "strchr"
+            | "strrchr"
+            | "strcmp"
+            | "strncmp"
+            | "strnlen"
             | "bcmp"
+            | "bzero"
+            | "bcopy"
+            | "pthread_self"
+            | "getpid"
+            | "clock_gettime"
+            | "mach_absolute_time"
             | "__rust_dealloc"
             | "__rust_alloc"
             | "__rust_realloc"
@@ -224,6 +243,8 @@ pub(crate) fn is_known_nounwind_symbol(name: &str) -> bool {
             | "calloc"
             | "realloc"
             | "strlen"
+            | "panic_cannot_unwind"
+            | "panic_in_cleanup"
     ) {
         return true;
     }

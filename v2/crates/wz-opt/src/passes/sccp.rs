@@ -125,7 +125,7 @@ impl FunctionPass for SccpPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         _cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -145,6 +145,8 @@ impl FunctionPass for SccpPass {
                         | Opcode::ConstUndef
                         | Opcode::ConstPoison
                         | Opcode::ConstVec => has_const = true,
+                        Opcode::AddrOfGlobal if module.is_some() => has_const = true,
+                        Opcode::Load if module.is_some() => has_foldable_op = true,
                         Opcode::Add
                         | Opcode::Sub
                         | Opcode::Mul
@@ -194,7 +196,7 @@ impl FunctionPass for SccpPass {
                                 | Opcode::ConstUndef
                                 | Opcode::ConstPoison
                                 | Opcode::ConstVec
-                        )
+                        ) || (module.is_some() && func.insts[iid.index()].op == Opcode::AddrOfGlobal)
                     })
                 });
                 if !has_const {
@@ -293,6 +295,7 @@ impl FunctionPass for SccpPass {
         exec_blocks[0] = true;
         eval_block_all(
             func,
+            module,
             BlockId::new(0),
             &vr_map,
             &exec_edges,
@@ -355,6 +358,7 @@ impl FunctionPass for SccpPass {
                     );
                     eval_block_non_phis(
                         func,
+                        module,
                         dst,
                         &vr_map,
                         &exec_edges,
@@ -425,6 +429,7 @@ impl FunctionPass for SccpPass {
                         } else {
                             eval_inst(
                                 func,
+                                module,
                                 use_bb,
                                 use_iid,
                                 &vr_map,
@@ -1160,6 +1165,7 @@ fn eval_block_phis_for_edge(
 #[allow(clippy::too_many_arguments)]
 fn eval_block_all(
     func: &Function,
+    module: Option<&Module>,
     bb: BlockId,
     vr_map: &FxHashMap<ValueId, ValueRange>,
     exec_edges: &FxHashSet<(BlockId, BlockId)>,
@@ -1175,6 +1181,7 @@ fn eval_block_all(
     for iid in func.block_insts(bb) {
         eval_inst(
             func,
+            module,
             bb,
             iid,
             vr_map,
@@ -1194,6 +1201,7 @@ fn eval_block_all(
 #[allow(clippy::too_many_arguments)]
 fn eval_block_non_phis(
     func: &Function,
+    module: Option<&Module>,
     bb: BlockId,
     vr_map: &FxHashMap<ValueId, ValueRange>,
     exec_edges: &FxHashSet<(BlockId, BlockId)>,
@@ -1212,6 +1220,7 @@ fn eval_block_non_phis(
         }
         eval_inst(
             func,
+            module,
             bb,
             iid,
             vr_map,
@@ -1231,6 +1240,7 @@ fn eval_block_non_phis(
 #[allow(clippy::too_many_arguments)]
 fn eval_inst(
     func: &Function,
+    module: Option<&Module>,
     bb: BlockId,
     iid: InstId,
     vr_map: &FxHashMap<ValueId, ValueRange>,
@@ -1268,7 +1278,7 @@ fn eval_inst(
     }
 
     let raw_next = if let Some(width) = ty.int_bits() {
-        let computed = eval_int_inst(func, bb, &inst, width, exec_edges, lattice);
+        let computed = eval_int_inst(func, module, bb, &inst, width, exec_edges, lattice);
         if let Some(&vr) = vr_map.get(&inst.result) {
             computed.clamp_with_metadata(vr, width)
         } else {
@@ -1541,6 +1551,7 @@ fn get_lat(lattice: &[Lattice], v: ValueId) -> Lattice {
 
 fn eval_int_inst(
     func: &Function,
+    module: Option<&Module>,
     bb: BlockId,
     inst: &Inst,
     width: u8,
@@ -1555,6 +1566,29 @@ fn eval_int_inst(
         },
         Opcode::ConstZero => Lattice::Const(0, width),
         Opcode::ConstUndef | Opcode::ConstPoison => Lattice::Overdefined,
+        Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
+            let Some(m) = module else {
+                return Lattice::Overdefined;
+            };
+            let byte_len: usize = match width {
+                1 | 8 => 1,
+                16 => 2,
+                32 => 4,
+                64 => 8,
+                128 => 16,
+                _ => return Lattice::Overdefined,
+            };
+            let ptr = ValueId::new(ops[0]);
+            let Some(mut val) =
+                crate::passes::util::read_immutable_rodata_le(func, m, ptr, byte_len)
+            else {
+                return Lattice::Overdefined;
+            };
+            if width == 1 {
+                val &= 1;
+            }
+            Lattice::Const(mask_bits(val, width), width)
+        }
         Opcode::Phi => {
             let mut acc = Lattice::Top;
             func.for_each_phi_incoming(inst, |pred, val| {
@@ -2668,5 +2702,63 @@ mod tests {
                 "cap = phi([zero_mul_no_ovf: 0], [nz: n]) must fold directly to n"
             );
         }
+    }
+
+    #[test]
+    fn sccp_folds_immutable_rodata_load_and_bounds_check() {
+        use wz_ir::DataSection;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ro_id = mb.add_data(
+            "ro_tbl",
+            8,
+            DataSection::Rodata,
+            vec![3, 0, 0, 0, 7, 0, 0, 0],
+        );
+        let fid = mb.declare_function(
+            "load_rodata_fold_branch",
+            vec![],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let ok_bb = fb.create_block();
+            let bad_bb = fb.create_block();
+            fb.switch_to_block(bb0);
+            let base = fb.addr_of_data(ro_id);
+            let off4 = fb.const_int(TypeId::I64, 4);
+            let ptr = fb.ptr_offset(base, off4);
+            let val = fb.load(ptr, TypeId::I32, 4);
+            let lim = fb.const_int(TypeId::I32, 16);
+            let in_bounds = fb.icmp(ICmpPred::Ult, val, lim);
+            fb.branch(in_bounds, ok_bb, bad_bb);
+            fb.switch_to_block(ok_bb);
+            fb.ret(&[val]);
+            fb.switch_to_block(bad_bb);
+            let z = fb.const_int(TypeId::I32, 0);
+            fb.ret(&[z]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let ro_snapshot = module.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        SccpPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                Some(&ro_snapshot),
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert_eq!(
+            f.insts[f.blocks[0].last_inst.index()].op,
+            Opcode::Jump,
+            "immutable Rodata load + bounds check must fold branch to Jump in SCCP"
+        );
     }
 }
