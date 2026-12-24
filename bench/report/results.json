@@ -1,6 +1,6 @@
 {
   "schema": "whizzler.bench.report/1",
-  "generated_at": "2026-12-23T23:56:31Z",
+  "generated_at": "2026-12-24T07:44:40Z",
   "is_synthetic": false,
   "mode": "full",
   "machine": {
@@ -27,8 +27,8 @@
     "cargo": "cargo 1.102.0-nightly (ede6cefea 2026-11-11)",
     "kache": "kache 2.5.1",
     "forge": "forge v0.2.3 (1a743bd24ca2, stable channel)",
-    "whizzler": "whizzler v1.0.3 (5bd3eeef8 2026-12-23)",
-    "whizzler_v2": "whizzler v1.0.3 (5bd3eeef8 2026-12-23)",
+    "whizzler": "whizzler v1.0.4 (a022f6706 2026-12-24)",
+    "whizzler_v2": "whizzler v1.0.4 (a022f6706 2026-12-24)",
     "rattle": "precompiled x86_64-linux static-pie ELF (sha256:d0954c1e7d4b)",
     "cargo_llvm": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
     "clang_c": "Apple clang version 17.0.0 (clang-1700.6.4.2)"
@@ -119,8 +119,7 @@
       "release"
     ],
     "concurrencies": [
-      "defaults",
-      "matched"
+      "defaults"
     ],
     "records": [
       {
@@ -130,9 +129,9 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.263,
-        "cpu_s": 2.05,
-        "peak_rss_mb": 303.6,
+        "elapsed_s": 1.501,
+        "cpu_s": 2.15,
+        "peak_rss_mb": 301.3,
         "disk_mb": 7.9,
         "binary_size_mb": null,
         "extra": {
@@ -147,13 +146,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 2.121,
-        "cpu_s": 2.89,
-        "peak_rss_mb": 305.5,
+        "elapsed_s": 2.149,
+        "cpu_s": 2.88,
+        "peak_rss_mb": 301.2,
         "disk_mb": 11.9,
         "binary_size_mb": null,
         "extra": {
-          "disk_logical_mb": 18.24,
+          "disk_logical_mb": 18.1,
           "cpu_daemon_s": 0.0
         }
       },
@@ -164,9 +163,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.944,
+        "elapsed_s": 0.951,
         "cpu_s": 1.84,
-        "peak_rss_mb": 305.1,
+        "peak_rss_mb": 304.4,
         "disk_mb": 7.4,
         "binary_size_mb": null,
         "extra": {
@@ -181,84 +180,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 1.21,
-        "cpu_s": 2.18,
-        "peak_rss_mb": 268.3,
+        "elapsed_s": 1.326,
+        "cpu_s": 1.91,
+        "peak_rss_mb": 266.7,
         "disk_mb": 7.6,
         "binary_size_mb": null,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 14.7,
-          "cpu_daemon_s": 1.8913
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.225,
-        "cpu_s": 2.03,
-        "peak_rss_mb": 301.0,
-        "disk_mb": 7.9,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 7.86,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 2.077,
-        "cpu_s": 2.86,
-        "peak_rss_mb": 300.3,
-        "disk_mb": 11.3,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 18.24,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.931,
-        "cpu_s": 1.85,
-        "peak_rss_mb": 306.2,
-        "disk_mb": 7.4,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 14.27,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 1.176,
-        "cpu_s": 2.18,
-        "peak_rss_mb": 268.1,
-        "disk_mb": 7.7,
-        "binary_size_mb": null,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 14.71,
-          "cpu_daemon_s": 1.8867
+          "disk_logical_mb": 14.67,
+          "cpu_daemon_s": 1.6187
         }
       },
       {
@@ -268,9 +198,9 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.516,
-        "cpu_s": 1.68,
-        "peak_rss_mb": 265.1,
+        "elapsed_s": 1.472,
+        "cpu_s": 1.62,
+        "peak_rss_mb": 265.2,
         "disk_mb": 5.1,
         "binary_size_mb": null,
         "extra": {
@@ -285,13 +215,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 2.347,
-        "cpu_s": 2.5,
-        "peak_rss_mb": 265.3,
-        "disk_mb": 8.4,
+        "elapsed_s": 2.287,
+        "cpu_s": 2.44,
+        "peak_rss_mb": 265.2,
+        "disk_mb": 8.0,
         "binary_size_mb": null,
         "extra": {
-          "disk_logical_mb": 14.21,
+          "disk_logical_mb": 12.99,
           "cpu_daemon_s": 0.0
         }
       },
@@ -302,9 +232,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.864,
-        "cpu_s": 1.82,
-        "peak_rss_mb": 284.7,
+        "elapsed_s": 0.868,
+        "cpu_s": 1.76,
+        "peak_rss_mb": 300.0,
         "disk_mb": 5.4,
         "binary_size_mb": null,
         "extra": {
@@ -319,84 +249,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 1.299,
-        "cpu_s": 2.71,
-        "peak_rss_mb": 282.4,
-        "disk_mb": 19.2,
+        "elapsed_s": 1.4,
+        "cpu_s": 2.08,
+        "peak_rss_mb": 271.5,
+        "disk_mb": 11.7,
         "binary_size_mb": null,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 37.94,
-          "cpu_daemon_s": 2.4683
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.483,
-        "cpu_s": 1.65,
-        "peak_rss_mb": 265.1,
-        "disk_mb": 5.1,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 5.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 2.411,
-        "cpu_s": 2.52,
-        "peak_rss_mb": 265.3,
-        "disk_mb": 8.8,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 14.21,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.893,
-        "cpu_s": 1.84,
-        "peak_rss_mb": 302.4,
-        "disk_mb": 5.4,
-        "binary_size_mb": null,
-        "extra": {
-          "disk_logical_mb": 10.46,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 1.319,
-        "cpu_s": 2.74,
-        "peak_rss_mb": 281.6,
-        "disk_mb": 19.2,
-        "binary_size_mb": null,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 37.94,
-          "cpu_daemon_s": 2.5027
+          "disk_logical_mb": 22.85,
+          "cpu_daemon_s": 1.8496
         }
       },
       {
@@ -406,9 +267,9 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 4.146,
-        "cpu_s": 16.1,
-        "peak_rss_mb": 384.9,
+        "elapsed_s": 3.703,
+        "cpu_s": 16.41,
+        "peak_rss_mb": 381.7,
         "disk_mb": 164.3,
         "binary_size_mb": 14.97,
         "extra": {
@@ -423,95 +284,26 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 6.194,
-        "cpu_s": 19.43,
-        "peak_rss_mb": 380.8,
-        "disk_mb": 235.3,
-        "binary_size_mb": 14.92,
-        "extra": {
-          "disk_logical_mb": 392.39,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 2.986,
-        "cpu_s": 14.66,
-        "peak_rss_mb": 411.6,
-        "disk_mb": 111.3,
-        "binary_size_mb": 12.44,
-        "extra": {
-          "disk_logical_mb": 210.46,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 3.444,
-        "cpu_s": 8.18,
-        "peak_rss_mb": 379.4,
-        "disk_mb": 148.1,
-        "binary_size_mb": 14.97,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 329.54,
-          "cpu_daemon_s": 6.6881
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 3.607,
-        "cpu_s": 16.7,
-        "peak_rss_mb": 383.8,
-        "disk_mb": 164.3,
-        "binary_size_mb": 14.97,
-        "extra": {
-          "disk_logical_mb": 179.29,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 4.88,
-        "cpu_s": 19.97,
-        "peak_rss_mb": 384.3,
+        "elapsed_s": 5.381,
+        "cpu_s": 19.37,
+        "peak_rss_mb": 386.0,
         "disk_mb": 235.0,
         "binary_size_mb": 14.92,
         "extra": {
-          "disk_logical_mb": 392.14,
+          "disk_logical_mb": 392.09,
           "cpu_daemon_s": 0.0
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 2.781,
-        "cpu_s": 14.6,
-        "peak_rss_mb": 412.8,
+        "elapsed_s": 2.898,
+        "cpu_s": 14.2,
+        "peak_rss_mb": 400.5,
         "disk_mb": 111.3,
         "binary_size_mb": 12.44,
         "extra": {
@@ -522,19 +314,19 @@
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 3.212,
-        "cpu_s": 7.93,
-        "peak_rss_mb": 381.6,
-        "disk_mb": 148.1,
-        "binary_size_mb": 14.97,
+        "elapsed_s": 3.703,
+        "cpu_s": 10.03,
+        "peak_rss_mb": 665.1,
+        "disk_mb": 147.8,
+        "binary_size_mb": 14.96,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 326.47,
-          "cpu_daemon_s": 6.3979
+          "disk_logical_mb": 332.5,
+          "cpu_daemon_s": 8.6261
         }
       },
       {
@@ -544,13 +336,13 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 7.587,
-        "cpu_s": 54.77,
-        "peak_rss_mb": 690.1,
+        "elapsed_s": 7.236,
+        "cpu_s": 53.79,
+        "peak_rss_mb": 717.5,
         "disk_mb": 118.5,
         "binary_size_mb": 6.46,
         "extra": {
-          "disk_logical_mb": 125.0,
+          "disk_logical_mb": 124.99,
           "cpu_daemon_s": 0.0
         }
       },
@@ -561,13 +353,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 8.594,
-        "cpu_s": 58.48,
-        "peak_rss_mb": 729.6,
+        "elapsed_s": 8.545,
+        "cpu_s": 57.16,
+        "peak_rss_mb": 698.8,
         "disk_mb": 171.1,
         "binary_size_mb": 6.41,
         "extra": {
-          "disk_logical_mb": 276.55,
+          "disk_logical_mb": 276.5,
           "cpu_daemon_s": 0.0
         }
       },
@@ -578,9 +370,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 3.881,
-        "cpu_s": 21.25,
-        "peak_rss_mb": 574.6,
+        "elapsed_s": 3.71,
+        "cpu_s": 20.78,
+        "peak_rss_mb": 582.3,
         "disk_mb": 62.9,
         "binary_size_mb": 3.98,
         "extra": {
@@ -595,84 +387,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 6.323,
-        "cpu_s": 29.05,
-        "peak_rss_mb": 392.8,
-        "disk_mb": 131.1,
-        "binary_size_mb": 11.28,
+        "elapsed_s": 5.593,
+        "cpu_s": 21.57,
+        "peak_rss_mb": 720.4,
+        "disk_mb": 125.1,
+        "binary_size_mb": 6.48,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 254.39,
-          "cpu_daemon_s": 27.5595
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 7.511,
-        "cpu_s": 55.17,
-        "peak_rss_mb": 714.0,
-        "disk_mb": 118.5,
-        "binary_size_mb": 6.46,
-        "extra": {
-          "disk_logical_mb": 124.98,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 8.562,
-        "cpu_s": 58.78,
-        "peak_rss_mb": 702.4,
-        "disk_mb": 171.1,
-        "binary_size_mb": 6.41,
-        "extra": {
-          "disk_logical_mb": 276.54,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 3.77,
-        "cpu_s": 21.17,
-        "peak_rss_mb": 583.6,
-        "disk_mb": 62.9,
-        "binary_size_mb": 3.98,
-        "extra": {
-          "disk_logical_mb": 119.61,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 6.357,
-        "cpu_s": 29.13,
-        "peak_rss_mb": 395.9,
-        "disk_mb": 131.0,
-        "binary_size_mb": 11.28,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 254.22,
-          "cpu_daemon_s": 27.6543
+          "disk_logical_mb": 242.99,
+          "cpu_daemon_s": 20.1744
         }
       },
       {
@@ -682,9 +405,9 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 7.507,
-        "cpu_s": 42.6,
-        "peak_rss_mb": 758.0,
+        "elapsed_s": 7.375,
+        "cpu_s": 41.33,
+        "peak_rss_mb": 769.7,
         "disk_mb": 370.7,
         "binary_size_mb": 25.67,
         "extra": {
@@ -699,13 +422,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 10.441,
-        "cpu_s": 46.86,
-        "peak_rss_mb": 769.3,
+        "elapsed_s": 10.284,
+        "cpu_s": 46.4,
+        "peak_rss_mb": 768.9,
         "disk_mb": 489.8,
         "binary_size_mb": 25.6,
         "extra": {
-          "disk_logical_mb": 855.61,
+          "disk_logical_mb": 841.69,
           "cpu_daemon_s": 0.0
         }
       },
@@ -716,9 +439,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 5.422,
-        "cpu_s": 37.75,
-        "peak_rss_mb": 657.9,
+        "elapsed_s": 5.211,
+        "cpu_s": 36.77,
+        "peak_rss_mb": 668.5,
         "disk_mb": 251.4,
         "binary_size_mb": 20.31,
         "extra": {
@@ -733,84 +456,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 6.574,
-        "cpu_s": 24.46,
-        "peak_rss_mb": 653.2,
-        "disk_mb": 279.5,
-        "binary_size_mb": 26.29,
+        "elapsed_s": 6.467,
+        "cpu_s": 23.08,
+        "peak_rss_mb": 687.0,
+        "disk_mb": 273.8,
+        "binary_size_mb": 26.26,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 608.2,
-          "cpu_daemon_s": 17.9974
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 7.414,
-        "cpu_s": 42.44,
-        "peak_rss_mb": 760.0,
-        "disk_mb": 370.6,
-        "binary_size_mb": 25.67,
-        "extra": {
-          "disk_logical_mb": 396.32,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 9.805,
-        "cpu_s": 47.74,
-        "peak_rss_mb": 770.2,
-        "disk_mb": 489.8,
-        "binary_size_mb": 25.6,
-        "extra": {
-          "disk_logical_mb": 855.61,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 5.252,
-        "cpu_s": 37.81,
-        "peak_rss_mb": 663.2,
-        "disk_mb": 251.4,
-        "binary_size_mb": 20.31,
-        "extra": {
-          "disk_logical_mb": 481.39,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 6.583,
-        "cpu_s": 24.5,
-        "peak_rss_mb": 434.7,
-        "disk_mb": 279.3,
-        "binary_size_mb": 26.29,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 589.08,
-          "cpu_daemon_s": 19.4518
+          "disk_logical_mb": 589.57,
+          "cpu_daemon_s": 18.65
         }
       },
       {
@@ -820,13 +474,13 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 40.755,
-        "cpu_s": 85.1,
-        "peak_rss_mb": 1007.8,
+        "elapsed_s": 39.902,
+        "cpu_s": 82.96,
+        "peak_rss_mb": 999.2,
         "disk_mb": 134.2,
         "binary_size_mb": 4.9,
         "extra": {
-          "disk_logical_mb": 139.66,
+          "disk_logical_mb": 139.07,
           "cpu_daemon_s": 0.0
         }
       },
@@ -837,13 +491,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 41.939,
-        "cpu_s": 88.4,
-        "peak_rss_mb": 1007.5,
+        "elapsed_s": 41.41,
+        "cpu_s": 86.51,
+        "peak_rss_mb": 1007.6,
         "disk_mb": 174.2,
         "binary_size_mb": 4.88,
         "extra": {
-          "disk_logical_mb": 309.84,
+          "disk_logical_mb": 308.98,
           "cpu_daemon_s": 0.0
         }
       },
@@ -854,9 +508,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 7.189,
-        "cpu_s": 51.0,
-        "peak_rss_mb": 868.8,
+        "elapsed_s": 6.886,
+        "cpu_s": 48.93,
+        "peak_rss_mb": 855.2,
         "disk_mb": 136.8,
         "binary_size_mb": 5.03,
         "extra": {
@@ -871,84 +525,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 13.364,
-        "cpu_s": 22.45,
-        "peak_rss_mb": 442.6,
-        "disk_mb": 189.1,
-        "binary_size_mb": 10.56,
+        "elapsed_s": 10.639,
+        "cpu_s": 24.32,
+        "peak_rss_mb": 732.6,
+        "disk_mb": 199.9,
+        "binary_size_mb": 9.14,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 380.43,
-          "cpu_daemon_s": 18.0352
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 40.516,
-        "cpu_s": 85.12,
-        "peak_rss_mb": 1007.3,
-        "disk_mb": 134.2,
-        "binary_size_mb": 4.9,
-        "extra": {
-          "disk_logical_mb": 139.66,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 41.799,
-        "cpu_s": 88.18,
-        "peak_rss_mb": 1007.3,
-        "disk_mb": 174.3,
-        "binary_size_mb": 4.88,
-        "extra": {
-          "disk_logical_mb": 309.65,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 7.103,
-        "cpu_s": 49.96,
-        "peak_rss_mb": 861.0,
-        "disk_mb": 136.7,
-        "binary_size_mb": 5.03,
-        "extra": {
-          "disk_logical_mb": 246.68,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "just",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 13.066,
-        "cpu_s": 21.63,
-        "peak_rss_mb": 555.6,
-        "disk_mb": 191.6,
-        "binary_size_mb": 10.56,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 382.85,
-          "cpu_daemon_s": 16.6767
+          "disk_logical_mb": 390.0,
+          "cpu_daemon_s": 20.8185
         }
       },
       {
@@ -958,13 +543,13 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 21.779,
-        "cpu_s": 128.79,
-        "peak_rss_mb": 1237.4,
+        "elapsed_s": 21.843,
+        "cpu_s": 126.51,
+        "peak_rss_mb": 1269.6,
         "disk_mb": 1542.7,
         "binary_size_mb": 111.78,
         "extra": {
-          "disk_logical_mb": 1654.84,
+          "disk_logical_mb": 1654.5,
           "cpu_daemon_s": 0.0
         }
       },
@@ -975,13 +560,13 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 29.965,
-        "cpu_s": 140.33,
-        "peak_rss_mb": 1799.6,
+        "elapsed_s": 30.185,
+        "cpu_s": 139.52,
+        "peak_rss_mb": 1740.6,
         "disk_mb": 1917.6,
         "binary_size_mb": 111.52,
         "extra": {
-          "disk_logical_mb": 3327.88,
+          "disk_logical_mb": 3321.04,
           "cpu_daemon_s": 0.0
         }
       },
@@ -992,9 +577,9 @@
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 15.122,
-        "cpu_s": 108.08,
-        "peak_rss_mb": 1446.5,
+        "elapsed_s": 16.221,
+        "cpu_s": 102.41,
+        "peak_rss_mb": 1445.6,
         "disk_mb": 971.5,
         "binary_size_mb": 86.44,
         "extra": {
@@ -1009,84 +594,15 @@
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 18.249,
-        "cpu_s": 68.69,
-        "peak_rss_mb": 519.0,
-        "disk_mb": 1078.8,
-        "binary_size_mb": 115.23,
+        "elapsed_s": 18.607,
+        "cpu_s": 74.32,
+        "peak_rss_mb": 825.1,
+        "disk_mb": 1072.7,
+        "binary_size_mb": 115.02,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 2291.84,
-          "cpu_daemon_s": 55.697
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 21.991,
-        "cpu_s": 127.08,
-        "peak_rss_mb": 1236.5,
-        "disk_mb": 1542.7,
-        "binary_size_mb": 111.78,
-        "extra": {
-          "disk_logical_mb": 1654.82,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 29.387,
-        "cpu_s": 143.11,
-        "peak_rss_mb": 1762.5,
-        "disk_mb": 1917.6,
-        "binary_size_mb": 111.52,
-        "extra": {
-          "disk_logical_mb": 3327.73,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 14.886,
-        "cpu_s": 107.6,
-        "peak_rss_mb": 1430.0,
-        "disk_mb": 971.4,
-        "binary_size_mb": 86.44,
-        "extra": {
-          "disk_logical_mb": 1901.3,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 18.32,
-        "cpu_s": 70.72,
-        "peak_rss_mb": 529.8,
-        "disk_mb": 1075.7,
-        "binary_size_mb": 115.23,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 2403.93,
-          "cpu_daemon_s": 57.2442
+          "disk_logical_mb": 2276.87,
+          "cpu_daemon_s": 63.8311
         }
       },
       {
@@ -1096,13 +612,13 @@
         "scenario": "cold_build",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 41.885,
-        "cpu_s": 377.51,
-        "peak_rss_mb": 1738.2,
+        "elapsed_s": 42.563,
+        "cpu_s": 375.42,
+        "peak_rss_mb": 1725.0,
         "disk_mb": 486.7,
         "binary_size_mb": 26.53,
         "extra": {
-          "disk_logical_mb": 513.92,
+          "disk_logical_mb": 513.25,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1113,118 +629,49 @@
         "scenario": "cold_build",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 45.749,
-        "cpu_s": 392.6,
-        "peak_rss_mb": 1730.5,
-        "disk_mb": 523.9,
-        "binary_size_mb": 26.42,
-        "extra": {
-          "disk_logical_mb": 1025.21,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "release",
-        "concurrency": "defaults",
-        "scenario": "cold_build",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 21.731,
-        "cpu_s": 167.27,
-        "peak_rss_mb": 1773.5,
-        "disk_mb": 463.3,
-        "binary_size_mb": 16.13,
-        "extra": {
-          "disk_logical_mb": 785.0,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "release",
-        "concurrency": "defaults",
-        "scenario": "cold_build",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 135.752,
-        "cpu_s": 304.58,
-        "peak_rss_mb": 485.6,
-        "disk_mb": 672.6,
-        "binary_size_mb": 55.21,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 1329.7,
-          "cpu_daemon_s": 288.3601
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 43.161,
-        "cpu_s": 381.61,
-        "peak_rss_mb": 1772.2,
-        "disk_mb": 486.7,
-        "binary_size_mb": 26.53,
-        "extra": {
-          "disk_logical_mb": 513.89,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "helix",
-        "profile": "release",
-        "concurrency": "matched",
-        "scenario": "cold_build",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 45.367,
-        "cpu_s": 390.36,
-        "peak_rss_mb": 1745.5,
+        "elapsed_s": 50.65,
+        "cpu_s": 424.55,
+        "peak_rss_mb": 1705.9,
         "disk_mb": 523.8,
         "binary_size_mb": 26.42,
         "extra": {
-          "disk_logical_mb": 1024.77,
+          "disk_logical_mb": 1024.08,
           "cpu_daemon_s": 0.0
         }
       },
       {
         "repo": "helix",
         "profile": "release",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "cold_build",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 21.892,
-        "cpu_s": 165.15,
-        "peak_rss_mb": 1766.1,
-        "disk_mb": 463.2,
-        "binary_size_mb": 16.12,
+        "elapsed_s": 23.856,
+        "cpu_s": 179.29,
+        "peak_rss_mb": 1767.7,
+        "disk_mb": 463.3,
+        "binary_size_mb": 16.13,
         "extra": {
-          "disk_logical_mb": 784.92,
+          "disk_logical_mb": 784.97,
           "cpu_daemon_s": 0.0
         }
       },
       {
         "repo": "helix",
         "profile": "release",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "cold_build",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 135.579,
-        "cpu_s": 299.77,
-        "peak_rss_mb": 518.3,
-        "disk_mb": 676.3,
-        "binary_size_mb": 55.21,
+        "elapsed_s": 34.715,
+        "cpu_s": 155.67,
+        "peak_rss_mb": 951.8,
+        "disk_mb": 682.2,
+        "binary_size_mb": 36.56,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 1333.4,
-          "cpu_daemon_s": 284.1769
+          "disk_logical_mb": 1338.53,
+          "cpu_daemon_s": 142.1351
         }
       },
       {
@@ -1234,9 +681,9 @@
         "scenario": "worktree_seed",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.811,
-        "cpu_s": 2.26,
-        "peak_rss_mb": 302.1,
+        "elapsed_s": 1.764,
+        "cpu_s": 2.2,
+        "peak_rss_mb": 304.1,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1251,15 +698,15 @@
         "scenario": "fresh_worktree",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.453,
-        "cpu_s": 2.22,
-        "peak_rss_mb": 307.2,
+        "elapsed_s": 1.428,
+        "cpu_s": 2.2,
+        "peak_rss_mb": 305.6,
         "disk_mb": 34.3,
         "binary_size_mb": 1.64,
         "runs": [
-          1.453,
-          1.461,
-          1.451
+          1.438,
+          1.421,
+          1.428
         ],
         "extra": {
           "disk_logical_mb": 34.34,
@@ -1273,17 +720,17 @@
         "scenario": "unchanged_test",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.168,
-        "cpu_s": 0.16,
-        "peak_rss_mb": 121.8,
+        "elapsed_s": 0.164,
+        "cpu_s": 0.15,
+        "peak_rss_mb": 121.4,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "runs": [
-          0.172,
-          0.17,
+          0.168,
           0.164,
-          0.167,
-          0.168
+          0.166,
+          0.162,
+          0.16
         ],
         "extra": {
           "disk_logical_mb": 8.59,
@@ -1297,13 +744,13 @@
         "scenario": "single_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.406,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 166.9,
+        "elapsed_s": 0.409,
+        "cpu_s": 0.68,
+        "peak_rss_mb": 166.8,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "runs": [
-          0.406
+          0.409
         ],
         "extra": {
           "disk_logical_mb": 8.59,
@@ -1317,9 +764,9 @@
         "scenario": "revert_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.411,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 167.6,
+        "elapsed_s": 0.413,
+        "cpu_s": 0.68,
+        "peak_rss_mb": 166.6,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1334,9 +781,9 @@
         "scenario": "parallel_4_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.724,
-        "cpu_s": 3.02,
-        "peak_rss_mb": 648.7,
+        "elapsed_s": 0.729,
+        "cpu_s": 3.0,
+        "peak_rss_mb": 648.6,
         "disk_mb": 34.3,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1351,9 +798,9 @@
         "scenario": "parallel_4_revert",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.714,
-        "cpu_s": 3.01,
-        "peak_rss_mb": 643.1,
+        "elapsed_s": 0.711,
+        "cpu_s": 3.03,
+        "peak_rss_mb": 647.0,
         "disk_mb": 34.3,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1368,9 +815,9 @@
         "scenario": "same_size_mtime_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.407,
-        "cpu_s": 0.68,
-        "peak_rss_mb": 166.1,
+        "elapsed_s": 0.405,
+        "cpu_s": 0.69,
+        "peak_rss_mb": 165.7,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1385,9 +832,9 @@
         "scenario": "same_size_mtime_revert",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.439,
-        "cpu_s": 0.71,
-        "peak_rss_mb": 167.2,
+        "elapsed_s": 0.434,
+        "cpu_s": 0.7,
+        "peak_rss_mb": 167.8,
         "disk_mb": 8.6,
         "binary_size_mb": 1.64,
         "extra": {
@@ -1402,13 +849,13 @@
         "scenario": "worktree_seed",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 2.623,
-        "cpu_s": 3.25,
-        "peak_rss_mb": 305.3,
+        "elapsed_s": 2.636,
+        "cpu_s": 3.2,
+        "peak_rss_mb": 303.1,
         "disk_mb": 19.3,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 32.3,
+          "disk_logical_mb": 32.2,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1421,16 +868,16 @@
         "status": "ok",
         "elapsed_s": 1.068,
         "cpu_s": 1.04,
-        "peak_rss_mb": 121.8,
-        "disk_mb": 19.7,
+        "peak_rss_mb": 121.9,
+        "disk_mb": 19.9,
         "binary_size_mb": 1.63,
         "runs": [
-          1.082,
-          1.062,
-          1.068
+          1.052,
+          1.068,
+          1.083
         ],
         "extra": {
-          "disk_logical_mb": 71.2,
+          "disk_logical_mb": 71.39,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1443,18 +890,18 @@
         "status": "ok",
         "elapsed_s": 0.195,
         "cpu_s": 0.18,
-        "peak_rss_mb": 121.8,
-        "disk_mb": 19.4,
+        "peak_rss_mb": 123.4,
+        "disk_mb": 19.7,
         "binary_size_mb": 1.63,
         "runs": [
-          0.199,
-          0.191,
+          0.205,
+          0.193,
           0.195,
-          0.195,
-          0.189
+          0.188,
+          0.209
         ],
         "extra": {
-          "disk_logical_mb": 32.36,
+          "disk_logical_mb": 32.54,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1465,16 +912,16 @@
         "scenario": "single_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.895,
-        "cpu_s": 1.12,
-        "peak_rss_mb": 166.3,
-        "disk_mb": 27.8,
+        "elapsed_s": 0.953,
+        "cpu_s": 1.2,
+        "peak_rss_mb": 177.9,
+        "disk_mb": 28.0,
         "binary_size_mb": 1.63,
         "runs": [
-          0.895
+          0.953
         ],
         "extra": {
-          "disk_logical_mb": 32.37,
+          "disk_logical_mb": 32.56,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1485,13 +932,13 @@
         "scenario": "revert_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.477,
-        "cpu_s": 0.46,
-        "peak_rss_mb": 121.6,
-        "disk_mb": 17.2,
+        "elapsed_s": 0.47,
+        "cpu_s": 0.45,
+        "peak_rss_mb": 121.3,
+        "disk_mb": 17.4,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 30.07,
+          "disk_logical_mb": 30.25,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1502,13 +949,13 @@
         "scenario": "parallel_4_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 2.049,
-        "cpu_s": 7.46,
-        "peak_rss_mb": 662.7,
-        "disk_mb": 75.1,
+        "elapsed_s": 2.061,
+        "cpu_s": 7.53,
+        "peak_rss_mb": 662.3,
+        "disk_mb": 71.7,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 96.06,
+          "disk_logical_mb": 92.68,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1519,13 +966,13 @@
         "scenario": "parallel_4_revert",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.765,
-        "cpu_s": 2.13,
-        "peak_rss_mb": 490.2,
-        "disk_mb": 35.4,
+        "elapsed_s": 1.243,
+        "cpu_s": 2.57,
+        "peak_rss_mb": 487.0,
+        "disk_mb": 35.8,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 86.84,
+          "disk_logical_mb": 87.27,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1536,13 +983,13 @@
         "scenario": "same_size_mtime_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.945,
+        "elapsed_s": 0.963,
         "cpu_s": 1.17,
-        "peak_rss_mb": 166.2,
-        "disk_mb": 45.7,
+        "peak_rss_mb": 165.6,
+        "disk_mb": 46.2,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 57.93,
+          "disk_logical_mb": 58.36,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1553,13 +1000,13 @@
         "scenario": "same_size_mtime_revert",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.532,
+        "elapsed_s": 0.54,
         "cpu_s": 0.52,
-        "peak_rss_mb": 121.1,
-        "disk_mb": 42.7,
+        "peak_rss_mb": 121.5,
+        "disk_mb": 43.2,
         "binary_size_mb": 1.63,
         "extra": {
-          "disk_logical_mb": 55.63,
+          "disk_logical_mb": 56.06,
           "cpu_daemon_s": 0.0
         }
       },
@@ -1570,9 +1017,9 @@
         "scenario": "worktree_seed",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 1.089,
-        "cpu_s": 2.06,
-        "peak_rss_mb": 305.5,
+        "elapsed_s": 1.093,
+        "cpu_s": 2.07,
+        "peak_rss_mb": 306.3,
         "disk_mb": 8.3,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1587,15 +1034,15 @@
         "scenario": "fresh_worktree",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.372,
+        "elapsed_s": 0.389,
         "cpu_s": 0.56,
-        "peak_rss_mb": 167.1,
+        "peak_rss_mb": 166.7,
         "disk_mb": 19.6,
         "binary_size_mb": 1.6,
         "runs": [
-          0.372,
-          0.382,
-          0.371
+          0.375,
+          0.389,
+          0.394
         ],
         "extra": {
           "disk_logical_mb": 40.89,
@@ -1609,17 +1056,17 @@
         "scenario": "unchanged_test",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.128,
+        "elapsed_s": 0.134,
         "cpu_s": 0.12,
         "peak_rss_mb": 122.0,
         "disk_mb": 8.4,
         "binary_size_mb": 1.6,
         "runs": [
-          0.129,
-          0.127,
-          0.135,
-          0.128,
-          0.123
+          0.134,
+          0.139,
+          0.137,
+          0.126,
+          0.126
         ],
         "extra": {
           "disk_logical_mb": 16.13,
@@ -1633,13 +1080,13 @@
         "scenario": "single_edit",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.363,
-        "cpu_s": 0.55,
-        "peak_rss_mb": 166.5,
+        "elapsed_s": 0.366,
+        "cpu_s": 0.54,
+        "peak_rss_mb": 167.0,
         "disk_mb": 11.6,
         "binary_size_mb": 1.6,
         "runs": [
-          0.363
+          0.366
         ],
         "extra": {
           "disk_logical_mb": 16.15,
@@ -1653,9 +1100,9 @@
         "scenario": "revert_edit",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.182,
+        "elapsed_s": 0.189,
         "cpu_s": 0.2,
-        "peak_rss_mb": 120.9,
+        "peak_rss_mb": 121.5,
         "disk_mb": 8.4,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1670,9 +1117,9 @@
         "scenario": "parallel_4_edit",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.639,
-        "cpu_s": 2.17,
-        "peak_rss_mb": 654.1,
+        "elapsed_s": 0.696,
+        "cpu_s": 2.32,
+        "peak_rss_mb": 652.8,
         "disk_mb": 22.9,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1687,9 +1134,9 @@
         "scenario": "parallel_4_revert",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.441,
-        "cpu_s": 1.06,
-        "peak_rss_mb": 486.9,
+        "elapsed_s": 0.446,
+        "cpu_s": 1.09,
+        "peak_rss_mb": 486.4,
         "disk_mb": 10.1,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1704,9 +1151,9 @@
         "scenario": "same_size_mtime_edit",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.371,
-        "cpu_s": 0.53,
-        "peak_rss_mb": 163.5,
+        "elapsed_s": 0.359,
+        "cpu_s": 0.54,
+        "peak_rss_mb": 166.2,
         "disk_mb": 11.8,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1721,9 +1168,9 @@
         "scenario": "same_size_mtime_revert",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.183,
+        "elapsed_s": 0.197,
         "cpu_s": 0.2,
-        "peak_rss_mb": 121.1,
+        "peak_rss_mb": 121.2,
         "disk_mb": 10.2,
         "binary_size_mb": 1.6,
         "extra": {
@@ -1738,15 +1185,15 @@
         "scenario": "worktree_seed",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 1.368,
-        "cpu_s": 2.18,
-        "peak_rss_mb": 202.6,
+        "elapsed_s": 1.595,
+        "cpu_s": 2.03,
+        "peak_rss_mb": 202.2,
         "disk_mb": 11.6,
         "binary_size_mb": 1.74,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 17.99,
-          "cpu_daemon_s": 1.9494
+          "disk_logical_mb": 17.95,
+          "cpu_daemon_s": 1.8079
         }
       },
       {
@@ -1756,19 +1203,19 @@
         "scenario": "fresh_worktree",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.206,
-        "cpu_s": 1.38,
-        "peak_rss_mb": 104.6,
-        "disk_mb": 12.0,
+        "elapsed_s": 0.196,
+        "cpu_s": 1.48,
+        "peak_rss_mb": 99.0,
+        "disk_mb": 11.9,
         "binary_size_mb": 1.74,
         "runs": [
-          0.112,
-          0.247,
-          0.206
+          0.214,
+          0.191,
+          0.196
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 58.88,
+          "disk_logical_mb": 58.79,
           "cpu_daemon_s": 0.0002
         }
       },
@@ -1779,21 +1226,21 @@
         "scenario": "unchanged_test",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.126,
+        "elapsed_s": 0.13,
         "cpu_s": 0.12,
-        "peak_rss_mb": 202.7,
+        "peak_rss_mb": 201.2,
         "disk_mb": 11.6,
         "binary_size_mb": 1.74,
         "runs": [
-          0.126,
-          0.126,
-          0.145,
-          0.125,
-          0.126
+          0.13,
+          0.138,
+          0.127,
+          0.13,
+          0.128
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.65,
+          "disk_logical_mb": 24.62,
           "cpu_daemon_s": 0.0002
         }
       },
@@ -1804,18 +1251,18 @@
         "scenario": "single_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.334,
-        "cpu_s": 0.5,
-        "peak_rss_mb": 202.7,
-        "disk_mb": 11.7,
+        "elapsed_s": 0.379,
+        "cpu_s": 0.53,
+        "peak_rss_mb": 202.4,
+        "disk_mb": 11.6,
         "binary_size_mb": 1.74,
         "runs": [
-          0.334
+          0.379
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.67,
-          "cpu_daemon_s": 0.369
+          "disk_logical_mb": 24.63,
+          "cpu_daemon_s": 0.3893
         }
       },
       {
@@ -1826,14 +1273,14 @@
         "tool": "whizzler",
         "status": "ok",
         "elapsed_s": 0.305,
-        "cpu_s": 0.45,
-        "peak_rss_mb": 204.6,
+        "cpu_s": 0.46,
+        "peak_rss_mb": 202.9,
         "disk_mb": 11.6,
         "binary_size_mb": 1.74,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.66,
-          "cpu_daemon_s": 0.319
+          "disk_logical_mb": 24.63,
+          "cpu_daemon_s": 0.3306
         }
       },
       {
@@ -1843,15 +1290,15 @@
         "scenario": "parallel_4_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.677,
-        "cpu_s": 2.25,
-        "peak_rss_mb": 784.2,
+        "elapsed_s": 0.788,
+        "cpu_s": 2.23,
+        "peak_rss_mb": 782.4,
         "disk_mb": 36.4,
         "binary_size_mb": 1.74,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 63.88,
-          "cpu_daemon_s": 1.5374
+          "disk_logical_mb": 63.79,
+          "cpu_daemon_s": 1.4851
         }
       },
       {
@@ -1862,14 +1309,14 @@
         "tool": "whizzler",
         "status": "ok",
         "elapsed_s": 0.612,
-        "cpu_s": 1.65,
-        "peak_rss_mb": 789.9,
+        "cpu_s": 1.57,
+        "peak_rss_mb": 785.1,
         "disk_mb": 36.4,
         "binary_size_mb": 1.74,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 63.87,
-          "cpu_daemon_s": 1.1185
+          "disk_logical_mb": 63.77,
+          "cpu_daemon_s": 1.0456
         }
       },
       {
@@ -1879,714 +1326,33 @@
         "scenario": "same_size_mtime_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.384,
-        "cpu_s": 0.52,
-        "peak_rss_mb": 424.4,
+        "elapsed_s": 0.434,
+        "cpu_s": 0.54,
+        "peak_rss_mb": 421.7,
         "disk_mb": 16.5,
         "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.68,
-          "cpu_daemon_s": 0.3811
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "same_size_mtime_revert",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.387,
-        "cpu_s": 0.55,
-        "peak_rss_mb": 425.2,
-        "disk_mb": 16.5,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.68,
-          "cpu_daemon_s": 0.4122
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.469,
-        "cpu_s": 2.24,
-        "peak_rss_mb": 306.0,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.448,
-        "cpu_s": 2.2,
-        "peak_rss_mb": 304.5,
-        "disk_mb": 34.3,
-        "binary_size_mb": 1.64,
-        "runs": [
-          1.448,
-          1.45,
-          1.438
-        ],
-        "extra": {
-          "disk_logical_mb": 34.34,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.165,
-        "cpu_s": 0.16,
-        "peak_rss_mb": 121.9,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "runs": [
-          0.172,
-          0.164,
-          0.164,
-          0.165,
-          0.17
-        ],
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.404,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 166.6,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "runs": [
-          0.404
-        ],
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.412,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 167.4,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.704,
-        "cpu_s": 3.01,
-        "peak_rss_mb": 646.9,
-        "disk_mb": 34.3,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 34.34,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.7,
-        "cpu_s": 3.02,
-        "peak_rss_mb": 648.8,
-        "disk_mb": 34.3,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 34.34,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.405,
-        "cpu_s": 0.68,
-        "peak_rss_mb": 165.5,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.413,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 166.5,
-        "disk_mb": 8.6,
-        "binary_size_mb": 1.64,
-        "extra": {
-          "disk_logical_mb": 8.59,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 2.492,
-        "cpu_s": 3.18,
-        "peak_rss_mb": 304.9,
-        "disk_mb": 19.3,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 32.3,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 1.047,
-        "cpu_s": 1.02,
-        "peak_rss_mb": 121.8,
-        "disk_mb": 19.7,
-        "binary_size_mb": 1.63,
-        "runs": [
-          1.062,
-          1.047,
-          1.046
-        ],
-        "extra": {
-          "disk_logical_mb": 71.2,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.196,
-        "cpu_s": 0.18,
-        "peak_rss_mb": 121.7,
-        "disk_mb": 19.4,
-        "binary_size_mb": 1.63,
-        "runs": [
-          0.196,
-          0.198,
-          0.196,
-          0.185,
-          0.196
-        ],
-        "extra": {
-          "disk_logical_mb": 32.36,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.894,
-        "cpu_s": 1.12,
-        "peak_rss_mb": 166.5,
-        "disk_mb": 27.8,
-        "binary_size_mb": 1.63,
-        "runs": [
-          0.894
-        ],
-        "extra": {
-          "disk_logical_mb": 32.37,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.48,
-        "cpu_s": 0.46,
-        "peak_rss_mb": 121.7,
-        "disk_mb": 17.2,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 30.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 1.952,
-        "cpu_s": 7.38,
-        "peak_rss_mb": 662.0,
-        "disk_mb": 71.0,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 92.06,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 1.209,
-        "cpu_s": 2.56,
-        "peak_rss_mb": 487.3,
-        "disk_mb": 35.0,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 86.84,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.94,
-        "cpu_s": 1.16,
-        "peak_rss_mb": 166.2,
-        "disk_mb": 45.4,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 57.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.527,
-        "cpu_s": 0.51,
-        "peak_rss_mb": 122.0,
-        "disk_mb": 42.4,
-        "binary_size_mb": 1.63,
-        "extra": {
-          "disk_logical_mb": 55.63,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 1.047,
-        "cpu_s": 2.01,
-        "peak_rss_mb": 304.1,
-        "disk_mb": 8.3,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 16.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.371,
-        "cpu_s": 0.55,
-        "peak_rss_mb": 166.3,
-        "disk_mb": 19.6,
-        "binary_size_mb": 1.6,
-        "runs": [
-          0.372,
-          0.369,
-          0.371
-        ],
-        "extra": {
-          "disk_logical_mb": 40.89,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.124,
-        "cpu_s": 0.12,
-        "peak_rss_mb": 121.5,
-        "disk_mb": 8.4,
-        "binary_size_mb": 1.6,
-        "runs": [
-          0.124,
-          0.123,
-          0.132,
-          0.124,
-          0.128
-        ],
-        "extra": {
-          "disk_logical_mb": 16.13,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.355,
-        "cpu_s": 0.52,
-        "peak_rss_mb": 167.0,
-        "disk_mb": 11.6,
-        "binary_size_mb": 1.6,
-        "runs": [
-          0.355
-        ],
-        "extra": {
-          "disk_logical_mb": 16.15,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.176,
-        "cpu_s": 0.19,
-        "peak_rss_mb": 121.2,
-        "disk_mb": 8.4,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 16.15,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.633,
-        "cpu_s": 2.19,
-        "peak_rss_mb": 654.6,
-        "disk_mb": 22.9,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 41.05,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.432,
-        "cpu_s": 1.06,
-        "peak_rss_mb": 485.9,
-        "disk_mb": 10.1,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 41.05,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.375,
-        "cpu_s": 0.53,
-        "peak_rss_mb": 166.5,
-        "disk_mb": 11.8,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 17.98,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.179,
-        "cpu_s": 0.19,
-        "peak_rss_mb": 121.4,
-        "disk_mb": 10.2,
-        "binary_size_mb": 1.6,
-        "extra": {
-          "disk_logical_mb": 17.98,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 1.34,
-        "cpu_s": 2.13,
-        "peak_rss_mb": 203.1,
-        "disk_mb": 11.6,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 17.99,
-          "cpu_daemon_s": 1.9116
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.175,
-        "cpu_s": 1.11,
-        "peak_rss_mb": 103.4,
-        "disk_mb": 12.0,
-        "binary_size_mb": 1.74,
-        "runs": [
-          0.242,
-          0.175,
-          0.098
-        ],
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 58.88,
-          "cpu_daemon_s": 0.0002
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.127,
-        "cpu_s": 0.12,
-        "peak_rss_mb": 202.1,
-        "disk_mb": 11.6,
-        "binary_size_mb": 1.74,
-        "runs": [
-          0.127,
-          0.127,
-          0.127,
-          0.123,
-          0.129
-        ],
         "extra": {
           "llvm_fallbacks": 0,
           "disk_logical_mb": 24.65,
-          "cpu_daemon_s": 0.0002
+          "cpu_daemon_s": 0.4005
         }
       },
       {
         "repo": "omp-diff",
         "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.348,
-        "cpu_s": 0.51,
-        "peak_rss_mb": 203.1,
-        "disk_mb": 11.7,
-        "binary_size_mb": 1.74,
-        "runs": [
-          0.348
-        ],
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.67,
-          "cpu_daemon_s": 0.3694
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.286,
-        "cpu_s": 0.43,
-        "peak_rss_mb": 203.8,
-        "disk_mb": 11.6,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.66,
-          "cpu_daemon_s": 0.2974
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.673,
-        "cpu_s": 2.26,
-        "peak_rss_mb": 786.5,
-        "disk_mb": 36.4,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 63.88,
-          "cpu_daemon_s": 1.5412
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.62,
-        "cpu_s": 1.67,
-        "peak_rss_mb": 788.3,
-        "disk_mb": 36.4,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 63.87,
-          "cpu_daemon_s": 1.1377
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.385,
-        "cpu_s": 0.52,
-        "peak_rss_mb": 424.0,
-        "disk_mb": 16.5,
-        "binary_size_mb": 1.74,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.68,
-          "cpu_daemon_s": 0.3793
-        }
-      },
-      {
-        "repo": "omp-diff",
-        "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "same_size_mtime_revert",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.384,
-        "cpu_s": 0.52,
-        "peak_rss_mb": 424.6,
+        "elapsed_s": 0.42,
+        "cpu_s": 0.54,
+        "peak_rss_mb": 422.5,
         "disk_mb": 16.5,
         "binary_size_mb": 1.74,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 24.68,
-          "cpu_daemon_s": 0.3842
+          "disk_logical_mb": 24.65,
+          "cpu_daemon_s": 0.4025
         }
       },
       {
@@ -2596,9 +1362,9 @@
         "scenario": "worktree_seed",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 3.602,
-        "cpu_s": 18.62,
-        "peak_rss_mb": 381.1,
+        "elapsed_s": 3.792,
+        "cpu_s": 19.29,
+        "peak_rss_mb": 384.2,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2613,15 +1379,15 @@
         "scenario": "fresh_worktree",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 3.505,
-        "cpu_s": 18.91,
-        "peak_rss_mb": 385.7,
+        "elapsed_s": 3.668,
+        "cpu_s": 19.17,
+        "peak_rss_mb": 388.2,
         "disk_mb": 624.3,
         "binary_size_mb": 4.09,
         "runs": [
-          3.505,
-          3.46,
-          3.521
+          3.668,
+          3.696,
+          3.636
         ],
         "extra": {
           "disk_logical_mb": 624.32,
@@ -2635,17 +1401,17 @@
         "scenario": "unchanged_test",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.102,
+        "elapsed_s": 0.106,
         "cpu_s": 0.1,
-        "peak_rss_mb": 40.5,
+        "peak_rss_mb": 40.6,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "runs": [
-          0.102,
-          0.099,
-          0.105,
-          0.102,
-          0.104
+          0.107,
+          0.106,
+          0.108,
+          0.106,
+          0.105
         ],
         "extra": {
           "disk_logical_mb": 156.08,
@@ -2659,13 +1425,13 @@
         "scenario": "single_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.895,
-        "cpu_s": 1.36,
-        "peak_rss_mb": 302.3,
+        "elapsed_s": 0.921,
+        "cpu_s": 1.37,
+        "peak_rss_mb": 301.7,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "runs": [
-          0.895
+          0.921
         ],
         "extra": {
           "disk_logical_mb": 156.08,
@@ -2679,9 +1445,9 @@
         "scenario": "revert_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 0.896,
-        "cpu_s": 1.36,
-        "peak_rss_mb": 301.6,
+        "elapsed_s": 0.963,
+        "cpu_s": 1.41,
+        "peak_rss_mb": 303.2,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2696,9 +1462,9 @@
         "scenario": "parallel_4_edit",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.091,
-        "cpu_s": 6.2,
-        "peak_rss_mb": 1228.0,
+        "elapsed_s": 1.643,
+        "cpu_s": 6.82,
+        "peak_rss_mb": 1168.3,
         "disk_mb": 624.3,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2713,9 +1479,9 @@
         "scenario": "parallel_4_revert",
         "tool": "cargo",
         "status": "ok",
-        "elapsed_s": 1.064,
-        "cpu_s": 6.08,
-        "peak_rss_mb": 1236.4,
+        "elapsed_s": 1.477,
+        "cpu_s": 6.92,
+        "peak_rss_mb": 1150.8,
         "disk_mb": 624.3,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2730,9 +1496,9 @@
         "scenario": "same_size_mtime_edit",
         "tool": "cargo",
         "status": "FAIL",
-        "elapsed_s": 0.109,
+        "elapsed_s": 0.106,
         "cpu_s": 0.1,
-        "peak_rss_mb": 40.2,
+        "peak_rss_mb": 40.4,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2747,9 +1513,9 @@
         "scenario": "same_size_mtime_revert",
         "tool": "cargo",
         "status": "FAIL",
-        "elapsed_s": 0.099,
-        "cpu_s": 0.09,
-        "peak_rss_mb": 40.0,
+        "elapsed_s": 0.111,
+        "cpu_s": 0.1,
+        "peak_rss_mb": 40.3,
         "disk_mb": 156.1,
         "binary_size_mb": 4.09,
         "extra": {
@@ -2764,13 +1530,13 @@
         "scenario": "worktree_seed",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 5.705,
-        "cpu_s": 21.44,
-        "peak_rss_mb": 387.6,
+        "elapsed_s": 5.283,
+        "cpu_s": 22.43,
+        "peak_rss_mb": 384.9,
         "disk_mb": 199.0,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 312.27,
+          "disk_logical_mb": 312.19,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2781,18 +1547,18 @@
         "scenario": "fresh_worktree",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.962,
-        "cpu_s": 1.57,
-        "peak_rss_mb": 42.2,
-        "disk_mb": 207.5,
+        "elapsed_s": 0.908,
+        "cpu_s": 1.56,
+        "peak_rss_mb": 41.9,
+        "disk_mb": 207.4,
         "binary_size_mb": 4.05,
         "runs": [
-          0.962,
-          1.209,
-          0.848
+          0.98,
+          0.879,
+          0.908
         ],
         "extra": {
-          "disk_logical_mb": 734.82,
+          "disk_logical_mb": 734.78,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2803,20 +1569,20 @@
         "scenario": "unchanged_test",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.131,
-        "cpu_s": 0.12,
-        "peak_rss_mb": 40.6,
-        "disk_mb": 199.2,
+        "elapsed_s": 0.124,
+        "cpu_s": 0.11,
+        "peak_rss_mb": 40.2,
+        "disk_mb": 199.1,
         "binary_size_mb": 4.05,
         "runs": [
-          0.134,
-          0.128,
-          0.127,
-          0.134,
-          0.131
+          0.133,
+          0.122,
+          0.124,
+          0.126,
+          0.124
         ],
         "extra": {
-          "disk_logical_mb": 312.34,
+          "disk_logical_mb": 312.3,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2827,16 +1593,16 @@
         "scenario": "single_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 1.428,
-        "cpu_s": 1.89,
-        "peak_rss_mb": 301.1,
+        "elapsed_s": 2.645,
+        "cpu_s": 2.77,
+        "peak_rss_mb": 299.6,
         "disk_mb": 218.7,
         "binary_size_mb": 4.05,
         "runs": [
-          1.428
+          2.645
         ],
         "extra": {
-          "disk_logical_mb": 312.36,
+          "disk_logical_mb": 312.32,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2847,13 +1613,13 @@
         "scenario": "revert_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.281,
-        "cpu_s": 0.26,
+        "elapsed_s": 0.589,
+        "cpu_s": 0.4,
         "peak_rss_mb": 91.4,
         "disk_mb": 191.9,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 305.12,
+          "disk_logical_mb": 305.08,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2864,13 +1630,13 @@
         "scenario": "parallel_4_edit",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 3.551,
-        "cpu_s": 8.37,
-        "peak_rss_mb": 1223.7,
+        "elapsed_s": 3.581,
+        "cpu_s": 8.69,
+        "peak_rss_mb": 1228.8,
         "disk_mb": 260.6,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 747.66,
+          "disk_logical_mb": 746.72,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2881,13 +1647,13 @@
         "scenario": "parallel_4_revert",
         "tool": "kache",
         "status": "ok",
-        "elapsed_s": 0.466,
-        "cpu_s": 1.15,
-        "peak_rss_mb": 365.6,
-        "disk_mb": 190.8,
+        "elapsed_s": 0.566,
+        "cpu_s": 1.33,
+        "peak_rss_mb": 365.8,
+        "disk_mb": 190.7,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 718.94,
+          "disk_logical_mb": 718.05,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2898,13 +1664,13 @@
         "scenario": "same_size_mtime_edit",
         "tool": "kache",
         "status": "FAIL",
-        "elapsed_s": 0.127,
-        "cpu_s": 0.11,
-        "peak_rss_mb": 40.1,
-        "disk_mb": 230.9,
+        "elapsed_s": 0.141,
+        "cpu_s": 0.13,
+        "peak_rss_mb": 40.4,
+        "disk_mb": 230.8,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 344.89,
+          "disk_logical_mb": 344.0,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2915,13 +1681,13 @@
         "scenario": "same_size_mtime_revert",
         "tool": "kache",
         "status": "FAIL",
-        "elapsed_s": 0.129,
-        "cpu_s": 0.11,
+        "elapsed_s": 0.136,
+        "cpu_s": 0.12,
         "peak_rss_mb": 40.2,
-        "disk_mb": 230.9,
+        "disk_mb": 230.8,
         "binary_size_mb": 4.05,
         "extra": {
-          "disk_logical_mb": 344.89,
+          "disk_logical_mb": 344.0,
           "cpu_daemon_s": 0.0
         }
       },
@@ -2932,9 +1698,9 @@
         "scenario": "worktree_seed",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 3.368,
-        "cpu_s": 17.14,
-        "peak_rss_mb": 392.7,
+        "elapsed_s": 3.05,
+        "cpu_s": 17.5,
+        "peak_rss_mb": 395.2,
         "disk_mb": 108.0,
         "binary_size_mb": 3.57,
         "extra": {
@@ -2949,15 +1715,15 @@
         "scenario": "fresh_worktree",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 1.074,
-        "cpu_s": 2.21,
-        "peak_rss_mb": 314.7,
+        "elapsed_s": 0.913,
+        "cpu_s": 2.27,
+        "peak_rss_mb": 312.4,
         "disk_mb": 142.0,
         "binary_size_mb": 3.57,
         "runs": [
-          1.453,
-          1.074,
-          0.922
+          0.913,
+          0.911,
+          0.995
         ],
         "extra": {
           "disk_logical_mb": 525.91,
@@ -2971,804 +1737,18 @@
         "scenario": "unchanged_test",
         "tool": "forge",
         "status": "ok",
-        "elapsed_s": 0.068,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 40.5,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "runs": [
-          0.073,
-          0.068,
-          0.066,
-          0.068,
-          0.068
-        ],
-        "extra": {
-          "disk_logical_mb": 203.95,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "single_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.504,
-        "cpu_s": 1.07,
-        "peak_rss_mb": 309.9,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "runs": [
-          0.504
-        ],
-        "extra": {
-          "disk_logical_mb": 203.95,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "revert_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.501,
-        "cpu_s": 1.06,
-        "peak_rss_mb": 311.4,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.95,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "parallel_4_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.807,
-        "cpu_s": 5.01,
-        "peak_rss_mb": 1198.7,
-        "disk_mb": 142.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 525.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "parallel_4_revert",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 1.164,
-        "cpu_s": 4.64,
-        "peak_rss_mb": 1214.6,
-        "disk_mb": 142.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 525.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "same_size_mtime_edit",
-        "tool": "forge",
-        "status": "FAIL",
-        "elapsed_s": 0.062,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 40.3,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.97,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "same_size_mtime_revert",
-        "tool": "forge",
-        "status": "FAIL",
-        "elapsed_s": 0.062,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 40.2,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.97,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "worktree_seed",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 3.344,
-        "cpu_s": 10.27,
-        "peak_rss_mb": 404.9,
-        "disk_mb": 130.7,
-        "binary_size_mb": 4.2,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 242.72,
-          "cpu_daemon_s": 8.4813
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "fresh_worktree",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.688,
-        "cpu_s": 0.68,
-        "peak_rss_mb": 338.5,
-        "disk_mb": 136.6,
-        "binary_size_mb": 4.2,
-        "runs": [
-          0.688,
-          0.683,
-          0.692
-        ],
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 648.47,
-          "cpu_daemon_s": 0.0016
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "unchanged_test",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.064,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 362.5,
-        "disk_mb": 132.0,
-        "binary_size_mb": 4.2,
-        "runs": [
-          0.065,
-          0.064,
-          0.061,
-          0.062,
-          0.067
-        ],
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 294.95,
-          "cpu_daemon_s": 0.0011
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "single_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.982,
-        "cpu_s": 1.21,
-        "peak_rss_mb": 366.7,
-        "disk_mb": 145.5,
-        "binary_size_mb": 4.13,
-        "runs": [
-          0.982
-        ],
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 294.06,
-          "cpu_daemon_s": 1.009
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "revert_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.609,
-        "cpu_s": 1.16,
-        "peak_rss_mb": 368.6,
-        "disk_mb": 145.5,
-        "binary_size_mb": 4.13,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 294.06,
-          "cpu_daemon_s": 1.0144
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "parallel_4_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 2.943,
-        "cpu_s": 14.37,
-        "peak_rss_mb": 563.6,
-        "disk_mb": 249.4,
-        "binary_size_mb": 4.13,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 643.13,
-          "cpu_daemon_s": 11.3138
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "parallel_4_revert",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.749,
-        "cpu_s": 4.43,
-        "peak_rss_mb": 568.1,
-        "disk_mb": 249.4,
-        "binary_size_mb": 4.13,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 643.13,
-          "cpu_daemon_s": 3.7313
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "same_size_mtime_edit",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.695,
-        "cpu_s": 1.21,
-        "peak_rss_mb": 447.6,
-        "disk_mb": 147.5,
-        "binary_size_mb": 4.13,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 296.04,
-          "cpu_daemon_s": 1.0379
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "defaults",
-        "scenario": "same_size_mtime_revert",
-        "tool": "whizzler",
-        "status": "ok",
-        "elapsed_s": 0.674,
-        "cpu_s": 1.18,
-        "peak_rss_mb": 448.9,
-        "disk_mb": 147.5,
-        "binary_size_mb": 4.13,
-        "extra": {
-          "llvm_fallbacks": 0,
-          "disk_logical_mb": 296.04,
-          "cpu_daemon_s": 1.0006
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 3.532,
-        "cpu_s": 19.25,
-        "peak_rss_mb": 391.6,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 3.501,
-        "cpu_s": 19.23,
-        "peak_rss_mb": 383.0,
-        "disk_mb": 624.3,
-        "binary_size_mb": 4.09,
-        "runs": [
-          3.55,
-          3.501,
-          3.456
-        ],
-        "extra": {
-          "disk_logical_mb": 624.3,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.103,
-        "cpu_s": 0.09,
-        "peak_rss_mb": 40.7,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "runs": [
-          0.106,
-          0.099,
-          0.104,
-          0.103,
-          0.1
-        ],
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.883,
-        "cpu_s": 1.34,
-        "peak_rss_mb": 301.6,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "runs": [
-          0.883
-        ],
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 0.903,
-        "cpu_s": 1.36,
-        "peak_rss_mb": 305.9,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.086,
-        "cpu_s": 6.19,
-        "peak_rss_mb": 1231.4,
-        "disk_mb": 624.3,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 624.3,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "cargo",
-        "status": "ok",
-        "elapsed_s": 1.073,
-        "cpu_s": 6.18,
-        "peak_rss_mb": 1218.1,
-        "disk_mb": 624.3,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 624.3,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "cargo",
-        "status": "FAIL",
-        "elapsed_s": 0.117,
-        "cpu_s": 0.1,
-        "peak_rss_mb": 40.5,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "cargo",
-        "status": "FAIL",
-        "elapsed_s": 0.107,
-        "cpu_s": 0.1,
-        "peak_rss_mb": 40.2,
-        "disk_mb": 156.1,
-        "binary_size_mb": 4.09,
-        "extra": {
-          "disk_logical_mb": 156.07,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 4.418,
-        "cpu_s": 22.09,
-        "peak_rss_mb": 383.6,
-        "disk_mb": 198.8,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 312.01,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.901,
-        "cpu_s": 1.65,
-        "peak_rss_mb": 41.9,
-        "disk_mb": 207.2,
-        "binary_size_mb": 4.05,
-        "runs": [
-          0.92,
-          0.901,
-          0.899
-        ],
-        "extra": {
-          "disk_logical_mb": 734.56,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.128,
-        "cpu_s": 0.12,
-        "peak_rss_mb": 40.7,
-        "disk_mb": 198.9,
-        "binary_size_mb": 4.05,
-        "runs": [
-          0.128,
-          0.124,
-          0.133,
-          0.126,
-          0.132
-        ],
-        "extra": {
-          "disk_logical_mb": 312.09,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 1.409,
-        "cpu_s": 1.88,
-        "peak_rss_mb": 300.9,
-        "disk_mb": 218.7,
-        "binary_size_mb": 4.05,
-        "runs": [
-          1.409
-        ],
-        "extra": {
-          "disk_logical_mb": 312.32,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.273,
-        "cpu_s": 0.26,
-        "peak_rss_mb": 91.3,
-        "disk_mb": 191.9,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 305.09,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 3.317,
-        "cpu_s": 8.38,
-        "peak_rss_mb": 1218.0,
-        "disk_mb": 260.6,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 747.62,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "kache",
-        "status": "ok",
-        "elapsed_s": 0.47,
-        "cpu_s": 1.15,
-        "peak_rss_mb": 365.7,
-        "disk_mb": 190.7,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 718.89,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "kache",
-        "status": "FAIL",
-        "elapsed_s": 0.126,
-        "cpu_s": 0.11,
-        "peak_rss_mb": 40.2,
-        "disk_mb": 230.8,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 344.84,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "kache",
-        "status": "FAIL",
-        "elapsed_s": 0.124,
-        "cpu_s": 0.11,
-        "peak_rss_mb": 40.0,
-        "disk_mb": 230.8,
-        "binary_size_mb": 4.05,
-        "extra": {
-          "disk_logical_mb": 344.84,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "worktree_seed",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 2.714,
-        "cpu_s": 17.17,
-        "peak_rss_mb": 406.0,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.92,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "fresh_worktree",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.923,
-        "cpu_s": 2.21,
-        "peak_rss_mb": 313.3,
-        "disk_mb": 142.0,
-        "binary_size_mb": 3.57,
-        "runs": [
-          0.923,
-          0.907,
-          0.955
-        ],
-        "extra": {
-          "disk_logical_mb": 525.86,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "unchanged_test",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.067,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 40.3,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "runs": [
-          0.07,
-          0.066,
-          0.063,
-          0.067,
-          0.068
-        ],
-        "extra": {
-          "disk_logical_mb": 203.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "single_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.496,
-        "cpu_s": 1.07,
-        "peak_rss_mb": 314.3,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "runs": [
-          0.496
-        ],
-        "extra": {
-          "disk_logical_mb": 203.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "revert_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.506,
-        "cpu_s": 1.09,
-        "peak_rss_mb": 311.8,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.93,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_edit",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 0.77,
-        "cpu_s": 4.75,
-        "peak_rss_mb": 1205.3,
-        "disk_mb": 142.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 525.89,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "parallel_4_revert",
-        "tool": "forge",
-        "status": "ok",
-        "elapsed_s": 1.168,
-        "cpu_s": 4.6,
-        "peak_rss_mb": 1214.3,
-        "disk_mb": 142.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 525.89,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_edit",
-        "tool": "forge",
-        "status": "FAIL",
-        "elapsed_s": 0.067,
-        "cpu_s": 0.06,
-        "peak_rss_mb": 40.0,
-        "disk_mb": 108.0,
-        "binary_size_mb": 3.57,
-        "extra": {
-          "disk_logical_mb": 203.95,
-          "cpu_daemon_s": 0.0
-        }
-      },
-      {
-        "repo": "ripgrep",
-        "profile": "debug",
-        "concurrency": "matched",
-        "scenario": "same_size_mtime_revert",
-        "tool": "forge",
-        "status": "FAIL",
-        "elapsed_s": 0.059,
-        "cpu_s": 0.06,
+        "elapsed_s": 0.075,
+        "cpu_s": 0.07,
         "peak_rss_mb": 40.6,
         "disk_mb": 108.0,
         "binary_size_mb": 3.57,
+        "runs": [
+          0.069,
+          0.073,
+          0.081,
+          0.083,
+          0.075
+        ],
         "extra": {
           "disk_logical_mb": 203.95,
           "cpu_daemon_s": 0.0
@@ -3777,178 +1757,283 @@
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
+        "scenario": "single_edit",
+        "tool": "forge",
+        "status": "ok",
+        "elapsed_s": 0.558,
+        "cpu_s": 1.17,
+        "peak_rss_mb": 312.7,
+        "disk_mb": 108.0,
+        "binary_size_mb": 3.57,
+        "runs": [
+          0.558
+        ],
+        "extra": {
+          "disk_logical_mb": 203.95,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
+        "scenario": "revert_edit",
+        "tool": "forge",
+        "status": "ok",
+        "elapsed_s": 0.526,
+        "cpu_s": 1.1,
+        "peak_rss_mb": 309.3,
+        "disk_mb": 108.0,
+        "binary_size_mb": 3.57,
+        "extra": {
+          "disk_logical_mb": 203.95,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
+        "scenario": "parallel_4_edit",
+        "tool": "forge",
+        "status": "ok",
+        "elapsed_s": 0.868,
+        "cpu_s": 5.35,
+        "peak_rss_mb": 1182.1,
+        "disk_mb": 142.0,
+        "binary_size_mb": 3.57,
+        "extra": {
+          "disk_logical_mb": 525.93,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
+        "scenario": "parallel_4_revert",
+        "tool": "forge",
+        "status": "ok",
+        "elapsed_s": 1.192,
+        "cpu_s": 4.76,
+        "peak_rss_mb": 1226.9,
+        "disk_mb": 142.0,
+        "binary_size_mb": 3.57,
+        "extra": {
+          "disk_logical_mb": 525.93,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
+        "scenario": "same_size_mtime_edit",
+        "tool": "forge",
+        "status": "FAIL",
+        "elapsed_s": 0.068,
+        "cpu_s": 0.06,
+        "peak_rss_mb": 40.2,
+        "disk_mb": 108.0,
+        "binary_size_mb": 3.57,
+        "extra": {
+          "disk_logical_mb": 203.97,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
+        "scenario": "same_size_mtime_revert",
+        "tool": "forge",
+        "status": "FAIL",
+        "elapsed_s": 0.064,
+        "cpu_s": 0.06,
+        "peak_rss_mb": 40.8,
+        "disk_mb": 108.0,
+        "binary_size_mb": 3.57,
+        "extra": {
+          "disk_logical_mb": 203.97,
+          "cpu_daemon_s": 0.0
+        }
+      },
+      {
+        "repo": "ripgrep",
+        "profile": "debug",
+        "concurrency": "defaults",
         "scenario": "worktree_seed",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 3.238,
-        "cpu_s": 10.83,
-        "peak_rss_mb": 412.4,
+        "elapsed_s": 3.744,
+        "cpu_s": 11.54,
+        "peak_rss_mb": 668.0,
         "disk_mb": 130.5,
         "binary_size_mb": 4.2,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 242.57,
-          "cpu_daemon_s": 9.0947
+          "disk_logical_mb": 260.46,
+          "cpu_daemon_s": 9.815
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "fresh_worktree",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.696,
-        "cpu_s": 0.69,
-        "peak_rss_mb": 346.0,
+        "elapsed_s": 0.636,
+        "cpu_s": 0.75,
+        "peak_rss_mb": 605.2,
         "disk_mb": 136.4,
         "binary_size_mb": 4.2,
         "runs": [
-          0.699,
-          0.687,
-          0.696
+          0.635,
+          0.636,
+          0.651
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 648.3,
-          "cpu_daemon_s": 0.0015
+          "disk_logical_mb": 648.52,
+          "cpu_daemon_s": 0.0029
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "unchanged_test",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.064,
+        "elapsed_s": 0.063,
         "cpu_s": 0.06,
-        "peak_rss_mb": 370.4,
+        "peak_rss_mb": 629.2,
         "disk_mb": 131.8,
         "binary_size_mb": 4.2,
         "runs": [
+          0.063,
+          0.069,
           0.065,
-          0.06,
-          0.065,
-          0.06,
-          0.064
+          0.062,
+          0.062
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 294.79,
-          "cpu_daemon_s": 0.0009
+          "disk_logical_mb": 294.83,
+          "cpu_daemon_s": 0.0019
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "single_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 1.028,
-        "cpu_s": 1.24,
-        "peak_rss_mb": 374.2,
+        "elapsed_s": 1.147,
+        "cpu_s": 1.14,
+        "peak_rss_mb": 630.6,
         "disk_mb": 145.3,
         "binary_size_mb": 4.13,
         "runs": [
-          1.028
+          1.147
         ],
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 293.89,
-          "cpu_daemon_s": 1.0219
+          "disk_logical_mb": 293.95,
+          "cpu_daemon_s": 0.9731
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "revert_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.621,
-        "cpu_s": 1.21,
-        "peak_rss_mb": 375.8,
+        "elapsed_s": 0.771,
+        "cpu_s": 1.14,
+        "peak_rss_mb": 632.4,
         "disk_mb": 145.3,
         "binary_size_mb": 4.13,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 293.89,
-          "cpu_daemon_s": 1.0414
+          "disk_logical_mb": 293.95,
+          "cpu_daemon_s": 0.9633
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "parallel_4_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 3.177,
-        "cpu_s": 14.02,
-        "peak_rss_mb": 834.5,
-        "disk_mb": 243.6,
+        "elapsed_s": 3.51,
+        "cpu_s": 16.8,
+        "peak_rss_mb": 786.7,
+        "disk_mb": 247.6,
         "binary_size_mb": 4.13,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 649.18,
-          "cpu_daemon_s": 9.9219
+          "disk_logical_mb": 641.37,
+          "cpu_daemon_s": 13.842
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "parallel_4_revert",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.741,
-        "cpu_s": 4.41,
-        "peak_rss_mb": 606.8,
-        "disk_mb": 243.6,
+        "elapsed_s": 0.857,
+        "cpu_s": 3.86,
+        "peak_rss_mb": 795.0,
+        "disk_mb": 247.6,
         "binary_size_mb": 4.13,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 649.18,
-          "cpu_daemon_s": 3.7494
+          "disk_logical_mb": 641.37,
+          "cpu_daemon_s": 3.1989
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "same_size_mtime_edit",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.689,
-        "cpu_s": 1.21,
-        "peak_rss_mb": 485.8,
-        "disk_mb": 153.5,
+        "elapsed_s": 0.883,
+        "cpu_s": 1.13,
+        "peak_rss_mb": 674.5,
+        "disk_mb": 145.5,
         "binary_size_mb": 4.13,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 302.09,
-          "cpu_daemon_s": 1.0343
+          "disk_logical_mb": 294.06,
+          "cpu_daemon_s": 0.9324
         }
       },
       {
         "repo": "ripgrep",
         "profile": "debug",
-        "concurrency": "matched",
+        "concurrency": "defaults",
         "scenario": "same_size_mtime_revert",
         "tool": "whizzler",
         "status": "ok",
-        "elapsed_s": 0.684,
-        "cpu_s": 1.22,
-        "peak_rss_mb": 487.1,
-        "disk_mb": 153.5,
+        "elapsed_s": 0.821,
+        "cpu_s": 1.09,
+        "peak_rss_mb": 676.1,
+        "disk_mb": 145.5,
         "binary_size_mb": 4.13,
         "extra": {
           "llvm_fallbacks": 0,
-          "disk_logical_mb": 302.09,
-          "cpu_daemon_s": 1.0354
+          "disk_logical_mb": 294.06,
+          "cpu_daemon_s": 0.9022
         }
       }
     ]
@@ -4096,90 +2181,90 @@
             "contenders": {
               "whizzler_v2": {
                 "status": "ok",
-                "median_ms": 69.29,
-                "min_ms": 64.01,
-                "mean_ms": 68.79,
-                "stdev_ms": 2.19,
+                "median_ms": 68.3,
+                "min_ms": 65.24,
+                "mean_ms": 67.81,
+                "stdev_ms": 1.61,
                 "runs_ms": [
-                  68.73,
-                  70.5,
-                  69.47,
-                  64.76,
-                  69.19,
-                  70.25,
-                  71.38,
-                  69.15,
-                  69.44,
-                  64.01,
-                  69.4,
-                  69.18
+                  68.14,
+                  69.03,
+                  65.24,
+                  68.17,
+                  65.39,
+                  66.06,
+                  69.62,
+                  68.43,
+                  68.98,
+                  68.63,
+                  66.36,
+                  69.7
                 ],
                 "warmup_ms": [
-                  70.35,
-                  69.66
+                  77.39,
+                  67.82
                 ],
-                "binary_size_kb": 464.1,
-                "build_ms": 199.8,
+                "binary_size_kb": 464.6,
+                "build_ms": 247.5,
                 "trace_sha256": "3cd0c4b7b0c1d17807bd56ad3195ea0cd5a1b979d2ed074849c408a4aed478e9",
                 "trace_match": true,
-                "vs_llvm": 1.548
+                "vs_llvm": 1.577
               },
               "forge": {
                 "status": "ok",
-                "median_ms": 138.19,
-                "min_ms": 136.45,
-                "mean_ms": 138.51,
-                "stdev_ms": 1.86,
+                "median_ms": 137.7,
+                "min_ms": 134.07,
+                "mean_ms": 140.71,
+                "stdev_ms": 6.87,
                 "runs_ms": [
-                  137.3,
-                  138.08,
-                  136.73,
-                  136.57,
-                  141.45,
-                  138.32,
-                  142.22,
-                  138.29,
-                  136.45,
-                  140.02,
-                  138.72,
-                  137.99
+                  159.28,
+                  145.93,
+                  137.73,
+                  137.28,
+                  134.07,
+                  141.13,
+                  137.27,
+                  137.68,
+                  134.85,
+                  144.72,
+                  141.06,
+                  137.48
                 ],
                 "warmup_ms": [
-                  157.06,
-                  140.43
+                  142.61,
+                  140.48
                 ],
                 "binary_size_kb": 416.8,
-                "build_ms": 148.2,
+                "build_ms": 495.3,
                 "trace_sha256": "3cd0c4b7b0c1d17807bd56ad3195ea0cd5a1b979d2ed074849c408a4aed478e9",
                 "trace_match": true,
-                "vs_llvm": 0.776
+                "vs_llvm": 0.782
               },
               "cargo_llvm": {
                 "status": "ok",
-                "median_ms": 107.27,
-                "min_ms": 104.6,
-                "mean_ms": 107.7,
-                "stdev_ms": 2.28,
+                "median_ms": 107.72,
+                "min_ms": 104.75,
+                "mean_ms": 107.74,
+                "stdev_ms": 1.82,
                 "runs_ms": [
-                  105.27,
-                  106.04,
-                  105.53,
-                  109.37,
-                  104.6,
-                  110.72,
-                  110.83,
-                  106.49,
-                  106.02,
-                  108.05,
-                  109.88,
-                  109.52
+                  109.34,
+                  110.69,
+                  107.98,
+                  108.44,
+                  106.77,
+                  107.12,
+                  104.75,
+                  105.19,
+                  109.99,
+                  107.46,
+                  106.36,
+                  108.77
                 ],
                 "warmup_ms": [
-                  107.85,
-                  107.1
+                  114.75,
+                  123.34
                 ],
                 "binary_size_kb": 447.4,
-                "build_ms": 266.3,
+                "build_ms": 257.3,
                 "trace_sha256": "3cd0c4b7b0c1d17807bd56ad3195ea0cd5a1b979d2ed074849c408a4aed478e9",
                 "trace_match": true,
                 "vs_llvm": 1.0
@@ -6579,147 +4664,147 @@
             "contenders": {
               "whizzler_v2": {
                 "status": "ok",
-                "median_ms": 151.6,
-                "min_ms": 150.72,
-                "mean_ms": 152.16,
-                "stdev_ms": 2.04,
+                "median_ms": 163.62,
+                "min_ms": 156.27,
+                "mean_ms": 161.95,
+                "stdev_ms": 3.86,
                 "runs_ms": [
-                  152.22,
-                  150.72,
-                  151.9,
-                  151.26,
-                  157.08,
-                  158.19,
-                  151.56,
-                  150.8,
-                  151.12,
-                  151.13,
-                  151.91,
-                  151.77,
-                  151.38,
-                  151.81,
-                  151.63,
-                  151.57,
-                  151.12,
-                  151.77
+                  163.66,
+                  158.16,
+                  157.42,
+                  163.76,
+                  157.92,
+                  164.74,
+                  160.17,
+                  159.26,
+                  165.32,
+                  169.98,
+                  158.64,
+                  163.9,
+                  157.31,
+                  163.58,
+                  163.88,
+                  166.18,
+                  164.95,
+                  156.27
                 ],
                 "warmup_ms": [
-                  500.97,
-                  159.1
+                  508.36,
+                  164.63
                 ],
                 "binary_size_kb": 352.1,
-                "build_ms": 2039.3,
+                "build_ms": 2243.0,
                 "output_sha256": "571f12f20e0cb47ecfebc84a48790b3be19dddf13bd6d176c73975088e0cf2fb",
                 "output_match": true,
-                "vs_llvm": 2.927
+                "vs_llvm": 2.991
               },
               "forge": {
                 "status": "ok",
-                "median_ms": 244.29,
-                "min_ms": 243.58,
-                "mean_ms": 244.88,
-                "stdev_ms": 2.12,
+                "median_ms": 300.0,
+                "min_ms": 241.61,
+                "mean_ms": 316.25,
+                "stdev_ms": 137.35,
                 "runs_ms": [
-                  244.48,
-                  253.04,
-                  245.51,
-                  245.12,
-                  244.06,
-                  244.23,
-                  243.9,
-                  244.31,
-                  244.54,
-                  243.91,
-                  244.1,
-                  243.58,
-                  244.47,
-                  245.18,
-                  243.69,
-                  244.27,
-                  245.47,
-                  244.01
+                  242.75,
+                  301.25,
+                  300.54,
+                  299.63,
+                  299.74,
+                  300.2,
+                  243.73,
+                  243.02,
+                  318.16,
+                  855.56,
+                  242.06,
+                  302.66,
+                  300.94,
+                  298.88,
+                  241.61,
+                  299.79,
+                  301.12,
+                  300.81
                 ],
                 "warmup_ms": [
-                  640.17,
-                  254.06
+                  692.99,
+                  299.75
                 ],
                 "binary_size_kb": 328.1,
-                "build_ms": 1542.6,
+                "build_ms": 1651.2,
                 "output_sha256": "571f12f20e0cb47ecfebc84a48790b3be19dddf13bd6d176c73975088e0cf2fb",
                 "output_match": true,
-                "vs_llvm": 1.817
+                "vs_llvm": 1.631
               },
               "cargo_llvm": {
                 "status": "ok",
-                "median_ms": 443.79,
-                "min_ms": 440.64,
-                "mean_ms": 458.47,
-                "stdev_ms": 23.2,
+                "median_ms": 489.43,
+                "min_ms": 437.76,
+                "mean_ms": 478.26,
+                "stdev_ms": 24.35,
                 "runs_ms": [
-                  445.74,
-                  442.63,
-                  442.47,
-                  440.64,
-                  486.48,
-                  493.03,
-                  441.09,
-                  443.43,
-                  440.65,
-                  443.55,
-                  443.79,
-                  443.79,
-                  496.17,
-                  493.17,
-                  496.18,
-                  443.35,
-                  443.86,
-                  472.36
+                  490.0,
+                  491.57,
+                  493.22,
+                  438.32,
+                  489.23,
+                  489.69,
+                  438.12,
+                  505.97,
+                  490.63,
+                  490.0,
+                  489.51,
+                  439.46,
+                  437.76,
+                  488.49,
+                  489.35,
+                  486.8,
+                  507.1,
+                  453.39
                 ],
                 "warmup_ms": [
-                  861.71,
-                  442.94
+                  830.21,
+                  490.01
                 ],
                 "binary_size_kb": 295.6,
-                "build_ms": 3614.7,
+                "build_ms": 3572.9,
                 "output_sha256": "571f12f20e0cb47ecfebc84a48790b3be19dddf13bd6d176c73975088e0cf2fb",
                 "output_match": true,
                 "vs_llvm": 1.0
               },
               "clang_c": {
                 "status": "ok",
-                "median_ms": 452.05,
-                "min_ms": 446.99,
-                "mean_ms": 452.02,
-                "stdev_ms": 2.32,
+                "median_ms": 446.8,
+                "min_ms": 445.18,
+                "mean_ms": 448.73,
+                "stdev_ms": 6.06,
                 "runs_ms": [
-                  452.02,
-                  451.46,
-                  449.22,
-                  452.28,
-                  446.99,
-                  450.86,
-                  458.15,
-                  452.08,
-                  453.28,
-                  451.35,
-                  453.48,
-                  452.66,
-                  453.32,
-                  453.63,
-                  451.75,
-                  451.22,
-                  453.39,
-                  449.26
+                  446.38,
+                  448.12,
+                  446.83,
+                  450.22,
+                  448.07,
+                  447.49,
+                  445.97,
+                  446.18,
+                  453.82,
+                  471.71,
+                  447.76,
+                  446.66,
+                  445.18,
+                  446.25,
+                  446.77,
+                  446.13,
+                  447.26,
+                  446.28
                 ],
                 "warmup_ms": [
-                  754.18,
-                  452.7
+                  815.06,
+                  448.0
                 ],
                 "binary_size_kb": 33.0,
-                "build_ms": 62.6,
+                "build_ms": 80.4,
                 "output_sha256": "571f12f20e0cb47ecfebc84a48790b3be19dddf13bd6d176c73975088e0cf2fb",
                 "output_match": true,
-                "vs_llvm": 0.982
+                "vs_llvm": 1.095
               }
             }
           },
@@ -7098,8 +5183,8 @@
     }
   },
   "raw_tsv": {
-    "summary_tsv": "repo\ttier\tprofile\tmode\tworkflow\ttool\telapsed_s\tcpu_s\tcpu_daemon_s\tcpu_total_s\tpeak_rss_mb\tdisk_dedup_mb\tdisk_logical_mb\tbinary_size_mb\tllvm_fallbacks\tstatus\nomp-diff\tsmall\tdebug\tdefaults\tcold_debug\tcargo\t1.2633\t2.0451\t0.0\t2.0451\t303.64\t7.86\t7.86\t\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tcold_debug\tkache\t2.1211\t2.892\t0.0\t2.892\t305.47\t11.89\t18.24\t\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tcold_debug\tforge\t0.9438\t1.8441\t0.0\t1.8441\t305.06\t7.39\t14.27\t\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tcold_debug\twhizzler\t1.2105\t0.2933\t1.8913\t2.1846\t268.28\t7.64\t14.7\t\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tcold_debug\tcargo\t1.2248\t2.0347\t0.0\t2.0347\t301.02\t7.86\t7.86\t\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tcold_debug\tkache\t2.0768\t2.8631\t0.0\t2.8631\t300.33\t11.26\t18.24\t\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tcold_debug\tforge\t0.9309\t1.8541\t0.0\t1.8541\t306.23\t7.39\t14.27\t\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tcold_debug\twhizzler\t1.1763\t0.2907\t1.8867\t2.1773\t268.12\t7.65\t14.71\t\t0\tPASS\nomp-diff\tsmall\trelease\tdefaults\tcold_release\tcargo\t1.516\t1.678\t0.0\t1.678\t265.05\t5.07\t5.07\t\t\tPASS\nomp-diff\tsmall\trelease\tdefaults\tcold_release\tkache\t2.3474\t2.5016\t0.0\t2.5016\t265.3\t8.41\t14.21\t\t\tPASS\nomp-diff\tsmall\trelease\tdefaults\tcold_release\tforge\t0.8639\t1.8192\t0.0\t1.8192\t284.66\t5.38\t10.46\t\t\tPASS\nomp-diff\tsmall\trelease\tdefaults\tcold_release\twhizzler\t1.2994\t0.2382\t2.4683\t2.7065\t282.44\t19.19\t37.94\t\t0\tPASS\nomp-diff\tsmall\trelease\tmatched\tcold_release\tcargo\t1.4831\t1.6546\t0.0\t1.6546\t265.12\t5.07\t5.07\t\t\tPASS\nomp-diff\tsmall\trelease\tmatched\tcold_release\tkache\t2.4107\t2.5221\t0.0\t2.5221\t265.31\t8.75\t14.21\t\t\tPASS\nomp-diff\tsmall\trelease\tmatched\tcold_release\tforge\t0.8935\t1.8438\t0.0\t1.8438\t302.38\t5.38\t10.46\t\t\tPASS\nomp-diff\tsmall\trelease\tmatched\tcold_release\twhizzler\t1.319\t0.2381\t2.5027\t2.7408\t281.64\t19.19\t37.94\t\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tcold_debug\tcargo\t4.1456\t16.0984\t0.0\t16.0984\t384.95\t164.32\t179.3\t14.974\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tcold_debug\tkache\t6.1942\t19.4282\t0.0\t19.4282\t380.75\t235.28\t392.39\t14.916\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tcold_debug\tforge\t2.9856\t14.6562\t0.0\t14.6562\t411.62\t111.34\t210.46\t12.438\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tcold_debug\twhizzler\t3.4437\t1.4931\t6.6881\t8.1812\t379.39\t148.07\t329.54\t14.97\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tcold_debug\tcargo\t3.6068\t16.705\t0.0\t16.705\t383.84\t164.32\t179.29\t14.973\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tcold_debug\tkache\t4.8798\t19.9736\t0.0\t19.9736\t384.34\t235.03\t392.14\t14.916\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tcold_debug\tforge\t2.7812\t14.6004\t0.0\t14.6004\t412.84\t111.34\t210.46\t12.438\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tcold_debug\twhizzler\t3.2119\t1.5317\t6.3979\t7.9296\t381.56\t148.06\t326.47\t14.97\t0\tPASS\nripgrep\tmedium\trelease\tdefaults\tcold_release\tcargo\t7.5868\t54.7735\t0.0\t54.7735\t690.09\t118.55\t125.0\t6.456\t\tPASS\nripgrep\tmedium\trelease\tdefaults\tcold_release\tkache\t8.594\t58.476\t0.0\t58.476\t729.61\t171.12\t276.55\t6.414\t\tPASS\nripgrep\tmedium\trelease\tdefaults\tcold_release\tforge\t3.881\t21.251\t0.0\t21.251\t574.62\t62.93\t119.62\t3.98\t\tPASS\nripgrep\tmedium\trelease\tdefaults\tcold_release\twhizzler\t6.3232\t1.4878\t27.5595\t29.0473\t392.8\t131.14\t254.39\t11.276\t0\tPASS\nripgrep\tmedium\trelease\tmatched\tcold_release\tcargo\t7.5114\t55.1733\t0.0\t55.1733\t714.02\t118.52\t124.98\t6.456\t\tPASS\nripgrep\tmedium\trelease\tmatched\tcold_release\tkache\t8.5618\t58.785\t0.0\t58.785\t702.44\t171.11\t276.54\t6.414\t\tPASS\nripgrep\tmedium\trelease\tmatched\tcold_release\tforge\t3.7701\t21.1713\t0.0\t21.1713\t583.61\t62.93\t119.61\t3.98\t\tPASS\nripgrep\tmedium\trelease\tmatched\tcold_release\twhizzler\t6.3567\t1.4728\t27.6543\t29.1271\t395.94\t130.97\t254.22\t11.276\t0\tPASS\njust\tlarge\tdebug\tdefaults\tcold_debug\tcargo\t7.5067\t42.6046\t0.0\t42.6046\t757.95\t370.66\t396.34\t25.672\t\tPASS\njust\tlarge\tdebug\tdefaults\tcold_debug\tkache\t10.4412\t46.8583\t0.0\t46.8583\t769.28\t489.78\t855.61\t25.597\t\tPASS\njust\tlarge\tdebug\tdefaults\tcold_debug\tforge\t5.422\t37.7546\t0.0\t37.7546\t657.92\t251.39\t481.41\t20.308\t\tPASS\njust\tlarge\tdebug\tdefaults\tcold_debug\twhizzler\t6.5736\t6.4661\t17.9974\t24.4634\t653.17\t279.51\t608.2\t26.293\t0\tPASS\njust\tlarge\tdebug\tmatched\tcold_debug\tcargo\t7.4137\t42.4352\t0.0\t42.4352\t760.02\t370.64\t396.32\t25.672\t\tPASS\njust\tlarge\tdebug\tmatched\tcold_debug\tkache\t9.8054\t47.7352\t0.0\t47.7352\t770.22\t489.77\t855.61\t25.597\t\tPASS\njust\tlarge\tdebug\tmatched\tcold_debug\tforge\t5.2524\t37.8135\t0.0\t37.8135\t663.25\t251.37\t481.39\t20.308\t\tPASS\njust\tlarge\tdebug\tmatched\tcold_debug\twhizzler\t6.5829\t5.0462\t19.4518\t24.498\t434.72\t279.32\t589.08\t26.293\t0\tPASS\njust\tlarge\trelease\tdefaults\tcold_release\tcargo\t40.7545\t85.1002\t0.0\t85.1002\t1007.77\t134.16\t139.66\t4.9\t\tPASS\njust\tlarge\trelease\tdefaults\tcold_release\tkache\t41.9394\t88.4034\t0.0\t88.4034\t1007.45\t174.23\t309.84\t4.884\t\tPASS\njust\tlarge\trelease\tdefaults\tcold_release\tforge\t7.1886\t51.003\t0.0\t51.003\t868.8\t136.75\t246.69\t5.025\t\tPASS\njust\tlarge\trelease\tdefaults\tcold_release\twhizzler\t13.3645\t4.4144\t18.0352\t22.4497\t442.55\t189.14\t380.43\t10.565\t0\tPASS\njust\tlarge\trelease\tmatched\tcold_release\tcargo\t40.5158\t85.1168\t0.0\t85.1168\t1007.28\t134.16\t139.66\t4.9\t\tPASS\njust\tlarge\trelease\tmatched\tcold_release\tkache\t41.7993\t88.1753\t0.0\t88.1753\t1007.31\t174.26\t309.65\t4.884\t\tPASS\njust\tlarge\trelease\tmatched\tcold_release\tforge\t7.1029\t49.9621\t0.0\t49.9621\t861.02\t136.74\t246.68\t5.025\t\tPASS\njust\tlarge\trelease\tmatched\tcold_release\twhizzler\t13.0655\t4.9549\t16.6767\t21.6316\t555.56\t191.57\t382.85\t10.565\t0\tPASS\nhelix\theavy\tdebug\tdefaults\tcold_debug\tcargo\t21.7785\t128.788\t0.0\t128.788\t1237.42\t1542.72\t1654.84\t111.778\t\tPASS\nhelix\theavy\tdebug\tdefaults\tcold_debug\tkache\t29.9645\t140.3279\t0.0\t140.3279\t1799.56\t1917.59\t3327.88\t111.518\t\tPASS\nhelix\theavy\tdebug\tdefaults\tcold_debug\tforge\t15.1221\t108.0777\t0.0\t108.0777\t1446.53\t971.46\t1901.38\t86.443\t\tPASS\nhelix\theavy\tdebug\tdefaults\tcold_debug\twhizzler\t18.2491\t12.9908\t55.697\t68.6878\t518.97\t1078.8\t2291.84\t115.229\t0\tPASS\nhelix\theavy\tdebug\tmatched\tcold_debug\tcargo\t21.9915\t127.081\t0.0\t127.081\t1236.48\t1542.7\t1654.82\t111.777\t\tPASS\nhelix\theavy\tdebug\tmatched\tcold_debug\tkache\t29.3874\t143.112\t0.0\t143.112\t1762.5\t1917.57\t3327.73\t111.518\t\tPASS\nhelix\theavy\tdebug\tmatched\tcold_debug\tforge\t14.8857\t107.5985\t0.0\t107.5985\t1430.0\t971.41\t1901.3\t86.443\t\tPASS\nhelix\theavy\tdebug\tmatched\tcold_debug\twhizzler\t18.3203\t13.4803\t57.2442\t70.7245\t529.81\t1075.68\t2403.93\t115.228\t0\tPASS\nhelix\theavy\trelease\tdefaults\tcold_release\tcargo\t41.8847\t377.5052\t0.0\t377.5052\t1738.25\t486.71\t513.92\t26.53\t\tPASS\nhelix\theavy\trelease\tdefaults\tcold_release\tkache\t45.7491\t392.5951\t0.0\t392.5951\t1730.47\t523.85\t1025.21\t26.419\t\tPASS\nhelix\theavy\trelease\tdefaults\tcold_release\tforge\t21.7312\t167.2689\t0.0\t167.2689\t1773.55\t463.26\t785.0\t16.132\t\tPASS\nhelix\theavy\trelease\tdefaults\tcold_release\twhizzler\t135.7525\t16.216\t288.3601\t304.5761\t485.56\t672.57\t1329.7\t55.209\t0\tPASS\nhelix\theavy\trelease\tmatched\tcold_release\tcargo\t43.1608\t381.6136\t0.0\t381.6136\t1772.19\t486.69\t513.89\t26.53\t\tPASS\nhelix\theavy\trelease\tmatched\tcold_release\tkache\t45.3665\t390.3643\t0.0\t390.3643\t1745.47\t523.8\t1024.77\t26.419\t\tPASS\nhelix\theavy\trelease\tmatched\tcold_release\tforge\t21.8921\t165.1515\t0.0\t165.1515\t1766.12\t463.21\t784.92\t16.117\t\tPASS\nhelix\theavy\trelease\tmatched\tcold_release\twhizzler\t135.5787\t15.5888\t284.1769\t299.7657\t518.31\t676.29\t1333.4\t55.209\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tworktree_seed\tcargo\t1.8112\t2.2565\t0.0\t2.2565\t302.08\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tfresh_worktree\tcargo\t1.4529\t2.2205\t0.0\t2.2205\t307.2\t34.34\t34.34\t1.642\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tunchanged_test\tcargo\t0.1677\t0.1562\t0.0\t0.1562\t121.78\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsingle_edit\tcargo\t0.4055\t0.6868\t0.0\t0.6868\t166.92\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\trevert_edit\tcargo\t0.4109\t0.6863\t0.0\t0.6863\t167.56\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_edit\tcargo\t0.724\t3.0176\t0.0\t3.0176\t648.67\t34.34\t34.34\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_revert\tcargo\t0.7142\t3.0128\t0.0\t3.0128\t643.09\t34.34\t34.34\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_edit\tcargo\t0.4074\t0.6819\t0.0\t0.6819\t166.06\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_revert\tcargo\t0.4392\t0.7115\t0.0\t0.7115\t167.23\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tworktree_seed\tkache\t2.6228\t3.2487\t0.0\t3.2487\t305.33\t19.34\t32.3\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tfresh_worktree\tkache\t1.0683\t1.0377\t0.0\t1.0377\t121.81\t19.72\t71.2\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tunchanged_test\tkache\t0.1947\t0.1778\t0.0\t0.1778\t121.77\t19.45\t32.36\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsingle_edit\tkache\t0.8955\t1.1166\t0.0\t1.1166\t166.3\t27.78\t32.37\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\trevert_edit\tkache\t0.4774\t0.4615\t0.0\t0.4615\t121.56\t17.16\t30.07\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_edit\tkache\t2.0488\t7.4602\t0.0\t7.4602\t662.69\t75.06\t96.06\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_revert\tkache\t0.7649\t2.1278\t0.0\t2.1278\t490.25\t35.38\t86.84\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_edit\tkache\t0.9454\t1.1677\t0.0\t1.1677\t166.19\t45.74\t57.93\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_revert\tkache\t0.5317\t0.5161\t0.0\t0.5161\t121.11\t42.74\t55.63\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tworktree_seed\tforge\t1.0886\t2.0646\t0.0\t2.0646\t305.5\t8.33\t16.07\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tfresh_worktree\tforge\t0.3718\t0.5566\t0.0\t0.5566\t167.08\t19.55\t40.89\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tunchanged_test\tforge\t0.1279\t0.1229\t0.0\t0.1229\t121.97\t8.39\t16.13\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsingle_edit\tforge\t0.3631\t0.5462\t0.0\t0.5462\t166.5\t11.62\t16.15\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\trevert_edit\tforge\t0.1823\t0.2003\t0.0\t0.2003\t120.88\t8.4\t16.15\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_edit\tforge\t0.6387\t2.1742\t0.0\t2.1742\t654.14\t22.93\t41.05\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_revert\tforge\t0.4409\t1.0561\t0.0\t1.0561\t486.95\t10.07\t41.05\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_edit\tforge\t0.3711\t0.5318\t0.0\t0.5318\t163.53\t11.77\t17.98\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_revert\tforge\t0.1829\t0.1952\t0.0\t0.1952\t121.12\t10.24\t17.98\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tworktree_seed\twhizzler\t1.3681\t0.2262\t1.9494\t2.1755\t202.58\t11.57\t17.99\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tfresh_worktree\twhizzler\t0.2061\t1.3846\t0.0002\t1.3849\t104.62\t11.96\t58.88\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tunchanged_test\twhizzler\t0.1263\t0.1174\t0.0002\t0.1175\t202.69\t11.61\t24.65\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsingle_edit\twhizzler\t0.3344\t0.135\t0.369\t0.5039\t202.66\t11.65\t24.67\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\trevert_edit\twhizzler\t0.3049\t0.131\t0.319\t0.45\t204.61\t11.64\t24.66\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_edit\twhizzler\t0.6773\t0.7169\t1.5374\t2.2543\t784.19\t36.4\t63.88\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tparallel_4_revert\twhizzler\t0.612\t0.5314\t1.1185\t1.6499\t789.88\t36.39\t63.87\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_edit\twhizzler\t0.3837\t0.1421\t0.3811\t0.5232\t424.42\t16.5\t24.68\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tdefaults\tsame_size_mtime_revert\twhizzler\t0.387\t0.138\t0.4122\t0.5502\t425.22\t16.5\t24.68\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tworktree_seed\tcargo\t1.4687\t2.2443\t0.0\t2.2443\t306.03\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tfresh_worktree\tcargo\t1.4476\t2.2038\t0.0\t2.2038\t304.53\t34.34\t34.34\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tunchanged_test\tcargo\t0.1647\t0.1555\t0.0\t0.1555\t121.86\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsingle_edit\tcargo\t0.4036\t0.6851\t0.0\t0.6851\t166.56\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\trevert_edit\tcargo\t0.4116\t0.6885\t0.0\t0.6885\t167.36\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_edit\tcargo\t0.7042\t3.0122\t0.0\t3.0122\t646.94\t34.34\t34.34\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_revert\tcargo\t0.7004\t3.0183\t0.0\t3.0183\t648.84\t34.34\t34.34\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_edit\tcargo\t0.4052\t0.682\t0.0\t0.682\t165.53\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_revert\tcargo\t0.4133\t0.6865\t0.0\t0.6865\t166.53\t8.59\t8.59\t1.641\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tworktree_seed\tkache\t2.492\t3.177\t0.0\t3.177\t304.94\t19.34\t32.3\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tfresh_worktree\tkache\t1.0468\t1.0236\t0.0\t1.0236\t121.75\t19.71\t71.2\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tunchanged_test\tkache\t0.1958\t0.1823\t0.0\t0.1823\t121.72\t19.44\t32.36\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsingle_edit\tkache\t0.8942\t1.1206\t0.0\t1.1206\t166.53\t27.78\t32.37\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\trevert_edit\tkache\t0.4799\t0.4627\t0.0\t0.4627\t121.7\t17.16\t30.07\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_edit\tkache\t1.9525\t7.3795\t0.0\t7.3795\t661.98\t71.03\t92.06\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_revert\tkache\t1.209\t2.5624\t0.0\t2.5624\t487.27\t35.05\t86.84\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_edit\tkache\t0.9404\t1.1632\t0.0\t1.1632\t166.22\t45.42\t57.93\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_revert\tkache\t0.5275\t0.5136\t0.0\t0.5136\t122.03\t42.42\t55.63\t1.63\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tworktree_seed\tforge\t1.047\t2.0089\t0.0\t2.0089\t304.14\t8.33\t16.07\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tfresh_worktree\tforge\t0.3707\t0.5474\t0.0\t0.5474\t166.3\t19.55\t40.89\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tunchanged_test\tforge\t0.1245\t0.1212\t0.0\t0.1212\t121.52\t8.39\t16.13\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsingle_edit\tforge\t0.3546\t0.5194\t0.0\t0.5194\t167.03\t11.62\t16.15\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\trevert_edit\tforge\t0.1762\t0.1911\t0.0\t0.1911\t121.16\t8.4\t16.15\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_edit\tforge\t0.6333\t2.1897\t0.0\t2.1897\t654.61\t22.93\t41.05\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_revert\tforge\t0.4324\t1.0643\t0.0\t1.0643\t485.95\t10.07\t41.05\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_edit\tforge\t0.3747\t0.5301\t0.0\t0.5301\t166.47\t11.77\t17.98\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_revert\tforge\t0.1789\t0.1936\t0.0\t0.1936\t121.39\t10.24\t17.98\t1.6\t\tPASS\nomp-diff\tsmall\tdebug\tmatched\tworktree_seed\twhizzler\t1.3403\t0.2226\t1.9116\t2.1342\t203.11\t11.57\t17.99\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tfresh_worktree\twhizzler\t0.1747\t1.106\t0.0002\t1.1062\t103.38\t11.96\t58.88\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tunchanged_test\twhizzler\t0.1268\t0.1154\t0.0002\t0.1156\t202.11\t11.61\t24.65\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsingle_edit\twhizzler\t0.3479\t0.1372\t0.3694\t0.5066\t203.06\t11.65\t24.67\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\trevert_edit\twhizzler\t0.2863\t0.1333\t0.2974\t0.4307\t203.84\t11.64\t24.66\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_edit\twhizzler\t0.6733\t0.7179\t1.5412\t2.2592\t786.48\t36.4\t63.88\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tparallel_4_revert\twhizzler\t0.6196\t0.534\t1.1377\t1.6717\t788.31\t36.39\t63.87\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_edit\twhizzler\t0.3847\t0.1417\t0.3793\t0.521\t424.0\t16.5\t24.68\t1.744\t0\tPASS\nomp-diff\tsmall\tdebug\tmatched\tsame_size_mtime_revert\twhizzler\t0.3836\t0.1369\t0.3842\t0.5211\t424.59\t16.5\t24.68\t1.744\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tworktree_seed\tcargo\t3.6015\t18.6187\t0.0\t18.6187\t381.06\t156.08\t156.08\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tfresh_worktree\tcargo\t3.505\t18.9075\t0.0\t18.9075\t385.7\t624.32\t624.32\t4.089\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tunchanged_test\tcargo\t0.1025\t0.0952\t0.0\t0.0952\t40.47\t156.08\t156.08\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsingle_edit\tcargo\t0.8953\t1.3621\t0.0\t1.3621\t302.27\t156.08\t156.08\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\trevert_edit\tcargo\t0.8965\t1.3628\t0.0\t1.3628\t301.55\t156.08\t156.08\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_edit\tcargo\t1.0906\t6.1981\t0.0\t6.1981\t1228.03\t624.31\t624.31\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_revert\tcargo\t1.0641\t6.0771\t0.0\t6.0771\t1236.38\t624.31\t624.31\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_edit\tcargo\t0.1088\t0.096\t0.0\t0.096\t40.23\t156.08\t156.08\t4.088\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_revert\tcargo\t0.0985\t0.0926\t0.0\t0.0926\t40.02\t156.08\t156.08\t4.088\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tworktree_seed\tkache\t5.7053\t21.4436\t0.0\t21.4436\t387.58\t199.04\t312.27\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tfresh_worktree\tkache\t0.9622\t1.5739\t0.0\t1.5739\t42.2\t207.47\t734.82\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tunchanged_test\tkache\t0.1306\t0.1158\t0.0\t0.1158\t40.59\t199.15\t312.34\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsingle_edit\tkache\t1.4276\t1.8931\t0.0\t1.8931\t301.05\t218.72\t312.36\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\trevert_edit\tkache\t0.2805\t0.2604\t0.0\t0.2604\t91.39\t191.93\t305.12\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_edit\tkache\t3.5513\t8.3733\t0.0\t8.3733\t1223.72\t260.61\t747.66\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_revert\tkache\t0.4656\t1.1491\t0.0\t1.1491\t365.61\t190.76\t718.94\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_edit\tkache\t0.1266\t0.114\t0.0\t0.114\t40.12\t230.86\t344.89\t4.05\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_revert\tkache\t0.1289\t0.1148\t0.0\t0.1148\t40.17\t230.86\t344.89\t4.05\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tworktree_seed\tforge\t3.3675\t17.1393\t0.0\t17.1393\t392.72\t107.97\t203.94\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tfresh_worktree\tforge\t1.0741\t2.2074\t0.0\t2.2074\t314.73\t142.0\t525.91\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tunchanged_test\tforge\t0.0678\t0.0619\t0.0\t0.0619\t40.47\t107.98\t203.95\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsingle_edit\tforge\t0.5045\t1.0744\t0.0\t1.0744\t309.95\t107.98\t203.95\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\trevert_edit\tforge\t0.5015\t1.0576\t0.0\t1.0576\t311.44\t107.98\t203.95\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_edit\tforge\t0.8075\t5.0103\t0.0\t5.0103\t1198.69\t142.01\t525.93\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_revert\tforge\t1.1641\t4.6367\t0.0\t4.6367\t1214.58\t142.01\t525.93\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_edit\tforge\t0.0621\t0.062\t0.0\t0.062\t40.33\t108.0\t203.97\t3.573\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_revert\tforge\t0.0619\t0.0588\t0.0\t0.0588\t40.19\t108.0\t203.97\t3.573\t\tFAIL\nripgrep\tmedium\tdebug\tdefaults\tworktree_seed\twhizzler\t3.3442\t1.7855\t8.4813\t10.2669\t404.94\t130.68\t242.72\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tfresh_worktree\twhizzler\t0.6881\t0.6826\t0.0016\t0.6842\t338.47\t136.57\t648.47\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tunchanged_test\twhizzler\t0.0639\t0.055\t0.0011\t0.056\t362.48\t131.96\t294.95\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsingle_edit\twhizzler\t0.9821\t0.2055\t1.009\t1.2145\t366.69\t145.48\t294.06\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\trevert_edit\twhizzler\t0.6093\t0.1463\t1.0144\t1.1607\t368.61\t145.48\t294.06\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_edit\twhizzler\t2.943\t3.0595\t11.3138\t14.3733\t563.58\t249.36\t643.13\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tparallel_4_revert\twhizzler\t0.7492\t0.6981\t3.7313\t4.4294\t568.11\t249.36\t643.13\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_edit\twhizzler\t0.6948\t0.1723\t1.0379\t1.2102\t447.55\t147.49\t296.04\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tdefaults\tsame_size_mtime_revert\twhizzler\t0.6745\t0.1767\t1.0006\t1.1773\t448.89\t147.49\t296.04\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tworktree_seed\tcargo\t3.5318\t19.2494\t0.0\t19.2494\t391.58\t156.07\t156.07\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tfresh_worktree\tcargo\t3.5006\t19.2312\t0.0\t19.2312\t383.02\t624.3\t624.3\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tunchanged_test\tcargo\t0.1027\t0.0942\t0.0\t0.0942\t40.7\t156.07\t156.07\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsingle_edit\tcargo\t0.883\t1.3404\t0.0\t1.3404\t301.58\t156.07\t156.07\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\trevert_edit\tcargo\t0.9034\t1.362\t0.0\t1.362\t305.95\t156.07\t156.07\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_edit\tcargo\t1.0861\t6.1924\t0.0\t6.1924\t1231.38\t624.3\t624.3\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_revert\tcargo\t1.0735\t6.183\t0.0\t6.183\t1218.14\t624.3\t624.3\t4.088\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_edit\tcargo\t0.1165\t0.097\t0.0\t0.097\t40.52\t156.07\t156.07\t4.088\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_revert\tcargo\t0.1072\t0.097\t0.0\t0.097\t40.23\t156.07\t156.07\t4.088\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tworktree_seed\tkache\t4.4175\t22.0939\t0.0\t22.0939\t383.64\t198.78\t312.01\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tfresh_worktree\tkache\t0.9014\t1.6455\t0.0\t1.6455\t41.94\t207.21\t734.56\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tunchanged_test\tkache\t0.128\t0.1167\t0.0\t0.1167\t40.7\t198.89\t312.09\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsingle_edit\tkache\t1.4085\t1.8753\t0.0\t1.8753\t300.94\t218.68\t312.32\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\trevert_edit\tkache\t0.2726\t0.2569\t0.0\t0.2569\t91.34\t191.89\t305.09\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_edit\tkache\t3.3174\t8.3847\t0.0\t8.3847\t1217.97\t260.55\t747.62\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_revert\tkache\t0.4704\t1.1454\t0.0\t1.1454\t365.72\t190.7\t718.89\t4.05\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_edit\tkache\t0.1257\t0.1121\t0.0\t0.1121\t40.17\t230.8\t344.84\t4.05\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_revert\tkache\t0.1243\t0.1127\t0.0\t0.1127\t39.98\t230.8\t344.84\t4.05\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tworktree_seed\tforge\t2.7142\t17.1742\t0.0\t17.1742\t406.03\t107.96\t203.92\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tfresh_worktree\tforge\t0.9235\t2.215\t0.0\t2.215\t313.28\t141.97\t525.86\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tunchanged_test\tforge\t0.0669\t0.0638\t0.0\t0.0638\t40.28\t107.96\t203.93\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsingle_edit\tforge\t0.4962\t1.0675\t0.0\t1.0675\t314.3\t107.96\t203.93\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\trevert_edit\tforge\t0.5064\t1.0946\t0.0\t1.0946\t311.78\t107.96\t203.93\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_edit\tforge\t0.7704\t4.7477\t0.0\t4.7477\t1205.34\t141.98\t525.89\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_revert\tforge\t1.168\t4.6046\t0.0\t4.6046\t1214.3\t141.98\t525.89\t3.573\t\tPASS\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_edit\tforge\t0.0673\t0.0616\t0.0\t0.0616\t40.03\t107.98\t203.95\t3.573\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_revert\tforge\t0.0594\t0.06\t0.0\t0.06\t40.59\t107.98\t203.95\t3.573\t\tFAIL\nripgrep\tmedium\tdebug\tmatched\tworktree_seed\twhizzler\t3.2383\t1.7365\t9.0947\t10.8312\t412.42\t130.53\t242.57\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tfresh_worktree\twhizzler\t0.6959\t0.686\t0.0015\t0.6875\t346.0\t136.41\t648.3\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tunchanged_test\twhizzler\t0.0638\t0.0543\t0.0009\t0.0552\t370.39\t131.79\t294.79\t4.198\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tsingle_edit\twhizzler\t1.0284\t0.22\t1.0219\t1.2419\t374.2\t145.32\t293.89\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\trevert_edit\twhizzler\t0.6206\t0.169\t1.0414\t1.2104\t375.84\t145.32\t293.89\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_edit\twhizzler\t3.1771\t4.0974\t9.9219\t14.0192\t834.47\t243.64\t649.18\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tparallel_4_revert\twhizzler\t0.7406\t0.662\t3.7494\t4.4114\t606.77\t243.64\t649.18\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_edit\twhizzler\t0.6888\t0.1792\t1.0343\t1.2135\t485.78\t153.53\t302.09\t4.131\t0\tPASS\nripgrep\tmedium\tdebug\tmatched\tsame_size_mtime_revert\twhizzler\t0.6841\t0.1809\t1.0354\t1.2164\t487.12\t153.53\t302.09\t4.131\t0\tPASS\n",
-    "runtime_summary_tsv": "workload\tplatform\ttool\tmedian_ms\tmin_ms\tvs_llvm\tbinary_size_kb\tparity\tstatus\nbfs_maze\tlinux_x86_64\twhizzler_v2\t75.73\t74.13\t2.375x\t592.1\ttrue\tok\nbfs_maze\tlinux_x86_64\trattle\t83.73\t80.87\t2.148x\t159.3\ttrue\tok\nbfs_maze\tlinux_x86_64\tforge\t207.53\t205.06\t0.867x\t578.2\ttrue\tok\nbfs_maze\tlinux_x86_64\tcargo_llvm\t179.84\t176.68\t1.000x\t576.3\ttrue\tok\nbfs_maze\tmacos_arm64\twhizzler_v2\t69.29\t64.01\t1.548x\t464.1\ttrue\tok\nbfs_maze\tmacos_arm64\tforge\t138.19\t136.45\t0.776x\t416.8\ttrue\tok\nbfs_maze\tmacos_arm64\tcargo_llvm\t107.27\t104.60\t1.000x\t447.4\ttrue\tok\nlevenshtein\tmacos_arm64\twhizzler_v2\t151.60\t150.72\t2.927x\t352.1\ttrue\tok\nlevenshtein\tmacos_arm64\tforge\t244.29\t243.58\t1.817x\t328.1\ttrue\tok\nlevenshtein\tmacos_arm64\tcargo_llvm\t443.79\t440.64\t1.000x\t295.6\ttrue\tok\nlevenshtein\tmacos_arm64\tclang_c\t452.05\t446.99\t0.982x\t33.0\ttrue\tok\nlevenshtein\tlinux_x86_64\twhizzler_v2\t362.19\t315.29\t2.737x\t459.0\ttrue\tok\nlevenshtein\tlinux_x86_64\tforge\t679.35\t545.50\t1.459x\t430.8\ttrue\tok\nlevenshtein\tlinux_x86_64\tcargo_llvm\t991.14\t831.83\t1.000x\t379.3\ttrue\tok\n"
+    "summary_tsv": "repo\tprofile\tconcurrency\tscenario\ttool\telapsed_s\tcpu_s\tpeak_rss_mb\tdisk_mb\tbinary_size_mb\tstatus\nomp-diff\tdebug\tdefaults\tcold_build\tcargo\t1.501\t2.15\t301.3\t7.9\t-\tok\nomp-diff\tdebug\tdefaults\tcold_build\tkache\t2.149\t2.88\t301.2\t11.9\t-\tok\nomp-diff\tdebug\tdefaults\tcold_build\tforge\t0.951\t1.84\t304.4\t7.4\t-\tok\nomp-diff\tdebug\tdefaults\tcold_build\twhizzler\t1.326\t1.91\t266.7\t7.6\t-\tok\nomp-diff\trelease\tdefaults\tcold_build\tcargo\t1.472\t1.62\t265.2\t5.1\t-\tok\nomp-diff\trelease\tdefaults\tcold_build\tkache\t2.287\t2.44\t265.2\t8.0\t-\tok\nomp-diff\trelease\tdefaults\tcold_build\tforge\t0.868\t1.76\t300.0\t5.4\t-\tok\nomp-diff\trelease\tdefaults\tcold_build\twhizzler\t1.400\t2.08\t271.5\t11.7\t-\tok\nripgrep\tdebug\tdefaults\tcold_build\tcargo\t3.703\t16.41\t381.7\t164.3\t14.97\tok\nripgrep\tdebug\tdefaults\tcold_build\tkache\t5.381\t19.37\t386.0\t235.0\t14.92\tok\nripgrep\tdebug\tdefaults\tcold_build\tforge\t2.898\t14.20\t400.5\t111.3\t12.44\tok\nripgrep\tdebug\tdefaults\tcold_build\twhizzler\t3.703\t10.03\t665.1\t147.8\t14.96\tok\nripgrep\trelease\tdefaults\tcold_build\tcargo\t7.236\t53.79\t717.5\t118.5\t6.46\tok\nripgrep\trelease\tdefaults\tcold_build\tkache\t8.545\t57.16\t698.8\t171.1\t6.41\tok\nripgrep\trelease\tdefaults\tcold_build\tforge\t3.710\t20.78\t582.3\t62.9\t3.98\tok\nripgrep\trelease\tdefaults\tcold_build\twhizzler\t5.593\t21.57\t720.4\t125.1\t6.48\tok\njust\tdebug\tdefaults\tcold_build\tcargo\t7.375\t41.33\t769.7\t370.7\t25.67\tok\njust\tdebug\tdefaults\tcold_build\tkache\t10.284\t46.40\t768.9\t489.8\t25.60\tok\njust\tdebug\tdefaults\tcold_build\tforge\t5.211\t36.77\t668.5\t251.4\t20.31\tok\njust\tdebug\tdefaults\tcold_build\twhizzler\t6.467\t23.08\t687.0\t273.8\t26.26\tok\njust\trelease\tdefaults\tcold_build\tcargo\t39.902\t82.96\t999.2\t134.2\t4.90\tok\njust\trelease\tdefaults\tcold_build\tkache\t41.410\t86.51\t1007.6\t174.2\t4.88\tok\njust\trelease\tdefaults\tcold_build\tforge\t6.886\t48.93\t855.2\t136.8\t5.03\tok\njust\trelease\tdefaults\tcold_build\twhizzler\t10.639\t24.32\t732.6\t199.9\t9.14\tok\nhelix\tdebug\tdefaults\tcold_build\tcargo\t21.843\t126.51\t1269.6\t1542.7\t111.78\tok\nhelix\tdebug\tdefaults\tcold_build\tkache\t30.185\t139.52\t1740.6\t1917.6\t111.52\tok\nhelix\tdebug\tdefaults\tcold_build\tforge\t16.221\t102.41\t1445.6\t971.5\t86.44\tok\nhelix\tdebug\tdefaults\tcold_build\twhizzler\t18.607\t74.32\t825.1\t1072.7\t115.02\tok\nhelix\trelease\tdefaults\tcold_build\tcargo\t42.563\t375.42\t1725.0\t486.7\t26.53\tok\nhelix\trelease\tdefaults\tcold_build\tkache\t50.650\t424.55\t1705.9\t523.8\t26.42\tok\nhelix\trelease\tdefaults\tcold_build\tforge\t23.856\t179.29\t1767.7\t463.3\t16.13\tok\nhelix\trelease\tdefaults\tcold_build\twhizzler\t34.715\t155.67\t951.8\t682.2\t36.56\tok\nomp-diff\tdebug\tdefaults\tworktree_seed\tcargo\t1.764\t2.20\t304.1\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\tfresh_worktree\tcargo\t1.428\t2.20\t305.6\t34.3\t1.64\tok\nomp-diff\tdebug\tdefaults\tunchanged_test\tcargo\t0.164\t0.15\t121.4\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\tsingle_edit\tcargo\t0.409\t0.68\t166.8\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\trevert_edit\tcargo\t0.413\t0.68\t166.6\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\tparallel_4_edit\tcargo\t0.729\t3.00\t648.6\t34.3\t1.64\tok\nomp-diff\tdebug\tdefaults\tparallel_4_revert\tcargo\t0.711\t3.03\t647.0\t34.3\t1.64\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_edit\tcargo\t0.405\t0.69\t165.7\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_revert\tcargo\t0.434\t0.70\t167.8\t8.6\t1.64\tok\nomp-diff\tdebug\tdefaults\tworktree_seed\tkache\t2.636\t3.20\t303.1\t19.3\t1.63\tok\nomp-diff\tdebug\tdefaults\tfresh_worktree\tkache\t1.068\t1.04\t121.9\t19.9\t1.63\tok\nomp-diff\tdebug\tdefaults\tunchanged_test\tkache\t0.195\t0.18\t123.4\t19.7\t1.63\tok\nomp-diff\tdebug\tdefaults\tsingle_edit\tkache\t0.953\t1.20\t177.9\t28.0\t1.63\tok\nomp-diff\tdebug\tdefaults\trevert_edit\tkache\t0.470\t0.45\t121.3\t17.4\t1.63\tok\nomp-diff\tdebug\tdefaults\tparallel_4_edit\tkache\t2.061\t7.53\t662.3\t71.7\t1.63\tok\nomp-diff\tdebug\tdefaults\tparallel_4_revert\tkache\t1.243\t2.57\t487.0\t35.8\t1.63\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_edit\tkache\t0.963\t1.17\t165.6\t46.2\t1.63\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_revert\tkache\t0.540\t0.52\t121.5\t43.2\t1.63\tok\nomp-diff\tdebug\tdefaults\tworktree_seed\tforge\t1.093\t2.07\t306.3\t8.3\t1.60\tok\nomp-diff\tdebug\tdefaults\tfresh_worktree\tforge\t0.389\t0.56\t166.7\t19.6\t1.60\tok\nomp-diff\tdebug\tdefaults\tunchanged_test\tforge\t0.134\t0.12\t122.0\t8.4\t1.60\tok\nomp-diff\tdebug\tdefaults\tsingle_edit\tforge\t0.366\t0.54\t167.0\t11.6\t1.60\tok\nomp-diff\tdebug\tdefaults\trevert_edit\tforge\t0.189\t0.20\t121.5\t8.4\t1.60\tok\nomp-diff\tdebug\tdefaults\tparallel_4_edit\tforge\t0.696\t2.32\t652.8\t22.9\t1.60\tok\nomp-diff\tdebug\tdefaults\tparallel_4_revert\tforge\t0.446\t1.09\t486.4\t10.1\t1.60\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_edit\tforge\t0.359\t0.54\t166.2\t11.8\t1.60\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_revert\tforge\t0.197\t0.20\t121.2\t10.2\t1.60\tok\nomp-diff\tdebug\tdefaults\tworktree_seed\twhizzler\t1.595\t2.03\t202.2\t11.6\t1.74\tok\nomp-diff\tdebug\tdefaults\tfresh_worktree\twhizzler\t0.196\t1.48\t99.0\t11.9\t1.74\tok\nomp-diff\tdebug\tdefaults\tunchanged_test\twhizzler\t0.130\t0.12\t201.2\t11.6\t1.74\tok\nomp-diff\tdebug\tdefaults\tsingle_edit\twhizzler\t0.379\t0.53\t202.4\t11.6\t1.74\tok\nomp-diff\tdebug\tdefaults\trevert_edit\twhizzler\t0.305\t0.46\t202.9\t11.6\t1.74\tok\nomp-diff\tdebug\tdefaults\tparallel_4_edit\twhizzler\t0.788\t2.23\t782.4\t36.4\t1.74\tok\nomp-diff\tdebug\tdefaults\tparallel_4_revert\twhizzler\t0.612\t1.57\t785.1\t36.4\t1.74\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_edit\twhizzler\t0.434\t0.54\t421.7\t16.5\t1.74\tok\nomp-diff\tdebug\tdefaults\tsame_size_mtime_revert\twhizzler\t0.420\t0.54\t422.5\t16.5\t1.74\tok\nripgrep\tdebug\tdefaults\tworktree_seed\tcargo\t3.792\t19.29\t384.2\t156.1\t4.09\tok\nripgrep\tdebug\tdefaults\tfresh_worktree\tcargo\t3.668\t19.17\t388.2\t624.3\t4.09\tok\nripgrep\tdebug\tdefaults\tunchanged_test\tcargo\t0.106\t0.10\t40.6\t156.1\t4.09\tok\nripgrep\tdebug\tdefaults\tsingle_edit\tcargo\t0.921\t1.37\t301.7\t156.1\t4.09\tok\nripgrep\tdebug\tdefaults\trevert_edit\tcargo\t0.963\t1.41\t303.2\t156.1\t4.09\tok\nripgrep\tdebug\tdefaults\tparallel_4_edit\tcargo\t1.643\t6.82\t1168.3\t624.3\t4.09\tok\nripgrep\tdebug\tdefaults\tparallel_4_revert\tcargo\t1.477\t6.92\t1150.8\t624.3\t4.09\tok\nripgrep\tdebug\tdefaults\tsame_size_mtime_edit\tcargo\t0.106\t0.10\t40.4\t156.1\t4.09\tFAIL\nripgrep\tdebug\tdefaults\tsame_size_mtime_revert\tcargo\t0.111\t0.10\t40.3\t156.1\t4.09\tFAIL\nripgrep\tdebug\tdefaults\tworktree_seed\tkache\t5.283\t22.43\t384.9\t199.0\t4.05\tok\nripgrep\tdebug\tdefaults\tfresh_worktree\tkache\t0.908\t1.56\t41.9\t207.4\t4.05\tok\nripgrep\tdebug\tdefaults\tunchanged_test\tkache\t0.124\t0.11\t40.2\t199.1\t4.05\tok\nripgrep\tdebug\tdefaults\tsingle_edit\tkache\t2.645\t2.77\t299.6\t218.7\t4.05\tok\nripgrep\tdebug\tdefaults\trevert_edit\tkache\t0.589\t0.40\t91.4\t191.9\t4.05\tok\nripgrep\tdebug\tdefaults\tparallel_4_edit\tkache\t3.581\t8.69\t1228.8\t260.6\t4.05\tok\nripgrep\tdebug\tdefaults\tparallel_4_revert\tkache\t0.566\t1.33\t365.8\t190.7\t4.05\tok\nripgrep\tdebug\tdefaults\tsame_size_mtime_edit\tkache\t0.141\t0.13\t40.4\t230.8\t4.05\tFAIL\nripgrep\tdebug\tdefaults\tsame_size_mtime_revert\tkache\t0.136\t0.12\t40.2\t230.8\t4.05\tFAIL\nripgrep\tdebug\tdefaults\tworktree_seed\tforge\t3.050\t17.50\t395.2\t108.0\t3.57\tok\nripgrep\tdebug\tdefaults\tfresh_worktree\tforge\t0.913\t2.27\t312.4\t142.0\t3.57\tok\nripgrep\tdebug\tdefaults\tunchanged_test\tforge\t0.075\t0.07\t40.6\t108.0\t3.57\tok\nripgrep\tdebug\tdefaults\tsingle_edit\tforge\t0.558\t1.17\t312.7\t108.0\t3.57\tok\nripgrep\tdebug\tdefaults\trevert_edit\tforge\t0.526\t1.10\t309.3\t108.0\t3.57\tok\nripgrep\tdebug\tdefaults\tparallel_4_edit\tforge\t0.868\t5.35\t1182.1\t142.0\t3.57\tok\nripgrep\tdebug\tdefaults\tparallel_4_revert\tforge\t1.192\t4.76\t1226.9\t142.0\t3.57\tok\nripgrep\tdebug\tdefaults\tsame_size_mtime_edit\tforge\t0.068\t0.06\t40.2\t108.0\t3.57\tFAIL\nripgrep\tdebug\tdefaults\tsame_size_mtime_revert\tforge\t0.064\t0.06\t40.8\t108.0\t3.57\tFAIL\nripgrep\tdebug\tdefaults\tworktree_seed\twhizzler\t3.744\t11.54\t668.0\t130.5\t4.20\tok\nripgrep\tdebug\tdefaults\tfresh_worktree\twhizzler\t0.636\t0.75\t605.2\t136.4\t4.20\tok\nripgrep\tdebug\tdefaults\tunchanged_test\twhizzler\t0.063\t0.06\t629.2\t131.8\t4.20\tok\nripgrep\tdebug\tdefaults\tsingle_edit\twhizzler\t1.147\t1.14\t630.6\t145.3\t4.13\tok\nripgrep\tdebug\tdefaults\trevert_edit\twhizzler\t0.771\t1.14\t632.4\t145.3\t4.13\tok\nripgrep\tdebug\tdefaults\tparallel_4_edit\twhizzler\t3.510\t16.80\t786.7\t247.6\t4.13\tok\nripgrep\tdebug\tdefaults\tparallel_4_revert\twhizzler\t0.857\t3.86\t795.0\t247.6\t4.13\tok\nripgrep\tdebug\tdefaults\tsame_size_mtime_edit\twhizzler\t0.883\t1.13\t674.5\t145.5\t4.13\tok\nripgrep\tdebug\tdefaults\tsame_size_mtime_revert\twhizzler\t0.821\t1.09\t676.1\t145.5\t4.13\tok\n",
+    "runtime_summary_tsv": "workload\tplatform\ttool\tmedian_ms\tmin_ms\tvs_llvm\tbinary_size_kb\tparity\tstatus\nbfs_maze\tlinux_x86_64\twhizzler_v2\t75.73\t74.13\t2.375x\t592.1\ttrue\tok\nbfs_maze\tlinux_x86_64\trattle\t83.73\t80.87\t2.148x\t159.3\ttrue\tok\nbfs_maze\tlinux_x86_64\tforge\t207.53\t205.06\t0.867x\t578.2\ttrue\tok\nbfs_maze\tlinux_x86_64\tcargo_llvm\t179.84\t176.68\t1.000x\t576.3\ttrue\tok\nbfs_maze\tmacos_arm64\twhizzler_v2\t68.30\t65.24\t1.577x\t464.6\ttrue\tok\nbfs_maze\tmacos_arm64\tforge\t137.70\t134.07\t0.782x\t416.8\ttrue\tok\nbfs_maze\tmacos_arm64\tcargo_llvm\t107.72\t104.75\t1.000x\t447.4\ttrue\tok\nlevenshtein\tmacos_arm64\twhizzler_v2\t163.62\t156.27\t2.991x\t352.1\ttrue\tok\nlevenshtein\tmacos_arm64\tforge\t300.00\t241.61\t1.631x\t328.1\ttrue\tok\nlevenshtein\tmacos_arm64\tcargo_llvm\t489.43\t437.76\t1.000x\t295.6\ttrue\tok\nlevenshtein\tmacos_arm64\tclang_c\t446.80\t445.18\t1.095x\t33.0\ttrue\tok\nlevenshtein\tlinux_x86_64\twhizzler_v2\t362.19\t315.29\t2.737x\t459.0\ttrue\tok\nlevenshtein\tlinux_x86_64\tforge\t679.35\t545.50\t1.459x\t430.8\ttrue\tok\nlevenshtein\tlinux_x86_64\tcargo_llvm\t991.14\t831.83\t1.000x\t379.3\ttrue\tok\n"
   },
   "reproduce": {
     "commands": [
