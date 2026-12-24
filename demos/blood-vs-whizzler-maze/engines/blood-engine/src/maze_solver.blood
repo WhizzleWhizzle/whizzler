@@ -1,0 +1,133 @@
+namespace maze_solver
+
+const UNVISITED: u64 = 18446744073709551615u64
+
+fn bfs(edges: Vec<Vec<u64>>, start: u64, goal: u64, record: bool, mut out: std.bytes.Bytes) -> Vec<u64> {
+    let n = edges.len()
+    let parent = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        parent.push(UNVISITED)
+    }
+    let queue = std.VecDeque.new<u64>()
+    queue.push_back(start)
+    parent[start] = start
+
+    loop {
+        let .Some(u) = queue.pop_front() else { break }
+        if record {
+            out.push_u64(u)
+            out.push_byte(32u8)
+            out.push_u64(parent[u])
+            out.push_byte(10u8)
+        }
+        if u == goal {
+            let path = Vec.new<u64>()
+            let at = goal
+            path.push(at)
+            while at != start {
+                at = parent[at]
+                path.push(at)
+            }
+            path.reverse()
+            return path
+        }
+        if edges.get_view(u) is .Some(row) {
+            for v in row.view_of() {
+                if parent[v] == UNVISITED {
+                    parent[v] = u
+                    queue.push_back(v)
+                }
+            }
+        }
+    }
+    Vec.new<u64>()
+}
+
+fn parse_numbers(text: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let bytes: [u8] = text
+    let len = bytes.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && bytes[i] <= 32u8 {
+            i = i + 1
+        }
+        if i >= len {
+            break
+        }
+        let val: u64 = 0
+        while i < len && bytes[i] > 32u8 {
+            val = val * 10 + (bytes[i] - 48u8).to_u64()
+            i = i + 1
+        }
+        out.push(val)
+    }
+    out
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let raw = std.bytes.Bytes.new()
+        let text = try {
+            if args.len() > 0 {
+                std.sys.Fs.read_text(args[0])?
+            } else {
+                while std.sys.Stdio.read_in(mut raw)? > 0 {}
+                raw.to_str()?
+            }
+        } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+
+        let nums = parse_numbers(text)
+        let idx: u64 = 0
+        let count = nums[idx]; idx = idx + 1
+        let start = nums[idx]; idx = idx + 1
+        let goal = nums[idx]; idx = idx + 1
+        let repeats = nums[idx]; idx = idx + 1
+
+        let edges = Vec.with_capacity<Vec<u64>>(count)
+        for _ in 0..count {
+            let deg = nums[idx]; idx = idx + 1
+            let row = Vec.with_capacity<u64>(deg)
+            for _ in 0..deg {
+                row.push(nums[idx])
+                idx = idx + 1
+            }
+            edges.push(move row)
+        }
+
+        let out = std.bytes.Bytes.with_capacity(count * 12 + 64)
+        let solution = bfs(edges, start, goal, true, mut out)
+
+        out.push_str("path")
+        for node in solution {
+            out.push_byte(32u8)
+            out.push_u64(node)
+        }
+        out.push_byte(10u8)
+
+        let total: u64 = 0
+        let timer = std.time.Timer.start()
+        for _ in 0..repeats {
+            let route = bfs(edges, start, goal, false, mut out)
+            total = total + route.len()
+        }
+        let elapsed_ns = timer.elapsed_ns()
+
+        assert total == solution.len() * repeats
+        out.push_str("result ")
+        out.push_u64(total)
+        out.push_byte(32u8)
+        out.push_u64(elapsed_ns)
+        out.push_byte(10u8)
+
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

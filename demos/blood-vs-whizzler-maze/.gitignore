@@ -1,0 +1,9 @@
+engines/rust-whizzler/target/
+engines/rust-whizzler/target-*/
+engines/blood-engine/target/
+engines/blood-engine/target-*/
+engines/blood-engine/.blood/
+__pycache__/
+.DS_Store
+*.mp4
+*.mp4.sb-*

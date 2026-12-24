@@ -1,0 +1,4 @@
+Package {
+    name: "maze_solver",
+    entry: "maze_solver.main",
+}

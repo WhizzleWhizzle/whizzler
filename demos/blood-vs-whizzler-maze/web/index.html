@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BFS Maze Race — Rust - Whizzler · Rattle · Blood · Rust - Forge · Rust - Cargo</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/controls/OrbitControls.js": "./vendor/OrbitControls.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="viewport-shell" data-aspect="16:9">
+    <div id="stage" data-aspect="16:9">
+      <!-- Three.js WebGL Mount -->
+      <div id="canvas-host"></div>
+
+      <!-- Flow-stacked top telemetry region (never collides or overlaps) -->
+      <div class="top-stack">
+        <header class="telemetry-panel" id="telemetry-panel">
+          <!-- Row 1: Micro-label + Top-Right Pill Controls -->
+          <div class="panel-topbar">
+            <div class="eyebrow-row">
+              <img class="brand-icon" src="./assets/whizzler-icon.svg" alt="Whizzler" width="18" height="18" />
+              <span class="micro-label">BFS MAZE RACE</span>
+              <span class="micro-sep">·</span>
+              <span class="micro-muted" id="hero-subtitle">31×31 (961 CELLS) · LINUX X86-64 CORE 0 · 5/5 SHA-256 PARITY</span>
+            </div>
+
+            <div class="top-pills" id="top-pills">
+              <div class="pill-group" role="group" aria-label="Maze size">
+                <button class="pill-tab" data-preset="21x21">21×21</button>
+                <button class="pill-tab active" data-preset="31x31">31×31</button>
+                <button class="pill-tab" data-preset="51x51">51×51</button>
+              </div>
+              <span class="top-divider"></span>
+              <div class="pill-group" role="group" aria-label="Aspect ratio">
+                <button class="pill-tab active" data-aspect="16:9">16:9</button>
+                <button class="pill-tab" data-aspect="9:16">9:16</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 2: 5-Column Hairline-Separated Metric Readout Strip with Logos -->
+          <section class="metric-strip" aria-label="5-Engine Live Readouts">
+            <!-- 1. Rust - Whizzler -->
+            <div class="metric-col engine-whizzler" id="card-whizzler">
+              <div class="col-head">
+                <div class="col-id">
+                  <img class="col-logo" src="./assets/whizzler-icon.svg" alt="Whizzler" width="18" height="18" />
+                  <div class="col-name-wrap">
+                    <span class="col-title">Rust - Whizzler</span>
+                    <span class="col-ver" id="ver-whizzler">v1.0.4</span>
+                  </div>
+                </div>
+                <span class="col-rank" id="status-whizzler">RACING</span>
+              </div>
+              <div class="col-value-row">
+                <span class="col-num" id="timer-whizzler">0.000</span><span class="col-unit">µs</span>
+                <span class="col-delta" id="delta-whizzler"></span>
+              </div>
+              <div class="col-bar"><div class="col-bar-fill" id="progress-whizzler"></div></div>
+              <div class="col-foot">
+                <span class="col-cells" id="cells-whizzler">0/961</span>
+                <span class="col-rate" id="rate-whizzler">254k/s</span>
+              </div>
+            </div>
+
+            <!-- 2. Rattle -->
+            <div class="metric-col engine-rattle" id="card-rattle">
+              <div class="col-head">
+                <div class="col-id">
+                  <img class="col-logo" src="./assets/rattle-icon.svg" alt="Rattle" width="18" height="18" />
+                  <div class="col-name-wrap">
+                    <span class="col-title">Rattle</span>
+                    <span class="col-ver">preview -O3</span>
+                  </div>
+                </div>
+                <span class="col-rank" id="status-rattle">RACING</span>
+              </div>
+              <div class="col-value-row">
+                <span class="col-num" id="timer-rattle">0.000</span><span class="col-unit">µs</span>
+                <span class="col-delta" id="delta-rattle"></span>
+              </div>
+              <div class="col-bar"><div class="col-bar-fill" id="progress-rattle"></div></div>
+              <div class="col-foot">
+                <span class="col-cells" id="cells-rattle">0/961</span>
+                <span class="col-rate" id="rate-rattle">235k/s</span>
+              </div>
+            </div>
+
+            <!-- 3. Blood -->
+            <div class="metric-col engine-blood" id="card-blood">
+              <div class="col-head">
+                <div class="col-id">
+                  <img class="col-logo" src="./assets/blood-icon.svg" alt="Blood" width="18" height="18" />
+                  <div class="col-name-wrap">
+                    <span class="col-title">Blood</span>
+                    <span class="col-ver">v0.0.20</span>
+                  </div>
+                </div>
+                <span class="col-rank" id="status-blood">RACING</span>
+              </div>
+              <div class="col-value-row">
+                <span class="col-num" id="timer-blood">0.000</span><span class="col-unit">µs</span>
+                <span class="col-delta" id="delta-blood"></span>
+              </div>
+              <div class="col-bar"><div class="col-bar-fill" id="progress-blood"></div></div>
+              <div class="col-foot">
+                <span class="col-cells" id="cells-blood">0/961</span>
+                <span class="col-rate" id="rate-blood">196k/s</span>
+              </div>
+            </div>
+
+            <!-- 4. Rust - Forge -->
+            <div class="metric-col engine-forge" id="card-forge">
+              <div class="col-head">
+                <div class="col-id">
+                  <img class="col-logo" src="./assets/forge-icon.svg" alt="Forge" width="18" height="18" />
+                  <div class="col-name-wrap">
+                    <span class="col-title">Rust - Forge</span>
+                    <span class="col-ver">v0.2.3</span>
+                  </div>
+                </div>
+                <span class="col-rank" id="status-forge">RACING</span>
+              </div>
+              <div class="col-value-row">
+                <span class="col-num" id="timer-forge">0.000</span><span class="col-unit">µs</span>
+                <span class="col-delta" id="delta-forge"></span>
+              </div>
+              <div class="col-bar"><div class="col-bar-fill" id="progress-forge"></div></div>
+              <div class="col-foot">
+                <span class="col-cells" id="cells-forge">0/961</span>
+                <span class="col-rate" id="rate-forge">109k/s</span>
+              </div>
+            </div>
+
+            <!-- 5. Rust - Cargo -->
+            <div class="metric-col engine-cargo_llvm" id="card-cargo_llvm">
+              <div class="col-head">
+                <div class="col-id">
+                  <img class="col-logo" src="./assets/cargo-icon.svg" alt="Cargo" width="18" height="18" />
+                  <div class="col-name-wrap">
+                    <span class="col-title">Rust - Cargo</span>
+                    <span class="col-ver">1.102-nightly</span>
+                  </div>
+                </div>
+                <span class="col-rank" id="status-cargo_llvm">RACING</span>
+              </div>
+              <div class="col-value-row">
+                <span class="col-num" id="timer-cargo_llvm">0.000</span><span class="col-unit">µs</span>
+                <span class="col-delta" id="delta-cargo_llvm"></span>
+              </div>
+              <div class="col-bar"><div class="col-bar-fill" id="progress-cargo_llvm"></div></div>
+              <div class="col-foot">
+                <span class="col-cells" id="cells-cargo_llvm">0/961</span>
+                <span class="col-rate" id="rate-cargo_llvm">127k/s</span>
+              </div>
+            </div>
+          </section>
+        </header>
+
+        <!-- Cleanly spaced mono status strip directly beneath panel in normal flow -->
+        <div class="status-strip" aria-live="polite">
+          <span class="status-left" id="slowmo-caption">744K× SLOW-MO · REAL TIMING RATIO</span>
+          <span class="status-right" id="summary-result"></span>
+        </div>
+      </div>
+
+      <!-- Bottom Hardware Transport & Footnote Bar -->
+      <footer class="bottom-bar" id="control-dock">
+        <span class="footnote" id="footnote">MEDIAN OF 9 INTERLEAVED RUNS · 524-CELL OPTIMAL PATH</span>
+
+        <div class="transport-controls">
+          <button class="pill-tab active" id="btn-play" title="Play or Pause (Space)">Pause</button>
+          <button class="pill-tab" id="btn-replay" title="Restart (R)">Restart</button>
+          <span class="top-divider"></span>
+          <div class="pill-group" role="group" aria-label="Camera angle">
+            <button class="pill-tab active" data-cam="cinematic">Cinema</button>
+            <button class="pill-tab" data-cam="top">Top</button>
+            <button class="pill-tab" data-cam="orbit">Orbit</button>
+          </div>
+          <span class="top-divider"></span>
+          <div class="pill-group" role="group" aria-label="Playback speed">
+            <button class="pill-tab" data-speed="0.6">0.6×</button>
+            <button class="pill-tab active" data-speed="1">1×</button>
+            <button class="pill-tab" data-speed="1.8">1.8×</button>
+          </div>
+          <span class="top-divider"></span>
+          <button class="pill-tab" id="btn-clean" title="Hide controls (H)">Hide</button>
+        </div>
+      </footer>
+
+      <button class="restore-dock-btn" id="btn-restore-dock" title="Show Controls (H)">Controls</button>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
