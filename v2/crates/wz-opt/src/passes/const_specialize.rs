@@ -19,11 +19,11 @@ use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with};
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
 /// Maximum live instruction count of a callee eligible for cloning.
-const MAX_CALLEE_INSTS: usize = 1500;
+const MAX_CALLEE_INSTS: usize = 450;
 /// Maximum specialized clones created per original callee.
-const MAX_CLONES_PER_CALLEE: usize = 4;
+const MAX_CLONES_PER_CALLEE: usize = 2;
 /// Maximum total specialized clones created across one module run.
-const MAX_TOTAL_CLONES: usize = 16;
+const MAX_TOTAL_CLONES: usize = 12;
 
 /// `-O3`-only module pass cloning internal callees on constant integer arguments.
 pub struct ConstSpecializePass;

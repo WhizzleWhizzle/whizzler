@@ -488,6 +488,7 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("rust_eh_")
         || name.contains("assert_fail")
         || name.contains("handle_alloc_error")
+        || ((name.contains("raw_vec") || name.contains("RawVec")) && name.contains("handle_error"))
         || name.contains("slice_index_fail")
         || name.contains("slice_end_index_len_fail")
         || name.contains("slice_start_index_len_fail")

@@ -81,6 +81,7 @@ impl ModulePass for InlinePass {
                     module,
                     caller_id,
                     caller_is_recursive,
+                    any_inlined,
                     cfg,
                     analyses,
                     &scc_of,
@@ -125,12 +126,67 @@ struct CalleeSummary {
     cost_counts: Option<(usize, usize, bool)>,
 }
 
+fn contains_mangled_drop_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let needle = b"4drop";
+    let mut start = 0;
+    while let Some(pos) = name[start..].find("4drop") {
+        let idx = start + pos;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let after = idx + needle.len();
+        let next_ok = bytes
+            .get(after)
+            .is_none_or(|&b| !b.is_ascii_lowercase() && b != b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
 fn is_drop_glue_name(name: &str) -> bool {
-    name.contains("drop_glue")
+    if name.contains("drop_glue")
         || name.contains("drop_in_place")
         || name.contains("Drop4drop")
+        || name.contains("Drop$GT$4drop")
+        || name.contains("Drop>::drop")
         || (name.contains("Drop") && name.ends_with("4drop"))
         || name.ends_with("::drop")
+    {
+        return true;
+    }
+    if contains_mangled_drop_ident(name)
+        && (name.contains("7raw_vec")
+            || name.contains("6RawVec")
+            || name.contains("11RawVecInner")
+            || name.contains("3vec")
+            || name.contains("3Vec")
+            || name.contains("5boxed")
+            || name.contains("3Box")
+            || name.contains("6string")
+            || name.contains("6String")
+            || name.contains("5btree")
+            || name.contains("8BTreeMap")
+            || name.contains("7HashMap")
+            || name.contains("8hash_map"))
+    {
+        return true;
+    }
+    if (name.contains("RawVec")
+        || name.contains("Vec<")
+        || name.contains("Box<")
+        || name.contains("String")
+        || name.contains("BTreeMap")
+        || name.contains("HashMap"))
+        && let Some(pos) = name.rfind("::drop")
+    {
+        let tail = &name[pos + "::drop".len()..];
+        if tail.is_empty() || tail.starts_with('<') {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_direct_leaf_nounwind(
@@ -317,6 +373,7 @@ fn inline_into_caller(
     module: &mut Module,
     caller_id: FuncId,
     caller_is_recursive: bool,
+    any_inlined: bool,
     cfg: &OptPipelineConfig,
     analyses: &mut AnalysisCache,
     scc_of: &FxHashMap<FuncId, usize>,
@@ -471,6 +528,15 @@ fn inline_into_caller(
                 continue;
             }
 
+            // Never inline call- or dealloc-containing drop glue into cold cleanup pads
+            // (even if marked `always_inline`).
+            if call_site_tier == Tier::Cold
+                && summary.is_drop_glue
+                && (summary.has_calls || summary.has_invoke_or_dealloc)
+            {
+                continue;
+            }
+
             if !callee.meta.always_inline {
                 let caller_site_count = total_callers.get(&callee_id).copied().unwrap_or(0);
                 let mut threshold =
@@ -517,17 +583,32 @@ fn inline_into_caller(
                 {
                     continue;
                 }
-                // Never inline large call-containing `drop_glue` / `Drop::drop` into non-tiny callers.
+                // Never inline non-tiny call- or dealloc-containing `drop_glue` / `Drop::drop`
+                // into non-tiny callers (unless `always_inline` on a non-cold site, handled above).
                 if summary.is_drop_glue
-                    && summary.has_calls
-                    && callee_inst_count > 50
+                    && (summary.has_calls || summary.has_invoke_or_dealloc)
+                    && callee_inst_count > 16
                     && caller_live_insts > 40
                 {
                     continue;
                 }
+                let is_hot_small_cold_call_leaf = call_site_tier == Tier::Hot
+                    && !has_non_cold_calls
+                    && !summary.is_drop_glue
+                    && !summary.has_invoke_or_dealloc
+                    && non_cold_insts <= 80
+                    && caller_site_count <= 4
+                    && callee_inst_count <= 450;
                 let no_cold_discount = crate::optimize_for_size(cfg.level)
                     || invoke_targets.is_some()
-                    || (callee_inst_count > 200 && call_site_tier != Tier::Hot);
+                    || (callee_inst_count > 200 && call_site_tier != Tier::Hot)
+                    || (caller_site_count >= 3
+                        && cold_insts > non_cold_insts
+                        && callee_inst_count > 60
+                        && !is_hot_small_cold_call_leaf)
+                    || (caller_site_count >= 3
+                        && callee_inst_count > 120
+                        && call_site_tier != Tier::Hot);
                 let cost_insts = if no_cold_discount {
                     non_cold_insts + cold_insts
                 } else {
@@ -539,15 +620,16 @@ fn inline_into_caller(
                     && allow_aggressive_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
-                    && callee_inst_count <= 450
+                    && non_cold_insts <= 750
+                    && callee_inst_count <= 1100
                     && !(summary.is_drop_glue
-                        && summary.has_invoke_or_dealloc
-                        && callee_inst_count > 40)
+                        && (summary.has_calls || summary.has_invoke_or_dealloc)
+                        && callee_inst_count > 16)
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 {
                     // Single-caller internal helper in a non-cold block causes zero code-size
                     // duplication and enables cross-function scalarization / allocation reuse.
-                    threshold = threshold.max(1600);
+                    threshold = threshold.max(4400);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && caller_site_count == 1
@@ -566,8 +648,9 @@ fn inline_into_caller(
                     && allow_aggressive_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && ((!summary.has_calls
+                        && !summary.is_drop_glue
                         && caller_site_count <= 2
-                        && callee_inst_count <= 450)
+                        && callee_inst_count <= 320)
                         || (summary.has_calls
                             && !has_non_cold_calls
                             && !summary.is_drop_glue
@@ -578,21 +661,24 @@ fn inline_into_caller(
                                 && callee_inst_count <= 450)
                                 || (call_site_tier == Tier::Default
                                     && caller_site_count <= 2
-                                    && callee_inst_count <= 200))))
-                    && call_arg_operands(caller, &call_inst)
-                        .iter()
-                        .any(|&raw_arg| {
-                            let v = ValueId::new(raw_arg);
-                            crate::analysis::ptr_base_slot(caller, v).is_some()
-                                || const_int_of(caller, v).is_some()
-                        })
+                                    && callee_inst_count <= 200))
+                            && call_arg_operands(caller, &call_inst)
+                                .iter()
+                                .any(|&raw_arg| {
+                                    let v = ValueId::new(raw_arg);
+                                    crate::analysis::ptr_base_slot(caller, v).is_some()
+                                        || const_int_of(caller, v).is_some()
+                                })))
                 {
-                    // Single-/dual-caller true leaf helper (`<= 450` insts, e.g. `zmij::to_decimal`)
-                    // OR genuinely small cold-call-only helper (`<= 80` non-cold insts, `<= 180`
-                    // total insts, `<= 2` sites or `<= 4` Hot sites) taking a local StackSlot or
-                    // constant arg.
+                    // Single-/dual-caller pure call-free leaf helper (`<= 320` insts, e.g.
+                    // `zmij::to_decimal<f64>` taking `f64`) OR genuinely small cold-call-only helper
+                    // (`<= 80` non-cold insts, `<= 200` Default / `<= 450` Hot total insts) taking a
+                    // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
+                let allow_hint_bonus = !(call_site_tier != Tier::Hot
+                    && caller_site_count >= 3
+                    && callee_inst_count > 80);
                 let cost = compute_inline_cost(
                     caller,
                     callee,
@@ -600,6 +686,7 @@ fn inline_into_caller(
                     cost_insts,
                     caller_site_count,
                     cfg.level,
+                    allow_hint_bonus,
                 );
                 if cost > threshold {
                     continue;
@@ -652,14 +739,23 @@ fn inline_into_caller(
         }
 
         let callee_nounwind_targets: FxHashSet<FuncId> = if invoke_targets.is_some() {
+            analyses.set_extern_nounwind(cfg.extern_nounwind.clone());
+            if (any_inlined || changed) && analyses.effects_if_cached().is_none() {
+                // `analyses.call_graph` is stale after earlier inlining; drop only the
+                // cached call graph so `analyses.effects(module)` recomputes SCCs on the
+                // mutated module (while still incorporating cross-partition extern_nounwind).
+                analyses.invalidate_module(
+                    PreservedAnalyses::EFFECTS.union(PreservedAnalyses::FUNC_CACHES_MANAGED),
+                );
+            }
             let tainted = interposable_tainted
                 .get_or_insert_with(|| compute_interposable_unwind_taint(module));
-            let cached_effects = analyses.effects_if_cached();
+            let effects = analyses.effects(module);
             let mut set = FxHashSet::default();
             if let Some(callee_fn) = module.defined_func(callee_id) {
                 for cd in &callee_fn.aux_calls {
                     if let CallTarget::Direct(cid) = cd.target
-                        && (is_callee_guaranteed_nounwind(module, cid, cached_effects, tainted)
+                        && (is_callee_guaranteed_nounwind(module, cid, Some(effects), tainted)
                             || is_direct_leaf_nounwind(module, cid, tainted))
                     {
                         set.insert(cid);
@@ -1058,8 +1154,15 @@ fn compute_inline_cost(
     callee_inst_count: u32,
     caller_site_count: usize,
     level: OptLevel,
+    allow_hint_bonus: bool,
 ) -> u32 {
     let base = callee_inst_count.saturating_mul(4);
+    let multi_caller_penalty: u32 = if caller_site_count >= 3 && callee_inst_count > 80 {
+        let extra = caller_site_count.saturating_sub(2) as u32;
+        extra.saturating_mul(60).min(240)
+    } else {
+        0
+    };
 
     let mut const_arg_bonus: u32 = 0;
     let mut slot_arg_bonus: u32 = 0;
@@ -1091,13 +1194,14 @@ fn compute_inline_cost(
         0
     };
 
-    let hint_bonus: u32 = if callee.meta.inline_hint {
+    let hint_bonus: u32 = if callee.meta.inline_hint && allow_hint_bonus {
         if level == OptLevel::Aggressive { 120 } else { 40 }
     } else {
         0
     };
 
-    base.saturating_sub(const_arg_bonus)
+    base.saturating_add(multi_caller_penalty)
+        .saturating_sub(const_arg_bonus)
         .saturating_sub(slot_arg_bonus)
         .saturating_sub(single_caller_bonus)
         .saturating_sub(hint_bonus)
@@ -4492,5 +4596,495 @@ mod tests {
         );
         assert_eq!(count_op(Opcode::Call), 2);
         assert_eq!(f.meta.personality, None);
+    }
+
+    #[test]
+    fn inline_into_invoke_uses_effects_lazily_when_not_pre_cached() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+
+        // Defined non-leaf nounwind chain (`mid_nounwind` calls `leaf_nounwind`).
+        // Because `mid_nounwind` contains a `Call`, `is_direct_leaf_nounwind` returns false;
+        // only lazily computing `analyses.effects(module)` proves it is `nounwind`.
+        let mut no_inline_meta = FunctionMeta::new(target.features);
+        no_inline_meta.no_inline = true;
+        let leaf_nounwind = mb.declare_function_with_meta(
+            "leaf_nounwind",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            no_inline_meta.clone(),
+        );
+        {
+            let mut fb = mb.build_function(leaf_nounwind);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let r = fb.add(x, c1);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let mid_nounwind = mb.declare_function_with_meta(
+            "mid_nounwind",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            no_inline_meta,
+        );
+        {
+            let mut fb = mb.build_function(mid_nounwind);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let v = fb.call(leaf_nounwind, &[x], TypeId::I64, None, None).unwrap();
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let r = fb.add(v, c2);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let outer_callee = mb.declare_function(
+            "outer_nounwind_wrapper",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(outer_callee);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let v = fb.call(mid_nounwind, &[x], TypeId::I64, None, None).unwrap();
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let r = fb.add(v, c3);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // Unrelated caller processed first so `any_inlined` is already true before the Invoke.
+        let prep_leaf = mb.declare_function(
+            "prep_leaf",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(prep_leaf);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let r = fb.add(x, c1);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let prep_caller = mb.declare_function(
+            "prep_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(prep_caller);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r = fb.call(prep_leaf, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let mut cmeta = FunctionMeta::new(target.features);
+        cmeta.personality = Some(pers);
+        let caller = mb.declare_function_with_meta(
+            "caller_invoke_no_precached_effects",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            cmeta,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            let normal = fb.create_block();
+            let unwind = fb.create_block();
+            fb.switch_to_block(entry);
+            let r = fb
+                .invoke(outer_callee, &[x], TypeId::I64, normal, unwind, None, None)
+                .1
+                .unwrap();
+            fb.switch_to_block(normal);
+            fb.ret(&[r]);
+            fb.switch_to_block(unwind);
+            let (_, lp) = fb.landingpad(TypeId::PTR, pers, true, Vec::new());
+            fb.resume(lp);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        assert!(cache.effects_if_cached().is_none());
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        assert!(cache.effects_if_cached().is_some());
+        verify_module(&module).unwrap();
+
+        let f = module.defined_func(caller).unwrap();
+        let count_op = |op: Opcode| -> usize {
+            (0..f.blocks.len())
+                .map(|bi| {
+                    f.block_insts(BlockId::from_usize(bi))
+                        .filter(|&iid| f.insts[iid.index()].op == op)
+                        .count()
+                })
+                .sum()
+        };
+        assert_eq!(
+            count_op(Opcode::Invoke),
+            0,
+            "non-leaf defined nounwind callee must remain a plain Call when effects were not pre-cached"
+        );
+        assert_eq!(count_op(Opcode::Call), 1);
+        assert_eq!(f.meta.personality, None);
+    }
+
+    #[test]
+    fn inline_skips_drop_glue_with_calls_in_cold_pads_and_large_callers() {
+        // Check drop_glue / Drop::drop symbol recognition and negative guards.
+        assert!(is_drop_glue_name("core::ptr::drop_in_place<Vec<u8>>"));
+        assert!(is_drop_glue_name(
+            "_ZN68_$LT$alloc..raw_vec..RawVec$LT$u8$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h0123456789abcdefE"
+        ));
+        assert!(is_drop_glue_name(
+            "_RNvXMs0_NtC123_5alloc7raw_vecINtB5_6RawVecuENtNtNtC456_4core3ops4drop4Drop4drop"
+        ));
+        assert!(is_drop_glue_name(
+            "_RNvMs0_NtC123_5alloc7raw_vec11RawVecInner4drop17habcd"
+        ));
+        assert!(is_drop_glue_name("_RNvMs0_NtC123_5alloc3vecINtB5_3VecuE4drop"));
+        assert!(is_drop_glue_name("_RNvMs0_NtC123_5alloc5boxedINtB5_3BoxuE4drop"));
+        assert!(is_drop_glue_name("_RNvMs0_NtC123_5alloc6string6String4drop"));
+        assert!(is_drop_glue_name("alloc::raw_vec::RawVec<u8>::drop"));
+        assert!(is_drop_glue_name("std::collections::btree::map::BTreeMap<u8, u8>::drop"));
+        assert!(is_drop_glue_name("std::collections::hash::map::HashMap<u8, u8>::drop"));
+        assert!(!is_drop_glue_name("drop_helper"));
+        assert!(!is_drop_glue_name("alloc::raw_vec::RawVec<u8>::reserve"));
+        assert!(!is_drop_glue_name("alloc::vec::Vec<u8>::drop_slow"));
+        assert!(!is_drop_glue_name("Parser::drop_prefix"));
+        assert!(!is_drop_glue_name("_RNvC123_3foo14drop_something"));
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let dealloc = mb.declare_extern(
+            "__rust_dealloc",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+                vec![],
+                CallingConv::C,
+            ),
+        );
+
+        let build_raw_vec_drop = |mb: &mut ModuleBuilder, name: &str, always_inline: bool| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.always_inline = always_inline;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let sz = fb.param(1);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = sz;
+            for _ in 0..20 {
+                acc = fb.add(acc, c1);
+            }
+            let al = fb.const_int(TypeId::I64, 8);
+            fb.call(dealloc, &[p, acc, al], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+            fid
+        };
+
+        let raw_vec_drop = build_raw_vec_drop(
+            &mut mb,
+            "_RNvXMs0_NtC123_5alloc7raw_vecINtB5_6RawVecuENtNtNtC456_4core3ops4drop4Drop4drop",
+            false,
+        );
+        let raw_vec_drop_always = build_raw_vec_drop(
+            &mut mb,
+            "_ZN68_$LT$alloc..raw_vec..RawVec$LT$u8$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h0123456789abcdefE",
+            true,
+        );
+        let empty_drop_glue = mb.declare_function(
+            "core::ptr::drop_in_place<u64>",
+            vec![],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(empty_drop_glue);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        // Caller with a Cold cleanup branch: call-containing drop glue stays outlined (even
+        // if `always_inline`), while empty no-call drop glue still inlines.
+        let cold_caller = mb.declare_function(
+            "caller_with_cold_drop_pad",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(cold_caller);
+            let p = fb.param(0);
+            let sz = fb.param(1);
+            let cond = fb.param(2);
+            let entry = fb.create_block();
+            let cold_bb = fb.create_block();
+            let ok_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.set_branch_weight(entry, 1, 1000);
+            fb.branch(cond, cold_bb, ok_bb);
+            fb.switch_to_block(cold_bb);
+            fb.call(raw_vec_drop, &[p, sz], TypeId::VOID, None, None);
+            fb.call(raw_vec_drop_always, &[p, sz], TypeId::VOID, None, None);
+            fb.call(empty_drop_glue, &[], TypeId::VOID, None, None);
+            fb.ret(&[sz]);
+            fb.switch_to_block(ok_bb);
+            fb.ret(&[sz]);
+            fb.finish();
+        }
+
+        // Large non-cold caller (> 40 live insts): non-tiny (> 16 inst) drop glue with calls
+        // must NOT inline even at a Default block.
+        let large_caller = mb.declare_function(
+            "large_caller_with_raw_vec_drop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(large_caller);
+            let p = fb.param(0);
+            let sz = fb.param(1);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = sz;
+            for _ in 0..50 {
+                acc = fb.add(acc, c1);
+            }
+            fb.call(raw_vec_drop, &[p, acc], TypeId::VOID, None, None);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(count_calls(cold_caller, raw_vec_drop), 1);
+        assert_eq!(
+            count_calls(cold_caller, raw_vec_drop_always),
+            1,
+            "cold cleanup pad must NOT inline call-containing drop glue even with always_inline"
+        );
+        assert_eq!(
+            count_calls(cold_caller, empty_drop_glue),
+            0,
+            "empty no-call drop glue may still inline into cold cleanup pad"
+        );
+        assert_eq!(
+            count_calls(large_caller, raw_vec_drop),
+            1,
+            "large caller (> 40 insts) must NOT inline > 16-inst drop glue with calls"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_inlines_dual_caller_pure_f64_leaf() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // ~143 pure fadd instructions, zero calls, takes only `f64` (no StackSlot / const_int arg).
+        let f64_leaf = mb.declare_function(
+            "zmij_like_to_decimal_f64",
+            vec![TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f64_leaf);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut acc = x;
+            for _ in 0..143 {
+                acc = fb.binop(Opcode::FAdd, InstFlags::NONE, acc, x);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        // Two callers of `f64_leaf` passing non-constant `f64` params.
+        let caller = mb.declare_function(
+            "write_to_zmij_buffer_like",
+            vec![TypeId::F64, TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let a = fb.param(0);
+            let b = fb.param(1);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r1 = fb.call(f64_leaf, &[a], TypeId::F64, None, None).unwrap();
+            let r2 = fb.call(f64_leaf, &[b], TypeId::F64, None, None).unwrap();
+            let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, r1, r2);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let cf = module.defined_func(caller).unwrap();
+        let remaining = (0..cf.blocks.len())
+            .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| {
+                let inst = cf.insts[iid.index()];
+                inst.op == Opcode::Call
+                    && matches!(
+                        cf.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid) if cid == f64_leaf
+                    )
+            })
+            .count();
+        assert_eq!(
+            remaining, 0,
+            "dual-caller pure call-free f64 leaf (~143 insts) must inline under -O3 without slot/const args"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_keeps_multi_caller_cold_panic_helper_outlined() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let panic_fn = mb.declare_extern(
+            "core::panicking::panic_fmt",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+
+        let mut hint_meta = FunctionMeta::new(target.features);
+        hint_meta.inline_hint = true;
+        let helper = mb.declare_function_with_meta(
+            "look_matcher_unicode_like",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            ),
+            hint_meta,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            let entry = fb.create_block();
+            let cold = fb.create_block();
+            let fast = fb.create_block();
+            fb.set_block_cold(cold, true);
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..45 {
+                acc = fb.add(acc, c1);
+            }
+            fb.branch(flag, cold, fast);
+            fb.switch_to_block(cold);
+            let mut s_acc = acc;
+            for _ in 0..105 {
+                s_acc = fb.add(s_acc, c1);
+            }
+            fb.call(panic_fn, &[], TypeId::VOID, None, None);
+            fb.ret(&[s_acc]);
+            fb.switch_to_block(fast);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        // 4 non-Hot (Default) call sites.
+        let caller = mb.declare_function(
+            "pike_vm_like_caller",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut acc = x;
+            for _ in 0..4 {
+                acc = fb
+                    .call(helper, &[acc, flag], TypeId::I64, None, None)
+                    .unwrap();
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let cf = module.defined_func(caller).unwrap();
+        let remaining = (0..cf.blocks.len())
+            .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| {
+                let inst = cf.insts[iid.index()];
+                inst.op == Opcode::Call
+                    && matches!(
+                        cf.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid) if cid == helper
+                    )
+            })
+            .count();
+        assert_eq!(
+            remaining, 4,
+            "multi-caller (4 sites) inline_hint helper with heavy cold panic path (>80 insts) must stay outlined at non-Hot sites"
+        );
     }
 }
