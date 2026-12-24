@@ -3495,6 +3495,15 @@ fn recover_packed_i64_or_splat(
     Some(RecoveredVec64::Ssa(src0))
 }
 
+fn aarch64_vec64_splat_vty(elem_ir: TypeId, elem_bits: u32) -> Option<TypeId> {
+    match (elem_ir, elem_bits) {
+        (TypeId::I8, 8) => Some(TypeId::V128_I8),
+        (TypeId::I16, 16) => Some(TypeId::V128_I16),
+        (TypeId::I32, 32) => Some(TypeId::V128_I32),
+        _ => None,
+    }
+}
+
 fn materialize_recovered_vec64(
     bx: &mut WzBuilder<'_, '_>,
     rec: RecoveredVec64,
@@ -3505,6 +3514,27 @@ fn materialize_recovered_vec64(
         RecoveredVec64::Const(bits) => bx.hoist_const_int(TypeId::I64, bits),
         RecoveredVec64::Ssa(v) => v,
         RecoveredVec64::Splat(s) => {
+            if bx.cx().target.arch == wz_target::Arch::AArch64
+                && bx.ir_value_type(s) == elem_ir
+                && let Some(vty_128) = aarch64_vec64_splat_vty(elem_ir, elem_bits)
+            {
+                let splat_v =
+                    bx.emit_inst(Opcode::VecSplat, vty_128, &[s.raw()], 0, InstFlags::NONE);
+                let out_v64 = bx.emit_inst(
+                    Opcode::Bitcast,
+                    TypeId::V128_I64,
+                    &[splat_v.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                return bx.emit_inst(
+                    Opcode::VecExtractLane,
+                    TypeId::I64,
+                    &[out_v64.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+            }
             let z = bx.coerce_int_width(s, elem_ir, TypeId::I64, false);
             let rep_mul = match elem_bits {
                 8 => 0x0101_0101_0101_0101u64,
@@ -5915,5 +5945,38 @@ mod tests {
             recover_packed_i64_or_splat(f, &[p1, p1], 32),
             Some(RecoveredVec64::Splat(v)) if v == p1
         ));
+    }
+
+    #[test]
+    fn aarch64_vec64_splat_ir_verifies_for_supported_lane_widths() {
+        assert_eq!(super::aarch64_vec64_splat_vty(TypeId::I8, 8), Some(TypeId::V128_I8));
+        assert_eq!(super::aarch64_vec64_splat_vty(TypeId::I16, 16), Some(TypeId::V128_I16));
+        assert_eq!(super::aarch64_vec64_splat_vty(TypeId::I32, 32), Some(TypeId::V128_I32));
+        assert_eq!(super::aarch64_vec64_splat_vty(TypeId::I64, 64), None);
+        assert_eq!(super::aarch64_vec64_splat_vty(TypeId::I16, 32), None);
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        for (name, elem_ty, bits) in [
+            ("splat_8b", TypeId::I8, 8),
+            ("splat_4h", TypeId::I16, 16),
+            ("splat_2s", TypeId::I32, 32),
+        ] {
+            let vty_128 = super::aarch64_vec64_splat_vty(elem_ty, bits).unwrap();
+            let fid = mb.declare_function(name, vec![elem_ty], vec![TypeId::I64], CallingConv::Rust);
+            let mut fb = mb.build_function(fid);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p = fb.param(0);
+            let splat_v = fb.vec_splat(p, vty_128);
+            let out_v64 = fb.cast(Opcode::Bitcast, splat_v, TypeId::V128_I64);
+            let res = fb.vec_extract_lane(out_v64, 0);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        if let Err(errs) = wz_ir::verify_module(&m) {
+            panic!("aarch64 vec64 splat IR failed verification: {errs:?}");
+        }
     }
 }

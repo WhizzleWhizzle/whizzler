@@ -1365,6 +1365,55 @@ impl Lower<'_> {
                 done = true;
             }
         }
+        if !done && !widen && matches!(bits, 32 | 64) && let Some(c) = rhs_const {
+            let cu = c as u64;
+            let tst_match = match pred {
+                ICmpPred::Ugt | ICmpPred::Ule => cu
+                    .checked_add(1)
+                    .filter(|p| {
+                        p.is_power_of_two() && (12..u32::from(bits)).contains(&p.trailing_zeros())
+                    })
+                    .map(|_| {
+                        let hi_mask = if size == Size::W {
+                            (!cu) & 0xffff_ffff
+                        } else {
+                            !cu
+                        };
+                        let cond = if pred == ICmpPred::Ugt {
+                            Cond::Ne
+                        } else {
+                            Cond::Eq
+                        };
+                        (hi_mask, cond)
+                    }),
+                ICmpPred::Ult | ICmpPred::Uge => (cu.is_power_of_two()
+                    && (12..u32::from(bits)).contains(&cu.trailing_zeros()))
+                .then(|| {
+                    let raw = !(cu - 1);
+                    let hi_mask = if size == Size::W {
+                        raw & 0xffff_ffff
+                    } else {
+                        raw
+                    };
+                    let cond = if pred == ICmpPred::Ult {
+                        Cond::Eq
+                    } else {
+                        Cond::Ne
+                    };
+                    (hi_mask, cond)
+                }),
+                _ => None,
+            };
+            if let Some((hi_mask, cond)) = tst_match
+                && let Some(inst) =
+                    A64Inst::logic_imm(LogicImmOp::Ands, size, Gpr::ZR, Gpr::new(0), hi_mask)
+            {
+                let mut o = OpList::default();
+                o.ug(ra);
+                self.emit(MKind::Real(inst), o);
+                return Ok(cond);
+            }
+        }
         if !done {
             let rb0 = self.reg(b)?;
             let rb = if widen { self.sext_from(rb0, bits) } else { rb0 };
@@ -3696,6 +3745,163 @@ mod bitfield_tests {
             fb.ret(&[out]);
         });
         assert!(!has_bfxil(&l_oob, Size::W, 28, 8), "lsb + width > bits must not emit bfxil");
+    }
+
+    fn find_tst_imm(l: &Lowered, size: Size) -> Option<u64> {
+        l.vcode.insts.iter().find_map(|vi| match vi.kind {
+            MKind::Real(A64Inst::LogicalImm {
+                op: crate::enc::LogicImmOp::Ands,
+                size: s,
+                rd: crate::enc::Gpr::ZR,
+                imm,
+                ..
+            }) if s == size => Some(imm.value(s)),
+            _ => None,
+        })
+    }
+
+    fn find_cset_cond(l: &Lowered) -> Option<crate::enc::Cond> {
+        l.vcode.insts.iter().find_map(|vi| match vi.kind {
+            MKind::Real(A64Inst::CondSelect {
+                op: crate::enc::CondSelOp::Csinc,
+                size: Size::W,
+                rn: crate::enc::Gpr::ZR,
+                rm: crate::enc::Gpr::ZR,
+                cond,
+                ..
+            }) => Some(cond.invert()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn unsigned_pow2_bound_icmp_lowers_to_single_tst_imm() {
+        use wz_ir::ICmpPred;
+        use crate::enc::Cond;
+
+        let cases = [
+            (ICmpPred::Ugt, 0x7ff_ffffu64, Cond::Ne),
+            (ICmpPred::Ule, 0x7ff_ffffu64, Cond::Eq),
+            (ICmpPred::Ult, 0x800_0000u64, Cond::Eq),
+            (ICmpPred::Uge, 0x800_0000u64, Cond::Ne),
+        ];
+
+        for &(pred, bound, exp_cond) in &cases {
+            let l32 = lower_fn("tst_bound_i32", vec![TypeId::I32], TypeId::I1, |fb, ps| {
+                let c = fb.const_int(TypeId::I32, u128::from(bound));
+                let cmp = fb.icmp(pred, ps[0], c);
+                fb.ret(&[cmp]);
+            });
+            assert_eq!(
+                find_tst_imm(&l32, Size::W),
+                Some(0xf800_0000),
+                "i32 {pred:?} {bound:#x} must emit ANDS wzr, wN, #0xf800_0000"
+            );
+            assert_eq!(find_cset_cond(&l32), Some(exp_cond), "i32 {pred:?} cond");
+
+            let l64 = lower_fn("tst_bound_i64", vec![TypeId::I64], TypeId::I1, |fb, ps| {
+                let c = fb.const_int(TypeId::I64, u128::from(bound));
+                let cmp = fb.icmp(pred, ps[0], c);
+                fb.ret(&[cmp]);
+            });
+            assert_eq!(
+                find_tst_imm(&l64, Size::X),
+                Some(0xffff_ffff_f800_0000),
+                "i64 {pred:?} {bound:#x} must emit ANDS xzr, xN, #0xffff_ffff_f800_0000"
+            );
+            assert_eq!(find_cset_cond(&l64), Some(exp_cond), "i64 {pred:?} cond");
+
+            // Semantic boundary verification on i32 and i64.
+            for &x in &[
+                0u32,
+                1,
+                0x7ff_fffe,
+                0x7ff_ffff,
+                0x800_0000,
+                0x800_0001,
+                0x7fff_ffff,
+                0x8000_0000,
+                u32::MAX,
+            ] {
+                let mask_hit = (x & 0xf800_0000) != 0;
+                let got = if exp_cond == Cond::Ne { mask_hit } else { !mask_hit };
+                let expected = match pred {
+                    ICmpPred::Ugt => x > bound as u32,
+                    ICmpPred::Ule => x <= bound as u32,
+                    ICmpPred::Ult => x < bound as u32,
+                    ICmpPred::Uge => x >= bound as u32,
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, expected, "i32 boundary mismatch for {pred:?} x={x:#x}");
+            }
+            for &x in &[
+                0u64,
+                0x7ff_fffe,
+                0x7ff_ffff,
+                0x800_0000,
+                0x800_0001,
+                0xffff_ffff,
+                1u64 << 32,
+                u64::MAX,
+            ] {
+                let mask_hit = (x & 0xffff_ffff_f800_0000) != 0;
+                let got = if exp_cond == Cond::Ne { mask_hit } else { !mask_hit };
+                let expected = match pred {
+                    ICmpPred::Ugt => x > bound,
+                    ICmpPred::Ule => x <= bound,
+                    ICmpPred::Ult => x < bound,
+                    ICmpPred::Uge => x >= bound,
+                    _ => unreachable!(),
+                };
+                assert_eq!(got, expected, "i64 boundary mismatch for {pred:?} x={x:#x}");
+            }
+        }
+
+        // Top-bit boundaries (`k == bits - 1`).
+        let l32_msb = lower_fn("tst_msb_i32", vec![TypeId::I32], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I32, 0x8000_0000);
+            let cmp = fb.icmp(ICmpPred::Uge, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l32_msb, Size::W), Some(0x8000_0000));
+        assert_eq!(find_cset_cond(&l32_msb), Some(Cond::Ne));
+
+        let l64_msb = lower_fn("tst_msb_i64", vec![TypeId::I64], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I64, 0x7fff_ffff_ffff_ffff);
+            let cmp = fb.icmp(ICmpPred::Ugt, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l64_msb, Size::X), Some(0x8000_0000_0000_0000));
+        assert_eq!(find_cset_cond(&l64_msb), Some(Cond::Ne));
+
+        // Negative cases: k == bits (all-zero mask) and non-power-of-two bounds.
+        let l32_max = lower_fn("tst_max_i32", vec![TypeId::I32], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I32, u128::from(u32::MAX));
+            let cmp = fb.icmp(ICmpPred::Ugt, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l32_max, Size::W), None);
+
+        let l64_max = lower_fn("tst_max_i64", vec![TypeId::I64], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+            let cmp = fb.icmp(ICmpPred::Ule, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l64_max, Size::X), None);
+
+        let l32_non = lower_fn("tst_non_pow2_i32", vec![TypeId::I32], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I32, 0x7ff_fffe);
+            let cmp = fb.icmp(ICmpPred::Ugt, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l32_non, Size::W), None);
+
+        let l32_non2 = lower_fn("tst_non_pow2b_i32", vec![TypeId::I32], TypeId::I1, |fb, ps| {
+            let c = fb.const_int(TypeId::I32, 0x800_0001);
+            let cmp = fb.icmp(ICmpPred::Ult, ps[0], c);
+            fb.ret(&[cmp]);
+        });
+        assert_eq!(find_tst_imm(&l32_non2, Size::W), None);
     }
 }
 

@@ -1128,6 +1128,37 @@ pub fn build_object_module_with_options(
     build_object_module_with_meta(module, extern_data, target, opts, code, None)
 }
 
+fn is_c_string_rodata(
+    section: IrDataSection,
+    writable: bool,
+    has_relocs: bool,
+    align: u32,
+    bytes: &[u8],
+    is_anon_rodata: bool,
+    has_section_override: bool,
+) -> bool {
+    section == IrDataSection::Rodata
+        && !writable
+        && !has_relocs
+        && is_anon_rodata
+        && align <= 1
+        && !has_section_override
+        && !bytes.is_empty()
+        && bytes.last() == Some(&0)
+        && !bytes[..bytes.len() - 1].contains(&0)
+}
+
+fn is_safe_anon_rodata_name(name: &str) -> bool {
+    name.starts_with("__wz_str_")
+        || name.starts_with("__wz_rodata_")
+        || name.starts_with("__wz_lut_")
+        || name.starts_with("__wz_typeid_")
+        || name.starts_with("__wz_vtable_")
+        || name.starts_with("__wz_thin_ro_")
+        || name.starts_with("__wz_sro_")
+        || name.starts_with("__wz_shrod_")
+}
+
 fn build_object_module_with_meta(
     module: &IrModule,
     extern_data: &FxHashSet<DataId>,
@@ -1386,6 +1417,52 @@ fn build_object_module_with_meta(
         })
         .unwrap_or_default();
 
+    // Disqualify data objects targeted by `data_aliases` or non-zero-addend relocations
+    // (e.g., const sub-slices, `as_ptr_range().end`, or wrapping pointer offsets) from
+    // `SectionKind::RodataCString`: Mach-O `S_CSTRING_LITERALS` splits atoms at `\0` and
+    // forbids non-local alias symbols or out-of-atom addends.
+    let mut disallow_cstring = vec![false; module.data_objects.len()];
+    for &(target_did, _, _) in data_alias_map.values() {
+        if target_did.index() < disallow_cstring.len() {
+            disallow_cstring[target_did.index()] = true;
+        }
+    }
+    for d in &module.data_objects {
+        for r in &d.relocs {
+            if r.addend != 0
+                && let GlobalRef::Data(did) = r.target
+                && did.index() < disallow_cstring.len()
+            {
+                disallow_cstring[did.index()] = true;
+            }
+        }
+    }
+    if let (Some(&first_data_sym), Some(&last_data_sym)) =
+        (data_sym_ids.first(), data_sym_ids.last())
+    {
+        let mark_fn_relocs = |relocs: &[ObjRelocation], disallow: &mut [bool]| {
+            for r in relocs {
+                if r.addend != 0
+                    && r.symbol.0 >= first_data_sym.0
+                    && r.symbol.0 <= last_data_sym.0
+                {
+                    let off = (r.symbol.0 - first_data_sym.0) as usize;
+                    if data_sym_ids.get(off).copied() == Some(r.symbol) {
+                        disallow[off] = true;
+                    }
+                }
+            }
+        };
+        for f in &obj.functions {
+            mark_fn_relocs(&f.relocs, &mut disallow_cstring);
+        }
+        if let Some(ref mc) = machine {
+            for f in &mc.extra_functions {
+                mark_fn_relocs(&f.relocs, &mut disallow_cstring);
+            }
+        }
+    }
+
     for (idx, d) in module.data_objects.iter().enumerate() {
         let id = data_sym_ids[idx];
         if let Some(&(target_did, alias_link, alias_vis)) = data_alias_map.get(&DataId(idx as u32))
@@ -1497,6 +1574,12 @@ fn build_object_module_with_meta(
             });
         }
 
+        let section_override =
+            wz_meta.and_then(|m| m.data_link_sections.get(&DataId(idx as u32)).cloned());
+        let is_anon_rodata = linkage == ObjLinkage::Local
+            && section_override.is_none()
+            && !used_set.contains(d.name.as_str())
+            && is_safe_anon_rodata_name(&d.name);
         let is_all_zero = d.bytes.iter().all(|&b| b == 0);
         let (section, sym_kind, bytes, zero_fill_len) = match d.section {
             IrDataSection::Tls => {
@@ -1523,12 +1606,31 @@ fn build_object_module_with_meta(
                 d.bytes.len() as u64,
             ),
             IrDataSection::Rodata if relocs.is_empty() => {
-                let b = if d.bytes.is_empty() {
-                    vec![0u8]
+                if !disallow_cstring[idx]
+                    && is_c_string_rodata(
+                        d.section,
+                        d.writable,
+                        !relocs.is_empty(),
+                        d.align,
+                        &d.bytes,
+                        is_anon_rodata,
+                        section_override.is_some(),
+                    )
+                {
+                    (
+                        SectionKind::RodataCString,
+                        SymbolKind::Data,
+                        d.bytes.clone(),
+                        0,
+                    )
                 } else {
-                    d.bytes.clone()
-                };
-                (SectionKind::Rodata, SymbolKind::Data, b, 0)
+                    let b = if d.bytes.is_empty() {
+                        vec![0u8]
+                    } else {
+                        d.bytes.clone()
+                    };
+                    (SectionKind::Rodata, SymbolKind::Data, b, 0)
+                }
             }
             IrDataSection::Rodata => {
                 (SectionKind::DataRelRo, SymbolKind::Data, d.bytes.clone(), 0)
@@ -1549,21 +1651,10 @@ fn build_object_module_with_meta(
         } else {
             None
         };
-        let section_override =
-            wz_meta.and_then(|m| m.data_link_sections.get(&DataId(idx as u32)).cloned());
-        let is_safe_anon_rodata =
-            matches!(section, SectionKind::Rodata | SectionKind::DataRelRo)
-                && linkage == ObjLinkage::Local
-                && section_override.is_none()
-                && !used_set.contains(d.name.as_str())
-                && (d.name.starts_with("__wz_str_")
-                    || d.name.starts_with("__wz_rodata_")
-                    || d.name.starts_with("__wz_lut_")
-                    || d.name.starts_with("__wz_typeid_")
-                    || d.name.starts_with("__wz_vtable_")
-                    || d.name.starts_with("__wz_thin_ro_")
-                    || d.name.starts_with("__wz_sro_")
-                    || d.name.starts_with("__wz_shrod_"));
+        let is_safe_anon_rodata = matches!(
+            section,
+            SectionKind::Rodata | SectionKind::RodataCString | SectionKind::DataRelRo
+        ) && is_anon_rodata;
         if used_set.contains(d.name.as_str()) {
             obj.retained_symbols.push(id);
         }
@@ -7747,9 +7838,15 @@ fn materialize_cross_crate_lto(
             global_asm_object: None,
         }]
     } else {
-        // Large reachable graph under Auto/Thin: cross-crate partitioned ThinLTO in parallel!
-        // Over-partition (~2x cores) with largest-first work-stealing to eliminate straggler tails.
-        let target_parts = (total_live_funcs / 250).clamp(2, (num_cpus * 2).clamp(4, 24));
+        // Large reachable graph under Fat (codegen-units=1), Auto, or Thin: cross-crate
+        // partitioned ThinLTO in parallel! Explicit `Fat` + `codegen-units = 1` keeps 2..=6
+        // coarse fat partitions for stronger internalization, outlining, ICF, and rodata
+        // sharing; Auto/Thin over-partitions (~2x cores) with largest-first work-stealing.
+        let target_parts = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
+            (total_live_funcs / 2500).clamp(2, 6)
+        } else {
+            (total_live_funcs / 250).clamp(2, (num_cpus * 2).clamp(4, 24))
+        };
         let t_part = std::time::Instant::now();
         let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();
@@ -8779,6 +8876,7 @@ fn emit_partitions_parallel(
                 break;
             }
         }
+        let _post_late_rodata = dedup_cross_partition_rodata(&mut post_late);
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
 
@@ -8949,9 +9047,10 @@ fn config_opt_level(config: &ModuleConfig) -> OptLevel {
 }
 
 /// Returns `true` when `module` meets the minimum function/instruction thresholds used by
-/// `wz-opt` (`32` funcs, `2048` insts) or `wz-arm64`/`wz-x86_64` (`16` funcs, `1024` insts)
-/// to spawn intra-module worker threads. Skipping `cg-tokens` acquisition for tiny modules
-/// prevents them from holding cross-process tokens that larger concurrent CGUs can use.
+/// `wz-opt` (`32` funcs, `6144` insts) or `wz-arm64` (`16` funcs, `4096` insts) /
+/// `wz-x86_64` (`16` funcs, `1024` insts) to spawn intra-module worker threads. Skipping
+/// `cg-tokens` acquisition for tiny modules prevents them from holding cross-process tokens
+/// that larger concurrent CGUs can use.
 fn module_parallel_eligible(module: &IrModule, min_funcs: usize, min_insts: usize) -> bool {
     if module.functions.len() < min_funcs {
         return false;
@@ -8985,8 +9084,13 @@ fn acquire_codegen_lease(
     config: &ModuleConfig,
     cgu_count: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
+    let min_insts = if module.target.arch == Arch::AArch64 {
+        4096
+    } else {
+        1024
+    };
     if matches!(config.emit_obj, EmitObj::ObjectCode(_))
-        && module_parallel_eligible(module, 16, 1024)
+        && module_parallel_eligible(module, 16, min_insts)
     {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
             cgu_count,
@@ -11236,5 +11340,192 @@ mod tests {
         assert!(should_emit_o0_patchable_for(Some(ws_lib), false, false));
         assert!(should_emit_o0_patchable_for(Some(path_dep), false, false));
         assert!(should_emit_o0_patchable_for(None, false, false));
+    }
+
+    #[test]
+    fn build_object_module_emits_rodata_cstring_only_for_safe_nul_terminated_anon_strings() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut ir = IrModule::new(target);
+
+        let add = |ir: &mut IrModule,
+                   name: &str,
+                   align: u32,
+                   bytes: &[u8],
+                   linkage: IrLinkage,
+                   writable: bool|
+         -> DataId {
+            let did = ir.add_data_object(name, align, IrDataSection::Rodata, bytes.to_vec());
+            let obj = &mut ir.data_objects[did.index()];
+            obj.linkage = linkage;
+            obj.writable = writable;
+            did
+        };
+
+        let _ok_str = add(&mut ir, "__wz_str_ok", 1, b"hello\0", IrLinkage::Internal, false);
+        let _ok_empty_cstr = add(&mut ir, "__wz_str_empty", 1, b"\0", IrLinkage::Internal, false);
+        let _embedded_nul = add(
+            &mut ir,
+            "__wz_str_embedded",
+            1,
+            b"hi\0there\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let _no_nul = add(&mut ir, "__wz_str_nonul", 1, b"hello", IrLinkage::Internal, false);
+        let _empty_bytes = add(&mut ir, "__wz_str_zero_len", 1, b"", IrLinkage::Internal, false);
+        let _align_4 = add(&mut ir, "__wz_str_align4", 4, b"hello\0", IrLinkage::Internal, false);
+        let _writable = add(&mut ir, "__wz_str_writable", 1, b"hello\0", IrLinkage::Internal, true);
+        let _ext_user = add(&mut ir, "USER_STATIC", 1, b"hello\0", IrLinkage::External, false);
+        let _local_user = add(&mut ir, "my_static", 1, b"hello\0", IrLinkage::Internal, false);
+        let _ext_wz = add(&mut ir, "__wz_str_ext", 1, b"hello\0", IrLinkage::External, false);
+        let sec_did = add(&mut ir, "__wz_str_sec", 1, b"hello\0", IrLinkage::Internal, false);
+        let _used_did = add(&mut ir, "__wz_str_used", 1, b"hello\0", IrLinkage::Internal, false);
+        let subslice_did = add(
+            &mut ir,
+            "__wz_str_subslice",
+            1,
+            b"hello world\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let ptr_range_end_did = add(
+            &mut ir,
+            "__wz_str_end_addend",
+            1,
+            b"hello\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let neg_addend_did = add(
+            &mut ir,
+            "__wz_str_neg_addend",
+            1,
+            b"hello\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let zero_addend_did = add(
+            &mut ir,
+            "__wz_str_zero_addend",
+            1,
+            b"hello\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let aliased_target_did = add(
+            &mut ir,
+            "__wz_str_alias_target",
+            1,
+            b"hello\0",
+            IrLinkage::Internal,
+            false,
+        );
+        let alias_did = add(
+            &mut ir,
+            "PUBLIC_ALIAS",
+            1,
+            b"",
+            IrLinkage::External,
+            false,
+        );
+        let ptr_holder = add(
+            &mut ir,
+            "__wz_ptr_holder",
+            8,
+            &[0u8; 32],
+            IrLinkage::Internal,
+            false,
+        );
+        ir.data_objects[ptr_holder.index()].relocs.extend([
+            wz_ir::DataReloc {
+                offset: 0,
+                target: GlobalRef::Data(subslice_did),
+                addend: 6,
+                kind: IrDataRelocKind::AbsPtr,
+            },
+            wz_ir::DataReloc {
+                offset: 8,
+                target: GlobalRef::Data(ptr_range_end_did),
+                addend: 6,
+                kind: IrDataRelocKind::AbsPtr,
+            },
+            wz_ir::DataReloc {
+                offset: 16,
+                target: GlobalRef::Data(neg_addend_did),
+                addend: -1,
+                kind: IrDataRelocKind::AbsPtr,
+            },
+            wz_ir::DataReloc {
+                offset: 24,
+                target: GlobalRef::Data(zero_addend_did),
+                addend: 0,
+                kind: IrDataRelocKind::AbsPtr,
+            },
+        ]);
+
+        let mut data_link_sections = FxHashMap::default();
+        data_link_sections.insert(sec_did, "__TEXT,__custom".to_owned());
+        let fn_link_sections = FxHashMap::default();
+        let fn_aligns = FxHashMap::default();
+        let used_symbols = vec!["__wz_str_used".to_owned()];
+        let data_aliases = vec![(
+            alias_did,
+            aliased_target_did,
+            IrLinkage::External,
+            IrVisibility::Default,
+        )];
+        let meta = WzLinkMeta {
+            fn_link_sections: &fn_link_sections,
+            data_link_sections: &data_link_sections,
+            fn_aligns: &fn_aligns,
+            data_aliases: &data_aliases,
+            used_symbols: &used_symbols,
+        };
+        let extern_data = FxHashSet::default();
+        let obj = build_object_module_with_meta(
+            &ir,
+            &extern_data,
+            &target,
+            &EmitOptions::default(),
+            None,
+            Some(&meta),
+        )
+        .expect("object build should succeed");
+
+        let find = |name: &str| {
+            obj.data
+                .iter()
+                .find(|d| d.symbol.name == name)
+                .unwrap_or_else(|| panic!("missing data object `{name}`"))
+        };
+
+        for ok_name in ["__wz_str_ok", "__wz_str_empty", "__wz_str_zero_addend"] {
+            let d = find(ok_name);
+            assert_eq!(d.section, SectionKind::RodataCString, "{ok_name}");
+            assert!(!d.address_significant, "{ok_name}");
+        }
+        for ro_name in [
+            "__wz_str_embedded",
+            "__wz_str_nonul",
+            "__wz_str_zero_len",
+            "__wz_str_align4",
+            "__wz_str_writable",
+            "USER_STATIC",
+            "my_static",
+            "__wz_str_ext",
+            "__wz_str_sec",
+            "__wz_str_used",
+            "__wz_str_subslice",
+            "__wz_str_end_addend",
+            "__wz_str_neg_addend",
+            "__wz_str_alias_target",
+        ] {
+            let d = find(ro_name);
+            assert_eq!(d.section, SectionKind::Rodata, "{ro_name}");
+        }
+        for sig_name in ["USER_STATIC", "my_static", "__wz_str_ext", "__wz_str_sec", "__wz_str_used"]
+        {
+            assert!(find(sig_name).address_significant, "{sig_name}");
+        }
     }
 }

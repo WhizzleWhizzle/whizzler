@@ -291,7 +291,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     };
     let fn_count = module.functions.len();
     let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
-    let use_parallel = threads > 1 && fn_count >= 16 && total_insts >= 1024;
+    let use_parallel = threads > 1 && fn_count >= 16 && total_insts >= 4096;
 
     let mut functions = Vec::with_capacity(fn_count);
     let mut outline_metas = Vec::with_capacity(fn_count);
@@ -327,7 +327,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             outline_metas.push(meta);
         }
     } else {
-        let workers = threads.min(fn_count / 4).max(1);
+        let workers = (total_insts / 2048).clamp(1, threads).min(fn_count);
         let mut work_order: Vec<usize> = (0..fn_count).collect();
         work_order.sort_by_key(|&fi| (Reverse(module.functions[fi].insts.len()), fi));
         let next_idx = AtomicUsize::new(0);
@@ -404,7 +404,6 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         )
     } else if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
         && ctx.patchable_min_prefix == 0
-        && !ctx.emit_debug
     {
         outline::outline_module_cold_tails(
             &mut functions,
@@ -774,8 +773,8 @@ mod parallel_tests {
             fb.switch_to_block(entry);
             let mut acc = fb.param(0);
             let b = fb.param(1);
-            // Vary instruction counts across functions to exercise LPT scheduling and >1024 total insts.
-            let steps = 20 + (i % 5) * 6;
+            // Vary instruction counts across functions to exercise LPT scheduling and >4096 total insts.
+            let steps = 24 + (i % 5) * 6;
             for step in 0..steps {
                 let c = fb.const_int(
                     TypeId::I64,
@@ -817,7 +816,7 @@ mod parallel_tests {
         let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
         assert_eq!(module.functions.len(), 32);
         assert!(
-            total_insts >= 1024,
+            total_insts >= 4096,
             "test module must exceed parallel gate (got {total_insts} insts)"
         );
 

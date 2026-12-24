@@ -526,6 +526,45 @@ fn release_malloc_pages() {
     }
 }
 
+/// Returns `true` when the rustc arguments select `-O0` (no optimization level flag, or
+/// the last `-C opt-level=` is `0`). Fails closed (`false`) on `@argfile` response files
+/// and stops flag scanning at `--`.
+fn args_are_opt_level_zero(args: &[String]) -> bool {
+    fn parse_opt_level(kv: &str) -> Option<&str> {
+        kv.strip_prefix("opt-level=")
+            .or_else(|| kv.strip_prefix("opt_level="))
+    }
+    let mut opt_level: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('@') {
+            return false;
+        }
+        if arg == "-O" {
+            opt_level = Some("2");
+        } else if arg == "-C" || arg == "--codegen" {
+            if let Some(next) = args.get(i + 1).map(String::as_str)
+                && let Some(val) = parse_opt_level(next)
+            {
+                opt_level = Some(val);
+            }
+            i += 1;
+        } else if let Some(val) = arg
+            .strip_prefix("-C")
+            .or_else(|| arg.strip_prefix("--codegen="))
+            .and_then(parse_opt_level)
+        {
+            opt_level = Some(val);
+        }
+        i += 1;
+    }
+    matches!(opt_level, None | Some("0"))
+}
+
 /// Returns `true` when the rustc arguments select `-O0` on the host aarch64 target
 /// (no optimization level flag, or the last `-C opt-level=` is `0`). Fails closed (`false`)
 /// on `@argfile` response files or explicit non-aarch64 `--target` flags, and stops flag
@@ -2643,11 +2682,17 @@ fn execute_compile_request(
     {
         scope_rustc_incremental_args(&mut rustc_args, &backend_env);
     }
-    let cache_dir = std::env::var("WHIZZLER_CACHE_DIR")
+    let mono_cache_enabled = std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    sync_content_cache_dir(cache_dir.as_deref());
+        .as_deref()
+        .is_some_and(wz_runtime::keyword_flag_is_on);
+    if !args_are_opt_level_zero(&rustc_args) || mono_cache_enabled {
+        let cache_dir = std::env::var("WHIZZLER_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        sync_content_cache_dir(cache_dir.as_deref());
+    }
 
     let prune_off = wz_runtime::conductor::env_registry::flag_is_on(
         std::env::var_os("WHIZZLER_HOTEDIT_PRUNE_OFF").as_deref(),
@@ -5542,6 +5587,14 @@ mod tests {
         assert!(!args_are_o0(&s(&["rustc", "--target=x86_64-apple-darwin"])));
         assert!(args_are_o0(&s(&["rustc", "--target", "aarch64-apple-darwin"])));
         assert!(args_are_o0(&s(&["rustc", "--target=arm64e-apple-darwin"])));
+        assert!(args_are_opt_level_zero(&s(&[
+            "rustc",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-Copt-level=0",
+        ])));
+        assert!(!args_are_opt_level_zero(&s(&["rustc", "-Copt-level=2"])));
+        assert!(!args_are_opt_level_zero(&s(&["rustc", "@args.rsp"])));
     }
 
     #[cfg(unix)]

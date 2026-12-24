@@ -434,9 +434,11 @@ pub fn emit_function_with_opt(
         e.a.emit(A64Inst::Nop);
     }
 
-    if !skip_opts {
+    if patchable_min_prefix == 0 {
         e.a.peephole_redundant_zext_w();
-        e.a.peephole_ushr_xtn_to_shrn();
+        if !skip_opts {
+            e.a.peephole_ushr_xtn_to_shrn();
+        }
         e.a.peephole_pair_ldst();
     }
 
@@ -6893,5 +6895,127 @@ mod tests {
         assert!(ws.contains(&mov_x1_x0), "expected multi-inst imm reused as mov x1, x0: {ws:#x?}");
         assert!(!ws.contains(&mov_sp_fp), "expected csr>0,locals=0 epilogue to omit mov sp, x29: {ws:#x?}");
         assert!(ws.contains(&ldp_csr_sp), "expected post-index CSR pop from sp: {ws:#x?}");
+    }
+
+    #[test]
+    fn o0_debug_runs_linear_zext_and_ldst_pair_peepholes_without_breaking_offsets() {
+        let mut vc = VCode::default();
+        let x0 = vc.new_vreg(RegClass::Gpr64);
+        let x1 = vc.new_vreg(RegClass::Gpr64);
+        let x2 = vc.new_vreg(RegClass::Gpr64);
+        // 0: str x0, [x2, #0]
+        vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
+        vc.ops.push(Operand::Use(x2, Constraint::Fixed(px(2))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrX),
+                base: MBase::Reg,
+                off: 0,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 0,
+            ops_len: 2,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(1),
+        });
+        // 1: str x1, [x2, #8] (adjacent -> pairs into stp x0, x1, [x2, #0])
+        vc.ops.push(Operand::Use(x1, Constraint::Fixed(px(1))));
+        vc.ops.push(Operand::Use(x2, Constraint::Fixed(px(2))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrX),
+                base: MBase::Reg,
+                off: 8,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 2,
+            ops_len: 2,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(2),
+        });
+        // 2: ret
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Ret,
+            ops_start: 4,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(3),
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 3,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 2, 4, 4],
+            allocs: vec![px(0), px(2), px(1), px(2)],
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: true,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let layout = FrameLayout {
+            os: Os::MacOs,
+            frameless: true,
+            ..FrameLayout::default()
+        };
+        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::None)
+            .expect("o0 emit");
+        let ws: Vec<u32> = em
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let stp = encode(&A64Inst::LoadStorePair {
+            op: PairOp::StpX,
+            rt: Gpr::new(0),
+            rt2: Gpr::new(1),
+            rn: Gpr::new(2),
+            mode: PairMode::Offset,
+            offset: 0,
+        });
+        assert_eq!(ws, vec![stp, encode(&A64Inst::ret())]);
+        assert!(
+            em.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug offsets must remain strictly increasing: {:?}",
+            em.inst_offsets
+        );
+        // When patchable_min_prefix > 0, peepholes stay off so prefix length is preserved.
+        let em_patch =
+            emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 12, OptLevel::None)
+                .expect("patchable o0 emit");
+        assert!(em_patch.asm.code.len() >= 12);
     }
 }

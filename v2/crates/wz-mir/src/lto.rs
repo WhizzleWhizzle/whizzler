@@ -400,12 +400,12 @@ impl WzThinData {
         let (max_always, max_hint, max_normal, max_funcs_per_cgu, max_insts_per_cgu) =
             match opt_level {
                 OptLevel::Size => (400usize, 140usize, 80usize, 64usize, 3000usize),
-                OptLevel::Aggressive => (900usize, 450usize, 200usize, 320usize, 20000usize),
+                OptLevel::Aggressive => (900usize, 280usize, 135usize, 200usize, 12000usize),
                 _ => {
                     // In `ThinLocal` and cross-crate partitioned ThinLTO at `-O2`, keep import
-                    // budgets aligned with `wz-opt`'s actual inline thresholds so hot cross-crate
-                    // helpers inline across partitions without bloating compile time or `.text`.
-                    (600usize, 400usize, 200usize, 192usize, 16000usize)
+                    // budgets monotonic (<= `-O3`) and aligned with `wz-opt`'s inline thresholds
+                    // so hot cross-crate helpers inline without bloating compile time or `.text`.
+                    (600usize, 240usize, 120usize, 160usize, 10000usize)
                 }
             };
 
@@ -422,11 +422,7 @@ impl WzThinData {
             func_indices.push(map);
         }
 
-        let max_depth = if opt_level == OptLevel::Aggressive {
-            4usize
-        } else {
-            3usize
-        };
+        let max_depth = 3usize;
         let mods_ref = &mods;
         let summaries_ref = &data.summaries;
         let symbol_owners_ref = &data.symbol_owners;
@@ -2208,7 +2204,10 @@ fn is_rust_mangled(name: &str) -> bool {
 
 #[inline]
 fn is_rust_or_promoted_mangled(name: &str) -> bool {
-    is_rust_mangled(name) || name.starts_with("__wz_sfn_") || name.starts_with("__wzdedup_")
+    is_rust_mangled(name)
+        || name.starts_with("__wz_sfn_")
+        || name.starts_with("__wzdedup_")
+        || name.starts_with(THIN_CLONED_FN_PREFIX)
 }
 
 #[inline]
@@ -10140,5 +10139,49 @@ mod tests {
             );
             assert!(thin.keep_external.contains(&expected_name));
         }
+    }
+
+    #[test]
+    fn thin_cloned_fn_is_rust_or_promoted_mangled_and_unnamed_addr_eligible() {
+        assert!(is_rust_or_promoted_mangled("__wz_thin_fn_0_1_2"));
+        assert!(!is_rust_or_promoted_mangled("__wzs_0_aaaaaaaaaaaaaaaa"));
+        assert!(!is_rust_or_promoted_mangled("c_helper"));
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], target.default_c_call_conv());
+        let mut ir = Module::new(target);
+        let mk_fn = |ir: &mut Module, name: &str, pin_identity: bool| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = Linkage::Internal;
+            f.meta.visibility = Visibility::Hidden;
+            f.meta.address_significant = true;
+            f.meta.pin_identity = pin_identity;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let v = b.const_int(TypeId::I64, 1);
+            b.ret(&[v]);
+            b.finish();
+            fid
+        };
+        let thin_ok = mk_fn(&mut ir, "__wz_thin_fn_0_1_2", false);
+        let thin_pinned = mk_fn(&mut ir, "__wz_thin_fn_0_1_3", true);
+        let c_fn = mk_fn(&mut ir, "c_helper", false);
+
+        let mut inputs = vec![LtoInputModule {
+            crate_name: "k".to_owned(),
+            is_local: true,
+            ir,
+            meta: WzModuleMeta {
+                module_name: "m0".to_owned(),
+                ..WzModuleMeta::default()
+            },
+        }];
+        let changed = mark_non_addr_taken_functions_unnamed_addr(&mut inputs, &FxHashSet::default());
+        assert_eq!(changed, 1);
+        assert!(!inputs[0].ir.defined_func(thin_ok).unwrap().meta.address_significant);
+        assert!(inputs[0].ir.defined_func(thin_pinned).unwrap().meta.address_significant);
+        assert!(inputs[0].ir.defined_func(c_fn).unwrap().meta.address_significant);
     }
 }

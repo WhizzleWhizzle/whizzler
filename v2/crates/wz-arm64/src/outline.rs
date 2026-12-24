@@ -74,9 +74,13 @@ fn touches_reserved_frame_reg(w: u32) -> bool {
             if (w & 0x3A00_0000) == 0x2800_0000 && is_reserved_frame_gpr(ra) {
                 return true;
             }
-            // Load/Store exclusive or LSE atomic (`Rs` in [20:16], `Rt2` in [14:10]).
+            // Load/Store exclusive, LSE atomic (`Rs` in [20:16], `Rt2` in [14:10]), or
+            // LoadStorePairOrdered / AtomicPair128 (`Rt2` in [20:16]).
             if (w & 0x3B00_0000) == 0x0800_0000 || (w & 0x3B20_0C00) == 0x3820_0000 {
                 return is_reserved_frame_gpr(rm) || is_reserved_frame_gpr(ra);
+            }
+            if (w & 0x3B00_0000) == 0x1900_0000 && is_reserved_frame_gpr(rm) {
+                return true;
             }
         } else if (w & 0x3F80_0000) == 0x0C80_0000 || (w & 0x3F80_0000) == 0x0D80_0000 {
             // SIMD AdvSIMD load/store multiple/single post-index by register Rm.
@@ -201,6 +205,13 @@ fn reloc_kind_tag(k: RelocKind) -> Option<u8> {
     match k {
         RelocKind::Arm64Call26 => Some(1),
         RelocKind::CoffArm64Branch26 => Some(2),
+        RelocKind::Arm64Page21 => Some(3),
+        RelocKind::Arm64PageOff12 => Some(4),
+        RelocKind::Arm64PageOff12LdSt1 => Some(5),
+        RelocKind::Arm64PageOff12LdSt2 => Some(6),
+        RelocKind::Arm64PageOff12LdSt4 => Some(7),
+        RelocKind::Arm64PageOff12LdSt8 => Some(8),
+        RelocKind::Arm64PageOff12LdSt16 => Some(9),
         _ => None,
     }
 }
@@ -208,8 +219,135 @@ fn reloc_kind_tag(k: RelocKind) -> Option<u8> {
 fn reloc_kind_from_tag(tag: u8) -> RelocKind {
     match tag {
         2 => RelocKind::CoffArm64Branch26,
+        3 => RelocKind::Arm64Page21,
+        4 => RelocKind::Arm64PageOff12,
+        5 => RelocKind::Arm64PageOff12LdSt1,
+        6 => RelocKind::Arm64PageOff12LdSt2,
+        7 => RelocKind::Arm64PageOff12LdSt4,
+        8 => RelocKind::Arm64PageOff12LdSt8,
+        9 => RelocKind::Arm64PageOff12LdSt16,
         _ => RelocKind::Arm64Call26,
     }
+}
+
+fn is_pageoff_reloc_kind(k: RelocKind) -> bool {
+    matches!(
+        k,
+        RelocKind::Arm64PageOff12
+            | RelocKind::Arm64PageOff12LdSt1
+            | RelocKind::Arm64PageOff12LdSt2
+            | RelocKind::Arm64PageOff12LdSt4
+            | RelocKind::Arm64PageOff12LdSt8
+            | RelocKind::Arm64PageOff12LdSt16
+    )
+}
+
+fn is_relocated_adrp(w: u32, rel: Option<&Relocation>) -> bool {
+    (w & 0x9F00_0000) == 0x9000_0000
+        && (w & 0x1F) != 31
+        && rel.is_some_and(|r| r.kind == RelocKind::Arm64Page21)
+}
+
+fn is_relocated_pageoff(w: u32, rel: Option<&Relocation>) -> bool {
+    let Some(r) = rel else {
+        return false;
+    };
+    let rn = (w >> 5) & 0x1F;
+    let rd = w & 0x1F;
+    match r.kind {
+        RelocKind::Arm64PageOff12 => (w & 0xFFC0_0000) == 0x9100_0000 && rn != 31 && rd != 31,
+        RelocKind::Arm64PageOff12LdSt1
+        | RelocKind::Arm64PageOff12LdSt2
+        | RelocKind::Arm64PageOff12LdSt4
+        | RelocKind::Arm64PageOff12LdSt8
+        | RelocKind::Arm64PageOff12LdSt16 => (w & 0x3B00_0000) == 0x3900_0000 && rn != 31,
+        _ => false,
+    }
+}
+
+/// Returns a conservative bitmask of GPRs (`0..31`) that `w` may overwrite,
+/// or `u32::MAX` (fail-closed) for unrecognized/branch/call instructions.
+fn written_gpr_mask(w: u32) -> u32 {
+    if w == 0xD503_201F || is_noreturn_trap(w) {
+        return 0; // NOP, BRK, UDF
+    }
+    let rd = w & 0x1F;
+    let rn = (w >> 5) & 0x1F;
+    let rt2 = (w >> 10) & 0x1F;
+    let bit = |r: u32| if r < 31 { 1u32 << r } else { 0 };
+    // Data Processing — Immediate (op0 = 100x): writes only Rd.
+    if (w & 0x1C00_0000) == 0x1000_0000 {
+        return bit(rd);
+    }
+    // Data Processing — Register (op0 = x101): writes only Rd.
+    if (w & 0x0E00_0000) == 0x0A00_0000 {
+        return bit(rd);
+    }
+    // Loads and stores (op0 = x1x0).
+    if (w & 0x0A00_0000) == 0x0800_0000 {
+        // Unsigned-offset load/store.
+        if (w & 0x3B00_0000) == 0x3900_0000 {
+            let is_vec = (w & 0x0400_0000) != 0;
+            let is_store = (w & 0x00C0_0000) == 0;
+            return if is_vec || is_store { 0 } else { bit(rd) };
+        }
+        // Unscaled / pre-index / post-index / unprivileged / reg-offset single load/store,
+        // LSE AtomicRmw (`bit 21 == 1, [11:10] == 00`), and PAC LDRAA/LDRAB (`bit 21 == 1, [11:10] == 01`).
+        if (w & 0x3B00_0000) == 0x3800_0000 {
+            let is_vec = (w & 0x0400_0000) != 0;
+            if (w & 0x0020_0000) != 0 && (w & 0x0000_0C00) != 0x0000_0800 {
+                // bit 21 == 1 and [11:10] != 10: LSE AtomicRmw ([11:10]==00 writes Rt) or PAC/unallocated.
+                return if !is_vec && (w & 0x0000_0C00) == 0 {
+                    bit(rd)
+                } else {
+                    u32::MAX
+                };
+            }
+            let is_store = (w & 0x00C0_0000) == 0;
+            let mut m = if is_vec || is_store { 0 } else { bit(rd) };
+            if (w & 0x0020_0400) == 0x0000_0400 {
+                m |= bit(rn);
+            }
+            return m;
+        }
+        // Load/Store pair (offset, pre-index, post-index, non-temporal).
+        if (w & 0x3A00_0000) == 0x2800_0000 {
+            let is_vec = (w & 0x0400_0000) != 0;
+            let is_load = (w & 0x0040_0000) != 0;
+            let mut m = if !is_vec && is_load {
+                bit(rd) | bit(rt2)
+            } else {
+                0
+            };
+            let mode_bits = (w >> 23) & 0x7;
+            if mode_bits == 0b001 || mode_bits == 0b011 {
+                m |= bit(rn);
+            }
+            return m;
+        }
+        return u32::MAX;
+    }
+    // Scalar FP & SIMD (op0 = x111): only FP->int / FMOV GPR<-FP and AdvSIMD UMOV/SMOV write GPR Rd.
+    if (w & 0x0E00_0000) == 0x0E00_0000 {
+        if (w & 0x5F20_0000) == 0x1E20_0000 || (w & 0xBF20_8400) == 0x0E00_0400 {
+            return bit(rd);
+        }
+        return 0;
+    }
+    u32::MAX
+}
+
+fn single_reloc_at(relocs: &[Relocation], byte_off: u32) -> Result<Option<&Relocation>, ()> {
+    let mut found: Option<&Relocation> = None;
+    for r in relocs {
+        if r.offset == byte_off {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(r);
+        }
+    }
+    Ok(found)
 }
 
 fn branch26_kind(format: ObjectFormat) -> RelocKind {
@@ -298,13 +436,65 @@ fn decode_internal_branch_target(w: u32, idx: usize) -> Option<isize> {
     }
 }
 
-fn has_lsda(u: &UnwindRecord) -> bool {
+/// Returns the minimum byte offset at which a function with unwind metadata may be cut,
+/// or `None` if its EH tables cannot be safely truncated.
+///
+/// For Itanium LSDA (`DwarfCfi` / `MachoCompact`), only allows cutting inside a clean trailing
+/// gap entry (`landing_pad == 0 && action == 0 && start + length == code_end`) strictly after
+/// every earlier call-site range and every landing pad entry point, and ONLY when
+/// `allow_itanium_lsda` is true (framed `bl __wz_out_*` cold-tail mode, never `-Os`/`-Oz`
+/// frameless tail jumps whose unwinding `bl` would corrupt libunwind).
+fn lsda_min_cut_bytes(u: &UnwindRecord, code_end: u32, allow_itanium_lsda: bool) -> Option<usize> {
     match u {
-        UnwindRecord::DwarfCfi { lsda, .. } | UnwindRecord::MachoCompact { lsda, .. } => {
-            lsda.is_some()
+        UnwindRecord::DwarfCfi { lsda: None, .. }
+        | UnwindRecord::MachoCompact { lsda: None, .. }
+        | UnwindRecord::WinArm64Unwind {
+            seh_func_info: None,
+            ..
         }
-        UnwindRecord::WinArm64Unwind { seh_func_info, .. }
-        | UnwindRecord::Win64Unwind { seh_func_info, .. } => seh_func_info.is_some(),
+        | UnwindRecord::Win64Unwind {
+            seh_func_info: None,
+            ..
+        } => Some(0),
+        UnwindRecord::WinArm64Unwind {
+            seh_func_info: Some(_),
+            ..
+        }
+        | UnwindRecord::Win64Unwind {
+            seh_func_info: Some(_),
+            ..
+        } => None,
+        UnwindRecord::DwarfCfi {
+            lsda: Some(lsda), ..
+        }
+        | UnwindRecord::MachoCompact {
+            lsda: Some(lsda), ..
+        } => {
+            if !allow_itanium_lsda {
+                return None;
+            }
+            let last = lsda.call_sites.last()?;
+            if last.landing_pad != 0
+                || last.action != 0
+                || last.start.checked_add(last.length) != Some(code_end)
+            {
+                return None;
+            }
+            if lsda
+                .call_sites
+                .iter()
+                .any(|cs| cs.landing_pad != 0 && cs.landing_pad >= last.start)
+            {
+                return None;
+            }
+            if lsda.call_sites[..lsda.call_sites.len() - 1]
+                .iter()
+                .any(|cs| cs.start.checked_add(cs.length).is_none_or(|e| e > last.start))
+            {
+                return None;
+            }
+            Some(last.start as usize)
+        }
     }
 }
 
@@ -416,15 +606,19 @@ fn outline_module_tails_impl(
             }
             let meta = metas[fi];
             // Never rewrite functions with trailing literal pools, jump tables,
-            // shrink-wrapped CFI regions, LSDA EH tables, or non-instruction trailing data.
+            // shrink-wrapped CFI regions, unsafe LSDA EH tables, or non-instruction trailing data.
             if meta.code_end as usize != cf.bytes.len()
                 || meta.has_jump_table
                 || meta.has_shrink_wrap
                 || meta.has_literal_pool
-                || has_lsda(&cf.unwind)
             {
                 continue;
             }
+            let Some(lsda_min_cut) =
+                lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only)
+            else {
+                continue;
+            };
             let Some(words) = words_of(&cf.bytes) else {
                 continue;
             };
@@ -470,12 +664,9 @@ fn outline_module_tails_impl(
             }
 
             let cfi_min_cut = unwind_cfi_max_pc(&cf.unwind) as usize;
-            let min_cut_bytes = (meta.prolog_end as usize).max(cfi_min_cut);
-
-            // Collect relocations by byte offset for O(log R) / linear check.
-            let reloc_at = |byte_off: u32| -> Option<&Relocation> {
-                cf.relocs.iter().find(|r| r.offset == byte_off)
-            };
+            let min_cut_bytes = (meta.prolog_end as usize)
+                .max(cfi_min_cut)
+                .max(lsda_min_cut);
 
             // Determine earliest index `safe_start` where every instruction in `safe_start..n`
             // is safe to outline.
@@ -483,20 +674,33 @@ fn outline_module_tails_impl(
             for idx in (1..n).rev() {
                 let w = words[idx];
                 let byte_off = (idx * 4) as u32;
-                let rel = reloc_at(byte_off);
+                let Ok(rel) = single_reloc_at(&cf.relocs, byte_off) else {
+                    break;
+                };
                 let safe = if is_bl(w) {
                     // Only allow `bl` at `n - 2` in a noreturn tail (`...; bl sym; brk/udf`),
                     // never inside an epilogue (outlining a returning `bl` breaks unwinding).
                     is_noreturn
                         && idx == n - 2
-                        && rel.is_some_and(|r| reloc_kind_tag(r.kind).is_some())
+                        && rel.is_some_and(|r| {
+                            matches!(
+                                r.kind,
+                                RelocKind::Arm64Call26 | RelocKind::CoffArm64Branch26
+                            )
+                        })
                 } else if idx < n - 1 && (is_ret(w) || is_noreturn_trap(w)) {
                     // Never outline across an earlier `ret`, `brk`, or `udf`.
                     false
+                } else if let Some(r) = rel {
+                    if is_relocated_adrp(w, Some(r)) {
+                        !framed_bl || !is_reserved_frame_gpr(w & 0x1F)
+                    } else if is_relocated_pageoff(w, Some(r)) {
+                        !framed_bl || !touches_reserved_frame_reg(w)
+                    } else {
+                        false
+                    }
                 } else {
-                    !is_pc_rel_or_branch(w)
-                        && rel.is_none()
-                        && (!framed_bl || !touches_reserved_frame_reg(w))
+                    !is_pc_rel_or_branch(w) && (!framed_bl || !touches_reserved_frame_reg(w))
                 };
                 if !safe {
                     break;
@@ -510,7 +714,7 @@ fn outline_module_tails_impl(
             // Collect all internal branch targets `(src_word, tgt_word)`.
             let mut branches: Vec<(usize, usize)> = Vec::new();
             for (idx, &w) in words.iter().enumerate() {
-                if reloc_at((idx * 4) as u32).is_some() {
+                if cf.relocs.iter().any(|r| r.offset == (idx * 4) as u32) {
                     continue;
                 }
                 if let Some(tgt) = decode_internal_branch_target(w, idx)
@@ -526,7 +730,8 @@ fn outline_module_tails_impl(
                 if (cut + 1) * 4 < min_keep_bytes {
                     continue;
                 }
-                // Never cut into a function's prologue or before any DWARF CFI PC advance.
+                // Never cut into a function's prologue, before any DWARF CFI PC advance,
+                // or before the LSDA trailing non-invoke, non-landing-pad gap.
                 if cut * 4 < min_cut_bytes {
                     continue;
                 }
@@ -535,6 +740,48 @@ fn outline_module_tails_impl(
                     .iter()
                     .any(|&(src, tgt)| src < cut && tgt > cut && tgt < n)
                 {
+                    continue;
+                }
+                // Reject any `cut` that splits a `PageOff12*` relocation from its matching
+                // `Arm64Page21` (`adrp`) producer (same symbol, addend, and base register).
+                let mut page_reg: [Option<(u32, i64)>; 31] = [None; 31];
+                let mut bad_page_pair = false;
+                for (idx, &w) in words.iter().enumerate().skip(cut) {
+                    let byte_off = (idx * 4) as u32;
+                    let rel = single_reloc_at(&cf.relocs, byte_off).ok().flatten();
+                    if let Some(r) = rel {
+                        if r.kind == RelocKind::Arm64Page21 {
+                            let rd = (w & 0x1F) as usize;
+                            if rd < 31 {
+                                page_reg[rd] = Some((r.symbol.0, r.addend));
+                            } else {
+                                bad_page_pair = true;
+                                break;
+                            }
+                            continue;
+                        } else if is_pageoff_reloc_kind(r.kind) {
+                            let rn = ((w >> 5) & 0x1F) as usize;
+                            if rn >= 31 || page_reg[rn] != Some((r.symbol.0, r.addend)) {
+                                bad_page_pair = true;
+                                break;
+                            }
+                        }
+                    }
+                    let mask = written_gpr_mask(w);
+                    if mask == u32::MAX {
+                        page_reg = [None; 31];
+                    } else {
+                        let mut m = mask;
+                        while m != 0 {
+                            let r = m.trailing_zeros() as usize;
+                            if r < 31 {
+                                page_reg[r] = None;
+                            }
+                            m &= m - 1;
+                        }
+                    }
+                }
+                if bad_page_pair {
                     continue;
                 }
                 let cut_byte = (cut * 4) as u32;
@@ -713,7 +960,33 @@ fn outline_module_tails_impl(
                 kind: site_reloc_kind,
                 addend: 0,
             });
-            cf.inst_offsets.retain(|&(_, off)| off <= cut_byte);
+            let new_len = cf.bytes.len() as u32;
+            match &mut cf.unwind {
+                UnwindRecord::DwarfCfi {
+                    lsda: Some(lsda), ..
+                }
+                | UnwindRecord::MachoCompact {
+                    lsda: Some(lsda), ..
+                } => {
+                    if let Some(last) = lsda.call_sites.last_mut() {
+                        debug_assert!(last.landing_pad == 0 && last.action == 0);
+                        debug_assert!(new_len >= last.start);
+                        last.length = new_len - last.start;
+                    }
+                }
+                _ => {}
+            }
+            let reanchored = cf
+                .inst_offsets
+                .iter()
+                .copied()
+                .filter(|&(_, off)| off >= cut_byte)
+                .min_by_key(|&(_, off)| off)
+                .map(|(ir, _)| (ir, cut_byte));
+            cf.inst_offsets.retain(|&(_, off)| off < cut_byte);
+            if let Some(entry) = reanchored {
+                cf.inst_offsets.push(entry);
+            }
             rewritten[fi] = true;
         }
     }
@@ -1073,6 +1346,421 @@ mod tests {
             )
             .is_empty(),
             "framed panic outlining must never pull FP-relative loads into a framed stub"
+        );
+    }
+
+    #[test]
+    fn cold_tails_outlines_adrp_pageoff_pairs_and_guards_splits_and_lsda() {
+        use wz_obj::{ItaniumCallSite, ItaniumLsda};
+
+        let nop = encode(&A64Inst::Nop);
+        let adrp_x0 = encode(&A64Inst::Adrp {
+            rd: Gpr::new(0),
+            pages: 0,
+        });
+        let add_x0 = encode(&A64Inst::add_imm(
+            crate::enc::AddSubOp::Add,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            0,
+        ));
+        let ldr_x1 = encode(&A64Inst::ldst(
+            crate::enc::LdStOp::LdrX,
+            Gpr::new(1),
+            Gpr::new(0),
+            crate::enc::AddrMode::Scaled(0),
+        ));
+        let bl_word = 0x9400_0000u32;
+        let brk_1 = encode(&A64Inst::Brk { imm: 1 });
+        let panic_sym = ObjSymbolId(50);
+        let loc_sym = ObjSymbolId(77);
+
+        let mk_fn = |id: u32,
+                     words: &[u32],
+                     relocs: Vec<Relocation>,
+                     unwind: UnwindRecord,
+                     inst_offsets: Vec<(u32, u32)>| CompiledFunction {
+            func: FuncId::new(id),
+            bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            relocs,
+            align: 4,
+            unwind,
+            inst_offsets,
+        };
+        let meta_of = |cf: &CompiledFunction, prolog_end: u32| OutlineFuncMeta {
+            code_end: cf.bytes.len() as u32,
+            prolog_end,
+            has_jump_table: false,
+            has_shrink_wrap: false,
+            has_literal_pool: false,
+            has_out_args: false,
+        };
+
+        // 1. Paired `adrp + add` panic sites with debug `inst_offsets` are outlined cleanly.
+        let pair_words = [nop, adrp_x0, add_x0, bl_word, brk_1];
+        let pair_relocs = vec![
+            Relocation {
+                offset: 4,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64Page21,
+                addend: 8,
+            },
+            Relocation {
+                offset: 8,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64PageOff12,
+                addend: 8,
+            },
+            Relocation {
+                offset: 12,
+                symbol: panic_sym,
+                kind: RelocKind::Arm64Call26,
+                addend: 0,
+            },
+        ];
+        let mut funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &pair_words,
+                    pair_relocs.clone(),
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    vec![(10, 0), (11, 8), (12, 12), (13, 16)],
+                )
+            })
+            .collect();
+        let metas: Vec<OutlineFuncMeta> = funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        let mut next_sym = 300u32;
+        let out = outline_module_cold_tails(&mut funcs, &metas, ObjectFormat::MachO, &mut next_sym, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].relocs.len(), 3);
+        assert_eq!(out[0].relocs[0].offset, 8);
+        assert_eq!(out[0].relocs[0].kind, RelocKind::Arm64Page21);
+        assert_eq!(out[0].relocs[1].offset, 12);
+        assert_eq!(out[0].relocs[1].kind, RelocKind::Arm64PageOff12);
+        assert_eq!(out[0].relocs[2].offset, 16);
+        assert_eq!(out[0].relocs[2].kind, RelocKind::Arm64Call26);
+        // Debug line entry at offset 8 (>= cut_byte=4) is re-anchored to the `bl` at 4.
+        for cf in &funcs {
+            assert_eq!(cf.bytes.len(), 12);
+            assert_eq!(cf.inst_offsets, vec![(10, 0), (11, 4)]);
+            assert!(cf.inst_offsets.iter().all(|&(_, off)| (off as usize) < cf.bytes.len()));
+        }
+
+        // 2. Paired `adrp + ldr` (`Arm64PageOff12LdSt8`) is also outlined cleanly.
+        let ldr_words = [nop, adrp_x0, ldr_x1, bl_word, brk_1];
+        let ldr_relocs = vec![
+            Relocation {
+                offset: 4,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64Page21,
+                addend: 0,
+            },
+            Relocation {
+                offset: 8,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64PageOff12LdSt8,
+                addend: 0,
+            },
+            Relocation {
+                offset: 12,
+                symbol: panic_sym,
+                kind: RelocKind::Arm64Call26,
+                addend: 0,
+            },
+        ];
+        let mut ldr_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &ldr_words,
+                    ldr_relocs.clone(),
+                    frameless_stub_unwind(ObjectFormat::Elf),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let ldr_metas: Vec<OutlineFuncMeta> = ldr_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        let ldr_out =
+            outline_module_cold_tails(&mut ldr_funcs, &ldr_metas, ObjectFormat::Elf, &mut next_sym, 0);
+        assert_eq!(ldr_out.len(), 1);
+        assert_eq!(ldr_out[0].relocs[1].kind, RelocKind::Arm64PageOff12LdSt8);
+
+        // 3. Split guard: `adrp` before `prolog_end` (cannot be included) must reject `add` consumer.
+        let mut split_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &[nop, adrp_x0, nop, add_x0, nop, bl_word, brk_1],
+                    vec![
+                        Relocation {
+                            offset: 4,
+                            symbol: loc_sym,
+                            kind: RelocKind::Arm64Page21,
+                            addend: 0,
+                        },
+                        Relocation {
+                            offset: 12,
+                            symbol: loc_sym,
+                            kind: RelocKind::Arm64PageOff12,
+                            addend: 0,
+                        },
+                        Relocation {
+                            offset: 20,
+                            symbol: panic_sym,
+                            kind: RelocKind::Arm64Call26,
+                            addend: 0,
+                        },
+                    ],
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let split_metas: Vec<OutlineFuncMeta> =
+            split_funcs.iter().map(|cf| meta_of(cf, 8)).collect();
+        let split_out = outline_module_cold_tails(
+            &mut split_funcs,
+            &split_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+        );
+        assert!(split_out.is_empty(), "must never split adrp from its pageoff consumer");
+
+        // 4. Clobbered base register between `adrp` and `add` must reject the cut.
+        let mov_x0_1 = encode(&A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: Size::X,
+            rd: Gpr::new(0),
+            imm16: 1,
+            shift: 0,
+        });
+        let mut clobber_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &[nop, adrp_x0, mov_x0_1, add_x0, bl_word, brk_1],
+                    vec![
+                        Relocation {
+                            offset: 4,
+                            symbol: loc_sym,
+                            kind: RelocKind::Arm64Page21,
+                            addend: 0,
+                        },
+                        Relocation {
+                            offset: 12,
+                            symbol: loc_sym,
+                            kind: RelocKind::Arm64PageOff12,
+                            addend: 0,
+                        },
+                        Relocation {
+                            offset: 16,
+                            symbol: panic_sym,
+                            kind: RelocKind::Arm64Call26,
+                            addend: 0,
+                        },
+                    ],
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let clobber_metas: Vec<OutlineFuncMeta> =
+            clobber_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        assert!(
+            outline_module_cold_tails(
+                &mut clobber_funcs,
+                &clobber_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "clobbered adrp register must reject pageoff tail"
+        );
+
+        // 5. Un-relocated `adrp` and reserved-register `adrp x16` must be rejected.
+        let adrp_x16 = encode(&A64Inst::Adrp {
+            rd: Gpr::new(16),
+            pages: 0,
+        });
+        let add_x16 = encode(&A64Inst::add_imm(
+            crate::enc::AddSubOp::Add,
+            Size::X,
+            Gpr::new(16),
+            Gpr::new(16),
+            0,
+        ));
+        let mut unrel_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &[nop, adrp_x0, nop, bl_word, brk_1],
+                    vec![Relocation {
+                        offset: 12,
+                        symbol: panic_sym,
+                        kind: RelocKind::Arm64Call26,
+                        addend: 0,
+                    }],
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let unrel_metas: Vec<OutlineFuncMeta> = unrel_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        assert!(
+            outline_module_cold_tails(
+                &mut unrel_funcs,
+                &unrel_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "un-relocated adrp must never be outlined"
+        );
+        let mut x16_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &[nop, adrp_x16, add_x16, bl_word, brk_1],
+                    pair_relocs.clone(),
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let x16_metas: Vec<OutlineFuncMeta> = x16_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        assert!(
+            outline_module_cold_tails(
+                &mut x16_funcs,
+                &x16_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "framed stub must reject adrp touching reserved register x16"
+        );
+
+        // 6. LSDA with clean trailing `lp == 0 && action == 0` gap is outlined and resized.
+        let lsda_words = [nop, nop, nop, adrp_x0, add_x0, bl_word, brk_1]; // len = 28
+        let lsda_relocs = vec![
+            Relocation {
+                offset: 12,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64Page21,
+                addend: 0,
+            },
+            Relocation {
+                offset: 16,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64PageOff12,
+                addend: 0,
+            },
+            Relocation {
+                offset: 20,
+                symbol: panic_sym,
+                kind: RelocKind::Arm64Call26,
+                addend: 0,
+            },
+        ];
+        let lsda_ok = UnwindRecord::MachoCompact {
+            encoding: UNWIND_ARM64_MODE_FRAME,
+            fallback_cfi: None,
+            lsda: Some(ItaniumLsda {
+                call_sites: vec![
+                    ItaniumCallSite {
+                        start: 0,
+                        length: 8,
+                        landing_pad: 8,
+                        action: 0,
+                    },
+                    ItaniumCallSite {
+                        start: 8,
+                        length: 4,
+                        landing_pad: 0,
+                        action: 0,
+                    },
+                    ItaniumCallSite {
+                        start: 12,
+                        length: 16,
+                        landing_pad: 0,
+                        action: 0,
+                    },
+                ],
+                actions: Vec::new(),
+                type_table: Vec::new(),
+                filter_table: Vec::new(),
+            }),
+            personality: None,
+        };
+        let mut lsda_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| mk_fn(id, &lsda_words, lsda_relocs.clone(), lsda_ok.clone(), Vec::new()))
+            .collect();
+        let lsda_metas: Vec<OutlineFuncMeta> = lsda_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        let lsda_out =
+            outline_module_cold_tails(&mut lsda_funcs, &lsda_metas, ObjectFormat::MachO, &mut next_sym, 0);
+        assert_eq!(lsda_out.len(), 1);
+        for cf in &lsda_funcs {
+            // Cut at 12, replaced with 8B `bl; brk #1` -> new_len = 20, trailing gap length = 8.
+            assert_eq!(cf.bytes.len(), 20);
+            if let UnwindRecord::MachoCompact {
+                lsda: Some(lsda), ..
+            } = &cf.unwind
+            {
+                let last = lsda.call_sites.last().unwrap();
+                assert_eq!(last.start, 12);
+                assert_eq!(last.length, 8);
+                assert_eq!(last.landing_pad, 0);
+                assert_eq!(last.action, 0);
+            } else {
+                panic!("expected MachoCompact LSDA");
+            }
+        }
+
+        // 7. LSDA whose landing_pad lies inside trailing gap must be rejected (fail-closed).
+        let lsda_bad = UnwindRecord::MachoCompact {
+            encoding: UNWIND_ARM64_MODE_FRAME,
+            fallback_cfi: None,
+            lsda: Some(ItaniumLsda {
+                call_sites: vec![
+                    ItaniumCallSite {
+                        start: 0,
+                        length: 12,
+                        landing_pad: 12,
+                        action: 0,
+                    },
+                    ItaniumCallSite {
+                        start: 12,
+                        length: 16,
+                        landing_pad: 0,
+                        action: 0,
+                    },
+                ],
+                actions: Vec::new(),
+                type_table: Vec::new(),
+                filter_table: Vec::new(),
+            }),
+            personality: None,
+        };
+        let mut bad_lsda_funcs: Vec<CompiledFunction> = (0..4)
+            .map(|id| mk_fn(id, &lsda_words, lsda_relocs.clone(), lsda_bad.clone(), Vec::new()))
+            .collect();
+        let bad_lsda_metas: Vec<OutlineFuncMeta> =
+            bad_lsda_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        assert!(
+            outline_module_cold_tails(
+                &mut bad_lsda_funcs,
+                &bad_lsda_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "LSDA with landing_pad >= trailing gap start must not be outlined"
         );
     }
 }
