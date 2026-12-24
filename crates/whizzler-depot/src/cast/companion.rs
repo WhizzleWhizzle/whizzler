@@ -5904,7 +5904,7 @@ mod tests {
                     out_leaves: Some(Vec::new()),
                 },
                 TreeMtimesUnit {
-                    kind: 0,
+                    kind: 1,
                     pkg: "app".into(),
                     hash: "h1".into(),
                     flags: UNIT_FLAG_HAS_FP_LEAVES | UNIT_FLAG_HAS_OUT_LEAVES,
@@ -5965,7 +5965,7 @@ mod tests {
         let fp_m = std::fs::metadata(&fp_ts).unwrap().modified().unwrap();
         let unit_m = std::fs::metadata(&unit_ts).unwrap().modified().unwrap();
         assert!(out_m > old_time && fp_m > old_time && unit_m > old_time);
-        assert!(out_m < fp_m);
+        assert_eq!(out_m, fp_m);
         assert_eq!(fp_m, unit_m);
 
         // Corrupt trailing byte falls back to filesystem walk and still refreshes mtimes.
