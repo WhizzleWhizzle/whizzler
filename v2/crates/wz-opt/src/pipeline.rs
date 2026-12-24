@@ -985,8 +985,8 @@ impl OptPipeline {
 
     fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
         use crate::passes::{
-            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
-            InlinePass, InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
+            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass, InlinePass,
+            InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
         // `for_pre_lto` already ran early canonicalization (`CfgSimplify`, `Sroa`,
@@ -1031,13 +1031,9 @@ impl OptPipeline {
                 vec![
                     Box::new(SccpPass),
                     Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
                     Box::new(SroaMem2RegPass),
-                    Box::new(SccpPass),
                     Box::new(GvnPass),
                     Box::new(InstCombinePass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
                     Box::new(FillMemsetPass),
                     Box::new(CfgSimplifyPass),
                     Box::new(DseAdcePass),
@@ -1060,8 +1056,8 @@ impl OptPipeline {
 
     fn add_post_lto_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
-            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
-            InlinePass, InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
+            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass, InlinePass,
+            InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
         pipe.add_function_pass(TailRecPass);
@@ -1082,13 +1078,9 @@ impl OptPipeline {
                 vec![
                     Box::new(SccpPass),
                     Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
                     Box::new(SroaMem2RegPass),
-                    Box::new(SccpPass),
                     Box::new(GvnPass),
                     Box::new(InstCombinePass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
                     Box::new(FillMemsetPass),
                     Box::new(CfgSimplifyPass),
                     Box::new(DseAdcePass),
