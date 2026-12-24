@@ -46,6 +46,7 @@ impl ModulePass for InvokeToCallPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        analyses.set_extern_nounwind(cfg.extern_nounwind.clone());
         let effects_arc = analyses.effects_arc(module);
         let interposable_tainted = compute_interposable_unwind_taint(module);
 
@@ -165,7 +166,7 @@ impl ModulePass for InvokeToCallPass {
 
 /// Returns `true` for interposable symbol linkages whose definition may be replaced at link time.
 #[inline]
-pub(crate) fn is_interposable_linkage(linkage: Linkage) -> bool {
+pub fn is_interposable_linkage(linkage: Linkage) -> bool {
     matches!(
         linkage,
         Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
@@ -262,7 +263,7 @@ pub(crate) fn is_callee_guaranteed_nounwind(
 /// Computes all defined functions that are interposable or can reach an interposable
 /// defined or external function via plain `Call`/`TailCall` edges (since `alias.rs`
 /// initializes `nounwind = true` on interposable definitions and readonly C externs).
-pub(crate) fn compute_interposable_unwind_taint(module: &Module) -> FxHashSet<FuncId> {
+pub fn compute_interposable_unwind_taint(module: &Module) -> FxHashSet<FuncId> {
     let mut tainted: FxHashSet<FuncId> = FxHashSet::default();
     let mut worklist: VecDeque<FuncId> = VecDeque::new();
     for func in &module.functions {
@@ -560,5 +561,128 @@ mod tests {
         assert_eq!(count_op(f, Opcode::Call), 0);
         assert_eq!(count_op(f, Opcode::LandingPad), 1);
         assert_eq!(f.meta.personality, Some(pers));
+    }
+
+    #[test]
+    fn rewrites_cross_partition_extern_nounwind_and_rejects_interposable_externs() {
+        use std::sync::Arc;
+
+        let mut mb = ModuleBuilder::new(test_target());
+        let pers = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let cross_nw = mb.declare_extern(
+            "cross_nw_ext",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let weak_ext = mb.declare_extern(
+            "weak_nw_ext",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let linkonce_ext = mb.declare_extern(
+            "linkonce_any_nw_ext",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let wrapper = mb.declare_function(
+            "calls_cross_nw",
+            vec![],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(wrapper);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(cross_nw, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let mut meta_all = FunctionMeta::new(test_target().features);
+        meta_all.personality = Some(pers);
+        let caller_nw = mb.declare_function_with_meta(
+            "caller_only_cross_nw",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+            meta_all.clone(),
+        );
+        {
+            let mut fb = mb.build_function(caller_nw);
+            let entry = fb.create_block();
+            let mid = fb.create_block();
+            let done = fb.create_block();
+            let unwind = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.invoke(cross_nw, &[], TypeId::VOID, mid, unwind, None, None);
+            fb.switch_to_block(mid);
+            fb.invoke(wrapper, &[], TypeId::VOID, done, unwind, None, None);
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+            fb.switch_to_block(unwind);
+            let (_, lp) = fb.landingpad(TypeId::PTR, pers, true, Vec::new());
+            fb.resume(lp);
+            fb.finish();
+        }
+
+        let caller_mixed = mb.declare_function_with_meta(
+            "caller_mixed",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+            meta_all,
+        );
+        {
+            let mut fb = mb.build_function(caller_mixed);
+            let entry = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let done = fb.create_block();
+            let unwind = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.invoke(cross_nw, &[], TypeId::VOID, b1, unwind, None, None);
+            fb.switch_to_block(b1);
+            fb.invoke(weak_ext, &[], TypeId::VOID, b2, unwind, None, None);
+            fb.switch_to_block(b2);
+            fb.invoke(linkonce_ext, &[], TypeId::VOID, done, unwind, None, None);
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+            fb.switch_to_block(unwind);
+            let (_, lp) = fb.landingpad(TypeId::PTR, pers, true, Vec::new());
+            fb.resume(lp);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        for ext in &mut module.extern_funcs {
+            if ext.id == weak_ext {
+                ext.linkage = Linkage::WeakAny;
+            } else if ext.id == linkonce_ext {
+                ext.linkage = Linkage::LinkOnceAny;
+            }
+        }
+        verify_module(&module).unwrap();
+
+        let mut ext_nw: FxHashSet<String> = FxHashSet::default();
+        ext_nw.insert("cross_nw_ext".to_owned());
+        ext_nw.insert("weak_nw_ext".to_owned());
+        ext_nw.insert("linkonce_any_nw_ext".to_owned());
+
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        cfg.extern_nounwind = Some(Arc::new(ext_nw));
+        let mut cache = AnalysisCache::new();
+        InvokeToCallPass
+            .run(&mut module, &cfg, &mut cache, None)
+            .unwrap();
+        verify_module(&module).unwrap();
+
+        let f_nw = module.defined_func(caller_nw).unwrap();
+        assert_eq!(count_op(f_nw, Opcode::Invoke), 0);
+        assert_eq!(count_op(f_nw, Opcode::Call), 2);
+        assert_eq!(count_op(f_nw, Opcode::LandingPad), 0);
+        assert_eq!(f_nw.meta.personality, None);
+
+        let f_mix = module.defined_func(caller_mixed).unwrap();
+        assert_eq!(count_op(f_mix, Opcode::Invoke), 2);
+        assert_eq!(count_op(f_mix, Opcode::Call), 1);
+        assert_eq!(count_op(f_mix, Opcode::LandingPad), 1);
+        assert_eq!(f_mix.meta.personality, Some(pers));
     }
 }

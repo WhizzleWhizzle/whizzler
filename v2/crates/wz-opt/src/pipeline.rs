@@ -145,6 +145,9 @@ pub struct OptPipelineConfig {
     pub allow_uninit_memcpy_scalarize: bool,
     /// Intra-module worker thread count for independent function passes (`1` = sequential).
     pub threads: usize,
+    /// Cross-partition external symbols provably guaranteed never to unwind (populated by
+    /// ThinLTO from globally sound per-partition summaries; `None` outside cross-partition LTO).
+    pub extern_nounwind: Option<Arc<FxHashSet<String>>>,
 }
 
 impl OptPipelineConfig {
@@ -167,6 +170,7 @@ impl OptPipelineConfig {
             max_inline_budget,
             allow_uninit_memcpy_scalarize: false,
             threads: 1,
+            extern_nounwind: None,
         }
     }
 
@@ -431,11 +435,29 @@ pub struct AnalysisCache {
     funcs: FxHashMap<FuncId, FunctionAnalysisCache>,
     call_graph: Option<CallGraph>,
     effects: Option<Arc<FxHashMap<FuncId, FnEffectSummary>>>,
+    extern_nounwind: Option<Arc<FxHashSet<String>>>,
 }
 
 impl AnalysisCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the cross-partition guaranteed-`nounwind` extern symbol set used when
+    /// computing module effects. Invalidates cached effects if the set changes.
+    pub fn set_extern_nounwind(&mut self, extern_nounwind: Option<Arc<FxHashSet<String>>>) {
+        let same = match (&self.extern_nounwind, &extern_nounwind) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        };
+        if !same {
+            self.extern_nounwind = extern_nounwind;
+            self.effects = None;
+            for fc in self.funcs.values_mut() {
+                fc.clear_module_effects();
+            }
+        }
     }
 
     pub fn invalidate_function(&mut self, fid: FuncId, preserved: PreservedAnalyses) {
@@ -529,7 +551,13 @@ impl AnalysisCache {
             let cg = self
                 .call_graph
                 .get_or_insert_with(|| CallGraph::compute(module));
-            self.effects = Some(Arc::new(crate::analysis::compute_module_effects(module, cg)));
+            self.effects = Some(Arc::new(
+                crate::analysis::alias::compute_module_effects_with_extern_nounwind(
+                    module,
+                    cg,
+                    self.extern_nounwind.as_deref(),
+                ),
+            ));
         }
         self.effects.as_deref().unwrap()
     }
@@ -539,7 +567,13 @@ impl AnalysisCache {
             let cg = self
                 .call_graph
                 .get_or_insert_with(|| CallGraph::compute(module));
-            self.effects = Some(Arc::new(crate::analysis::compute_module_effects(module, cg)));
+            self.effects = Some(Arc::new(
+                crate::analysis::alias::compute_module_effects_with_extern_nounwind(
+                    module,
+                    cg,
+                    self.extern_nounwind.as_deref(),
+                ),
+            ));
         }
         Arc::clone(self.effects.as_ref().unwrap())
     }
@@ -839,10 +873,10 @@ impl OptPipeline {
         use crate::passes::{
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
             ColdSlotPromotePass, DseAdcePass, FillMemsetPass, GvnPass, HeapOptPass,
-            InstCombinePass, LicmPass, LoopRotatePass, MultiversionX86Pass, NarrowCopiesPass,
-            NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
-            SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass, SwitchLutPass,
-            TailRecPass,
+            InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass, MultiversionX86Pass,
+            NarrowCopiesPass, NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass,
+            SccpPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass,
+            SwitchLutPass, TailRecPass,
         };
 
         if level == OptLevel::Aggressive {
@@ -961,8 +995,9 @@ impl OptPipeline {
                 ],
             );
         }
-        // Release size & pre-backend late passes (SwitchLut is the only late pass that
-        // can create dead CFG/pure insts; StackColoring/SinkColdDefs preserve CFG_ONLY).
+        // Release size & pre-backend late passes (collapse any Invoke sites newly proven
+        // nounwind by late opts before SwitchLut/BisimulationIcf merge drop_glue functions).
+        pipe.add_module_pass(InvokeToCallPass);
         pipe.add_module_then_cleanup(
             SwitchLutPass,
             vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1116,6 +1151,7 @@ impl OptPipeline {
         let mut timer = OptTimer::new(opt_time);
 
         let mut cache = AnalysisCache::new();
+        cache.set_extern_nounwind(self.config.extern_nounwind.clone());
         // Reuse a single zero-allocation placeholder across all function-pass swaps so we never
         // clone `Signature` (`Vec`s) or pre-allocate parameter/value arenas per function per pass.
         // Every `FunctionPass` that inspects `module` only reads `extern_funcs`, `data_objects`,
@@ -2566,6 +2602,20 @@ mod tests {
             _ => false,
         });
         assert!(has_switch_lut_cleanup, "SwitchLutPass must dirty-gate late CfgSimplify+DseAdce");
+
+        let invoke_before_switch_lut = post.stages.windows(2).any(|w| {
+            matches!(
+                (&w[0], &w[1]),
+                (
+                    PipelineStage::Module(p0),
+                    PipelineStage::ModuleThenCleanup { pass: p1, .. }
+                ) if p0.name() == "invoke-to-call" && p1.name() == "switch-lut"
+            )
+        });
+        assert!(
+            invoke_before_switch_lut,
+            "post-LTO late pipeline must run InvokeToCallPass immediately before SwitchLutPass"
+        );
 
         for pass_name in ["prefix-scan", "fill-memset", "instcombine"] {
             let has_gvn_cleanup = post.stages.iter().any(|s| match s {

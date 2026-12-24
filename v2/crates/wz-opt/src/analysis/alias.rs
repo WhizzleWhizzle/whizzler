@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, ConstData, DataId, EhAux, FuncId, Function, Inst,
     InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId,
@@ -1549,12 +1549,24 @@ pub fn compute_module_effects(
     module: &Module,
     cg: &CallGraph,
 ) -> FxHashMap<FuncId, FnEffectSummary> {
+    compute_module_effects_with_extern_nounwind(module, cg, None)
+}
+
+/// Propagates [`FnEffectSummary`] bottom-up over the module's call-graph SCCs, seeding
+/// `nounwind = true` on non-interposable external declarations listed in `extern_nounwind`
+/// (e.g. globally verified cross-partition ThinLTO summaries) before fixed-point propagation.
+pub fn compute_module_effects_with_extern_nounwind(
+    module: &Module,
+    cg: &CallGraph,
+    extern_nounwind: Option<&FxHashSet<String>>,
+) -> FxHashMap<FuncId, FnEffectSummary> {
     let mut summaries: FxHashMap<FuncId, FnEffectSummary> = FxHashMap::default();
 
     // External declarations receive strictly conservative summaries, except recognized
-    // Rust global allocator runtime hooks whose contracts are fixed by the Rust ABI.
+    // Rust global allocator runtime hooks, readonly C libcalls, and non-interposable
+    // cross-partition symbols proven `nounwind` via `extern_nounwind`.
     for ext in &module.extern_funcs {
-        let summary = match classify_callee_allocator(module, ext.id) {
+        let mut summary = match classify_callee_allocator(module, ext.id) {
             Some(AllocatorKind::NoAllocShimMarker) => FnEffectSummary {
                 readnone: true,
                 readonly: true,
@@ -1600,6 +1612,13 @@ pub fn compute_module_effects(
                 }
             }),
         };
+        if !matches!(
+            ext.linkage,
+            wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny | wz_ir::Linkage::Common
+        ) && extern_nounwind.is_some_and(|set| set.contains(ext.name.as_str()))
+        {
+            summary.nounwind = true;
+        }
         summaries.insert(ext.id, summary);
     }
 
@@ -3902,5 +3921,80 @@ mod tests {
         assert!(!effects[&unknown_fn].readonly);
         assert!(!effects[&unknown_fn].nounwind);
         assert!(!effects[&unknown_fn].willreturn);
+    }
+
+    #[test]
+    fn extern_nounwind_propagates_transitively_and_ignores_interposable_externs() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let void_sig = Signature::new(vec![], vec![], CallingConv::C);
+        let ext_nw = mb.declare_extern("cross_part_nw", void_sig.clone());
+        let ext_weak = mb.declare_extern("cross_part_weak", void_sig.clone());
+        let ext_linkonce = mb.declare_extern("cross_part_linkonce_any", void_sig.clone());
+        let ext_common = mb.declare_extern("cross_part_common", void_sig.clone());
+        let ext_absent = mb.declare_extern("cross_part_absent", void_sig);
+
+        let caller_nw = mb.declare_function("caller_nw", vec![], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(caller_nw);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(ext_nw, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let caller_top = mb.declare_function("caller_top", vec![], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(caller_top);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(caller_nw, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let caller_weak = mb.declare_function("caller_weak", vec![], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(caller_weak);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(ext_weak, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        for ext in &mut module.extern_funcs {
+            if ext.id == ext_weak {
+                ext.linkage = wz_ir::Linkage::WeakAny;
+            } else if ext.id == ext_linkonce {
+                ext.linkage = wz_ir::Linkage::LinkOnceAny;
+            } else if ext.id == ext_common {
+                ext.linkage = wz_ir::Linkage::Common;
+            }
+        }
+        verify_module(&module).unwrap();
+
+        let cg = CallGraph::compute(&module);
+        let mut ext_set: FxHashSet<String> = FxHashSet::default();
+        for name in [
+            "cross_part_nw",
+            "cross_part_weak",
+            "cross_part_linkonce_any",
+            "cross_part_common",
+        ] {
+            ext_set.insert(name.to_owned());
+        }
+        let effects = compute_module_effects_with_extern_nounwind(&module, &cg, Some(&ext_set));
+        assert!(effects[&ext_nw].nounwind);
+        assert!(effects[&caller_nw].nounwind);
+        assert!(effects[&caller_top].nounwind);
+        assert!(!effects[&ext_weak].nounwind);
+        assert!(!effects[&ext_linkonce].nounwind);
+        assert!(!effects[&ext_common].nounwind);
+        assert!(!effects[&ext_absent].nounwind);
+        assert!(!effects[&caller_weak].nounwind);
+
+        let effects_none = compute_module_effects(&module, &cg);
+        assert!(!effects_none[&ext_nw].nounwind);
+        assert!(!effects_none[&caller_nw].nounwind);
     }
 }

@@ -214,6 +214,19 @@ pub trait ModuleOptimizer: Send + Sync {
         self.optimize_with_cache_and_threads(module, opt_level, cache, threads)
     }
 
+    /// Runs the post-LTO optimization pipeline with an optional cross-partition
+    /// `extern_nounwind` symbol set.
+    fn optimize_post_lto_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        _extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
+        self.optimize_post_lto_with_threads(module, opt_level, cache, threads)
+    }
+
     /// Runs the early (pre-GC) half of the post-LTO optimization pipeline (through
     /// `ConstSpecialize` and the final `InlinePass` round) so LTO callers can prune
     /// `AvailableExternally` imports and dead internalized functions before the late passes.
@@ -227,6 +240,19 @@ pub trait ModuleOptimizer: Send + Sync {
         self.optimize_post_lto_with_threads(module, opt_level, cache, threads)
     }
 
+    /// Runs the early (pre-GC) half of the post-LTO optimization pipeline with an optional
+    /// cross-partition `extern_nounwind` symbol set.
+    fn optimize_post_lto_early_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        _extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
+        self.optimize_post_lto_early_with_threads(module, opt_level, cache, threads)
+    }
+
     /// Runs the late (post-GC) half of the post-LTO optimization pipeline (`HeapOpt`
     /// through `SinkColdDefs`).
     fn optimize_post_lto_late_with_threads(
@@ -237,6 +263,19 @@ pub trait ModuleOptimizer: Send + Sync {
         _threads: usize,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Runs the late (post-GC) half of the post-LTO optimization pipeline with an optional
+    /// cross-partition `extern_nounwind` symbol set.
+    fn optimize_post_lto_late_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        _extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
+        self.optimize_post_lto_late_with_threads(module, opt_level, cache, threads)
     }
 
     /// Whether [`Self::optimize`] keeps every `InstId`/`ValueId` of the input valid.
@@ -477,6 +516,17 @@ impl ModuleOptimizer for WzOptOptimizer {
         cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_post_lto_with_extern_nounwind(module, opt_level, cache, threads, None)
+    }
+
+    fn optimize_post_lto_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         if opt_level == OptLevel::None {
             return Ok(());
         }
@@ -484,6 +534,7 @@ impl ModuleOptimizer for WzOptOptimizer {
             wz_opt::OptPipeline::for_post_lto(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
+        pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -496,6 +547,17 @@ impl ModuleOptimizer for WzOptOptimizer {
         cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_post_lto_early_with_extern_nounwind(module, opt_level, cache, threads, None)
+    }
+
+    fn optimize_post_lto_early_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         if opt_level == OptLevel::None {
             return Ok(());
         }
@@ -503,6 +565,7 @@ impl ModuleOptimizer for WzOptOptimizer {
             wz_opt::OptPipeline::for_post_lto_early(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
+        pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -515,6 +578,17 @@ impl ModuleOptimizer for WzOptOptimizer {
         cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_post_lto_late_with_extern_nounwind(module, opt_level, cache, threads, None)
+    }
+
+    fn optimize_post_lto_late_with_extern_nounwind(
+        &self,
+        module: &mut IrModule,
+        opt_level: OptLevel,
+        cache: Option<&ContentCache>,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         if opt_level == OptLevel::None {
             return Ok(());
         }
@@ -522,6 +596,7 @@ impl ModuleOptimizer for WzOptOptimizer {
             wz_opt::OptPipeline::for_post_lto_late(opt_level, module.target).with_threads(threads);
         pipe.config_mut().verify_each = cfg!(debug_assertions);
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::cx::zero_init_stack_slots_enabled();
+        pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -5492,6 +5567,17 @@ impl WzTargetMachine {
         opt_level: OptLevel,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_module_post_lto_with_extern_nounwind(module, opt_level, threads, None)
+    }
+
+    /// Runs the post-LTO optimization pipeline on `module` with cross-partition `extern_nounwind`.
+    pub fn optimize_module_post_lto_with_extern_nounwind(
+        &self,
+        module: &mut WzModule,
+        opt_level: OptLevel,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         let cache = if opt_level == OptLevel::None {
             None
         } else {
@@ -5499,11 +5585,12 @@ impl WzTargetMachine {
         };
         module.pre_lto_only = false;
         Self::run_opt_preserving_fn_meta(module, |ir| {
-            self.optimizer.optimize_post_lto_with_threads(
+            self.optimizer.optimize_post_lto_with_extern_nounwind(
                 ir,
                 opt_level,
                 cache.as_deref(),
                 threads.max(1),
+                extern_nounwind,
             )
         })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
@@ -5519,6 +5606,17 @@ impl WzTargetMachine {
         opt_level: OptLevel,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_module_post_lto_early_with_extern_nounwind(module, opt_level, threads, None)
+    }
+
+    /// Runs the early half of post-LTO optimization with cross-partition `extern_nounwind`.
+    pub fn optimize_module_post_lto_early_with_extern_nounwind(
+        &self,
+        module: &mut WzModule,
+        opt_level: OptLevel,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         let cache = if opt_level == OptLevel::None {
             None
         } else {
@@ -5526,11 +5624,12 @@ impl WzTargetMachine {
         };
         module.pre_lto_only = false;
         Self::run_opt_preserving_fn_meta(module, |ir| {
-            self.optimizer.optimize_post_lto_early_with_threads(
+            self.optimizer.optimize_post_lto_early_with_extern_nounwind(
                 ir,
                 opt_level,
                 cache.as_deref(),
                 threads.max(1),
+                extern_nounwind,
             )
         })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
@@ -5546,17 +5645,29 @@ impl WzTargetMachine {
         opt_level: OptLevel,
         threads: usize,
     ) -> Result<(), String> {
+        self.optimize_module_post_lto_late_with_extern_nounwind(module, opt_level, threads, None)
+    }
+
+    /// Runs the late half of post-LTO optimization with cross-partition `extern_nounwind`.
+    pub fn optimize_module_post_lto_late_with_extern_nounwind(
+        &self,
+        module: &mut WzModule,
+        opt_level: OptLevel,
+        threads: usize,
+        extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    ) -> Result<(), String> {
         let cache = if opt_level == OptLevel::None {
             None
         } else {
             active_content_cache()
         };
         Self::run_opt_preserving_fn_meta(module, |ir| {
-            self.optimizer.optimize_post_lto_late_with_threads(
+            self.optimizer.optimize_post_lto_late_with_extern_nounwind(
                 ir,
                 opt_level,
                 cache.as_deref(),
                 threads.max(1),
+                extern_nounwind,
             )
         })
     }
@@ -8133,10 +8244,13 @@ fn emit_partitions_parallel(
                         let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
                         meta.apply_to(&mut wz_mod);
                         if tm.opt_level != OptLevel::None {
-                            tm.optimize_module_post_lto_early_with_threads(
+                            let extern_nounwind =
+                                thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
+                            tm.optimize_module_post_lto_early_with_extern_nounwind(
                                 &mut wz_mod,
                                 tm.opt_level,
                                 intra_threads,
+                                extern_nounwind.clone(),
                             )
                             .map_err(|e| {
                                 format!("partition `{part_name}` early optimization failed: {e}")
@@ -8149,10 +8263,11 @@ fn emit_partitions_parallel(
                                 exact_roots_post_dce,
                             );
                             mid_meta.apply_to(&mut wz_mod);
-                            tm.optimize_module_post_lto_late_with_threads(
+                            tm.optimize_module_post_lto_late_with_extern_nounwind(
                                 &mut wz_mod,
                                 tm.opt_level,
                                 intra_threads,
+                                extern_nounwind,
                             )
                             .map_err(|e| {
                                 format!("partition `{part_name}` late optimization failed: {e}")
@@ -8780,8 +8895,12 @@ impl WriteBackendMethods for WzCodegenBackend {
         }
         let opt_lease = acquire_opt_lease(&wz_mod.ir, opt_level, tm.codegen_units);
         let opt_threads = opt_lease.as_ref().map_or(1, |l| l.threads());
-        let opt_res =
-            tm.optimize_module_post_lto_with_threads(&mut wz_mod, opt_level, opt_threads);
+        let opt_res = tm.optimize_module_post_lto_with_extern_nounwind(
+            &mut wz_mod,
+            opt_level,
+            opt_threads,
+            thin.shared.data.extern_nounwind.clone(),
+        );
         drop(opt_lease);
         if let Err(e) = opt_res {
             emit_shared_fatal(

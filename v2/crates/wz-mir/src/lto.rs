@@ -1,8 +1,8 @@
 //! ThinLTO and FatLTO module merging and internalization over `wz-ir`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -33,6 +33,135 @@ pub struct WzThinData {
     pub symbol_owners: HashMap<String, usize>,
     /// Per-CGU import plan: `(owner_cgu_idx, func_name)` imported as `AvailableExternally`.
     pub import_plans: Vec<Vec<(usize, String)>>,
+    /// Symbol names provably `nounwind` globally across all participating modules/partitions.
+    pub extern_nounwind: Option<Arc<FxHashSet<String>>>,
+}
+
+/// Computes the globally sound set of symbol names that are provably `nounwind`
+/// across all participating module summaries.
+///
+/// A symbol is included ONLY if at least one module defines it and EVERY definition
+/// across all participating summaries reported it in `nounwind_funcs` (excluding
+/// interposable linkages `WeakAny`/`LinkOnceAny`/`Common`, local linkages,
+/// `AvailableExternally`, aliases, and interposable-tainted callers).
+pub fn compute_global_extern_nounwind(summaries: &[ModuleSymbolSummary]) -> FxHashSet<String> {
+    let mut status: FxHashMap<&str, bool> = FxHashMap::default();
+    for summary in summaries {
+        let nw: FxHashSet<&str> = summary.nounwind_funcs.iter().map(String::as_str).collect();
+        for sym in &summary.defined_funcs {
+            let is_nw = nw.contains(sym.as_str());
+            status
+                .entry(sym.as_str())
+                .and_modify(|all_nw| *all_nw &= is_nw)
+                .or_insert(is_nw);
+        }
+    }
+    status
+        .into_iter()
+        .filter_map(|(name, all_nw)| all_nw.then(|| name.to_owned()))
+        .collect()
+}
+
+/// Extends [`compute_global_extern_nounwind`] with bounded monotonic fixed-point
+/// propagation over in-memory modules so multi-hop cross-partition `nounwind` call
+/// chains converge while preserving soundness against wire-only or conflicting definitions.
+pub fn compute_global_extern_nounwind_fixed_point<'a>(
+    summaries: &[ModuleSymbolSummary],
+    get_ir: impl Fn(usize) -> Option<&'a Module>,
+    max_rounds: usize,
+) -> FxHashSet<String> {
+    let mut global_nw = compute_global_extern_nounwind(summaries);
+    if summaries.len() < 2 || max_rounds == 0 {
+        return global_nw;
+    }
+
+    let mut def_mods: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (idx, summary) in summaries.iter().enumerate() {
+        for sym in &summary.defined_funcs {
+            let mods = def_mods.entry(sym.as_str()).or_default();
+            if mods.last().copied() != Some(idx) {
+                mods.push(idx);
+            }
+        }
+    }
+
+    let mod_has_ir: Vec<bool> = (0..summaries.len()).map(|i| get_ir(i).is_some()).collect();
+    let mod_calls_extern: Vec<FxHashSet<&'a str>> = (0..summaries.len())
+        .map(|i| {
+            let mut set = FxHashSet::default();
+            if let Some(ir) = get_ir(i) {
+                for ext in &ir.extern_funcs {
+                    if !wz_opt::passes::invoke_to_call::is_interposable_linkage(ext.linkage) {
+                        set.insert(ext.name.as_str());
+                    }
+                }
+            }
+            set
+        })
+        .collect();
+    let mut mod_nw_sets: Vec<FxHashSet<String>> = summaries
+        .iter()
+        .map(|s| s.nounwind_funcs.iter().cloned().collect())
+        .collect();
+    let mut newly_added: FxHashSet<String> = global_nw.clone();
+
+    for _round in 0..max_rounds {
+        if newly_added.is_empty() {
+            break;
+        }
+        let dirty_mods: Vec<usize> = (0..summaries.len())
+            .filter(|&i| {
+                if !mod_has_ir[i] {
+                    return false;
+                }
+                if mod_calls_extern[i].len() < newly_added.len() {
+                    mod_calls_extern[i]
+                        .iter()
+                        .any(|&s| newly_added.contains(s))
+                } else {
+                    newly_added
+                        .iter()
+                        .any(|s| mod_calls_extern[i].contains(s.as_str()))
+                }
+            })
+            .collect();
+        if dirty_mods.is_empty() {
+            break;
+        }
+
+        let updated: Vec<(usize, Vec<String>)> = dirty_mods
+            .into_iter()
+            .filter_map(|i| {
+                let ir = get_ir(i)?;
+                Some((
+                    i,
+                    crate::pre_lto::compute_module_nounwind_funcs_with_extern(
+                        ir,
+                        Some(&global_nw),
+                    ),
+                ))
+            })
+            .collect();
+
+        let mut next_added: FxHashSet<String> = FxHashSet::default();
+        for (i, new_list) in updated {
+            for name in new_list {
+                if mod_nw_sets[i].insert(name.clone())
+                    && !global_nw.contains(&name)
+                    && let Some(owners) = def_mods.get(name.as_str())
+                    && owners.iter().all(|&oi| mod_nw_sets[oi].contains(&name))
+                {
+                    next_added.insert(name);
+                }
+            }
+        }
+        for name in &next_added {
+            global_nw.insert(name.clone());
+        }
+        newly_added = next_added;
+    }
+
+    global_nw
 }
 
 impl WzThinData {
@@ -55,6 +184,8 @@ impl WzThinData {
                 }
             }
         }
+        let ext_nw = compute_global_extern_nounwind(&summaries);
+        let extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
         let n = summaries.len();
         Self {
             exported_symbols: exported_symbols.iter().cloned().collect(),
@@ -62,6 +193,7 @@ impl WzThinData {
             summaries,
             symbol_owners,
             import_plans: vec![Vec::new(); n],
+            extern_nounwind,
         }
     }
 
@@ -84,6 +216,12 @@ impl WzThinData {
         if !opt_level.is_optimized() || opt_level == OptLevel::MinSize || data.summaries.len() < 2 {
             return data;
         }
+        let ext_nw = compute_global_extern_nounwind_fixed_point(
+            &data.summaries,
+            |idx| get_mod(idx).map(|(ir, _, _, _)| ir),
+            3,
+        );
+        data.extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
 
         let (max_always, max_hint, max_normal, max_funcs_per_cgu, max_insts_per_cgu) =
             match opt_level {
@@ -6775,5 +6913,131 @@ mod tests {
         // Unrelated module's local `shared_ext` must be disambiguated so merging never
         // conflates `c0`/`c1`'s extern `shared_ext` with `c2`'s private definition.
         assert_ne!(inputs[2].ir.functions[0].name, "shared_ext");
+    }
+
+    #[test]
+    fn global_extern_nounwind_rejects_conflicting_or_interposable_defs_and_propagates_multi_hop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![], target.default_c_call_conv());
+
+        // 1. Summary aggregation rejects symbols where any definition is non-nounwind or interposable.
+        let s0 = ModuleSymbolSummary {
+            module_name: "m0".to_owned(),
+            defined_funcs: vec![
+                "shared_ok".to_owned(),
+                "shared_conflict".to_owned(),
+                "shared_weak".to_owned(),
+                "only_nw".to_owned(),
+            ],
+            extern_funcs: Vec::new(),
+            defined_data: Vec::new(),
+            used_symbols: Vec::new(),
+            nounwind_funcs: vec![
+                "shared_ok".to_owned(),
+                "shared_conflict".to_owned(),
+                "shared_weak".to_owned(),
+                "only_nw".to_owned(),
+            ],
+        };
+        let s1 = ModuleSymbolSummary {
+            module_name: "m1".to_owned(),
+            defined_funcs: vec![
+                "shared_ok".to_owned(),
+                "shared_conflict".to_owned(),
+                "shared_weak".to_owned(),
+            ],
+            extern_funcs: Vec::new(),
+            defined_data: Vec::new(),
+            used_symbols: Vec::new(),
+            // `shared_conflict` and `shared_weak` omitted (e.g. unwinding or WeakAny).
+            nounwind_funcs: vec!["shared_ok".to_owned()],
+        };
+        let agg = compute_global_extern_nounwind(&[s0, s1]);
+        assert!(agg.contains("shared_ok"));
+        assert!(agg.contains("only_nw"));
+        assert!(!agg.contains("shared_conflict"));
+        assert!(!agg.contains("shared_weak"));
+
+        // 2. Multi-hop fixed-point propagation across 3 partitions: top -> mid -> leaf.
+        let mut p2 = Module::new(target);
+        let leaf_id = p2.define_function("leaf_nw", sig.clone(), None);
+        {
+            let f = p2.defined_func_mut(leaf_id).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.ret(&[]);
+            b.finish();
+        }
+        let mut p1 = Module::new(target);
+        let p1_leaf = p1.declare_extern_func("leaf_nw", sig.clone());
+        let mid_id = p1.define_function("mid_nw", sig.clone(), None);
+        {
+            let f = p1.defined_func_mut(mid_id).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.call(p1_leaf, &[], TypeId::VOID, None, None);
+            b.ret(&[]);
+            b.finish();
+        }
+        let mut p0 = Module::new(target);
+        let p0_mid = p0.declare_extern_func("mid_nw", sig.clone());
+        let top_id = p0.define_function("top_nw", sig.clone(), None);
+        {
+            let f = p0.defined_func_mut(top_id).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.call(p0_mid, &[], TypeId::VOID, None, None);
+            b.ret(&[]);
+            b.finish();
+        }
+
+        let empty_ext: FxHashSet<DataId> = FxHashSet::default();
+        let empty_fn_sec: FxHashMap<FuncId, String> = FxHashMap::default();
+        let empty_data_sec: FxHashMap<DataId, String> = FxHashMap::default();
+        let mods = [&p0, &p1, &p2];
+        let summaries = vec![
+            ModuleSymbolSummary::from_ir("p0", &p0),
+            ModuleSymbolSummary::from_ir("p1", &p1),
+            ModuleSymbolSummary::from_ir("p2", &p2),
+        ];
+        assert_eq!(summaries[0].nounwind_funcs, Vec::<String>::new());
+        assert_eq!(summaries[1].nounwind_funcs, Vec::<String>::new());
+        assert_eq!(summaries[2].nounwind_funcs, vec!["leaf_nw".to_owned()]);
+
+        let thin = WzThinData::build_with_imports(
+            &["top_nw".to_owned()],
+            summaries.clone(),
+            |idx| {
+                mods.get(idx)
+                    .map(|m| (*m, &empty_ext, &empty_fn_sec, &empty_data_sec))
+            },
+            OptLevel::Aggressive,
+        );
+        let ext_nw = thin.extern_nounwind.expect("extern_nounwind must be populated");
+        assert!(ext_nw.contains("leaf_nw"));
+        assert!(ext_nw.contains("mid_nw"));
+        assert!(ext_nw.contains("top_nw"));
+
+        // 3. Wire-only conflicting module (no IR, omitted `mid_nw` from `nounwind_funcs`) blocks promotion.
+        let mut with_wire_conflict = summaries;
+        with_wire_conflict.push(ModuleSymbolSummary {
+            module_name: "p3_wire".to_owned(),
+            defined_funcs: vec!["mid_nw".to_owned()],
+            extern_funcs: Vec::new(),
+            defined_data: Vec::new(),
+            used_symbols: Vec::new(),
+            nounwind_funcs: Vec::new(),
+        });
+        let blocked = compute_global_extern_nounwind_fixed_point(
+            &with_wire_conflict,
+            |idx| mods.get(idx).copied(),
+            3,
+        );
+        assert!(blocked.contains("leaf_nw"));
+        assert!(!blocked.contains("mid_nw"));
+        assert!(!blocked.contains("top_nw"));
     }
 }

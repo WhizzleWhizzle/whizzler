@@ -192,6 +192,54 @@ pub struct ModuleSymbolSummary {
     pub extern_funcs: Vec<String>,
     pub defined_data: Vec<String>,
     pub used_symbols: Vec<String>,
+    /// Globally linkable, non-interposable defined function symbols proven `nounwind`
+    /// by local interprocedural effect analysis and interposable-unwind taint analysis.
+    pub nounwind_funcs: Vec<String>,
+}
+
+/// Computes the sorted, deduplicated list of non-local, non-interposable defined function
+/// symbols in `ir` that are provably `nounwind` given an optional cross-partition
+/// `extern_nounwind` set.
+pub fn compute_module_nounwind_funcs_with_extern(
+    ir: &Module,
+    extern_nounwind: Option<&FxHashSet<String>>,
+) -> Vec<String> {
+    if ir.functions.is_empty() {
+        return Vec::new();
+    }
+    let cg = wz_opt::analysis::CallGraph::compute(ir);
+    let effects =
+        wz_opt::analysis::alias::compute_module_effects_with_extern_nounwind(
+            ir,
+            &cg,
+            extern_nounwind,
+        );
+    let tainted = wz_opt::passes::invoke_to_call::compute_interposable_unwind_taint(ir);
+    let mut cand: FxHashSet<&str> = FxHashSet::default();
+    let mut non_nw: FxHashSet<&str> = FxHashSet::default();
+    for func in &ir.functions {
+        let is_nw = matches!(
+            func.meta.linkage,
+            Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+        ) && !func.blocks.is_empty()
+            && !tainted.contains(&func.id)
+            && effects.get(&func.id).is_some_and(|s| s.nounwind);
+        if is_nw {
+            cand.insert(func.name.as_str());
+        } else {
+            non_nw.insert(func.name.as_str());
+        }
+    }
+    for alias in &ir.aliases {
+        non_nw.insert(alias.name.as_str());
+    }
+    let mut out: Vec<String> = cand
+        .into_iter()
+        .filter(|name| !non_nw.contains(name))
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out
 }
 
 impl ModuleSymbolSummary {
@@ -200,7 +248,7 @@ impl ModuleSymbolSummary {
     }
 
     pub fn from_ir_with_used(module_name: &str, ir: &Module, used_symbols: &[String]) -> Self {
-        let mut defined_funcs = Vec::with_capacity(ir.functions.len());
+        let mut defined_funcs = Vec::with_capacity(ir.functions.len() + ir.aliases.len());
         let mut extern_funcs = Vec::with_capacity(ir.extern_funcs.len());
         for entry in &ir.func_index {
             match *entry {
@@ -212,13 +260,22 @@ impl ModuleSymbolSummary {
                 }
             }
         }
+        // Record globally visible function aliases in `defined_funcs` so cross-module
+        // `nounwind` aggregation rejects any conflicting alias definition.
+        for alias in &ir.aliases {
+            if !is_local_linkage(alias.linkage) && alias.linkage != Linkage::AvailableExternally {
+                defined_funcs.push(alias.name.clone());
+            }
+        }
         let defined_data = ir.data_objects.iter().map(|d| d.name.clone()).collect();
+        let nounwind_funcs = compute_module_nounwind_funcs_with_extern(ir, None);
         Self {
             module_name: module_name.to_string(),
             defined_funcs,
             extern_funcs,
             defined_data,
             used_symbols: used_symbols.to_vec(),
+            nounwind_funcs,
         }
     }
 
@@ -229,6 +286,7 @@ impl ModuleSymbolSummary {
             "extern_funcs": self.extern_funcs,
             "defined_data": self.defined_data,
             "used_symbols": self.used_symbols,
+            "nounwind_funcs": self.nounwind_funcs,
         })
         .to_string()
         .into_bytes()
@@ -254,6 +312,7 @@ impl ModuleSymbolSummary {
             extern_funcs: read_str_array("extern_funcs"),
             defined_data: read_str_array("defined_data"),
             used_symbols: read_str_array("used_symbols"),
+            nounwind_funcs: read_str_array("nounwind_funcs"),
         })
     }
 }
@@ -1365,5 +1424,113 @@ mod tests {
         let mut bad = raw.clone();
         bad[0] = b'X';
         assert!(WzSymbolSummary::from_binary_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn module_symbol_summary_roundtrips_nounwind_funcs_and_excludes_interposable_and_tainted() {
+        let target = sample_target();
+        let mut mb = ModuleBuilder::new(target);
+        let sig_v = Signature::new(vec![], vec![], CallingConv::C);
+        let pers = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let ext_unknown = mb.declare_extern("ext_unknown", sig_v.clone());
+
+        let nw_leaf = mb.declare_function_sig("nw_leaf", sig_v.clone());
+        let odr_leaf = mb.declare_function_sig("odr_leaf", sig_v.clone());
+        let weak_leaf = mb.declare_function_sig("weak_leaf", sig_v.clone());
+        let calls_weak = mb.declare_function_sig("calls_weak", sig_v.clone());
+        let local_leaf = mb.declare_function_sig("local_leaf", sig_v.clone());
+        let calls_ext = mb.declare_function_sig("calls_ext", sig_v.clone());
+        let unwinding = mb.declare_function_sig("unwinding_fn", sig_v);
+
+        mb.module_mut()
+            .defined_func_mut(odr_leaf)
+            .unwrap()
+            .meta
+            .linkage = Linkage::LinkOnceOdr;
+        mb.module_mut()
+            .defined_func_mut(weak_leaf)
+            .unwrap()
+            .meta
+            .linkage = Linkage::WeakAny;
+        mb.module_mut()
+            .defined_func_mut(local_leaf)
+            .unwrap()
+            .meta
+            .linkage = Linkage::Internal;
+        mb.module_mut()
+            .defined_func_mut(unwinding)
+            .unwrap()
+            .meta
+            .personality = Some(pers);
+
+        for fid in [nw_leaf, odr_leaf, weak_leaf, local_leaf] {
+            let mut b = mb.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.ret(&[]);
+            b.finish();
+        }
+        {
+            let mut b = mb.build_function(calls_weak);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.call(weak_leaf, &[], TypeId::VOID, None, None);
+            b.ret(&[]);
+            b.finish();
+        }
+        {
+            let mut b = mb.build_function(calls_ext);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.call(ext_unknown, &[], TypeId::VOID, None, None);
+            b.ret(&[]);
+            b.finish();
+        }
+        {
+            let mut b = mb.build_function(unwinding);
+            let entry = b.create_block();
+            let normal = b.create_block();
+            let unwind = b.create_block();
+            b.switch_to_block(entry);
+            b.invoke(ext_unknown, &[], TypeId::VOID, normal, unwind, None, None);
+            b.switch_to_block(normal);
+            b.ret(&[]);
+            b.switch_to_block(unwind);
+            let (_, lp) = b.landingpad(TypeId::PTR, pers, true, Vec::new());
+            b.resume(lp);
+            b.finish();
+        }
+
+        mb.add_alias("alias_to_nw", nw_leaf, Linkage::External, Visibility::Default);
+        let ir = mb.finish();
+
+        let summary = ModuleSymbolSummary::from_ir_with_used("mod_nw", &ir, &[]);
+        assert_eq!(
+            summary.nounwind_funcs,
+            vec!["nw_leaf".to_owned(), "odr_leaf".to_owned()]
+        );
+        assert!(summary.defined_funcs.contains(&"alias_to_nw".to_owned()));
+
+        // JSON round-trip preserves `nounwind_funcs`.
+        let json = summary.to_json_bytes();
+        assert_eq!(ModuleSymbolSummary::from_json_bytes(&json).unwrap(), summary);
+
+        // Legacy JSON missing `nounwind_funcs` decodes cleanly with an empty list.
+        let legacy_json = br#"{"module_name":"old","defined_funcs":["f"],"extern_funcs":[],"defined_data":[],"used_symbols":[]}"#;
+        let legacy = ModuleSymbolSummary::from_json_bytes(legacy_json).unwrap();
+        assert!(legacy.nounwind_funcs.is_empty());
+
+        // WZLT thin bundle round-trips `nounwind_funcs` via `decode_wzlt_summary`.
+        let meta = WzModuleMeta {
+            module_name: "mod_nw".to_owned(),
+            pre_lto_optimized: true,
+            ..WzModuleMeta::default()
+        };
+        let wzlt = encode_wzlt_bundle_with_meta(&ir, &meta, true).expect("encode thin WZLT");
+        let decoded = decode_wzlt_summary(&wzlt).expect("decode WZLT summary");
+        assert_eq!(decoded.nounwind_funcs, summary.nounwind_funcs);
     }
 }
