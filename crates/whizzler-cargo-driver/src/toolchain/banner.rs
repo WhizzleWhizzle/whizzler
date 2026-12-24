@@ -1,15 +1,19 @@
 //! `rustc -vV`: asking it (bounded), reading its fields, and the `-vV` cache
 //! `$WHIZZLER_HOME/cache/toolfacts/<sha of path+stat>.vv` (D5).
 
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+use wz_runtime::conductor::env_registry::flag_is_on;
 use wz_runtime::conductor::sha256::Sha256;
 
 use super::pick::Remember;
 use crate::envplan::child::ConductorEnv;
+use crate::envplan::names;
+use crate::rustcwrap::probe_cache::{self, ProbeAnswer};
 use crate::toolfacts::run::run_bounded;
 use crate::toolfacts::rustup::RUSTUP_ASK_SPAN;
 
@@ -82,8 +86,14 @@ pub(super) fn banner_facts(banner: &str) -> Option<BannerFacts> {
 }
 
 /// `rustc -vV` of `rustc`, through the cache when its stat identity is unchanged.
-/// A fresh answer is remembered only when the binary is settled and `remember` allows it.
+/// A fresh answer is remembered only when the binary is settled and `remember` allows it,
+/// and also pre-seeds `$WHIZZLER_HOME/cache/probes/` so Cargo's wrapper probe does not
+/// spawn `rustc -vV` a second time on cold starts.
 pub(super) fn banner_of(rustc: &Path, env: &ConductorEnv, home: &Path, remember: Remember) -> Option<String> {
+    banner_of_at(rustc, env, home, remember, SystemTime::now())
+}
+
+fn banner_of_at(rustc: &Path, env: &ConductorEnv, home: &Path, remember: Remember, now: SystemTime) -> Option<String> {
     let meta = std::fs::metadata(rustc).ok();
     let slot = meta.as_ref().map(|m| vv_slot(home, rustc, &FileMark::of(m)));
     if let Some(text) = slot.as_deref().and_then(|s| std::fs::read_to_string(s).ok())
@@ -101,9 +111,16 @@ pub(super) fn banner_of(rustc: &Path, env: &ConductorEnv, home: &Path, remember:
     }
     if remember == Remember::Yes
         && let (Some(slot), Some(meta)) = (slot, meta)
-        && whizzler_depot::has_quiesced(&meta, SystemTime::now())
+        && whizzler_depot::has_quiesced(&meta, now)
     {
         let _ = whizzler_depot::swap_in_owner_note(&slot, text.as_bytes());
+        if out.stderr.is_empty() && !flag_is_on(env.get(names::REPROBE)) {
+            let programs = [rustc.to_path_buf()];
+            let args = [OsString::from("-vV")];
+            if let Some(key) = probe_cache::probe_key_at(&programs, &args, b"", Path::new(""), env, now) {
+                probe_cache::keep_probe(home, &key, &ProbeAnswer { exit: 0, stdout: out.stdout });
+            }
+        }
     }
     Some(text)
 }
@@ -157,5 +174,71 @@ mod tests {
         assert!(same.starts_with("/h/cache/toolfacts"));
         assert_ne!(same, vv_slot(home, Path::new("/r/rustc"), &FileMark { len: 9, ..mark }));
         assert_ne!(same, vv_slot(home, Path::new("/other/rustc"), &mark));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn banner_of_preseeds_probe_cache_for_settled_toolchain_rustc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = crate::chores::burrow::scratch_den("banner-probe-seed");
+        let tc = base.join("tc");
+        std::fs::create_dir_all(tc.join("lib/rustlib")).unwrap();
+        std::fs::create_dir_all(tc.join("bin")).unwrap();
+        let rustc = tc.join("bin/rustc");
+        let script = format!("#!/bin/sh\nprintf '%s' '{NIGHTLY}'\n");
+        std::fs::write(&rustc, script).unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = ConductorEnv::seeded_with([(OsString::from(names::RUSTUP_TOOLCHAIN), OsString::from("nightly-2026-11-13"))]);
+        let far_later = SystemTime::now() + std::time::Duration::from_secs(3600);
+
+        // Remember::No writes neither `.vv` nor `cache/probes`.
+        let home_no = base.join("home-no");
+        let got = banner_of_at(&rustc, &env, &home_no, Remember::No, far_later).unwrap();
+        assert_eq!(got, NIGHTLY);
+        assert!(!probe_cache::probe_dir(&home_no).exists());
+
+        // Unsettled binary writes neither `.vv` nor `cache/probes`.
+        let home_unsettled = base.join("home-unsettled");
+        let got = banner_of_at(&rustc, &env, &home_unsettled, Remember::Yes, SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(got, NIGHTLY);
+        assert!(!probe_cache::probe_dir(&home_unsettled).exists());
+
+        // Settled toolchain binary with clean stderr pre-seeds `cache/probes/<key>.answer`
+        // matching the exact key Cargo's wrapper computes from any cwd.
+        let home_yes = base.join("home-yes");
+        let got = banner_of_at(&rustc, &env, &home_yes, Remember::Yes, far_later).unwrap();
+        assert_eq!(got, NIGHTLY);
+        let key = probe_cache::probe_key_at(
+            std::slice::from_ref(&rustc),
+            &[OsString::from("-vV")],
+            b"",
+            &base.join("some-repo"),
+            &env,
+            far_later,
+        )
+        .expect("settled toolchain binary produces probe key");
+        assert_eq!(
+            probe_cache::recall_probe(&home_yes, &key),
+            Some(ProbeAnswer { exit: 0, stdout: NIGHTLY.as_bytes().to_vec() }),
+        );
+
+        // Non-empty stderr must not populate `cache/probes`.
+        let noisy = tc.join("bin/rustc-noisy");
+        std::fs::write(&noisy, format!("#!/bin/sh\necho warn >&2\nprintf '%s' '{NIGHTLY}'\n")).unwrap();
+        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home_noisy = base.join("home-noisy");
+        assert_eq!(banner_of_at(&noisy, &env, &home_noisy, Remember::Yes, far_later).as_deref(), Some(NIGHTLY));
+        assert!(!probe_cache::probe_dir(&home_noisy).exists());
+
+        // WHIZZLER_REPROBE=1 must not populate `cache/probes`.
+        let mut reprobe_env = env.clone();
+        reprobe_env.set(names::REPROBE, "1");
+        let home_reprobe = base.join("home-reprobe");
+        assert_eq!(banner_of_at(&rustc, &reprobe_env, &home_reprobe, Remember::Yes, far_later).as_deref(), Some(NIGHTLY));
+        assert!(!probe_cache::probe_dir(&home_reprobe).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

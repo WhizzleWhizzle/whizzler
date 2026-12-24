@@ -379,11 +379,7 @@ impl FunctionPass for HeapOptPass {
                 }
             }
         }
-        let has_sub_one_and_ult = if func.blocks.len() >= 3
-            && (0..func.blocks.len()).any(|bi| {
-                func.block_insts(BlockId::from_usize(bi))
-                    .any(|iid| func.insts[iid.index()].op == Opcode::Sub)
-            }) {
+        let has_sub_one_and_ult = if func.blocks.len() >= 3 {
             let mut found_rev_cmp = false;
             'scan: for bi in 0..func.blocks.len() {
                 for iid in func.block_insts(BlockId::from_usize(bi)) {
@@ -3788,6 +3784,23 @@ fn promote_cold_call_slots(
         }
     }
     if !any_eligible {
+        return false;
+    }
+
+    // Fast zero-allocation check before allocating per-value `val_slot` / `val_zero` tables:
+    // skip functions whose eligible 8..=64B slots were already promoted (no live `AddrOfSlot`).
+    let has_live_eligible_addr = (0..func.blocks.len()).any(|bi| {
+        func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+            let inst = &func.insts[iid.index()];
+            inst.op == Opcode::AddrOfSlot
+                && inst.result.is_valid()
+                && func.inst_raw_operands(inst).first().is_some_and(|&raw| {
+                    let s_idx = SlotId::new(raw).index();
+                    s_idx < initial_slots && eligible[s_idx]
+                })
+        })
+    });
+    if !has_live_eligible_addr {
         return false;
     }
 

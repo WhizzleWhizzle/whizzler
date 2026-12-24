@@ -115,22 +115,6 @@ impl FunctionPass for GvnPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Cheap pre-scans so div/rem hoisting and heap-escape analysis skip untouched functions.
-        let mut has_div_rem = false;
-        for bi in 0..func.blocks.len() {
-            if has_div_rem {
-                break;
-            }
-            for iid in func.block_insts(BlockId::from_usize(bi)) {
-                if matches!(
-                    func.insts[iid.index()].op,
-                    Opcode::UDiv | Opcode::SDiv | Opcode::URem | Opcode::SRem
-                ) {
-                    has_div_rem = true;
-                    break;
-                }
-            }
-        }
         let has_alloc_call = module.is_some_and(|m| {
             func.aux_calls.iter().any(|cd| {
                 matches!(
@@ -144,9 +128,12 @@ impl FunctionPass for GvnPass {
             })
         });
 
-        // Fast-skip tiny single-block functions without div/rem, alloc calls, stores,
-        // duplicate opcodes/constants, or algebraic 0/1 identities before allocating tables.
-        if func.blocks.len() == 1 && !has_div_rem && !has_alloc_call {
+        // Fused single pre-scan: detects div/rem hoisting candidates, memory/call ops
+        // (to skip escape/noalias analyses on pure functions), and tiny single-block
+        // fast-skip without scanning the function multiple times.
+        let mut has_div_rem = false;
+        let mut has_mem_op = false;
+        if func.blocks.len() == 1 {
             let mut non_trivial = 0usize;
             let mut const_count = 0usize;
             let mut has_zero_or_one_const = false;
@@ -156,84 +143,11 @@ impl FunctionPass for GvnPass {
             for iid in func.block_insts(BlockId::new(0)) {
                 let inst = &func.insts[iid.index()];
                 let op = inst.op;
-                if op.is_terminator()
-                    || matches!(op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
-                {
-                    continue;
+                if matches!(op, Opcode::UDiv | Opcode::SDiv | Opcode::URem | Opcode::SRem) {
+                    has_div_rem = true;
                 }
                 if matches!(
                     op,
-                    Opcode::ConstInt
-                        | Opcode::ConstFloat
-                        | Opcode::ConstZero
-                        | Opcode::ConstUndef
-                        | Opcode::ConstPoison
-                        | Opcode::ConstVec
-                ) {
-                    const_count += 1;
-                    if const_count >= 2 {
-                        has_dup_or_store = true;
-                        break;
-                    }
-                    if op == Opcode::ConstZero
-                        || (op == Opcode::ConstInt
-                            && func
-                                .aux_consts
-                                .get(inst.aux as usize)
-                                .is_some_and(|v| matches!(v, wz_ir::ConstData::Int(0 | 1))))
-                    {
-                        has_zero_or_one_const = true;
-                    }
-                    continue;
-                }
-                if op == Opcode::Store {
-                    has_dup_or_store = true;
-                    break;
-                }
-                if matches!(
-                    op,
-                    Opcode::Add
-                        | Opcode::Sub
-                        | Opcode::Mul
-                        | Opcode::Or
-                        | Opcode::Xor
-                        | Opcode::Shl
-                        | Opcode::LShr
-                        | Opcode::AShr
-                ) {
-                    has_alg_id_op = true;
-                }
-                if seen_ops[..non_trivial].contains(&Some(op)) {
-                    has_dup_or_store = true;
-                    break;
-                }
-                if non_trivial >= 3 {
-                    non_trivial = 4;
-                    break;
-                }
-                seen_ops[non_trivial] = Some(op);
-                non_trivial += 1;
-            }
-            if non_trivial < 4 && !has_dup_or_store && !(has_zero_or_one_const && has_alg_id_op) {
-                return Ok(PreservedAnalyses::ALL);
-            }
-        }
-
-        // Pre-pass: if `URem(x, C)` / `SRem(x, C)` precedes `UDiv(x, C)` / `SDiv(x, C)`
-        // in the same basic block with a safe non-zero non-pow2 constant divisor, move
-        // the pure division before the remainder so dominator-scoped GVN rewrites the
-        // remainder to `x - q * C`.
-        let hoisted_div = if has_div_rem {
-            hoist_same_block_div_before_rem(func)
-        } else {
-            false
-        };
-
-        let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
-        let skip_mem_analyses = func.blocks.len() == 1
-            && !func.block_insts(BlockId::new(0)).any(|iid| {
-                matches!(
-                    func.insts[iid.index()].op,
                     Opcode::Load
                         | Opcode::Store
                         | Opcode::Call
@@ -251,8 +165,126 @@ impl FunctionPass for GvnPass {
                         | Opcode::VecMaskedStore
                         | Opcode::Fence
                         | Opcode::InlineAsm
-                )
-            });
+                ) {
+                    has_mem_op = true;
+                }
+                if op.is_terminator()
+                    || matches!(op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+                {
+                    continue;
+                }
+                if matches!(
+                    op,
+                    Opcode::ConstInt
+                        | Opcode::ConstFloat
+                        | Opcode::ConstZero
+                        | Opcode::ConstUndef
+                        | Opcode::ConstPoison
+                        | Opcode::ConstVec
+                ) {
+                    const_count += 1;
+                    if const_count >= 2 {
+                        has_dup_or_store = true;
+                    }
+                    if op == Opcode::ConstZero
+                        || (op == Opcode::ConstInt
+                            && func
+                                .aux_consts
+                                .get(inst.aux as usize)
+                                .is_some_and(|v| matches!(v, wz_ir::ConstData::Int(0 | 1))))
+                    {
+                        has_zero_or_one_const = true;
+                    }
+                    continue;
+                }
+                if op == Opcode::Store {
+                    has_dup_or_store = true;
+                    continue;
+                }
+                if matches!(
+                    op,
+                    Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Shl
+                        | Opcode::LShr
+                        | Opcode::AShr
+                ) {
+                    has_alg_id_op = true;
+                }
+                if non_trivial < 4 {
+                    if seen_ops[..non_trivial].contains(&Some(op)) {
+                        has_dup_or_store = true;
+                    } else if non_trivial < 3 {
+                        seen_ops[non_trivial] = Some(op);
+                        non_trivial += 1;
+                    } else {
+                        non_trivial = 4;
+                    }
+                }
+            }
+            if !has_div_rem
+                && !has_alloc_call
+                && non_trivial < 4
+                && !has_dup_or_store
+                && !(has_zero_or_one_const && has_alg_id_op)
+            {
+                return Ok(PreservedAnalyses::ALL);
+            }
+        } else {
+            'scan: for bi in 0..func.blocks.len() {
+                for iid in func.block_insts(BlockId::from_usize(bi)) {
+                    let op = func.insts[iid.index()].op;
+                    if !has_div_rem
+                        && matches!(op, Opcode::UDiv | Opcode::SDiv | Opcode::URem | Opcode::SRem)
+                    {
+                        has_div_rem = true;
+                    }
+                    if !has_mem_op
+                        && matches!(
+                            op,
+                            Opcode::Load
+                                | Opcode::Store
+                                | Opcode::Call
+                                | Opcode::IndirectCall
+                                | Opcode::TailCall
+                                | Opcode::Invoke
+                                | Opcode::Memcpy
+                                | Opcode::Memset
+                                | Opcode::Memmove
+                                | Opcode::AtomicLoad
+                                | Opcode::AtomicStore
+                                | Opcode::AtomicRmw
+                                | Opcode::AtomicCmpXchg
+                                | Opcode::VecMaskedLoad
+                                | Opcode::VecMaskedStore
+                                | Opcode::Fence
+                                | Opcode::InlineAsm
+                        )
+                    {
+                        has_mem_op = true;
+                    }
+                    if has_div_rem && has_mem_op {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+
+        // Pre-pass: if `URem(x, C)` / `SRem(x, C)` precedes `UDiv(x, C)` / `SDiv(x, C)`
+        // in the same basic block with a safe non-zero non-pow2 constant divisor, move
+        // the pure division before the remainder so dominator-scoped GVN rewrites the
+        // remainder to `x - q * C`.
+        let hoisted_div = if has_div_rem {
+            hoist_same_block_div_before_rem(func)
+        } else {
+            false
+        };
+
+        let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
+        let skip_mem_analyses = !has_mem_op;
         let escapes = if skip_mem_analyses {
             Vec::new()
         } else {

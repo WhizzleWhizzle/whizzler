@@ -43,6 +43,17 @@ impl FunctionPass for SroaMem2RegPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Fast zero-allocation pre-scan: already-promoted functions still keep their
+        // `func.slots` entries until `StackColoringPass`, so skip `SlotBitSets` +
+        // `live_insts` allocation whenever no live `AddrOfSlot` instruction remains.
+        let has_addr_of_slot = (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi))
+                .any(|iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
+        });
+        if !has_addr_of_slot {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut changed = false;
 

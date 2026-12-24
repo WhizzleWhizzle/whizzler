@@ -240,6 +240,79 @@ pub struct FunctionAnalysisCache {
     func_sigs: Option<Arc<FxHashMap<FuncId, Signature>>>,
     readonly_funcs: Option<Arc<FxHashSet<FuncId>>>,
     heap_opt_summary: Option<Arc<HeapOptSummary>>,
+    /// Bitmask of idempotent function passes proven to return `PreservedAnalyses::ALL`
+    /// on this function since its last mutation.
+    clean_passes: u32,
+    /// `AnalysisCache::effects_gen` observed when `CLEAN_EFFECTS_MASK` bits were set.
+    clean_effects_gen: u64,
+    /// `AnalysisCache::func_sigs_gen` observed when `CLEAN_FUNC_SIGS_MASK` bits were set.
+    clean_func_sigs_gen: u64,
+    /// Set by an idempotent full-function fixpoint pass (e.g. `CfgSimplifyPass`) when it
+    /// mutated the function but exited its internal loop on a clean no-op sweep.
+    fixpoint_reached: bool,
+}
+
+const CLEAN_CFG_SIMPLIFY: u32 = 1 << 0;
+const CLEAN_INSTCOMBINE: u32 = 1 << 1;
+const CLEAN_SCCP: u32 = 1 << 2;
+const CLEAN_FILL_MEMSET: u32 = 1 << 3;
+const CLEAN_TAIL_REC: u32 = 1 << 4;
+const CLEAN_SROA: u32 = 1 << 5;
+const CLEAN_DSE_ADCE: u32 = 1 << 6;
+const CLEAN_GVN: u32 = 1 << 7;
+
+const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN;
+const CLEAN_FUNC_SIGS_MASK: u32 = CLEAN_TAIL_REC | CLEAN_SROA;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct SummaryGens {
+    effects_gen: u64,
+    func_sigs_gen: u64,
+}
+
+#[inline]
+fn func_has_direct_defined_call(func: &Function, module: &Module) -> bool {
+    func.aux_calls.iter().any(|cd| {
+        matches!(
+            cd.target,
+            wz_ir::CallTarget::Direct(cid)
+                if matches!(module.func_index.get(cid.index()), Some(wz_ir::FuncEntry::Defined(_)))
+        )
+    })
+}
+
+#[inline]
+fn clean_pass_bit(name: &str, func: &Function, module: &Module) -> u32 {
+    match name {
+        "cfg-simplify" => CLEAN_CFG_SIMPLIFY,
+        "instcombine" => CLEAN_INSTCOMBINE,
+        "sccp" => CLEAN_SCCP,
+        "fill-memset" => CLEAN_FILL_MEMSET,
+        "tail_rec" => CLEAN_TAIL_REC,
+        "sroa-mem2reg" => CLEAN_SROA,
+        "dse-adce" => CLEAN_DSE_ADCE,
+        // `GvnPass::callee_is_arg_mem_only` can inspect direct defined callees' bodies;
+        // only cache clean state when the function has no direct calls to defined functions.
+        "gvn" if !func_has_direct_defined_call(func, module) => CLEAN_GVN,
+        _ => 0,
+    }
+}
+
+/// Returns `true` iff the reachable CFG has at least one RPO back-edge (`rpo_index(succ) <= rpo_index(bb)`).
+/// Every natural loop header dominates its latch and therefore strictly precedes or equals the latch
+/// in any RPO traversal; when this returns `false`, `LoopForest::compute` is guaranteed empty.
+#[inline]
+pub(crate) fn cfg_has_rpo_back_edge(cfg: &CfgInfo) -> bool {
+    for (u_rpo, &bb) in cfg.rpo().iter().enumerate() {
+        for &succ in cfg.succs(bb) {
+            if let Some(v_rpo) = cfg.rpo_index(succ)
+                && v_rpo <= u_rpo
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl FunctionAnalysisCache {
@@ -249,6 +322,9 @@ impl FunctionAnalysisCache {
 
     /// Invalidates every analysis bit NOT present in `preserved`.
     pub fn invalidate(&mut self, preserved: PreservedAnalyses) {
+        if preserved != PreservedAnalyses::ALL {
+            self.clean_passes = 0;
+        }
         if !preserved.contains(PreservedAnalyses::CFG) {
             self.cfg = None;
         }
@@ -338,6 +414,68 @@ impl FunctionAnalysisCache {
         self.func_sigs = None;
         self.readonly_funcs = None;
         self.heap_opt_summary = None;
+    }
+
+    #[inline]
+    fn is_pass_clean(
+        &self,
+        pass_name: &str,
+        func: &Function,
+        module: &Module,
+        gens: SummaryGens,
+    ) -> bool {
+        if self.clean_passes == 0 {
+            return false;
+        }
+        let bit = clean_pass_bit(pass_name, func, module);
+        if bit == 0 || (self.clean_passes & bit) == 0 {
+            return false;
+        }
+        if (bit & CLEAN_EFFECTS_MASK) != 0 && self.clean_effects_gen != gens.effects_gen {
+            return false;
+        }
+        if (bit & CLEAN_FUNC_SIGS_MASK) != 0 && self.clean_func_sigs_gen != gens.func_sigs_gen {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_pass_clean(
+        &mut self,
+        pass_name: &str,
+        func: &Function,
+        module: &Module,
+        gens: SummaryGens,
+    ) {
+        let bit = clean_pass_bit(pass_name, func, module);
+        if bit == 0 {
+            return;
+        }
+        if self.clean_effects_gen != gens.effects_gen {
+            self.clean_passes &= !CLEAN_EFFECTS_MASK;
+            self.clean_effects_gen = gens.effects_gen;
+        }
+        if self.clean_func_sigs_gen != gens.func_sigs_gen {
+            self.clean_passes &= !CLEAN_FUNC_SIGS_MASK;
+            self.clean_func_sigs_gen = gens.func_sigs_gen;
+        }
+        self.clean_passes |= bit;
+    }
+
+    #[inline]
+    pub(crate) fn note_fixpoint_reached(&mut self) {
+        self.fixpoint_reached = true;
+    }
+
+    #[inline]
+    fn take_fixpoint_reached(&mut self) -> bool {
+        std::mem::take(&mut self.fixpoint_reached)
+    }
+
+    #[inline]
+    fn clear_clean_passes(&mut self) {
+        self.clean_passes = 0;
     }
 
     pub fn cfg(&mut self, func: &Function) -> &CfgInfo {
@@ -485,11 +623,25 @@ pub struct AnalysisCache {
     readonly_funcs: Option<Arc<FxHashSet<FuncId>>>,
     heap_opt_summary: Option<Arc<HeapOptSummary>>,
     extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    effects_gen: u64,
+    func_sigs_gen: u64,
 }
 
 impl AnalysisCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            effects_gen: 1,
+            func_sigs_gen: 1,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn summary_gens(&self) -> SummaryGens {
+        SummaryGens {
+            effects_gen: self.effects_gen,
+            func_sigs_gen: self.func_sigs_gen,
+        }
     }
 
     /// Sets the cross-partition guaranteed-`nounwind` extern symbol set used when
@@ -503,6 +655,7 @@ impl AnalysisCache {
         if !same {
             self.extern_nounwind = extern_nounwind;
             self.effects = None;
+            self.effects_gen = self.effects_gen.wrapping_add(1);
             for fc in self.funcs.values_mut() {
                 fc.clear_module_effects();
             }
@@ -526,8 +679,10 @@ impl AnalysisCache {
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
+            self.effects_gen = self.effects_gen.wrapping_add(1);
             self.cold_or_noreturn = None;
             self.func_sigs = None;
+            self.func_sigs_gen = self.func_sigs_gen.wrapping_add(1);
             self.readonly_funcs = None;
         }
     }
@@ -549,10 +704,12 @@ impl AnalysisCache {
             self.heap_opt_summary = None;
             self.cold_or_noreturn = None;
             self.func_sigs = None;
+            self.func_sigs_gen = self.func_sigs_gen.wrapping_add(1);
             self.readonly_funcs = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
+            self.effects_gen = self.effects_gen.wrapping_add(1);
             self.cold_or_noreturn = None;
             self.readonly_funcs = None;
         }
@@ -565,6 +722,7 @@ impl AnalysisCache {
             && let Some(sum) = effects_arc.get(&from).cloned()
         {
             Arc::make_mut(effects_arc).insert(to, sum);
+            self.effects_gen = self.effects_gen.wrapping_add(1);
         }
     }
 
@@ -577,6 +735,7 @@ impl AnalysisCache {
         let Some(ref mut effects_arc) = self.effects else {
             return;
         };
+        self.effects_gen = self.effects_gen.wrapping_add(1);
         let map = Arc::make_mut(effects_arc);
         if let Some(ref cg) = self.call_graph {
             let mut rev: FxHashMap<FuncId, Vec<FuncId>> = FxHashMap::default();
@@ -1878,9 +2037,18 @@ fn run_single_function_pass_seq(
         None
     };
 
+    let summary_gens = cache.summary_gens();
+    let pass_name = pass.name();
     let mut dirty_indices = Vec::new();
     for &fi in active_indices {
         let fid = module.functions[fi].id;
+        if cache
+            .funcs
+            .get(&fid)
+            .is_some_and(|fc| fc.is_pass_clean(pass_name, &module.functions[fi], module, summary_gens))
+        {
+            continue;
+        }
         placeholder.id = fid;
         placeholder.meta = module.functions[fi].meta.clone();
         std::mem::swap(&mut module.functions[fi], placeholder);
@@ -1890,20 +2058,22 @@ fn run_single_function_pass_seq(
         fcache.set_func_sigs(shared_sigs.clone());
         fcache.set_readonly_funcs(shared_ro.clone());
         fcache.set_heap_opt_summary(shared_heap_opt.clone());
+        fcache.fixpoint_reached = false;
         let t0 = timer.start();
         let res = pass.run(placeholder, Some(module), config, fcache);
         let dt = t0.map(|t| t.elapsed());
+        let reached_fp = fcache.take_fixpoint_reached();
         fcache.set_cold_or_noreturn(None);
         fcache.set_func_sigs(None);
         fcache.set_readonly_funcs(None);
         fcache.set_heap_opt_summary(None);
         std::mem::swap(&mut module.functions[fi], placeholder);
         let preserved = res.map_err(|details| OptError::PassFailed {
-            pass: pass.name().to_owned(),
+            pass: pass_name.to_owned(),
             details,
         })?;
         if let Some(dt) = dt {
-            timer.record(pass.name(), dt, preserved == PreservedAnalyses::ALL);
+            timer.record(pass_name, dt, preserved == PreservedAnalyses::ALL);
         }
         if track_dirty && preserved != PreservedAnalyses::ALL {
             dirty_indices.push(fi);
@@ -1913,6 +2083,17 @@ fn run_single_function_pass_seq(
         // module-wide conservative `FnEffectSummary` remains sound across them
         // (recomputed only when a ModulePass alters the call graph).
         cache.invalidate_function(fid, preserved.union(PreservedAnalyses::EFFECTS));
+        if preserved == PreservedAnalyses::ALL {
+            cache
+                .func_cache(fid)
+                .mark_pass_clean(pass_name, &module.functions[fi], module, summary_gens);
+        } else {
+            let fc = cache.func_cache(fid);
+            fc.clear_clean_passes();
+            if reached_fp {
+                fc.mark_pass_clean(pass_name, &module.functions[fi], module, summary_gens);
+            }
+        }
         stats.passes_executed += 1;
     }
     Ok(dirty_indices)
@@ -2008,6 +2189,7 @@ fn run_function_passes_parallel(
         })
         .collect();
 
+    let summary_gens = cache.summary_gens();
     let workers = config.threads.min(active_indices.len() / 8).max(1);
     let opt_time = timer.enabled;
 
@@ -2077,15 +2259,24 @@ fn run_function_passes_parallel(
 
         for (fi, func, fcache) in &mut items {
             for (pi, pass) in passes_ref.iter().enumerate() {
+                let pass_name = pass.name();
+                if fcache.is_pass_clean(pass_name, func, module_ref, summary_gens) {
+                    if gate_rest_on_first && pi == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 let s = &summaries_ref[pi];
                 fcache.set_module_effects(s.effects.clone());
                 fcache.set_cold_or_noreturn(s.cold.clone());
                 fcache.set_func_sigs(s.sigs.clone());
                 fcache.set_readonly_funcs(s.ro.clone());
                 fcache.set_heap_opt_summary(s.heap_opt.clone());
+                fcache.fixpoint_reached = false;
                 let t0 = opt_time.then(std::time::Instant::now);
                 let res = pass.run(func, Some(module_ref), config, fcache);
                 let dt = t0.map(|t| t.elapsed());
+                let reached_fp = fcache.take_fixpoint_reached();
                 fcache.set_cold_or_noreturn(None);
                 fcache.set_func_sigs(None);
                 fcache.set_readonly_funcs(None);
@@ -2109,6 +2300,14 @@ fn run_function_passes_parallel(
                         }
                         let eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
                         fcache.invalidate(eff_preserved);
+                        if preserved == PreservedAnalyses::ALL {
+                            fcache.mark_pass_clean(pass_name, func, module_ref, summary_gens);
+                        } else {
+                            fcache.clear_clean_passes();
+                            if reached_fp {
+                                fcache.mark_pass_clean(pass_name, func, module_ref, summary_gens);
+                            }
+                        }
                         if !eff_preserved.contains(PreservedAnalyses::CALL_GRAPH) {
                             invalidated_call_graph = true;
                         }
@@ -3014,5 +3213,119 @@ mod tests {
         assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 550);
         assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 110);
         assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Hot, 220), 220);
+    }
+
+    #[test]
+    fn clean_pass_tracking_skips_redundant_runs_and_invalidates_on_effects_or_mutation() {
+        struct CountingPass {
+            name: &'static str,
+            return_preserved: PreservedAnalyses,
+            calls: Arc<Mutex<usize>>,
+        }
+        impl FunctionPass for CountingPass {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn run(
+                &self,
+                _func: &mut Function,
+                _module: Option<&Module>,
+                _cfg: &OptPipelineConfig,
+                _analyses: &mut FunctionAnalysisCache,
+            ) -> Result<PreservedAnalyses, String> {
+                *self.calls.lock().unwrap() += 1;
+                Ok(self.return_preserved)
+            }
+        }
+        struct InvalidateEffectsModPass;
+        impl ModulePass for InvalidateEffectsModPass {
+            fn name(&self) -> &'static str {
+                "inv-effects"
+            }
+            fn run(
+                &self,
+                _module: &mut Module,
+                _cfg: &OptPipelineConfig,
+                _analyses: &mut AnalysisCache,
+                _wfc6: Option<&ContentCache>,
+            ) -> Result<PreservedAnalyses, String> {
+                // Preserves per-function caches (function untouched) while invalidating EFFECTS.
+                Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::FUNC_CACHES_MANAGED))
+            }
+        }
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("f", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p0 = fb.param(0);
+            fb.ret(&[p0]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+
+        let ic_calls = Arc::new(Mutex::new(0usize));
+        let dse_calls = Arc::new(Mutex::new(0usize));
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        // 1. Run instcombine (clean) + dse-adce (clean).
+        pipe.add_function_pass(CountingPass {
+            name: "instcombine",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&ic_calls),
+        });
+        pipe.add_function_pass(CountingPass {
+            name: "dse-adce",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&dse_calls),
+        });
+        // 2. Repeat both immediately -> BOTH must be skipped!
+        pipe.add_function_pass(CountingPass {
+            name: "instcombine",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&ic_calls),
+        });
+        pipe.add_function_pass(CountingPass {
+            name: "dse-adce",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&dse_calls),
+        });
+        // 3. ModulePass invalidates EFFECTS only (function untouched) -> dse-adce re-runs, instcombine stays skipped!
+        pipe.add_module_pass(InvalidateEffectsModPass);
+        pipe.add_function_pass(CountingPass {
+            name: "instcombine",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&ic_calls),
+        });
+        pipe.add_function_pass(CountingPass {
+            name: "dse-adce",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&dse_calls),
+        });
+        // 4. Another pass mutates the function -> instcombine MUST re-run!
+        pipe.add_function_pass(CountingPass {
+            name: "reassoc",
+            return_preserved: PreservedAnalyses::CFG_ONLY,
+            calls: Arc::new(Mutex::new(0)),
+        });
+        pipe.add_function_pass(CountingPass {
+            name: "instcombine",
+            return_preserved: PreservedAnalyses::ALL,
+            calls: Arc::clone(&ic_calls),
+        });
+
+        pipe.run_module(&mut m, None).unwrap();
+        assert_eq!(
+            *ic_calls.lock().unwrap(),
+            2,
+            "instcombine should run initially, skip repeats + effects invalidation, and re-run after mutation"
+        );
+        assert_eq!(
+            *dse_calls.lock().unwrap(),
+            2,
+            "dse-adce should run initially, skip repeat, and re-run after EFFECTS invalidation"
+        );
     }
 }

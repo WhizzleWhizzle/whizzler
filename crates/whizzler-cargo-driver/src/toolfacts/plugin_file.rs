@@ -13,8 +13,14 @@ pub const VV_MARKER_SUFFIX: &str = "rustc-version";
 const DRIVER_PREFIX: &[u8] = b"rustc_driver-";
 /// A driver tag needs at least this many hex digits after the prefix.
 const DRIVER_HASH_MIN_DIGITS: usize = 8;
-/// Byte scans read the plugin in chunks of this size.
+/// Byte scans read the plugin in chunks of this size after the header fast path.
 const SCAN_CHUNK_BYTES: usize = 1 << 20;
+/// First read size for standalone scans: Mach-O `LC_LOAD_DYLIB` load commands sit in the
+/// opening header (~2 KB), avoiding a full 1 MB read when only extracting the driver tag.
+const HEADER_SCAN_BYTES: usize = 64 << 10;
+/// Overlap kept across chunk boundaries so a `rustc_driver-<hex>` tag split across reads
+/// is still matched completely.
+const DRIVER_OVERLAP_BYTES: usize = 128;
 /// The home sub-directory holding plugin slots (§3.5, contract).
 pub const BACKEND_DIR: &str = "backend";
 /// The label of the default slot `backend/<PLUGIN>`.
@@ -42,12 +48,82 @@ pub fn driver_tag_of(plugin: &Path) -> Option<String> {
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).ok()?;
     if magic == *b"\x7fELF"
-        && let Some(needed) = elf_needed_libraries(&mut file)
+        && let Some(tag) = elf_driver_tag_from_open_file(&mut file)
     {
-        return needed.iter().find_map(|lib| driver_tag_in_bytes(lib.as_bytes()));
+        return tag;
     }
     file.seek(SeekFrom::Start(0)).ok()?;
     scan_for_driver_tag(&mut file)
+}
+
+/// Extracts `rustc_driver-<hash>` from an already-open ELF file's `DT_NEEDED` entries.
+/// Returns `Some(tag)` when ELF headers parsed cleanly (even if `DT_NEEDED` lists no
+/// `rustc_driver-*`), or `None` when ELF parsing failed so callers can fall back to a byte scan.
+pub(crate) fn elf_driver_tag_from_open_file(file: &mut File) -> Option<Option<String>> {
+    let needed = elf_needed_libraries(file)?;
+    Some(needed.iter().find_map(|lib| driver_tag_in_bytes(lib.as_bytes())))
+}
+
+/// Streaming scanner for the first `rustc_driver-<≥8 hex>` tag across chunks.
+/// Once a complete tag is found, subsequent `feed` calls are O(1) no-ops.
+pub(crate) struct DriverTagScanner {
+    finder: memmem::Finder<'static>,
+    tail: Vec<u8>,
+    found: Option<String>,
+}
+
+impl DriverTagScanner {
+    pub(crate) fn new() -> Self {
+        Self { finder: memmem::Finder::new(DRIVER_PREFIX), tail: Vec::new(), found: None }
+    }
+
+    pub(crate) fn is_found(&self) -> bool {
+        self.found.is_some()
+    }
+
+    fn find_complete(&self, bytes: &[u8]) -> Option<String> {
+        for at in self.finder.find_iter(bytes) {
+            if let Some((tag, true)) = tag_at(&bytes[at..]) {
+                return Some(tag);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        if self.found.is_some() || chunk.is_empty() {
+            return;
+        }
+        if !self.tail.is_empty() {
+            let seam_take = chunk.len().min(DRIVER_OVERLAP_BYTES);
+            self.tail.extend_from_slice(&chunk[..seam_take]);
+            if let Some(tag) = self.find_complete(&self.tail) {
+                self.found = Some(tag);
+                self.tail.clear();
+                return;
+            }
+            if chunk.len() < DRIVER_OVERLAP_BYTES {
+                let drop_to = self.tail.len().saturating_sub(DRIVER_OVERLAP_BYTES);
+                self.tail.drain(..drop_to);
+                return;
+            }
+        }
+        if let Some(tag) = self.find_complete(chunk) {
+            self.found = Some(tag);
+            self.tail.clear();
+            return;
+        }
+        let keep_from = chunk.len().saturating_sub(DRIVER_OVERLAP_BYTES);
+        self.tail.clear();
+        self.tail.extend_from_slice(&chunk[keep_from..]);
+    }
+
+    pub(crate) fn finish(self) -> Option<String> {
+        if self.found.is_some() {
+            return self.found;
+        }
+        self.finder.find_iter(&self.tail).find_map(|at| tag_at(&self.tail[at..]).map(|(tag, _)| tag))
+    }
 }
 
 /// The first `rustc_driver-<≥8 hex>` in a byte slice.
@@ -67,27 +143,21 @@ fn tag_at(bytes: &[u8]) -> Option<(String, bool)> {
     Some((String::from_utf8_lossy(&bytes[..end]).into_owned(), complete))
 }
 
-fn scan_for_driver_tag(reader: &mut impl Read) -> Option<String> {
-    let finder = memmem::Finder::new(DRIVER_PREFIX);
-    let keep = 128usize;
-    let mut window: Vec<u8> = Vec::with_capacity(SCAN_CHUNK_BYTES + keep);
-    let mut chunk = vec![0u8; SCAN_CHUNK_BYTES];
+pub(crate) fn scan_for_driver_tag(reader: &mut impl Read) -> Option<String> {
+    let mut scanner = DriverTagScanner::new();
+    let mut chunk = vec![0u8; HEADER_SCAN_BYTES];
     loop {
         let n = reader.read(&mut chunk).ok()?;
-        let at_end = n == 0;
-        window.extend_from_slice(&chunk[..n]);
-        for at in finder.find_iter(&window) {
-            if let Some((tag, complete)) = tag_at(&window[at..])
-                && (complete || at_end)
-            {
-                return Some(tag);
-            }
+        if n == 0 {
+            return scanner.finish();
         }
-        if at_end {
-            return None;
+        scanner.feed(&chunk[..n]);
+        if scanner.is_found() {
+            return scanner.finish();
         }
-        let drop_to = window.len().saturating_sub(keep);
-        window.drain(..drop_to);
+        if chunk.len() < SCAN_CHUNK_BYTES {
+            chunk.resize(SCAN_CHUNK_BYTES, 0);
+        }
     }
 }
 
@@ -603,5 +673,34 @@ mod tests {
         let mut f = File::open(&path).unwrap();
         assert_eq!(elf_needed_libraries(&mut f), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn driver_tag_scanner_handles_header_chunk_edges_and_eof() {
+        // Mach-O header hit stops immediately on chunk 0.
+        let mut s = DriverTagScanner::new();
+        let mut header = vec![0u8; 4096];
+        header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        header[1930..1930 + 35].copy_from_slice(b"rustc_driver-9eec348edaee32e8.dylib");
+        s.feed(&header);
+        assert!(s.is_found());
+        s.feed(b"rustc_driver-ffffffffffffffff.dylib");
+        assert_eq!(s.finish().as_deref(), Some("rustc_driver-9eec348edaee32e8"));
+
+        // Match split across tiny chunks and terminating right at EOF (no trailing byte).
+        let payload = b"xxxrustc_driver-0123456789abcdef";
+        for step in [1usize, 3, 7, 13, 64, 200] {
+            let mut sc = DriverTagScanner::new();
+            for piece in payload.chunks(step) {
+                sc.feed(piece);
+            }
+            assert_eq!(sc.finish().as_deref(), Some("rustc_driver-0123456789abcdef"), "step={step}");
+        }
+
+        // Match spanning the 64 KB header fast-path edge.
+        let mut buf = vec![0u8; HEADER_SCAN_BYTES - 10];
+        buf.extend_from_slice(b"rustc_driver-abcdef0123456789.dylib\0");
+        let mut cursor = std::io::Cursor::new(buf);
+        assert_eq!(scan_for_driver_tag(&mut cursor).as_deref(), Some("rustc_driver-abcdef0123456789"));
     }
 }

@@ -214,11 +214,14 @@ impl FunctionPass for SccpPass {
             vr_map.insert(vid, range);
         }
 
-        // Build SSA def -> user-instruction adjacency lists across all live blocks
-        // (deduplicated per instruction). Blocks with wide Phis (> WIDE_PHI_THRESHOLD incomings)
+        // Build SSA def -> user-instruction CSR adjacency table across all live blocks
+        // (deduplicated per instruction) using flat allocations instead of `num_vals`
+        // individual heap `Vec`s. Blocks with wide Phis (> WIDE_PHI_THRESHOLD incomings)
         // are indexed separately by `(pred, bb)` and by incoming `ValueId` for O(1) incremental
         // Phi updates.
-        let mut users: Vec<Vec<InstId>> = vec![Vec::new(); num_vals];
+        let mut user_counts: Vec<u32> = vec![0; num_vals];
+        let mut last_user: Vec<InstId> = vec![InstId::INVALID; num_vals];
+        let mut user_edges: Vec<(u32, InstId)> = Vec::with_capacity(func.insts.len() * 2);
         let mut has_wide_phi: Vec<bool> = vec![false; num_blocks];
         let mut wide_phi_edge_incomings: FxHashMap<(BlockId, BlockId), Vec<(InstId, ValueId)>> =
             FxHashMap::default();
@@ -256,15 +259,32 @@ impl FunctionPass for SccpPass {
                     continue;
                 }
                 for_each_inst_value_use(func, &inst, |v| {
-                    if v.is_valid() && v.index() < num_vals {
-                        let list = &mut users[v.index()];
-                        if list.last().copied() != Some(iid) {
-                            list.push(iid);
-                        }
+                    let vi = v.index();
+                    if v.is_valid() && vi < num_vals && last_user[vi] != iid {
+                        last_user[vi] = iid;
+                        user_counts[vi] += 1;
+                        user_edges.push((vi as u32, iid));
                     }
                 });
             }
         }
+        drop(last_user);
+        let mut user_offsets: Vec<u32> = Vec::with_capacity(num_vals + 1);
+        let mut total_uses = 0u32;
+        for c in &mut user_counts {
+            let start = total_uses;
+            total_uses += *c;
+            user_offsets.push(start);
+            *c = start;
+        }
+        user_offsets.push(total_uses);
+        let mut user_insts: Vec<InstId> = vec![InstId::INVALID; total_uses as usize];
+        for (vi, iid) in user_edges {
+            let pos = user_counts[vi as usize] as usize;
+            user_counts[vi as usize] = (pos + 1) as u32;
+            user_insts[pos] = iid;
+        }
+        drop(user_counts);
 
         let mut lattice = vec![Lattice::Top; num_vals];
         let mut range_updates = vec![0u8; num_vals];
@@ -391,7 +411,9 @@ impl FunctionPass for SccpPass {
             while let Some(vid) = ssa_worklist.pop() {
                 in_ssa_worklist[vid.index()] = false;
                 let lat_vid = lattice[vid.index()];
-                for &use_iid in &users[vid.index()] {
+                let u_start = user_offsets[vid.index()] as usize;
+                let u_end = user_offsets[vid.index() + 1] as usize;
+                for &use_iid in &user_insts[u_start..u_end] {
                     let use_bb = func.inst_links[use_iid.index()].block;
                     if use_bb.is_valid()
                         && use_bb.index() < num_blocks
@@ -484,18 +506,26 @@ impl FunctionPass for SccpPass {
     let mut dead_iids: Vec<InstId> = Vec::new();
 
     // Also replace parameters with singleton `ValueRange [c, c]` if used.
-    let params_snapshot = func.params.clone();
-    for p in params_snapshot {
-        if p.is_valid()
-            && p.index() < num_vals
-            && let Lattice::Const(bits, _) = lattice[p.index()]
-            && let Some(ty) = func.value_type(p)
-            && ty.is_int()
-            && (!users[p.index()].is_empty() || wide_phi_val_users.contains_key(&p))
-        {
-            let c_val = insert_const_int_at_block_top(func, BlockId::new(0), ty, bits);
-            replacements.insert(p, c_val);
-            val_changed = true;
+    if !vr_map.is_empty()
+        && func
+            .params
+            .iter()
+            .any(|p| p.is_valid() && p.index() < num_vals && matches!(lattice[p.index()], Lattice::Const(..)))
+    {
+        let params_snapshot = func.params.clone();
+        for p in params_snapshot {
+            if p.is_valid()
+                && p.index() < num_vals
+                && let Lattice::Const(bits, _) = lattice[p.index()]
+                && let Some(ty) = func.value_type(p)
+                && ty.is_int()
+                && (user_offsets[p.index()] < user_offsets[p.index() + 1]
+                    || wide_phi_val_users.contains_key(&p))
+            {
+                let c_val = insert_const_int_at_block_top(func, BlockId::new(0), ty, bits);
+                replacements.insert(p, c_val);
+                val_changed = true;
+            }
         }
     }
 
@@ -538,7 +568,7 @@ impl FunctionPass for SccpPass {
                 continue;
             }
 
-            let has_users = !users[inst.result.index()].is_empty()
+            let has_users = user_offsets[inst.result.index()] < user_offsets[inst.result.index() + 1]
                 || wide_phi_val_users.contains_key(&inst.result);
             let is_pure = classify_inst_effect(func, &inst, None) == EffectKind::Pure;
             if has_users {

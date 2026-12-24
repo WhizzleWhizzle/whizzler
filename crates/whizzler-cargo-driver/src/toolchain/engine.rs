@@ -2,7 +2,7 @@
 //! digest memo `$WHIZZLER_HOME/cache/engine-memo/<key>.memo` (§3.4, D5).
 
 use std::cell::OnceCell;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -14,7 +14,10 @@ use super::{EngineVerdict, ToolchainPick};
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::seams::Ctx;
-use crate::toolfacts::plugin_file::{driver_tag_of, read_vv_marker, search_paths, sysroot_driver_tags, VersionMarker};
+use crate::toolfacts::plugin_file::{
+    elf_driver_tag_from_open_file, read_vv_marker, scan_for_driver_tag, search_paths, sysroot_driver_tags,
+    DriverTagScanner, VersionMarker,
+};
 use crate::toolfacts::{host_loads_plugin, host_triple, trust_verdict, Trust};
 use crate::voice::lines;
 
@@ -293,13 +296,13 @@ fn sysroot_tags_for(sysroot: &Path, memo: &MemoState, remember: Remember, refere
     tags
 }
 
-/// Hashes the file between two stats; a change in between is retried once, then given up.
+/// Hashes the file and extracts its linked `rustc_driver-*` tag in a single streaming
+/// pass between two stats; a change in between is retried once, then given up.
 fn fresh_recall(canonical: &Path, reference: SystemTime) -> Option<(Recall, FileMark, bool)> {
     for _ in 0..TORN_READ_TRIES {
         let before_meta = std::fs::metadata(canonical).ok()?;
         let before = FileMark::of(&before_meta);
-        let digest = file_digest(canonical)?;
-        let driver = driver_tag_of(canonical);
+        let (digest, driver) = file_digest_and_driver(canonical)?;
         let after_meta = std::fs::metadata(canonical).ok()?;
         if FileMark::of(&after_meta) == before {
             let settled = whizzler_depot::has_quiesced(&after_meta, reference);
@@ -309,33 +312,68 @@ fn fresh_recall(canonical: &Path, reference: SystemTime) -> Option<(Recall, File
     None
 }
 
-fn file_digest(path: &Path) -> Option<String> {
+/// Computes the plugin file digest and linked `rustc_driver-<hash>` in one pass.
+/// Non-ELF binaries (Mach-O, PE) scan chunks on the fly—hitting Mach-O `LC_LOAD_DYLIB`
+/// in the opening header of chunk 0 and skipping scanning the rest of the file. ELF
+/// binaries resolve `DT_NEEDED` directly from the already-open file handle.
+fn file_digest_and_driver(path: &Path) -> Option<(String, Option<String>)> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut scanner = DriverTagScanner::new();
+    let mut header = [0u8; 4];
+    let mut header_len = 0usize;
+    let mut is_elf: Option<bool> = None;
     #[cfg(target_arch = "x86_64")]
-    {
-        let mut hasher = blake3::Hasher::new();
-        loop {
-            let n = file.read(&mut chunk).ok()?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&chunk[..n]);
-        }
-        Some(format!("blake3-{}", hasher.finalize().to_hex()))
-    }
+    let mut hasher = blake3::Hasher::new();
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let mut sha = Sha256::new();
-        loop {
-            let n = file.read(&mut chunk).ok()?;
-            if n == 0 {
-                break;
-            }
-            sha.update(&chunk[..n]);
+    let mut sha = Sha256::new();
+
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
         }
-        Some(sha.hex())
+        let bytes = &chunk[..n];
+        #[cfg(target_arch = "x86_64")]
+        hasher.update(bytes);
+        #[cfg(not(target_arch = "x86_64"))]
+        sha.update(bytes);
+
+        if is_elf.is_none() {
+            let take = (4 - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&bytes[..take]);
+            header_len += take;
+            if header_len == 4 {
+                is_elf = Some(header == *b"\x7fELF");
+            }
+        }
+        if is_elf != Some(true) {
+            scanner.feed(bytes);
+        }
     }
+
+    #[cfg(target_arch = "x86_64")]
+    let digest = format!("blake3-{}", hasher.finalize().to_hex());
+    #[cfg(not(target_arch = "x86_64"))]
+    let digest = sha.hex();
+
+    let driver = if is_elf == Some(true) {
+        match elf_driver_tag_from_open_file(&mut file) {
+            Some(tag) => tag,
+            None => {
+                file.seek(SeekFrom::Start(0)).ok()?;
+                scan_for_driver_tag(&mut file)
+            }
+        }
+    } else {
+        scanner.finish()
+    };
+    Some((digest, driver))
+}
+
+#[cfg(test)]
+fn file_digest(path: &Path) -> Option<String> {
+    file_digest_and_driver(path).map(|(digest, _)| digest)
 }
 
 /// `<home>/cache/engine-memo/<first 32 hex of sha256(canonical path)>.memo`.
@@ -712,6 +750,37 @@ mod tests {
         } else {
             assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         }
+    }
+
+    #[test]
+    fn single_pass_digest_and_driver_matches_macho_header_and_chunk_boundary() {
+        let dir = scratch("single-pass");
+        // Mach-O header match near byte 1930 followed by >1 MB body.
+        let mut macho = vec![0u8; READ_CHUNK_BYTES + 4096];
+        macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho[1930..1930 + 35].copy_from_slice(b"rustc_driver-9eec348edaee32e8.dylib");
+        let p_hdr = dir.join("header.dylib");
+        std::fs::write(&p_hdr, &macho).unwrap();
+        let (digest, driver) = file_digest_and_driver(&p_hdr).unwrap();
+        assert_eq!(driver.as_deref(), Some("rustc_driver-9eec348edaee32e8"));
+        assert_eq!(driver, crate::toolfacts::plugin_file::driver_tag_of(&p_hdr));
+        assert!(!digest.is_empty());
+
+        // Match spanning the 1 MB READ_CHUNK_BYTES boundary.
+        let mut edge = vec![0u8; READ_CHUNK_BYTES - 15];
+        edge[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        edge.extend_from_slice(b"@rpath/librustc_driver-deadbeef0001.dylib\0");
+        let p_edge = dir.join("edge.dylib");
+        std::fs::write(&p_edge, &edge).unwrap();
+        let (_, driver_edge) = file_digest_and_driver(&p_edge).unwrap();
+        assert_eq!(driver_edge.as_deref(), Some("rustc_driver-deadbeef0001"));
+        assert_eq!(driver_edge, crate::toolfacts::plugin_file::driver_tag_of(&p_edge));
+
+        // No driver tag at all.
+        let p_none = dir.join("none.dylib");
+        std::fs::write(&p_none, b"\xcf\xfa\xed\xfe no driver here").unwrap();
+        let (_, driver_none) = file_digest_and_driver(&p_none).unwrap();
+        assert_eq!(driver_none, None);
     }
 
     #[test]

@@ -333,8 +333,14 @@ impl FunctionPass for CfgSimplifyPass {
             Ok(PreservedAnalyses::ALL)
         } else if !cfg_shape_changed {
             analyses.restore_cfg_and_dom(shared_cfg, shared_dom);
+            if !last_round_changed {
+                analyses.note_fixpoint_reached();
+            }
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
         } else {
+            if !last_round_changed {
+                analyses.note_fixpoint_reached();
+            }
             Ok(PreservedAnalyses::NONE)
         }
     }

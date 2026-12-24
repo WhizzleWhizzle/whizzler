@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Captured output is capped so a chatty child cannot exhaust memory.
@@ -14,9 +15,16 @@ pub const CAPTURE_LIMIT_BYTES: u64 = 16 << 20;
 /// and returns `TimedOut` when it takes longer than `timeout`.
 pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut child = cmd.stderr(Stdio::piped()).stdout(Stdio::piped()).stdin(Stdio::null()).spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let active = u8::from(stdout_pipe.is_some()) + u8::from(stderr_pipe.is_some());
+    let pending = Arc::new((Mutex::new(active), Condvar::new()));
     // Both pipes drain on their own threads so neither can fill up and stall the child.
-    let drains = [child.stdout.take().map(drain_in_background), child.stderr.take().map(drain_in_background)];
-    let Some(status) = wait_bounded(&mut child, timeout)? else {
+    let drains = [
+        stdout_pipe.map(|pipe| drain_in_background(pipe, Arc::clone(&pending))),
+        stderr_pipe.map(|pipe| drain_in_background(pipe, Arc::clone(&pending))),
+    ];
+    let Some(status) = wait_bounded_with_signal(&mut child, timeout, &pending)? else {
         reap_after_kill(&mut child);
         let why = format!("it did not finish within {} s", timeout.as_secs_f32().ceil());
         return Err(io::Error::new(io::ErrorKind::TimedOut, why));
@@ -48,8 +56,56 @@ pub fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<Option<s
     }
 }
 
-fn drain_in_background(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+/// Like [`wait_bounded`], but wakes immediately when the pipe-drain threads reach EOF
+/// (the child closed stdout/stderr on exit), avoiding up to 25 ms of poll sleep overshoot.
+fn wait_bounded_with_signal(
+    child: &mut Child,
+    timeout: Duration,
+    pending: &(Mutex<u8>, Condvar),
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline - now;
+        let (lock, cvar) = pending;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == 0 {
+            drop(guard);
+            std::thread::yield_now();
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            std::thread::sleep(Duration::from_millis(1).min(remaining));
+            continue;
+        }
+        let _ = cvar.wait_timeout(guard, pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(25));
+    }
+}
+
+struct SignalOnDrop(Arc<(Mutex<u8>, Condvar)>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_one();
+        }
+    }
+}
+
+fn drain_in_background(mut pipe: impl Read + Send + 'static, pending: Arc<(Mutex<u8>, Condvar)>) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
+        let _signal = SignalOnDrop(pending);
         let mut bytes = Vec::new();
         let _ = (&mut pipe).take(CAPTURE_LIMIT_BYTES).read_to_end(&mut bytes);
         let _ = io::copy(&mut pipe, &mut io::sink());

@@ -61,12 +61,12 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: coloring requires at least 2 distinct slots referenced by AddrOfSlot
-        // (either with explicit LifetimeStart/LifetimeEnd markers or eligible for sound
-        // single-block lifetime inference).
+        // Fast zero-allocation pre-scan: coloring requires at least 2 distinct slots
+        // referenced by AddrOfSlot (either with explicit LifetimeStart/LifetimeEnd markers
+        // or eligible for sound single-block lifetime inference).
         let num_slots = func.slots.len();
-        let mut saw_addr = vec![false; num_slots];
-        let mut addr_count = 0usize;
+        let mut first_slot: Option<usize> = None;
+        let mut has_two_slots = false;
         'prescan: for bi in 0..func.blocks.len() {
             for iid in func.block_insts(BlockId::from_usize(bi)) {
                 let inst = func.insts[iid.index()];
@@ -74,17 +74,20 @@ impl FunctionPass for StackColoringPass {
                     && let Some(&raw) = func.inst_raw_operands(&inst).first()
                 {
                     let s = SlotId::new(raw).index();
-                    if s < num_slots && !saw_addr[s] {
-                        saw_addr[s] = true;
-                        addr_count += 1;
-                        if addr_count >= 2 {
-                            break 'prescan;
+                    if s < num_slots {
+                        match first_slot {
+                            None => first_slot = Some(s),
+                            Some(prev) if prev != s => {
+                                has_two_slots = true;
+                                break 'prescan;
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
             }
         }
-        if addr_count < 2 {
+        if !has_two_slots {
             return Ok(PreservedAnalyses::ALL);
         }
 

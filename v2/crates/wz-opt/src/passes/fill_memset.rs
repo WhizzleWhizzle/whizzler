@@ -39,14 +39,9 @@ impl FunctionPass for FillMemsetPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 2 {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        let has_store = (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi))
-                .any(|iid| func.insts[iid.index()].op == Opcode::Store)
-        });
-        if !has_store {
+        if func.blocks.len() < 3
+            || !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
+        {
             return Ok(PreservedAnalyses::ALL);
         }
         let has_candidate_loop = analyses.loop_forest(func).loops.iter().any(|lp| {
@@ -54,6 +49,13 @@ impl FunctionPass for FillMemsetPass {
                 && lp.latches.len() == 1
                 && lp.blocks.len() == 2
                 && lp.preheader.is_some()
+                && lp.blocks.iter().any(|&bb| {
+                    func.block_insts(bb).any(|iid| {
+                        let inst = &func.insts[iid.index()];
+                        !inst.flags.contains(InstFlags::VOLATILE)
+                            && matches!(inst.op, Opcode::Store | Opcode::Memcpy)
+                    })
+                })
         });
         if !has_candidate_loop {
             return Ok(PreservedAnalyses::ALL);

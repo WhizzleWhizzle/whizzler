@@ -38,7 +38,10 @@ impl FunctionPass for LicmPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
+        if func.blocks.len() < 2
+            || !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
+            || analyses.loop_forest(func).loops.is_empty()
+        {
             return Ok(PreservedAnalyses::ALL);
         }
 

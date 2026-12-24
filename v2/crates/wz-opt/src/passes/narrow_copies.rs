@@ -59,38 +59,57 @@ impl FunctionPass for NarrowCopiesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: narrow-copies only targets non-volatile Memcpy (const len 1..=65536)
-        // or non-volatile Store of a same-block non-volatile Load (>= 2 B) when there are local
-        // slots or a subsequent Store/Memcpy/Memset in that block.
+        // Fast pre-scan: narrow-copies only shrinks a non-volatile Memcpy (const len 1..=65536)
+        // or non-volatile Store of a same-block non-volatile Load (>= 2 B) when EITHER the
+        // function has a live `AddrOfSlot` (Case 1: NoEscape slot dead-padding/partial-read)
+        // OR there is a subsequent Store/Memcpy/Memset in the same block (Case 2: overwrite).
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let has_slots = !func.slots.is_empty();
-        let has_candidate = (0..func.blocks.len()).any(|bi| {
+        let mut saw_live_slot = false;
+        let mut saw_any_copy_cand = false;
+        let mut has_candidate = false;
+        'scan: for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
-            let mut seen_copy_store_load = false;
+            let mut seen_copy_in_block = false;
             for iid in func.block_insts(bb) {
                 let inst = func.insts[iid.index()];
+                if inst.op == Opcode::AddrOfSlot {
+                    saw_live_slot = true;
+                    if saw_any_copy_cand {
+                        has_candidate = true;
+                        break 'scan;
+                    }
+                    continue;
+                }
                 if inst.flags.contains(InstFlags::VOLATILE) {
                     continue;
                 }
                 match inst.op {
                     Opcode::Memcpy => {
+                        if seen_copy_in_block {
+                            has_candidate = true;
+                            break 'scan;
+                        }
                         let ops = func.inst_raw_operands(&inst);
                         if ops.len() >= 4
                             && const_int_of(func, ValueId::new(ops[2]))
                                 .is_some_and(|(l, _)| (1..=u128::from(MAX_COPY_LEN)).contains(&l))
                         {
-                            return true;
-                        }
-                        if seen_copy_store_load {
-                            return true;
+                            if saw_live_slot {
+                                has_candidate = true;
+                                break 'scan;
+                            }
+                            saw_any_copy_cand = true;
+                            seen_copy_in_block = true;
                         }
                     }
-                    Opcode::Memset if seen_copy_store_load => {
-                        return true;
+                    Opcode::Memset if seen_copy_in_block => {
+                        has_candidate = true;
+                        break 'scan;
                     }
                     Opcode::Store => {
-                        if seen_copy_store_load {
-                            return true;
+                        if seen_copy_in_block {
+                            has_candidate = true;
+                            break 'scan;
                         }
                         let ops = func.inst_raw_operands(&inst);
                         if ops.len() < 3 {
@@ -110,17 +129,18 @@ impl FunctionPass for NarrowCopiesPass {
                             })
                             && meta.ty.byte_size(ptr_bytes).is_some_and(|sz| sz >= 2)
                         {
-                            if has_slots {
-                                return true;
+                            if saw_live_slot {
+                                has_candidate = true;
+                                break 'scan;
                             }
-                            seen_copy_store_load = true;
+                            saw_any_copy_cand = true;
+                            seen_copy_in_block = true;
                         }
                     }
                     _ => {}
                 }
             }
-            false
-        });
+        }
         if !has_candidate {
             return Ok(PreservedAnalyses::ALL);
         }

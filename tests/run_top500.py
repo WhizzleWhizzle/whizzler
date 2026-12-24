@@ -7,10 +7,11 @@ graphics extras `tiny-skia`, `wide`, and `fearless_simd`), builds each crate as
 both a library and linked executable (`src/lib.rs` + `src/main.rs`) in Debug and
 Release profiles with `whizzler` + `WHIZZLER_STRICT=1`, audits all produced
 `.rlib`/`.o`/`.dylib`/`.so`/binary artifacts with `nm -u` for unresolved `llvm.*`
-symbols, pairs each build against stock Cargo (offline after a shared `cargo fetch`
-with isolated empty depots by default for fair cold timing), and exits non-zero
-if any host-compatible crate fails, falls back to LLVM, or emits unresolved
-`llvm.*` symbols.
+symbols, pairs each build against stock Cargo (offline after a shared `cargo fetch`,
+defaulting to `warm-cache` depot mode: pre-warmed `cache/` metadata with a fresh
+empty `depot/` per `(crate, profile)` for realistic fair cold timing), and exits
+non-zero if any host-compatible crate fails, falls back to LLVM, or emits
+unresolved `llvm.*` symbols.
 """
 
 from __future__ import annotations
@@ -61,59 +62,20 @@ LLVM_UNDEF_RE = re.compile(r"^_?llvm\.")
 EXTRA_CRATES: tuple[CrateSpec, ...] = ()  # populated after CrateSpec definition
 
 WINDOWS_CRATE_PREFIXES = (
-    "winapi",
-    "windows",
-    "winreg",
-    "miow",
-    "schannel",
-    "ntapi",
-    "wio",
-    "winsafe",
-    "winrt",
-    "wincolor",
-    "concolor-query",
-    "uds_windows",
+    "winapi", "windows", "winreg", "miow", "schannel", "ntapi",
+    "wio", "winsafe", "winrt", "wincolor", "concolor-query", "uds_windows",
 )
 
 LINUX_CRATE_PREFIXES = (
-    "io-uring",
-    "linux-raw-sys",
-    "udev",
-    "libudev",
-    "wayland",
-    "x11",
-    "xcb",
-    "inotify",
-    "epoll",
-    "procfs",
-    "seccomp",
-    "systemd",
-    "libsystemd",
-    "caps",
-    "rtnetlink",
-    "netlink",
-    "vsock",
-    "ashpd",
-    "alsa",
-    "gbm",
-    "drm",
-    "evdev",
+    "io-uring", "linux-raw-sys", "udev", "libudev", "wayland", "x11",
+    "xcb", "inotify", "epoll", "procfs", "seccomp", "systemd", "libsystemd",
+    "caps", "rtnetlink", "netlink", "vsock", "ashpd", "alsa", "gbm", "drm", "evdev",
 )
 
 MACOS_CRATE_PREFIXES = (
-    "core-foundation",
-    "core-graphics",
-    "core-services",
-    "core-text",
-    "security-framework",
-    "objc",
-    "cocoa",
-    "metal",
-    "mach",
-    "fsevent",
-    "dispatch",
-    "block",
-    "icrate",
+    "core-foundation", "core-graphics", "core-services", "core-text",
+    "security-framework", "objc", "cocoa", "metal", "mach",
+    "fsevent", "dispatch", "block", "icrate",
 )
 
 
@@ -597,48 +559,137 @@ def cargo_command_prefix(toolchain: str, toolchain_bin_dir: str | None, host_os:
     return ["rustup", "run", toolchain, "cargo"]
 
 
-def drain_detached_prewarm(whizzler_home: Path, *, cancel_pending: bool, timeout_secs: float = 2.0) -> None:
-    """Wait for any detached `whizzler __prewarm-pool` helper in `whizzler_home/crew` to finish.
-
-    When `cancel_pending=True`, removes unread `prewarm.*.json` job files first so a freshly
-    spawned helper exits immediately before booting new workers.
-    """
-    crew_dir = whizzler_home / "crew"
-    if not crew_dir.is_dir():
+def safe_rmtree(path: Path, retries: int = 5) -> None:
+    """Remove a directory tree cleanly, retrying briefly if detached helpers race on files."""
+    if not path.exists() and not path.is_symlink():
         return
-    if cancel_pending:
-        for job_file in crew_dir.glob("prewarm.*.json"):
-            try:
-                job_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(0.05 * (attempt + 1))
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _wait_flock(lock_file: Path, deadline: float) -> None:
     try:
         import fcntl
     except ImportError:
         return
+    while time.monotonic() < deadline:
+        fd: int | None = None
+        try:
+            fd = os.open(lock_file, os.O_RDONLY)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        except BlockingIOError:
+            time.sleep(0.025)
+        except OSError:
+            return
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def drain_detached_helpers(
+    whizzler_home: Path,
+    target_dir: Path | None = None,
+    profile: str | None = None,
+    *,
+    cancel_pending: bool = False,
+    timeout_secs: float = 3.0,
+) -> None:
+    """Wait for detached `__prewarm-pool`, `__note-hotedit`, and `__record-replay` helpers.
+
+    Prevents background helpers spawned at build exit from contending with paired
+    stock Cargo timing or racing with directory cleanup.
+    """
     deadline = time.monotonic() + timeout_secs
-    for lock_file in sorted(crew_dir.glob("prewarm-*.lock")):
-        while time.monotonic() < deadline:
-            fd: int | None = None
-            try:
-                fd = os.open(lock_file, os.O_RDONLY)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                break
-            except BlockingIOError:
+
+    # 1. `__prewarm-pool`: crew/prewarm.*.json + crew/prewarm-*.lock
+    crew_dir = whizzler_home / "crew"
+    if crew_dir.is_dir():
+        if cancel_pending:
+            for job_file in crew_dir.glob("prewarm.*.json"):
+                try:
+                    job_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for lock_file in sorted(crew_dir.glob("prewarm-*.lock")):
+            _wait_flock(lock_file, deadline)
+        if not cancel_pending:
+            while time.monotonic() < deadline and any(crew_dir.glob("prewarm.*.json")):
                 time.sleep(0.025)
-            except OSError:
-                break
-            finally:
-                if fd is not None:
+
+    # 2. `__note-hotedit`: <target_dir>/<profile>/.whizzler-delta/hot-state.{pending,lock,job.*.json}
+    if target_dir is not None:
+        check_profiles = (profile,) if profile else VALID_PROFILES
+        for prof in check_profiles:
+            delta_dir = target_dir / ("debug" if prof == "debug" else "release") / ".whizzler-delta"
+            if not delta_dir.is_dir():
+                continue
+            lock_file = delta_dir / "hot-state.lock"
+            if lock_file.is_file():
+                _wait_flock(lock_file, deadline)
+            pending_file = delta_dir / "hot-state.pending"
+            while time.monotonic() < deadline:
+                busy = False
+                if pending_file.is_file():
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+                        lines = pending_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                        pid = int(lines[1].strip()) if len(lines) >= 2 else 0
+                        busy = _pid_alive(pid) if pid > 0 else True
+                    except (OSError, ValueError):
+                        busy = False
+                if not busy and any(delta_dir.glob("hot-state.job.*.json")):
+                    busy = True
+                if not busy:
+                    break
+                time.sleep(0.025)
+            if lock_file.is_file():
+                _wait_flock(lock_file, deadline)
+
+    # 3. `__record-replay`: depot/ed1/dock/castjob*.json (removed on Drop when helper exits)
+    dock_dir = whizzler_home / "depot" / "ed1" / "dock"
+    if dock_dir.is_dir():
+        while time.monotonic() < deadline and any(dock_dir.glob("castjob*.json")):
+            time.sleep(0.025)
 
 
-def shutdown_pool(whizzler_bin: Path, whizzler_home: Path, base_env: dict[str, str]) -> None:
-    drain_detached_prewarm(whizzler_home, cancel_pending=True)
+def shutdown_pool(
+    whizzler_bin: Path,
+    whizzler_home: Path,
+    base_env: dict[str, str],
+    *,
+    target_dir: Path | None = None,
+    profile: str | None = None,
+) -> None:
+    drain_detached_helpers(
+        whizzler_home,
+        target_dir=target_dir,
+        profile=profile,
+        cancel_pending=True,
+    )
     env = strip_compiler_override_env(base_env)
     env["WHIZZLER_HOME"] = str(whizzler_home)
     try:
@@ -651,6 +702,173 @@ def shutdown_pool(whizzler_bin: Path, whizzler_home: Path, base_env: dict[str, s
         )
     except Exception:
         pass
+
+
+def dir_size_bytes(root: Path) -> int:
+    total = 0
+    if not root.exists():
+        return 0
+    for dirpath, _, filenames in os.walk(root):
+        for fname in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, fname))
+                total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def enforce_depot_budget(
+    whizzler_bin: Path,
+    whizzler_home: Path,
+    max_depot_gb: float,
+    base_env: dict[str, str],
+    *,
+    jobs: int,
+) -> None:
+    """Keep shared depot disk usage under `max_depot_gb` GiB during large chunked runs."""
+    if max_depot_gb <= 0:
+        return
+    depot_dir = whizzler_home / "depot"
+    limit_bytes = int(max_depot_gb * (1024**3))
+    if dir_size_bytes(depot_dir) <= limit_bytes:
+        return
+    env = strip_compiler_override_env(base_env)
+    env["WHIZZLER_HOME"] = str(whizzler_home)
+    target_mb = max(64, int(max_depot_gb * 768))
+    try:
+        subprocess.run(
+            [str(whizzler_bin), "depot", "trim", "--shrink-to", f"{target_mb}M"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except Exception:
+        pass
+    if jobs == 1 and dir_size_bytes(depot_dir) > limit_bytes:
+        drain_detached_helpers(whizzler_home, cancel_pending=False)
+        try:
+            subprocess.run(
+                [str(whizzler_bin), "depot", "trim", "--all"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+        except Exception:
+            pass
+
+
+def make_whizzler_env(
+    *,
+    whizzler_home: Path,
+    target_dir: Path,
+    plugin_path: Path,
+    whizzlerd_path: Path | None,
+    codegen: str,
+    toolchain: str,
+    toolchain_bin_dir: str | None,
+    per_crate_jobs: int,
+    offline_ready: bool,
+    use_pool: bool,
+    pool_cold: bool,
+    no_lazy_libs: bool,
+) -> dict[str, str]:
+    env = strip_compiler_override_env(os.environ)
+    prepend_path(env, toolchain_bin_dir)
+    env["WHIZZLER_HOME"] = str(whizzler_home)
+    plugin_key = "WHIZZLER_V2_PLUGIN" if (codegen == "whizzler-v2" or "whizzler_v2" in plugin_path.name) else "WHIZZLER_PLUGIN"
+    env[plugin_key] = str(plugin_path)
+    if whizzlerd_path is not None:
+        env["WHIZZLER_POOL_EXE"] = str(whizzlerd_path)
+    env["WHIZZLER_PLUGIN_ALLOW_UNTRUSTED"] = "1"
+    env["WHIZZLER_STRICT"] = "1"
+    if no_lazy_libs:
+        env["WHIZZLER_LAZY_LIBS"] = "0"
+    if not use_pool:
+        env["WHIZZLER_POOL_OFF"] = "1"
+    elif pool_cold:
+        env["WHIZZLER_POOL_COLD"] = "1"
+    env["WHIZZLER_CPU_CONCURRENCY"] = str(per_crate_jobs)
+    env["RUSTUP_TOOLCHAIN"] = toolchain
+    env["CARGO_TERM_COLOR"] = "never"
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    if offline_ready:
+        env["CARGO_NET_OFFLINE"] = "true"
+    return env
+
+
+def prepare_warm_cache_template(
+    workdir: Path,
+    *,
+    whizzler_bin: Path,
+    plugin_path: Path,
+    whizzlerd_path: Path | None,
+    codegen: str,
+    toolchain: str,
+    toolchain_bin_dir: str | None,
+    per_crate_jobs: int,
+    timeout_secs: int,
+    host_os: str,
+    no_lazy_libs: bool,
+) -> Path:
+    """Run one tiny untimed warmup build and retain ONLY `WHIZZLER_HOME/cache/` (no `depot/`)."""
+    warmup_root = workdir / "_warm_cache_warmup"
+    safe_rmtree(warmup_root)
+    crate_dir = warmup_root / "crate"
+    (crate_dir / "src").mkdir(parents=True, exist_ok=True)
+    (crate_dir / "Cargo.toml").write_text(
+        '[package]\nname = "whizzler-cache-warmup"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (crate_dir / "src" / "lib.rs").write_text("pub fn _warmup() {}\n", encoding="utf-8")
+    (crate_dir / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+    warmup_home, warmup_target = warmup_root / "whizzler_home", warmup_root / "target"
+    warmup_home.mkdir(parents=True, exist_ok=True)
+    env = make_whizzler_env(
+        whizzler_home=warmup_home,
+        target_dir=warmup_target,
+        plugin_path=plugin_path,
+        whizzlerd_path=whizzlerd_path,
+        codegen=codegen,
+        toolchain=toolchain,
+        toolchain_bin_dir=toolchain_bin_dir,
+        per_crate_jobs=per_crate_jobs,
+        offline_ready=True,
+        use_pool=False,
+        pool_cold=False,
+        no_lazy_libs=no_lazy_libs,
+    )
+    cmd = [str(whizzler_bin), "build", "--codegen", codegen, "--offline", "-j", str(per_crate_jobs)]
+    if host_os == "Windows" and codegen != "whizzler-v2":
+        cmd.append("--landing-pads")
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd, cwd=crate_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", timeout=min(timeout_secs, 120),
+    )
+    drain_detached_helpers(warmup_home, target_dir=warmup_target, profile="debug", cancel_pending=True)
+    if proc.returncode != 0:
+        out_tail = tail_lines(proc.stdout or "", 15)
+        safe_rmtree(warmup_root)
+        raise RuntimeError(f"warm-cache template warmup build failed (exit {proc.returncode}):\n{out_tail}")
+
+    template_dir = workdir / "_warm_cache_template"
+    safe_rmtree(template_dir)
+    if (warmup_home / "cache").is_dir():
+        shutil.copytree(warmup_home / "cache", template_dir, symlinks=True)
+    else:
+        template_dir.mkdir(parents=True, exist_ok=True)
+    safe_rmtree(warmup_root)
+    print(
+        f"  warm-cache:    pre-warmed cache/ template ({dir_size_bytes(template_dir) / 1024.0:.1f} KiB, "
+        f"0 depot entries) in {time.perf_counter() - t0:.2f}s",
+        flush=True,
+    )
+    return template_dir
 
 
 def count_stray_veto_markers(whizzler_home: Path) -> int:
@@ -715,6 +933,7 @@ def build_crate_profile(
     *,
     offline_ready: bool,
     shared_whizzler_home: Path | None,
+    warm_cache_template: Path | None,
     whizzler_bin: Path,
     plugin_path: Path,
     whizzlerd_path: Path | None,
@@ -725,43 +944,39 @@ def build_crate_profile(
     timeout_secs: int,
     host_os: str,
     use_pool: bool,
+    pool_cold: bool,
+    no_lazy_libs: bool,
     compare_cargo: bool,
     link_check: bool,
 ) -> tuple[CrateResult, bool]:
     """Build one `(crate, profile)` pair. Returns `(result, keep_on_err)`."""
     t_total_start = time.monotonic()
-    isolated_home = shared_whizzler_home is None
-    if isolated_home:
+    per_profile_home = shared_whizzler_home is None
+    if per_profile_home:
         whizzler_home = crate_dir / f"whizzler_home_{profile}"
+        safe_rmtree(whizzler_home)
         whizzler_home.mkdir(parents=True, exist_ok=True)
+        if warm_cache_template is not None and warm_cache_template.is_dir():
+            shutil.copytree(warm_cache_template, whizzler_home / "cache", symlinks=True)
     else:
         whizzler_home = shared_whizzler_home
 
     wz_target_dir = crate_dir / f"target_wz_{profile}"
     cargo_target_dir = crate_dir / f"target_cargo_{profile}"
-
-    wz_env = strip_compiler_override_env(os.environ)
-    prepend_path(wz_env, toolchain_bin_dir)
-    wz_env["WHIZZLER_HOME"] = str(whizzler_home)
-    if codegen == "whizzler-v2" or "whizzler_v2" in plugin_path.name:
-        wz_env["WHIZZLER_V2_PLUGIN"] = str(plugin_path)
-    else:
-        wz_env["WHIZZLER_PLUGIN"] = str(plugin_path)
-    if whizzlerd_path is not None:
-        wz_env["WHIZZLER_POOL_EXE"] = str(whizzlerd_path)
-    wz_env["WHIZZLER_PLUGIN_ALLOW_UNTRUSTED"] = "1"
-    wz_env["WHIZZLER_STRICT"] = "1"
-    wz_env["WHIZZLER_LAZY_LIBS"] = "0"
-    if use_pool:
-        wz_env["WHIZZLER_POOL_COLD"] = "1"
-    else:
-        wz_env["WHIZZLER_POOL_OFF"] = "1"
-    wz_env["WHIZZLER_CPU_CONCURRENCY"] = str(per_crate_jobs)
-    wz_env["RUSTUP_TOOLCHAIN"] = toolchain
-    wz_env["CARGO_TERM_COLOR"] = "never"
-    wz_env["CARGO_TARGET_DIR"] = str(wz_target_dir)
-    if offline_ready:
-        wz_env["CARGO_NET_OFFLINE"] = "true"
+    wz_env = make_whizzler_env(
+        whizzler_home=whizzler_home,
+        target_dir=wz_target_dir,
+        plugin_path=plugin_path,
+        whizzlerd_path=whizzlerd_path,
+        codegen=codegen,
+        toolchain=toolchain,
+        toolchain_bin_dir=toolchain_bin_dir,
+        per_crate_jobs=per_crate_jobs,
+        offline_ready=offline_ready,
+        use_pool=use_pool,
+        pool_cold=pool_cold,
+        no_lazy_libs=no_lazy_libs,
+    )
 
     build_cmd = [str(whizzler_bin), "build", "--codegen", codegen]
     if offline_ready:
@@ -774,11 +989,13 @@ def build_crate_profile(
 
     stock_env = strip_compiler_override_env(os.environ)
     prepend_path(stock_env, toolchain_bin_dir)
-    stock_env["RUSTUP_TOOLCHAIN"] = toolchain
-    stock_env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
-    stock_env["CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] = ""
-    stock_env["CARGO_TERM_COLOR"] = "never"
-    stock_env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+    stock_env.update({
+        "RUSTUP_TOOLCHAIN": toolchain,
+        "CARGO_BUILD_RUSTC_WRAPPER": "",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": "",
+        "CARGO_TERM_COLOR": "never",
+        "CARGO_TARGET_DIR": str(cargo_target_dir),
+    })
     if offline_ready:
         stock_env["CARGO_NET_OFFLINE"] = "true"
 
@@ -790,18 +1007,16 @@ def build_crate_profile(
         stock_cmd.append("--release")
     stock_cmd.extend(["-j", str(per_crate_jobs)])
 
+    def make_result(status: str, reason: str, keep: bool, **kw: Any) -> tuple[CrateResult, bool]:
+        return CrateResult(spec=spec, profile=profile, status=status, reason=reason, elapsed=time.monotonic() - t_total_start, **kw), keep
+
     def run_stock() -> tuple[int | None, float | None, str]:
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
-                stock_cmd,
-                cwd=crate_dir,
-                env=stock_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=timeout_secs,
+                stock_cmd, cwd=crate_dir, env=stock_env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=timeout_secs,
             )
             return proc.returncode, time.perf_counter() - t0, proc.stdout or ""
         except subprocess.TimeoutExpired:
@@ -812,56 +1027,32 @@ def build_crate_profile(
         t_wz0 = time.perf_counter()
         try:
             wz_proc = subprocess.run(
-                build_cmd,
-                cwd=crate_dir,
-                env=wz_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=timeout_secs,
+                build_cmd, cwd=crate_dir, env=wz_env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=timeout_secs,
             )
             wz_secs: float | None = time.perf_counter() - t_wz0
         except subprocess.TimeoutExpired:
-            return (
-                CrateResult(
-                    spec=spec,
-                    profile=profile,
-                    status="fail",
-                    reason=f"timeout ({timeout_secs}s)",
-                    elapsed=time.monotonic() - t_total_start,
-                ),
-                True,
+            return make_result("fail", f"timeout ({timeout_secs}s)", True)
+
+        # Drain detached helpers (`__prewarm-pool`, `__note-hotedit`, `__record-replay`)
+        # and shut down per-profile pool workers BEFORE running stock Cargo or cleanup.
+        if per_profile_home and use_pool:
+            shutdown_pool(whizzler_bin, whizzler_home, os.environ, target_dir=wz_target_dir, profile=profile)
+            pool_shut_down = True
+        else:
+            drain_detached_helpers(
+                whizzler_home, target_dir=wz_target_dir, profile=profile, cancel_pending=per_profile_home,
             )
 
-        # In isolated depot mode, shut down any pool workers and drain detached
-        # `__prewarm-pool` helpers BEFORE running stock Cargo so background worker
-        # startup never contaminates stock Cargo timing. In shared depot mode,
-        # only wait for any in-flight prewarm helper to settle before timing Cargo.
-        if use_pool:
-            if isolated_home:
-                shutdown_pool(whizzler_bin, whizzler_home, os.environ)
-                pool_shut_down = True
-            elif compare_cargo:
-                drain_detached_prewarm(whizzler_home, cancel_pending=False)
-
         wz_out = wz_proc.stdout or ""
-        veto_count = count_stray_veto_markers(whizzler_home) if isolated_home else 0
+        veto_count = count_stray_veto_markers(whizzler_home) if per_profile_home else 0
 
         fb = detect_fallback(wz_out)
         if fb is not None:
-            return (
-                CrateResult(
-                    spec=spec,
-                    profile=profile,
-                    status="fallback",
-                    reason=fb[:200],
-                    elapsed=time.monotonic() - t_total_start,
-                    whizzler_secs=wz_secs,
-                    stray_veto_markers=veto_count,
-                    log_tail=tail_lines(wz_out),
-                ),
-                True,
+            return make_result(
+                "fallback", fb[:200], True,
+                whizzler_secs=wz_secs, stray_veto_markers=veto_count, log_tail=tail_lines(wz_out),
             )
 
         if wz_proc.returncode == 0:
@@ -871,142 +1062,63 @@ def build_crate_profile(
                 audit = audit_undefined_llvm_symbols(wz_target_dir, profile, host_os)
                 artifacts_scanned = audit.artifacts_scanned
                 if not audit.probe_bin_present:
-                    return (
-                        CrateResult(
-                            spec=spec,
-                            profile=profile,
-                            status="fail",
-                            reason=f"linked probe binary missing under {profile}/whizzler-top500-probe",
-                            elapsed=time.monotonic() - t_total_start,
-                            whizzler_secs=wz_secs,
-                            artifacts_scanned=artifacts_scanned,
-                            stray_veto_markers=veto_count,
-                            log_tail=tail_lines(wz_out),
-                        ),
-                        True,
+                    return make_result(
+                        "fail", f"linked probe binary missing under {profile}/whizzler-top500-probe", True,
+                        whizzler_secs=wz_secs, artifacts_scanned=artifacts_scanned,
+                        stray_veto_markers=veto_count, log_tail=tail_lines(wz_out),
                     )
                 if audit.nm_available and audit.compiled_artifacts_scanned == 0:
-                    return (
-                        CrateResult(
-                            spec=spec,
-                            profile=profile,
-                            status="fail",
-                            reason="nm -u audit scanned 0 compiled .rlib/.o artifacts (unexpected Cargo layout)",
-                            elapsed=time.monotonic() - t_total_start,
-                            whizzler_secs=wz_secs,
-                            artifacts_scanned=artifacts_scanned,
-                            stray_veto_markers=veto_count,
-                            log_tail=tail_lines(wz_out),
-                        ),
-                        True,
+                    return make_result(
+                        "fail", "nm -u audit scanned 0 compiled .rlib/.o artifacts (unexpected Cargo layout)", True,
+                        whizzler_secs=wz_secs, artifacts_scanned=artifacts_scanned,
+                        stray_veto_markers=veto_count, log_tail=tail_lines(wz_out),
                     )
                 if audit.hits:
                     unique_syms = list(dict.fromkeys(sym for _, sym in audit.hits))
                     detail_lines = [f"{loc}: {sym}" for loc, sym in audit.hits[:40]]
-                    preview = ", ".join(unique_syms[:5])
-                    if len(unique_syms) > 5:
-                        preview += f", ... (+{len(unique_syms) - 5} more)"
-                    return (
-                        CrateResult(
-                            spec=spec,
-                            profile=profile,
-                            status="fail",
-                            reason=f"undefined llvm.* symbols ({len(unique_syms)}): {preview}"[:200],
-                            elapsed=time.monotonic() - t_total_start,
-                            whizzler_secs=wz_secs,
-                            artifacts_scanned=artifacts_scanned,
-                            undef_llvm_symbols=unique_syms,
-                            stray_veto_markers=veto_count,
-                            log_tail="\n".join(detail_lines),
-                        ),
-                        True,
+                    preview = ", ".join(unique_syms[:5]) + (f", ... (+{len(unique_syms) - 5} more)" if len(unique_syms) > 5 else "")
+                    return make_result(
+                        "fail", f"undefined llvm.* symbols ({len(unique_syms)}): {preview}"[:200], True,
+                        whizzler_secs=wz_secs, artifacts_scanned=artifacts_scanned,
+                        undef_llvm_symbols=unique_syms, stray_veto_markers=veto_count,
+                        log_tail="\n".join(detail_lines),
                     )
 
-            cargo_secs: float | None = None
-            speedup: float | None = None
-            delta_secs: float | None = None
+            cargo_secs = speedup = delta_secs = None
             if compare_cargo:
                 stock_rc, stock_dt, _ = run_stock()
                 if stock_rc == 0 and stock_dt is not None and wz_secs is not None and wz_secs > 0:
-                    cargo_secs = stock_dt
-                    speedup = cargo_secs / wz_secs
-                    delta_secs = wz_secs - cargo_secs
+                    cargo_secs, speedup, delta_secs = stock_dt, stock_dt / wz_secs, wz_secs - stock_dt
 
-            return (
-                CrateResult(
-                    spec=spec,
-                    profile=profile,
-                    status="pass",
-                    reason="ok",
-                    elapsed=time.monotonic() - t_total_start,
-                    whizzler_secs=wz_secs,
-                    cargo_secs=cargo_secs,
-                    speedup=speedup,
-                    delta_secs=delta_secs,
-                    artifacts_scanned=artifacts_scanned,
-                    stray_veto_markers=veto_count,
-                ),
-                False,
+            return make_result(
+                "pass", "ok", False,
+                whizzler_secs=wz_secs, cargo_secs=cargo_secs, speedup=speedup, delta_secs=delta_secs,
+                artifacts_scanned=artifacts_scanned, stray_veto_markers=veto_count,
             )
 
-        # Whizzler failed without triggering a fallback marker.
-        # Verify against stock Cargo on the exact same crate to distinguish
-        # genuinely host-incompatible crates from Whizzler bugs.
+        # Whizzler failed without fallback: verify against stock Cargo to separate host-incompatible crates.
         stock_rc, stock_dt, stock_out = run_stock()
         if stock_rc is None:
-            return (
-                CrateResult(
-                    spec=spec,
-                    profile=profile,
-                    status="fail",
-                    reason=f"whizzler failed (exit {wz_proc.returncode}); stock cargo timed out",
-                    elapsed=time.monotonic() - t_total_start,
-                    whizzler_secs=wz_secs,
-                    stray_veto_markers=veto_count,
-                    log_tail=tail_lines(wz_out),
-                ),
-                True,
+            return make_result(
+                "fail", f"whizzler failed (exit {wz_proc.returncode}); stock cargo timed out", True,
+                whizzler_secs=wz_secs, stray_veto_markers=veto_count, log_tail=tail_lines(wz_out),
             )
-
         if stock_rc != 0:
-            skip_reason = classify_skip_reason(spec.name, stock_out, host_os)
-            return (
-                CrateResult(
-                    spec=spec,
-                    profile=profile,
-                    status="skip",
-                    reason=skip_reason,
-                    elapsed=time.monotonic() - t_total_start,
-                    whizzler_secs=wz_secs,
-                    cargo_secs=stock_dt,
-                    stray_veto_markers=veto_count,
-                ),
-                False,
+            return make_result(
+                "skip", classify_skip_reason(spec.name, stock_out, host_os), False,
+                whizzler_secs=wz_secs, cargo_secs=stock_dt, stray_veto_markers=veto_count,
             )
-
-        # Stock cargo succeeded, but Whizzler failed -> genuine Whizzler failure!
-        first_err = ""
-        for line in wz_out.splitlines():
-            if line.lstrip().startswith("error"):
-                first_err = line.strip()
-                break
-        return (
-            CrateResult(
-                spec=spec,
-                profile=profile,
-                status="fail",
-                reason=first_err[:200] if first_err else f"whizzler exited {wz_proc.returncode} (stock cargo passed)",
-                elapsed=time.monotonic() - t_total_start,
-                whizzler_secs=wz_secs,
-                cargo_secs=stock_dt,
-                stray_veto_markers=veto_count,
-                log_tail=tail_lines(wz_out),
-            ),
-            True,
+        first_err = next((ln.strip() for ln in wz_out.splitlines() if ln.lstrip().startswith("error")), "")
+        return make_result(
+            "fail", first_err[:200] if first_err else f"whizzler exited {wz_proc.returncode} (stock cargo passed)", True,
+            whizzler_secs=wz_secs, cargo_secs=stock_dt, stray_veto_markers=veto_count, log_tail=tail_lines(wz_out),
         )
     finally:
-        if isolated_home and use_pool and not pool_shut_down:
-            shutdown_pool(whizzler_bin, whizzler_home, os.environ)
+        if per_profile_home and not pool_shut_down:
+            if use_pool:
+                shutdown_pool(whizzler_bin, whizzler_home, os.environ, target_dir=wz_target_dir, profile=profile)
+            else:
+                drain_detached_helpers(whizzler_home, target_dir=wz_target_dir, profile=profile, cancel_pending=True)
 
 
 def build_one_crate(
@@ -1015,6 +1127,7 @@ def build_one_crate(
     profiles: list[str],
     workdir: Path,
     shared_whizzler_home: Path | None,
+    warm_cache_template: Path | None,
     whizzler_bin: Path,
     plugin_path: Path,
     whizzlerd_path: Path | None,
@@ -1026,12 +1139,14 @@ def build_one_crate(
     keep_workdir: bool,
     host_os: str,
     use_pool: bool,
+    pool_cold: bool,
+    no_lazy_libs: bool,
     compare_cargo: bool,
     link_check: bool,
 ) -> list[CrateResult]:
     crate_dir = workdir / "crates" / f"{spec.rank:03d}_{sanitize_dir_name(spec.name)}"
     if crate_dir.exists():
-        shutil.rmtree(crate_dir, ignore_errors=True)
+        safe_rmtree(crate_dir)
     (crate_dir / "src").mkdir(parents=True, exist_ok=True)
 
     cargo_toml = (
@@ -1070,6 +1185,7 @@ def build_one_crate(
             crate_dir,
             offline_ready=offline_ready,
             shared_whizzler_home=shared_whizzler_home,
+            warm_cache_template=warm_cache_template,
             whizzler_bin=whizzler_bin,
             plugin_path=plugin_path,
             whizzlerd_path=whizzlerd_path,
@@ -1080,6 +1196,8 @@ def build_one_crate(
             timeout_secs=timeout_secs,
             host_os=host_os,
             use_pool=use_pool,
+            pool_cold=pool_cold,
+            no_lazy_libs=no_lazy_libs,
             compare_cargo=compare_cargo,
             link_check=link_check,
         )
@@ -1087,7 +1205,7 @@ def build_one_crate(
         keep_on_err = keep_on_err or err_keep
 
     if not keep_workdir and not keep_on_err:
-        shutil.rmtree(crate_dir, ignore_errors=True)
+        safe_rmtree(crate_dir)
     return results
 
 
@@ -1159,6 +1277,8 @@ def build_json_report(
     toolchain: str,
     codegen: str,
     use_pool: bool,
+    pool_cold: bool,
+    no_lazy_libs: bool,
     compare_cargo: bool,
     depot_mode: str,
     link_check: bool,
@@ -1178,6 +1298,8 @@ def build_json_report(
         "codegen": codegen,
         "profiles": profiles,
         "pool_enabled": use_pool,
+        "pool_cold": pool_cold,
+        "lazy_libs_disabled": no_lazy_libs,
         "compare_cargo": compare_cargo,
         "depot_mode": depot_mode,
         "link_check": link_check,
@@ -1199,6 +1321,8 @@ def format_summary_md(
     host_arch: str,
     toolchain: str,
     use_pool: bool,
+    pool_cold: bool,
+    no_lazy_libs: bool,
     compare_cargo: bool,
     depot_mode: str,
     link_check: bool,
@@ -1211,6 +1335,8 @@ def format_summary_md(
     skip_breakdown = (
         ", ".join(f"{k}: {v}" for k, v in overall["skip_breakdown"].items()) or "none"
     )
+    pool_desc = "forced-cold" if (use_pool and pool_cold) else ("enabled" if use_pool else "disabled")
+    lazy_desc = "disabled (WHIZZLER_LAZY_LIBS=0)" if no_lazy_libs else "default"
 
     lines = [
         "# Whizzler Top-500 Crates Verification & Speed Parity Summary",
@@ -1218,7 +1344,7 @@ def format_summary_md(
         f"- **Host**: `{host_os}` / `{host_arch}`",
         f"- **Toolchain**: `{toolchain}`",
         f"- **Profiles**: `{', '.join(profiles)}`",
-        f"- **Pool**: `{'enabled' if use_pool else 'disabled'}` | **Depot mode**: `{depot_mode}` | **Link + `nm -u` audit**: `{'enabled' if link_check else 'disabled'}`",
+        f"- **Pool**: `{pool_desc}` | **Lazy libs**: `{lazy_desc}` | **Depot mode**: `{depot_mode}` | **Link + `nm -u` audit**: `{'enabled' if link_check else 'disabled'}`",
         f"- **Wall time**: `{wall_secs:.1f}s`",
         "",
         "## Per-Profile Summary",
@@ -1335,126 +1461,38 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build top-500 crates (+ graphics/SIMD extras) with Whizzler in zero-fallback link & speed parity mode."
     )
+    parser.add_argument("--limit", "--top-n", dest="limit", type=int, default=0, help="Max crates to build after --offset (default: 0 = all)")
+    parser.add_argument("--offset", type=int, default=0, help="0-based start offset into the manifest for chunked runs (default: 0)")
+    parser.add_argument("--filter", type=str, default="", help="Comma-separated crate names (exact match when present, else substring)")
+    parser.add_argument("--no-extras", action="store_true", help="Exclude graphics/SIMD extras (tiny-skia, wide, fearless_simd)")
+    parser.add_argument("--profiles", type=str, default=",".join(DEFAULT_PROFILES), help="Comma-separated build profiles (debug,release; default: debug,release)")
+    parser.add_argument("--jobs", type=int, default=None, help="Concurrent crate builds (default: 1 with --compare-cargo, else min(4, cpu_count/2))")
+    parser.add_argument("--per-crate-jobs", type=int, default=0, help="Cargo -j parallelism per crate (default: 0 = auto cpu_count / jobs)")
+    parser.add_argument("--pool", action=argparse.BooleanOptionalAction, default=True, help="Enable Whizzler compile daemon pool using default heuristic (--no-pool sets WHIZZLER_POOL_OFF=1)")
+    parser.add_argument("--pool-cold", action="store_true", default=False, help="Opt-in: force cold builds through the pool (WHIZZLER_POOL_COLD=1; default: off)")
+    parser.add_argument("--no-lazy-libs", action="store_true", default=False, help="Opt-in: force WHIZZLER_LAZY_LIBS=0 (default: off, uses Whizzler default)")
+    parser.add_argument("--compare-cargo", action=argparse.BooleanOptionalAction, default=True, help="Time paired stock Cargo builds alongside Whizzler (default: enabled)")
     parser.add_argument(
-        "--limit",
-        type=int,
-        default=0,
-        help="Max crates to build (default: 0 = all manifest + extras)",
+        "--depot-mode", choices=("isolated", "warm-cache", "shared"), default=None,
+        help="Depot mode: warm-cache (pre-warmed cache/ + empty depot/; default with --compare-cargo), isolated (empty WHIZZLER_HOME), or shared (default with --no-compare-cargo)",
     )
-    parser.add_argument(
-        "--filter",
-        type=str,
-        default="",
-        help="Comma-separated crate names (exact match when present, else substring), e.g. ring,tiny-skia,wide,fearless_simd",
-    )
-    parser.add_argument(
-        "--no-extras",
-        action="store_true",
-        help="Run strictly the manifest without graphics/SIMD extras (tiny-skia, wide, fearless_simd)",
-    )
-    parser.add_argument(
-        "--profiles",
-        type=str,
-        default=",".join(DEFAULT_PROFILES),
-        help="Comma-separated build profiles to verify (debug,release; default: debug,release)",
-    )
-    parser.add_argument(
-        "--jobs",
-        type=int,
-        default=None,
-        help="Concurrent crate builds (default: 1 with --compare-cargo for noise-free timing, else min(4, cpu_count/2))",
-    )
-    parser.add_argument(
-        "--per-crate-jobs",
-        type=int,
-        default=0,
-        help="Cargo -j parallelism per crate (default: 0 = auto cpu_count / jobs)",
-    )
-    parser.add_argument(
-        "--pool",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable Whizzler warm compile daemon pool (default: enabled; --no-pool sets WHIZZLER_POOL_OFF=1)",
-    )
-    parser.add_argument(
-        "--compare-cargo",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Time paired stock Cargo builds alongside Whizzler (default: enabled)",
-    )
-    parser.add_argument(
-        "--shared-depot",
-        action="store_true",
-        dest="shared_depot",
-        default=None,
-        help="Share one WHIZZLER_HOME depot across crates (warm-depot ecosystem throughput mode)",
-    )
-    parser.add_argument(
-        "--isolated-depot",
-        action="store_false",
-        dest="shared_depot",
-        help="Give each (crate, profile) an empty isolated WHIZZLER_HOME (default when --compare-cargo is enabled)",
-    )
-    parser.add_argument(
-        "--link-check",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Build linked src/main.rs binary and run nm -u unresolved llvm.* symbol audit (default: enabled)",
-    )
+    parser.add_argument("--warm-cache", action="store_const", const="warm-cache", dest="depot_mode", help="Alias for --depot-mode warm-cache")
+    parser.add_argument("--shared-depot", action="store_const", const="shared", dest="depot_mode", help="Alias for --depot-mode shared")
+    parser.add_argument("--isolated-depot", action="store_const", const="isolated", dest="depot_mode", help="Alias for --depot-mode isolated")
+    parser.add_argument("--max-depot-gb", type=float, default=0.0, help="Optional max depot size in GiB for shared mode; trims when exceeded (default: 0 = unlimited)")
+    parser.add_argument("--link-check", action=argparse.BooleanOptionalAction, default=True, help="Build linked src/main.rs binary and run nm -u unresolved llvm.* audit (default: enabled)")
     parser.add_argument("--workdir", type=Path, default=None, help="Working directory (default: temp dir)")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep workdir after exit")
     parser.add_argument("--json", type=Path, default=None, help="Write detailed JSON report")
     parser.add_argument("--summary-md", type=Path, default=None, help="Write Markdown summary report")
-    parser.add_argument(
-        "--manifest",
-        type=Path,
-        default=script_dir / "top500_crates.json",
-        help="Path to top-500 crates JSON manifest (default: tests/top500_crates.json)",
-    )
-    parser.add_argument(
-        "--whizzler",
-        type=Path,
-        default=repo_root / "target" / "release" / f"whizzler{exe_suffix}",
-        help="Path to whizzler CLI binary",
-    )
-    parser.add_argument(
-        "--plugin",
-        type=Path,
-        default=repo_root / "v2" / "crates" / "wz-mir" / "target" / "release" / default_plugin,
-        help="Path to rustc_codegen_whizzler_v2 shared library (.dylib, .so, or .dll)",
-    )
-    parser.add_argument(
-        "--whizzlerd",
-        type=Path,
-        default=None,
-        help="Path to whizzlerd-v2 daemon binary (auto-discovered beside --plugin, --whizzler, or ~/.whizzler/bin)",
-    )
-    parser.add_argument(
-        "--codegen",
-        type=str,
-        choices=["whizzler", "whizzler-v2"],
-        default="",
-        help="Codegen backend selector passed to whizzler (auto-detected from --plugin name if omitted)",
-    )
-    parser.add_argument(
-        "--toolchain",
-        type=str,
-        default=DEFAULT_TOOLCHAIN,
-        help=f"Rustup toolchain (default: {DEFAULT_TOOLCHAIN})",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_TIMEOUT_SECS,
-        help=f"Per-crate build timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})",
-    )
-    parser.add_argument(
-        "--refresh-list",
-        "--refresh",
-        dest="refresh_list",
-        action="store_true",
-        help="Re-fetch top-500 crates manifest from crates.io",
-    )
+    parser.add_argument("--manifest", type=Path, default=script_dir / "top500_crates.json", help="Path to crates JSON manifest (default: tests/top500_crates.json)")
+    parser.add_argument("--whizzler", type=Path, default=repo_root / "target" / "release" / f"whizzler{exe_suffix}", help="Path to whizzler CLI binary")
+    parser.add_argument("--plugin", type=Path, default=repo_root / "v2" / "crates" / "wz-mir" / "target" / "release" / default_plugin, help="Path to rustc_codegen_whizzler_v2 library")
+    parser.add_argument("--whizzlerd", type=Path, default=None, help="Path to whizzlerd-v2 daemon binary (auto-discovered if omitted)")
+    parser.add_argument("--codegen", type=str, choices=["whizzler", "whizzler-v2"], default="", help="Codegen backend selector (auto-detected from --plugin if omitted)")
+    parser.add_argument("--toolchain", type=str, default=DEFAULT_TOOLCHAIN, help=f"Rustup toolchain (default: {DEFAULT_TOOLCHAIN})")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECS, help=f"Per-crate build timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})")
+    parser.add_argument("--refresh-list", "--refresh", dest="refresh_list", action="store_true", help="Re-fetch top-500 crates manifest from crates.io")
     args = parser.parse_args()
 
     try:
@@ -1487,6 +1525,8 @@ def main() -> int:
     crates = load_manifest(args.manifest, refresh=args.refresh_list, include_extras=include_extras)
     if args.filter:
         crates = filter_crates(crates, args.filter)
+    if args.offset > 0:
+        crates = crates[args.offset :]
     if args.limit > 0:
         crates = crates[: args.limit]
 
@@ -1494,8 +1534,10 @@ def main() -> int:
         print("error: no crates matched selection", file=sys.stderr)
         return 1
 
-    shared_depot = (not args.compare_cargo) if args.shared_depot is None else bool(args.shared_depot)
-    depot_mode = "shared" if shared_depot else "isolated"
+    if args.depot_mode is not None:
+        depot_mode = args.depot_mode
+    else:
+        depot_mode = "warm-cache" if args.compare_cargo else "shared"
 
     cpu_count = os.cpu_count() or 4
     if args.jobs is None:
@@ -1512,7 +1554,8 @@ def main() -> int:
         workdir = Path(tempfile.mkdtemp(prefix="whizzler-top500-"))
 
     shared_whizzler_home: Path | None = None
-    if shared_depot:
+    warm_cache_template: Path | None = None
+    if depot_mode == "shared":
         shared_whizzler_home = workdir / "whizzler_home"
         shared_whizzler_home.mkdir(parents=True, exist_ok=True)
 
@@ -1527,17 +1570,43 @@ def main() -> int:
     print(f"  whizzler:      {whizzler_bin}", flush=True)
     print(f"  plugin:        {plugin_path}", flush=True)
     print(f"  whizzlerd:     {whizzlerd_path or '(auto/none)'}", flush=True)
+    pool_label = "forced-cold" if (args.pool and args.pool_cold) else ("on" if args.pool else "off")
+    lazy_label = "off (WHIZZLER_LAZY_LIBS=0)" if args.no_lazy_libs else "default"
     print(
-        f"  options:       pool={'on' if args.pool else 'off'}, "
+        f"  options:       pool={pool_label}, lazy_libs={lazy_label}, "
         f"compare_cargo={'on' if args.compare_cargo else 'off'}, "
         f"depot={depot_mode}, link_check={'on' if args.link_check else 'off'}, "
         f"extras={'on' if include_extras else 'off'}",
         flush=True,
     )
-    if shared_whizzler_home is not None:
-        print(f"  WHIZZLER_HOME: {shared_whizzler_home} (shared)", flush=True)
+    if depot_mode == "shared":
+        budget_note = f", max_depot={args.max_depot_gb:g} GiB" if args.max_depot_gb > 0 else ""
+        print(f"  WHIZZLER_HOME: {shared_whizzler_home} (shared{budget_note})", flush=True)
+    elif depot_mode == "warm-cache":
+        print(f"  WHIZZLER_HOME: per-(crate,profile) warm-cache/ + empty depot/ under {workdir / 'crates'}", flush=True)
     else:
         print(f"  WHIZZLER_HOME: per-(crate,profile) isolated under {workdir / 'crates'}", flush=True)
+
+    if depot_mode == "warm-cache":
+        try:
+            warm_cache_template = prepare_warm_cache_template(
+                workdir,
+                whizzler_bin=whizzler_bin,
+                plugin_path=plugin_path,
+                whizzlerd_path=whizzlerd_path,
+                codegen=codegen,
+                toolchain=args.toolchain,
+                toolchain_bin_dir=toolchain_bin_dir,
+                per_crate_jobs=per_crate_jobs,
+                timeout_secs=args.timeout,
+                host_os=host_os,
+                no_lazy_libs=args.no_lazy_libs,
+            )
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            if created_temp and not args.keep_workdir:
+                safe_rmtree(workdir)
+            return 1
 
     t_start = time.monotonic()
     results: list[CrateResult] = []
@@ -1555,6 +1624,7 @@ def main() -> int:
                     profiles=profiles,
                     workdir=workdir,
                     shared_whizzler_home=shared_whizzler_home,
+                    warm_cache_template=warm_cache_template,
                     whizzler_bin=whizzler_bin,
                     plugin_path=plugin_path,
                     whizzlerd_path=whizzlerd_path,
@@ -1566,6 +1636,8 @@ def main() -> int:
                     keep_workdir=args.keep_workdir,
                     host_os=host_os,
                     use_pool=args.pool,
+                    pool_cold=args.pool_cold,
+                    no_lazy_libs=args.no_lazy_libs,
                     compare_cargo=args.compare_cargo,
                     link_check=args.link_check,
                 )
@@ -1602,13 +1674,25 @@ def main() -> int:
                             for ln in res.log_tail.splitlines()[-10:]:
                                 print(f"    {ln}", flush=True)
                             print("    ----------------", flush=True)
+                    if shared_whizzler_home is not None and args.max_depot_gb > 0:
+                        enforce_depot_budget(
+                            whizzler_bin,
+                            shared_whizzler_home,
+                            args.max_depot_gb,
+                            os.environ,
+                            jobs=jobs,
+                        )
     finally:
         if shared_whizzler_home is not None:
             if args.pool:
                 shutdown_pool(whizzler_bin, shared_whizzler_home, os.environ)
+            else:
+                drain_detached_helpers(shared_whizzler_home, cancel_pending=True)
             shared_veto_markers = count_stray_veto_markers(shared_whizzler_home)
+        if warm_cache_template is not None and not args.keep_workdir:
+            safe_rmtree(warm_cache_template)
         if created_temp and not args.keep_workdir:
-            shutil.rmtree(workdir, ignore_errors=True)
+            safe_rmtree(workdir)
 
     wall = time.monotonic() - t_start
     total_stray_vetos = shared_veto_markers + sum(r.stray_veto_markers for r in results)
@@ -1667,6 +1751,8 @@ def main() -> int:
             toolchain=args.toolchain,
             codegen=codegen,
             use_pool=args.pool,
+            pool_cold=args.pool_cold,
+            no_lazy_libs=args.no_lazy_libs,
             compare_cargo=args.compare_cargo,
             depot_mode=depot_mode,
             link_check=args.link_check,
@@ -1686,6 +1772,8 @@ def main() -> int:
             host_arch=host_arch,
             toolchain=args.toolchain,
             use_pool=args.pool,
+            pool_cold=args.pool_cold,
+            no_lazy_libs=args.no_lazy_libs,
             compare_cargo=args.compare_cargo,
             depot_mode=depot_mode,
             link_check=args.link_check,

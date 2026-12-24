@@ -54,18 +54,33 @@ impl FunctionPass for LoopRotatePass {
         if !has_jump {
             return Ok(PreservedAnalyses::ALL);
         }
+        if !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func)) {
+            return Ok(PreservedAnalyses::ALL);
+        }
 
         let mut any_changed = false;
         // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
         for _ in 0..8 {
-            if analyses.loop_forest(func).loops.is_empty() {
+            // Check cheap structural rotation eligibility on borrowed analyses BEFORE
+            // computing PostDomTree/ColdTierMap or cloning CfgInfo/DomTree/LoopForest.
+            let has_candidate = {
+                let (cfg_ref, _dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
+                !loops_ref.loops.is_empty()
+                    && loops_ref.loops.iter().any(|lp| {
+                        !func.blocks[lp.header.index()].cold
+                            && loop_has_rotatable_shape(func, cfg_ref, &lp.blocks, lp.header)
+                    })
+            };
+            if !has_candidate {
                 break;
             }
             let (cfg, dom, loops, cold_tiers) = if cfg_opt.cold_tier_enabled {
                 let (cfg_ref, dom_ref, loops_ref, cold_ref) =
                     analyses.cfg_dom_loops_cold_tiers(func, module);
                 let has_non_cold_loop = loops_ref.loops.iter().any(|lp| {
-                    !func.blocks[lp.header.index()].cold && cold_ref.tier(lp.header) != Tier::Cold
+                    !func.blocks[lp.header.index()].cold
+                        && cold_ref.tier(lp.header) != Tier::Cold
+                        && loop_has_rotatable_shape(func, cfg_ref, &lp.blocks, lp.header)
                 });
                 if !has_non_cold_loop {
                     break;
@@ -78,13 +93,6 @@ impl FunctionPass for LoopRotatePass {
                 )
             } else {
                 let (cfg_ref, dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
-                let has_non_cold_loop = loops_ref
-                    .loops
-                    .iter()
-                    .any(|lp| !func.blocks[lp.header.index()].cold);
-                if !has_non_cold_loop {
-                    break;
-                }
                 (cfg_ref.clone(), dom_ref.clone(), loops_ref.clone(), None)
             };
 
@@ -116,6 +124,74 @@ impl FunctionPass for LoopRotatePass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+/// Cheap zero-allocation pre-check mirroring steps 1–4 of [`try_rotate_loop`].
+fn loop_has_rotatable_shape(
+    func: &Function,
+    cfg: &CfgInfo,
+    loop_blocks: &[BlockId],
+    header: BlockId,
+) -> bool {
+    if header.index() == 0 {
+        return false;
+    }
+    let preds = cfg.preds(header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let (preheader, latch) = match (
+        loop_blocks.contains(&preds[0]),
+        loop_blocks.contains(&preds[1]),
+    ) {
+        (false, true) => (preds[0], preds[1]),
+        (true, false) => (preds[1], preds[0]),
+        _ => return false,
+    };
+    if latch == header || preheader == header {
+        return false;
+    }
+    let pre_last = func.blocks[preheader.index()].last_inst;
+    let latch_last = func.blocks[latch.index()].last_inst;
+    let hdr_last = func.blocks[header.index()].last_inst;
+    if pre_last.is_invalid() || latch_last.is_invalid() || hdr_last.is_invalid() {
+        return false;
+    }
+    let latch_term = func.insts[latch_last.index()];
+    if latch_term.op != Opcode::Jump || BlockId::new(func.inst_raw_operands(&latch_term)[0]) != header
+    {
+        return false;
+    }
+    let pre_term = func.insts[pre_last.index()];
+    if !matches!(pre_term.op, Opcode::Jump | Opcode::Branch) {
+        return false;
+    }
+    let hdr_term = func.insts[hdr_last.index()];
+    if hdr_term.op != Opcode::Branch {
+        return false;
+    }
+    let hdr_ops = func.inst_raw_operands(&hdr_term);
+    if hdr_ops.len() < 3 {
+        return false;
+    }
+    let then_bb = BlockId::new(hdr_ops[1]);
+    let else_bb = BlockId::new(hdr_ops[2]);
+    if then_bb == else_bb {
+        return false;
+    }
+    let (body_bb, exit_bb) = match (
+        loop_blocks.contains(&then_bb),
+        loop_blocks.contains(&else_bb),
+    ) {
+        (true, false) => (then_bb, else_bb),
+        (false, true) => (else_bb, then_bb),
+        _ => return false,
+    };
+    body_bb != header
+        && exit_bb != header
+        && exit_bb != preheader
+        && exit_bb != latch
+        && cfg.preds(body_bb) == [header]
 }
 
 fn is_duplicable_header_op(op: Opcode) -> bool {

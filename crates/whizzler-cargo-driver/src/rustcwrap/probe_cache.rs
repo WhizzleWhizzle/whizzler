@@ -3,7 +3,7 @@
 //! every program involved (path and stat), the arguments, stdin, cwd and the variables a
 //! probe answer depends on. Only real toolchain binaries that have settled are cached.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -38,12 +38,25 @@ fn toolchain_binary(program: &Path, now: SystemTime) -> Option<FileStamp> {
     whizzler_depot::has_quiesced(&meta, now).then(|| FileStamp::of(&meta))
 }
 
+/// True for pure `rustc -vV` / `rustc -v -V` version queries whose output depends only
+/// on the real toolchain binary and environment, never on `cwd`.
+fn is_version_probe(args: &[OsString], stdin: &[u8]) -> bool {
+    stdin.is_empty() && (args == [OsStr::new("-vV")] || args == [OsStr::new("-v"), OsStr::new("-V")])
+}
+
 /// The cache key of a probe; `None` when it must run fresh.
 pub fn probe_memo_key(programs: &[PathBuf], args: &[OsString], stdin: &[u8], cwd: &Path, env: &ConductorEnv) -> Option<String> {
     probe_key_at(programs, args, stdin, cwd, env, SystemTime::now())
 }
 
-fn probe_key_at(programs: &[PathBuf], args: &[OsString], stdin: &[u8], cwd: &Path, env: &ConductorEnv, now: SystemTime) -> Option<String> {
+pub(crate) fn probe_key_at(
+    programs: &[PathBuf],
+    args: &[OsString],
+    stdin: &[u8],
+    cwd: &Path,
+    env: &ConductorEnv,
+    now: SystemTime,
+) -> Option<String> {
     let mut keyer = Keyer::new(PROBE_MEMO_TAG, false);
     for program in programs {
         let stamp = toolchain_binary(program, now)?;
@@ -54,7 +67,8 @@ fn probe_key_at(programs: &[PathBuf], args: &[OsString], stdin: &[u8], cwd: &Pat
         keyer.field("arg", arg.as_encoded_bytes());
     }
     keyer.field("stdin", stdin);
-    keyer.field("cwd", cwd.as_os_str().as_encoded_bytes());
+    let effective_cwd = if is_version_probe(args, stdin) { b"" } else { cwd.as_os_str().as_encoded_bytes() };
+    keyer.field("cwd", effective_cwd);
     for name in PROBE_ENV {
         match env.get(name) {
             Some(v) => keyer.field(name, v.as_encoded_bytes()),
@@ -62,8 +76,8 @@ fn probe_key_at(programs: &[PathBuf], args: &[OsString], stdin: &[u8], cwd: &Pat
         }
     }
     let mut deployment: Vec<_> = env
-        .pairs()
-        .into_iter()
+        .as_pairs()
+        .iter()
         .filter(|(k, _)| k.to_str().is_some_and(|k| k.ends_with(names::DEPLOYMENT_TARGET_SUFFIX)))
         .collect();
     deployment.sort();
@@ -138,6 +152,31 @@ mod tests {
         keep_probe(&home, &key, &answer);
         assert_eq!(recall_probe(&home, &key), Some(answer));
         assert_eq!(recall_probe(&home, "missing"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn version_probe_is_cwd_independent_while_other_probes_keep_cwd() {
+        let base = std::env::temp_dir().join(format!("wz-probe-cwd-{}", std::process::id()));
+        let rustc = mock_rust_kit(&base.join("tc"));
+        let env = ConductorEnv::seeded_with(Vec::new());
+        let dir_a = base.join("repo-a");
+        let dir_b = base.join("repo-b");
+
+        let vv_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-vV")], b"", &dir_a, &env).unwrap();
+        let vv_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-vV")], b"", &dir_b, &env).unwrap();
+        let vv_empty = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-vV")], b"", Path::new(""), &env).unwrap();
+        assert_eq!(vv_a, vv_b);
+        assert_eq!(vv_a, vv_empty);
+
+        let split_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-v"), OsString::from("-V")], b"", &dir_a, &env).unwrap();
+        let split_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-v"), OsString::from("-V")], b"", &dir_b, &env).unwrap();
+        assert_eq!(split_a, split_b);
+        assert_ne!(vv_a, split_a);
+
+        let cfg_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--print=cfg")], b"", &dir_a, &env).unwrap();
+        let cfg_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--print=cfg")], b"", &dir_b, &env).unwrap();
+        assert_ne!(cfg_a, cfg_b, "non-version probes must stay keyed by cwd");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
