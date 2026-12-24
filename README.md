@@ -18,6 +18,7 @@
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
   &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4">Downloads (v1.0.4)</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
+  &nbsp;·&nbsp; <a href="docs/benchmarks-top1000-cold-debug.md">Top 1,000 Crates</a>
   &nbsp;·&nbsp; <a href="#dont-trust-our-benchmarks-run-them-yourself">Run Them Yourself</a>
   &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
   &nbsp;·&nbsp; <a href="docs/compiler-internals.md">Internals</a>
@@ -122,7 +123,7 @@ Whizzler takes the cheapest exact path on every build:
 - **Faster cold debug with lower CPU & disk:** Beats/matches Cargo across all 4 cold-debug tiers (`helix` **18.61 s** vs 21.84 s with **-35% peak RAM** / **-41% CPU** / **-30% APFS disk**, `just` **6.47 s** vs 7.38 s, `omp-diff` **1.33 s** vs 1.50 s, `ripgrep` **3.70 s** with **-39% CPU**).
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
-Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md)
+Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md) · [Top 1,000 Crates Cold Debug](docs/benchmarks-top1000-cold-debug.md)
 
 ---
 
@@ -207,7 +208,7 @@ Already installed Whizzler via Quick Start and want to run the SIMD assembly sui
 python3 bench/assembly --backend "$HOME/.whizzler/backend/librustc_codegen_whizzler_v2.dylib"
 ```
 
-Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`runtime_summary.tsv`](bench/out/multi_tool/runtime_summary.tsv) · [Interactive report](bench/report/index.html) · [Full methodology & Windows commands](docs/benchmarks.md#reproduce).
+Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`runtime_summary.tsv`](bench/out/multi_tool/runtime_summary.tsv) · [Interactive report](bench/report/index.html) · [Top 1,000 Crates Cold Debug](docs/benchmarks-top1000-cold-debug.md) · [Full methodology & Windows commands](docs/benchmarks.md#reproduce).
 
 ---
 
