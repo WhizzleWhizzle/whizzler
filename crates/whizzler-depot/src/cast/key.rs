@@ -273,15 +273,31 @@ pub(crate) fn cargo_config_files_from(paths: &[PathBuf], checkout_top: &Path) ->
         if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
             continue;
         }
-        let shown = match path.strip_prefix(checkout_top) {
-            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-            Err(_) => path.to_string_lossy().into_owned(),
-        };
+        let shown = format_cargo_config_path(path, checkout_top);
         // An unreadable config still changes the key (by its path), never silently.
         let contents = std::fs::read(path).unwrap_or_else(|_| b"\0unreadable".to_vec());
         out.push((shown, contents));
     }
     out
+}
+
+/// Formats pre-read Cargo config `(path, raw_bytes)` pairs in order for field 10
+/// without touching the filesystem.
+pub(crate) fn cargo_config_files_from_contents(
+    entries: &[(PathBuf, Vec<u8>)],
+    checkout_top: &Path,
+) -> Vec<(String, Vec<u8>)> {
+    entries
+        .iter()
+        .map(|(path, contents)| (format_cargo_config_path(path, checkout_top), contents.clone()))
+        .collect()
+}
+
+fn format_cargo_config_path(path: &Path, checkout_top: &Path) -> String {
+    match path.strip_prefix(checkout_top) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +419,43 @@ mod tests {
             .map(OsString::from)
             .collect();
         assert_eq!(config_arg_contents(&words, &work).len(), 2);
+    }
+
+    #[test]
+    fn cargo_config_files_from_contents_matches_disk_read_and_key() {
+        let dir = crate::testkit::scratch_dir("castkey-preread");
+        let top = dir.join("work");
+        let home = dir.join("cargo-home");
+        crate::testkit::sow_files(
+            &dir,
+            &[
+                ("work/.cargo/config.toml", b"[build]\njobs = 4\r\n"),
+                ("cargo-home/config.toml", b"[term]\ncolor = \"always\"\n"),
+            ],
+        );
+        let inside = top.join(".cargo/config.toml");
+        let outside = home.join("config.toml");
+        let paths = vec![inside.clone(), top.join(".cargo/config"), outside.clone()];
+        let contents = vec![
+            (inside.clone(), std::fs::read(&inside).unwrap()),
+            (outside.clone(), std::fs::read(&outside).unwrap()),
+        ];
+
+        let from_disk = cargo_config_files_from(&paths, &top);
+        let from_mem = cargo_config_files_from_contents(&contents, &top);
+        assert_eq!(from_mem, from_disk);
+
+        let words = vec![OsString::from("build")];
+        let mut f_disk = facts(&words, Vec::new());
+        f_disk.cargo_configs = from_disk;
+        let mut f_mem = facts(&words, Vec::new());
+        f_mem.cargo_configs = from_mem;
+        assert_eq!(portable_key(&f_mem), portable_key(&f_disk));
+
+        // Removing the files proves `cargo_config_files_from_contents` never reads disk.
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::remove_file(&outside).unwrap();
+        assert_eq!(cargo_config_files_from_contents(&contents, &top), f_disk.cargo_configs);
     }
 
     #[test]

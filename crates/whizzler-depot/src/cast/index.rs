@@ -30,6 +30,9 @@ const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
 const EXT_INTENT_TO_ADD: u16 = 1 << 13;
 const PARALLEL_FROM_COUNT: usize = 1024;
+const OVERLAP_WALK_FROM_COUNT: usize = 200;
+const SYMLINK_DIR_MAX_ENTRIES: usize = 64;
+const SYMLINK_DIR_MAX_DEPTH: usize = 8;
 const SMALL_PARALLEL_UNTIL_COUNT: usize = 4096;
 const SMALL_HASH_THREADS_COUNT: usize = 4;
 const HASH_THREADS_COUNT: usize = 16;
@@ -778,7 +781,7 @@ fn check_index_inner(
         prev_blobs: OnceLock::new(),
         failed: AtomicBool::new(false),
     };
-    let (walk_ok, check_res) = if entries.len() < PARALLEL_FROM_COUNT {
+    let (walk_ok, check_res) = if entries.len() < OVERLAP_WALK_FROM_COUNT {
         let (tracked, gitlinks) = build_tracked_sets(&entries);
         if !walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed) {
             return unknown(cache_hit, 0);
@@ -1095,12 +1098,55 @@ fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<En
     Some(merged)
 }
 
-fn symlink_mtime_ns(path: &Path, lstat_meta: &std::fs::Metadata) -> Option<i128> {
+fn symlink_mtime_ns(top: &Path, path: &Path, lstat_meta: &std::fs::Metadata) -> Option<i128> {
     let target_meta = std::fs::metadata(path).ok()?;
-    if !target_meta.is_file() {
+    let mut max_ns = meta_mtime_ns(lstat_meta).max(meta_mtime_ns(&target_meta));
+    if target_meta.is_file() {
+        return Some(max_ns);
+    }
+    if !target_meta.is_dir() {
         return None;
     }
-    Some(meta_mtime_ns(lstat_meta).max(meta_mtime_ns(&target_meta)))
+    let target_canon = std::fs::canonicalize(path).ok()?;
+    if !target_canon.starts_with(top) {
+        return None;
+    }
+    let target_canon_meta = std::fs::symlink_metadata(&target_canon).ok()?;
+    if !target_canon_meta.is_dir() {
+        return None;
+    }
+    max_ns = max_ns.max(meta_mtime_ns(&target_canon_meta));
+    // Bounded recursive walk using `symlink_metadata`: conservatively bail out on any
+    // nested symlink, special file, unreadable entry, depth > SYMLINK_DIR_MAX_DEPTH,
+    // or > SYMLINK_DIR_MAX_ENTRIES entries.
+    let mut seen = 0usize;
+    let mut stack = vec![(target_canon, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).ok()?;
+        for entry in rd {
+            let entry = entry.ok()?;
+            seen += 1;
+            if seen > SYMLINK_DIR_MAX_ENTRIES {
+                return None;
+            }
+            let entry_path = entry.path();
+            let entry_meta = std::fs::symlink_metadata(&entry_path).ok()?;
+            let ft = entry_meta.file_type();
+            if ft.is_symlink() {
+                return None;
+            }
+            max_ns = max_ns.max(meta_mtime_ns(&entry_meta));
+            if ft.is_dir() {
+                if depth >= SYMLINK_DIR_MAX_DEPTH {
+                    return None;
+                }
+                stack.push((entry_path, depth + 1));
+            } else if !ft.is_file() {
+                return None;
+            }
+        }
+    }
+    Some(max_ns)
 }
 
 /// Checks one tracked index entry against disk, consulting `IndexBlobCache` for
@@ -1125,7 +1171,7 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
         });
     }
     if entry_stat_matches(&meta, entry, ctx.index_mtime) {
-        let mtime_ns = if entry.mode == MODE_LINK { symlink_mtime_ns(&path, &meta) } else { Some(meta_mtime_ns(&meta)) };
+        let mtime_ns = if entry.mode == MODE_LINK { symlink_mtime_ns(ctx.top, &path, &meta) } else { Some(meta_mtime_ns(&meta)) };
         return Some(EntryCheck { outcome: EntryOutcome::StatMatched, mtime_ns, seed: None });
     }
     if entry.mode == MODE_LINK {
@@ -1135,7 +1181,7 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
         let header = blob_hash_header(bytes.len(), &mut hbuf);
         return (ctx.format.hash(&[header, bytes]) == entry.id).then(|| EntryCheck {
             outcome: EntryOutcome::Hashed,
-            mtime_ns: symlink_mtime_ns(&path, &meta),
+            mtime_ns: symlink_mtime_ns(ctx.top, &path, &meta),
             seed: None,
         });
     }
@@ -1684,6 +1730,7 @@ pub(crate) mod tests {
     #[test]
     fn index_worker_pool_caps_threads_by_entry_count() {
         assert_eq!(PARALLEL_FROM_COUNT, 1024);
+        assert_eq!(OVERLAP_WALK_FROM_COUNT, 200);
         assert_eq!(worker_thread_count(1024, 16), 4);
         assert_eq!(worker_thread_count(1024, 2), 2);
         assert_eq!(worker_thread_count(4095, 16), 4);
@@ -2145,7 +2192,7 @@ pub(crate) mod tests {
         assert!(matches!(lstat_wins.verdict, IndexVerdict::Clean { .. }));
         assert_eq!(lstat_wins.max_tracked_mtime_ns, Some(link_newer_ns));
 
-        // Tracked directory symlink poisons `max_tracked_mtime_ns` to `None`.
+        // Tracked intra-checkout directory symlink folds nested file mtimes instead of poisoning.
         std::os::unix::fs::symlink("src", top.join("dir_link")).unwrap();
         super::super::fixture::git(&top, &["add", "dir_link"]);
         super::super::fixture::git(&top, &["commit", "-q", "-m", "with-dir-link"]);
@@ -2153,10 +2200,27 @@ pub(crate) mod tests {
         let tree3 = super::super::gitdir::tree_of(&top, &head3).unwrap();
         let (dir_out, _, _) = check_index_inner(None, &place, &yard, &tree3, false, SystemTime::now());
         assert!(matches!(dir_out.verdict, IndexVerdict::Clean { .. }));
-        assert_eq!(dir_out.max_tracked_mtime_ns, None, "directory symlink must poison max_tracked_mtime_ns");
+        assert!(
+            dir_out.max_tracked_mtime_ns.is_some(),
+            "intra-checkout directory symlink should fold nested mtimes instead of poisoning"
+        );
+
+        // Tracked escaping directory symlink poisons `max_tracked_mtime_ns` to `None`.
+        let outside_dir = crate::testkit::scratch_dir("idx-sym-outside-dir");
+        std::fs::write(outside_dir.join("ext.txt"), "ext\n").unwrap();
+        super::super::fixture::git(&top, &["rm", "-q", "dir_link"]);
+        std::os::unix::fs::symlink(&outside_dir, top.join("escape_dir_link")).unwrap();
+        super::super::fixture::git(&top, &["add", "escape_dir_link"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-escape-dir-link"]);
+        let head3b = super::super::gitdir::read_head(&place).unwrap();
+        let tree3b = super::super::gitdir::tree_of(&top, &head3b).unwrap();
+        let (escape_dir_out, _, _) = check_index_inner(None, &place, &yard, &tree3b, false, SystemTime::now());
+        assert!(matches!(escape_dir_out.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(escape_dir_out.max_tracked_mtime_ns, None, "escaping directory symlink must poison max_tracked_mtime_ns");
+        let _ = std::fs::remove_dir_all(&outside_dir);
 
         // Tracked dangling symlink poisons `max_tracked_mtime_ns` to `None`.
-        super::super::fixture::git(&top, &["rm", "-q", "dir_link"]);
+        super::super::fixture::git(&top, &["rm", "-q", "escape_dir_link"]);
         std::os::unix::fs::symlink("does-not-exist", top.join("dangling_link")).unwrap();
         super::super::fixture::git(&top, &["add", "dangling_link"]);
         super::super::fixture::git(&top, &["commit", "-q", "-m", "with-dangling-link"]);
@@ -2602,5 +2666,106 @@ pub(crate) mod tests {
             index_sidecar_paths_for_place(&depot_base, &alias_place, false),
             index_sidecar_paths(&depot_base, &direct_place.git_dir)
         );
+    }
+
+    #[test]
+    fn symlink_mtime_ns_handles_intra_checkout_dir_and_rejects_escape_or_nested_symlink() {
+        let root = crate::testkit::scratch_dir("symlink-dir-mtime");
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        let brew = repo.join("pkg/brew");
+        let nested_dir = brew.join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let top = std::fs::canonicalize(&repo).unwrap();
+
+        let formula = brew.join("ripgrep-bin.rb");
+        let nested_file = nested_dir.join("notes.txt");
+        std::fs::write(&formula, b"class Ripgrep\n").unwrap();
+        std::fs::write(&nested_file, b"nested\n").unwrap();
+        std::fs::write(outside.join("ext.txt"), b"external\n").unwrap();
+
+        let link = top.join("HomebrewFormula");
+        std::os::unix::fs::symlink("pkg/brew", &link).unwrap();
+        let escape_link = top.join("EscapeDir");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+
+        let old = SystemTime::now() - Duration::from_secs(120);
+        let newer = SystemTime::now() + Duration::from_secs(30);
+        let newest = SystemTime::now() + Duration::from_secs(90);
+        crate::fsguard::set_mtime_unfollowed(&link, old).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&formula, newer).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&nested_file, old).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&nested_dir, old).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&brew, old).unwrap();
+
+        let link_lstat = std::fs::symlink_metadata(&link).unwrap();
+        let formula_ns = meta_mtime_ns(&std::fs::symlink_metadata(&formula).unwrap());
+        assert_eq!(symlink_mtime_ns(&top, &link, &link_lstat), Some(formula_ns));
+
+        // Nested file mtime inside target dir is folded in.
+        crate::fsguard::set_mtime_unfollowed(&nested_file, newest).unwrap();
+        let nested_ns = meta_mtime_ns(&std::fs::symlink_metadata(&nested_file).unwrap());
+        assert_eq!(symlink_mtime_ns(&top, &link, &link_lstat), Some(nested_ns));
+
+        // Out-of-checkout directory symlink falls back to None.
+        let escape_lstat = std::fs::symlink_metadata(&escape_link).unwrap();
+        assert_eq!(symlink_mtime_ns(&top, &escape_link, &escape_lstat), None);
+
+        // Nested symlink inside target directory falls back to None.
+        let inner_sym = brew.join("inner-sym");
+        std::os::unix::fs::symlink("ripgrep-bin.rb", &inner_sym).unwrap();
+        assert_eq!(symlink_mtime_ns(&top, &link, &link_lstat), None);
+        std::fs::remove_file(&inner_sym).unwrap();
+
+        // Exceeding SYMLINK_DIR_MAX_ENTRIES (64) falls back to None.
+        for i in 0..SYMLINK_DIR_MAX_ENTRIES {
+            std::fs::write(brew.join(format!("extra-{i}")), b"x").unwrap();
+        }
+        assert_eq!(symlink_mtime_ns(&top, &link, &link_lstat), None);
+
+        // Exceeding SYMLINK_DIR_MAX_DEPTH (8) falls back to None.
+        let mut deep = top.join("deep");
+        for i in 0..=SYMLINK_DIR_MAX_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_link = top.join("DeepLink");
+        std::os::unix::fs::symlink("deep", &deep_link).unwrap();
+        let deep_lstat = std::fs::symlink_metadata(&deep_link).unwrap();
+        assert_eq!(symlink_mtime_ns(&top, &deep_link, &deep_lstat), None);
+    }
+
+    #[test]
+    fn check_index_overlaps_walk_for_medium_repo_and_detects_untracked() {
+        let top = crate::testkit::scratch_dir("index-overlap-medium");
+        let depot_base = crate::testkit::scratch_dir("index-overlap-medium-depot");
+        let src = top.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let count = OVERLAP_WALK_FROM_COUNT + 5;
+        assert!(count < PARALLEL_FROM_COUNT);
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for i in 0..count {
+            let f = src.join(format!("f_{i:03}.rs"));
+            std::fs::write(&f, format!("pub const V{i}: usize = {i};\n")).unwrap();
+            crate::fsguard::set_mtime_unfollowed(&f, past).unwrap();
+        }
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "."]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "medium"]);
+
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+        let later = SystemTime::now() + Duration::from_secs(10);
+
+        let (clean_out, _, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(clean_out.verdict, IndexVerdict::Clean { .. }));
+        assert!(clean_out.max_tracked_mtime_ns.is_some());
+
+        std::fs::write(top.join("untracked.tmp"), b"dirty\n").unwrap();
+        let (dirty_out, _, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(dirty_out.verdict, IndexVerdict::Unknown);
     }
 }

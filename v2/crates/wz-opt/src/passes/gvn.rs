@@ -303,6 +303,7 @@ impl FunctionPass for GvnPass {
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
         let mut arg_mem_only_memo: FxHashMap<(FuncId, bool), bool> = FxHashMap::default();
+        let mut pure_loop_cache: FxHashMap<BlockId, Option<Vec<BlockId>>> = FxHashMap::default();
         let mut branch_eq_facts: Vec<(ValueId, TypeId, u128)> = Vec::new();
 
         let mut expr_table: FxHashMap<ExprKey, ValueId> = FxHashMap::default();
@@ -455,70 +456,64 @@ impl FunctionPass for GvnPass {
                     }
 
                     // Inherit memory forwarding state from immediate dominator when `idom` is the
-                    // sole CFG predecessor, or intersect predecessor exit states at small acyclic
-                    // merge blocks (`2 <= preds.len() <= 4`) whose predecessors have all finished
-                    // (guaranteed for diamonds by visiting domtree children in ascending RPO order).
+                    // sole CFG predecessor, intersect predecessor exit states at small acyclic
+                    // merge blocks (`2 <= preds.len() <= 4`), or preserve non-backedge
+                    // preheader memory state across pure read-only single-entry loop headers.
                     // Move out of `mem_states[p]` on its final consumer to avoid cloning/retaining.
                     let preds = cfg_info.preds(bb);
                     let mut mem_state = match (preds, dom.idom(bb)) {
                         ([single_pred], Some(idom)) if *single_pred == idom => {
-                            let idom_idx = idom.index();
-                            let rem = &mut mem_consumers[idom_idx];
-                            if *rem <= 1 {
-                                *rem = 0;
-                                mem_states[idom_idx].take().unwrap_or_default()
-                            } else {
-                                *rem -= 1;
-                                mem_states[idom_idx].clone().unwrap_or_default()
-                            }
+                            take_or_clone_mem_state(
+                                &mut mem_states,
+                                &mut mem_consumers,
+                                *single_pred,
+                            )
                         }
                         _ if (2..=4).contains(&preds.len())
                             && preds.iter().all(|&p| !dom.dominates(bb, p)) =>
                         {
-                            let intersected = if preds.iter().all(|&p| {
-                                mem_states[p.index()].as_ref().is_some_and(|v| !v.is_empty())
-                            }) {
-                                let first =
-                                    mem_states[preds[0].index()].as_deref().unwrap_or(&[]);
-                                let start = first.len().saturating_sub(MAX_MERGE_MEM_STATE);
-                                let mut common = Vec::new();
-                                for &entry in &first[start..] {
-                                    if !val_dominates_block(func, dom, entry.val, bb)
-                                        || !val_dominates_block(func, dom, entry.ptr, bb)
-                                    {
-                                        continue;
-                                    }
-                                    let in_all = preds[1..].iter().all(|&p| {
-                                        mem_states[p.index()].as_deref().is_some_and(|other| {
-                                            other.iter().any(|o| {
-                                                o.ptr == entry.ptr
-                                                    && o.size == entry.size
-                                                    && o.ty == entry.ty
-                                                    && o.val == entry.val
-                                            })
-                                        })
+                            intersect_pred_mem_states(
+                                func,
+                                dom,
+                                bb,
+                                preds,
+                                &mut mem_states,
+                                &mut mem_consumers,
+                            )
+                        }
+                        _ if preds.iter().any(|&p| dom.dominates(bb, p)) => {
+                            if let Some(preheaders) = pure_ro_loop_preheaders(
+                                func,
+                                cfg_info,
+                                dom,
+                                effects,
+                                bb,
+                                &mut pure_loop_cache,
+                            ) {
+                                if let [single_ph] = preheaders.as_slice() {
+                                    let mut inherited = take_or_clone_mem_state(
+                                        &mut mem_states,
+                                        &mut mem_consumers,
+                                        *single_ph,
+                                    );
+                                    inherited.retain(|entry| {
+                                        val_dominates_block(func, dom, entry.val, bb)
+                                            && val_dominates_block(func, dom, entry.ptr, bb)
                                     });
-                                    if in_all {
-                                        common.push(entry);
-                                    }
+                                    inherited
+                                } else {
+                                    intersect_pred_mem_states(
+                                        func,
+                                        dom,
+                                        bb,
+                                        &preheaders,
+                                        &mut mem_states,
+                                        &mut mem_consumers,
+                                    )
                                 }
-                                common
                             } else {
                                 Vec::new()
-                            };
-                            for &p in preds {
-                                let p_idx = p.index();
-                                if mem_states[p_idx].is_some() {
-                                    let rem = &mut mem_consumers[p_idx];
-                                    if *rem <= 1 {
-                                        *rem = 0;
-                                        mem_states[p_idx] = None;
-                                    } else {
-                                        *rem -= 1;
-                                    }
-                                }
                             }
-                            intersected
                         }
                         _ => Vec::new(),
                     };
@@ -1115,8 +1110,20 @@ impl FunctionPass for GvnPass {
                             .count() as u32;
                         for &s in cfg_info.succs(bb) {
                             let sp = cfg_info.preds(s);
-                            if (2..=4).contains(&sp.len())
-                                && sp.iter().all(|&p| !dom.dominates(s, p))
+                            if sp.iter().all(|&p| !dom.dominates(s, p)) {
+                                if (2..=4).contains(&sp.len()) {
+                                    consumers += 1;
+                                }
+                            } else if !dom.dominates(s, bb)
+                                && let Some(preheaders) = pure_ro_loop_preheaders(
+                                    func,
+                                    cfg_info,
+                                    dom,
+                                    effects,
+                                    s,
+                                    &mut pure_loop_cache,
+                                )
+                                && preheaders.contains(&bb)
                             {
                                 consumers += 1;
                             }
@@ -1358,6 +1365,185 @@ fn alias_cached(
         return alias_decomposed_with_param_safe(func, escapes, param_safe, d1, sz1, d2, sz2);
     }
     alias_with_module_and_param_safe(func, module, escapes, param_safe, p1, sz1, p2, sz2)
+}
+
+fn take_or_clone_mem_state(
+    mem_states: &mut [Option<Vec<MemEntry>>],
+    mem_consumers: &mut [u32],
+    pred: BlockId,
+) -> Vec<MemEntry> {
+    let idx = pred.index();
+    let rem = &mut mem_consumers[idx];
+    if *rem <= 1 {
+        *rem = 0;
+        mem_states[idx].take().unwrap_or_default()
+    } else {
+        *rem -= 1;
+        mem_states[idx].clone().unwrap_or_default()
+    }
+}
+
+fn intersect_pred_mem_states(
+    func: &Function,
+    dom: &DomTree,
+    bb: BlockId,
+    preds: &[BlockId],
+    mem_states: &mut [Option<Vec<MemEntry>>],
+    mem_consumers: &mut [u32],
+) -> Vec<MemEntry> {
+    let intersected = if preds
+        .iter()
+        .all(|&p| mem_states[p.index()].as_ref().is_some_and(|v| !v.is_empty()))
+    {
+        let first = mem_states[preds[0].index()].as_deref().unwrap_or(&[]);
+        let start = first.len().saturating_sub(MAX_MERGE_MEM_STATE);
+        let mut common = Vec::new();
+        for &entry in &first[start..] {
+            if !val_dominates_block(func, dom, entry.val, bb)
+                || !val_dominates_block(func, dom, entry.ptr, bb)
+            {
+                continue;
+            }
+            let in_all = preds[1..].iter().all(|&p| {
+                mem_states[p.index()].as_deref().is_some_and(|other| {
+                    other.iter().any(|o| {
+                        o.ptr == entry.ptr
+                            && o.size == entry.size
+                            && o.ty == entry.ty
+                            && o.val == entry.val
+                    })
+                })
+            });
+            if in_all {
+                common.push(entry);
+            }
+        }
+        common
+    } else {
+        Vec::new()
+    };
+    for &p in preds {
+        let p_idx = p.index();
+        if mem_states[p_idx].is_some() {
+            let rem = &mut mem_consumers[p_idx];
+            if *rem <= 1 {
+                *rem = 0;
+                mem_states[p_idx] = None;
+            } else {
+                *rem -= 1;
+            }
+        }
+    }
+    intersected
+}
+
+/// Returns the deduplicated non-backedge (preheader) predecessors of loop header `bb`
+/// iff `bb` heads a single-entry natural loop (`<= 128` blocks) whose blocks (including
+/// `bb` itself) execute no memory-writing or barrier instructions.
+fn pure_ro_loop_preheaders(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    bb: BlockId,
+    cache: &mut FxHashMap<BlockId, Option<Vec<BlockId>>>,
+) -> Option<Vec<BlockId>> {
+    if let Some(cached) = cache.get(&bb) {
+        return cached.clone();
+    }
+    const MAX_PURE_LOOP_BLOCKS: usize = 128;
+    let compute = || -> Option<Vec<BlockId>> {
+        let preds = cfg_info.preds(bb);
+        let mut preheaders: Vec<BlockId> = Vec::new();
+        let mut loop_blocks: FxHashSet<BlockId> = FxHashSet::default();
+        let mut stack: Vec<BlockId> = Vec::new();
+        loop_blocks.insert(bb);
+        for &p in preds {
+            if !cfg_info.is_reachable(p) {
+                continue;
+            }
+            if dom.dominates(bb, p) {
+                if loop_blocks.insert(p) {
+                    if loop_blocks.len() > MAX_PURE_LOOP_BLOCKS {
+                        return None;
+                    }
+                    stack.push(p);
+                }
+            } else if !preheaders.contains(&p) {
+                preheaders.push(p);
+            }
+        }
+        if preheaders.is_empty() || preheaders.len() > 4 {
+            return None;
+        }
+        while let Some(n) = stack.pop() {
+            for &np in cfg_info.preds(n) {
+                if !cfg_info.is_reachable(np) {
+                    continue;
+                }
+                if loop_blocks.insert(np) {
+                    if loop_blocks.len() > MAX_PURE_LOOP_BLOCKS {
+                        return None;
+                    }
+                    stack.push(np);
+                }
+            }
+        }
+        // Require a true single-entry loop so no side entry can jump into a body block
+        // after mutating memory.
+        for &n in &loop_blocks {
+            if n != bb {
+                for &np in cfg_info.preds(n) {
+                    if cfg_info.is_reachable(np) && !loop_blocks.contains(&np) {
+                        return None;
+                    }
+                }
+            }
+            for iid in func.block_insts(n) {
+                let inst = &func.insts[iid.index()];
+                match inst.op {
+                    Opcode::Store
+                    | Opcode::Memcpy
+                    | Opcode::Memmove
+                    | Opcode::Memset
+                    | Opcode::AtomicLoad
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg
+                    | Opcode::Fence
+                    | Opcode::VecMaskedStore
+                    | Opcode::InlineAsm
+                    | Opcode::IndirectCall
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd => return None,
+                    Opcode::Load | Opcode::VecMaskedLoad
+                        if inst.flags.contains(InstFlags::VOLATILE) =>
+                    {
+                        return None;
+                    }
+                    Opcode::Call | Opcode::TailCall | Opcode::Invoke => {
+                        let is_ro = func
+                            .aux_calls
+                            .get(inst.aux as usize)
+                            .is_some_and(|cd| match cd.target {
+                                CallTarget::Direct(callee) => {
+                                    effects.and_then(|m| m.get(&callee)).is_some_and(|s| s.readonly)
+                                }
+                                _ => false,
+                            });
+                        if !is_ro {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(preheaders)
+    };
+    let res = compute();
+    cache.insert(bb, res.clone());
+    res
 }
 
 fn val_dominates_block(func: &Function, dom: &DomTree, v: ValueId, bb: BlockId) -> bool {
@@ -4483,5 +4669,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gvn_preserves_mem_state_across_pure_readonly_loop_header_only() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: pure read-only loop header inherits preheader Load(p) and eliminates reload.
+        let build_loop = |with_store: bool| {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                if with_store {
+                    "impure_loop_mem"
+                } else {
+                    "pure_ro_loop_mem"
+                },
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_hdr;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let q = fb.param(1);
+                let n = fb.param(2);
+                let bb0 = fb.create_block();
+                bb_hdr = fb.create_block();
+                let bb_exit = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let c0 = fb.const_zero(TypeId::I64);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let init_v = fb.load(p, TypeId::I64, 8);
+                fb.jump(bb_hdr);
+
+                fb.switch_to_block(bb_hdr);
+                let (phi_i, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+                let (phi_acc, acc) = fb.phi(TypeId::I64, &[(bb0, init_v)]);
+                let loop_v = fb.load(p, TypeId::I64, 8);
+                let next_acc = fb.add(acc, loop_v);
+                if with_store {
+                    fb.store(q, next_acc, 8);
+                }
+                let next_i = fb.add(i, c1);
+                fb.add_phi_incoming(phi_i, bb_hdr, next_i);
+                fb.add_phi_incoming(phi_acc, bb_hdr, next_acc);
+                let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+                fb.branch(cont, bb_hdr, bb_exit);
+
+                fb.switch_to_block(bb_exit);
+                fb.ret(&[next_acc]);
+                fb.finish();
+            }
+            (mb.finish(), fid, bb_hdr)
+        };
+
+        // Pure read-only loop: in-loop `Load(p)` must be eliminated.
+        let (mut pure_mod, pure_fid, pure_hdr) = build_loop(false);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut pure_mod, None).unwrap();
+        wz_ir::verify_module(&pure_mod).unwrap();
+        let pf = pure_mod.defined_func(pure_fid).unwrap();
+        assert!(
+            !pf.block_insts(pure_hdr)
+                .any(|iid| pf.insts[iid.index()].op == Opcode::Load),
+            "pure read-only loop header must reuse preheader Load(p)"
+        );
+
+        // Impure loop (store to possibly-aliasing `q`): in-loop `Load(p)` must remain.
+        let (mut impure_mod, impure_fid, impure_hdr) = build_loop(true);
+        let mut pipe2 = crate::pipeline::OptPipeline::empty(cfg);
+        pipe2.add_function_pass(GvnPass);
+        pipe2.run_module(&mut impure_mod, None).unwrap();
+        wz_ir::verify_module(&impure_mod).unwrap();
+        let imf = impure_mod.defined_func(impure_fid).unwrap();
+        assert!(
+            imf.block_insts(impure_hdr)
+                .any(|iid| imf.insts[iid.index()].op == Opcode::Load),
+            "loop containing a possibly-aliasing Store must NOT forward preheader Load(p)"
+        );
     }
 }

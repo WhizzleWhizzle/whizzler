@@ -1675,64 +1675,8 @@ fn decode_target_meta_binary(bytes: &[u8], ir: &Module, meta: &mut WzModuleMeta)
     r.finish()
 }
 
-/// Legacy JSON `TargetMeta` decoder retained for backward compatibility with cached bundles.
-fn decode_target_meta_json(payload: &[u8], ir: &Module, meta: &mut WzModuleMeta) {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else { return };
-    if let Some(name) = val.get("module_name").and_then(|v| v.as_str()) {
-        meta.module_name = name.to_owned();
-    }
-    if let Some(arr) = val.get("extern_data").and_then(|v| v.as_array()) {
-        for raw in arr.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())) {
-            let did = DataId::new(raw);
-            if did.index() < ir.data_objects.len() { meta.extern_data.insert(did); }
-        }
-    }
-    if let Some(arr) = val.get("fn_link_sections").and_then(|v| v.as_array()) {
-        for pair in arr.iter().filter_map(|e| e.as_array()).filter(|p| p.len() == 2) {
-            if let (Some(raw), Some(sec)) = (pair[0].as_u64().and_then(|n| u32::try_from(n).ok()), pair[1].as_str()) {
-                let fid = FuncId::new(raw);
-                if fid.index() < ir.func_index.len() { meta.fn_link_sections.insert(fid, sec.to_owned()); }
-            }
-        }
-    }
-    if let Some(arr) = val.get("data_link_sections").and_then(|v| v.as_array()) {
-        for pair in arr.iter().filter_map(|e| e.as_array()).filter(|p| p.len() == 2) {
-            if let (Some(raw), Some(sec)) = (pair[0].as_u64().and_then(|n| u32::try_from(n).ok()), pair[1].as_str()) {
-                let did = DataId::new(raw);
-                if did.index() < ir.data_objects.len() { meta.data_link_sections.insert(did, sec.to_owned()); }
-            }
-        }
-    }
-    if let Some(arr) = val.get("fn_aligns").and_then(|v| v.as_array()) {
-        for pair in arr.iter().filter_map(|e| e.as_array()).filter(|p| p.len() == 2) {
-            if let (Some(raw), Some(align)) = (
-                pair[0].as_u64().and_then(|n| u32::try_from(n).ok()),
-                pair[1].as_u64().and_then(|n| u32::try_from(n).ok()),
-            ) {
-                let fid = FuncId::new(raw);
-                if fid.index() < ir.func_index.len() { meta.fn_aligns.insert(fid, align); }
-            }
-        }
-    }
-    if let Some(arr) = val.get("data_aliases").and_then(|v| v.as_array()) {
-        for q in arr.iter().filter_map(|e| e.as_array()).filter(|q| q.len() == 4) {
-            if let (Some(a), Some(t), Some(l), Some(v)) = (
-                q[0].as_u64().and_then(|n| u32::try_from(n).ok()),
-                q[1].as_u64().and_then(|n| u32::try_from(n).ok()),
-                q[2].as_u64().and_then(linkage_from_tag),
-                q[3].as_u64().and_then(visibility_from_tag),
-            ) {
-                let (ad, td) = (DataId::new(a), DataId::new(t));
-                if ad.index() < ir.data_objects.len() && td.index() < ir.data_objects.len() {
-                    meta.data_aliases.push((ad, td, l, v));
-                }
-            }
-        }
-    }
-    if let Some(arr) = val.get("used_symbols").and_then(|v| v.as_array()) {
-        meta.used_symbols.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-    }
-}
+#[path = "pre_lto_legacy.rs"]
+mod legacy;
 
 #[inline]
 fn write_wzlt_record(
@@ -1891,8 +1835,11 @@ pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), S
             if meta_rec.payload.starts_with(&WZTM_MAGIC) {
                 decode_target_meta_binary(meta_rec.payload, &ir, &mut meta)
                     .map_err(|e| format!("invalid WZTM TargetMeta inside WZLT: {e}"))?;
+            } else if meta_rec.payload.first().is_some_and(|&v| v < 0x20) {
+                legacy::decode_target_meta_v1_uleb(meta_rec.payload, &ir, &mut meta)
+                    .map_err(|e| format!("invalid binary TargetMeta in WZLT: {e}"))?;
             } else {
-                decode_target_meta_json(meta_rec.payload, &ir, &mut meta);
+                legacy::decode_target_meta_json(meta_rec.payload, &ir, &mut meta);
             }
         }
         Ok((ir, meta))

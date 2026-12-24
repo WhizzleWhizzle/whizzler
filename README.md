@@ -18,6 +18,7 @@
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
   &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4">Downloads (v1.0.4)</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
+  &nbsp;·&nbsp; <a href="#dont-trust-our-benchmarks-run-them-yourself">Run Them Yourself</a>
   &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
   &nbsp;·&nbsp; <a href="docs/compiler-internals.md">Internals</a>
 </p>
@@ -122,6 +123,91 @@ Whizzler takes the cheapest exact path on every build:
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
 Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md)
+
+---
+
+## Don't trust our benchmarks. Run them yourself.
+
+Every number in this README comes from checked-in scripts in [`bench/`](bench/). Run a 60-second check on your own machine with just the installed binary, or reproduce every chart end to end.
+
+### 1. Test on your own Rust project (60 seconds, no repo clone)
+
+After installing Whizzler from [Quick Start](#quick-start), run this inside any Rust workspace. `WHIZZLER_STRICT=1` aborts if any compilation unit falls back to LLVM:
+
+```bash
+# Cold release: Cargo (LLVM) vs Whizzler (zero LLVM fallbacks)
+cargo clean && time cargo build --release
+cargo clean && time WHIZZLER_STRICT=1 whizzler build --release
+
+# Clean-tree whole-build replay from the shared depot
+cargo clean && time whizzler build --release
+
+# Inspect per-crate timings, depot hits, and critical path
+whizzler timeline build --release
+```
+
+### 2. Race generated code speed with bit-exact verification (no repo clone)
+
+Reproduce the [Levenshtein benchmark](https://github.com/bddicken/languages) (`7,656` word pairs, pinned commit `48fce55eef1a`) directly against stock Cargo LLVM:
+
+```bash
+git init /tmp/wz-lev && cd /tmp/wz-lev
+git remote add origin https://github.com/bddicken/languages.git
+git fetch --depth 1 origin 48fce55eef1aab3d88cbc969ae0824d6fca31fcc && git checkout FETCH_HEAD
+cd levenshtein/rust
+
+CARGO_TARGET_DIR=target-llvm cargo build --release --bin code
+CARGO_TARGET_DIR=target-wz WHIZZLER_STRICT=1 whizzler build --release --bin code
+
+# Prove byte-for-byte identical output, then time both binaries
+xargs ./target-llvm/release/code < ../input.txt > /tmp/out-llvm.txt
+xargs ./target-wz/release/code   < ../input.txt > /tmp/out-wz.txt
+diff -u /tmp/out-llvm.txt /tmp/out-wz.txt && echo "BIT-IDENTICAL"
+
+time xargs ./target-llvm/release/code < ../input.txt
+time xargs ./target-wz/release/code   < ../input.txt
+```
+
+### 3. Reproduce every chart in this README (`bench/` harnesses)
+
+Clone the repository and build the release CLI and v2 backend (requires Python 3.10+ and `nightly-2026-11-13` with `rustc-dev`, `llvm-tools`, and `rust-src`):
+
+```bash
+rustup toolchain install nightly-2026-11-13 -c rustc-dev -c llvm-tools -c rust-src
+git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
+cargo build --release -p whizzler-conductor
+cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+```
+
+Then run any suite directly:
+
+```bash
+# Native SIMD kernels — 9 kernels, 30,312 bit-identical checks, linked assembly diff
+python3 bench/assembly
+
+# Track B runtime races — BFS Maze (250k solves) + Levenshtein (7,656 pairs) with SHA-256 parity
+# Pass --platforms macos_arm64 or linux_x86_64 (Docker), or omit to run both
+python3 bench/runtime_arena.py --platforms macos_arm64
+python3 bench/levenshtein.py 20
+
+# Flagship CLI crates — cold release/debug, clean replays, ripgrep & serde_json runtimes
+python3 bench/crates.py --projects ripgrep just bat serde_json
+
+# Track A cold builds & worktree/agent workflows (add ,kache,forge to --tools if installed)
+python3 bench/multi_tool.py --repos omp-diff,ripgrep,just,helix --tools cargo,whizzler
+
+# Zero-Cargo in-place fast-patch edits vs regular rebuilds (Apple Silicon & Windows x86-64)
+python3 bench/edit_paths.py 15 --control
+```
+
+Already installed Whizzler via Quick Start and want to run the SIMD assembly suite without building from source? Pass your installed backend directly:
+
+```bash
+# macOS (.dylib) · Linux (.so)
+python3 bench/assembly --backend "$HOME/.whizzler/backend/librustc_codegen_whizzler_v2.dylib"
+```
+
+Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`runtime_summary.tsv`](bench/out/multi_tool/runtime_summary.tsv) · [Interactive report](bench/report/index.html) · [Full methodology & Windows commands](docs/benchmarks.md#reproduce).
 
 ---
 

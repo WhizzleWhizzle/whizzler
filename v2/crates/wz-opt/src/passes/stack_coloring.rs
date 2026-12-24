@@ -118,6 +118,7 @@ struct ColorGroup {
     size: u32,
     align: u32,
     addr_taken: bool,
+    is_mb: bool,
     members: Vec<u32>,
 }
 
@@ -212,7 +213,7 @@ fn is_exact_offset0_slot_ptr(func: &Function, mut v: ValueId, target_slot: SlotI
 /// inference sound even when `first_iid`'s block sits inside a CFG cycle (loop).
 fn first_mem_unconditionally_kills_slot(
     func: &Function,
-    module: Option<&Module>,
+    _module: Option<&Module>,
     val_slots: &[Vec<SlotId>],
     ptr_bytes: u32,
     slot: SlotId,
@@ -223,6 +224,9 @@ fn first_mem_unconditionally_kills_slot(
         return false;
     }
     let inst = func.insts[first_iid.index()];
+    if inst.flags.contains(InstFlags::VOLATILE) {
+        return false;
+    }
     let ops = func.inst_raw_operands(&inst);
     let val_refs_slot = |v: ValueId| -> bool {
         v.is_valid()
@@ -231,38 +235,8 @@ fn first_mem_unconditionally_kills_slot(
                 .is_some_and(|slots| slots.contains(&slot))
     };
     match inst.op {
-        Opcode::Call => {
-            let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
-                return false;
-            };
-            let CallTarget::Direct(callee) = cd.target else {
-                return false;
-            };
-            let sig = if callee == func.id {
-                Some(&func.sig)
-            } else {
-                module.and_then(|m| m.func_signature(callee))
-            };
-            let Some(sig) = sig else {
-                return false;
-            };
-            let mut saw_sret = false;
-            for (arg_idx, &raw) in ops.iter().enumerate() {
-                let v = ValueId::new(raw);
-                if !val_refs_slot(v) {
-                    continue;
-                }
-                if sig.param_attr(arg_idx).kind == ParamKind::SRet
-                    && is_exact_offset0_slot_ptr(func, v, slot)
-                    && !saw_sret
-                {
-                    saw_sret = true;
-                } else {
-                    return false;
-                }
-            }
-            saw_sret
-        }
+        // Do NOT treat `Call` (`ParamKind::SRet`) as a full-slot kill: `SRet` carries
+        // no byte size and can initialize only a prefix field of a larger aggregate slot.
         Opcode::Store if ops.len() >= 2 => {
             let dst = ValueId::new(ops[0]);
             let val = ValueId::new(ops[1]);
@@ -782,12 +756,11 @@ fn color_stack_slots(
                 let inst = func.insts[iid.index()];
                 let ops = func.inst_raw_operands(&inst);
                 match inst.op {
-                    Opcode::AddrOfSlot => {
-                        if let Some(&raw) = ops.first() {
-                            record_bb(SlotId::new(raw), bb, &mut syn_bb, &mut syn_bad);
-                        }
-                    }
-                    Opcode::PtrOffset | Opcode::Bitcast | Opcode::Select => {
+                    // Pure address computations (`AddrOfSlot`, `PtrOffset`, `Bitcast`) do not
+                    // access stack memory, so hoisting them into `bb0` must not prevent
+                    // single-block lifetime inference when all memory ops sit in one block.
+                    Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::Bitcast => {}
+                    Opcode::Select => {
                         for_each_inst_value_use(func, &inst, |v| {
                             if v.is_valid()
                                 && let Some(slots) = val_slots.get(v.index())
@@ -903,6 +876,7 @@ fn color_stack_slots(
         }
     }
 
+    let mut syn_selected = vec![false; num_slots];
     let mut candidates: Vec<SlotId> = Vec::new();
     let mut syn_bounds: Vec<Option<(InstId, InstId)>> = vec![None; num_slots];
     let mut syn_starts_at: FxHashMap<InstId, Vec<SlotId>> = FxHashMap::default();
@@ -926,10 +900,114 @@ fn color_stack_slots(
             {
                 continue;
             }
+            syn_selected[si] = true;
             syn_bounds[si] = Some((first_iid, last_iid));
             syn_starts_at.entry(first_iid).or_default().push(sid);
             syn_ends_at.entry(last_iid).or_default().push(sid);
             candidates.push(sid);
+        }
+    }
+
+    // Also include strictly unmarked (`!has_start && !has_end`), non-blocked slots whose
+    // memory accesses span multiple blocks, sit in a CFG cycle without a full kill on entry,
+    // or pass through `Invoke` to non-capturing callees. Their interference is computed via
+    // sound forward-touched ∩ backward-used-before-kill block+instruction dataflow.
+    let mut is_mb_slot = vec![false; num_slots];
+    let mut mb_cand: Vec<bool> = (0..num_slots)
+        .map(|si| !blocked[si] && !has_start[si] && !has_end[si] && !syn_selected[si])
+        .collect();
+    for (_, stored) in &stored_into_noescape {
+        for &s in stored {
+            if s.index() < mb_cand.len() {
+                mb_cand[s.index()] = false;
+            }
+        }
+    }
+    let mut mb_has_touch = vec![false; num_slots];
+    if mb_cand.iter().any(|&b| b) {
+        let mark_mb_touch = |v: ValueId,
+                             val_slots: &[Vec<SlotId>],
+                             mb_cand: &[bool],
+                             mb_has_touch: &mut [bool]| {
+            if v.is_valid()
+                && let Some(slots) = val_slots.get(v.index())
+            {
+                for &s in slots {
+                    let si = s.index();
+                    if si < mb_cand.len() && mb_cand[si] {
+                        mb_has_touch[si] = true;
+                    }
+                }
+            }
+        };
+        for &bb in cfg.rpo() {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                let ops = func.inst_raw_operands(&inst);
+                match inst.op {
+                    Opcode::AddrOfSlot
+                    | Opcode::PtrOffset
+                    | Opcode::Select
+                    | Opcode::Phi => {}
+                    Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {}
+                    Opcode::Load
+                    | Opcode::Store
+                    | Opcode::Memset
+                    | Opcode::Memcpy
+                    | Opcode::Memmove
+                    | Opcode::AtomicLoad
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg
+                    | Opcode::VecMaskedLoad
+                    | Opcode::VecMaskedStore => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            mark_mb_touch(v, &val_slots, &mb_cand, &mut mb_has_touch);
+                        });
+                    }
+                    Opcode::Call | Opcode::Invoke => {
+                        let skip = if inst.op == Opcode::Invoke { 2 } else { 0 };
+                        for (arg_idx, &raw) in ops.iter().skip(skip).enumerate() {
+                            let v = ValueId::new(raw);
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                let non_cap =
+                                    call_arg_non_capturing(func, module, effects, &inst, arg_idx);
+                                for &s in slots {
+                                    let si = s.index();
+                                    if si < mb_cand.len() && mb_cand[si] {
+                                        if escapes[si] == EscapeKind::NoEscape || non_cap {
+                                            mb_has_touch[si] = true;
+                                        } else {
+                                            mb_cand[si] = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &s in slots {
+                                    if s.index() < mb_cand.len() {
+                                        mb_cand[s.index()] = false;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        for si in 0..num_slots {
+            if mb_cand[si] && mb_has_touch[si] {
+                is_mb_slot[si] = true;
+                candidates.push(SlotId::from_usize(si));
+            }
         }
     }
     if candidates.len() < 2 {
@@ -937,6 +1015,8 @@ fn color_stack_slots(
     }
 
     // Phase 2: Partition into exact bit-matrix tier (<= 8192) and interval-sweep fallback (> 8192).
+    // Multi-block unmarked slots stay strictly in the exact tier (never passed to the
+    // single-block interval-sweep fallback).
     let (exact_slots, fallback_slots) = if candidates.len() <= EXACT_MATRIX_LIMIT {
         (candidates, Vec::new())
     } else {
@@ -948,7 +1028,8 @@ fn color_stack_slots(
                 .then_with(|| sb.align.cmp(&sa.align))
                 .then_with(|| a.raw().cmp(&b.raw()))
         });
-        let fallback = candidates.split_off(EXACT_MATRIX_LIMIT);
+        let mut fallback = candidates.split_off(EXACT_MATRIX_LIMIT);
+        fallback.retain(|&s| !is_mb_slot[s.index()]);
         (candidates, fallback)
     };
 
@@ -962,9 +1043,12 @@ fn color_stack_slots(
     if exact_slots.len() >= 2 {
         let exact_groups = color_exact_tier(
             func,
+            module,
             cfg,
+            ptr_bytes,
             &val_slots,
             &exact_slots,
+            &is_mb_slot,
             &syn_starts_at,
             &syn_ends_at,
             &mut redundant_ends,
@@ -1238,11 +1322,15 @@ impl TriangularBitMatrix {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn color_exact_tier(
     func: &Function,
+    module: Option<&Module>,
     cfg: &CfgInfo,
+    ptr_bytes: u32,
     val_slots: &[Vec<SlotId>],
     exact_slots: &[SlotId],
+    is_mb_slot: &[bool],
     syn_starts_at: &FxHashMap<InstId, Vec<SlotId>>,
     syn_ends_at: &FxHashMap<InstId, Vec<SlotId>>,
     redundant_ends: &mut FxHashSet<InstId>,
@@ -1252,8 +1340,14 @@ fn color_exact_tier(
     let num_blocks = func.blocks.len();
 
     let mut slot_to_exact = vec![u32::MAX; func.slots.len()];
+    let mut is_mb_exact = vec![false; s_count];
+    let mut has_mb = false;
     for (ei, &sid) in exact_slots.iter().enumerate() {
         slot_to_exact[sid.index()] = ei as u32;
+        if is_mb_slot.get(sid.index()).copied().unwrap_or(false) {
+            is_mb_exact[ei] = true;
+            has_mb = true;
+        }
     }
 
     let last_word_mask = {
@@ -1474,7 +1568,10 @@ fn color_exact_tier(
                         {
                             for &sid in slots {
                                 let ei = slot_to_exact[sid.index()];
-                                if ei != u32::MAX && !test_bit(&cur_must, ei as usize) {
+                                if ei != u32::MAX
+                                    && !is_mb_exact[ei as usize]
+                                    && !test_bit(&cur_must, ei as usize)
+                                {
                                     exact_valid[ei as usize] = false;
                                 }
                             }
@@ -1507,17 +1604,179 @@ fn color_exact_tier(
         set_bit(&mut valid_mask, ei);
     }
 
+    // Optional exact forward-touched ∩ backward-used-before-kill liveness for strictly
+    // unmarked multi-block slots (`is_mb_exact`).
+    let (fwd_in, bwd_in, bwd_out, mb_block_events) = if has_mb {
+        let mut fwd_gen = vec![vec![0u64; words]; num_blocks];
+        let mut bwd_gen = vec![vec![0u64; words]; num_blocks];
+        let mut bwd_kill = vec![vec![0u64; words]; num_blocks];
+        type MbBlockEvent = (InstId, Vec<(usize, bool)>);
+        let mut mb_block_events: Vec<Vec<MbBlockEvent>> =
+            vec![Vec::new(); num_blocks];
+        let mut seen_in_inst: Vec<usize> = Vec::new();
+        for &bb in cfg.rpo() {
+            let bi = bb.index();
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                seen_in_inst.clear();
+                for ptr_val in mem_access_ptr_operands(func, &inst) {
+                    if ptr_val.is_valid()
+                        && let Some(slots) = val_slots.get(ptr_val.index())
+                    {
+                        for &sid in slots {
+                            let ei = slot_to_exact[sid.index()];
+                            if ei != u32::MAX && is_mb_exact[ei as usize] {
+                                let ei_u = ei as usize;
+                                if !seen_in_inst.contains(&ei_u) {
+                                    seen_in_inst.push(ei_u);
+                                }
+                            }
+                        }
+                    }
+                }
+                if seen_in_inst.is_empty() {
+                    continue;
+                }
+                let mut touches = Vec::with_capacity(seen_in_inst.len());
+                for &ei_u in &seen_in_inst {
+                    let sid = exact_slots[ei_u];
+                    let is_kill = inst.op != Opcode::Invoke
+                        && first_mem_unconditionally_kills_slot(
+                            func, module, val_slots, ptr_bytes, sid, iid,
+                        );
+                    set_bit(&mut fwd_gen[bi], ei_u);
+                    touches.push((ei_u, is_kill));
+                }
+                mb_block_events[bi].push((iid, touches));
+            }
+            for (_, touches) in mb_block_events[bi].iter().rev() {
+                for &(ei_u, is_kill) in touches {
+                    if is_kill {
+                        clear_bit(&mut bwd_gen[bi], ei_u);
+                        set_bit(&mut bwd_kill[bi], ei_u);
+                    } else {
+                        set_bit(&mut bwd_gen[bi], ei_u);
+                        clear_bit(&mut bwd_kill[bi], ei_u);
+                    }
+                }
+            }
+        }
+
+        let mut fwd_in = vec![vec![0u64; words]; num_blocks];
+        let mut fwd_out = vec![vec![0u64; words]; num_blocks];
+        fwd_out[0].copy_from_slice(&fwd_gen[0]);
+        let mut f_changed = true;
+        while f_changed {
+            f_changed = false;
+            for &bb in cfg.rpo() {
+                let bi = bb.index();
+                if bi == 0 {
+                    continue;
+                }
+                new_in.fill(0);
+                for &pred in cfg.preds(bb) {
+                    if !cfg.is_reachable(pred) {
+                        continue;
+                    }
+                    let pi = pred.index();
+                    for (dst, &src) in new_in.iter_mut().zip(&fwd_out[pi]) {
+                        *dst |= src;
+                    }
+                }
+                for (dst, (&in_w, &g_w)) in new_out
+                    .iter_mut()
+                    .zip(new_in.iter().zip(&fwd_gen[bi]))
+                {
+                    *dst = in_w | g_w;
+                }
+                if new_in != fwd_in[bi] {
+                    fwd_in[bi].copy_from_slice(&new_in);
+                }
+                if new_out != fwd_out[bi] {
+                    fwd_out[bi].copy_from_slice(&new_out);
+                    f_changed = true;
+                }
+            }
+        }
+
+        let mut bwd_in = vec![vec![0u64; words]; num_blocks];
+        let mut bwd_out = vec![vec![0u64; words]; num_blocks];
+        let mut b_changed = true;
+        while b_changed {
+            b_changed = false;
+            for &bb in cfg.rpo().iter().rev() {
+                let bi = bb.index();
+                new_out.fill(0);
+                for &succ in cfg.succs(bb) {
+                    if !cfg.is_reachable(succ) {
+                        continue;
+                    }
+                    let si = succ.index();
+                    for (dst, &src) in new_out.iter_mut().zip(&bwd_in[si]) {
+                        *dst |= src;
+                    }
+                }
+                for (((dst, &out_w), &k_w), &g_w) in new_in
+                    .iter_mut()
+                    .zip(&new_out)
+                    .zip(&bwd_kill[bi])
+                    .zip(&bwd_gen[bi])
+                {
+                    *dst = (out_w & !k_w) | g_w;
+                }
+                if new_out != bwd_out[bi] {
+                    bwd_out[bi].copy_from_slice(&new_out);
+                }
+                if new_in != bwd_in[bi] {
+                    bwd_in[bi].copy_from_slice(&new_in);
+                    b_changed = true;
+                }
+            }
+        }
+
+        (fwd_in, bwd_in, bwd_out, mb_block_events)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+
     // Build triangular interference matrix via linear sweep over reachable blocks.
     let mut matrix = TriangularBitMatrix::new(s_count);
     let mut live = vec![0u64; words];
+    let mut bwd_cur = if has_mb { vec![0u64; words] } else { Vec::new() };
+    let mut mb_after_bits: Vec<Vec<(usize, bool)>> = Vec::new();
 
     for &bb in cfg.rpo() {
         let bi = bb.index();
         for ((dst, &m_w), &v_w) in live.iter_mut().zip(&may_in[bi]).zip(&valid_mask) {
             *dst = m_w & v_w;
         }
+        if has_mb {
+            for ((dst, &f_w), &b_w) in live.iter_mut().zip(&fwd_in[bi]).zip(&bwd_in[bi]) {
+                *dst |= f_w & b_w;
+            }
+            let events = &mb_block_events[bi];
+            mb_after_bits.clear();
+            if !events.is_empty() {
+                bwd_cur.copy_from_slice(&bwd_out[bi]);
+                mb_after_bits.resize(events.len(), Vec::new());
+                for (ev_i, (_, touches)) in events.iter().enumerate().rev() {
+                    let after_vec = &mut mb_after_bits[ev_i];
+                    after_vec.reserve(touches.len());
+                    for &(ei_u, _) in touches {
+                        after_vec.push((ei_u, test_bit(&bwd_cur, ei_u)));
+                    }
+                    for &(ei_u, is_kill) in touches {
+                        if is_kill {
+                            clear_bit(&mut bwd_cur, ei_u);
+                        } else {
+                            set_bit(&mut bwd_cur, ei_u);
+                        }
+                    }
+                }
+            }
+        }
 
-        // At CFG merge points, slots live on distinct incoming branches may both appear in `may_in`.
+        // At CFG merge points, slots live on distinct incoming branches may both appear in `live`.
         let reachable_preds = cfg
             .preds(bb)
             .iter()
@@ -1536,6 +1795,7 @@ fn color_exact_tier(
             }
         }
 
+        let mut mb_ev_idx = 0usize;
         for iid in func.block_insts(bb) {
             if let Some(starts) = syn_starts_at.get(&iid) {
                 for &sid in starts {
@@ -1577,6 +1837,26 @@ fn color_exact_tier(
                 }
                 _ => {}
             }
+            if has_mb
+                && mb_ev_idx < mb_block_events[bi].len()
+                && mb_block_events[bi][mb_ev_idx].0 == iid
+            {
+                let after = &mb_after_bits[mb_ev_idx];
+                // Interfere every mb slot touched by `iid` against all live slots and each other
+                // (even for dead stores, so `iid` never clobbers another live slot).
+                for &(ei_u, _) in after {
+                    matrix.add_live_interferences(ei_u, &live);
+                    set_bit(&mut live, ei_u);
+                }
+                for &(ei_u, is_live_after) in after {
+                    if is_live_after {
+                        set_bit(&mut live, ei_u);
+                    } else {
+                        clear_bit(&mut live, ei_u);
+                    }
+                }
+                mb_ev_idx += 1;
+            }
             if let Some(ends) = syn_ends_at.get(&iid) {
                 for &sid in ends {
                     if sid.index() < slot_to_exact.len() {
@@ -1607,9 +1887,15 @@ fn color_exact_tier(
         let sid = exact_slots[ei];
         let slot = &func.slots[sid.index()];
         let deg = matrix.degree[ei];
+        let ei_is_mb = is_mb_exact[ei];
 
         let mut best_group: Option<(usize, u32)> = None;
         for (gi, g) in groups.iter().enumerate() {
+            // Never merge unbracketed multi-block slots (`born_live = true`, no lifetime
+            // markers) with explicit/synthetic lifetime-bracketed slots (`born_live = false`).
+            if g.is_mb != ei_is_mb {
+                continue;
+            }
             let waste = g.size.abs_diff(slot.size);
             if let Some((_, best_waste)) = best_group
                 && waste >= best_waste
@@ -1641,6 +1927,7 @@ fn color_exact_tier(
                 size: slot.size,
                 align: slot.align,
                 addr_taken: slot.addr_taken,
+                is_mb: ei_is_mb,
                 members: vec![ei as u32],
             });
         }
@@ -1896,6 +2183,7 @@ fn color_fallback_tier(
                 size: slot.size,
                 align: slot.align,
                 addr_taken: slot.addr_taken,
+                is_mb: false,
                 members: vec![iv.fb_idx],
             });
             gi
@@ -3024,6 +3312,178 @@ mod tests {
                 after.defined_func(fid).unwrap().slots.len(),
                 3,
                 "loop-carried unmarked slot read before write in a CFG cycle must NOT merge"
+            );
+        }
+    }
+
+    #[test]
+    fn hoisted_addr_and_multiblock_unmarked_slots_color_soundly() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = default_cfg();
+
+        // 1. Unmarked single-block slots with `AddrOfSlot` hoisted into `bb0` merge cleanly.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "hoisted_addr_unmarked",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let s0 = fb.create_slot(16, 8);
+                let s1 = fb.create_slot(16, 8);
+                let bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.jump(bb1);
+
+                fb.switch_to_block(bb1);
+                fb.store(p0, a, 8);
+                let v0 = fb.load(p0, TypeId::I64, 8);
+                fb.store(p1, b, 8);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                let sum = fb.add(v0, v1);
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &StackColoringPass,
+                fid,
+                &[InterpValue::i64(11), InterpValue::i64(31)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                1,
+                "unmarked single-block slots with hoisted AddrOfSlot must merge"
+            );
+        }
+
+        // 2. Disjoint multi-block unmarked slots on `then` vs `else` branches merge cleanly.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "disjoint_multiblock_unmarked",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let x = fb.param(1);
+                let s0 = fb.create_slot(16, 8);
+                let s1 = fb.create_slot(16, 8);
+                let bb0 = fb.create_block();
+                let t1 = fb.create_block();
+                let t2 = fb.create_block();
+                let f1 = fb.create_block();
+                let f2 = fb.create_block();
+                let merge = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.branch(cond, t1, f1);
+
+                fb.switch_to_block(t1);
+                fb.store(p0, x, 8);
+                fb.jump(t2);
+                fb.switch_to_block(t2);
+                let vt = fb.load(p0, TypeId::I64, 8);
+                fb.jump(merge);
+
+                fb.switch_to_block(f1);
+                let c7 = fb.const_int(TypeId::I64, 7);
+                let y = fb.add(x, c7);
+                fb.store(p1, y, 8);
+                fb.jump(f2);
+                fb.switch_to_block(f2);
+                let vf = fb.load(p1, TypeId::I64, 8);
+                fb.jump(merge);
+
+                fb.switch_to_block(merge);
+                let (_, res) = fb.phi(TypeId::I64, &[(t2, vt), (f2, vf)]);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for c in [true, false] {
+                let after = diff_check_pass(
+                    &module,
+                    &StackColoringPass,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::i64(20)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    after.defined_func(fid).unwrap().slots.len(),
+                    1,
+                    "disjoint multi-block unmarked slots must merge"
+                );
+            }
+        }
+
+        // 3. Overlapping multi-block unmarked slots MUST NOT merge.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "overlapping_multiblock_unmarked",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let s0 = fb.create_slot(8, 8);
+                let s1 = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                let bb2 = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.store(p0, a, 8);
+                fb.jump(bb1);
+
+                fb.switch_to_block(bb1);
+                fb.store(p1, b, 8);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                fb.jump(bb2);
+
+                fb.switch_to_block(bb2);
+                let v0 = fb.load(p0, TypeId::I64, 8);
+                let diff = fb.sub(v0, v1);
+                fb.ret(&[diff]);
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &StackColoringPass,
+                fid,
+                &[InterpValue::i64(50), InterpValue::i64(13)],
+                cfg,
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                2,
+                "overlapping multi-block unmarked slots must NOT merge"
             );
         }
     }

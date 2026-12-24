@@ -406,23 +406,27 @@ fn maybe_adopt_restored_hot_shape(
 ///
 /// - Only reuses `discovered.all_files` when `cwd == discovered.canon_cwd` so symlinked
 ///   lexical `cwd`s fall back to walking lexical ancestors.
-/// - On Windows, returns `None` for both `CastRequest` overrides so `CastPlan` uses raw
+/// - On Windows, returns `None` for all three `CastRequest` overrides so `CastPlan` uses raw
 ///   `std::fs::canonicalize` (`\\?\`) paths consistently across `cwd`, `checkout_top`,
 ///   `yard`, and `cargo_config_paths`.
+type CastConfigOverrides = (Option<Vec<PathBuf>>, Option<Vec<(PathBuf, Vec<u8>)>>, Option<PathBuf>);
+
 fn cast_request_config_overrides(
     cwd: &Path,
     ctx_configs: Option<&crate::toolfacts::cargo_layout::DiscoveredConfigs>,
-) -> (Option<Vec<PathBuf>>, Option<PathBuf>) {
+) -> CastConfigOverrides {
     #[cfg(windows)]
     {
         let _ = (cwd, ctx_configs);
-        (None, None)
+        (None, None, None)
     }
     #[cfg(not(windows))]
     {
-        let config_paths_for_cast = ctx_configs.filter(|d| cwd == d.canon_cwd).map(|d| d.all_files.clone());
+        let matching = ctx_configs.filter(|d| cwd == d.canon_cwd);
+        let config_paths_for_cast = matching.map(|d| d.all_files.clone());
+        let config_contents_for_cast = matching.and_then(|d| d.raw_config_contents());
         let canon_cwd_for_cast = ctx_configs.map(|d| d.canon_cwd.clone());
-        (config_paths_for_cast, canon_cwd_for_cast)
+        (config_paths_for_cast, config_contents_for_cast, canon_cwd_for_cast)
     }
 }
 
@@ -876,7 +880,7 @@ impl BuildErrand<'_> {
         refresh_setup(&mut plan, &policy);
 
         let quiet = quiet_of(&words);
-        let (config_paths_for_cast, canon_cwd_for_cast) =
+        let (config_paths_for_cast, config_contents_for_cast, canon_cwd_for_cast) =
             cast_request_config_overrides(&ctx.cwd, ctx_configs.as_ref());
         let raw_facts = cargo_facts::ProjectFacts::with_configs(
             cargo_home.clone(),
@@ -959,6 +963,7 @@ impl BuildErrand<'_> {
                 cwd: &ctx.cwd,
                 facts: &facts,
                 cargo_config_paths: config_paths_for_cast.as_deref(),
+                cargo_config_contents: config_contents_for_cast.as_deref(),
                 canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
             cast = depot.plan_cast(&request);
@@ -1165,6 +1170,7 @@ impl BuildErrand<'_> {
                     cwd: &ctx.cwd,
                     facts: &facts,
                     cargo_config_paths: config_paths_for_cast.as_deref(),
+                    cargo_config_contents: config_contents_for_cast.as_deref(),
                     canonical_cwd: canon_cwd_for_cast.as_deref(),
                 };
                 cast = depot.plan_cast(&request);
@@ -1864,23 +1870,49 @@ mod tests {
     #[test]
     fn cast_request_config_overrides_guards_lexical_cwd_and_windows_verbatim_paths() {
         let base = crate::chores::burrow::scratch_den("cast-req-overrides");
+        let dot_cargo = base.join(".cargo");
+        std::fs::create_dir_all(&dot_cargo).unwrap();
+        let cfg_path = dot_cargo.join("config.toml");
+        let raw_cfg = b"[build]\njobs = 2\r\n";
+        std::fs::write(&cfg_path, raw_cfg).unwrap();
         let canon = crate::toolfacts::cargo_layout::canonical_clean(&base);
         let discovered = crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon, None);
 
-        // Matching canonical cwd reuses cast overrides off Windows.
-        let (cast_cfg, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
+        // Before `parsed_docs()` populates the OnceCell, `raw_config_contents()` returns `None` (no extra IO).
+        let (cast_cfg_unloaded, cast_contents_unloaded, _) =
+            cast_request_config_overrides(&canon, Some(&discovered));
+        assert!(cast_contents_unloaded.is_none());
+        if !cfg!(windows) {
+            assert!(cast_cfg_unloaded.is_some());
+        }
+
+        // Once loaded, matching canonical cwd reuses exact raw bytes off Windows.
+        // Ancestor dirs above `temp_dir()` (e.g. `%USERPROFILE%\.cargo\config.toml`) may also exist.
+        assert!(!discovered.parsed_docs().is_empty());
+        let (cast_cfg, cast_contents, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
         if cfg!(windows) {
             assert!(cast_cfg.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_paths");
+            assert!(cast_contents.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_contents");
             assert!(cast_cwd.is_none(), "Windows must not pass stripped paths into CastRequest::canonical_cwd");
         } else {
             assert!(cast_cfg.is_some());
+            let expected_cfg = canon.join(".cargo").join("config.toml");
+            let contents = cast_contents.expect("loaded Parsed config provides raw bytes");
+            assert_eq!(contents.first(), Some(&(expected_cfg, raw_cfg.to_vec())));
             assert_eq!(cast_cwd.as_deref(), Some(canon.as_path()));
         }
 
-        // Lexical cwd differing from canonical cwd must not reuse `discovered.all_files`.
+        // Invalid TOML forces fallback (`raw_config_contents() == None`).
+        std::fs::write(&cfg_path, b"not valid toml {{{").unwrap();
+        let bad_discovered = crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon, None);
+        let _ = bad_discovered.parsed_docs();
+        assert!(bad_discovered.raw_config_contents().is_none());
+
+        // Lexical cwd differing from canonical cwd must not reuse `discovered.all_files` or raw bytes.
         let non_canon = base.join("other");
-        let (cast_cfg2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
+        let (cast_cfg2, cast_contents2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
         assert!(cast_cfg2.is_none());
+        assert!(cast_contents2.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -198,6 +198,18 @@ impl KnownBits {
                 let (bz, bo) = self.get(ValueId::new(ops[1]), mask);
                 known_bits_add(az, ao, bz, bo, mask)
             }
+            Opcode::Phi => {
+                let mut z = mask;
+                let mut o = mask;
+                let mut any = false;
+                func.for_each_phi_incoming(inst, |_, inc_v| {
+                    let (iz, io) = self.get(inc_v, mask);
+                    z &= iz;
+                    o &= io;
+                    any = true;
+                });
+                if any { (z, o) } else { (0, 0) }
+            }
             _ => (0, 0),
         }
     }
@@ -2974,6 +2986,13 @@ fn try_combine_inst(
             {
                 return Some(act);
             }
+            // Fold relational `ICmp(pred, Select(cond, tv, fv), C)` when both arms resolve
+            // against `C` via constants or `KnownBits` (e.g. `select cond, -1, (zext b) <s 0 -> cond`).
+            if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+                && let Some(act) = try_fold_select_cmp_const(func, kb, pred, a, b, bits)
+            {
+                return Some(act);
+            }
             None
         }
         Opcode::FCmp if res_ty == TypeId::I1 && ops.len() >= 2 => {
@@ -3724,6 +3743,46 @@ fn try_canonicalize_shifted_mask_icmp(
     };
     if mask_raw == 0 {
         return None;
+    }
+    // Bit-level `f64::is_finite` / `f32::is_finite` on `Bitcast(float -> int)`:
+    // `(bitcast(f) & 0x7ff0_0000_0000_0000) ==/!= 0x7ff0_0000_0000_0000` (and `f32` `0x7f80_0000`)
+    // folds straight to `(bitcast(f) << 1) >=u/<u (exp_all_ones << (mant_bits + 1))`.
+    if let Some(f_val) = match_float_bitcast_src(func, x, op_ty) {
+        let exp_is_finite_mask = match op_ty {
+            TypeId::I64 => {
+                mask_raw == 0x7ff0_0000_0000_0000
+                    && cmp_raw == 0x7ff0_0000_0000_0000
+                    && func.value_type(f_val) == Some(TypeId::F64)
+            }
+            TypeId::I32 => {
+                mask_raw == 0x7f80_0000
+                    && cmp_raw == 0x7f80_0000
+                    && func.value_type(f_val) == Some(TypeId::F32)
+            }
+            _ => false,
+        };
+        if exp_is_finite_mask {
+            let threshold = if op_ty == TypeId::I64 {
+                0x7ffu128 << 53
+            } else {
+                0xffu128 << 24
+            };
+            return Some(Action::RewriteFloatIsFinite {
+                x: f_val,
+                int_ty: op_ty,
+                threshold,
+                pred: if pred == ICmpPred::Eq {
+                    ICmpPred::Uge
+                } else {
+                    ICmpPred::Ult
+                },
+            });
+        }
+    }
+    // Handle `((bitcast(f) >> 52) & 0x7ff) ==/!= 0x7ff` (and `f32` `>> 23 & 0xff ==/!= 0xff`)
+    // before the `lsb == 0` guard.
+    if let Some(act) = try_fold_shifted_exp_is_finite(func, pred, op_ty, a, b) {
+        return Some(act);
     }
     let lsb = mask_raw.trailing_zeros();
     if lsb == 0 || lsb >= u32::from(bits) {
@@ -5361,6 +5420,250 @@ fn try_fold_three_way_cmp_zero(
         lhs,
         rhs,
     })
+}
+
+fn match_float_bitcast_src(func: &Function, v: ValueId, int_ty: TypeId) -> Option<ValueId> {
+    let def = defining_inst(func, v)?;
+    if def.op != Opcode::Bitcast {
+        return None;
+    }
+    let src = ValueId::new(*func.inst_raw_operands(&def).first()?);
+    let expected_fty = match int_ty {
+        TypeId::I64 => TypeId::F64,
+        TypeId::I32 => TypeId::F32,
+        _ => return None,
+    };
+    (func.value_type(src) == Some(expected_fty)).then_some(src)
+}
+
+/// Folds `((bitcast(f) >> 52) & 0x7ff) ==/!= 0x7ff` (and `f32` `>> 23 & 0xff ==/!= 0xff`)
+/// into `(bitcast(f) << 1) >=u/<u (exp_all_ones << (mant_bits + 1))`.
+fn try_fold_shifted_exp_is_finite(
+    func: &Function,
+    pred: ICmpPred,
+    op_ty: TypeId,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    let (exp_mask, shift, threshold) = match op_ty {
+        TypeId::I64 => (0x7ffu128, 52u128, 0x7ffu128 << 53),
+        TypeId::I32 => (0xffu128, 23u128, 0xffu128 << 24),
+        _ => return None,
+    };
+    let (val, cmp_c) = if let Some((c, _)) = const_int_of(func, b) {
+        (a, c)
+    } else if let Some((c, _)) = const_int_of(func, a) {
+        (b, c)
+    } else {
+        return None;
+    };
+    if cmp_c != exp_mask {
+        return None;
+    }
+    let and_def = defining_inst(func, val)?;
+    if and_def.op != Opcode::And {
+        return None;
+    }
+    let and_ops = func.inst_raw_operands(&and_def);
+    if and_ops.len() < 2 {
+        return None;
+    }
+    let (shifted, m) = if let Some((cm, _)) = const_int_of(func, ValueId::new(and_ops[1])) {
+        (ValueId::new(and_ops[0]), cm)
+    } else if let Some((cm, _)) = const_int_of(func, ValueId::new(and_ops[0])) {
+        (ValueId::new(and_ops[1]), cm)
+    } else {
+        return None;
+    };
+    if m != exp_mask {
+        return None;
+    }
+    let shr_def = defining_inst(func, shifted)?;
+    if shr_def.op != Opcode::LShr {
+        return None;
+    }
+    let shr_ops = func.inst_raw_operands(&shr_def);
+    if shr_ops.len() < 2 || const_int_of(func, ValueId::new(shr_ops[1])).map(|(c, _)| c) != Some(shift)
+    {
+        return None;
+    }
+    let f_val = match_float_bitcast_src(func, ValueId::new(shr_ops[0]), op_ty)?;
+    Some(Action::RewriteFloatIsFinite {
+        x: f_val,
+        int_ty: op_ty,
+        threshold,
+        pred: if pred == ICmpPred::Eq {
+            ICmpPred::Uge
+        } else {
+            ICmpPred::Ult
+        },
+    })
+}
+
+fn eval_icmp_known_const(
+    func: &Function,
+    kb: &mut LazyKnownBits<'_>,
+    pred: ICmpPred,
+    val: ValueId,
+    ck: u128,
+    bits: u8,
+) -> Option<bool> {
+    let mask = mask_bits(u128::MAX, bits);
+    let ck_m = ck & mask;
+    if let Some((cv, _)) = const_int_of(func, val) {
+        return Some(eval_icmp(pred, cv & mask, ck_m, bits));
+    }
+    let (vz, vo) = kb.get(func, val, mask);
+    let umin = vo;
+    let umax = (!vz) & mask;
+    match pred {
+        ICmpPred::Eq => {
+            if (ck_m & vz) != 0 || ((!ck_m & mask) & vo) != 0 {
+                Some(false)
+            } else if umin == umax {
+                Some(umin == ck_m)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ne => {
+            if (ck_m & vz) != 0 || ((!ck_m & mask) & vo) != 0 {
+                Some(true)
+            } else if umin == umax {
+                Some(umin != ck_m)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ult => {
+            if umax < ck_m {
+                Some(true)
+            } else if umin >= ck_m {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ule => {
+            if umax <= ck_m {
+                Some(true)
+            } else if umin > ck_m {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ugt => {
+            if umin > ck_m {
+                Some(true)
+            } else if umax <= ck_m {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Uge => {
+            if umin >= ck_m {
+                Some(true)
+            } else if umax < ck_m {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge => {
+            let sign_bit = 1u128 << (bits - 1);
+            let (smin, smax) = if (vz & sign_bit) != 0 {
+                (umin as i128, umax as i128)
+            } else if (vo & sign_bit) != 0 {
+                (sign_extend_bits(umin, bits), sign_extend_bits(umax, bits))
+            } else {
+                (
+                    sign_extend_bits(umin | sign_bit, bits),
+                    sign_extend_bits(umax & !sign_bit, bits),
+                )
+            };
+            let cs = sign_extend_bits(ck_m, bits);
+            match pred {
+                ICmpPred::Slt => {
+                    if smax < cs {
+                        Some(true)
+                    } else if smin >= cs {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                ICmpPred::Sle => {
+                    if smax <= cs {
+                        Some(true)
+                    } else if smin > cs {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                ICmpPred::Sgt => {
+                    if smin > cs {
+                        Some(true)
+                    } else if smax <= cs {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                ICmpPred::Sge => {
+                    if smin >= cs {
+                        Some(true)
+                    } else if smax < cs {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn try_fold_select_cmp_const(
+    func: &Function,
+    kb: &mut LazyKnownBits<'_>,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+    bits: u8,
+) -> Option<Action> {
+    let (val, ck, eff_pred) = if let Some((c, _)) = const_int_of(func, b) {
+        (a, c, pred)
+    } else if let Some((c, _)) = const_int_of(func, a) {
+        (b, c, swap_icmp_pred(pred))
+    } else {
+        return None;
+    };
+    let def = defining_inst(func, val)?;
+    if def.op != Opcode::Select {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&def);
+    if ops.len() < 3 {
+        return None;
+    }
+    let cond = ValueId::new(ops[0]);
+    let tv = ValueId::new(ops[1]);
+    let fv = ValueId::new(ops[2]);
+    let t_res = eval_icmp_known_const(func, kb, eff_pred, tv, ck, bits)?;
+    let f_res = eval_icmp_known_const(func, kb, eff_pred, fv, ck, bits)?;
+    match (t_res, f_res) {
+        (true, true) => Some(Action::ReplaceWithConst(TypeId::I1, 1)),
+        (false, false) => Some(Action::ReplaceWithConst(TypeId::I1, 0)),
+        (true, false) => Some(Action::ReplaceWithValue(cond)),
+        (false, true) => Some(Action::RewriteUnary {
+            op: Opcode::Not,
+            src: cond,
+        }),
+    }
 }
 
 fn try_fold_eq_select_or_zext_bool(
@@ -9678,5 +9981,230 @@ mod tests {
                 .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
             "impossible outside-mask bits must fold ICmp to ConstInt"
         );
+    }
+
+    #[test]
+    fn instcombine_folds_phi_and_1_ordering_selects_and_float_bitcast_is_finite() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+
+        // 1. `And(Phi([0, 1, ZExt(b)]), 1)` eliminates redundant `And`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "phi_and_1",
+                vec![TypeId::I1, TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let c = fb.param(0);
+                let b = fb.param(1);
+                let bb0 = fb.create_block();
+                let t = fb.create_block();
+                let e = fb.create_block();
+                let m = fb.create_block();
+                fb.switch_to_block(bb0);
+                fb.branch(c, t, e);
+                fb.switch_to_block(t);
+                let z = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                fb.jump(m);
+                fb.switch_to_block(e);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.jump(m);
+                fb.switch_to_block(m);
+                let (_, pv) = fb.phi(TypeId::I64, &[(t, z), (e, one)]);
+                let mask1 = fb.const_int(TypeId::I64, 1);
+                let masked = fb.binop(Opcode::And, InstFlags::NONE, pv, mask1);
+                fb.ret(&[masked]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for (c, b) in [(true, false), (true, true), (false, false)] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::bool_val(b)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !(0..f.blocks.len()).any(|bi| {
+                        f.block_insts(BlockId::from_usize(bi))
+                            .any(|iid| f.insts[iid.index()].op == Opcode::And)
+                    }),
+                    "And(Phi({{0, 1}}), 1) must fold away"
+                );
+            }
+        }
+
+        // 2. `Ordering` (`memcmp < 0`) `Select(cond, -1i8, ZExt(b))` checks:
+        //    - `eq 0xfe` -> constant `false`
+        //    - `slt (sext i8 -> i64 ...), 0` -> `cond`
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "ordering_eq_fe",
+                vec![TypeId::I1, TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let c = fb.param(0);
+                let b = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let neg1 = fb.const_int(TypeId::I8, 0xff);
+                let bz = fb.cast(Opcode::ZExt, b, TypeId::I8);
+                let ord = fb.select(c, neg1, bz);
+                let fe = fb.const_int(TypeId::I8, 0xfe);
+                let cmp = fb.icmp(ICmpPred::Eq, ord, fe);
+                fb.ret(&[cmp]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for (c, b) in [(false, false), (false, true), (true, false), (true, true)] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::bool_val(b)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                    "Select(c, 0xff, ZExt(b)) == 0xfe must fold to false"
+                );
+            }
+        }
+
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "ordering_sext_slt_zero",
+                vec![TypeId::I1, TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let c = fb.param(0);
+                let b = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let neg1 = fb.const_int(TypeId::I8, 0xff);
+                let bz = fb.cast(Opcode::ZExt, b, TypeId::I8);
+                let ord = fb.select(c, neg1, bz);
+                let ord64 = fb.cast(Opcode::SExt, ord, TypeId::I64);
+                let z0 = fb.const_zero(TypeId::I64);
+                let cmp = fb.icmp(ICmpPred::Slt, ord64, z0);
+                fb.ret(&[cmp]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for (c, b) in [(false, false), (false, true), (true, false), (true, true)] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::bool_val(b)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| matches!(f.insts[iid.index()].op, Opcode::SExt | Opcode::ICmp)),
+                    "SExt(Select(c, -1i8, ZExt(b))) <s 0 must fold directly to c"
+                );
+            }
+        }
+
+        // 3. Bit-level `f64` and `f32` `is_finite` on `Bitcast` fold to `(bits << 1) <u threshold`.
+        for (is_f64, shifted) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut mb = ModuleBuilder::new(target);
+            let fty = if is_f64 { TypeId::F64 } else { TypeId::F32 };
+            let ity = if is_f64 { TypeId::I64 } else { TypeId::I32 };
+            let fid = mb.declare_function(
+                "bit_is_finite",
+                vec![fty],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let bits = fb.cast(Opcode::Bitcast, x, ity);
+                let cmp = if shifted {
+                    let sh = fb.const_int(ity, if is_f64 { 52 } else { 23 });
+                    let m = fb.const_int(ity, if is_f64 { 0x7ff } else { 0xff });
+                    let shr = fb.binop(Opcode::LShr, InstFlags::NONE, bits, sh);
+                    let exp = fb.binop(Opcode::And, InstFlags::NONE, shr, m);
+                    fb.icmp(ICmpPred::Ne, exp, m)
+                } else {
+                    let m = fb.const_int(
+                        ity,
+                        if is_f64 {
+                            0x7ff0_0000_0000_0000
+                        } else {
+                            0x7f80_0000
+                        },
+                    );
+                    let exp = fb.binop(Opcode::And, InstFlags::NONE, bits, m);
+                    fb.icmp(ICmpPred::Ne, exp, m)
+                };
+                fb.ret(&[cmp]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let vals: Vec<InterpValue> = if is_f64 {
+                vec![
+                    InterpValue::f64(0.0),
+                    InterpValue::f64(-1.5),
+                    InterpValue::f64(f64::INFINITY),
+                    InterpValue::f64(f64::NEG_INFINITY),
+                    InterpValue::f64(f64::NAN),
+                ]
+            } else {
+                vec![
+                    InterpValue::f32(0.0),
+                    InterpValue::f32(-1.5),
+                    InterpValue::f32(f32::INFINITY),
+                    InterpValue::f32(f32::NEG_INFINITY),
+                    InterpValue::f32(f32::NAN),
+                ]
+            };
+            for v in vals {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[v],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                let ops: Vec<Opcode> = f
+                    .block_insts(BlockId::new(0))
+                    .map(|iid| f.insts[iid.index()].op)
+                    .collect();
+                assert!(
+                    ops.contains(&Opcode::Shl) && !ops.contains(&Opcode::And),
+                    "float bitcast is_finite (is_f64={is_f64}, shifted={shifted}) must fold to Shl+ICmp, got {ops:?}"
+                );
+            }
+        }
     }
 }

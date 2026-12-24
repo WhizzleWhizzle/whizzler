@@ -5,8 +5,8 @@
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
-    AsmOperandKind, BlockId, EhAux, Function, Inst, InstId, InstLink, Module, Opcode, ValueFlags,
-    ValueId,
+    AsmOperandKind, BlockId, EhAux, Function, Inst, InstFlags, InstId, InstLink, Module, Opcode,
+    ValueFlags, ValueId,
 };
 use wz_target::OptLevel;
 
@@ -75,11 +75,11 @@ impl FunctionPass for SinkColdDefsPass {
         }
 
         let mut any_changed = false;
+        let mut split_any_edge = false;
 
         if func.blocks.len() >= 2 {
-            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
-
             if has_addr_candidate {
+                let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                 // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
                 // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
                 for _ in 0..4 {
@@ -90,12 +90,24 @@ impl FunctionPass for SinkColdDefsPass {
                 }
             }
 
-            if has_exit_candidate && !loops.loops.is_empty() {
+            if has_exit_candidate {
                 for _ in 0..4 {
-                    if !sink_loop_exit_only_defs(func, cfg, dom, loops) {
+                    let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                    if loops.loops.is_empty() {
                         break;
                     }
-                    any_changed = true;
+                    match sink_loop_exit_only_defs(func, cfg, dom, loops) {
+                        ExitSinkOutcome::Unchanged => break,
+                        ExitSinkOutcome::Moved => {
+                            any_changed = true;
+                        }
+                        ExitSinkOutcome::SplitEdges => {
+                            any_changed = true;
+                            split_any_edge = true;
+                            func.recompute_cfg();
+                            analyses.invalidate(PreservedAnalyses::CALL_GRAPH);
+                        }
+                    }
                 }
             }
         }
@@ -106,10 +118,12 @@ impl FunctionPass for SinkColdDefsPass {
             any_changed = true;
         }
 
-        if any_changed {
-            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
-        } else {
+        if !any_changed {
             Ok(PreservedAnalyses::ALL)
+        } else if split_any_edge {
+            Ok(PreservedAnalyses::CALL_GRAPH)
+        } else {
+            Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
         }
     }
 }
@@ -404,55 +418,169 @@ fn sink_one_round(
     moved_any
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ExitSinkOutcome {
+    Unchanged,
+    Moved,
+    SplitEdges,
+}
+
+fn inst_operands_dominate_block(
+    func: &Function,
+    dom: &DomTree,
+    op_buf: &[ValueId],
+    target_bb: BlockId,
+    insert_before: Option<InstId>,
+) -> bool {
+    op_buf.iter().all(|&op| {
+        let Some(meta) = func.value_meta(op) else {
+            return false;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return true;
+        }
+        let op_iid = InstId::new(meta.def);
+        let op_bb = func.inst_links[op_iid.index()].block;
+        if op_bb.is_invalid() {
+            return false;
+        }
+        if op_bb == target_bb {
+            insert_before.is_some_and(|ib| appears_before(func, target_bb, op_iid, ib))
+        } else {
+            dom.dominates(op_bb, target_bb)
+        }
+    })
+}
+
+fn clone_pure_inst_before(func: &mut Function, src_inst: Inst, before: InstId) -> ValueId {
+    let ty = func.values[src_inst.result.index()].ty;
+    let next_iid = func.insts.len() as u32;
+    let new_val = func.alloc_value(next_iid, ty, ValueFlags::NONE);
+    let raw_ops: Vec<u32> = func.inst_raw_operands(&src_inst).to_vec();
+    let (ops_start, ops_len) = func.push_operands(&raw_ops);
+    func.insert_inst_before(
+        before,
+        Inst {
+            op: src_inst.op,
+            flags: src_inst.flags,
+            result: new_val,
+            ops_start,
+            ops_len,
+            aux: src_inst.aux,
+        },
+    );
+    new_val
+}
+
+fn replace_phi_incoming_val(
+    func: &mut Function,
+    phi_iid: InstId,
+    pred: BlockId,
+    old_val: ValueId,
+    new_val: ValueId,
+) {
+    let inst = func.insts[phi_iid.index()];
+    let (start, len) = crate::passes::util::operand_pool_span(func, &inst);
+    let mut i = 0;
+    while i + 1 < len {
+        if BlockId::new(func.operand_pool[start + i]) == pred
+            && ValueId::new(func.operand_pool[start + i + 1]) == old_val
+        {
+            func.operand_pool[start + i + 1] = new_val.raw();
+        }
+        i += 2;
+    }
+}
+
+fn rename_all_phi_preds(func: &mut Function, bb: BlockId, old_pred: BlockId, new_pred: BlockId) {
+    let mut cur = func.blocks[bb.index()].first_inst;
+    while cur.is_valid() {
+        let inst = func.insts[cur.index()];
+        let next = func.inst_links[cur.index()].next;
+        if inst.op != Opcode::Phi {
+            break;
+        }
+        let (start, len) = crate::passes::util::operand_pool_span(func, &inst);
+        let mut i = 0;
+        while i + 1 < len {
+            if BlockId::new(func.operand_pool[start + i]) == old_pred {
+                func.operand_pool[start + i] = new_pred.raw();
+            }
+            i += 2;
+        }
+        cur = next;
+    }
+}
+
+fn is_non_eh_block(func: &Function, bb: BlockId) -> bool {
+    let first_non_phi = func
+        .block_insts(bb)
+        .find(|&iid| func.insts[iid.index()].op != Opcode::Phi);
+    match first_non_phi {
+        Some(fi) => {
+            let fop = func.insts[fi.index()].op;
+            !fop.is_eh_pad() && fop != Opcode::CatchSwitch
+        }
+        None => false,
+    }
+}
+
 /// Sinks loop-exit-only pure instructions (`PtrOffset`, `Add`, `Sub`, `ICmp`, `Select`,
-/// `ZExt`, `SExt`, `Trunc`, `Bitcast`) whose live uses are all outside the loop and
-/// dominated by a single-predecessor exit block (`cfg.preds(exit_bb) == [exiting_bb]`).
+/// `ZExt`, `SExt`, `Trunc`, `Bitcast`) out of loops in three sound ways:
+/// 1. Into a single-predecessor exit block dominating all live uses.
+/// 2. Onto exiting `Branch -> Phi` critical edges (for multi-predecessor match-exit blocks
+///    like `memchr`/`memchr2`/`memchr3` NEON scan loops, creating at most 1 cold edge block
+///    per `(pred, exit_bb)` and cloning cheap pure defs across `<= 4` edges).
+/// 3. Cloning cheap `PtrOffset`/`Add`/`Sub` defs into `2..=4` disjoint single-predecessor
+///    exit blocks when no single exit dominates every use.
 fn sink_loop_exit_only_defs(
     func: &mut Function,
     cfg: &CfgInfo,
     dom: &DomTree,
     loops: &LoopForest,
-) -> bool {
+) -> ExitSinkOutcome {
     let mut moved_any = false;
     let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
+    let mut edge_blocks: FxHashMap<(BlockId, BlockId), BlockId> = FxHashMap::default();
 
     for lp in loops.loops.iter().rev() {
         let loop_blocks: rustc_hash::FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
 
         // Collect unique single-predecessor non-EH exit blocks.
         let mut single_pred_exits: Vec<(BlockId, BlockId)> = Vec::new();
+        let mut has_any_branch_exit = false;
         for &bb in &lp.blocks {
             let term_id = func.blocks[bb.index()].last_inst;
-            if term_id.is_invalid() || func.insts[term_id.index()].op == Opcode::Invoke {
+            if term_id.is_invalid() {
                 continue;
             }
+            let term = &func.insts[term_id.index()];
+            if term.op == Opcode::Invoke {
+                continue;
+            }
+            let is_split_branch = term.op == Opcode::Branch && {
+                let tops = func.inst_raw_operands(term);
+                tops.len() >= 3 && tops[1] != tops[2]
+            };
             for &succ in cfg.succs(bb) {
-                if loop_blocks.contains(&succ) {
+                if loop_blocks.contains(&succ) || loops.loop_depth(succ) >= lp.depth {
                     continue;
                 }
-                if cfg.preds(succ) != [bb] || !dom.dominates(bb, succ) {
+                if !is_non_eh_block(func, succ) {
                     continue;
                 }
-                if loops.loop_depth(succ) >= lp.depth {
-                    continue;
+                if is_split_branch {
+                    has_any_branch_exit = true;
                 }
-                let first_non_phi = func
-                    .block_insts(succ)
-                    .find(|&iid| func.insts[iid.index()].op != Opcode::Phi);
-                if let Some(fi) = first_non_phi {
-                    let fop = func.insts[fi.index()].op;
-                    if fop.is_eh_pad() || fop == Opcode::CatchSwitch {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-                if !single_pred_exits.contains(&(bb, succ)) {
+                if cfg.preds(succ) == [bb]
+                    && dom.dominates(bb, succ)
+                    && !single_pred_exits.contains(&(bb, succ))
+                {
                     single_pred_exits.push((bb, succ));
                 }
             }
         }
-        if single_pred_exits.is_empty() {
+        if single_pred_exits.is_empty() && !has_any_branch_exit {
             continue;
         }
 
@@ -516,6 +644,7 @@ fn sink_loop_exit_only_defs(
             }
         }
 
+        let mut split_in_loop = false;
         for iid in candidates {
             let def_bb = func.inst_links[iid.index()].block;
             if def_bb.is_invalid() || !loop_blocks.contains(&def_bb) {
@@ -529,80 +658,293 @@ fn sink_loop_exit_only_defs(
             if sites.is_empty() {
                 continue;
             }
-            // Every live use must be outside `loop_blocks`.
-            if sites
+
+            let any_in_loop_non_phi = sites
                 .iter()
-                .any(|&(dom_bb, _, _, _)| loop_blocks.contains(&dom_bb))
-            {
-                continue;
-            }
-
-            // Pick a single-predecessor exit block that dominates every use site (and never
-            // sinks after a Phi in `exit_bb` itself).
-            let mut target_exit: Option<BlockId> = None;
-            for &(_, exit_bb) in &single_pred_exits {
-                let all_dom = sites.iter().all(|&(dom_bb, inst_bb, _, is_phi)| {
-                    if is_phi && inst_bb == exit_bb {
-                        return false;
+                .any(|&(dom_bb, inst_bb, _, is_phi)| {
+                    if is_phi {
+                        loop_blocks.contains(&inst_bb)
+                    } else {
+                        loop_blocks.contains(&dom_bb)
                     }
-                    dom.dominates(exit_bb, dom_bb)
                 });
-                if all_dom {
-                    target_exit = Some(exit_bb);
-                    break;
-                }
-            }
-            let Some(exit_bb) = target_exit else {
-                continue;
-            };
-            let Some(insert_before) = find_insert_point(func, exit_bb, res) else {
-                continue;
-            };
-            if insert_before == iid {
+            if any_in_loop_non_phi {
                 continue;
             }
 
-            // Verify every SSA operand dominates the insertion point in `exit_bb`.
             op_buf.clear();
             for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
-            let operands_ok = op_buf.iter().all(|&op| {
-                let Some(meta) = func.value_meta(op) else {
-                    return false;
-                };
-                if meta.flags.contains(ValueFlags::IS_PARAM) {
-                    return true;
+
+            // Shape 1: single-predecessor exit dominating every live use (including Phi preds).
+            let no_in_loop_phi_pred = sites
+                .iter()
+                .all(|&(dom_bb, _, _, _)| !loop_blocks.contains(&dom_bb));
+            if no_in_loop_phi_pred && !single_pred_exits.is_empty() {
+                let mut target_exit: Option<BlockId> = None;
+                for &(_, exit_bb) in &single_pred_exits {
+                    let all_dom = sites.iter().all(|&(dom_bb, inst_bb, _, is_phi)| {
+                        if is_phi && inst_bb == exit_bb {
+                            return false;
+                        }
+                        dom.dominates(exit_bb, dom_bb)
+                    });
+                    if all_dom {
+                        target_exit = Some(exit_bb);
+                        break;
+                    }
                 }
-                let op_iid = InstId::new(meta.def);
-                let op_bb = func.inst_links[op_iid.index()].block;
-                if op_bb.is_invalid() {
-                    return false;
+                if let Some(exit_bb) = target_exit
+                    && let Some(insert_before) = find_insert_point(func, exit_bb, res)
+                    && insert_before != iid
+                    && inst_operands_dominate_block(
+                        func,
+                        dom,
+                        &op_buf,
+                        exit_bb,
+                        Some(insert_before),
+                    )
+                {
+                    move_inst_before(func, iid, insert_before);
+                    for &op in &op_buf {
+                        if let Some(op_sites) = use_sites.get_mut(&op) {
+                            for site in op_sites.iter_mut() {
+                                if site.2 == iid && !site.3 {
+                                    site.0 = exit_bb;
+                                    site.1 = exit_bb;
+                                }
+                            }
+                        }
+                    }
+                    moved_any = true;
+                    continue;
                 }
-                if op_bb == exit_bb {
-                    appears_before(func, exit_bb, op_iid, insert_before)
-                } else {
-                    dom.dominates(op_bb, exit_bb)
+
+                // Shape 3: clone cheap `PtrOffset`/`Add`/`Sub` across 2..=4 disjoint single-pred exits.
+                if matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
+                    && single_pred_exits.len() >= 2
+                {
+                    let mut site_targets: Vec<BlockId> = Vec::with_capacity(sites.len());
+                    let mut needed: Vec<BlockId> = Vec::new();
+                    let mut all_covered = true;
+                    for &(dom_bb, inst_bb, _, is_phi) in sites {
+                        let Some((_, exit_bb)) = single_pred_exits.iter().copied().find(
+                            |&(_, eb)| {
+                                !(is_phi && inst_bb == eb) && dom.dominates(eb, dom_bb)
+                            },
+                        ) else {
+                            all_covered = false;
+                            break;
+                        };
+                        site_targets.push(exit_bb);
+                        if !needed.contains(&exit_bb) {
+                            needed.push(exit_bb);
+                        }
+                    }
+                    if all_covered
+                        && (2..=4).contains(&needed.len())
+                        && needed.iter().all(|&eb| {
+                            find_insert_point(func, eb, res).is_some_and(|ib| {
+                                ib != iid
+                                    && inst_operands_dominate_block(func, dom, &op_buf, eb, Some(ib))
+                            })
+                        })
+                        && needed.iter().enumerate().all(|(i, &a)| {
+                            needed
+                                .iter()
+                                .enumerate()
+                                .all(|(j, &b)| i == j || !dom.dominates(a, b))
+                        })
+                    {
+                        let sites_snapshot = sites.clone();
+                        let first_exit = needed[0];
+                        let first_before = find_insert_point(func, first_exit, res).unwrap();
+                        move_inst_before(func, iid, first_before);
+                        for &op in &op_buf {
+                            if let Some(op_sites) = use_sites.get_mut(&op) {
+                                for site in op_sites.iter_mut() {
+                                    if site.2 == iid && !site.3 {
+                                        site.0 = first_exit;
+                                        site.1 = first_exit;
+                                    }
+                                }
+                            }
+                        }
+                        for &extra_exit in &needed[1..] {
+                            let before = find_insert_point(func, extra_exit, res).unwrap();
+                            let clone_v = clone_pure_inst_before(func, inst, before);
+                            let clone_iid = InstId::new(func.values[clone_v.index()].def);
+                            for (&(dom_bb, _, use_iid, is_phi), &assigned_exit) in
+                                sites_snapshot.iter().zip(&site_targets)
+                            {
+                                if assigned_exit != extra_exit {
+                                    continue;
+                                }
+                                if is_phi {
+                                    replace_phi_incoming_val(func, use_iid, dom_bb, res, clone_v);
+                                } else {
+                                    crate::passes::util::replace_use_in_inst(
+                                        func, use_iid, res, clone_v,
+                                    );
+                                }
+                            }
+                            for &op in &op_buf {
+                                if let Some(op_sites) = use_sites.get_mut(&op) {
+                                    op_sites.push((extra_exit, extra_exit, clone_iid, false));
+                                }
+                            }
+                        }
+                        moved_any = true;
+                        continue;
+                    }
                 }
-            });
-            if !operands_ok {
-                continue;
             }
 
-            move_inst_before(func, iid, insert_before);
-            for &op in &op_buf {
-                if let Some(sites) = use_sites.get_mut(&op) {
-                    for site in sites.iter_mut() {
-                        if site.2 == iid && !site.3 {
-                            site.0 = exit_bb;
-                            site.1 = exit_bb;
+            // Shape 2: every use is a `Phi` incoming on a non-EH exiting `Branch` edge
+            // `pred -> exit_bb` outside the loop. Split the critical edge(s) (`<= 4`) so
+            // `PtrOffset`/`Add`/`Sub` (and pure exit-only casts) move completely out of the loop.
+            if matches!(
+                inst.op,
+                Opcode::PtrOffset
+                    | Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::ZExt
+                    | Opcode::SExt
+                    | Opcode::Trunc
+                    | Opcode::Bitcast
+            ) {
+                let mut edges: Vec<(BlockId, BlockId)> = Vec::new();
+                let mut all_exiting_phi = true;
+                for &(pred, exit_bb, _, is_phi) in sites {
+                    let pred_term = func.blocks[pred.index()].last_inst;
+                    if !is_phi
+                        || !loop_blocks.contains(&pred)
+                        || loop_blocks.contains(&exit_bb)
+                        || loops.loop_depth(exit_bb) >= lp.depth
+                        || !is_non_eh_block(func, exit_bb)
+                        || !dom.dominates(def_bb, pred)
+                        || pred_term.is_invalid()
+                        || !inst_operands_dominate_block(
+                            func,
+                            dom,
+                            &op_buf,
+                            pred,
+                            Some(pred_term),
+                        )
+                    {
+                        all_exiting_phi = false;
+                        break;
+                    }
+                    let already_split = edge_blocks.contains_key(&(pred, exit_bb));
+                    if !already_split {
+                        let term_id = func.blocks[pred.index()].last_inst;
+                        if term_id.is_invalid() {
+                            all_exiting_phi = false;
+                            break;
+                        }
+                        let term = &func.insts[term_id.index()];
+                        if term.op != Opcode::Branch {
+                            all_exiting_phi = false;
+                            break;
+                        }
+                        let tops = func.inst_raw_operands(term);
+                        if tops.len() < 3 || tops[1] == tops[2] {
+                            all_exiting_phi = false;
+                            break;
+                        }
+                        if BlockId::new(tops[1]) != exit_bb && BlockId::new(tops[2]) != exit_bb {
+                            all_exiting_phi = false;
+                            break;
+                        }
+                    }
+                    if !edges.contains(&(pred, exit_bb)) {
+                        edges.push((pred, exit_bb));
+                    }
+                }
+                if !all_exiting_phi || edges.is_empty() || edges.len() > 4 {
+                    continue;
+                }
+                // Only clone multi-edge defs when cheap single-op address/arithmetic math.
+                if edges.len() > 1 && !matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
+                {
+                    continue;
+                }
+
+                let sites_snapshot = sites.clone();
+                let mut created_edge_bbs: Vec<BlockId> = Vec::with_capacity(edges.len());
+                for &(pred, exit_bb) in &edges {
+                    let edge_bb = if let Some(&existing) = edge_blocks.get(&(pred, exit_bb)) {
+                        existing
+                    } else {
+                        let ebb = func.create_block();
+                        let (j_start, j_len) = func.push_operands(&[exit_bb.raw()]);
+                        func.append_inst(
+                            ebb,
+                            Inst {
+                                op: Opcode::Jump,
+                                flags: InstFlags::NONE,
+                                result: ValueId::INVALID,
+                                ops_start: j_start,
+                                ops_len: j_len,
+                                aux: 0,
+                            },
+                        );
+                        let term_id = func.blocks[pred.index()].last_inst;
+                        let start = func.insts[term_id.index()].ops_start as usize;
+                        if BlockId::new(func.operand_pool[start + 1]) == exit_bb {
+                            func.operand_pool[start + 1] = ebb.raw();
+                        } else if BlockId::new(func.operand_pool[start + 2]) == exit_bb {
+                            func.operand_pool[start + 2] = ebb.raw();
+                        }
+                        rename_all_phi_preds(func, exit_bb, pred, ebb);
+                        edge_blocks.insert((pred, exit_bb), ebb);
+                        ebb
+                    };
+                    created_edge_bbs.push(edge_bb);
+                }
+
+                let first_edge_bb = created_edge_bbs[0];
+                let first_jump = func.blocks[first_edge_bb.index()].last_inst;
+                move_inst_before(func, iid, first_jump);
+                for &op in &op_buf {
+                    if let Some(op_sites) = use_sites.get_mut(&op) {
+                        for site in op_sites.iter_mut() {
+                            if site.2 == iid && !site.3 {
+                                site.0 = first_edge_bb;
+                                site.1 = first_edge_bb;
+                            }
                         }
                     }
                 }
+                for (edge_idx, &(pred, exit_bb)) in edges.iter().enumerate().skip(1) {
+                    let ebb = created_edge_bbs[edge_idx];
+                    let jump_id = func.blocks[ebb.index()].last_inst;
+                    let clone_v = clone_pure_inst_before(func, inst, jump_id);
+                    let clone_iid = InstId::new(func.values[clone_v.index()].def);
+                    for &(s_pred, s_exit, phi_iid, is_phi) in &sites_snapshot {
+                        if is_phi && s_pred == pred && s_exit == exit_bb {
+                            replace_phi_incoming_val(func, phi_iid, ebb, res, clone_v);
+                        }
+                    }
+                    for &op in &op_buf {
+                        if let Some(op_sites) = use_sites.get_mut(&op) {
+                            op_sites.push((ebb, ebb, clone_iid, false));
+                        }
+                    }
+                }
+                split_in_loop = true;
+                moved_any = true;
             }
-            moved_any = true;
+        }
+        if split_in_loop {
+            return ExitSinkOutcome::SplitEdges;
         }
     }
 
-    moved_any
+    if moved_any {
+        ExitSinkOutcome::Moved
+    } else {
+        ExitSinkOutcome::Unchanged
+    }
 }
 
 /// Returns `true` when `lca` (which has `loop_depth > def_depth`) does NOT dominate
@@ -1413,5 +1755,160 @@ mod tests {
         assert!(exit_ops.contains(&Opcode::Sub));
         assert!(exit_ops.contains(&Opcode::PtrOffset));
         assert!(exit_ops.contains(&Opcode::ICmp));
+    }
+
+    #[test]
+    fn sink_loop_exit_only_ptr_offsets_on_phi_exit_edges() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "neon_scan_exit_phi",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_chk1);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            bb_chk1 = fb.create_block();
+            let bb_latch = fb.create_block();
+            let bb_match = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (p_phi, p0) = fb.phi(TypeId::PTR, &[(bb0, base)]);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            // Exit-only pointer offsets (e.g. `add x11, x10, #0x10` / `#0x20`).
+            let p1 = fb.ptr_offset(p0, c16);
+            let p2 = fb.ptr_offset(p0, c32);
+            let b0 = fb.load(p0, TypeId::I8, 1);
+            let b0_64 = fb.cast(Opcode::ZExt, b0, TypeId::I64);
+            let hit0 = fb.icmp(ICmpPred::Eq, b0_64, c0);
+            fb.branch(hit0, bb_match, bb_chk1);
+
+            fb.switch_to_block(bb_chk1);
+            let hit1 = fb.icmp(ICmpPred::Eq, i, c16);
+            fb.branch(hit1, bb_match, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let p_next = fb.ptr_offset(p0, c64);
+            let i_next = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(p_phi, bb_latch, p_next);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(bb_match);
+            let (_, found) = fb.phi(TypeId::PTR, &[(bb_hdr, p1), (bb_chk1, p2)]);
+            fb.ret(&[found]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[p0]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !block_ops(f, bb_hdr).contains(&Opcode::PtrOffset),
+            "exit-only PtrOffsets must sink out of the hot loop header onto cold exit edges"
+        );
+        assert!(
+            !block_ops(f, bb_chk1).contains(&Opcode::PtrOffset),
+            "check block must stay free of sunk PtrOffsets"
+        );
+    }
+
+    #[test]
+    fn sink_loop_exit_only_clones_across_two_single_pred_exits() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "clone_two_exits",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, exit_a, exit_b);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_chk = fb.create_block();
+            let bb_latch = fb.create_block();
+            exit_a = fb.create_block();
+            exit_b = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (p_phi, p0) = fb.phi(TypeId::PTR, &[(bb0, base)]);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            let p1 = fb.ptr_offset(p0, c16);
+            let b = fb.load(p0, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let c_a = fb.icmp(ICmpPred::Eq, b64, c0);
+            fb.branch(c_a, exit_a, bb_chk);
+
+            fb.switch_to_block(bb_chk);
+            let c_b = fb.icmp(ICmpPred::Eq, i, c16);
+            fb.branch(c_b, exit_b, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let p_next = fb.ptr_offset(p0, c32);
+            let i_next = fb.add(i, c32);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(p_phi, bb_latch, p_next);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(exit_a);
+            fb.ret(&[p1]);
+
+            fb.switch_to_block(exit_b);
+            let p1b = fb.ptr_offset(p1, c16);
+            fb.ret(&[p1b]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[p0]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert!(!block_ops(f, bb_hdr).contains(&Opcode::PtrOffset));
+        assert!(block_ops(f, exit_a).contains(&Opcode::PtrOffset));
+        assert!(block_ops(f, exit_b).contains(&Opcode::PtrOffset));
     }
 }

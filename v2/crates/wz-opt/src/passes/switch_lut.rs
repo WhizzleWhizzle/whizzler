@@ -9,8 +9,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, DataId, DataSection, Function, ICmpPred, Inst, InstFlags, InstId, Linkage,
-    Module, Opcode, TypeId, ValueFlags, ValueId,
+    BlockId, ConstData, DataId, DataReloc, DataSection, FuncId, Function, GlobalRef, ICmpPred,
+    Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 use wz_runtime::ContentCache;
 use wz_target::OptLevel;
@@ -49,9 +49,10 @@ impl ModulePass for SwitchLutPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Lazily seed BLAKE3 -> DataId map from existing immutable reloc-free `.rodata`
-        // objects only when a module actually lowers a `.rodata` LUT table.
+        // Lazily seed BLAKE3 -> DataId maps from existing immutable `.rodata` / `.data.rel.ro`
+        // objects only when a module actually lowers a table LUT.
         let mut rodata_dedup: Option<FxHashMap<[u8; 32], Vec<DataId>>> = None;
+        let mut relro_dedup: Option<FxHashMap<[u8; 32], Vec<DataId>>> = None;
 
         let mut any_changed = false;
         let mut rodata_modified_fids: Vec<wz_ir::FuncId> = Vec::new();
@@ -72,6 +73,7 @@ impl ModulePass for SwitchLutPass {
                     let func = &module.functions[fi];
                     find_next_candidate(
                         func,
+                        &module.data_objects,
                         cfg,
                         &mut visited_entries,
                         &mut cfg_cache,
@@ -84,33 +86,62 @@ impl ModulePass for SwitchLutPass {
                 };
                 visited_entries.insert(cand.entry_bb);
 
-                let lowering = match choose_lowering(&cand, cfg) {
+                let lowering = match choose_lowering(&cand, &module.data_objects, cfg) {
                     Some(l) => l,
                     None => continue,
                 };
 
-                // Allocate / deduplicate `.rodata` tables at module scope before mutating `func`.
+                // Allocate / deduplicate `.rodata` / `.data.rel.ro` tables at module scope
+                // before mutating `func`.
                 let table_ids = match &lowering {
                     LoweringPlan::Bitset { .. } => Vec::new(),
                     LoweringPlan::Rodata { tables, .. } => {
                         func_emitted_rodata = true;
-                        let dedup = rodata_dedup.get_or_insert_with(|| {
-                            let mut map: FxHashMap<[u8; 32], Vec<DataId>> = FxHashMap::default();
-                            for obj in &module.data_objects {
-                                if obj.section == DataSection::Rodata
-                                    && !obj.writable
-                                    && obj.relocs.is_empty()
-                                    && matches!(obj.linkage, Linkage::Internal | Linkage::Private)
-                                {
-                                    let hash = *blake3::hash(&obj.bytes).as_bytes();
-                                    map.entry(hash).or_default().push(obj.id);
-                                }
-                            }
-                            map
-                        });
                         tables
                             .iter()
-                            .map(|t| intern_rodata_lut(module, dedup, &t.bytes, t.align))
+                            .map(|t| {
+                                if t.relocs.is_empty() {
+                                    let dedup = rodata_dedup.get_or_insert_with(|| {
+                                        let mut map: FxHashMap<[u8; 32], Vec<DataId>> =
+                                            FxHashMap::default();
+                                        for obj in &module.data_objects {
+                                            if obj.section == DataSection::Rodata
+                                                && !obj.writable
+                                                && obj.relocs.is_empty()
+                                                && matches!(
+                                                    obj.linkage,
+                                                    Linkage::Internal | Linkage::Private
+                                                )
+                                            {
+                                                let hash = *blake3::hash(&obj.bytes).as_bytes();
+                                                map.entry(hash).or_default().push(obj.id);
+                                            }
+                                        }
+                                        map
+                                    });
+                                    intern_rodata_lut(module, dedup, &t.bytes, t.align)
+                                } else {
+                                    let dedup = relro_dedup.get_or_insert_with(|| {
+                                        let mut map: FxHashMap<[u8; 32], Vec<DataId>> =
+                                            FxHashMap::default();
+                                        for obj in &module.data_objects {
+                                            if obj.section == DataSection::Rodata
+                                                && !obj.writable
+                                                && !obj.relocs.is_empty()
+                                                && matches!(
+                                                    obj.linkage,
+                                                    Linkage::Internal | Linkage::Private
+                                                )
+                                            {
+                                                let hash = hash_relro_lut(&obj.bytes, &obj.relocs);
+                                                map.entry(hash).or_default().push(obj.id);
+                                            }
+                                        }
+                                        map
+                                    });
+                                    intern_relro_lut(module, dedup, &t.bytes, &t.relocs, t.align)
+                                }
+                            })
                             .collect()
                     }
                 };
@@ -175,10 +206,31 @@ impl LutOutcome {
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum LutValue {
+    Int(u128),
+    NullPtr,
+    GlobalPtr {
+        target: GlobalRef,
+        addend: i64,
+    },
+}
+
+impl LutValue {
+    #[inline]
+    fn as_int(self) -> Option<u128> {
+        match self {
+            Self::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum DefaultBehavior {
-    /// Default path yields known constant scalar integer(s) and reaches the same outcome.
-    Const { vals: Vec<u128>, target_bb: BlockId },
+    /// Default path yields known constant scalar integer(s) or global pointer(s) and reaches
+    /// the same outcome.
+    Const { vals: Vec<LutValue>, target_bb: BlockId },
     /// Default path is `Opcode::Unreachable` (gaps may safely be zero-filled).
     Unreachable { target_bb: BlockId },
     /// Default path is arbitrary non-constant code (legal only when `m == span`, zero gaps).
@@ -210,7 +262,7 @@ struct LutCandidate {
     key: ValueId,
     key_ty: TypeId,
     /// Distinct `(key_val, output_vals)` pairs sorted ascending by `key_val`.
-    cases: Vec<(u128, Vec<u128>)>,
+    cases: Vec<(u128, Vec<LutValue>)>,
     outcome: LutOutcome,
     default: DefaultBehavior,
     /// Intermediate condition blocks of an equality chain (excluding `entry_bb`).
@@ -222,6 +274,10 @@ struct LutCandidate {
 struct RodataTable {
     bytes: Vec<u8>,
     align: u32,
+    relocs: Vec<DataReloc>,
+    /// Storage type loaded from the table (may be narrower than the logical `out_ty`,
+    /// e.g. `I8` zero-extended to `I64` for `&'static str` length tables).
+    load_ty: TypeId,
 }
 
 enum LoweringPlan {
@@ -242,8 +298,60 @@ enum LoweringPlan {
 fn is_lut_output_type(ty: TypeId) -> bool {
     matches!(
         ty,
-        TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64
+        TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR
     )
+}
+
+/// Resolves a constant integer, null pointer, or `AddrOfGlobal` (+ optional constant
+/// `PtrOffset` chain) into a static [`LutValue`].
+fn const_lut_value_of(func: &Function, vid: ValueId, ty: TypeId) -> Option<LutValue> {
+    if ty.is_int() {
+        return const_int_of(func, vid).map(|(c, _)| LutValue::Int(c));
+    }
+    if ty != TypeId::PTR {
+        return None;
+    }
+    let mut cur = vid;
+    let mut total_addend: i64 = 0;
+    for _ in 0..4 {
+        let meta = func.value_meta(cur)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::ConstZero if total_addend == 0 => return Some(LutValue::NullPtr),
+            Opcode::ConstInt if total_addend == 0 => {
+                return const_int_of(func, cur)
+                    .is_some_and(|(c, _)| c == 0)
+                    .then_some(LutValue::NullPtr);
+            }
+            Opcode::AddrOfGlobal if !ops.is_empty() => {
+                let target = if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                    if total_addend != 0 {
+                        return None;
+                    }
+                    GlobalRef::Func(FuncId::new(ops[0]))
+                } else {
+                    GlobalRef::Data(DataId::new(ops[0]))
+                };
+                return Some(LutValue::GlobalPtr {
+                    target,
+                    addend: total_addend,
+                });
+            }
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                let (raw_off, off_bits) = const_int_of(func, ValueId::new(ops[1]))?;
+                let signed_off = crate::passes::util::sign_extend_bits(raw_off, off_bits);
+                let off_i64 = i64::try_from(signed_off).ok()?;
+                total_addend = total_addend.checked_add(off_i64)?;
+                cur = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn is_valid_key_type(ty: TypeId) -> bool {
@@ -306,6 +414,7 @@ fn value_def_block(func: &Function, v: ValueId) -> Option<BlockId> {
 
 fn find_next_candidate(
     func: &Function,
+    data_objects: &[wz_ir::DataObject],
     cfg_opt: &OptPipelineConfig,
     visited: &mut FxHashSet<BlockId>,
     cfg_cache: &mut Option<CfgInfo>,
@@ -337,7 +446,7 @@ fn find_next_candidate(
         };
         visited.insert(bb);
         if let Some(c) = cand
-            && choose_lowering(&c, cfg_opt).is_some()
+            && choose_lowering(&c, data_objects, cfg_opt).is_some()
         {
             return Some(c);
         }
@@ -346,13 +455,13 @@ fn find_next_candidate(
 }
 
 /// Inspects a pure constant-producing block `bb` (or a direct edge `pred_bb -> merge_bb`)
-/// to extract constant integer outputs matching `expected` (or inferring `LutOutcome`).
+/// to extract constant scalar/global-pointer outputs matching `expected` (or inferring `LutOutcome`).
 fn inspect_const_arm(
     func: &Function,
     pred_bb: BlockId,
     target_bb: BlockId,
     expected: Option<&LutOutcome>,
-) -> Option<(LutOutcome, Vec<u128>, bool)> {
+) -> Option<(LutOutcome, Vec<LutValue>, bool)> {
     // Direct edge into an existing merge_bb (target_bb == merge_bb)
     if let Some(LutOutcome::MergePhis { merge_bb, phis }) = expected
         && target_bb == *merge_bb
@@ -395,7 +504,8 @@ fn inspect_const_arm(
         ));
     }
 
-    // Otherwise `target_bb` must be a pure constant block (only ConstInt/ConstZero + Jump/Return).
+    // Otherwise `target_bb` must be a pure constant block (only ConstInt/ConstZero/AddrOfGlobal/
+    // PtrOffset + Jump/Return).
     let last_id = func.blocks[target_bb.index()].last_inst;
     if last_id.is_invalid() {
         return None;
@@ -405,7 +515,10 @@ fn inspect_const_arm(
             break;
         }
         let op = func.insts[iid.index()].op;
-        if !matches!(op, Opcode::ConstInt | Opcode::ConstZero) {
+        if !matches!(
+            op,
+            Opcode::ConstInt | Opcode::ConstZero | Opcode::AddrOfGlobal | Opcode::PtrOffset
+        ) {
             return None;
         }
     }
@@ -444,8 +557,8 @@ fn inspect_const_arm(
                 if !is_lut_output_type(ty) {
                     return None;
                 }
-                let (c, _) = const_int_of(func, vid)?;
-                vals.push(c);
+                let lv = const_lut_value_of(func, vid, ty)?;
+                vals.push(lv);
                 tys.push(ty);
             }
             if let Some(exp) = expected {
@@ -483,16 +596,16 @@ fn extract_phi_consts_from_pred(
     func: &Function,
     phis: &[(InstId, TypeId)],
     pred: BlockId,
-) -> Option<Vec<u128>> {
+) -> Option<Vec<LutValue>> {
     let mut vals = Vec::with_capacity(phis.len());
-    for &(phi_id, _) in phis {
+    for &(phi_id, ty) in phis {
         let inst = &func.insts[phi_id.index()];
         let inc_val = func
             .phi_incomings(inst)
             .into_iter()
             .find_map(|(p, v)| if p == pred { Some(v) } else { None })?;
-        let (c, _) = const_int_of(func, inc_val)?;
-        vals.push(c);
+        let lv = const_lut_value_of(func, inc_val, ty)?;
+        vals.push(lv);
     }
     Some(vals)
 }
@@ -526,7 +639,7 @@ fn match_switch_pattern(
     }
 
     let mut outcome: Option<LutOutcome> = None;
-    let mut cases: Vec<(u128, Vec<u128>)> = Vec::with_capacity(sw.cases.len());
+    let mut cases: Vec<(u128, Vec<LutValue>)> = Vec::with_capacity(sw.cases.len());
     let mut dead_blocks: Vec<BlockId> = Vec::new();
     let mut seen_dead: FxHashSet<BlockId> = FxHashSet::default();
 
@@ -737,7 +850,7 @@ fn match_eq_chain_pattern(
     let (outcome, vals0, dead0) = inspect_const_arm(func, entry_bb, match0, None)?;
 
     let mut seen_keys: FxHashSet<u128> = FxHashSet::default();
-    let mut cases: Vec<(u128, Vec<u128>)> = Vec::new();
+    let mut cases: Vec<(u128, Vec<LutValue>)> = Vec::new();
     seen_keys.insert(c0);
     cases.push((c0, vals0));
 
@@ -884,7 +997,11 @@ fn match_eq_chain_pattern(
 // Density, profitability & lowering plan selection
 // ---------------------------------------------------------------------------
 
-fn choose_lowering(cand: &LutCandidate, cfg: &OptPipelineConfig) -> Option<LoweringPlan> {
+fn choose_lowering(
+    cand: &LutCandidate,
+    data_objects: &[wz_ir::DataObject],
+    cfg: &OptPipelineConfig,
+) -> Option<LoweringPlan> {
     let m = cand.cases.len();
     if m < MIN_LUT_CASES {
         return None;
@@ -912,7 +1029,7 @@ fn choose_lowering(cand: &LutCandidate, cfg: &OptPipelineConfig) -> Option<Lower
     // 1. Bitset-packed boolean LUT (single `I1` output, `span <= 64`, ZERO `.rodata`).
     if output_tys.len() == 1 && output_tys[0] == TypeId::I1 && span <= MAX_BITSET_SPAN {
         let def_bit = match &cand.default {
-            DefaultBehavior::Const { vals, .. } => vals[0] & 1,
+            DefaultBehavior::Const { vals, .. } => vals[0].as_int()? & 1,
             DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => 0,
         };
         let mut bitmask: u64 = if def_bit != 0 {
@@ -926,14 +1043,14 @@ fn choose_lowering(cand: &LutCandidate, cfg: &OptPipelineConfig) -> Option<Lower
         };
         for &(k, ref vals) in &cand.cases {
             let bit_pos = (k - k_min) as u32;
-            if (vals[0] & 1) != 0 {
+            if (vals[0].as_int()? & 1) != 0 {
                 bitmask |= 1u64 << bit_pos;
             } else {
                 bitmask &= !(1u64 << bit_pos);
             }
         }
         let branchless_default = match &cand.default {
-            DefaultBehavior::Const { vals, .. } => Some(vals[0] & 1),
+            DefaultBehavior::Const { vals, .. } => Some(vals[0].as_int()? & 1),
             _ => None,
         };
         return Some(LoweringPlan::Bitset {
@@ -944,49 +1061,167 @@ fn choose_lowering(cand: &LutCandidate, cfg: &OptPipelineConfig) -> Option<Lower
         });
     }
 
-    // 2. Constant `.rodata` LUT: density `m / span >= 0.50` and target profitability check.
+    // 2. Constant `.rodata` / `.data.rel.ro` LUT: density `m / span >= 0.50` and target
+    //    profitability check.
     if m.saturating_mul(2) < span {
         return None;
     }
 
-    let total_elem_size: u32 = output_tys
+    let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+    let has_ptr_col = output_tys.contains(&TypeId::PTR);
+    if has_ptr_col {
+        // Backend `IrDataRelocKind::AbsPtr` lowering emits 8-byte pointers.
+        if ptr_bytes != 8 {
+            return None;
+        }
+        // Static `.data.rel.ro` tables cannot hold per-thread TLS addresses.
+        let ptr_val_ok = |lv: &LutValue| -> bool {
+            match *lv {
+                LutValue::GlobalPtr {
+                    target: GlobalRef::Data(did),
+                    ..
+                } => data_objects
+                    .get(did.index())
+                    .is_some_and(|d| d.section != DataSection::Tls),
+                LutValue::GlobalPtr {
+                    target: GlobalRef::Func(_),
+                    addend,
+                } => addend == 0,
+                LutValue::NullPtr | LutValue::Int(_) => true,
+            }
+        };
+        if let DefaultBehavior::Const { vals, .. } = &cand.default
+            && !vals.iter().all(ptr_val_ok)
+        {
+            return None;
+        }
+        if !cand.cases.iter().all(|(_, vals)| vals.iter().all(ptr_val_ok)) {
+            return None;
+        }
+    }
+    // For pointer-producing tables (e.g. `&'static str` `Errno::desc`), narrow companion
+    // integer columns whose values all fit in `u8` (or `u16`) to compact `.rodata` tables
+    // and zero-extend back to the logical output type.
+    let col_load_tys: Vec<TypeId> = output_tys
         .iter()
-        .map(|ty| ty.byte_size(8).unwrap_or(1))
+        .enumerate()
+        .map(|(col_idx, &ty)| {
+            if !has_ptr_col || !ty.is_int() || ty.byte_size(ptr_bytes).unwrap_or(1) <= 1 {
+                return ty;
+            }
+            let fits = |max_v: u128| -> bool {
+                let def_ok = match &cand.default {
+                    DefaultBehavior::Const { vals, .. } => vals[col_idx]
+                        .as_int()
+                        .is_some_and(|v| mask_bits(v, ty.int_bits().unwrap_or(64)) <= max_v),
+                    _ => true,
+                };
+                def_ok
+                    && cand.cases.iter().all(|(_, vals)| {
+                        vals[col_idx]
+                            .as_int()
+                            .is_some_and(|v| mask_bits(v, ty.int_bits().unwrap_or(64)) <= max_v)
+                    })
+            };
+            if fits(u8::MAX as u128) {
+                TypeId::I8
+            } else if ty.byte_size(ptr_bytes).unwrap_or(1) > 2 && fits(u16::MAX as u128) {
+                TypeId::I16
+            } else {
+                ty
+            }
+        })
+        .collect();
+
+    let total_elem_size: u32 = col_load_tys
+        .iter()
+        .map(|ty| ty.byte_size(ptr_bytes).unwrap_or(1))
         .sum();
     let lut_est_bytes = cfg
         .target
         .lut_overhead_bytes
         .saturating_add((span as u32).saturating_mul(total_elem_size));
-    let switch_est_bytes = (m as u32).saturating_mul(cfg.target.switch_case_bytes);
+    let per_case_bytes = if has_ptr_col {
+        let ptr_cols = output_tys.iter().filter(|&&t| t == TypeId::PTR).count() as u32;
+        let int_cols = (output_tys.len() as u32).saturating_sub(ptr_cols);
+        // Materializing a global pointer per switch arm takes `adrp+add` / `lea` plus
+        // branch/dispatch overhead (~16B per ptr arm + ~4B per int arm).
+        cfg.target
+            .switch_case_bytes
+            .max(ptr_cols.saturating_mul(16).saturating_add(int_cols.saturating_mul(4)))
+    } else {
+        cfg.target.switch_case_bytes
+    };
+    let switch_est_bytes = (m as u32).saturating_mul(per_case_bytes);
     if lut_est_bytes >= switch_est_bytes {
         return None;
     }
 
-    // Build compact little-endian byte arrays (one per output phi/return column).
+    // Build compact little-endian byte arrays (plus relocations for `TypeId::PTR` columns).
     let mut tables = Vec::with_capacity(output_tys.len());
-    for (col_idx, &ty) in output_tys.iter().enumerate() {
-        let elem_size = ty.byte_size(8).unwrap_or(1) as usize;
-        let bits = ty.int_bits().unwrap_or(8);
-        let def_val = match &cand.default {
-            DefaultBehavior::Const { vals, .. } => mask_bits(vals[col_idx], bits),
-            DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => 0,
-        };
-        let mut bytes = vec![0u8; span * elem_size];
-        let def_le = def_val.to_le_bytes();
-        for slot in 0..span {
-            let off = slot * elem_size;
-            bytes[off..off + elem_size].copy_from_slice(&def_le[..elem_size]);
+    for (col_idx, (&out_ty, &load_ty)) in output_tys.iter().zip(&col_load_tys).enumerate() {
+        let elem_size = load_ty.byte_size(ptr_bytes).unwrap_or(1) as usize;
+        if out_ty == TypeId::PTR {
+            let def_val = match &cand.default {
+                DefaultBehavior::Const { vals, .. } => vals[col_idx],
+                DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => {
+                    LutValue::NullPtr
+                }
+            };
+            let mut slot_vals = vec![def_val; span];
+            for &(k, ref vals) in &cand.cases {
+                slot_vals[(k - k_min) as usize] = vals[col_idx];
+            }
+            let bytes = vec![0u8; span * elem_size];
+            let mut relocs = Vec::new();
+            for (slot, lv) in slot_vals.into_iter().enumerate() {
+                match lv {
+                    LutValue::NullPtr => {}
+                    LutValue::GlobalPtr { target, addend } => {
+                        relocs.push(DataReloc::abs_ptr(
+                            (slot * elem_size) as u32,
+                            target,
+                            addend,
+                        ));
+                    }
+                    LutValue::Int(_) => return None,
+                }
+            }
+            tables.push(RodataTable {
+                bytes,
+                align: elem_size as u32,
+                relocs,
+                load_ty,
+            });
+        } else {
+            let bits = load_ty.int_bits().unwrap_or(8);
+            let out_bits = out_ty.int_bits().unwrap_or(8);
+            let def_val = match &cand.default {
+                DefaultBehavior::Const { vals, .. } => {
+                    mask_bits(mask_bits(vals[col_idx].as_int()?, out_bits), bits)
+                }
+                DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => 0,
+            };
+            let mut bytes = vec![0u8; span * elem_size];
+            let def_le = def_val.to_le_bytes();
+            for slot in 0..span {
+                let off = slot * elem_size;
+                bytes[off..off + elem_size].copy_from_slice(&def_le[..elem_size]);
+            }
+            for &(k, ref vals) in &cand.cases {
+                let slot = (k - k_min) as usize;
+                let off = slot * elem_size;
+                let raw = mask_bits(vals[col_idx].as_int()?, out_bits);
+                let val_le = mask_bits(raw, bits).to_le_bytes();
+                bytes[off..off + elem_size].copy_from_slice(&val_le[..elem_size]);
+            }
+            tables.push(RodataTable {
+                bytes,
+                align: elem_size as u32,
+                relocs: Vec::new(),
+                load_ty,
+            });
         }
-        for &(k, ref vals) in &cand.cases {
-            let slot = (k - k_min) as usize;
-            let off = slot * elem_size;
-            let val_le = mask_bits(vals[col_idx], bits).to_le_bytes();
-            bytes[off..off + elem_size].copy_from_slice(&val_le[..elem_size]);
-        }
-        tables.push(RodataTable {
-            bytes,
-            align: elem_size as u32,
-        });
     }
 
     Some(LoweringPlan::Rodata {
@@ -994,6 +1229,76 @@ fn choose_lowering(cand: &LutCandidate, cfg: &OptPipelineConfig) -> Option<Lower
         span,
         tables,
     })
+}
+
+fn hash_relro_lut(bytes: &[u8], relocs: &[DataReloc]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+    hasher.update(&(relocs.len() as u64).to_le_bytes());
+    for r in relocs {
+        hasher.update(&r.offset.to_le_bytes());
+        match r.target {
+            GlobalRef::Data(did) => {
+                hasher.update(&[0u8]);
+                hasher.update(&did.raw().to_le_bytes());
+            }
+            GlobalRef::Func(fid) => {
+                hasher.update(&[1u8]);
+                hasher.update(&fid.raw().to_le_bytes());
+            }
+        }
+        hasher.update(&r.addend.to_le_bytes());
+        hasher.update(&[r.kind as u8]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Content-deduplicates `.data.rel.ro` pointer LUT objects across `module` via BLAKE3 hash
+/// of both raw bytes and relocation entries.
+fn intern_relro_lut(
+    module: &mut Module,
+    dedup: &mut FxHashMap<[u8; 32], Vec<DataId>>,
+    bytes: &[u8],
+    relocs: &[DataReloc],
+    align: u32,
+) -> DataId {
+    let hash_bytes = hash_relro_lut(bytes, relocs);
+    if let Some(existing_ids) = dedup.get(&hash_bytes) {
+        for &did in existing_ids {
+            if let Some(obj) = module.data_objects.get_mut(did.index())
+                && obj.section == DataSection::Rodata
+                && !obj.writable
+                && matches!(obj.linkage, Linkage::Internal | Linkage::Private)
+                && obj.bytes == bytes
+                && obj.relocs == relocs
+            {
+                if obj.align < align {
+                    obj.align = align;
+                }
+                return did;
+            }
+        }
+    }
+
+    let hex = blake3::Hash::from_bytes(hash_bytes).to_hex();
+    let base_name = format!("__wz_lut_rel_{}", &hex.as_str()[..16]);
+    let mut name = base_name.clone();
+    let mut suffix = 1u32;
+    while module.find_data_by_name(&name).is_some()
+        || module.find_func_by_name(&name).is_some()
+        || module.find_alias_by_name(&name).is_some()
+    {
+        name = format!("{base_name}_{suffix}");
+        suffix += 1;
+    }
+
+    let did = module.add_data_object(name, align, DataSection::Rodata, bytes.to_vec());
+    let obj = &mut module.data_objects[did.index()];
+    obj.linkage = Linkage::Internal;
+    obj.relocs = relocs.to_vec();
+    dedup.entry(hash_bytes).or_default().push(did);
+    did
 }
 
 /// Content-deduplicates `.rodata` LUT byte arrays across `module` via BLAKE3 hash.
@@ -1517,7 +1822,7 @@ fn apply_lowering(
                 }
             }
         }
-        LoweringPlan::Rodata { .. } => {
+        LoweringPlan::Rodata { tables, .. } => {
             let default_bb = cand.default.target_bb();
             let lut_bb = func.create_block();
 
@@ -1528,7 +1833,64 @@ fn apply_lowering(
                     DefaultBehavior::Const { vals, target_bb } if *target_bb == *merge_bb => {
                         let mut def_vids = Vec::with_capacity(phis.len());
                         for (i, &(_, ty)) in phis.iter().enumerate() {
-                            let v = insert_const_int_before(func, old_term_id, ty, vals[i]);
+                            let v = match vals[i] {
+                                LutValue::Int(c) => {
+                                    insert_const_int_before(func, old_term_id, ty, c)
+                                }
+                                LutValue::NullPtr => {
+                                    let next_iid = func.insts.len() as u32;
+                                    let zv =
+                                        func.alloc_value(next_iid, TypeId::PTR, ValueFlags::NONE);
+                                    func.insert_inst_before(
+                                        old_term_id,
+                                        Inst {
+                                            op: Opcode::ConstZero,
+                                            flags: InstFlags::NONE,
+                                            result: zv,
+                                            ops_start: 0,
+                                            ops_len: 0,
+                                            aux: 0,
+                                        },
+                                    );
+                                    zv
+                                }
+                                LutValue::GlobalPtr { target, addend } => {
+                                    let (g_raw, g_flags) = match target {
+                                        GlobalRef::Data(did) => (did.raw(), InstFlags::NONE),
+                                        GlobalRef::Func(fid) => {
+                                            (fid.raw(), InstFlags::GLOBAL_IS_FUNC)
+                                        }
+                                    };
+                                    let base = emit_inst_before(
+                                        func,
+                                        old_term_id,
+                                        Opcode::AddrOfGlobal,
+                                        g_flags,
+                                        0,
+                                        &[g_raw],
+                                        TypeId::PTR,
+                                    );
+                                    if addend == 0 {
+                                        base
+                                    } else {
+                                        let off_c = insert_const_int_before(
+                                            func,
+                                            old_term_id,
+                                            TypeId::I64,
+                                            addend as u64 as u128,
+                                        );
+                                        emit_inst_before(
+                                            func,
+                                            old_term_id,
+                                            Opcode::PtrOffset,
+                                            InstFlags::NONE,
+                                            0,
+                                            &[base.raw(), off_c.raw()],
+                                            TypeId::PTR,
+                                        )
+                                    }
+                                }
+                            };
                             def_vids.push(v);
                         }
                         new_phi_edges.push((entry_bb, def_vids));
@@ -1559,7 +1921,11 @@ fn apply_lowering(
             let output_tys = cand.outcome.output_types();
             let mut loaded_vals = Vec::with_capacity(output_tys.len());
 
-            for (&out_ty, &did) in output_tys.iter().zip(table_ids.iter()) {
+            for ((&out_ty, table), &did) in output_tys
+                .iter()
+                .zip(tables.iter())
+                .zip(table_ids.iter())
+            {
                 let base_ptr = append_val_inst(
                     func,
                     lut_bb,
@@ -1569,7 +1935,7 @@ fn apply_lowering(
                     &[did.raw()],
                     TypeId::PTR,
                 );
-                let elem_size = out_ty.byte_size(8).unwrap_or(1);
+                let elem_size = table.align;
                 let byte_off = match elem_size {
                     1 => idx64,
                     2 => {
@@ -1630,15 +1996,28 @@ fn apply_lowering(
                     &[base_ptr.raw(), byte_off.raw()],
                     TypeId::PTR,
                 );
-                let val = append_val_inst(
+                let raw_val = append_val_inst(
                     func,
                     lut_bb,
                     Opcode::Load,
                     InstFlags::NONE,
                     0,
                     &[elem_ptr.raw(), elem_size],
-                    out_ty,
+                    table.load_ty,
                 );
+                let val = if table.load_ty == out_ty {
+                    raw_val
+                } else {
+                    append_val_inst(
+                        func,
+                        lut_bb,
+                        Opcode::ZExt,
+                        InstFlags::NONE,
+                        0,
+                        &[raw_val.raw()],
+                        out_ty,
+                    )
+                };
                 loaded_vals.push(val);
             }
 
@@ -2167,6 +2546,122 @@ mod tests {
             )
             .unwrap();
             assert_eq!(after.data_objects.len(), 1);
+        }
+    }
+
+    #[test]
+    fn switch_to_ptr_and_len_relro_lut_deduped() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let pool = mb.add_data(
+            "ERR_POOL",
+            1,
+            DataSection::Rodata,
+            b"ok!badio!eofmaxnil".to_vec(),
+        );
+        let fallback_str = mb.add_data("ERR_UNK", 1, DataSection::Rodata, b"unknown".to_vec());
+
+        let build_desc = |mb: &mut ModuleBuilder, name: &str| {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::I32],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let k = fb.param(0);
+                let entry = fb.create_block();
+                let def = fb.create_block();
+                let merge = fb.create_block();
+                let arms: &[(u128, u64, u128)] = &[
+                    (1, 0, 3),
+                    (2, 3, 3),
+                    (3, 6, 3),
+                    (4, 9, 3),
+                    (5, 12, 3),
+                    (6, 15, 3),
+                ];
+                let mut arm_bbs = Vec::new();
+                let mut sw_cases = Vec::new();
+                for &(key, _, _) in arms {
+                    let bb = fb.create_block();
+                    arm_bbs.push(bb);
+                    sw_cases.push((key, bb));
+                }
+                fb.switch_to_block(entry);
+                fb.switch(k, def, sw_cases);
+
+                let mut ptr_incs = Vec::new();
+                let mut len_incs = Vec::new();
+                for (&(_, off, len), &bb) in arms.iter().zip(&arm_bbs) {
+                    fb.switch_to_block(bb);
+                    let base = fb.addr_of_data(pool);
+                    let p = if off == 0 {
+                        base
+                    } else {
+                        let oc = fb.const_int(TypeId::I64, u128::from(off));
+                        fb.ptr_offset(base, oc)
+                    };
+                    let l = fb.const_int(TypeId::I64, len);
+                    fb.jump(merge);
+                    ptr_incs.push((bb, p));
+                    len_incs.push((bb, l));
+                }
+                fb.switch_to_block(def);
+                let fp = fb.addr_of_data(fallback_str);
+                let fl = fb.const_int(TypeId::I64, 7);
+                fb.jump(merge);
+                ptr_incs.push((def, fp));
+                len_incs.push((def, fl));
+
+                fb.switch_to_block(merge);
+                let (_, ptr_v) = fb.phi(TypeId::PTR, &ptr_incs);
+                let (_, len_v) = fb.phi(TypeId::I64, &len_incs);
+                let first_b = fb.load(ptr_v, TypeId::I8, 1);
+                let fb64 = fb.cast(Opcode::ZExt, first_b, TypeId::I64);
+                let out = fb.add(fb64, len_v);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            fid
+        };
+
+        let f1 = build_desc(&mut mb, "errno_desc_a");
+        let _f2 = build_desc(&mut mb, "errno_desc_b");
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, test_target());
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(SwitchLutPass);
+
+        for probe in [0u128, 1, 2, 3, 4, 5, 6, 7, 99] {
+            let after = diff_check_pipeline(
+                &module,
+                &pipe,
+                f1,
+                &[InterpValue::int(probe, 32)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            // pool + fallback + 1 deduplicated DataRelRo ptr LUT + 1 deduplicated u8 len LUT = 4.
+            assert_eq!(after.data_objects.len(), 4);
+            let rel_obj = after
+                .data_objects
+                .iter()
+                .find(|d| d.name.starts_with("__wz_lut_rel_"))
+                .expect("expected DataRelRo pointer LUT");
+            assert_eq!(rel_obj.section, DataSection::Rodata);
+            assert!(!rel_obj.writable);
+            assert_eq!(rel_obj.relocs.len(), 6);
+            assert_eq!(rel_obj.relocs[1].addend, 3);
+            let len_obj = after
+                .data_objects
+                .iter()
+                .find(|d| d.name.starts_with("__wz_lut_") && !d.name.starts_with("__wz_lut_rel_"))
+                .expect("expected compacted length LUT");
+            assert_eq!(len_obj.bytes.len(), 6, "I64 lengths <= 255 must compact to 1B/entry");
         }
     }
 }

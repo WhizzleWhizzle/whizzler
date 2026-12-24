@@ -196,7 +196,13 @@ impl FunctionPass for CfgSimplifyPass {
 
             if func.blocks.len() > 2 {
                 if flags.has_non_const_branch
-                    && convert_tiny_diamonds_to_select(func, &mut shared_cfg, &mut dirty_bw)
+                    && (convert_tiny_diamonds_to_select(func, &mut shared_cfg, &mut dirty_bw)
+                        || fold_identical_diamond_arms(
+                            func,
+                            &mut shared_cfg,
+                            &mut shared_val_uses,
+                            &mut dirty_bw,
+                        ))
                 {
                     shared_cfg = None;
                     shared_dom = None;
@@ -2010,6 +2016,336 @@ fn is_safe_to_speculate(func: &Function, inst: &Inst) -> bool {
     )
 }
 
+fn fold_identical_diamond_arms(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_val_uses: &mut Option<ValUses>,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let num_blocks = func.blocks.len();
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let mut touched = vec![false; num_blocks];
+    let mut changed = false;
+
+    for ai in 0..num_blocks {
+        if touched[ai] {
+            continue;
+        }
+        let a = BlockId::from_usize(ai);
+        if !cfg.is_reachable(a) {
+            continue;
+        }
+        let a_last = func.blocks[ai].last_inst;
+        if a_last.is_invalid() {
+            continue;
+        }
+        let a_term = func.insts[a_last.index()];
+        if a_term.op != Opcode::Branch {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&a_term);
+        if ops.len() < 3 {
+            continue;
+        }
+        let t_bb = BlockId::new(ops[1]);
+        let f_bb = BlockId::new(ops[2]);
+        if t_bb == f_bb
+            || t_bb == a
+            || f_bb == a
+            || t_bb == BlockId::new(0)
+            || f_bb == BlockId::new(0)
+            || touched[t_bb.index()]
+            || touched[f_bb.index()]
+            || cfg.preds(t_bb) != [a]
+            || cfg.preds(f_bb) != [a]
+        {
+            continue;
+        }
+
+        let t_insts: Vec<InstId> = func.block_insts(t_bb).collect();
+        let f_insts: Vec<InstId> = func.block_insts(f_bb).collect();
+        if t_insts.len() < 2 || t_insts.len() != f_insts.len() || t_insts.len() > 9 {
+            continue;
+        }
+        let t_term_id = *t_insts.last().unwrap();
+        let f_term_id = *f_insts.last().unwrap();
+        let t_term = func.insts[t_term_id.index()];
+        let f_term = func.insts[f_term_id.index()];
+        let t_body = &t_insts[..t_insts.len() - 1];
+        let f_body = &f_insts[..f_insts.len() - 1];
+
+        let mut val_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        let mut match_ok = true;
+        for (&ti, &fi) in t_body.iter().zip(f_body.iter()) {
+            let ti_inst = func.insts[ti.index()];
+            let fi_inst = func.insts[fi.index()];
+            if ti_inst.op != fi_inst.op
+                || ti_inst.flags != fi_inst.flags
+                || ti_inst.aux != fi_inst.aux
+                || ti_inst.result.is_valid() != fi_inst.result.is_valid()
+            {
+                match_ok = false;
+                break;
+            }
+            if ti_inst.result.is_valid()
+                && func.value_type(ti_inst.result) != func.value_type(fi_inst.result)
+            {
+                match_ok = false;
+                break;
+            }
+            // Allow pure ops and non-volatile reads (`Load` / `VecMaskedLoad`); both arms
+            // execute unconditionally so hoisting into `a` is non-speculative and sound.
+            let op_allowed = match ti_inst.op {
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal
+                | Opcode::PtrOffset
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Xor
+                | Opcode::Not
+                | Opcode::Neg
+                | Opcode::Shl
+                | Opcode::LShr
+                | Opcode::AShr
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Trunc
+                | Opcode::Bitcast
+                | Opcode::ICmp
+                | Opcode::FCmp
+                | Opcode::Select => true,
+                Opcode::Load | Opcode::VecMaskedLoad => {
+                    !ti_inst.flags.contains(InstFlags::VOLATILE)
+                }
+                _ => false,
+            };
+            if !op_allowed {
+                match_ok = false;
+                break;
+            }
+            match ti_inst.op {
+                Opcode::ConstInt => {
+                    if const_int_of(func, ti_inst.result) != const_int_of(func, fi_inst.result) {
+                        match_ok = false;
+                        break;
+                    }
+                }
+                Opcode::ConstFloat | Opcode::ConstVec => {
+                    if func.aux_consts.get(ti_inst.ops_start as usize)
+                        != func.aux_consts.get(fi_inst.ops_start as usize)
+                    {
+                        match_ok = false;
+                        break;
+                    }
+                }
+                Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => {}
+                Opcode::AddrOfSlot | Opcode::AddrOfGlobal => {
+                    if func.inst_raw_operands(&ti_inst) != func.inst_raw_operands(&fi_inst) {
+                        match_ok = false;
+                        break;
+                    }
+                }
+                Opcode::Load => {
+                    let to = func.inst_raw_operands(&ti_inst);
+                    let fo = func.inst_raw_operands(&fi_inst);
+                    if to.len() != 2 || fo.len() != 2 || to[1] != fo[1] {
+                        match_ok = false;
+                        break;
+                    }
+                    let tv = ValueId::new(to[0]);
+                    let fv = ValueId::new(fo[0]);
+                    if val_map.get(&tv).copied().unwrap_or(tv) != fv {
+                        match_ok = false;
+                        break;
+                    }
+                }
+                Opcode::VecMaskedLoad => {
+                    let to = func.inst_raw_operands(&ti_inst);
+                    let fo = func.inst_raw_operands(&fi_inst);
+                    if to.len() != 4 || fo.len() != 4 || to[3] != fo[3] {
+                        match_ok = false;
+                        break;
+                    }
+                    if !(0..3).all(|k| {
+                        let tv = ValueId::new(to[k]);
+                        let fv = ValueId::new(fo[k]);
+                        val_map.get(&tv).copied().unwrap_or(tv) == fv
+                    }) {
+                        match_ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    let to = func.inst_raw_operands(&ti_inst);
+                    let fo = func.inst_raw_operands(&fi_inst);
+                    if to.len() != fo.len()
+                        || !to.iter().zip(fo.iter()).all(|(&tr, &fr)| {
+                            let tv = ValueId::new(tr);
+                            let fv = ValueId::new(fr);
+                            val_map.get(&tv).copied().unwrap_or(tv) == fv
+                        })
+                    {
+                        match_ok = false;
+                        break;
+                    }
+                }
+            }
+            if ti_inst.result.is_valid() {
+                val_map.insert(ti_inst.result, fi_inst.result);
+            }
+        }
+        if !match_ok {
+            continue;
+        }
+
+        match (t_term.op, f_term.op) {
+            (Opcode::Jump, Opcode::Jump) => {
+                let Some(&mt_raw) = func.inst_raw_operands(&t_term).first() else {
+                    continue;
+                };
+                let Some(&mf_raw) = func.inst_raw_operands(&f_term).first() else {
+                    continue;
+                };
+                let m_bb = BlockId::new(mt_raw);
+                if m_bb != BlockId::new(mf_raw)
+                    || m_bb == a
+                    || m_bb == t_bb
+                    || m_bb == f_bb
+                    || m_bb == BlockId::new(0)
+                    || touched[m_bb.index()]
+                    || cfg.preds(m_bb).contains(&a)
+                {
+                    continue;
+                }
+                // Every Phi in `m_bb` must match `vt -> vf` via `val_map` (or `vt == vf`).
+                let mut phis_ok = true;
+                for pid in func.block_insts(m_bb) {
+                    let pi = func.insts[pid.index()];
+                    if pi.op != Opcode::Phi {
+                        break;
+                    }
+                    let mut vt: Option<ValueId> = None;
+                    let mut vf: Option<ValueId> = None;
+                    func.for_each_phi_incoming(&pi, |p, v| {
+                        if p == t_bb {
+                            vt = Some(v);
+                        } else if p == f_bb {
+                            vf = Some(v);
+                        }
+                    });
+                    match (vt, vf) {
+                        (Some(tv), Some(fv))
+                            if val_map.get(&tv).copied().unwrap_or(tv) == fv => {}
+                        _ => {
+                            phis_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !phis_ok {
+                    continue;
+                }
+                // Verify no value defined in `t_body`/`f_body` escapes except via `m_bb` Phis.
+                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let body_no_escape = |bb: BlockId, body: &[InstId]| -> bool {
+                    body.iter().all(|&iid| {
+                        let res = func.insts[iid.index()].result;
+                        if res.is_invalid() || res.index() >= uses.len() {
+                            return true;
+                        }
+                        uses[res.index()].iter().all(|&(ubb, uiid)| {
+                            if ubb == bb {
+                                return true;
+                            }
+                            if ubb == m_bb && func.insts[uiid.index()].op == Opcode::Phi {
+                                return func
+                                    .phi_incomings(&func.insts[uiid.index()])
+                                    .into_iter()
+                                    .all(|(p, v)| v != res || p == bb);
+                            }
+                            false
+                        })
+                    })
+                };
+                if !body_no_escape(t_bb, t_body) || !body_no_escape(f_bb, f_body) {
+                    continue;
+                }
+
+                for &iid in t_body {
+                    hoist_inst_before(func, iid, a_last);
+                }
+                rename_phi_pred(func, m_bb, t_bb, a);
+                remove_phi_incoming(func, m_bb, f_bb);
+                rewrite_to_jump(func, a, a_last, m_bb, dirty_bw);
+                replace_block_with_unreachable(func, t_bb, t_term_id, dirty_bw);
+                replace_block_with_unreachable(func, f_bb, f_term_id, dirty_bw);
+                touched[ai] = true;
+                touched[t_bb.index()] = true;
+                touched[f_bb.index()] = true;
+                touched[m_bb.index()] = true;
+                changed = true;
+            }
+            (Opcode::Return, Opcode::Return) => {
+                let to = func.inst_raw_operands(&t_term);
+                let fo = func.inst_raw_operands(&f_term);
+                if to.len() != fo.len()
+                    || !to.iter().zip(fo.iter()).all(|(&tr, &fr)| {
+                        let tv = ValueId::new(tr);
+                        let fv = ValueId::new(fr);
+                        val_map.get(&tv).copied().unwrap_or(tv) == fv
+                    })
+                {
+                    continue;
+                }
+                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let body_local = |bb: BlockId, body: &[InstId]| -> bool {
+                    body.iter().all(|&iid| {
+                        let res = func.insts[iid.index()].result;
+                        res.is_invalid()
+                            || res.index() >= uses.len()
+                            || uses[res.index()].iter().all(|&(ubb, _)| ubb == bb)
+                    })
+                };
+                if !body_local(t_bb, t_body) || !body_local(f_bb, f_body) {
+                    continue;
+                }
+                let ret_words: Vec<u32> = to.to_vec();
+                for &iid in t_body {
+                    hoist_inst_before(func, iid, a_last);
+                }
+                let (ops_start, ops_len) = func.push_operands(&ret_words);
+                func.insts[a_last.index()] = Inst {
+                    op: Opcode::Return,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                };
+                dirty_bw.insert(a);
+                replace_block_with_unreachable(func, t_bb, t_term_id, dirty_bw);
+                replace_block_with_unreachable(func, f_bb, f_term_id, dirty_bw);
+                touched[ai] = true;
+                touched[t_bb.index()] = true;
+                touched[f_bb.index()] = true;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    changed
+}
+
 fn convert_tiny_diamonds_to_select(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
@@ -3168,6 +3504,8 @@ fn is_pure_branch_only_block(
                     | Opcode::ConstFloat
                     | Opcode::ConstZero
                     | Opcode::And
+                    | Opcode::Or
+                    | Opcode::Not
                     | Opcode::LShr
                     | Opcode::Shl
                     | Opcode::Bitcast
@@ -3711,10 +4049,98 @@ fn fold_sequential_range_and_dup_branches(
                 changed = true;
                 break;
             }
+
+            // (C) Sequential boolean consensus (e.g. `f64::is_finite` lowered as
+            //     `(exp == 0x7ff && mant == 0) || (exp == 0x7ff && mant != 0) -> exp == 0x7ff`).
+            let (cont2, dead2) = if bb2_taken_on_true {
+                (true2, false2)
+            } else {
+                (false2, true2)
+            };
+            if dead2 == other1
+                && cont2 != other1
+                && !touched.contains(&cont2)
+                && !cfg.preds(cont2).contains(&bb1)
+                && phi_incomings_match(func, other1, bb1, bb2)
+                && let Some(common_p) = match_consensus_branch_pair(func, c1, c2, bb2_taken_on_true)
+            {
+                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                if is_pure_branch_only_block(func, bb2, t2_id, uses) {
+                    let (new_t, new_f) = if bb2_taken_on_true {
+                        (cont2, other1)
+                    } else {
+                        (other1, cont2)
+                    };
+                    let (b_start, b_len) =
+                        func.push_operands(&[common_p.raw(), new_t.raw(), new_f.raw()]);
+                    func.insts[t1_id.index()].ops_start = b_start;
+                    func.insts[t1_id.index()].ops_len = b_len;
+                    dirty_bw.insert(bb1);
+                    remove_phi_incoming(func, other1, bb2);
+                    rename_phi_pred(func, cont2, bb2, bb1);
+                    replace_block_with_unreachable(func, bb2, t2_id, dirty_bw);
+                    touched.insert(bb1);
+                    touched.insert(bb2);
+                    touched.insert(other1);
+                    touched.insert(cont2);
+                    changed = true;
+                    break;
+                }
+            }
         }
     }
 
     changed
+}
+
+/// Returns `common_p` when `(c1, c2)` form a consensus pair matching:
+/// - `is_and == false` (`c1 || c2` jumps to `other1`): `And(p, q)` and `And(p, !q)`.
+/// - `is_and == true` (`!c1 || !c2` jumps to `other1`): `Or(p, q)` and `Or(p, !q)`.
+fn match_consensus_branch_pair(
+    func: &Function,
+    c1: ValueId,
+    c2: ValueId,
+    is_and: bool,
+) -> Option<ValueId> {
+    let inner_op = if is_and { Opcode::Or } else { Opcode::And };
+    let extract = |v: ValueId| -> Option<(ValueId, ValueId)> {
+        let meta = func.value_meta(v)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        if inst.op != inner_op {
+            return None;
+        }
+        let ops = func.inst_raw_operands(inst);
+        (ops.len() >= 2).then(|| (ValueId::new(ops[0]), ValueId::new(ops[1])))
+    };
+    let (a, b) = extract(c1)?;
+    let (c, d) = extract(c2)?;
+    let is_equiv = |x: ValueId, y: ValueId| -> bool { same_or_inverted_cond(func, x, y) == Some(false) };
+    let is_comp = |x: ValueId, y: ValueId| -> bool {
+        if same_or_inverted_cond(func, x, y) == Some(true) {
+            return true;
+        }
+        let not_of = |v: ValueId| -> Option<ValueId> {
+            let m = func.value_meta(v)?;
+            if m.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let i = func.insts.get(m.def as usize)?;
+            (i.op == Opcode::Not)
+                .then(|| func.inst_raw_operands(i).first().copied().map(ValueId::new))
+                .flatten()
+        };
+        not_of(x) == Some(y) || not_of(y) == Some(x)
+    };
+    if (is_equiv(a, c) && is_comp(b, d)) || (is_equiv(a, d) && is_comp(b, c)) {
+        Some(a)
+    } else if (is_equiv(b, c) && is_comp(a, d)) || (is_equiv(b, d) && is_comp(a, c)) {
+        Some(b)
+    } else {
+        None
+    }
 }
 
 fn fold_dominated_ult_bounds_checks(
@@ -8700,6 +9126,141 @@ mod tests {
                 res.status,
                 wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
             );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_collapses_identical_load_diamond_and_consensus_branch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // 1. Identical-arm diamond executing non-volatile Load on both arms collapses to 1 block.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "identical_load_diamond",
+                vec![wz_ir::TypeId::I1, wz_ir::TypeId::PTR],
+                vec![wz_ir::TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let c = fb.param(0);
+                let p = fb.param(1);
+                let bb0 = fb.create_block();
+                let t_bb = fb.create_block();
+                let f_bb = fb.create_block();
+                let merge = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                fb.branch(c, t_bb, f_bb);
+
+                fb.switch_to_block(t_bb);
+                let c8_t = fb.const_int(wz_ir::TypeId::I64, 8);
+                let pt = fb.ptr_offset(p, c8_t);
+                let vt = fb.load(pt, wz_ir::TypeId::I64, 8);
+                fb.jump(merge);
+
+                fb.switch_to_block(f_bb);
+                let c8_f = fb.const_int(wz_ir::TypeId::I64, 8);
+                let pf = fb.ptr_offset(p, c8_f);
+                let vf = fb.load(pf, wz_ir::TypeId::I64, 8);
+                fb.jump(merge);
+
+                fb.switch_to_block(merge);
+                let (_, res) = fb.phi(wz_ir::TypeId::I64, &[(t_bb, vt), (f_bb, vf)]);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            CfgSimplifyPass
+                .run(
+                    module.defined_func_mut(fid).unwrap(),
+                    None,
+                    &cfg,
+                    &mut FunctionAnalysisCache::default(),
+                )
+                .unwrap();
+            wz_ir::verify_function(&module, fid).unwrap();
+            assert_eq!(
+                module.defined_func(fid).unwrap().blocks.len(),
+                1,
+                "identical non-volatile Load diamond must collapse cleanly"
+            );
+        }
+
+        // 2. Sequential consensus `(exp_max && mant_zero) || (exp_max && !mant_zero) -> exp_max`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "consensus_is_finite_branch",
+                vec![wz_ir::TypeId::I1, wz_ir::TypeId::I1],
+                vec![wz_ir::TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let exp_max = fb.param(0);
+                let mant_zero = fb.param(1);
+                let bb0 = fb.create_block();
+                let bb_nan = fb.create_block();
+                let bb_nonfin = fb.create_block();
+                let bb_fin = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let is_inf = fb.binop(Opcode::And, InstFlags::NONE, exp_max, mant_zero);
+                fb.branch(is_inf, bb_nonfin, bb_nan);
+
+                fb.switch_to_block(bb_nan);
+                let mant_nz = fb.unop(Opcode::Not, InstFlags::NONE, mant_zero);
+                let is_nan = fb.binop(Opcode::And, InstFlags::NONE, exp_max, mant_nz);
+                fb.branch(is_nan, bb_nonfin, bb_fin);
+
+                fb.switch_to_block(bb_nonfin);
+                let c0 = fb.const_zero(wz_ir::TypeId::I64);
+                fb.ret(&[c0]);
+
+                fb.switch_to_block(bb_fin);
+                let c1 = fb.const_int(wz_ir::TypeId::I64, 1);
+                fb.ret(&[c1]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            CfgSimplifyPass
+                .run(
+                    module.defined_func_mut(fid).unwrap(),
+                    None,
+                    &cfg,
+                    &mut FunctionAnalysisCache::default(),
+                )
+                .unwrap();
+            wz_ir::verify_function(&module, fid).unwrap();
+            assert_eq!(
+                module.defined_func(fid).unwrap().blocks.len(),
+                3,
+                "sequential consensus branch must collapse bb_nan"
+            );
+            for (em, mz, want) in [
+                (true, true, 0i64),
+                (true, false, 0),
+                (false, true, 1),
+                (false, false, 1),
+            ] {
+                let mut interp = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default());
+                let res = interp
+                    .run(
+                        fid,
+                        &[
+                            wz_ir::InterpValue::bool_val(em),
+                            wz_ir::InterpValue::bool_val(mz),
+                        ],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
+                );
+            }
         }
     }
 }

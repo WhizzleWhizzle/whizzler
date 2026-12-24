@@ -140,6 +140,14 @@ pub fn inspect_wzir_member(obj_bytes: &[u8]) -> Result<WzirMemberInfo, String> {
                     .is_some_and(|s| s.starts_with("__wz_deferred_")))
         {
             is_deferred = true;
+            if wzir.is_some() {
+                // Callers never consume `undefined_symbols` for deferred `.wzir` stubs.
+                return Ok(WzirMemberInfo {
+                    wzir,
+                    is_deferred: true,
+                    undefined_symbols: Vec::new(),
+                });
+            }
         }
         if sym.is_undefined() {
             undefined_symbols.push(name.to_owned());
@@ -345,11 +353,31 @@ mod tests {
             assert_eq!(info.wzir.as_deref(), Some(payload.as_slice()), "{triple}");
             assert!(info.is_deferred, "{triple}: expected deferred marker");
             assert!(
+                info.undefined_symbols.is_empty(),
+                "{triple}: deferred .wzir stub should skip collecting undefined_symbols, got {:?}",
                 info.undefined_symbols
+            );
+
+            // Non-deferred `.wzir` object still reports undefined symbols.
+            let mut eager_wzir = module.clone();
+            eager_wzir.data.clear();
+            let eager_wzir_bytes =
+                emit_object(&eager_wzir).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            let eager_wzir_info = inspect_wzir_member(&eager_wzir_bytes)
+                .unwrap_or_else(|e| panic!("{triple}: {e}"));
+            assert_eq!(
+                eager_wzir_info.wzir.as_deref(),
+                Some(payload.as_slice()),
+                "{triple}"
+            );
+            assert!(!eager_wzir_info.is_deferred, "{triple}");
+            assert!(
+                eager_wzir_info
+                    .undefined_symbols
                     .iter()
                     .any(|s| s.ends_with("ext_needed_sym")),
                 "{triple}: missing ext_needed_sym in {:?}",
-                info.undefined_symbols
+                eager_wzir_info.undefined_symbols
             );
 
             // Eager object without `.wzir` or deferred marker still reports undefined symbols.

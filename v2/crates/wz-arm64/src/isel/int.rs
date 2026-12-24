@@ -161,22 +161,45 @@ impl Lower<'_> {
         int_bits(ty).ok_or_else(|| CodegenError::unsupported(&format!("integer op on {ty}")))
     }
 
-    /// `d = op(a, b)` with a register or 12-bit immediate right-hand side.
+    /// `d = op(a, b)` with a register or 12-bit immediate right-hand side (folding
+    /// negated `imm12` by flipping `Add <-> Sub` for non-flag-setting operations).
     fn addsub(&mut self, op: AddSubOp, size: Size, a: VReg, b: ValueId) -> Result<VReg, CodegenError> {
         let d = self.new_g();
         if let Some(c) = self.const_int(b)
-            && let Some((imm, lsl12)) = addsub_imm(c as u64 & if size == Size::W { 0xffff_ffff } else { u64::MAX })
             && c <= u128::from(u64::MAX)
         {
-            self.real(|o| A64Inst::AddSubImm {
-                op,
-                size,
-                rd: o.dg(d),
-                rn: o.ug(a),
-                imm12: imm,
-                lsl12,
-            });
-            return Ok(d);
+            let mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+            let cv = (c as u64) & mask;
+            if let Some((imm, lsl12)) = addsub_imm(cv) {
+                self.real(|o| A64Inst::AddSubImm {
+                    op,
+                    size,
+                    rd: o.dg(d),
+                    rn: o.ug(a),
+                    imm12: imm,
+                    lsl12,
+                });
+                return Ok(d);
+            }
+            let flip_op = match op {
+                AddSubOp::Add => Some(AddSubOp::Sub),
+                AddSubOp::Sub => Some(AddSubOp::Add),
+                _ => None,
+            };
+            let neg_cv = cv.wrapping_neg() & mask;
+            if let Some(fop) = flip_op
+                && let Some((imm, lsl12)) = addsub_imm(neg_cv)
+            {
+                self.real(|o| A64Inst::AddSubImm {
+                    op: fop,
+                    size,
+                    rd: o.dg(d),
+                    rn: o.ug(a),
+                    imm12: imm,
+                    lsl12,
+                });
+                return Ok(d);
+            }
         }
         let rb = self.reg(b)?;
         self.real(|o| A64Inst::add_reg(op, size, o.dg(d), o.ug(a), o.ug(rb)));
@@ -1426,17 +1449,71 @@ impl Lower<'_> {
     }
 
     fn icmp128(&mut self, pred: ICmpPred, a: ValueId, b: ValueId) -> Result<Cond, CodegenError> {
-        let ra = self.regs(a)?;
-        let rb = self.regs(b)?;
         match pred {
             ICmpPred::Eq | ICmpPred::Ne => {
-                let x = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Eor, Size::X, d, p, q), ra[0], rb[0]);
-                let y = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Eor, Size::X, d, p, q), ra[1], rb[1]);
-                let z = self.rrr(|d, p, q| A64Inst::logic(LogicOp::Orr, Size::X, d, p, q), x, y);
-                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(z), 0));
+                let (a, b) = if self.const_int(a).is_some() && self.const_int(b).is_none() {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                let (lo_imm, hi_imm, hi_const) = match self.const_int(b) {
+                    Some(c) => {
+                        let lo = c as u64;
+                        let hi = (c >> 64) as u64;
+                        (addsub_imm(lo), (hi <= 31).then_some(hi as u8), Some(hi))
+                    }
+                    None => (None, None, None),
+                };
+                let ra = self.regs(a)?;
+                let (rb0_opt, rb1_opt) = if lo_imm.is_some() && hi_imm.is_some() {
+                    (None, None)
+                } else if lo_imm.is_some() && let Some(hi) = hi_const {
+                    (None, Some(self.iconst(hi)))
+                } else {
+                    let rb = self.regs(b)?;
+                    (
+                        lo_imm.is_none().then_some(rb[0]),
+                        hi_imm.is_none().then_some(rb[1]),
+                    )
+                };
+                if let Some((imm12, lsl12)) = lo_imm {
+                    self.real(|o| A64Inst::AddSubImm {
+                        op: AddSubOp::Subs,
+                        size: Size::X,
+                        rd: Gpr::ZR,
+                        rn: o.ug(ra[0]),
+                        imm12,
+                        lsl12,
+                    });
+                } else {
+                    let rb0 = rb0_opt.expect("non-imm lo");
+                    self.real(|o| A64Inst::cmp(Size::X, o.ug(ra[0]), o.ug(rb0)));
+                }
+                if let Some(hi5) = hi_imm {
+                    self.real(|o| A64Inst::CondCompare {
+                        op: CondCmpOp::Ccmp,
+                        size: Size::X,
+                        rn: o.ug(ra[1]),
+                        rhs: CcmpRhs::Imm(hi5),
+                        nzcv: 0,
+                        cond: Cond::Eq,
+                    });
+                } else {
+                    let rb1 = rb1_opt.expect("non-imm hi");
+                    self.real(|o| A64Inst::CondCompare {
+                        op: CondCmpOp::Ccmp,
+                        size: Size::X,
+                        rn: o.ug(ra[1]),
+                        rhs: CcmpRhs::Reg(o.ug(rb1)),
+                        nzcv: 0,
+                        cond: Cond::Eq,
+                    });
+                }
                 Ok(if pred == ICmpPred::Eq { Cond::Eq } else { Cond::Ne })
             }
             _ => {
+                let ra = self.regs(a)?;
+                let rb = self.regs(b)?;
                 // a - b over 128 bits; for gt/le compare b - a.
                 let (x, y, cond) = match pred {
                     ICmpPred::Slt => (&ra, &rb, Cond::Lt),
@@ -1874,14 +1951,39 @@ impl Lower<'_> {
         if bits == 128 {
             return self.overflow128(op, signed, a, b, res);
         }
+        let (a, b) = if op == Opcode::AddOverflow
+            && self.const_int(a).is_some()
+            && self.const_int(b).is_none()
+        {
+            (b, a)
+        } else {
+            (a, b)
+        };
         let ra = self.reg(a)?;
-        let rb = self.reg(b)?;
         let (val, ovf) = if bits >= 32 {
             let size = sz(bits);
             match op {
                 Opcode::AddOverflow | Opcode::SubOverflow => {
                     let aop = if op == Opcode::AddOverflow { AddSubOp::Adds } else { AddSubOp::Subs };
-                    let d = self.rrr(|d, x, y| A64Inst::add_reg(aop, size, d, x, y), ra, rb);
+                    let mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+                    let d = if let Some(c) = self.const_int(b)
+                        && c <= u128::from(u64::MAX)
+                        && let Some((imm12, lsl12)) = addsub_imm((c as u64) & mask)
+                    {
+                        let d = self.new_g();
+                        self.real(|o| A64Inst::AddSubImm {
+                            op: aop,
+                            size,
+                            rd: o.dg(d),
+                            rn: o.ug(ra),
+                            imm12,
+                            lsl12,
+                        });
+                        d
+                    } else {
+                        let rb = self.reg(b)?;
+                        self.rrr(|d, x, y| A64Inst::add_reg(aop, size, d, x, y), ra, rb)
+                    };
                     let cond = match (op, signed) {
                         (_, true) => Cond::Vs,
                         (Opcode::AddOverflow, false) => Cond::Hs,
@@ -1890,6 +1992,7 @@ impl Lower<'_> {
                     (d, self.cset(cond))
                 }
                 _ if bits == 64 => {
+                    let rb = self.reg(b)?;
                     let lo = self.rrr(|d, x, y| A64Inst::mul(Size::X, d, x, y), ra, rb);
                     let hi = self.rrr(|d, x, y| A64Inst::mulh(signed, d, x, y), ra, rb);
                     if signed {
@@ -1908,6 +2011,7 @@ impl Lower<'_> {
                     (lo, self.cset(Cond::Ne))
                 }
                 _ => {
+                    let rb = self.reg(b)?;
                     let p = self.rrr(|d, x, y| A64Inst::mull(signed, d, x, y), ra, rb);
                     if signed {
                         self.real(|o| {
@@ -1932,6 +2036,7 @@ impl Lower<'_> {
                 }
             }
         } else if signed {
+            let rb = self.reg(b)?;
             let sa = self.sext_from(ra, bits);
             let sb = self.sext_from(rb, bits);
             let e = match op {
@@ -1946,16 +2051,65 @@ impl Lower<'_> {
         } else {
             match op {
                 Opcode::SubOverflow => {
-                    self.real(|o| A64Inst::cmp(Size::W, o.ug(ra), o.ug(rb)));
-                    let c = self.cset(Cond::Lo);
-                    let e = self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::W, d, x, y), ra, rb);
+                    let imm = self
+                        .const_int(b)
+                        .filter(|&c| c <= u128::from(u64::MAX))
+                        .and_then(|c| addsub_imm((c as u64) & mask64(bits)));
+                    let (c, e) = if let Some((imm12, lsl12)) = imm {
+                        self.real(|o| A64Inst::AddSubImm {
+                            op: AddSubOp::Subs,
+                            size: Size::W,
+                            rd: Gpr::ZR,
+                            rn: o.ug(ra),
+                            imm12,
+                            lsl12,
+                        });
+                        let c = self.cset(Cond::Lo);
+                        let e = self.new_g();
+                        self.real(|o| A64Inst::AddSubImm {
+                            op: AddSubOp::Sub,
+                            size: Size::W,
+                            rd: o.dg(e),
+                            rn: o.ug(ra),
+                            imm12,
+                            lsl12,
+                        });
+                        (c, e)
+                    } else {
+                        let rb = self.reg(b)?;
+                        self.real(|o| A64Inst::cmp(Size::W, o.ug(ra), o.ug(rb)));
+                        let c = self.cset(Cond::Lo);
+                        let e = self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::W, d, x, y), ra, rb);
+                        (c, e)
+                    };
                     (self.zext_from(e, bits), c)
                 }
                 _ => {
-                    let e = if op == Opcode::AddOverflow {
-                        self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Add, Size::W, d, x, y), ra, rb)
+                    let imm = if op == Opcode::AddOverflow {
+                        self.const_int(b)
+                            .filter(|&c| c <= u128::from(u64::MAX))
+                            .and_then(|c| addsub_imm((c as u64) & mask64(bits)))
                     } else {
-                        self.rrr(|d, x, y| A64Inst::mul(Size::W, d, x, y), ra, rb)
+                        None
+                    };
+                    let e = if let Some((imm12, lsl12)) = imm {
+                        let e = self.new_g();
+                        self.real(|o| A64Inst::AddSubImm {
+                            op: AddSubOp::Add,
+                            size: Size::W,
+                            rd: o.dg(e),
+                            rn: o.ug(ra),
+                            imm12,
+                            lsl12,
+                        });
+                        e
+                    } else {
+                        let rb = self.reg(b)?;
+                        if op == Opcode::AddOverflow {
+                            self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Add, Size::W, d, x, y), ra, rb)
+                        } else {
+                            self.rrr(|d, x, y| A64Inst::mul(Size::W, d, x, y), ra, rb)
+                        }
                     };
                     let hi_mask = !mask64(bits) & 0xffff_ffff;
                     self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(e), hi_mask).unwrap());
@@ -4348,6 +4502,102 @@ mod bitfield_tests {
         assert!(
             !real_ops.iter().any(|i| matches!(i, A64Inst::CondSelect { .. })),
             "select must be fused away: {real_ops:?}"
+        );
+    }
+
+    #[test]
+    fn folds_imm12_in_addsub_and_overflow_and_small_icmp128_eq() {
+        use crate::ModuleCtx;
+        use crate::enc::{AddSubOp, CcmpRhs, Cond, CondCmpOp, LogicOp};
+        use crate::isel::{ModuleInfo, lower_function_with_opt};
+        use wz_ir::{FunctionMeta, ICmpPred, InstFlags, ModuleBuilder, TypeId};
+        use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "fold_imm_and_i128_eq",
+            vec![TypeId::I64, TypeId::I128],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let (x, w) = (fb.param(0), fb.param(1));
+            fb.switch_to_block(entry);
+            // 1. Negative add imm12 -> `sub x, x, #1`
+            let neg1 = fb.const_int(TypeId::I64, u64::MAX as u128);
+            let dec = fb.binop(Opcode::Add, InstFlags::NONE, x, neg1);
+            // 2. Overflow add with small constant 1 -> `adds x, x, #1`
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let ov = fb.int_overflow(Opcode::AddOverflow, false, dec, c1);
+            let sum = fb.extract_result(ov, 0);
+            // 3. i128 eq small const (lo=42, hi=0) -> `cmp lo, #42; ccmp hi, #0, #0, eq`
+            let k128 = fb.const_int(TypeId::I128, 42);
+            let eq = fb.icmp(ICmpPred::Eq, w, k128);
+            let eq64 = fb.cast(Opcode::ZExt, eq, TypeId::I64);
+            let out = fb.add(sum, eq64);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta = FunctionMeta::new(target.features);
+        let ctx = ModuleCtx {
+            func_syms: &[crate::enc::SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower fold_imm_and_i128_eq");
+        let real_ops: Vec<&A64Inst> = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter_map(|vi| match &vi.kind {
+                MKind::Real(inst) => Some(inst),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            real_ops.iter().any(|i| matches!(
+                i,
+                A64Inst::AddSubImm { op: AddSubOp::Sub, size: Size::X, imm12: 1, lsl12: false, .. }
+            )),
+            "expected add #-1 to fold to sub #1: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(
+                i,
+                A64Inst::AddSubImm { op: AddSubOp::Adds, size: Size::X, imm12: 1, lsl12: false, .. }
+            )),
+            "expected AddOverflow #1 to fold to adds #1: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(
+                i,
+                A64Inst::AddSubImm { op: AddSubOp::Subs, size: Size::X, rd, imm12: 42, lsl12: false, .. } if rd.is_zr()
+            )),
+            "expected i128 eq lo=42 to fold to cmp #42: {real_ops:?}"
+        );
+        assert!(
+            real_ops.iter().any(|i| matches!(
+                i,
+                A64Inst::CondCompare { op: CondCmpOp::Ccmp, size: Size::X, rhs: CcmpRhs::Imm(0), nzcv: 0, cond: Cond::Eq, .. }
+            )),
+            "expected i128 eq hi=0 to fold to ccmp #0, #0, eq: {real_ops:?}"
+        );
+        assert!(
+            !real_ops.iter().any(|i| matches!(i, A64Inst::LogicalShifted { op: LogicOp::Eor, .. })),
+            "i128 eq must not emit eor+eor: {real_ops:?}"
         );
     }
 }

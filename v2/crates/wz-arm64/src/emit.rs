@@ -721,6 +721,13 @@ pub fn emit_function_with_opt_and_nounwind(
     {
         e.a.peephole_tail_merge_mov_ret();
     }
+    if !skip_opts && patchable_min_prefix == 0 {
+        let allow_b_to_ret = format != ObjectFormat::Coff
+            && e.layout.shrink_wrap.is_none()
+            && !e.has_inline_asm;
+        e.a.peephole_branch_folding(allow_b_to_ret);
+        e.a.peephole_misc_cleanup();
+    }
 
     let code_end_lbl = e.a.new_label();
     e.a.bind(code_end_lbl);
@@ -968,20 +975,17 @@ impl Emitter<'_> {
                 });
             } else {
                 // Darwin probe protocol: size in bytes in x9; ___chkstk_darwin touches
-                // every page below sp and preserves all registers but x16/x17.
+                // every page below sp and preserves all registers (including x9) except x16/x17.
                 for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
                     a.emit(*i);
                 }
                 a.bl_sym(chkstk, 0);
-                for i in materialize_imm64(X17, total, Size::X).iter() {
-                    a.emit(*i);
-                }
                 a.emit(A64Inst::AddSubExtended {
                     op: AddSubOp::Sub,
                     size: Size::X,
                     rd: Gpr::SP,
                     rn: Gpr::SP,
-                    rm: X17,
+                    rm: Gpr::new(9),
                     extend: Extend::Uxtx,
                     amount: 0,
                 });
@@ -7873,5 +7877,81 @@ mod tests {
         let em2 = emit_function_with_opt(&mi, &lowered2, &alloc2, &layout, false, 0, OptLevel::Default)
             .expect("trampoline emit");
         assert_eq!(em2.asm.code.len(), 4, "nop + self-move jump trampoline must vanish");
+    }
+
+    #[test]
+    fn darwin_chkstk_reuses_x9_without_rematerializing_x17() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let m = wz_ir::Module::new(target);
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = crate::isel::ModuleInfo::new(&m, &ctx);
+        let vc = VCode::default();
+        let alloc = AllocOutput::default();
+        let layout = FrameLayout {
+            os: Os::MacOs,
+            locals_size: 0x2_0000,
+            ..FrameLayout::default()
+        };
+        let mut e = Emitter {
+            a: Assembler::new(),
+            vc: &vc,
+            alloc: &alloc,
+            layout: &layout,
+            format: ObjectFormat::MachO,
+            labels: Vec::new(),
+            resolved_target: Vec::new(),
+            next_emitted: Vec::new(),
+            invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
+            epilog_labels: Vec::new(),
+            slow_epilog_spans: Vec::new(),
+            post_index: Vec::new(),
+            pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            nounwind_syms: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            opt_cache_enabled: true,
+            min_opt_offset: 0,
+            last_trap_imm: None,
+            last_was_call: false,
+            last_code_block: 0,
+            has_jump_table: false,
+            x17_sp_base: None,
+            gpr_imm_cache: [None; 31],
+        };
+        let _ = e.prologue(SymRef(42));
+        let out = e.a.finish().expect("chkstk finish");
+        let ws: Vec<u32> = out
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let expected_sub = crate::enc::encode(&A64Inst::AddSubExtended {
+            op: AddSubOp::Sub,
+            size: Size::X,
+            rd: Gpr::SP,
+            rn: Gpr::SP,
+            rm: Gpr::new(9),
+            extend: Extend::Uxtx,
+            amount: 0,
+        });
+        // stp x29, x30, [sp, #-16]!; mov x29, sp; movz x9, #2, lsl #16; bl ___chkstk_darwin; sub sp, sp, x9
+        assert_eq!(ws.len(), 5, "expected 5 prologue instructions (no x17 remat): {ws:#x?}");
+        assert_eq!(ws[4], expected_sub, "expected sub sp, sp, x9");
+        let _ = mi;
     }
 }

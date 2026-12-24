@@ -93,13 +93,12 @@ use crate::debuginfo::{COVERAGE_UNSUPPORTED_MSG, DebugUnitInfo};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
     LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
-    dedup_identical_functions, dedup_identical_partition_functions,
-    dedup_identical_partition_functions_with_max_rounds,
+    dedup_identical_functions, dedup_identical_partition_functions_with_max_rounds,
     gc_and_reinternalize_partitions, gc_dead_module_items,
     import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
     internalize_thin_module_with_keep, is_object_member_name,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
-    merge_and_icf_post_late_partitions, merge_lto_modules, module_inst_weight, parse_ar_members,
+    merge_and_icf_post_late_partitions, merge_lto_modules, module_inst_weight,
     partition_modules_balanced_disambiguated, recompute_partitions_extern_nounwind,
     select_reachable_modules, select_reachable_modules_with_dedup,
 };
@@ -1166,6 +1165,105 @@ fn is_safe_anon_rodata_name(name: &str) -> bool {
         || name.starts_with(".L")
 }
 
+/// Canonical linker-symbol lookup key normalizing leading underscores and Mach-O's
+/// implicit `_` prefix so non-colliding lookups/inserts borrow `&str` with zero heap
+/// allocations.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LinkerNameKey<'a> {
+    leading_underscores: usize,
+    rest: std::borrow::Cow<'a, str>,
+}
+
+impl<'a> LinkerNameKey<'a> {
+    #[inline]
+    fn from_raw(raw: &'a str, format: ObjectFormat) -> Self {
+        let (stripped, verbatim) = match raw.strip_prefix('\x01') {
+            Some(r) => (r, true),
+            None => (raw, false),
+        };
+        let prefix = usize::from(format == ObjectFormat::MachO && !verbatim);
+        let leading = stripped.bytes().take_while(|&b| b == b'_').count();
+        Self {
+            leading_underscores: prefix + leading,
+            rest: std::borrow::Cow::Borrowed(&stripped[leading..]),
+        }
+    }
+
+    #[inline]
+    fn from_owned(raw: String, format: ObjectFormat) -> Self {
+        let (verbatim, strip_len) = match raw.as_bytes().first() {
+            Some(b'\x01') => (true, 1usize),
+            _ => (false, 0usize),
+        };
+        let prefix = usize::from(format == ObjectFormat::MachO && !verbatim);
+        let leading = raw.as_bytes()[strip_len..]
+            .iter()
+            .take_while(|&&b| b == b'_')
+            .count();
+        let mut rest = raw;
+        let drain_len = strip_len + leading;
+        if drain_len > 0 {
+            rest.drain(..drain_len);
+        }
+        Self {
+            leading_underscores: prefix + leading,
+            rest: std::borrow::Cow::Owned(rest),
+        }
+    }
+
+    #[inline]
+    fn from_linker_name(lname: String) -> Self {
+        let leading = lname.bytes().take_while(|&b| b == b'_').count();
+        let mut rest = lname;
+        if leading > 0 {
+            rest.drain(..leading);
+        }
+        Self {
+            leading_underscores: leading,
+            rest: std::borrow::Cow::Owned(rest),
+        }
+    }
+}
+
+fn make_unique_linker_name<'a>(
+    raw: &'a str,
+    seen: &mut FxHashSet<LinkerNameKey<'a>>,
+    format: ObjectFormat,
+    fallback_prefix: &str,
+    id: u32,
+) -> String {
+    if !raw.is_empty() && !raw.as_bytes().contains(&0) {
+        let key = LinkerNameKey::from_raw(raw, format);
+        if seen.insert(key) {
+            return raw.to_owned();
+        }
+        let mut n = 1u32;
+        loop {
+            let cand = format!("{raw}__wzdup{n}");
+            if seen.insert(LinkerNameKey::from_owned(cand.clone(), format)) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+    let base = if raw.is_empty() {
+        format!("{fallback_prefix}_{id}")
+    } else {
+        raw.replace('\0', "_")
+    };
+    if seen.insert(LinkerNameKey::from_owned(base.clone(), format)) {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let cand = format!("{base}__wzdup{n}");
+        if seen.insert(LinkerNameKey::from_owned(cand.clone(), format)) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 fn build_object_module_with_meta(
     module: &IrModule,
     extern_data: &FxHashSet<DataId>,
@@ -1188,55 +1286,14 @@ fn build_object_module_with_meta(
         id
     };
 
-    let mut seen_linker_names: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(
+    let mut seen_linker_names: FxHashSet<LinkerNameKey<'_>> = FxHashSet::with_capacity_and_hasher(
         module.func_index.len() + module.data_objects.len(),
         Default::default(),
     );
     let mut func_sym_ids: Vec<ObjSymbolId> = vec![ObjSymbolId(0); module.func_index.len()];
     let mut data_sym_ids: Vec<ObjSymbolId> = vec![ObjSymbolId(0); module.data_objects.len()];
 
-    let make_unique_name = |raw: &str,
-                            seen: &mut FxHashSet<String>,
-                            format: ObjectFormat,
-                            fallback_prefix: &str,
-                            id: u32|
-     -> String {
-        let base: std::borrow::Cow<'_, str> = if raw.is_empty() {
-            std::borrow::Cow::Owned(format!("{fallback_prefix}_{id}"))
-        } else if raw.as_bytes().contains(&0) {
-            std::borrow::Cow::Owned(raw.replace('\0', "_"))
-        } else {
-            std::borrow::Cow::Borrowed(raw)
-        };
-        let linker_key = |name: &str| -> String {
-            let (stripped, verbatim) = match name.strip_prefix('\x01') {
-                Some(rest) => (rest, true),
-                None => (name, false),
-            };
-            match format {
-                ObjectFormat::MachO if !verbatim => {
-                    let mut out = String::with_capacity(stripped.len() + 1);
-                    out.push('_');
-                    out.push_str(stripped);
-                    out
-                }
-                _ => stripped.to_owned(),
-            }
-        };
-        let probe = linker_key(&base);
-        if seen.insert(probe) {
-            base.into_owned()
-        } else {
-            let mut n = 1u32;
-            loop {
-                let cand = format!("{base}__wzdup{n}");
-                if seen.insert(linker_key(&cand)) {
-                    return cand;
-                }
-                n += 1;
-            }
-        }
-    };
+    let make_unique_name = make_unique_linker_name;
 
     // 1. Assign ObjSymbolIds for all functions (defined & external).
     for (idx, entry) in module.func_index.iter().enumerate() {
@@ -1706,7 +1763,7 @@ fn build_object_module_with_meta(
                 ));
             }
             let lname = decl.linker_name(obj_fmt);
-            if !seen_linker_names.insert(lname.clone()) {
+            if !seen_linker_names.insert(LinkerNameKey::from_linker_name(lname.clone())) {
                 return Err(format!(
                     "wz-mir: extra_extern `{}` collides with existing linker symbol `{lname}`",
                     decl.name
@@ -1728,7 +1785,7 @@ fn build_object_module_with_meta(
                 ));
             }
             let lname = decl.linker_name(obj_fmt);
-            if !seen_linker_names.insert(lname.clone()) {
+            if !seen_linker_names.insert(LinkerNameKey::from_linker_name(lname.clone())) {
                 return Err(format!(
                     "wz-mir: extra_function `{}` collides with existing linker symbol `{lname}`",
                     decl.name
@@ -5419,6 +5476,7 @@ fn hash_emit_options(h: &mut blake3::Hasher, opts: &EmitOptions) {
         u8::from(opts.object_options.unwind_info),
         u8::from(opts.object_options.fold_identical),
         u8::from(opts.object_options.fold_rodata),
+        u8::from(opts.object_options.fold_relro),
         u8::from(opts.object_options.cold_section_split),
         u8::from(opts.object_options.emit_addrsig),
         u8::from(opts.object_options.emit_per_symbol_comdats),
@@ -5486,19 +5544,23 @@ fn hash_debug_unit_info(h: &mut blake3::Hasher, dbg: &DebugUnitInfo) {
         hash_u32(h, l.discriminator);
     }
 
-    hash_u64(h, dbg.inst_locs.len() as u64);
-    for il in &dbg.inst_locs {
-        hash_u32(h, il.func.raw());
-        hash_u32(h, il.inst.raw());
-        hash_u32(h, il.loc.0);
-    }
-
     let by_func = dbg.inst_locs_by_func();
-    hash_u64(h, by_func.len() as u64);
-    for entries in by_func {
-        hash_u64(h, entries.len() as u64);
-        for &loc in entries {
-            hash_u32(h, loc.0);
+    if !by_func.is_empty() {
+        hash_u8(h, 1);
+        hash_u64(h, by_func.len() as u64);
+        for entries in by_func {
+            hash_u64(h, entries.len() as u64);
+            for &loc in entries {
+                hash_u32(h, loc.0);
+            }
+        }
+    } else {
+        hash_u8(h, 0);
+        hash_u64(h, dbg.inst_locs.len() as u64);
+        for il in &dbg.inst_locs {
+            hash_u32(h, il.func.raw());
+            hash_u32(h, il.inst.raw());
+            hash_u32(h, il.loc.0);
         }
     }
 
@@ -5589,6 +5651,31 @@ pub fn object_cache_key_with_kind(
     artifact_kind: ObjectArtifactKind,
     wzir_bytes: Option<&[u8]>,
 ) -> [u8; 32] {
+    object_cache_key_with_kind_inner(
+        build_id,
+        settings,
+        target,
+        emitter,
+        opts,
+        module,
+        artifact_kind,
+        wzir_bytes,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn object_cache_key_with_kind_inner(
+    build_id: &[u8; 32],
+    settings: &SessionCodegenSettings,
+    target: &TargetSpec,
+    emitter: &dyn CodegenEmitter,
+    opts: &EmitOptions,
+    module: &WzModule,
+    artifact_kind: ObjectArtifactKind,
+    wzir_bytes: Option<&[u8]>,
+    wzir_matches_module: bool,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_field(&mut h, b"WFC6-OBJ-v3");
     hash_u8(&mut h, artifact_kind as u8);
@@ -5597,7 +5684,13 @@ pub fn object_cache_key_with_kind(
     hash_field(&mut h, target.to_string().as_bytes());
     hash_field(&mut h, emitter.identity().as_bytes());
     hash_emit_options(&mut h, opts);
-    hash_field(&mut h, &encode_module(&module.ir));
+    if wzir_matches_module && wzir_bytes.is_some() {
+        // Caller just encoded `wzir_bytes` directly from `module.ir`, so skip re-encoding.
+        hash_u8(&mut h, 2);
+    } else {
+        hash_u8(&mut h, 0);
+        hash_field(&mut h, &encode_module(&module.ir));
+    }
 
     let mut ext_ids: Vec<u32> = module.extern_data.iter().map(|d| d.raw()).collect();
     ext_ids.sort_unstable();
@@ -6052,6 +6145,7 @@ impl WzTargetMachine {
         let object_options = ObjectOptions {
             fold_identical: opt_level != OptLevel::None,
             fold_rodata: true,
+            fold_relro: opt_level.is_optimized(),
             cold_section_split: matches!(
                 opt_level,
                 OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
@@ -6910,6 +7004,7 @@ pub fn emit_lazy_stub_object(
         unwind_info: false,
         fold_identical: false,
         fold_rodata: false,
+        fold_relro: false,
         cold_section_split: false,
         emit_addrsig: false,
         emit_per_symbol_comdats: false,
@@ -7023,11 +7118,15 @@ fn emit_module_artifacts(
             .temp_path_for_cgu(OutputType::Object, &module.name);
 
         let computed_wzir: Option<Vec<u8>>;
+        let wzir_from_current_module =
+            wzir_bytes.is_none() && artifact_kind != ObjectArtifactKind::NativeOnly;
         let eff_wzir = if let Some(b) = wzir_bytes {
             Some(b)
         } else if artifact_kind != ObjectArtifactKind::NativeOnly {
-            let is_thin_summary = artifact_kind != ObjectArtifactKind::LazyStubWithWzir;
-            match encode_wzlt_bundle_full(module, is_thin_summary) {
+            // Embedded `.rlib` `.wzir` bundles are consumed via `decode_wzlt_bundle_full`
+            // and header-only `ReachSummary`, never `decode_wzlt_summary`, so omit the
+            // duplicate JSON `ModuleSummary`.
+            match encode_wzlt_bundle_full(module, false) {
                 Ok(b) => {
                     computed_wzir = Some(b);
                     computed_wzir.as_deref()
@@ -7040,7 +7139,12 @@ fn emit_module_artifacts(
 
         // Whole-object `WFC6` tier (in-RAM): kept separate from `<depot>/ed1/mono` so large
         // `.obj` files never evict or slow publication of compact `WFC6_NS_MONO_BODY` entries.
-        let obj_cache = active_object_cache();
+        // Skip at `-O0` where cold-build reuse is negligible and hashing/copying adds overhead.
+        let obj_cache = if opts.opt_level == OptLevel::None {
+            None
+        } else {
+            active_object_cache()
+        };
         let need_mono = artifact_kind != ObjectArtifactKind::LazyStubWithWzir
             && is_mono_cache_enabled_for(opts.opt_level)
             && active_content_cache().is_some();
@@ -7051,7 +7155,7 @@ fn emit_module_artifacts(
         };
         let cache_key = obj_cache.as_ref().and_then(|_| {
             build_id.map(|bid| {
-                let mut k = object_cache_key_with_kind(
+                let mut k = object_cache_key_with_kind_inner(
                     &bid,
                     &tm.settings,
                     &module.ir.target,
@@ -7060,6 +7164,7 @@ fn emit_module_artifacts(
                     module,
                     artifact_kind,
                     eff_wzir,
+                    wzir_from_current_module,
                 );
                 if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
                     let mut kh = blake3::Hasher::new();
@@ -7353,38 +7458,171 @@ fn scan_rlib_archive_lazy(
     rlib_path: PathBuf,
     parse_wzir: bool,
 ) -> Result<ScannedLazyArchive, String> {
-    let bytes = fs::read(&rlib_path)
-        .map_err(|e| format!("failed to read rlib `{}`: {e}", rlib_path.display()))?;
-    let members = match parse_ar_members(&bytes) {
-        Ok(m) => m,
-        Err(_) => {
-            return Ok(ScannedLazyArchive {
-                cnum,
-                crate_name,
-                has_wzir: false,
-                all_wzir_lazy: false,
-                pending_wzir: Vec::new(),
-                native_members: Vec::new(),
-                native_undefs: Vec::new(),
-            });
-        }
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let empty = || ScannedLazyArchive {
+        cnum,
+        crate_name: crate_name.clone(),
+        has_wzir: false,
+        all_wzir_lazy: false,
+        pending_wzir: Vec::new(),
+        native_members: Vec::new(),
+        native_undefs: Vec::new(),
     };
+
+    let file = fs::File::open(&rlib_path)
+        .map_err(|e| format!("failed to read rlib `{}`: {e}", rlib_path.display()))?;
+    let Ok(meta) = file.metadata() else {
+        return Ok(empty());
+    };
+    let file_len = meta.len();
+    const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+    if file_len < AR_MAGIC.len() as u64 {
+        return Ok(empty());
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    if reader.read_exact(&mut magic).is_err() || &magic != AR_MAGIC {
+        return Ok(empty());
+    }
+
+    let mut pos: u64 = AR_MAGIC.len() as u64;
+    let mut long_names: Vec<u8> = Vec::new();
+    let mut member_buf: Vec<u8> = Vec::new();
+    let mut hdr = [0u8; 60];
 
     let mut has_wzir = false;
     let mut all_wzir_lazy = true;
     let mut raw_wzir_members: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut native_slices: Vec<(String, &[u8])> = Vec::new();
+    let mut native_spans: Vec<(String, u64, u64)> = Vec::new();
     let mut native_undefs = Vec::new();
 
-    for member in members {
-        // Skip only `.rmeta` metadata entries; preserve ALL non-`.wzir` archive members
-        // (including Windows COFF short-import `*.dll` entries and bundled native libs/objects).
-        let lower_name = member.name.to_ascii_lowercase();
-        if lower_name == "lib.rmeta" || lower_name.ends_with(".rmeta") {
+    while pos < file_len {
+        let Some(hdr_end) = pos.checked_add(60).filter(|&e| e <= file_len) else {
+            return Ok(empty());
+        };
+        if reader.read_exact(&mut hdr).is_err() || &hdr[58..60] != b"`\n" {
+            return Ok(empty());
+        }
+        let Ok(raw_name) = std::str::from_utf8(&hdr[0..16]) else {
+            return Ok(empty());
+        };
+        let Ok(size_str) = std::str::from_utf8(&hdr[48..58]) else {
+            return Ok(empty());
+        };
+        let Ok(size) = size_str.trim().parse::<u64>() else {
+            return Ok(empty());
+        };
+        let Some(body_end) = hdr_end.checked_add(size).filter(|&e| e <= file_len) else {
+            return Ok(empty());
+        };
+        let Some(next_pos) = body_end.checked_add(size & 1).map(|e| e.min(file_len)) else {
+            return Ok(empty());
+        };
+        let pad = next_pos - body_end;
+        let trimmed = raw_name.trim_end();
+
+        if trimmed == "/" || trimmed == "/SYM64/" {
+            let Ok(delta) = i64::try_from(size.saturating_add(pad)) else {
+                return Ok(empty());
+            };
+            if reader.seek(SeekFrom::Current(delta)).is_err() {
+                return Ok(empty());
+            }
+            pos = next_pos;
             continue;
         }
-        if is_object_member_name(&member.name) {
-            match wz_obj::inspect_wzir_member(member.bytes) {
+        if trimmed == "//" {
+            let Ok(table_len) = usize::try_from(size) else {
+                return Ok(empty());
+            };
+            long_names.clear();
+            if reader.by_ref().take(size).read_to_end(&mut long_names).is_err()
+                || long_names.len() != table_len
+            {
+                return Ok(empty());
+            }
+            if pad > 0 && reader.seek(SeekFrom::Current(pad as i64)).is_err() {
+                return Ok(empty());
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        let (name, payload_off, payload_size) = if let Some(len_str) = trimmed.strip_prefix("#1/") {
+            let Ok(name_len) = len_str.trim().parse::<usize>() else {
+                return Ok(empty());
+            };
+            let name_len_u64 = name_len as u64;
+            if name_len_u64 > size {
+                return Ok(empty());
+            }
+            let mut name_bytes = vec![0u8; name_len];
+            if reader.read_exact(&mut name_bytes).is_err() {
+                return Ok(empty());
+            }
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let Ok(name) = std::str::from_utf8(&name_bytes[..end]) else {
+                return Ok(empty());
+            };
+            (name.to_owned(), hdr_end + name_len_u64, size - name_len_u64)
+        } else if let Some(off_str) = trimmed.strip_prefix('/') {
+            let Ok(off) = off_str.trim().parse::<usize>() else {
+                return Ok(empty());
+            };
+            let Some(tail) = long_names.get(off..) else {
+                return Ok(empty());
+            };
+            let end = tail
+                .iter()
+                .position(|&b| b == 0 || b == b'\n')
+                .unwrap_or(tail.len());
+            let slice = tail[..end].strip_suffix(b"/").unwrap_or(&tail[..end]);
+            (String::from_utf8_lossy(slice).into_owned(), hdr_end, size)
+        } else {
+            (trimmed.trim_end_matches('/').to_owned(), hdr_end, size)
+        };
+
+        // Skip symbol tables and `.rmeta` metadata blobs without reading payloads into RAM;
+        // preserve all non-`.wzir` archive members (including Windows COFF short-import
+        // `*.dll` entries and bundled native libs/objects) when rebuilding eager `.rlib`s.
+        let lower_name = name.to_ascii_lowercase();
+        if name.starts_with("__.SYMDEF")
+            || lower_name == "lib.rmeta"
+            || lower_name.ends_with(".rmeta")
+        {
+            let Ok(delta) = i64::try_from(payload_size.saturating_add(pad)) else {
+                return Ok(empty());
+            };
+            if reader.seek(SeekFrom::Current(delta)).is_err() {
+                return Ok(empty());
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        if is_object_member_name(&name) {
+            let Ok(plen) = usize::try_from(payload_size) else {
+                return Ok(empty());
+            };
+            member_buf.clear();
+            if reader
+                .by_ref()
+                .take(payload_size)
+                .read_to_end(&mut member_buf)
+                .is_err()
+                || member_buf.len() != plen
+            {
+                return Ok(empty());
+            }
+            if pad > 0 && reader.seek(SeekFrom::Current(pad as i64)).is_err() {
+                return Ok(empty());
+            }
+            match wz_obj::inspect_wzir_member(&member_buf) {
                 Ok(info) => {
                     if let Some(wzir_bytes) = info.wzir {
                         has_wzir = true;
@@ -7398,32 +7636,56 @@ fn scan_rlib_archive_lazy(
                             }
                         }
                         if parse_wzir || all_wzir_lazy {
-                            raw_wzir_members.push((member.name, wzir_bytes));
+                            raw_wzir_members.push((name, wzir_bytes));
                         }
                     } else {
                         native_undefs.extend(info.undefined_symbols);
-                        native_slices.push((member.name, member.bytes));
+                        if parse_wzir {
+                            native_spans.push((name, payload_off, payload_size));
+                        }
                     }
                 }
                 Err(_) => {
-                    native_slices.push((member.name, member.bytes));
+                    if parse_wzir {
+                        native_spans.push((name, payload_off, payload_size));
+                    }
                 }
             }
         } else {
-            native_slices.push((member.name, member.bytes));
+            if parse_wzir {
+                native_spans.push((name, payload_off, payload_size));
+            }
+            let Ok(delta) = i64::try_from(payload_size.saturating_add(pad)) else {
+                return Ok(empty());
+            };
+            if reader.seek(SeekFrom::Current(delta)).is_err() {
+                return Ok(empty());
+            }
         }
+        pos = next_pos;
     }
 
     if !has_wzir {
         all_wzir_lazy = false;
     }
-    // Only heap-copy non-`.wzir` archive members when this `.rlib` will actually be
+    // Only read back non-`.wzir` archive members when this `.rlib` will actually be
     // rebuilt into a native-only archive (eager `.rlib` absorbed by cross-crate LTO).
     let native_members = if has_wzir && !all_wzir_lazy && parse_wzir {
-        native_slices
-            .into_iter()
-            .map(|(n, b)| (n, b.to_vec()))
-            .collect()
+        let mut out = Vec::with_capacity(native_spans.len());
+        for (name, offset, size) in native_spans {
+            let Ok(plen) = usize::try_from(size) else {
+                return Ok(empty());
+            };
+            if reader.seek(SeekFrom::Start(offset)).is_err() {
+                return Ok(empty());
+            }
+            let mut buf = vec![0u8; plen];
+            if reader.read_exact(&mut buf).is_err() {
+                return Ok(empty());
+            }
+            out.push((name, buf));
+        }
+        out
     } else {
         Vec::new()
     };
@@ -8322,7 +8584,7 @@ fn materialize_cross_crate_lto(
 
         demote_available_externally_in_place(&mut wz_mod.ir);
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
-        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path)
+        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, false)
             .map_err(|e| format!("FatLTO emission failed: {e}"))?;
         vec![CompiledModule {
             name: saved_name,
@@ -8343,7 +8605,7 @@ fn materialize_cross_crate_lto(
         let target_parts = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
             (total_live_funcs / 1200).clamp(2, num_cpus.clamp(4, 12))
         } else {
-            (total_live_funcs / 250).clamp(2, (num_cpus * 2).clamp(4, 24))
+            (total_live_funcs / 800).clamp(2, num_cpus.clamp(4, 12))
         };
         let merge_post_late = mode == WzLtoMode::Fat
             && tm.codegen_units == 1
@@ -8454,15 +8716,23 @@ fn materialize_cross_crate_lto(
 /// Emits or fetches from `WFC6_NS_OBJECT` a native-only object for an LTO partition
 /// or FatLTO module, attaching `WFC6_NS_MONO_BODY` metadata when enabled (respecting
 /// the ARM64 `-O0` guard) and passing `threads` into the backend emitter.
+///
+/// Skips `WFC6_NS_OBJECT` RAM caching at `-O0` or for post-LTO partitions where reuse
+/// is near zero to avoid BLAKE3 hashing, full object `Arc<[u8]>` copies, and LRU contention.
 fn write_native_object_cached(
     tm: &WzTargetMachine,
     opts: &EmitOptions,
     wz_mod: &WzModule,
     threads: usize,
     out_path: &Path,
+    is_post_lto_partition: bool,
 ) -> Result<(), String> {
     let emitter = tm.emitter.as_ref();
-    let obj_cache = active_object_cache();
+    let obj_cache = if opts.opt_level == OptLevel::None || is_post_lto_partition {
+        None
+    } else {
+        active_object_cache()
+    };
     let need_mono = is_mono_cache_enabled_for(opts.opt_level) && active_content_cache().is_some();
     let build_id = if obj_cache.is_some() || need_mono {
         compiler_build_id(tm.settings.rustc_version)
@@ -9017,26 +9287,39 @@ fn emit_partitions_parallel(
             });
         } else if active_dsts.len() > 1 {
             let mut needed_by_src: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n];
+            let mut consumer_counts: Vec<usize> = vec![0; n];
+            let mut seen_srcs_for_dst: FxHashSet<usize> = FxHashSet::default();
             for &dst_idx in &active_dsts {
+                seen_srcs_for_dst.clear();
                 for (src_idx, sym) in &thin_data.import_plans[dst_idx] {
                     if *src_idx < n && *src_idx != dst_idx {
                         needed_by_src[*src_idx].insert(sym.clone());
+                        if seen_srcs_for_dst.insert(*src_idx) {
+                            consumer_counts[*src_idx] += 1;
+                        }
                     }
                 }
             }
             type ThinExportSnap = (IrModule, FxHashSet<DataId>);
-            let mut export_pool: Vec<Option<ThinExportSnap>> = (0..n).map(|_| None).collect();
+            let export_pool: Vec<Mutex<Option<Arc<ThinExportSnap>>>> =
+                (0..n).map(|_| Mutex::new(None)).collect();
+            let remaining_consumers: Vec<AtomicUsize> = consumer_counts
+                .into_iter()
+                .map(AtomicUsize::new)
+                .collect();
             let active_srcs: Vec<usize> = (0..n)
                 .filter(|&src_idx| !needed_by_src[src_idx].is_empty())
                 .collect();
             if active_srcs.len() <= 1 || worker_count <= 1 {
                 for src_idx in active_srcs {
                     let (sir, sm) = &partitions[src_idx];
-                    export_pool[src_idx] = Some(build_thin_export_snapshot(
-                        sir,
-                        &sm.extern_data,
-                        &needed_by_src[src_idx],
-                    ));
+                    *export_pool[src_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                        Arc::new(build_thin_export_snapshot(
+                            sir,
+                            &sm.extern_data,
+                            &needed_by_src[src_idx],
+                        )),
+                    );
                 }
             } else {
                 let snap_workers = worker_count.min(active_srcs.len());
@@ -9095,7 +9378,8 @@ fn emit_partitions_parallel(
                     });
                 for batch in batches {
                     for (src_idx, snap) in batch {
-                        export_pool[src_idx] = Some(snap);
+                        *export_pool[src_idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Arc::new(snap));
                     }
                 }
             }
@@ -9114,6 +9398,7 @@ fn emit_partitions_parallel(
             );
             std::thread::scope(|scope| {
                 let pool_ref = export_pool.as_slice();
+                let rem_ref = remaining_consumers.as_slice();
                 for _ in 0..import_workers {
                     scope.spawn(|| loop {
                         let next = targets.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
@@ -9121,21 +9406,48 @@ fn emit_partitions_parallel(
                             break;
                         };
                         let plan = &thin_data.import_plans[idx];
+                        let mut src_idxs: Vec<usize> = plan
+                            .iter()
+                            .filter_map(|(src_idx, _)| {
+                                (*src_idx < n && *src_idx != idx).then_some(*src_idx)
+                            })
+                            .collect();
+                        src_idxs.sort_unstable();
+                        src_idxs.dedup();
+                        let mut local_snaps: FxHashMap<usize, Arc<ThinExportSnap>> =
+                            FxHashMap::with_capacity_and_hasher(src_idxs.len(), Default::default());
+                        for &src_idx in &src_idxs {
+                            if let Some(snap) = pool_ref[src_idx]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .cloned()
+                            {
+                                local_snaps.insert(src_idx, snap);
+                            }
+                        }
                         import_thin_functions(
                             dst_ir,
                             &mut dst_meta.extern_data,
                             idx,
                             plan,
                             |src_idx| {
-                                if src_idx == idx {
-                                    return None;
-                                }
-                                pool_ref
-                                    .get(src_idx)
-                                    .and_then(Option::as_ref)
-                                    .map(|(sir, sext)| (sir, sext))
+                                local_snaps
+                                    .get(&src_idx)
+                                    .map(|snap| (&snap.0, &snap.1))
                             },
                         );
+                        // Release each snapshot as soon as its last importer finishes consuming it
+                        // to minimize peak RSS during Phase A ThinLTO importing.
+                        for src_idx in src_idxs {
+                            if rem_ref[src_idx].fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+                                let _ = pool_ref[src_idx]
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                            }
+                        }
+                        drop(local_snaps);
                     });
                 }
             });
@@ -9277,7 +9589,7 @@ fn emit_partitions_parallel(
             post_early_nounwind = if let Some(ref ext_roots_fx) = post_early_ext_roots
                 && n >= 2
             {
-                let _dedup_f = dedup_identical_partition_functions(&mut post_early);
+                let _dedup_f = dedup_identical_partition_functions_with_max_rounds(&mut post_early, 2);
                 // Defer `dedup_cross_partition_rodata` to B2.5 (post-late) so late passes
                 // keep direct access to immutable `.rodata` bytes for constant folding and
                 // cross-partition BLAKE3 dedup runs once instead of twice.
@@ -9306,7 +9618,7 @@ fn emit_partitions_parallel(
                         }
                     }
                 }
-                recompute_partitions_extern_nounwind(&post_early, &[], 8)
+                recompute_partitions_extern_nounwind(&post_early, &[], 3)
             } else {
                 pre_early_nounwind
             };
@@ -9404,11 +9716,7 @@ fn emit_partitions_parallel(
         // When `merge_post_late` is true, global `BisimulationIcfPass` runs right after
         // the merge, so cap inner fixpoint rounds to 2 to avoid redundant serial scans.
         mark_partition_non_addr_taken_unnamed_addr(&mut post_late, ext_roots_fx);
-        let _removed = if merge_post_late {
-            dedup_identical_partition_functions_with_max_rounds(&mut post_late, 2)
-        } else {
-            dedup_identical_partition_functions(&mut post_late)
-        };
+        let _removed = dedup_identical_partition_functions_with_max_rounds(&mut post_late, 2);
         let _post_late_rodata = dedup_cross_partition_rodata(&mut post_late);
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
@@ -9442,7 +9750,7 @@ fn emit_partitions_parallel(
             merged_meta.apply_to(&mut wz_mod);
             demote_available_externally_in_place(&mut wz_mod.ir);
             let out_path = outputs.temp_path_for_cgu(OutputType::Object, &merged_name);
-            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path)
+            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path, false)
                 .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
             drop(wz_mod);
             drop(lease);
@@ -9501,7 +9809,7 @@ fn emit_partitions_parallel(
                             let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
                             meta.apply_to(&mut wz_mod);
                             demote_available_externally_in_place(&mut wz_mod.ir);
-                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
+                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
                                 .map_err(|e| {
                                     format!("partition `{part_name}` emission failed: {e}")
                                 })?;
@@ -9576,7 +9884,7 @@ fn emit_partitions_parallel(
                                 post_meta.apply_to(&mut wz_mod);
                             }
                             demote_available_externally_in_place(&mut wz_mod.ir);
-                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
+                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
                                 .map_err(|e| {
                                     format!("partition `{part_name}` emission failed: {e}")
                                 })?;
@@ -9801,7 +10109,7 @@ impl WriteBackendMethods for WzCodegenBackend {
 
         let mut pre_lto_wzir: Option<Vec<u8>> = None;
         if artifact_kind == ObjectArtifactKind::NativeWithWzir {
-            match encode_wzlt_bundle_full(&module.module_llvm, true) {
+            match encode_wzlt_bundle_full(&module.module_llvm, false) {
                 Ok(b) => pre_lto_wzir = Some(b),
                 Err(e) => emit_shared_fatal(shared_emitter, e),
             }
@@ -10216,7 +10524,7 @@ impl WriteBackendMethods for WzCodegenBackend {
         let pre_lto_wzir = if artifact_kind == ObjectArtifactKind::NativeWithWzir {
             let mut pre_meta = meta.clone();
             pre_meta.module_name = name.clone();
-            match encode_wzlt_bundle_with_meta(&ir, &pre_meta, true) {
+            match encode_wzlt_bundle_with_meta(&ir, &pre_meta, false) {
                 Ok(b) => Some(b),
                 Err(e) => emit_shared_fatal(shared_emitter, e),
             }
@@ -12091,9 +12399,11 @@ mod tests {
         };
         let o0 = tm.emit_options(OptLevel::None);
         assert!(o0.object_options.fold_rodata);
+        assert!(!o0.object_options.fold_relro);
         assert!(!o0.object_options.fold_identical);
         let o2 = tm.emit_options(OptLevel::Default);
         assert!(o2.object_options.fold_rodata);
+        assert!(o2.object_options.fold_relro);
         assert!(o2.object_options.fold_identical);
     }
 
@@ -12474,6 +12784,233 @@ mod tests {
             wz_obj::read_embedded_wzir(bytes).is_some()
         }));
         assert_eq!(calls, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn make_unique_linker_name_matches_macho_verbatim_and_non_verbatim() {
+        let mut seen: FxHashSet<LinkerNameKey<'_>> = FxHashSet::default();
+        assert_eq!(
+            make_unique_linker_name("foo", &mut seen, ObjectFormat::MachO, "__wz", 0),
+            "foo"
+        );
+        // Verbatim `\x01_foo` resolves to Mach-O linker symbol `_foo`, colliding with `foo`.
+        assert_eq!(
+            make_unique_linker_name("\x01_foo", &mut seen, ObjectFormat::MachO, "__wz", 1),
+            "\x01_foo__wzdup1"
+        );
+        // Empty and NUL-containing names fall back cleanly without panicking.
+        assert_eq!(
+            make_unique_linker_name("", &mut seen, ObjectFormat::MachO, "__wz", 2),
+            "__wz_2"
+        );
+        assert_eq!(
+            make_unique_linker_name("a\0b", &mut seen, ObjectFormat::Elf, "__wz", 3),
+            "a_b"
+        );
+    }
+
+    #[test]
+    fn object_cache_key_skips_reencode_when_wzir_matches_module_and_hashes_fold_relro() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let st = settings();
+        let mut module = WzModule::from_ir("ktest".to_owned(), IrModule::new(target));
+        let opts = EmitOptions {
+            opt_level: OptLevel::Default,
+            object_options: ObjectOptions {
+                fold_rodata: true,
+                fold_relro: false,
+                ..ObjectOptions::default()
+            },
+            ..EmitOptions::default()
+        };
+        let opts_relro = EmitOptions {
+            object_options: ObjectOptions {
+                fold_rodata: true,
+                fold_relro: true,
+                ..ObjectOptions::default()
+            },
+            ..opts
+        };
+        let k_no_relro = object_cache_key_with_kind_inner(
+            &[3; 32],
+            &st,
+            &target,
+            &WzIrObjectEmitter,
+            &opts,
+            &module,
+            ObjectArtifactKind::NativeOnly,
+            None,
+            false,
+        );
+        let k_with_relro = object_cache_key_with_kind_inner(
+            &[3; 32],
+            &st,
+            &target,
+            &WzIrObjectEmitter,
+            &opts_relro,
+            &module,
+            ObjectArtifactKind::NativeOnly,
+            None,
+            false,
+        );
+        assert_ne!(k_no_relro, k_with_relro, "fold_relro must affect cache key");
+
+        let wzir_a = encode_wzlt_bundle_full(&module, false).expect("encode wzir");
+        module.used_symbols.push("changed".to_owned());
+        let wzir_b = encode_wzlt_bundle_full(&module, false).expect("encode wzir b");
+        let k_wzir_a = object_cache_key_with_kind_inner(
+            &[3; 32],
+            &st,
+            &target,
+            &WzIrObjectEmitter,
+            &opts,
+            &module,
+            ObjectArtifactKind::NativeWithWzir,
+            Some(&wzir_a),
+            true,
+        );
+        let k_wzir_b = object_cache_key_with_kind_inner(
+            &[3; 32],
+            &st,
+            &target,
+            &WzIrObjectEmitter,
+            &opts,
+            &module,
+            ObjectArtifactKind::NativeWithWzir,
+            Some(&wzir_b),
+            true,
+        );
+        assert_ne!(k_wzir_a, k_wzir_b, "distinct matching WZLT bytes must change cache key");
+    }
+
+    #[test]
+    fn scan_rlib_archive_lazy_streams_skips_rmeta_and_reads_native_only_when_needed() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let make_obj = |with_wzir: bool, deferred: bool| -> Vec<u8> {
+            let mut m = ObjectModule::new(target);
+            if with_wzir {
+                let mut ir = IrModule::new(target);
+                ir.define_function("s_fn", IrSignature::new(vec![], vec![], wz_target::CallingConv::C), None);
+                let wz = WzModule::from_ir("s_mod".to_owned(), ir);
+                m.embedded_wzir = Some(encode_wzlt_bundle_full(&wz, false).unwrap());
+            }
+            if deferred {
+                m.data.push(ObjDataObject {
+                    symbol: SymbolDecl {
+                        id: ObjSymbolId(1),
+                        name: "__wz_deferred_s".to_owned(),
+                        linkage: ObjLinkage::Global,
+                        visibility: ObjVisibility::Default,
+                        kind: SymbolKind::Data,
+                        weak_import: false,
+                        verbatim_name: false,
+                    },
+                    section: SectionKind::Rodata,
+                    bytes: vec![0u8; 8],
+                    zero_fill_len: 0,
+                    align: 8,
+                    relocs: Vec::new(),
+                    address_significant: false,
+                    comdat: None,
+                    section_override: None,
+                });
+            }
+            m.functions.push(ObjDefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(2),
+                    name: "f".to_owned(),
+                    linkage: ObjLinkage::Global,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            let opts = ObjectOptions {
+                fold_rodata: false,
+                fold_relro: false,
+                fold_identical: false,
+                debug_format: DebugFormat::None,
+                ..ObjectOptions::default()
+            };
+            wz_obj::write_object(&target, &m, &opts).unwrap()
+        };
+
+        let plain_obj = make_obj(false, false);
+        let eager_wzir = make_obj(true, false);
+        let lazy_wzir = make_obj(true, true);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wz_lazy_scan_{}_{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut ar_eager = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut ar_eager, "/", b"\x00\x00\x00\x00");
+        push_test_ar_entry(&mut ar_eager, "//", b"long_eager_member.rcgu.o/\n");
+        push_test_ar_entry(&mut ar_eager, "lib.rmeta/", b"skipped-metadata-payload!");
+        push_test_ar_entry(&mut ar_eager, "plain.o/", &plain_obj);
+        push_test_ar_entry(&mut ar_eager, "extra.bin/", b"KEEP!");
+        push_test_ar_entry(&mut ar_eager, "/0", &eager_wzir);
+        let p_eager = dir.join("eager.rlib");
+        fs::write(&p_eager, &ar_eager).unwrap();
+
+        let cnum = rustc_hir::def_id::CrateNum::from_usize(1);
+        let res_eager = scan_rlib_archive_lazy(cnum, "eager".to_owned(), p_eager.clone(), true)
+            .expect("scan eager");
+        assert!(res_eager.has_wzir);
+        assert!(!res_eager.all_wzir_lazy);
+        assert_eq!(res_eager.pending_wzir.len(), 1);
+        assert_eq!(res_eager.pending_wzir[0].member_name, "long_eager_member.rcgu.o");
+        assert_eq!(res_eager.native_members.len(), 2);
+        assert!(res_eager.native_members.iter().any(|(n, b)| n == "extra.bin" && b == b"KEEP!"));
+        assert!(res_eager.native_members.iter().any(|(n, _)| n == "plain.o"));
+
+        // Under `parse_wzir = false`, eager archive discards wzir payloads and native members.
+        let res_skip = scan_rlib_archive_lazy(cnum, "eager".to_owned(), p_eager, false)
+            .expect("scan eager skip");
+        assert!(res_skip.has_wzir);
+        assert!(!res_skip.all_wzir_lazy);
+        assert!(res_skip.pending_wzir.is_empty());
+        assert!(res_skip.native_members.is_empty());
+
+        // Lazy archive via BSD `#1/<len>` preserves `all_wzir_lazy` and skips native member copies.
+        let mut ar_lazy = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut ar_lazy, "lib.rmeta/", b"ignored-rmeta");
+        let bsd_name = b"bsd_lazy.rcgu.o\0";
+        let mut bsd_body = bsd_name.to_vec();
+        bsd_body.extend_from_slice(&lazy_wzir);
+        push_test_ar_entry(&mut ar_lazy, &format!("#1/{}", bsd_name.len()), &bsd_body);
+        let p_lazy = dir.join("lazy.rlib");
+        fs::write(&p_lazy, &ar_lazy).unwrap();
+        let res_lazy = scan_rlib_archive_lazy(cnum, "lazy".to_owned(), p_lazy, false)
+            .expect("scan lazy");
+        assert!(res_lazy.has_wzir);
+        assert!(res_lazy.all_wzir_lazy);
+        assert_eq!(res_lazy.pending_wzir.len(), 1);
+        assert_eq!(res_lazy.pending_wzir[0].member_name, "bsd_lazy.rcgu.o");
+        assert!(res_lazy.native_members.is_empty());
+
+        // Malformed archive returns an empty `ScannedLazyArchive`.
+        let p_bad = dir.join("bad.rlib");
+        fs::write(&p_bad, b"not-an-archive").unwrap();
+        let res_bad = scan_rlib_archive_lazy(cnum, "bad".to_owned(), p_bad, true)
+            .expect("malformed returns empty");
+        assert!(!res_bad.has_wzir);
 
         let _ = fs::remove_dir_all(&dir);
     }
