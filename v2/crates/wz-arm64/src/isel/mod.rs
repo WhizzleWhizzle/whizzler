@@ -257,6 +257,8 @@ pub(crate) struct Lower<'a> {
     pub is_o0: bool,
     /// Per-block cache of lazily materialized `FrameAddr`/`SymAddr` vregs at `-O0`.
     block_remat_cache: Vec<(ValueId, VReg)>,
+    /// Per-block CSE cache of `VConst` 16-byte vector constants (cleared on block switch and calls).
+    block_vconst_cache: Vec<([u8; 16], VReg)>,
     vals: Vec<ValState>,
     uses: Vec<u32>,
     /// `ICmp` results consumed only by the branch that ends their own block.
@@ -364,6 +366,7 @@ pub fn lower_function_with_opt(
         vc: VCode::default(),
         is_o0: fast_o0,
         block_remat_cache: Vec::new(),
+        block_vconst_cache: Vec::new(),
         vals: vec![ValState::Unset; f.values.len()],
         uses: vec![0; nv],
         fused: vec![false; nv],
@@ -1503,6 +1506,9 @@ impl<'a> Lower<'a> {
                 | MKind::Tlv { .. }
                 | MKind::InlineCopyDyn { .. }
         );
+        if is_call {
+            self.block_vconst_cache.clear();
+        }
         self.vc.insts.push(VInst {
             kind,
             ops_start: start,
@@ -1896,6 +1902,7 @@ impl<'a> Lower<'a> {
         for mb in 0..nb {
             self.cur = mb as MBlock;
             self.block_remat_cache.clear();
+            self.block_vconst_cache.clear();
             self.live_flags_state = None;
             let start = self.vc.insts.len() as u32;
             match self.cfg.blocks[mb].ir {
@@ -2122,7 +2129,7 @@ impl<'a> Lower<'a> {
                 self.lower_return(&vals)
             }
             Opcode::Unreachable => {
-                self.emit(MKind::Trap { imm: 1 }, OpList::default());
+                self.emit(MKind::Unreachable { imm: 1 }, OpList::default());
                 Ok(())
             }
             Opcode::Trap => {
@@ -2138,7 +2145,7 @@ impl<'a> Lower<'a> {
                 let e = self.reg(v(0))?;
                 let sym = self.mi.helper(HelperId::UnwindResume);
                 self.call_helper(sym, vec![(e, crate::regs::px(0))], &[]);
-                self.emit(MKind::Trap { imm: 1 }, OpList::default());
+                self.emit(MKind::Unreachable { imm: 1 }, OpList::default());
                 Ok(())
             }
             Opcode::Add
@@ -2720,7 +2727,8 @@ impl<'a> Lower<'a> {
                         if core.len() < 8 {
                             span <= 8 && core_len * 4 >= span * 3
                         } else if span <= 256 {
-                            true
+                            // Require >= 12.5% density for sparse mid-range tables (`span > 32`).
+                            core_len * 8 >= span
                         } else {
                             core_len * 3 >= span
                         }
@@ -4898,6 +4906,114 @@ mod tests {
                 .iter()
                 .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
             "-O0 must retain the tighter jump-table threshold and emit SwitchChain"
+        );
+    }
+
+    #[test]
+    fn sparse_switch_span_84_does_not_emit_jump_table() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for keys in [
+            &[0u128, 41, 83][..],
+            &[0u128, 10, 20, 30, 40, 50, 60, 83][..],
+        ] {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::Aapcs64);
+            let fid = m.define_function("sparse_sw", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let def_bb = f.create_block();
+                let arms: Vec<BlockId> = (0..keys.len()).map(|_| f.create_block()).collect();
+                let scrut = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cases: Vec<(u128, BlockId)> =
+                    keys.iter().copied().zip(arms.iter().copied()).collect();
+                fb.switch(scrut, def_bb, cases);
+                for (idx, &arm) in arms.iter().enumerate() {
+                    fb.switch_to_block(arm);
+                    let v = fb.const_int(TypeId::I64, (idx + 1) as u128);
+                    fb.ret(&[v]);
+                }
+                fb.switch_to_block(def_bb);
+                let z = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[z]);
+            }
+            let (lowered_o2, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+            assert!(
+                !lowered_o2
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                "sparse switch with {} cases across span 84 must not emit JumpTable",
+                keys.len()
+            );
+        }
+    }
+
+    #[test]
+    fn per_block_vconst_cse_reuses_and_resets_across_blocks_and_calls() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let ext_sig = Signature::new(vec![], vec![], CallingConv::Aapcs64);
+        let ext = m.declare_extern_func("clobber_fn", ext_sig);
+        let sig = Signature::new(
+            vec![TypeId::V128_I8, TypeId::I64],
+            vec![TypeId::V128_I8],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("vconst_cse", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let b0 = f.create_block();
+            let b1 = f.create_block();
+            let b2 = f.create_block();
+            let (v_in, cond) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            let pat = [0x22u8; 16];
+            // Block 0: two uses of `pat` before a call (1 VConst) + one use after call (2nd VConst).
+            fb.switch_to_block(b0);
+            let k1 = fb.const_vec(TypeId::V128_I8, &pat);
+            let k2 = fb.const_vec(TypeId::V128_I8, &pat);
+            let t1 = fb.add(v_in, k1);
+            let t2 = fb.add(t1, k2);
+            let _ = fb.call(ext, &[], TypeId::VOID, None, None);
+            let k3 = fb.const_vec(TypeId::V128_I8, &pat);
+            let t3 = fb.add(t2, k3);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let is_nz = fb.icmp(wz_ir::ICmpPred::Ne, cond, zero);
+            fb.branch(is_nz, b1, b2);
+            // Block 1: fresh block resets cache -> 3rd VConst.
+            fb.switch_to_block(b1);
+            let k4 = fb.const_vec(TypeId::V128_I8, &pat);
+            let t4 = fb.add(t3, k4);
+            fb.ret(&[t4]);
+            // Block 2: return t3.
+            fb.switch_to_block(b2);
+            fb.ret(&[t3]);
+        }
+        let lowered = lower_function_with_opt(&ModuleInfo::new(&m, &ModuleCtx {
+            func_syms: &[SymRef(0), SymRef(1)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 2,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        }), &m.functions[0], OptLevel::Default).unwrap();
+        let vconsts = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22u8; 16]))
+            .count();
+        assert_eq!(
+            vconsts, 3,
+            "expected 1 VConst before call, 1 after call, and 1 in new block; got {vconsts}"
         );
     }
 

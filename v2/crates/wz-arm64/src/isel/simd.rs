@@ -121,6 +121,11 @@ impl Lower<'_> {
     // --------------------------------------------------------- helpers
 
     pub(crate) fn vconst(&mut self, bytes: [u8; 16]) -> VReg {
+        if !self.is_o0
+            && let Some(&(_, r)) = self.block_vconst_cache.iter().find(|&&(b, _)| b == bytes)
+        {
+            return r;
+        }
         let d = self.new_f();
         if bytes.iter().all(|&b| b == bytes[0]) {
             self.vc.remat[d.index()] = Some(RematKind::ConstVecByte(bytes[0]));
@@ -128,6 +133,9 @@ impl Lower<'_> {
         let mut o = OpList::default();
         o.dv(d);
         self.emit(MKind::VConst { bytes }, o);
+        if !self.is_o0 {
+            self.block_vconst_cache.push((bytes, d));
+        }
         d
     }
 

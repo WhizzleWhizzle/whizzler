@@ -345,6 +345,11 @@ impl Assembler {
         self.pin_emits = pinned;
     }
 
+    /// Returns whether subsequent `emit`/`emit_word` calls emit `Item::PinnedWord`.
+    pub fn is_pinned(&self) -> bool {
+        self.pin_emits
+    }
+
     /// Emits a fully-resolved instruction.
     pub fn emit(&mut self, inst: A64Inst) {
         let w = encode(&inst);
@@ -1357,6 +1362,22 @@ impl Assembler {
             (rd == rm && rd != 31).then_some(rd)
         }
         #[inline]
+        fn is_mov_x_self(w: u32) -> bool {
+            // `orr xR, xzr, xR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
+            if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
+                let rd = (w & 0x1F) as u8;
+                let rm = ((w >> 16) & 0x1F) as u8;
+                return rd == rm && rd != 31;
+            }
+            // `orr xR, xR, xzr` (shift=LSL, amount=0, rm=31, rd==rn!=31)
+            if (w & 0xFFFF_FC00) == 0xAA1F_0000 {
+                let rd = (w & 0x1F) as u8;
+                let rn = ((w >> 5) & 0x1F) as u8;
+                return rd == rn && rd != 31;
+            }
+            false
+        }
+        #[inline]
         fn writes_zero_ext_32(w: u32, target: u8) -> bool {
             let rd = (w & 0x1F) as u8;
             // `ldp wD1, wD2, ...` (offset/pre/post) writes both rt and rt2 zero-extended.
@@ -1413,6 +1434,11 @@ impl Assembler {
                 idx_map[i] = new_items.len() as u32;
             }
             if let Item::Word(w) = *item {
+                if is_mov_x_self(w) {
+                    dropped_any = true;
+                    // Keep `prev_word` unchanged; a 64-bit self-move is a pure no-op.
+                    continue;
+                }
                 if let Some(target) = is_mov_w_self(w)
                     && let Some(prev) = prev_word
                     && writes_zero_ext_32(prev, target)
@@ -1816,5 +1842,30 @@ mod debug_anchor_tests {
         );
         // Debug anchors 1 and 2 collapse onto offset 0 (keeping latest ir_raw=2); anchor 99 tracks offset 52.
         assert_eq!(out.debug_offsets, vec![(2, 0), (99, 52)]);
+    }
+
+    #[test]
+    fn peephole_elides_unpinned_mov_x_self_and_preserves_pinned_and_mov_w_self() {
+        let mut a = Assembler::new();
+        let x9 = Gpr::new(9);
+        let x10 = Gpr::new(10);
+        // 1. Unpinned `orr x9, xzr, x9` -> elided
+        a.emit(A64Inst::mov(Size::X, x9, x9));
+        // 2. Unpinned `orr x9, x9, xzr` -> elided
+        a.emit(A64Inst::logic(crate::enc::inst::LogicOp::Orr, Size::X, x9, x9, Gpr::ZR));
+        // 3. Pinned `mov x9, x9` -> preserved
+        a.set_pin_emits(true);
+        a.emit(A64Inst::mov(Size::X, x9, x9));
+        a.set_pin_emits(false);
+        // 4. `mov w9, w9` after 64-bit write -> preserved (zeroes upper 32 bits)
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x10, 1));
+        a.emit(A64Inst::mov(Size::W, x9, x9));
+        // 5. Real `mov x9, x10` -> preserved
+        a.emit(A64Inst::mov(Size::X, x9, x10));
+
+        a.peephole_redundant_zext_w();
+        let out = a.finish().expect("assemble");
+        // Kept: pinned mov x9,x9 + add x9 + mov w9,w9 + mov x9,x10 = 4 insts (16 bytes)
+        assert_eq!(out.code.len(), 16);
     }
 }

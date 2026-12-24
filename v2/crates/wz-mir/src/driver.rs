@@ -415,6 +415,22 @@ pub trait CodegenEmitter: Send + Sync {
         self.emit_wz_object_with_mono_and_threads(module, target, opts, wzir, mono, threads)
     }
 
+    /// Same as [`Self::emit_wz_object_with_mono_and_threads_demoted`], allowing callers to
+    /// disable `-O0` patchable function-entry padding for external registry/git deps.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_wz_object_with_mono_threads_demoted_and_patchable(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        _patchable_o0: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_and_threads_demoted(module, target, opts, wzir, mono, threads)
+    }
+
     fn emit_assembly(
         &self,
         _module: &IrModule,
@@ -702,6 +718,22 @@ impl CodegenEmitter for NoMachineBackendEmitter {
         threads: usize,
     ) -> Result<Vec<u8>, String> {
         self.emit_wz_object_with_mono_and_threads(module, target, opts, wzir, mono, threads)
+    }
+
+    /// Same as [`Self::emit_wz_object_with_mono_and_threads_demoted`], allowing callers to
+    /// disable `-O0` patchable function-entry padding for external registry/git deps.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_wz_object_with_mono_threads_demoted_and_patchable(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        _patchable_o0: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_and_threads_demoted(module, target, opts, wzir, mono, threads)
     }
 
     fn emit_assembly(
@@ -2062,6 +2094,7 @@ impl Arm64Emitter {
                 || (target.os == Os::Windows && target.abi == Abi::Msvc))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_with_debug(
         &self,
         module: &IrModule,
@@ -2074,6 +2107,7 @@ impl Arm64Emitter {
         wzir: Option<&[u8]>,
         mono_info: Option<&MonoEmitInfo>,
         already_demoted: bool,
+        patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -2165,7 +2199,11 @@ impl Arm64Emitter {
                 emit_debug: active_debug.is_some(),
                 verify_regalloc: cfg!(debug_assertions),
                 force_dwarf_unwind: false,
-                patchable_min_prefix: if opts.opt_level == OptLevel::None { 4 } else { 0 },
+                patchable_min_prefix: if opts.opt_level == OptLevel::None && patchable_o0 {
+                    4
+                } else {
+                    0
+                },
                 outline_size_opt: matches!(opts.opt_level, OptLevel::Size | OptLevel::MinSize),
             };
             let hook_ref = mono_hook
@@ -2271,10 +2309,15 @@ impl Arm64Emitter {
             obj.debug_info = Some(build_obj_debug_info(dbg, target));
         }
         let t_obj = opt_time.then(std::time::Instant::now);
-        let out = if opts.opt_level == OptLevel::None {
-            wz_obj::write_object_unchecked(&obj)
-        } else {
+        let out = if cfg!(test)
+            || std::env::var("WHIZZLER_VERIFY_OBJ")
+                .ok()
+                .as_deref()
+                .is_some_and(wz_runtime::keyword_flag_is_on)
+        {
             wz_obj::write_object(target, &obj, &obj.options)
+        } else {
+            wz_obj::write_object_unchecked(&obj)
         }
         .map_err(|e| format!("wz-obj emission failed: {e}"));
         if let (Some(c_ms), Some(t_obj)) = (codegen_ms, t_obj) {
@@ -2340,6 +2383,7 @@ impl CodegenEmitter for Arm64Emitter {
             None,
             None,
             false,
+            true,
         )
     }
 
@@ -2384,6 +2428,7 @@ impl CodegenEmitter for Arm64Emitter {
             wzir,
             mono,
             false,
+            true,
         )
     }
 
@@ -2395,6 +2440,21 @@ impl CodegenEmitter for Arm64Emitter {
         wzir: Option<&[u8]>,
         mono: Option<&MonoEmitInfo>,
         threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_threads_demoted_and_patchable(
+            module, target, opts, wzir, mono, threads, true,
+        )
+    }
+
+    fn emit_wz_object_with_mono_threads_demoted_and_patchable(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
         let meta = WzLinkMeta::from_module(module);
         self.emit_with_debug(
@@ -2408,6 +2468,7 @@ impl CodegenEmitter for Arm64Emitter {
             wzir,
             mono,
             true,
+            patchable_o0,
         )
     }
 }
@@ -3616,6 +3677,7 @@ impl X86_64Emitter {
                 || (target.os == Os::Windows && target.abi == Abi::Msvc))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_with_debug(
         &self,
         module: &IrModule,
@@ -3628,6 +3690,7 @@ impl X86_64Emitter {
         wzir: Option<&[u8]>,
         mono_info: Option<&MonoEmitInfo>,
         already_demoted: bool,
+        patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -3716,6 +3779,9 @@ impl X86_64Emitter {
                 .iter()
                 .map(|&s| wz_x86_64::SymRef(s))
                 .collect();
+            // Keep `patchable_min_prefix = 5` at `-O0` on x86_64 because `wz-x86_64`
+            // currently keys `RegallocOptions::fast_o0` off `patchable_min_prefix > 0`.
+            let _ = patchable_o0;
             let ctx = wz_x86_64::ModuleCtx {
                 func_syms: &func_syms,
                 data_syms: &data_syms,
@@ -3724,7 +3790,11 @@ impl X86_64Emitter {
                 pic: opts.pic,
                 emit_debug: active_debug.is_some(),
                 verify_regalloc: cfg!(debug_assertions),
-                patchable_min_prefix: if opts.opt_level == OptLevel::None { 5 } else { 0 },
+                patchable_min_prefix: if opts.opt_level == OptLevel::None {
+                    5
+                } else {
+                    0
+                },
             };
             let hook_ref = mono_hook
                 .as_ref()
@@ -3825,10 +3895,15 @@ impl X86_64Emitter {
             obj.debug_info = Some(build_obj_debug_info(dbg, target));
         }
         let t_obj = opt_time.then(std::time::Instant::now);
-        let out = if opts.opt_level == OptLevel::None {
-            wz_obj::write_object_unchecked(&obj)
-        } else {
+        let out = if cfg!(test)
+            || std::env::var("WHIZZLER_VERIFY_OBJ")
+                .ok()
+                .as_deref()
+                .is_some_and(wz_runtime::keyword_flag_is_on)
+        {
             wz_obj::write_object(target, &obj, &obj.options)
+        } else {
+            wz_obj::write_object_unchecked(&obj)
         }
         .map_err(|e| format!("wz-obj emission failed: {e}"));
         if let (Some(c_ms), Some(t_obj)) = (codegen_ms, t_obj) {
@@ -3894,6 +3969,7 @@ impl CodegenEmitter for X86_64Emitter {
             None,
             None,
             false,
+            true,
         )
     }
 
@@ -3938,6 +4014,7 @@ impl CodegenEmitter for X86_64Emitter {
             wzir,
             mono,
             false,
+            true,
         )
     }
 
@@ -3949,6 +4026,21 @@ impl CodegenEmitter for X86_64Emitter {
         wzir: Option<&[u8]>,
         mono: Option<&MonoEmitInfo>,
         threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_threads_demoted_and_patchable(
+            module, target, opts, wzir, mono, threads, true,
+        )
+    }
+
+    fn emit_wz_object_with_mono_threads_demoted_and_patchable(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
         let meta = WzLinkMeta::from_module(module);
         self.emit_with_debug(
@@ -3962,6 +4054,7 @@ impl CodegenEmitter for X86_64Emitter {
             wzir,
             mono,
             true,
+            patchable_o0,
         )
     }
 }
@@ -4200,7 +4293,7 @@ pub fn set_daemon_mode(on: bool) {
 
 /// Publishes staged `WFC6_NS_MONO_BODY` entries to the configured directory/file store when
 /// new entries have been written since the last publish. Resident daemon workers keep entries
-/// hot in RAM and batch disk publishes (every 4096 new entries, or immediately if `latest` does
+/// hot in RAM and batch disk publishes (every 16384 new entries, or immediately if `latest` does
 /// not exist yet) to avoid O(K²) lock-contended snapshot rewrites on large multi-crate builds.
 pub fn publish_mono_cache() {
     let Some(cache) = active_content_cache() else {
@@ -4213,7 +4306,7 @@ pub fn publish_mono_cache() {
     if DAEMON_MODE.load(AtomicOrdering::Relaxed)
         && cache.is_dir_backed()
         && cache.has_latest_pointer()
-        && dirty < 4096
+        && dirty < 16384
     {
         return;
     }
@@ -5423,9 +5516,55 @@ pub struct WzTargetMachine {
     pub embed_wzir: bool,
     /// Defer native codegen of local regular CGUs until `link()` runs cross-crate LTO.
     pub defer_local_codegen: bool,
+    /// Whether `-O0` codegen emits patchable function-entry padding (`patchable_min_prefix = 4`
+    /// on AArch64). Only external crates.io registry / git deps skip padding at `-O0`.
+    pub patchable_o0: bool,
     pub optimizer: Arc<dyn ModuleOptimizer>,
     pub emitter: Arc<dyn CodegenEmitter>,
     pub settings: SessionCodegenSettings,
+}
+
+/// Returns `true` when `path` resides inside an external Cargo registry or git checkout.
+pub(crate) fn is_external_cargo_dep_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let normalized = s.replace('\\', "/");
+    normalized.contains("/.cargo/registry/src/")
+        || normalized.contains("/cargo/registry/src/")
+        || normalized.contains("/.cargo/git/checkouts/")
+        || normalized.contains("/cargo/git/checkouts/")
+}
+
+/// Determines whether `-O0` codegen should emit patchable entry padding.
+///
+/// Only external Cargo registry / git dependencies skip padding at `-O0` (unless an
+/// explicit hotpatch/delta env var is set). Workspace crates, path deps, executables,
+/// and unknown inputs stay patchable so `hotedit` / `fast_edit_gate` can patch shared
+/// workspace libraries without requiring `CARGO_PRIMARY_PACKAGE`.
+pub(crate) fn should_emit_o0_patchable_for(
+    input_path: Option<&Path>,
+    is_executable: bool,
+    explicit_hotpatch_env: bool,
+) -> bool {
+    if explicit_hotpatch_env || is_executable {
+        return true;
+    }
+    !input_path.is_some_and(is_external_cargo_dep_path)
+}
+
+fn session_patchable_o0(sess: &Session) -> bool {
+    let input_path = match &sess.io.input {
+        rustc_session::config::Input::File(p) => Some(p.as_path()),
+        rustc_session::config::Input::DocTestStr { file, .. } => Some(file.as_path()),
+        rustc_session::config::Input::Str { .. } => None,
+    };
+    let is_executable = sess
+        .opts
+        .crate_types
+        .contains(&rustc_structures::CrateType::Executable);
+    let explicit_hotpatch_env = std::env::var_os("WHIZZLER_DELTA_OUT").is_some()
+        || std::env::var_os("WHIZZLER_HOTPATCH_BASE").is_some()
+        || std::env::var_os("WHIZZLER_PATCHABLE_FUNCS").is_some();
+    should_emit_o0_patchable_for(input_path, is_executable, explicit_hotpatch_env)
 }
 
 impl fmt::Debug for WzTargetMachine {
@@ -5440,6 +5579,7 @@ impl fmt::Debug for WzTargetMachine {
             .field("lazy_rlib", &self.lazy_rlib)
             .field("embed_wzir", &self.embed_wzir)
             .field("defer_local_codegen", &self.defer_local_codegen)
+            .field("patchable_o0", &self.patchable_o0)
             .field("optimizer", &self.optimizer.name())
             .field("emitter", &self.emitter.identity())
             .field("settings", &self.settings)
@@ -5467,6 +5607,7 @@ impl WzTargetMachine {
             lazy_rlib: false,
             embed_wzir: false,
             defer_local_codegen: false,
+            patchable_o0: session_patchable_o0(sess),
             optimizer,
             emitter,
             settings: SessionCodegenSettings::from_session(sess),
@@ -6463,7 +6604,7 @@ fn emit_module_artifacts(
         };
         let cache_key = obj_cache.as_ref().and_then(|_| {
             build_id.map(|bid| {
-                object_cache_key_with_kind(
+                let mut k = object_cache_key_with_kind(
                     &bid,
                     &tm.settings,
                     &module.ir.target,
@@ -6472,7 +6613,14 @@ fn emit_module_artifacts(
                     module,
                     artifact_kind,
                     eff_wzir,
-                )
+                );
+                if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
+                    let mut kh = blake3::Hasher::new();
+                    kh.update(&k);
+                    kh.update(b":no_patchable_o0");
+                    k = *kh.finalize().as_bytes();
+                }
+                k
             })
         });
         let cached = match (&obj_cache, cache_key) {
@@ -6506,22 +6654,24 @@ fn emit_module_artifacts(
                     emit_lazy_stub_object(&module.name, &module.ir.target, payload)
                 }
                 ObjectArtifactKind::NativeWithWzir => emitter
-                    .emit_wz_object_with_mono_and_threads_demoted(
+                    .emit_wz_object_with_mono_threads_demoted_and_patchable(
                         module,
                         &module.ir.target,
                         opts,
                         eff_wzir,
                         mono_info.as_ref(),
                         threads,
+                        tm.patchable_o0,
                     ),
                 ObjectArtifactKind::NativeOnly => emitter
-                    .emit_wz_object_with_mono_and_threads_demoted(
+                    .emit_wz_object_with_mono_threads_demoted_and_patchable(
                         module,
                         &module.ir.target,
                         opts,
                         None,
                         mono_info.as_ref(),
                         threads,
+                        tm.patchable_o0,
                     ),
             };
             match emit_res {
@@ -6765,7 +6915,7 @@ fn symbol_name_variants(name: &str) -> impl Iterator<Item = &str> {
 /// marking every `.rlib` member that must be fully decoded for cross-crate LTO.
 fn select_reachable_rlib_members<'a>(
     local_summaries: &'a [WzSymbolSummary],
-    pending_summaries: &'a [WzSymbolSummary],
+    pending_summaries: &[&'a WzSymbolSummary],
     external_roots: &HashSet<String>,
 ) -> Vec<bool> {
     let n_local = local_summaries.len();
@@ -6776,7 +6926,7 @@ fn select_reachable_rlib_members<'a>(
 
     let all_summaries: Vec<&'a WzSymbolSummary> = local_summaries
         .iter()
-        .chain(pending_summaries.iter())
+        .chain(pending_summaries.iter().copied())
         .collect();
 
     let mut sym_owners: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
@@ -7401,9 +7551,9 @@ fn materialize_cross_crate_lto(
         }
 
         if !summarized_jobs.is_empty() {
-            let pending_summaries: Vec<WzSymbolSummary> = summarized_jobs
+            let pending_summaries: Vec<&WzSymbolSummary> = summarized_jobs
                 .iter()
-                .map(|(_, _, pm)| pm.summary.clone().expect("filtered to summarized"))
+                .map(|(_, _, pm)| pm.summary.as_ref().expect("filtered to summarized"))
                 .collect();
             let live_mask = select_reachable_rlib_members(
                 &seed_summaries,
@@ -7450,14 +7600,11 @@ fn materialize_cross_crate_lto(
     let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
     let mode = lto_mode_opt.unwrap_or(WzLtoMode::Auto);
     let opts = tm.emit_options(tm.opt_level);
-    // Defer cross-module Rust function dedup when `optimize_pre_lto` is enabled so dead
-    // functions are stripped first and identical post-opt helpers (`RawVec::drop`,
-    // `Vec::drop`, `drop_glue`, `fmt`) collapse together before ThinLTO partitioning.
-    let mut reachable = select_reachable_modules_with_dedup(
-        lto_inputs,
-        &external_roots,
-        tm.opt_level == OptLevel::None,
-    );
+    // At `-O0`, deduplicate identical generics immediately (no pre-LTO inlining).
+    // At `-O1..O3`, keep local copies until after `optimize_pre_lto` so per-CGU inlining
+    // and cross-partition co-location stay intact before post-pre-opt dedup runs.
+    let mut reachable =
+        select_reachable_modules_with_dedup(lto_inputs, &external_roots, tm.opt_level == OptLevel::None);
     let mut total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
     let reach_ms = t_reach.elapsed().as_millis();
     // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
@@ -7567,7 +7714,18 @@ fn materialize_cross_crate_lto(
         demote_available_externally_funcs_in_place(&mut wz_mod.ir);
         let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
         gc_dead_module_items(&mut wz_mod.ir, &mut mid_meta, Some(&external_roots));
-        mid_meta.apply_to(&mut wz_mod);
+        // Refresh `unnamed_addr` after `early` opt removes dead vtable/address-taking refs
+        // so `late` ICF can fold additional identical functions.
+        let fat_ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
+        let mut single_part = [(
+            std::mem::replace(&mut wz_mod.ir, IrModule::new(tm.target)),
+            mid_meta,
+        )];
+        let _unnamed_fat =
+            mark_partition_non_addr_taken_unnamed_addr(&mut single_part, &fat_ext_roots_fx);
+        let [(fat_ir, fat_meta)] = single_part;
+        wz_mod.ir = fat_ir;
+        fat_meta.apply_to(&mut wz_mod);
         tm.optimize_module_post_lto_late_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
             .map_err(|e| format!("FatLTO late optimization failed: {e}"))?;
         let mut post_meta = WzModuleMeta::take_from_module(&mut wz_mod);
@@ -7713,7 +7871,7 @@ fn write_native_object_cached(
     };
     let cache_key = obj_cache.as_ref().and_then(|_| {
         build_id.map(|bid| {
-            object_cache_key_with_kind(
+            let mut k = object_cache_key_with_kind(
                 &bid,
                 &tm.settings,
                 &wz_mod.ir.target,
@@ -7722,7 +7880,14 @@ fn write_native_object_cached(
                 wz_mod,
                 ObjectArtifactKind::NativeOnly,
                 None,
-            )
+            );
+            if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
+                let mut kh = blake3::Hasher::new();
+                kh.update(&k);
+                kh.update(b":no_patchable_o0");
+                k = *kh.finalize().as_bytes();
+            }
+            k
         })
     });
     if let (Some(c), Some(k)) = (&obj_cache, cache_key)
@@ -7752,13 +7917,14 @@ fn write_native_object_cached(
     } else {
         None
     };
-    let obj_bytes = emitter.emit_wz_object_with_mono_and_threads_demoted(
+    let obj_bytes = emitter.emit_wz_object_with_mono_threads_demoted_and_patchable(
         wz_mod,
         &wz_mod.ir.target,
         opts,
         None,
         mono_info.as_ref(),
         threads.max(1),
+        tm.patchable_o0,
     )?;
     if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
         let shared: Arc<[u8]> = obj_bytes.into();
@@ -8402,9 +8568,10 @@ fn emit_partitions_parallel(
     work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let post_early_nounwind: Option<Arc<FxHashSet<String>>>;
-    let (ready_for_emit, post_early_roots_owned): (
+    let (ready_for_emit, post_early_roots_owned, post_early_ext_roots): (
         Vec<(usize, usize, IrModule, WzModuleMeta)>,
         Option<std::collections::HashSet<String>>,
+        Option<FxHashSet<String>>,
     ) = if tm.opt_level != OptLevel::None {
             let pre_early_nounwind = thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
             let pending_early = Mutex::new(
@@ -8529,43 +8696,48 @@ fn emit_partitions_parallel(
                 })
                 .collect();
             items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            (items, post_early_roots_owned)
+            (items, post_early_roots_owned, post_early_ext_roots)
         } else {
             post_early_nounwind = None;
-            (work_items, exact_roots_post_dce.cloned())
+            (work_items, exact_roots_post_dce.cloned(), None)
         };
     let effective_post_dce_roots = post_early_roots_owned.as_ref();
 
-    let pending = Mutex::new(
-        ready_for_emit
-            .into_iter()
-            .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
-            .collect::<VecDeque<_>>(),
-    );
-    let active_workers = AtomicUsize::new(worker_count);
     let completed: Mutex<Vec<(usize, Result<CompiledModule, String>)>> =
         Mutex::new(Vec::with_capacity(n));
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let _guard = ActiveWorkerGuard(&active_workers);
-                loop {
-                    let next_item = pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pop_front();
-                    let Some((orig_idx, ir, meta)) = next_item else {
-                        break;
-                    };
-                    let active = active_workers.load(AtomicOrdering::Acquire).max(1);
-                    let intra_threads = (total_budget / active).clamp(1, 8);
-                    let part_name = format!("{krate}.{prefix}{orig_idx}");
-                    let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
-                    let res = (|| -> Result<CompiledModule, String> {
-                        let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
-                        meta.apply_to(&mut wz_mod);
-                        if tm.opt_level != OptLevel::None {
+    if tm.opt_level != OptLevel::None
+        && n > 1
+        && let Some(ref ext_roots_fx) = post_early_ext_roots
+    {
+        // B2a: run `late` opt + post-LTO GC across partitions in parallel.
+        let pending_late = Mutex::new(
+            ready_for_emit
+                .into_iter()
+                .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
+                .collect::<VecDeque<_>>(),
+        );
+        let active_late = AtomicUsize::new(worker_count);
+        let late_done: Mutex<Vec<(usize, Result<(IrModule, WzModuleMeta), String>)>> =
+            Mutex::new(Vec::with_capacity(n));
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _guard = ActiveWorkerGuard(&active_late);
+                    loop {
+                        let next_item = pending_late
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let Some((orig_idx, ir, meta)) = next_item else {
+                            break;
+                        };
+                        let active = active_late.load(AtomicOrdering::Acquire).max(1);
+                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let part_name = format!("{krate}.{prefix}{orig_idx}");
+                        let res = (|| -> Result<(IrModule, WzModuleMeta), String> {
+                            let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
+                            meta.apply_to(&mut wz_mod);
                             tm.optimize_module_post_lto_late_with_extern_nounwind(
                                 &mut wz_mod,
                                 tm.opt_level,
@@ -8581,31 +8753,168 @@ fn emit_partitions_parallel(
                                 &mut post_meta,
                                 effective_post_dce_roots,
                             );
-                            post_meta.apply_to(&mut wz_mod);
-                        }
-                        demote_available_externally_in_place(&mut wz_mod.ir);
-                        write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
-                            .map_err(|e| format!("partition `{part_name}` emission failed: {e}"))?;
-                        drop(wz_mod);
-                        Ok(CompiledModule {
-                            name: part_name,
-                            kind: ModuleKind::Regular,
-                            object: Some(out_path),
-                            dwarf_object: None,
-                            bytecode: None,
-                            assembly: None,
-                            llvm_ir: None,
-                            global_asm_object: None,
-                        })
-                    })();
-                    completed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((orig_idx, res));
-                }
-            });
+                            Ok((wz_mod.ir, post_meta))
+                        })();
+                        late_done
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((orig_idx, res));
+                    }
+                });
+            }
+        });
+        let mut late_pairs = late_done.into_inner().unwrap_or_else(|e| e.into_inner());
+        late_pairs.sort_by_key(|(orig_idx, _)| *orig_idx);
+        let mut post_late: Vec<(IrModule, WzModuleMeta)> = Vec::with_capacity(n);
+        for (_, res) in late_pairs {
+            post_late.push(res?);
         }
-    });
+
+        // B2.5: refresh unnamed-addr + up to 2 rounds of cross-partition function dedup +
+        // GC/re-internalization so functions made identical by `late` opt merge too.
+        mark_partition_non_addr_taken_unnamed_addr(&mut post_late, ext_roots_fx);
+        for _ in 0..2 {
+            let removed = dedup_identical_partition_functions(&mut post_late);
+            if removed == 0 {
+                break;
+            }
+        }
+        let (_post_late_dropped, _post_late_reint) =
+            gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
+
+        // B2b: schedule post-dedup partitions largest-first for final demotion and emission.
+        let mut emit_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_late
+            .into_iter()
+            .enumerate()
+            .map(|(orig_idx, (ir, meta))| {
+                let weight = module_inst_weight(&ir);
+                (weight, orig_idx, ir, meta)
+            })
+            .collect();
+        emit_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let pending_emit = Mutex::new(
+            emit_items
+                .into_iter()
+                .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
+                .collect::<VecDeque<_>>(),
+        );
+        let active_emit = AtomicUsize::new(worker_count);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _guard = ActiveWorkerGuard(&active_emit);
+                    loop {
+                        let next_item = pending_emit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let Some((orig_idx, ir, meta)) = next_item else {
+                            break;
+                        };
+                        let active = active_emit.load(AtomicOrdering::Acquire).max(1);
+                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let part_name = format!("{krate}.{prefix}{orig_idx}");
+                        let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
+                        let res = (|| -> Result<CompiledModule, String> {
+                            let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
+                            meta.apply_to(&mut wz_mod);
+                            demote_available_externally_in_place(&mut wz_mod.ir);
+                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
+                                .map_err(|e| {
+                                    format!("partition `{part_name}` emission failed: {e}")
+                                })?;
+                            drop(wz_mod);
+                            Ok(CompiledModule {
+                                name: part_name,
+                                kind: ModuleKind::Regular,
+                                object: Some(out_path),
+                                dwarf_object: None,
+                                bytecode: None,
+                                assembly: None,
+                                llvm_ir: None,
+                                global_asm_object: None,
+                            })
+                        })();
+                        completed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((orig_idx, res));
+                    }
+                });
+            }
+        });
+    } else {
+        let pending = Mutex::new(
+            ready_for_emit
+                .into_iter()
+                .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
+                .collect::<VecDeque<_>>(),
+        );
+        let active_workers = AtomicUsize::new(worker_count);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _guard = ActiveWorkerGuard(&active_workers);
+                    loop {
+                        let next_item = pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let Some((orig_idx, ir, meta)) = next_item else {
+                            break;
+                        };
+                        let active = active_workers.load(AtomicOrdering::Acquire).max(1);
+                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let part_name = format!("{krate}.{prefix}{orig_idx}");
+                        let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
+                        let res = (|| -> Result<CompiledModule, String> {
+                            let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
+                            meta.apply_to(&mut wz_mod);
+                            if tm.opt_level != OptLevel::None {
+                                tm.optimize_module_post_lto_late_with_extern_nounwind(
+                                    &mut wz_mod,
+                                    tm.opt_level,
+                                    intra_threads,
+                                    post_early_nounwind.clone(),
+                                )
+                                .map_err(|e| {
+                                    format!("partition `{part_name}` late optimization failed: {e}")
+                                })?;
+                                let mut post_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+                                gc_dead_module_items(
+                                    &mut wz_mod.ir,
+                                    &mut post_meta,
+                                    effective_post_dce_roots,
+                                );
+                                post_meta.apply_to(&mut wz_mod);
+                            }
+                            demote_available_externally_in_place(&mut wz_mod.ir);
+                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
+                                .map_err(|e| {
+                                    format!("partition `{part_name}` emission failed: {e}")
+                                })?;
+                            drop(wz_mod);
+                            Ok(CompiledModule {
+                                name: part_name,
+                                kind: ModuleKind::Regular,
+                                object: Some(out_path),
+                                dwarf_object: None,
+                                bytecode: None,
+                                assembly: None,
+                                llvm_ir: None,
+                                global_asm_object: None,
+                            })
+                        })();
+                        completed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((orig_idx, res));
+                    }
+                });
+            }
+        });
+    }
 
     drop(lease);
     let mut pairs = completed.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -10669,8 +10978,10 @@ mod tests {
             rlib_sec_root,
             rlib_ctor_dep,
         ];
-        let live = select_reachable_rlib_members(&[local], &pending, &roots);
+        let pending_refs: Vec<&WzSymbolSummary> = pending.iter().collect();
+        let live = select_reachable_rlib_members(&[local], &pending_refs, &roots);
         assert_eq!(live, vec![true, true, false, false, true, true, true]);
+        assert!(select_reachable_rlib_members(&[], &[], &roots).is_empty());
     }
 
     #[test]
@@ -10887,6 +11198,7 @@ mod tests {
             lazy_rlib: false,
             embed_wzir: false,
             defer_local_codegen: false,
+            patchable_o0: true,
             optimizer: Arc::new(NoopOptimizer),
             emitter: Arc::new(WzIrObjectEmitter),
             settings: settings(),
@@ -10897,5 +11209,32 @@ mod tests {
         let o2 = tm.emit_options(OptLevel::Default);
         assert!(o2.object_options.fold_rodata);
         assert!(o2.object_options.fold_identical);
+    }
+
+    #[test]
+    fn should_emit_o0_patchable_skips_registry_and_git_deps_only() {
+        let reg = Path::new("/Users/dev/.cargo/registry/src/index.crates.io-123/serde/src/lib.rs");
+        let reg_win =
+            Path::new("C:\\Users\\dev\\.cargo\\registry\\src\\index\\syn\\src\\lib.rs");
+        let git = Path::new("/Users/dev/.cargo/git/checkouts/foo-abc/deadbeef/src/lib.rs");
+        let ws_lib = Path::new("/Users/dev/my_workspace/crates/gear/src/lib.rs");
+        let path_dep = Path::new("/tmp/local_dep/src/lib.rs");
+
+        assert!(is_external_cargo_dep_path(reg));
+        assert!(is_external_cargo_dep_path(reg_win));
+        assert!(is_external_cargo_dep_path(git));
+        assert!(!is_external_cargo_dep_path(ws_lib));
+        assert!(!is_external_cargo_dep_path(path_dep));
+
+        assert!(!should_emit_o0_patchable_for(Some(reg), false, false));
+        assert!(!should_emit_o0_patchable_for(Some(reg_win), false, false));
+        assert!(!should_emit_o0_patchable_for(Some(git), false, false));
+        // Executables and explicit hotpatch env vars remain patchable even under registry paths.
+        assert!(should_emit_o0_patchable_for(Some(reg), true, false));
+        assert!(should_emit_o0_patchable_for(Some(reg), false, true));
+        // Workspace libs, path deps, and unknown inputs stay patchable without CARGO_PRIMARY_PACKAGE.
+        assert!(should_emit_o0_patchable_for(Some(ws_lib), false, false));
+        assert!(should_emit_o0_patchable_for(Some(path_dep), false, false));
+        assert!(should_emit_o0_patchable_for(None, false, false));
     }
 }

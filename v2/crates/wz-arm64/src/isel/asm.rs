@@ -354,7 +354,17 @@ impl Lower<'_> {
         }
 
         let (steps, label_count) = parse_template(&asm.template, &arg_slots)?;
-        self.emit(MKind::InlineAsm(Box::new(InlineAsmData { steps, label_count })), o);
+        self.emit(
+            MKind::InlineAsm(Box::new(InlineAsmData {
+                steps,
+                label_count,
+                pure_asm: asm.options.pure_asm,
+                nomem: asm.options.nomem,
+                may_unwind: asm.options.may_unwind,
+                noreturn: asm.options.noreturn,
+            })),
+            o,
+        );
 
         if inst.result.is_valid() {
             let ty = self.ty(inst.result);

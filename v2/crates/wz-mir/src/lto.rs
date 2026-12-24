@@ -2472,7 +2472,7 @@ fn encode_dedup_func_ref(
 
 const DEDUP_MAX_RODATA_DEPTH: usize = 4;
 
-fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
+fn is_safe_anon_rodata_name(name: &str) -> bool {
     name.starts_with("__wz_str_")
         || name.starts_with("__wz_rodata_")
         || name.starts_with("__wz_lut_")
@@ -2481,8 +2481,10 @@ fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_thin_ro_")
         || name.starts_with("__wz_sro_")
         || name.starts_with("__wz_shrod_")
-        || name.starts_with("anon.")
-        || name.starts_with(".L")
+}
+
+fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
+    is_safe_anon_rodata_name(name) || name.starts_with("anon.") || name.starts_with(".L")
 }
 
 struct DedupRefEnv<'a> {
@@ -3392,35 +3394,144 @@ pub fn dedup_identical_partition_functions(partitions: &mut [(Module, WzModuleMe
     removed
 }
 
-/// Deduplicates identical local (`Internal`/`Private`) unnamed immutable reloc-free
-/// `.rodata` objects (`bytes.len() >= 16`) across ThinLTO partitions.
+/// Canonicalized relocation descriptor used for sound `DataRelRo` deduplication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CanonDataReloc {
+    offset: u32,
+    kind: u8,
+    addend: i64,
+    is_data: bool,
+    target_name: String,
+}
+
+fn canonicalize_rodata_relocs(
+    ir: &Module,
+    meta: &WzModuleMeta,
+    did: DataId,
+    d: &wz_ir::DataObject,
+    alias_ids: &FxHashSet<DataId>,
+    local_sym_names: &FxHashSet<String>,
+) -> Option<Vec<CanonDataReloc>> {
+    let ptr_bytes = ir.target.pointer_bytes() as u64;
+    let mut out = Vec::with_capacity(d.relocs.len());
+    for r in &d.relocs {
+        let end = u64::from(r.offset).checked_add(r.kind.byte_width(ptr_bytes))?;
+        if end > d.bytes.len() as u64 {
+            return None;
+        }
+        let (is_data, target_name) = match r.target {
+            GlobalRef::Func(fid) => {
+                let name = if let Some(ext) = ir.extern_func(fid) {
+                    ext.name.as_str()
+                } else if let Some(f) = ir.defined_func(fid) {
+                    if is_local_linkage(f.meta.linkage)
+                        || f.meta.linkage == Linkage::AvailableExternally
+                    {
+                        return None;
+                    }
+                    f.name.as_str()
+                } else {
+                    return None;
+                };
+                if name.is_empty() || local_sym_names.contains(name) {
+                    return None;
+                }
+                (false, name.to_owned())
+            }
+            GlobalRef::Data(target_did) => {
+                // Reject self-references and alias targets to rule out cycles and local indirections.
+                if target_did == did || alias_ids.contains(&target_did) {
+                    return None;
+                }
+                let target_d = ir.data_objects.get(target_did.index())?;
+                let is_ext_decl = meta.extern_data.contains(&target_did);
+                if !is_ext_decl
+                    && (is_local_linkage(target_d.linkage)
+                        || target_d.linkage == Linkage::AvailableExternally)
+                {
+                    return None;
+                }
+                if target_d.name.is_empty() || local_sym_names.contains(target_d.name.as_str()) {
+                    return None;
+                }
+                (true, target_d.name.clone())
+            }
+        };
+        out.push(CanonDataReloc {
+            offset: r.offset,
+            kind: r.kind as u8,
+            addend: r.addend,
+            is_data,
+            target_name,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.offset
+            .cmp(&b.offset)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.addend.cmp(&b.addend))
+            .then_with(|| a.is_data.cmp(&b.is_data))
+            .then_with(|| a.target_name.cmp(&b.target_name))
+    });
+    Some(out)
+}
+
+/// Deduplicates identical local (`Internal`/`Private`) unnamed immutable `.rodata` and
+/// non-cyclic `DataRelRo` objects (`bytes.len() >= 8`) across ThinLTO partitions.
+///
+/// For `DataRelRo` objects (`!d.relocs.is_empty()`), only anonymous non-`address_significant`
+/// names (`__wz_*` prefixes) are eligible and every relocation must target a canonical
+/// non-local external/global symbol (never a local unpromoted symbol, alias, or self-ref),
+/// guaranteeing zero cycles and exact link-time identity.
 ///
 /// The first partition's copy is promoted to a unique hidden `External` symbol
 /// `__wz_shrod_{hash16}` with `align = max_align`, while at most one matching copy in
 /// each other partition is rewritten into an `AvailableExternally` declaration (bytes
-/// kept intact for `late` optimization, inserted into `extern_data`, and demoted to an
-/// empty `External` reference before object emission).
+/// and relocs kept intact for `late` optimization, inserted into `extern_data`, and
+/// demoted to an empty `External` reference before object emission).
 pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -> usize {
     if partitions.len() < 2 {
         return 0;
     }
     let mut reserved_names: FxHashSet<String> = FxHashSet::default();
-    for (ir, _) in partitions.iter() {
+    let mut local_sym_names: FxHashSet<String> = FxHashSet::default();
+    for (ir, meta) in partitions.iter() {
+        let alias_links: FxHashMap<DataId, Linkage> = meta
+            .data_aliases
+            .iter()
+            .map(|&(aid, _, l, _)| (aid, l))
+            .collect();
         for f in &ir.functions {
             reserved_names.insert(f.name.clone());
+            if is_local_linkage(f.meta.linkage) {
+                local_sym_names.insert(f.name.clone());
+            }
         }
         for a in &ir.aliases {
             reserved_names.insert(a.name.clone());
+            if is_local_linkage(a.linkage) {
+                local_sym_names.insert(a.name.clone());
+            }
         }
         for e in &ir.extern_funcs {
             reserved_names.insert(e.name.clone());
         }
-        for d in &ir.data_objects {
+        for (di, d) in ir.data_objects.iter().enumerate() {
             reserved_names.insert(d.name.clone());
+            let did = DataId::from_usize(di);
+            let is_alias = alias_links.contains_key(&did);
+            if meta.extern_data.contains(&did) && !is_alias {
+                continue;
+            }
+            let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+            if is_local_linkage(eff_link) {
+                local_sym_names.insert(d.name.clone());
+            }
         }
     }
 
-    let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize)>> = FxHashMap::default();
+    let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize, Vec<CanonDataReloc>)>> =
+        FxHashMap::default();
     let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
     for (pi, (ir, meta)) in partitions.iter().enumerate() {
         let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
@@ -3432,27 +3543,63 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
         let has_global_asm = !ir.global_asm.is_empty();
         for (di, d) in ir.data_objects.iter().enumerate() {
             let did = DataId::from_usize(di);
+            let has_relocs = !d.relocs.is_empty();
+            let name_ok = if has_relocs {
+                is_safe_anon_rodata_name(&d.name)
+            } else {
+                is_unnamed_dedup_rodata_name(&d.name)
+            };
             if !is_local_linkage(d.linkage)
                 || d.writable
                 || d.section != DataSection::Rodata
-                || !d.relocs.is_empty()
-                || d.bytes.len() < 16
+                || d.bytes.len() < 8
                 || meta.extern_data.contains(&did)
                 || alias_ids.contains(&did)
                 || used_set.contains(d.name.as_str())
                 || meta.data_link_sections.contains_key(&did)
-                || !is_unnamed_dedup_rodata_name(&d.name)
+                || !name_ok
                 || (has_global_asm
                     && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
             {
                 continue;
             }
-            let digest = *blake3::hash(&d.bytes).as_bytes();
+            let canon_relocs = if has_relocs {
+                let Some(cr) = canonicalize_rodata_relocs(
+                    ir,
+                    meta,
+                    did,
+                    d,
+                    &alias_ids,
+                    &local_sym_names,
+                ) else {
+                    continue;
+                };
+                cr
+            } else {
+                Vec::new()
+            };
+            let digest = if canon_relocs.is_empty() {
+                *blake3::hash(&d.bytes).as_bytes()
+            } else {
+                let mut h = blake3::Hasher::new();
+                h.update(&[1u8]);
+                h.update(&(d.bytes.len() as u64).to_le_bytes());
+                h.update(&d.bytes);
+                h.update(&(canon_relocs.len() as u64).to_le_bytes());
+                for r in &canon_relocs {
+                    h.update(&r.offset.to_le_bytes());
+                    h.update(&[r.kind, u8::from(r.is_data)]);
+                    h.update(&r.addend.to_le_bytes());
+                    h.update(&(r.target_name.len() as u64).to_le_bytes());
+                    h.update(r.target_name.as_bytes());
+                }
+                *h.finalize().as_bytes()
+            };
             let key = (d.bytes.len(), digest);
             if let Some(members) = hash_groups.get_mut(&key) {
-                members.push((pi, di));
+                members.push((pi, di, canon_relocs));
             } else {
-                hash_groups.insert(key, vec![(pi, di)]);
+                hash_groups.insert(key, vec![(pi, di, canon_relocs)]);
                 group_order.push(key);
             }
         }
@@ -3465,30 +3612,32 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
         if members.len() < 2 {
             continue;
         }
-        // Group strictly by exact bytes so a hash collision could never merge distinct payloads.
-        let mut exact_clusters: Vec<Vec<(usize, usize)>> = Vec::new();
-        for &(pi, di) in members {
-            let bytes = partitions[pi].0.data_objects[di].bytes.as_slice();
+        // Group strictly by exact bytes and canonicalized relocs so a hash collision
+        // could never merge distinct payloads or relocation targets.
+        let mut exact_clusters: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+        for (mi, (pi, di, relocs)) in members.iter().enumerate() {
+            let bytes = partitions[*pi].0.data_objects[*di].bytes.as_slice();
             if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
-                let (p0, d0) = c[0];
+                let (p0, d0, m0) = c[0];
                 partitions[p0].0.data_objects[d0].bytes.as_slice() == bytes
+                    && members[m0].2 == *relocs
             }) {
-                cluster.push((pi, di));
+                cluster.push((*pi, *di, mi));
             } else {
-                exact_clusters.push(vec![(pi, di)]);
+                exact_clusters.push(vec![(*pi, *di, mi)]);
             }
         }
 
         let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
         let hex16 = &digest_hex[..16];
         for cluster in exact_clusters {
-            let (p_can, d_can) = cluster[0];
-            if !cluster.iter().any(|&(pi, _)| pi != p_can) {
+            let (p_can, d_can, _) = cluster[0];
+            if !cluster.iter().any(|&(pi, _, _)| pi != p_can) {
                 continue;
             }
             let max_align = cluster
                 .iter()
-                .map(|&(pi, di)| partitions[pi].0.data_objects[di].align)
+                .map(|&(pi, di, _)| partitions[pi].0.data_objects[di].align)
                 .max()
                 .unwrap_or(1)
                 .max(1);
@@ -3500,7 +3649,7 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
             }
             promoted.push((p_can, d_can, cand.clone(), max_align));
             let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
-            for &(pi, di) in &cluster[1..] {
+            for &(pi, di, _) in &cluster[1..] {
                 if pi == p_can || !redirected_parts.insert(pi) {
                     continue;
                 }
@@ -6171,7 +6320,7 @@ fn split_single_module(
         hasher.update(&(item_idx as u64).to_le_bytes());
         let hex = hasher.finalize().to_hex();
         let hash16 = &hex[..16];
-        let prefix = if tag == 'd' && is_unnamed_dedup_rodata_name(base) {
+        let prefix = if tag == 'd' && is_safe_anon_rodata_name(base) {
             "__wz_sro_"
         } else if tag == 'f' && is_rust_or_promoted_mangled(base) {
             "__wz_sfn_"
@@ -8974,7 +9123,7 @@ mod tests {
         let vtable_payload: Vec<u8> = (100u8..124).collect();
         let user_payload: Vec<u8> = (40u8..72).collect();
         let used_payload: Vec<u8> = (80u8..112).collect();
-        let tiny_payload: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let tiny_payload: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7];
 
         let mut p0 = Module::new(target);
         let p0_ro = p0.add_data_object("__wz_rodata_a", 8, DataSection::Rodata, ro_payload.clone());
@@ -9036,7 +9185,7 @@ mod tests {
         assert_eq!(dup_vt.bytes, vtable_payload);
         assert!(partitions[1].1.extern_data.contains(&p1_vt));
 
-        // User static, used LUT, and tiny <16B object are preserved untouched.
+        // User static, used LUT, and tiny <8B object are preserved untouched.
         assert_eq!(
             partitions[0].0.data_objects[p0_user.index()].linkage,
             Linkage::Internal
@@ -9139,6 +9288,233 @@ mod tests {
             max_fns <= 500,
             "expected balanced function counts across partitions, got max_fns={max_fns} (counts={:?})",
             parts.iter().map(|(ir, _)| ir.functions.len()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn dedup_cross_partition_rodata_handles_8byte_and_data_rel_ro_soundly() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let eight_bytes = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
+        let ptr_table_bytes = vec![0u8; 16];
+
+        let mut p0 = Module::new(target);
+        let p0_fn_a = p0.declare_extern_func(
+            "canon_drop_a",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let p0_fn_b = p0.declare_extern_func(
+            "canon_drop_b",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let p0_ext_str = p0.add_data_object("canon_file_str", 1, DataSection::Rodata, Vec::new());
+        let p0_local_str =
+            p0.add_data_object("__wz_str_local_only", 1, DataSection::Rodata, b"abc\0".to_vec());
+        p0.data_objects[p0_local_str.index()].linkage = Linkage::Internal;
+
+        let p0_8b =
+            p0.add_data_object("__wz_rodata_8b_a", 8, DataSection::Rodata, eight_bytes.clone());
+        let p0_vt_ok =
+            p0.add_data_object("__wz_vtable_ok_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_loc_ok =
+            p0.add_data_object("__wz_rodata_loc_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_loc_local =
+            p0.add_data_object("__wz_rodata_lcl_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_self_cyc =
+            p0.add_data_object("__wz_vtable_cyc_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_diff_rel =
+            p0.add_data_object("__wz_vtable_diff_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_anon_rel =
+            p0.add_data_object("anon.relro_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_weak_rel =
+            p0.add_data_object("__wz_vtable_weak_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_writ_rel =
+            p0.add_data_object("__wz_vtable_writ_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p0_oob_rel =
+            p0.add_data_object("__wz_vtable_oob_a", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        for did in [
+            p0_8b,
+            p0_vt_ok,
+            p0_loc_ok,
+            p0_loc_local,
+            p0_self_cyc,
+            p0_diff_rel,
+            p0_anon_rel,
+            p0_weak_rel,
+            p0_writ_rel,
+            p0_oob_rel,
+        ] {
+            p0.data_objects[did.index()].linkage = Linkage::Internal;
+        }
+        p0.data_objects[p0_weak_rel.index()].linkage = Linkage::WeakOdr;
+        p0.data_objects[p0_writ_rel.index()].writable = true;
+        p0.data_objects[p0_vt_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p0_fn_a), 0));
+        p0.data_objects[p0_vt_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(8, GlobalRef::Data(p0_ext_str), 4));
+        p0.data_objects[p0_loc_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p0_ext_str), 0));
+        p0.data_objects[p0_loc_local.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p0_local_str), 0));
+        p0.data_objects[p0_self_cyc.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p0_self_cyc), 0));
+        p0.data_objects[p0_diff_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p0_fn_a), 0));
+        p0.data_objects[p0_anon_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p0_fn_a), 0));
+        p0.data_objects[p0_weak_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p0_fn_a), 0));
+        p0.data_objects[p0_writ_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p0_fn_a), 0));
+        p0.data_objects[p0_oob_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(12, GlobalRef::Func(p0_fn_a), 0));
+        let mut m0 = WzModuleMeta::default();
+        m0.extern_data.insert(p0_ext_str);
+
+        let mut p1 = Module::new(target);
+        let p1_fn_a = p1.declare_extern_func(
+            "canon_drop_a",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let p1_fn_b = p1.declare_extern_func(
+            "canon_drop_b",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let p1_ext_str = p1.add_data_object("canon_file_str", 1, DataSection::Rodata, Vec::new());
+        let p1_local_str =
+            p1.add_data_object("__wz_str_local_only", 1, DataSection::Rodata, b"abc\0".to_vec());
+        p1.data_objects[p1_local_str.index()].linkage = Linkage::Internal;
+
+        let p1_8b = p1.add_data_object("__wz_rodata_8b_b", 8, DataSection::Rodata, eight_bytes);
+        let p1_vt_ok =
+            p1.add_data_object("__wz_vtable_ok_b", 16, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_loc_ok =
+            p1.add_data_object("__wz_rodata_loc_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_loc_local =
+            p1.add_data_object("__wz_rodata_lcl_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_self_cyc =
+            p1.add_data_object("__wz_vtable_cyc_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_diff_rel =
+            p1.add_data_object("__wz_vtable_diff_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_anon_rel =
+            p1.add_data_object("anon.relro_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_weak_rel =
+            p1.add_data_object("__wz_vtable_weak_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_writ_rel =
+            p1.add_data_object("__wz_vtable_writ_b", 8, DataSection::Rodata, ptr_table_bytes.clone());
+        let p1_oob_rel =
+            p1.add_data_object("__wz_vtable_oob_b", 8, DataSection::Rodata, ptr_table_bytes);
+        for did in [
+            p1_8b,
+            p1_vt_ok,
+            p1_loc_ok,
+            p1_loc_local,
+            p1_self_cyc,
+            p1_diff_rel,
+            p1_anon_rel,
+            p1_weak_rel,
+            p1_writ_rel,
+            p1_oob_rel,
+        ] {
+            p1.data_objects[did.index()].linkage = Linkage::Internal;
+        }
+        p1.data_objects[p1_weak_rel.index()].linkage = Linkage::WeakOdr;
+        p1.data_objects[p1_writ_rel.index()].writable = true;
+        // Intentionally insert relocs in reversed order to verify canonical sorting.
+        p1.data_objects[p1_vt_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(8, GlobalRef::Data(p1_ext_str), 4));
+        p1.data_objects[p1_vt_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p1_fn_a), 0));
+        p1.data_objects[p1_loc_ok.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p1_ext_str), 0));
+        p1.data_objects[p1_loc_local.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p1_local_str), 0));
+        p1.data_objects[p1_self_cyc.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Data(p1_self_cyc), 0));
+        p1.data_objects[p1_diff_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p1_fn_b), 0));
+        p1.data_objects[p1_anon_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p1_fn_a), 0));
+        p1.data_objects[p1_weak_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p1_fn_a), 0));
+        p1.data_objects[p1_writ_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(0, GlobalRef::Func(p1_fn_a), 0));
+        p1.data_objects[p1_oob_rel.index()]
+            .relocs
+            .push(DataReloc::abs_ptr(12, GlobalRef::Func(p1_fn_a), 0));
+        let mut m1 = WzModuleMeta::default();
+        m1.extern_data.insert(p1_ext_str);
+        let _ = (p0_fn_b, p1_fn_b);
+
+        let mut partitions = vec![(p0, m0), (p1, m1)];
+        let deduped = dedup_cross_partition_rodata(&mut partitions);
+        assert_eq!(deduped, 3, "expected 8B rodata, vtable, and Location DataRelRo to dedup");
+
+        assert!(partitions[0].0.data_objects[p0_8b.index()].name.starts_with("__wz_shrod_"));
+        assert_eq!(
+            partitions[1].0.data_objects[p1_8b.index()].linkage,
+            Linkage::AvailableExternally
+        );
+        let can_vt = &partitions[0].0.data_objects[p0_vt_ok.index()];
+        assert_eq!(can_vt.linkage, Linkage::External);
+        assert_eq!(can_vt.visibility, Visibility::Hidden);
+        assert_eq!(can_vt.align, 16);
+        assert_eq!(
+            partitions[1].0.data_objects[p1_vt_ok.index()].name,
+            can_vt.name
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_vt_ok.index()].linkage,
+            Linkage::AvailableExternally
+        );
+        assert!(partitions[1].1.extern_data.contains(&p1_vt_ok));
+        assert_eq!(
+            partitions[1].0.data_objects[p1_vt_ok.index()].relocs.len(),
+            2
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_loc_ok.index()].linkage,
+            Linkage::AvailableExternally
+        );
+
+        for (p_idx, did) in [
+            (1, p1_loc_local),
+            (1, p1_self_cyc),
+            (1, p1_diff_rel),
+            (1, p1_anon_rel),
+            (1, p1_oob_rel),
+        ] {
+            assert_eq!(
+                partitions[p_idx].0.data_objects[did.index()].linkage,
+                Linkage::Internal,
+                "ineligible DataRelRo {did:?} must stay Internal"
+            );
+        }
+        assert_eq!(
+            partitions[1].0.data_objects[p1_weak_rel.index()].linkage,
+            Linkage::WeakOdr
+        );
+        assert_eq!(
+            partitions[1].0.data_objects[p1_writ_rel.index()].linkage,
+            Linkage::Internal
         );
     }
 

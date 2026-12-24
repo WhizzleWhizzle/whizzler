@@ -402,6 +402,17 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             &mut next_sym,
             ctx.patchable_min_prefix,
         )
+    } else if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
+        && ctx.patchable_min_prefix == 0
+        && !ctx.emit_debug
+    {
+        outline::outline_module_cold_tails(
+            &mut functions,
+            &outline_metas,
+            module.target.object_format(),
+            &mut next_sym,
+            0,
+        )
     } else {
         Vec::new()
     };
@@ -729,6 +740,7 @@ fn compile_one(
         has_jump_table: emitted.has_jump_table,
         has_shrink_wrap: emitted.has_shrink_wrap,
         has_literal_pool: emitted.has_literal_pool,
+        has_out_args: lowered.out_args > 0,
     };
     Ok((cf, meta))
 }
@@ -904,6 +916,10 @@ mod parallel_tests {
             "panic_helper",
             Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
         );
+        let work_ext = mb.declare_extern(
+            "work_helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
 
         let build_panic_fn = |mb: &mut ModuleBuilder, name: &str| {
             let fid = mb.declare_function(
@@ -918,7 +934,9 @@ mod parallel_tests {
             let ok_bb = fb.create_block();
             fb.switch_to_block(entry);
             let (a, b) = (fb.param(0), fb.param(1));
-            let cond = fb.icmp(ICmpPred::Eq, a, b);
+            // Keep entry non-shrink-wrapped so cold-tail outlining is exercised.
+            let w = fb.call(work_ext, &[a], TypeId::I64, None, None).unwrap();
+            let cond = fb.icmp(ICmpPred::Eq, w, b);
             fb.branch(cond, panic_bb, ok_bb);
 
             fb.switch_to_block(panic_bb);
@@ -928,7 +946,7 @@ mod parallel_tests {
             fb.unreachable();
 
             fb.switch_to_block(ok_bb);
-            let sum = fb.add(a, b);
+            let sum = fb.add(w, b);
             fb.ret(&[sum]);
             fb.finish();
             fid
@@ -937,6 +955,7 @@ mod parallel_tests {
         let f0 = build_panic_fn(&mut mb, "panic_tail_a");
         let f1 = build_panic_fn(&mut mb, "panic_tail_b");
         let f2 = build_panic_fn(&mut mb, "panic_tail_c");
+        let f3 = build_panic_fn(&mut mb, "panic_tail_d");
 
         let module = mb.finish();
         let func_syms: Vec<SymRef> = (0..module.func_index.len())
@@ -955,14 +974,64 @@ mod parallel_tests {
             outline_size_opt: false,
         };
 
-        // Cold-tail outlining must stay disabled when `outline_size_opt == false` so
-        // `panic = "unwind"` stack unwinding through panic calls is never disrupted.
-        for opt in [OptLevel::None, OptLevel::Less, OptLevel::Default, OptLevel::Aggressive] {
+        // `-O0`/`-O1` keep cold-tail outlining off.
+        for opt in [OptLevel::None, OptLevel::Less] {
             let compiled = compile_module_with_opt(&module, &ctx, opt).expect("compile");
             assert!(
                 compiled.outlined_functions.is_empty(),
-                "outlining must stay off without outline_size_opt at {opt:?}"
+                "outlining must stay off at {opt:?}"
             );
+        }
+        // `-O2`/`-O3` run unwind-safe framed `bl __wz_out_0; brk #1` cold-tail outlining.
+        let stp_fp_lr = enc::encode(&enc::A64Inst::LoadStorePair {
+            op: enc::PairOp::StpX,
+            rt: enc::Gpr::FP,
+            rt2: enc::Gpr::LR,
+            rn: enc::Gpr::SP,
+            mode: enc::PairMode::PreIndex,
+            offset: -16,
+        });
+        let mov_fp_sp = enc::encode(&enc::A64Inst::mov(enc::Size::X, enc::Gpr::FP, enc::Gpr::SP));
+        let bl_zero = enc::encode(&enc::A64Inst::Bl { offset: 0 });
+        let brk_1 = enc::encode(&enc::A64Inst::Brk { imm: 1 });
+        for opt in [OptLevel::Default, OptLevel::Aggressive] {
+            let compiled = compile_module_with_opt(&module, &ctx, opt).expect("compile");
+            assert_eq!(
+                compiled.outlined_functions.len(),
+                1,
+                "expected 1 framed cold-tail stub at {opt:?}"
+            );
+            let stub = &compiled.outlined_functions[0];
+            assert_eq!(stub.name, "__wz_out_0");
+            assert!(matches!(
+                stub.unwind,
+                UnwindRecord::MachoCompact { encoding: UNWIND_ARM64_MODE_FRAME, .. }
+            ));
+            let sws: Vec<u32> = stub
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(&sws[..2], &[stp_fp_lr, mov_fp_sp]);
+            for cf in &compiled.functions {
+                let ws: Vec<u32> = cf
+                    .bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let n = ws.len();
+                assert_eq!(ws[n - 2], bl_zero, "caller must end in `bl __wz_out_0; brk #1`");
+                assert_eq!(ws[n - 1], brk_1);
+                assert!(
+                    cf.relocs
+                        .iter()
+                        .any(|r| r.symbol.0 == stub.sym.0 && r.kind == wz_obj::RelocKind::Arm64Call26)
+                );
+            }
         }
 
         // Verify a mono_cache hit returns cached bytes verbatim under Default.
@@ -1012,7 +1081,7 @@ mod parallel_tests {
         .expect("compile with mono cache hit");
         let got_f0 = with_hit.functions.iter().find(|cf| cf.func == f0).unwrap();
         assert_eq!(got_f0.bytes, cached_f0.bytes, "mono_cache hit must return cached bytes");
-        let _ = (f1, f2);
+        let _ = (f1, f2, f3);
 
         // Verify `func.meta.cold` skips shrink-wrapping (stays compact unwind on Mach-O).
         let mut sw_mb = ModuleBuilder::new(target);

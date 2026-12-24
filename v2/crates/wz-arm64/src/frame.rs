@@ -228,6 +228,17 @@ impl FrameLayout {
             && self.locals_size == 0
             && self.realign == 0
     }
+
+    /// Whether the epilogue can pop callee-saved pairs directly with `[sp], #16`
+    /// and omit `mov sp, x29` on non-Windows targets (requires `csr_size > 0`,
+    /// no locals, and no dynamic realignment so `sp == fp - csr_size` already holds).
+    pub fn can_pop_csr_via_sp_post_index(&self) -> bool {
+        self.os != Os::Windows
+            && !self.frameless
+            && self.csr_size > 0
+            && self.locals_size == 0
+            && self.realign == 0
+    }
 }
 
 fn compute_shrink_wrap(vc: &VCode, alloc: &AllocOutput) -> Option<ShrinkWrapPlan> {

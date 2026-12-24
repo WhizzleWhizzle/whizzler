@@ -162,6 +162,10 @@ pub enum AsmStep {
 pub struct InlineAsmData {
     pub steps: Vec<AsmStep>,
     pub label_count: u32,
+    pub pure_asm: bool,
+    pub nomem: bool,
+    pub may_unwind: bool,
+    pub noreturn: bool,
 }
 
 /// Instruction kinds.
@@ -232,6 +236,9 @@ pub enum MKind {
     SwitchChain { bits: u8, cases: Vec<(u128, MBlock)>, default: MBlock },
     /// `brk #imm` (traps; never returns).
     Trap { imm: u16 },
+    /// Unreachable marker lowered as `brk #imm`; unlike [`MKind::Trap`], may be elided
+    /// when immediately preceded by a noreturn `bl` and strictly before `code_end`.
+    Unreachable { imm: u16 },
     /// Inline copy of `len` bytes from `ops[1]` to `ops[0]` (`overlap`: memmove).
     /// When `overlap && len > 16`, trailing early-clobber FP `Q` registers (`ops[2..]`)
     /// buffer all source bytes before any store executes.
@@ -323,6 +330,7 @@ impl MKind {
                 | JumpTable { .. }
                 | SwitchChain { .. }
                 | Trap { .. }
+                | Unreachable { .. }
         )
     }
 }
