@@ -300,18 +300,33 @@ pub fn cargo_layout_for_build(
     toolchain: Option<&str>,
     timeout: Duration,
 ) -> Option<CargoLayout> {
-    match fast_cargo_layout(dir, cwd, words, env) {
-        FastLayout::Resolved(layout) => Some(layout),
-        FastLayout::NotAProject => None,
+    cargo_layout_for_build_with_manifest(dir, cwd, words, env, toolchain, timeout).0
+}
+
+/// Like [`cargo_layout_for_build`], also returning the parsed `<tree_top>/Cargo.toml`
+/// when resolved directly so callers can reuse it without re-reading the manifest.
+pub(crate) fn cargo_layout_for_build_with_manifest(
+    dir: &Path,
+    cwd: &Path,
+    words: &[OsString],
+    env: &ConductorEnv,
+    toolchain: Option<&str>,
+    timeout: Duration,
+) -> (Option<CargoLayout>, Option<DocumentMut>) {
+    let (fast, manifest) = fast_cargo_layout_with_manifest(dir, cwd, words, env);
+    match fast {
+        FastLayout::Resolved(layout) => (Some(layout), manifest),
+        FastLayout::NotAProject => (None, None),
         FastLayout::Ambiguous => {
             let home = env
                 .present_value(names::HOME)
                 .map(PathBuf::from)
                 .unwrap_or_else(whizzler_depot::home_base);
-            cargo_layout_ambiguous_with_probe(&home, dir, cwd, words, env, toolchain, || {
+            let layout = cargo_layout_ambiguous_with_probe(&home, dir, cwd, words, env, toolchain, || {
                 let meta = cargo_metadata(dir, toolchain, timeout)?;
                 layout_from_metadata(&meta)
-            })
+            });
+            (layout, None)
         }
     }
 }
@@ -389,37 +404,42 @@ pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
     path.starts_with(base) || canonical_clean(path).starts_with(canonical_clean(base))
 }
 
+#[cfg(test)]
 fn fast_cargo_layout(dir: &Path, cwd: &Path, words: &[OsString], env: &ConductorEnv) -> FastLayout {
+    fast_cargo_layout_with_manifest(dir, cwd, words, env).0
+}
+
+fn fast_cargo_layout_with_manifest(dir: &Path, cwd: &Path, words: &[OsString], env: &ConductorEnv) -> (FastLayout, Option<DocumentMut>) {
     // Custom manifest filenames (anything other than Cargo.toml) defer to `cargo metadata`.
     if let Some(mp) = option_values(words, "--manifest-path", None).pop()
         && Path::new(&mp).file_name().and_then(|n| n.to_str()) != Some("Cargo.toml")
     {
-        return FastLayout::Ambiguous;
+        return (FastLayout::Ambiguous, None);
     }
 
     let Ok(start_dir) = std::fs::canonicalize(dir).map(strip_verbatim_prefix) else {
-        return FastLayout::NotAProject;
+        return (FastLayout::NotAProject, None);
     };
     if !start_dir.is_dir() {
-        return FastLayout::NotAProject;
+        return (FastLayout::NotAProject, None);
     }
 
     let Some(manifest_dir) = start_dir.ancestors().find(|a| a.join("Cargo.toml").is_file()).map(Path::to_path_buf) else {
-        return FastLayout::NotAProject;
+        return (FastLayout::NotAProject, None);
     };
 
-    let tree_top = match locate_tree_top(&manifest_dir) {
-        Some(root) => strip_verbatim_prefix(root),
-        None => return FastLayout::Ambiguous,
+    let (tree_top, root_doc) = match locate_tree_top(&manifest_dir) {
+        Some((root, doc)) => (strip_verbatim_prefix(root), doc),
+        None => return (FastLayout::Ambiguous, None),
     };
 
     let canon_cwd = std::fs::canonicalize(cwd).map(strip_verbatim_prefix).unwrap_or_else(|_| strip_verbatim_prefix(cwd.to_path_buf()));
     let yard = match resolve_target_dir(&tree_top, &canon_cwd, words, env) {
         Some(yard) => strip_verbatim_prefix(yard),
-        None => return FastLayout::Ambiguous,
+        None => return (FastLayout::Ambiguous, None),
     };
 
-    FastLayout::Resolved(CargoLayout { yard, tree_top })
+    (FastLayout::Resolved(CargoLayout { yard, tree_top }), Some(root_doc))
 }
 
 fn load_toml_doc(file: &Path) -> Option<DocumentMut> {
@@ -427,18 +447,19 @@ fn load_toml_doc(file: &Path) -> Option<DocumentMut> {
     raw.parse::<DocumentMut>().ok()
 }
 
-/// Resolves the workspace root for `leaf_dir`, returning `None` when ambiguous.
-fn locate_tree_top(leaf_dir: &Path) -> Option<PathBuf> {
+/// Resolves the workspace root for `leaf_dir` along with its parsed `Cargo.toml`,
+/// returning `None` when ambiguous.
+fn locate_tree_top(leaf_dir: &Path) -> Option<(PathBuf, DocumentMut)> {
     let leaf_doc = load_toml_doc(&leaf_dir.join("Cargo.toml"))?;
     if leaf_doc.contains_key("workspace") {
-        return Some(leaf_dir.to_path_buf());
+        return Some((leaf_dir.to_path_buf(), leaf_doc));
     }
     let pkg_table = leaf_doc.get("package")?.as_table_like()?;
     if let Some(ws_item) = pkg_table.get("workspace") {
         let explicit_ws = ws_item.as_str()?;
         let resolved = strip_verbatim_prefix(std::fs::canonicalize(leaf_dir.join(explicit_ws)).ok()?);
         let parent_doc = load_toml_doc(&resolved.join("Cargo.toml"))?;
-        return parent_doc.contains_key("workspace").then_some(resolved);
+        return parent_doc.contains_key("workspace").then_some((resolved, parent_doc));
     }
 
     // Search parent directories for an enclosing `[workspace]` manifest.
@@ -453,13 +474,13 @@ fn locate_tree_top(leaf_dir: &Path) -> Option<PathBuf> {
         };
         let rel_path = leaf_dir.strip_prefix(ancestor).ok()?;
         return match check_workspace_membership(ws_item, rel_path) {
-            Membership::Excluded => Some(leaf_dir.to_path_buf()),
-            Membership::Member => Some(ancestor.to_path_buf()),
+            Membership::Excluded => Some((leaf_dir.to_path_buf(), leaf_doc)),
+            Membership::Member => Some((ancestor.to_path_buf(), anc_doc)),
             Membership::Ambiguous => None,
         };
     }
 
-    Some(leaf_dir.to_path_buf())
+    Some((leaf_dir.to_path_buf(), leaf_doc))
 }
 
 enum Membership {

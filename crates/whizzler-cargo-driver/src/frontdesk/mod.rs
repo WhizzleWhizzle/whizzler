@@ -27,9 +27,9 @@ use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremen
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    default_dev_lazy, has_flag, hand_depot, host_macros_by_default, is_no_run_test_build, jobs_given, lto_mapping, option_values, path_with_first,
-    profile_folder, profile_lto, profile_of, manifest_home, hands_out_rlib, quiet_of, release_like, silence_cargo_lto, targets_of, wholelib_note_text,
-    with_jobs,
+    has_flag, hand_depot, host_macros_by_default, is_no_run_test_build, jobs_given, load_root_manifest, lto_mapping, option_values,
+    path_with_first, profile_env_prefix, profile_folder, profile_lto_in, profile_of, manifest_home, hands_out_rlib, quiet_of,
+    release_like_in, silence_cargo_lto, targets_of, wholelib_note_text, with_jobs,
 };
 use crate::frontdesk::retry::{failed_crates, next_retry, note_retry, RetryCause, RetryLedger, RETRY_LIMIT_COUNT};
 use crate::keys::{setup_print, wholelib_name, SetupFacts, LLVM_ENGINE};
@@ -299,7 +299,7 @@ impl BuildErrand<'_> {
             None => ctx.cwd.clone(),
         };
         let project = manifest_home(&words, &ctx.cwd);
-        let layout = crate::toolfacts::cargo_layout::cargo_layout_for_build(
+        let (layout, mut root_manifest) = crate::toolfacts::cargo_layout::cargo_layout_for_build_with_manifest(
             &project,
             &effective_cwd,
             &words,
@@ -394,7 +394,18 @@ impl BuildErrand<'_> {
         put_switch(&mut env, names::GEN_EH, policy.eh);
         put_switch(&mut env, names::GEN_EH_MSVC, policy.eh_msvc);
         put_switch(&mut env, names::GEN_FOREIGN, policy.foreign);
-        let release = release_like(tree_top.as_deref(), &profile);
+        let mut manifest_loaded = root_manifest.is_some();
+        let release = if matches!(profile.as_str(), "release" | "bench") {
+            true
+        } else if matches!(profile.as_str(), "dev" | "test") {
+            false
+        } else {
+            if !manifest_loaded {
+                root_manifest = load_root_manifest(tree_top.as_deref());
+                manifest_loaded = true;
+            }
+            release_like_in(root_manifest.as_ref(), &profile)
+        };
         if macros_on {
             env.set(names::GEN_MACRO_EPOCH, MACRO_EPOCH);
         }
@@ -406,7 +417,12 @@ impl BuildErrand<'_> {
         }
         env.set(names::TREE_YARD, &yard);
         let layers = ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words);
-        let config_chooses = layers.chooses_incremental() || profile_chooses_incremental(&env, tree_top.as_deref(), &layers, &profile);
+        let need_incremental_check = cold
+            && !knobs.cold_incremental
+            && env.get(names::CARGO_INCREMENTAL).is_none()
+            && env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
+        let config_chooses = need_incremental_check
+            && (layers.chooses_incremental() || profile_chooses_incremental(&env, tree_top.as_deref(), &layers, &profile));
         let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &env, config_chooses);
         if incremental_hinted {
             // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
@@ -419,7 +435,15 @@ impl BuildErrand<'_> {
 
         if plugin.is_some() {
             let user_lto = env.present_value(names::LTO).is_some();
-            let mapped = lto_mapping(profile_lto(&env, tree_top.as_deref(), &profile), release, self.flags.on_demand);
+            let lto_setting = if env.text(&format!("{}LTO", profile_env_prefix(&profile))).is_some() {
+                profile_lto_in(&env, None, &profile)
+            } else {
+                if !manifest_loaded {
+                    root_manifest = load_root_manifest(tree_top.as_deref());
+                }
+                profile_lto_in(&env, root_manifest.as_ref(), &profile)
+            };
+            let mapped = lto_mapping(lto_setting, release, self.flags.on_demand);
             if !user_lto && let Some(value) = mapped {
                 env.set(names::LTO, value);
             }
@@ -427,7 +451,6 @@ impl BuildErrand<'_> {
                 silence_cargo_lto(&mut env, &profile);
             }
         }
-        let user_dev_lazy = env.get(names::DEV_LAZY).is_some();
         let user_lazy = env.get(names::LAZY_LIBS).is_some();
         if self.flags.on_demand {
             env.set(names::DEV_LAZY, "1");
@@ -436,7 +459,7 @@ impl BuildErrand<'_> {
             (Some(d), Some(top)) => Some(d.wholelib_dir().join(wholelib_name(&engine_id, top).as_str())),
             _ => None,
         };
-        let mut auto_dev_lazy = false;
+        let auto_dev_lazy = false;
         if !user_lazy {
             let wasm_target = targets.iter().any(|t| t.starts_with("wasm32-"));
             let unwinding_target = wasm_target || targets.iter().any(|t| t.ends_with("-windows-msvc") && !is_v2_engine && !policy.eh);
@@ -447,29 +470,13 @@ impl BuildErrand<'_> {
                 }
                 exists
             });
-            let publishes_rlib = hands_out_rlib(&sub, &words, &project);
-            auto_dev_lazy = !self.flags.on_demand
-                && default_dev_lazy(
-                    is_v2_engine,
-                    plugin.is_some(),
-                    codegen_class,
-                    release,
-                    user_dev_lazy,
-                    user_lazy,
-                    publishes_rlib,
-                    wasm_target,
-                    noted,
-                );
-            if auto_dev_lazy {
-                env.set(names::DEV_LAZY, "1");
-            }
             // §4.2: an rlib published by a build in lazy/LTO mode must carry its native code.
             let lazy_mode = plugin.is_some()
                 && (env
                     .text(names::LTO)
                     .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
                     || env.text(names::DEV_LAZY) == Some("1"));
-            let published = lazy_mode && publishes_rlib;
+            let published = lazy_mode && !unwinding_target && !noted && hands_out_rlib(&sub, &words, &project);
             if unwinding_target || noted || published {
                 env.set(names::LAZY_LIBS, "0");
             }
@@ -630,15 +637,19 @@ impl BuildErrand<'_> {
             && !plan.yard_is_scratch
             && !matches!(plan.env.text(names::DELTA), Some("0" | "refresh"));
         let mut early_hot: Option<(HotOutcome, crate::hotedit::HotCue, Option<crate::hotedit::state::HotState>)> = None;
+        let mut deferred_hot_state: Option<crate::hotedit::state::HotState> = None;
         if early_hot_ready {
             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
             crate::hotedit::wait_for_pending_hot_state(&delta_dir);
-            let watches_ccache = crate::hotedit::state::HotState::read(&delta_dir).is_some_and(|st| {
+            let preloaded = crate::hotedit::state::HotState::read(&delta_dir);
+            let watches_ccache = preloaded.as_ref().is_some_and(|st| {
                 st.env_seen
                     .iter()
                     .any(|(k, _)| k.starts_with("CCACHE_") || k == names::CC_CCACHE)
             });
-            if !watches_ccache {
+            if watches_ccache {
+                deferred_hot_state = preloaded;
+            } else {
                 let saved_path = plan.env.get(names::PATH).map(OsString::from);
                 if let Some(ref path) = replay_env_path {
                     match path {
@@ -649,8 +660,7 @@ impl BuildErrand<'_> {
                     apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref());
                 }
                 let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
-                let candidate = crate::hotedit::capture_refresh_candidate(ctx, &plan, &early_cue);
-                let outcome = crate::hotedit::attempt(ctx, &plan, &early_cue);
+                let (outcome, kept_candidate) = crate::hotedit::attempt_and_capture(ctx, &plan, &early_cue, preloaded);
                 if outcome == HotOutcome::Patched {
                     clock_build(build_started_us, 0);
                     return RunCode::OK;
@@ -660,7 +670,6 @@ impl BuildErrand<'_> {
                     Some(p) => plan.env.set(names::PATH, p),
                     None => plan.env.remove(names::PATH),
                 }
-                let kept_candidate = if outcome == HotOutcome::NeedsRefresh { None } else { candidate };
                 early_hot = Some((outcome, early_cue, kept_candidate));
             }
         }
@@ -742,14 +751,14 @@ impl BuildErrand<'_> {
             }
             None => {
                 let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
-                let mut candidate = if fast_edit_eligible {
-                    crate::hotedit::capture_refresh_candidate(ctx, &plan, &cue)
-                } else {
-                    None
-                };
+                let mut candidate = None;
                 let mut outcome = HotOutcome::Skipped;
                 if fast_edit_eligible {
-                    outcome = crate::hotedit::attempt(ctx, &plan, &cue);
+                    let (out, kept) = match deferred_hot_state.take() {
+                        Some(state) => crate::hotedit::attempt_and_capture(ctx, &plan, &cue, Some(state)),
+                        None => crate::hotedit::attempt_and_capture_loading(ctx, &plan, &cue),
+                    };
+                    outcome = out;
                     match outcome {
                         HotOutcome::Patched => {
                             clock_build(build_started_us, 0);
@@ -757,9 +766,10 @@ impl BuildErrand<'_> {
                         }
                         HotOutcome::NeedsRefresh => {
                             plan.env.set(names::DELTA, "refresh");
-                            candidate = None;
                         }
-                        HotOutcome::Unchanged | HotOutcome::Skipped => {}
+                        HotOutcome::Unchanged | HotOutcome::Skipped => {
+                            candidate = kept;
+                        }
                     }
                 }
                 (cue, candidate, outcome)

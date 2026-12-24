@@ -18,7 +18,7 @@ use crate::envplan::names;
 use crate::seams::{CargoRun, CompileAsk, Ctx, DiagSink, JournalEntry, PoolVerdict, RunJournal};
 use berth::{
     CrewIdentity, affinity_key, badge_fingerprint, badge_text, berth_count, berth_order, lane_for,
-    take_live_or_cold_berth_for_builds,
+    partition_berths, take_from_partition,
 };
 use wire::{CrewLine, CrewOrder, FrameVerdict};
 
@@ -205,18 +205,12 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
         .badge_mark()
     };
     let mut mark = mark_for(&daemon);
+    let order = berth_order(&key, count);
+    let (live, cold) = partition_berths(job.home, lane, &order, &mark);
     let active_builds = crate::budget::SeatBoard::active_build_count(job.home).max(1);
-    let live_wait = live_berth_wait_for(job, active_builds);
+    let live_wait = live_berth_wait_for(job, active_builds, live.len(), usize::from(count));
     let busy_wait = if job.order.prewarm { Duration::ZERO } else { Duration::from_millis(1000) };
-    let Some(hold) = take_live_or_cold_berth_for_builds(
-        job.home,
-        lane,
-        &berth_order(&key, count),
-        &mark,
-        live_wait,
-        busy_wait,
-        active_builds,
-    ) else {
+    let Some(hold) = take_from_partition(job.home, lane, &order, &live, &cold, live_wait, busy_wait, active_builds) else {
         return Err(None);
     };
     let files = &hold.files;
@@ -275,17 +269,22 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
 
 /// How long a request waits for a busy live worker before cold-spawning a new
 /// `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU per cold spawn). Only prewarm returns
-/// `Duration::ZERO`; delta edits wait 150 ms, and cold (`TREE_FRESH`) or concurrent
-/// (`active_builds >= 2`) waves wait 80 ms so crates reuse warm daemons while still
-/// scaling up when genuinely saturated.
-fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize) -> Duration {
+/// `Duration::ZERO`; delta edits wait 150 ms; concurrent waves (`active_builds >= 2`)
+/// wait 80 ms to avoid spawn storms. Single cold (`TREE_FRESH`) builds still reuse any
+/// immediately free live worker (via `take_from_partition`), but return `Duration::ZERO`
+/// while `live_count < cold_cap` so workers 2..N ramp up in parallel instead of
+/// serializing 80 ms per worker; once `live_count >= cold_cap`, they wait 80 ms.
+fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize, live_count: usize, cold_cap: usize) -> Duration {
     if job.order.prewarm {
         return Duration::ZERO;
     }
     if !job.order.changed_files.is_empty() {
         return Duration::from_millis(150);
     }
-    if active_builds >= 2 || job.env.get(names::TREE_FRESH).is_some() {
+    if active_builds >= 2 {
+        return Duration::from_millis(80);
+    }
+    if job.env.get(names::TREE_FRESH).is_some() && live_count >= cold_cap {
         return Duration::from_millis(80);
     }
     Duration::ZERO
@@ -296,7 +295,8 @@ fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize) -> Duration {
 fn muster_daemon(job: &CrewJob<'_>) -> Option<(PathBuf, PathBuf)> {
     let whizzlerd = launch::seek_whizzlerd(job.explicit_exe, job.self_exe, job.home)?;
     let loaded = launch::plugin_loaded_by(&whizzlerd)?;
-    let same_file = std::fs::canonicalize(&loaded).ok() == std::fs::canonicalize(job.plugin).ok();
+    let same_file = loaded.as_path() == job.plugin
+        || std::fs::canonicalize(&loaded).ok() == std::fs::canonicalize(job.plugin).ok();
     if !same_file && crate::toolchain::engine_id_of(&loaded, job.home).as_deref() != Some(job.engine_id) {
         return None;
     }
@@ -654,22 +654,32 @@ mod prewarm_tests {
         let plain = ConductorEnv::default();
         let fresh = ConductorEnv::from_text_pairs(&[(names::TREE_FRESH, "1")]);
 
-        assert_eq!(live_berth_wait_for(&make_job(&fresh, true, vec![]), 4), Duration::ZERO, "prewarm never waits");
+        assert_eq!(live_berth_wait_for(&make_job(&fresh, true, vec![]), 4, 2, 12), Duration::ZERO, "prewarm never waits");
         assert_eq!(
-            live_berth_wait_for(&make_job(&plain, false, vec![PathBuf::from("src/lib.rs")]), 1),
+            live_berth_wait_for(&make_job(&plain, false, vec![PathBuf::from("src/lib.rs")]), 1, 1, 12),
             Duration::from_millis(150),
             "delta edits wait for live worker"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1),
-            Duration::from_millis(80),
-            "cold TREE_FRESH builds reuse warm daemons instead of cold-spawn storming"
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 1, 12),
+            Duration::ZERO,
+            "cold TREE_FRESH builds ramp up workers in parallel below cold_cap"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&plain, false, vec![]), 2),
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 12, 12),
+            Duration::from_millis(80),
+            "cold TREE_FRESH builds reuse warm daemons once live workers reach cold_cap"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&plain, false, vec![]), 2, 2, 12),
             Duration::from_millis(80),
             "concurrent builds wait briefly for live workers"
         );
-        assert_eq!(live_berth_wait_for(&make_job(&plain, false, vec![]), 1), Duration::ZERO);
+        assert_eq!(
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 2, 1, 12),
+            Duration::from_millis(80),
+            "concurrent cold TREE_FRESH builds still wait to avoid spawn storms"
+        );
+        assert_eq!(live_berth_wait_for(&make_job(&plain, false, vec![]), 1, 1, 12), Duration::ZERO);
     }
 }

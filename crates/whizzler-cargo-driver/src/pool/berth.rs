@@ -20,12 +20,12 @@ pub fn lane_for(args: &[String]) -> Lane {
 }
 
 /// Workers per lane: the knob (1–32), else the CPU count (capped by active build
-/// seats when known) clamped to 2–7 so cold parallel-frontend daemons (`-Zthreads=2`)
-/// do not oversubscribe host cores or inflate RSS.
+/// seats when known) clamped to 2–12 so parallel-frontend daemons (`-Zthreads=2`)
+/// can saturate cold builds without oversubscribing host cores or seats.
 pub fn berth_count(knob: Option<u32>, cpus: Option<usize>, seats: Option<usize>) -> u8 {
     match knob {
         Some(n) => n.clamp(1, u32::from(BERTH_LIMIT_COUNT)) as u8,
-        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, 7) as u8,
+        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, 12) as u8,
     }
 }
 
@@ -98,12 +98,15 @@ pub fn take_berth(home: &Path, lane: Lane, order: &[u8]) -> Option<BerthHold> {
 
 /// Returns whether `files` appears to host a live worker whose badge matches `mark`.
 fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
-    if badge_fingerprint(&files.badge).as_deref() != Some(mark) || !files.rendezvous.exists() {
+    let Some((found_mark, pid)) = read_badge(&files.badge) else {
+        return false;
+    };
+    if found_mark != mark || !files.rendezvous.exists() {
         return false;
     }
     #[cfg(unix)]
     {
-        let Some(pid) = crate::poolmap::badge_pid(&files.badge).and_then(|p| libc::pid_t::try_from(p).ok()) else {
+        let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) else {
             return false;
         };
         if pid <= 1 {
@@ -114,7 +117,76 @@ fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
             return false;
         }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
     true
+}
+
+/// Splits `order` into `(live, cold)` berth indices according to whether each berth
+/// currently hosts a live worker whose badge matches `mark`.
+pub fn partition_berths(home: &Path, lane: Lane, order: &[u8], mark: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut live = Vec::with_capacity(order.len());
+    let mut cold = Vec::with_capacity(order.len());
+    for &berth in order {
+        let files = berth_files(home, lane, berth);
+        if berth_has_live_worker(&files, mark) {
+            live.push(berth);
+        } else {
+            cold.push(berth);
+        }
+    }
+    (live, cold)
+}
+
+/// Acquires a berth from a precomputed `(live, cold)` partition, preferring free live
+/// berths, optionally waiting up to `live_wait` when `live.len() >= active_builds.max(1)`,
+/// then falling back to `cold`, and finally polling `order` for up to `busy_wait`.
+#[allow(clippy::too_many_arguments)]
+pub fn take_from_partition(
+    home: &Path,
+    lane: Lane,
+    order: &[u8],
+    live: &[u8],
+    cold: &[u8],
+    live_wait: Duration,
+    busy_wait: Duration,
+    active_builds: usize,
+) -> Option<BerthHold> {
+    if let Some(hold) = take_berth(home, lane, live) {
+        return Some(hold);
+    }
+    if !live.is_empty() && !live_wait.is_zero() && live.len() >= active_builds.max(1) {
+        let deadline = Instant::now() + live_wait;
+        let poll = Duration::from_millis(2);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(poll.min(deadline - now));
+            if let Some(hold) = take_berth(home, lane, live) {
+                return Some(hold);
+            }
+        }
+    }
+    if let Some(hold) = take_berth(home, lane, cold) {
+        return Some(hold);
+    }
+    if !busy_wait.is_zero() {
+        let deadline = Instant::now() + busy_wait;
+        let poll = Duration::from_millis(4);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(poll.min(deadline - now));
+            if let Some(hold) = take_berth(home, lane, order) {
+                return Some(hold);
+            }
+        }
+    }
+    None
 }
 
 /// Takes the first free berth in `order` that already hosts a live worker matching
@@ -141,7 +213,7 @@ pub fn take_live_or_cold_berth_with_wait(
 
 /// Like [`take_live_or_cold_berth_with_wait`], and when every berth in `order` (both
 /// live and cold) is currently occupied, polls `order` for up to `busy_wait` before
-/// returning `None`. This lets excess Cargo jobs (e.g. jobs 8–14 on a 7-berth pool)
+/// returning `None`. This lets excess Cargo jobs (e.g. jobs 13–14 on a 12-berth pool)
 /// reuse the next resident worker that finishes instead of spawning standalone `rustc`.
 pub fn take_live_or_cold_berth_with_busy_wait(
     home: &Path,
@@ -167,51 +239,8 @@ pub fn take_live_or_cold_berth_for_builds(
     busy_wait: Duration,
     active_builds: usize,
 ) -> Option<BerthHold> {
-    let mut live = Vec::with_capacity(order.len());
-    let mut cold = Vec::with_capacity(order.len());
-    for &berth in order {
-        let files = berth_files(home, lane, berth);
-        if berth_has_live_worker(&files, mark) {
-            live.push(berth);
-        } else {
-            cold.push(berth);
-        }
-    }
-    if let Some(hold) = take_berth(home, lane, &live) {
-        return Some(hold);
-    }
-    if !live.is_empty() && !live_wait.is_zero() && live.len() >= active_builds.max(1) {
-        let deadline = Instant::now() + live_wait;
-        let poll = Duration::from_millis(2);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            std::thread::sleep(poll.min(deadline - now));
-            if let Some(hold) = take_berth(home, lane, &live) {
-                return Some(hold);
-            }
-        }
-    }
-    if let Some(hold) = take_berth(home, lane, &cold) {
-        return Some(hold);
-    }
-    if !busy_wait.is_zero() {
-        let deadline = Instant::now() + busy_wait;
-        let poll = Duration::from_millis(4);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            std::thread::sleep(poll.min(deadline - now));
-            if let Some(hold) = take_berth(home, lane, order) {
-                return Some(hold);
-            }
-        }
-    }
-    None
+    let (live, cold) = partition_berths(home, lane, order, mark);
+    take_from_partition(home, lane, order, &live, &cold, live_wait, busy_wait, active_builds)
 }
 
 /// A berth's hold file is opened exactly like the kit lock: owner-only, never through
@@ -279,13 +308,22 @@ pub fn badge_text(mark: &str, pid: u32) -> String {
     format!("{BADGE_HEADER}\n{mark}\npid {pid}\n")
 }
 
-/// The badge mark a badge records, if it is well formed.
-pub fn badge_fingerprint(badge: &Path) -> Option<String> {
+/// Reads the badge mark and optional `pid <n>` line in a single file read.
+fn read_badge(badge: &Path) -> Option<(String, Option<u32>)> {
     let text = std::fs::read_to_string(badge).ok()?;
     let mut lines = text.lines();
     (lines.next()? == BADGE_HEADER).then_some(())?;
     let print = lines.next()?.trim();
-    (print.len() == 64 && print.bytes().all(|b| b.is_ascii_hexdigit())).then(|| print.to_string())
+    if !(print.len() == 64 && print.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let pid = lines.find_map(|line| line.strip_prefix("pid ")).and_then(|p| p.trim().parse::<u32>().ok());
+    Some((print.to_string(), pid))
+}
+
+/// The badge mark a badge records, if it is well formed.
+pub fn badge_fingerprint(badge: &Path) -> Option<String> {
+    read_badge(badge).map(|(mark, _)| mark)
 }
 
 /// The rendezvous directory must be a real directory owned by us and private.
@@ -348,15 +386,16 @@ mod tests {
         assert_eq!(berth_count(None, Some(1), None), 2);
         assert_eq!(berth_count(None, Some(6), None), 6);
         assert_eq!(berth_count(None, Some(7), None), 7);
-        assert_eq!(berth_count(None, Some(8), None), 7);
-        assert_eq!(berth_count(None, Some(10), None), 7);
-        assert_eq!(berth_count(None, Some(14), None), 7);
-        assert_eq!(berth_count(None, Some(20), None), 7);
-        assert_eq!(berth_count(None, Some(64), None), 7);
+        assert_eq!(berth_count(None, Some(8), None), 8);
+        assert_eq!(berth_count(None, Some(10), None), 10);
+        assert_eq!(berth_count(None, Some(12), None), 12);
+        assert_eq!(berth_count(None, Some(14), None), 12);
+        assert_eq!(berth_count(None, Some(20), None), 12);
+        assert_eq!(berth_count(None, Some(64), None), 12);
         assert_eq!(berth_count(None, Some(16), Some(4)), 4);
         assert_eq!(berth_count(None, Some(16), Some(1)), 2);
-        assert_eq!(berth_count(None, Some(16), Some(12)), 7);
-        assert_eq!(berth_count(None, Some(16), Some(16)), 7);
+        assert_eq!(berth_count(None, Some(16), Some(12)), 12);
+        assert_eq!(berth_count(None, Some(16), Some(16)), 12);
         assert_eq!(berth_count(Some(99), Some(4), Some(2)), 32);
         assert_eq!(berth_count(Some(1), Some(4), Some(8)), 1);
     }

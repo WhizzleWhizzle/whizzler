@@ -1093,9 +1093,17 @@ pub fn adopt_restored_hot_shape(shelf: &Path, new_shape: &str) {
 /// fast edit falls back to Cargo after detecting a spoofed same-size, same-mtime edit
 /// (identical `(len, mod_ns)` with changed bytes / bumped `ctime`, or a same-size/mtime
 /// revert while a live delta is present). Never touches user source files.
-pub(crate) fn invalidate_spoofed_fingerprints(shelf: &Path, delta_dir: &Path) {
-    let Some(state) = HotState::read(delta_dir) else {
-        return;
+fn invalidate_spoofed_fingerprints_with(shelf: &Path, delta_dir: &Path, preloaded: Option<&HotState>) {
+    let owned;
+    let state = match preloaded {
+        Some(s) => s,
+        None => {
+            owned = HotState::read(delta_dir);
+            let Some(s) = owned.as_ref() else {
+                return;
+            };
+            s
+        }
     };
     let spoofed = state.spoofed_same_size_mtime_sources();
     let pinned_spoofed = state.has_spoofed_pinned();
@@ -1221,22 +1229,90 @@ pub(crate) fn invalidate_spoofed_fingerprints(shelf: &Path, delta_dir: &Path) {
 
 /// Tries to patch the last build in place before Cargo runs.
 pub fn attempt(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> HotOutcome {
+    attempt_and_capture_loading(ctx, plan, cue).0
+}
+
+/// Like [`attempt`], waiting for and loading `hot-state.json` once and also returning
+/// a refresh candidate when eligible (avoiding duplicate `HotState::read` and hashing).
+pub(crate) fn attempt_and_capture_loading(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> (HotOutcome, Option<HotState>) {
+    let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    if let Err(stop) = check_pre_state(ctx, plan) {
+        let outcome = match stop {
+            PreflightStop::Unchanged => HotOutcome::Unchanged,
+            PreflightStop::Holdback(holdback) => {
+                explain(ctx, &holdback);
+                HotOutcome::Skipped
+            }
+        };
+        if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
+            invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, None);
+            let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+        }
+        return (outcome, None);
+    }
+    wait_for_pending_hot_state(&delta_dir);
+    let preloaded = HotState::read(&delta_dir);
+    attempt_and_capture(ctx, plan, cue, preloaded)
+}
+
+/// Runs [`attempt`] against an already-loaded `HotState` (skipping redundant waits and
+/// parses) and returns the same `HotState` as a refresh candidate when eligible and
+/// `outcome == HotOutcome::Skipped`.
+pub(crate) fn attempt_and_capture(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    preloaded: Option<HotState>,
+) -> (HotOutcome, Option<HotState>) {
     let started = Instant::now();
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let outcome = match preflight_inner(ctx, plan, cue, &delta_dir) {
-        Ok(ready) => apply(ctx, plan, ready, started),
-        Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
+    let route = match check_pre_state(ctx, plan) {
+        Ok(route) => route,
+        Err(stop) => {
+            let outcome = match stop {
+                PreflightStop::Unchanged => HotOutcome::Unchanged,
+                PreflightStop::Holdback(holdback) => {
+                    explain(ctx, &holdback);
+                    HotOutcome::Skipped
+                }
+            };
+            if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
+                invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, preloaded.as_ref());
+                let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+            }
+            return (outcome, None);
+        }
+    };
+    let Some(state) = preloaded else {
+        explain(ctx, &Holdback::Miss("no previous build to patch".to_string()));
+        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+        return (HotOutcome::Skipped, None);
+    };
+    let (outcome, can_refresh) = match validate_hot_state(ctx, plan, cue, &state) {
+        Ok((changed, can_refresh)) => {
+            let outcome = match preflight_from_validated_state(ctx, plan, &delta_dir, route, &state, &changed) {
+                Ok(ready) => apply(ctx, plan, ready, started),
+                Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
+                Err(PreflightStop::Holdback(holdback)) => {
+                    explain(ctx, &holdback);
+                    HotOutcome::Skipped
+                }
+            };
+            (outcome, can_refresh)
+        }
+        Err(PreflightStop::Unchanged) => (HotOutcome::Unchanged, false),
         Err(PreflightStop::Holdback(holdback)) => {
             explain(ctx, &holdback);
-            HotOutcome::Skipped
+            (HotOutcome::Skipped, false)
         }
     };
     if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
-        invalidate_spoofed_fingerprints(&plan.shelf, &delta_dir);
+        invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, Some(&state));
         // Cargo runs now; the next fast edit needs a fresh record of a successful build.
         let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
     }
-    outcome
+    let kept = (can_refresh && outcome == HotOutcome::Skipped).then_some(state);
+    (outcome, kept)
 }
 
 /// Every check that needs no compile: the command, the knobs, the recorded build,
@@ -1248,9 +1324,8 @@ pub fn preflight(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) ->
     })
 }
 
-fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) -> Result<Preflight, PreflightStop> {
+fn check_pre_state(ctx: &Ctx, plan: &BuildPlan) -> Result<PatchRoute, PreflightStop> {
     let skip = |why: &str| Err(PreflightStop::Holdback(Holdback::Skip(why.to_string())));
-    let miss = |why: String| Err(PreflightStop::Holdback(Holdback::Miss(why)));
     if ctx.knobs.hotedit_off {
         return skip("turned off");
     }
@@ -1277,10 +1352,18 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     if route == PatchRoute::Leaf && ctx.knobs.splice_off {
         return skip("turned off");
     }
-    wait_for_pending_hot_state(delta_dir);
-    let Some(state) = HotState::read(delta_dir) else {
-        return miss("no previous build to patch".to_string());
-    };
+    Ok(route)
+}
+
+/// Validates `state` against `plan`/`cue`, hashes changed sources once, and returns
+/// `(changed_indices, can_refresh_stamps_only)`.
+fn validate_hot_state(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    state: &HotState,
+) -> Result<(Vec<usize>, bool), PreflightStop> {
+    let miss = |why: String| Err(PreflightStop::Holdback(Holdback::Miss(why)));
     if cue.shape.as_deref() != Some(state.shape.as_str()) {
         return miss("configuration changed".to_string());
     }
@@ -1300,6 +1383,8 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     if changed.is_empty() {
         return Err(PreflightStop::Unchanged);
     }
+    let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
+    let mut can_refresh = !(!is_test_build && selects_harnesses(&plan.cargo_words));
     for at in &changed {
         let path = &state.sources[*at].0;
         if state.sources[*at].1.is_none() || SourceStamp::of(path).is_none() {
@@ -1311,7 +1396,32 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
         if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p)) {
             return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
         }
+        if can_refresh && state.open_packages.iter().any(|pkg| path_starts_with(path, pkg)) {
+            can_refresh = false;
+        }
     }
+    Ok((changed, can_refresh))
+}
+
+fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) -> Result<Preflight, PreflightStop> {
+    let route = check_pre_state(ctx, plan)?;
+    wait_for_pending_hot_state(delta_dir);
+    let Some(state) = HotState::read(delta_dir) else {
+        return Err(PreflightStop::Holdback(Holdback::Miss("no previous build to patch".to_string())));
+    };
+    let (changed, _) = validate_hot_state(ctx, plan, cue, &state)?;
+    preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed)
+}
+
+fn preflight_from_validated_state(
+    ctx: &Ctx,
+    _plan: &BuildPlan,
+    delta_dir: &Path,
+    route: PatchRoute,
+    state: &HotState,
+    changed: &[usize],
+) -> Result<Preflight, PreflightStop> {
+    let miss = |why: String| Err(PreflightStop::Holdback(Holdback::Miss(why)));
 
     // The changed set must be exactly what the dirty crates recompile: every unit of the
     // build that reads a changed source is a recorded library (recompiled as a delta) or
@@ -1503,7 +1613,8 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
                     release_stale_rlibs(&bin);
                     return miss(format!("snapshot of {name} is stale or damaged"));
                 }
-                inode_stamp(&bin.output) == bin.stamp && ImageLinks::read(&dir).is_some()
+                // `bin_is_current` already verified `ImageLinks::read(&dir)` is `Some`.
+                inode_stamp(&bin.output) == bin.stamp
             }
             PatchRoute::Leaf => leaf::snapshot_is_intact(&bin),
         };
@@ -2089,7 +2200,8 @@ fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<In
         return None;
     }
     let dir = ImageDir::of(&bin.output);
-    if dir.has_strayed() || inode_stamp(&bin.output) != bin.stamp || ImageLinks::read(&dir).is_none() {
+    // `bin_is_current` already verified `ImageLinks::read(&dir)` is `Some`.
+    if dir.has_strayed() || inode_stamp(&bin.output) != bin.stamp {
         return None;
     }
     let uplift = uplift_path(&bin)?;

@@ -228,16 +228,28 @@ pub fn profile_env_prefix(profile: &str) -> String {
     format!("CARGO_PROFILE_{}_", profile.to_ascii_uppercase().replace('-', "_"))
 }
 
+/// Reads and parses `<tree_top>/Cargo.toml` once for reuse across profile queries.
+pub(crate) fn load_root_manifest(tree_top: Option<&Path>) -> Option<toml_edit::DocumentMut> {
+    load_cargo_toml(tree_top?)
+}
+
 /// The profile's `lto`: env first, then the workspace manifest (following `inherits`).
 pub fn profile_lto(env: &ConductorEnv, tree_top: Option<&Path>, profile: &str) -> LtoSetting {
-    let manifest = tree_top.and_then(|t| std::fs::read_to_string(t.join("Cargo.toml")).ok());
-    let doc = manifest.as_deref().and_then(|m| m.parse::<toml_edit::DocumentMut>().ok());
+    if let Some(value) = env.text(&format!("{}LTO", profile_env_prefix(profile))) {
+        return lto_from_text(value);
+    }
+    let doc = load_root_manifest(tree_top);
+    profile_lto_in(env, doc.as_ref(), profile)
+}
+
+/// Like [`profile_lto`], reusing an already-parsed root `Cargo.toml`.
+pub(crate) fn profile_lto_in(env: &ConductorEnv, doc: Option<&toml_edit::DocumentMut>, profile: &str) -> LtoSetting {
     let mut name = profile.to_string();
     for _ in 0..8 {
         if let Some(value) = env.text(&format!("{}LTO", profile_env_prefix(&name))) {
             return lto_from_text(value);
         }
-        let table = doc.as_ref().and_then(|d| d.get("profile")).and_then(|p| p.get(&name));
+        let table = doc.and_then(|d| d.get("profile")).and_then(|p| p.get(&name));
         if let Some(lto) = table.and_then(|t| t.get("lto")) {
             if let Some(b) = lto.as_bool() {
                 return if b { LtoSetting::Fat } else { LtoSetting::Off };
@@ -259,8 +271,18 @@ pub fn profile_lto(env: &ConductorEnv, tree_top: Option<&Path>, profile: &str) -
 
 /// True for `release` and profiles that inherit it.
 pub fn release_like(tree_top: Option<&Path>, profile: &str) -> bool {
-    let manifest = tree_top.and_then(|t| std::fs::read_to_string(t.join("Cargo.toml")).ok());
-    let doc = manifest.as_deref().and_then(|m| m.parse::<toml_edit::DocumentMut>().ok());
+    if matches!(profile, "release" | "bench") {
+        return true;
+    }
+    if matches!(profile, "dev" | "test") {
+        return false;
+    }
+    let doc = load_root_manifest(tree_top);
+    release_like_in(doc.as_ref(), profile)
+}
+
+/// Like [`release_like`], reusing an already-parsed root `Cargo.toml`.
+pub(crate) fn release_like_in(doc: Option<&toml_edit::DocumentMut>, profile: &str) -> bool {
     let mut name = profile.to_string();
     for _ in 0..8 {
         match name.as_str() {
@@ -269,7 +291,6 @@ pub fn release_like(tree_top: Option<&Path>, profile: &str) -> bool {
             _ => {}
         }
         let parent = doc
-            .as_ref()
             .and_then(|d| d.get("profile"))
             .and_then(|p| p.get(&name))
             .and_then(|t| t.get("inherits"))
