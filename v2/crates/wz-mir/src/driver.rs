@@ -7012,7 +7012,11 @@ pub fn emit_lazy_stub_object(
     let mut h = blake3::Hasher::new();
     hash_field(&mut h, b"wz-lazy-stub-v1");
     hash_field(&mut h, module_name.as_bytes());
-    hash_field(&mut h, wzlt_bytes);
+    if let Some(env_digest) = wz_runtime::lto_envelope::LtoEnvelopeRef::header_digest(wzlt_bytes) {
+        hash_field(&mut h, &env_digest);
+    } else {
+        hash_field(&mut h, wzlt_bytes);
+    }
     let digest = h.finalize();
     let hex = digest.to_hex();
     let sentinel = format!("{}{}", wz_runtime::DEFERRED_SYMBOL_PREFIX, &hex[..16]);
@@ -8603,7 +8607,7 @@ fn materialize_cross_crate_lto(
 
         demote_available_externally_in_place(&mut wz_mod.ir);
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
-        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, false)
+        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, true)
             .map_err(|e| format!("FatLTO emission failed: {e}"))?;
         vec![CompiledModule {
             name: saved_name,
@@ -9730,12 +9734,13 @@ fn emit_partitions_parallel(
             post_late.push(res?);
         }
 
-        // B2.5: refresh unnamed-addr + 1 round of cross-partition function dedup +
-        // GC/re-internalization so functions made identical by `late` opt merge too.
-        // When `merge_post_late` is true, global `BisimulationIcfPass` runs right after
-        // the merge, so cap inner fixpoint rounds to 2 to avoid redundant serial scans.
+        // B2.5: refresh unnamed-addr + cross-partition rodata dedup + GC/re-internalization.
+        // When `merge_post_late` is true, whole-program `BisimulationIcfPass` runs right
+        // after the merge, so skip the redundant serial cross-partition function dedup pass.
         mark_partition_non_addr_taken_unnamed_addr(&mut post_late, ext_roots_fx);
-        let _removed = dedup_identical_partition_functions_with_max_rounds(&mut post_late, 2);
+        if !merge_post_late {
+            let _removed = dedup_identical_partition_functions_with_max_rounds(&mut post_late, 2);
+        }
         let _post_late_rodata = dedup_cross_partition_rodata(&mut post_late);
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
@@ -9769,7 +9774,7 @@ fn emit_partitions_parallel(
             merged_meta.apply_to(&mut wz_mod);
             demote_available_externally_in_place(&mut wz_mod.ir);
             let out_path = outputs.temp_path_for_cgu(OutputType::Object, &merged_name);
-            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path, false)
+            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path, true)
                 .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
             drop(wz_mod);
             drop(lease);
@@ -13032,5 +13037,42 @@ mod tests {
         assert!(!res_bad.has_wzir);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_lazy_stub_object_uses_wzlt_header_digest_without_rehashing() {
+        use wz_runtime::lto_envelope::{LtoEnvelopeBuilder, RecordKind, WZLT_HEADER_SIZE, WZLT_RECORD_HEADER_SIZE};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").expect("parse target");
+        let mut builder = LtoEnvelopeBuilder::new();
+        builder.add_record(RecordKind::WzirBitcode, 0, vec![0x33; 64]);
+        let wzlt = builder.encode().expect("encode wzlt");
+        let digest = wz_runtime::lto_envelope::LtoEnvelopeRef::header_digest(&wzlt)
+            .expect("header digest");
+        let mut h = blake3::Hasher::new();
+        hash_field(&mut h, b"wz-lazy-stub-v1");
+        hash_field(&mut h, b"demo_mod");
+        hash_field(&mut h, &digest);
+        let hex = h.finalize().to_hex();
+        let expected_sentinel = format!("{}{}", wz_runtime::DEFERRED_SYMBOL_PREFIX, &hex[..16]);
+
+        let obj_a = emit_lazy_stub_object("demo_mod", &target, &wzlt).expect("emit stub");
+        assert!(
+            obj_a
+                .windows(expected_sentinel.len())
+                .any(|w| w == expected_sentinel.as_bytes()),
+            "stub object must contain sentinel derived from WZLT header digest"
+        );
+
+        // Mutating a payload byte without updating the header keeps the exact sentinel,
+        // proving `emit_lazy_stub_object` did not re-hash `wzlt`.
+        let mut mutated = wzlt;
+        mutated[WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE] ^= 0xFF;
+        let obj_b = emit_lazy_stub_object("demo_mod", &target, &mutated).expect("emit mutated");
+        assert!(
+            obj_b
+                .windows(expected_sentinel.len())
+                .any(|w| w == expected_sentinel.as_bytes())
+        );
     }
 }

@@ -2613,6 +2613,20 @@ pub fn encode_module(module: &Module) -> Vec<u8> {
 /// Decodes a `WZIR` v2 binary buffer with strict BLAKE3 verification, bounds checking,
 /// and anti-OOM protections. Guaranteed never to panic on arbitrary byte slices.
 pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
+    decode_module_inner(bytes, true)
+}
+
+/// Decodes a `WZIR` v2 binary buffer while skipping the inner BLAKE3 trailer check.
+///
+/// Header magic, version, trailer length, header flags, section directory bounds,
+/// varints, UTF-8, anti-OOM caps, and record invariants remain strictly validated.
+/// Call ONLY on slices whose outer container integrity digest has just been verified
+/// (for example, a `WzirBitcode` record extracted via `LtoEnvelopeRef::decode`).
+pub fn decode_module_unchecked(bytes: &[u8]) -> Result<Module, CodecError> {
+    decode_module_inner(bytes, false)
+}
+
+fn decode_module_inner(bytes: &[u8], verify_checksum: bool) -> Result<Module, CodecError> {
     if bytes.len() < FIXED_HEADER_LEN + BLAKE3_TRAILER_LEN {
         return Err(CodecError::UnexpectedEof);
     }
@@ -2627,12 +2641,14 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
 
     let payload_len = bytes.len() - BLAKE3_TRAILER_LEN;
     let payload = &bytes[..payload_len];
-    let trailer = &bytes[payload_len..];
-    let mut expected_bytes = [0u8; 32];
-    expected_bytes.copy_from_slice(trailer);
-    let computed = blake3::hash(payload);
-    if computed != blake3::Hash::from_bytes(expected_bytes) {
-        return Err(CodecError::ChecksumMismatch);
+    if verify_checksum {
+        let trailer = &bytes[payload_len..];
+        let mut expected_bytes = [0u8; 32];
+        expected_bytes.copy_from_slice(trailer);
+        let computed = blake3::hash(payload);
+        if computed != blake3::Hash::from_bytes(expected_bytes) {
+            return Err(CodecError::ChecksumMismatch);
+        }
     }
 
     let mut hdr = Reader::new(&payload[8..]);
@@ -3021,5 +3037,37 @@ mod tests {
         assert_eq!(&prefixed[..prefix.len()], prefix);
         assert_eq!(&prefixed[prefix.len()..], standalone.as_slice());
         assert_eq!(decode_module(&prefixed[prefix.len()..]).unwrap(), module);
+    }
+
+    #[test]
+    fn decode_module_unchecked_skips_trailer_hash_but_validates_structure() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").expect("parse target");
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("id", vec![TypeId::I32], vec![TypeId::I32], CallingConv::C);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.param(0);
+            fb.ret(&[p]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let mut bytes = encode_module(&module);
+        assert_eq!(decode_module_unchecked(&bytes).expect("unchecked valid"), module);
+
+        // Corrupt the trailing BLAKE3 digest: checked decode rejects, unchecked accepts.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        assert_eq!(decode_module(&bytes), Err(CodecError::ChecksumMismatch));
+        assert_eq!(
+            decode_module_unchecked(&bytes).expect("unchecked skips trailer"),
+            module
+        );
+
+        // Header magic and bounds remain strictly enforced.
+        bytes[0] ^= 0xFF;
+        assert_eq!(decode_module_unchecked(&bytes), Err(CodecError::InvalidMagic));
+        assert_eq!(decode_module_unchecked(&bytes[..4]), Err(CodecError::UnexpectedEof));
     }
 }

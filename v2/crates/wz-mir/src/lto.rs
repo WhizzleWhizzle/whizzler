@@ -2373,9 +2373,9 @@ impl DedupEncoder {
     }
 }
 
-struct DedupGlobalContext<'a> {
-    local_func_names: &'a FxHashSet<String>,
-    local_data_names: &'a FxHashSet<String>,
+struct DedupGlobalContext<'set, 's> {
+    local_func_names: &'set FxHashSet<&'s str>,
+    local_data_names: &'set FxHashSet<&'s str>,
 }
 
 const DEDUP_TAG_SELF_FUNC: u8 = 0xF0;
@@ -2439,7 +2439,7 @@ fn encode_dedup_func_ref(
     m: &LtoInputModule,
     self_fid: FuncId,
     fid: FuncId,
-    ctx: &DedupGlobalContext<'_>,
+    ctx: &DedupGlobalContext<'_, '_>,
     allow_self: bool,
     enc: &mut DedupEncoder,
 ) -> Option<()> {
@@ -2454,7 +2454,8 @@ fn encode_dedup_func_ref(
             // Refuse to deduplicate across non-self local helper references: each module
             // could bind that name to a different private definition (and `m_dup` cannot
             // link to `m_can`'s internal helper).
-            if is_local_linkage(callee.meta.linkage) || ctx.local_func_names.contains(&callee.name)
+            if is_local_linkage(callee.meta.linkage)
+                || ctx.local_func_names.contains(callee.name.as_str())
             {
                 return None;
             }
@@ -2464,7 +2465,7 @@ fn encode_dedup_func_ref(
         }
         FuncEntry::Extern(ei) => {
             let ext = m.ir.extern_funcs.get(ei as usize)?;
-            if ctx.local_func_names.contains(&ext.name) {
+            if ctx.local_func_names.contains(ext.name.as_str()) {
                 return None;
             }
             enc.u8(DEDUP_TAG_GLOBAL_FUNC);
@@ -2491,18 +2492,18 @@ fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
     is_safe_anon_rodata_name(name) || name.starts_with("anon.") || name.starts_with(".L")
 }
 
-struct DedupRefEnv<'a> {
-    m: &'a LtoInputModule,
+struct DedupRefEnv<'env, 's> {
+    m: &'env LtoInputModule,
     self_fid: FuncId,
-    alias_links: &'a FxHashMap<DataId, Linkage>,
-    used_set: &'a FxHashSet<&'a str>,
-    ctx: &'a DedupGlobalContext<'a>,
+    alias_links: &'env FxHashMap<DataId, Linkage>,
+    used_set: &'env FxHashSet<&'s str>,
+    ctx: &'env DedupGlobalContext<'env, 's>,
     post_opt_mode: bool,
 }
 
 fn encode_dedup_data_ref(
     did: DataId,
-    env: &DedupRefEnv<'_>,
+    env: &DedupRefEnv<'_, '_>,
     depth: usize,
     visiting: &mut Vec<DataId>,
     enc: &mut DedupEncoder,
@@ -2512,7 +2513,7 @@ fn encode_dedup_data_ref(
     let is_ext = (env.m.meta.extern_data.contains(&did) && !is_alias)
         || data.linkage == Linkage::AvailableExternally;
     if is_ext {
-        if env.ctx.local_data_names.contains(&data.name) {
+        if env.ctx.local_data_names.contains(data.name.as_str()) {
             return None;
         }
         enc.u8(DEDUP_TAG_GLOBAL_DATA);
@@ -2567,7 +2568,7 @@ fn encode_dedup_data_ref(
         enc.u32(0);
         Some(())
     } else {
-        if env.ctx.local_data_names.contains(&data.name) {
+        if env.ctx.local_data_names.contains(data.name.as_str()) {
             return None;
         }
         enc.u8(DEDUP_TAG_GLOBAL_DATA);
@@ -2578,7 +2579,7 @@ fn encode_dedup_data_ref(
 
 fn encode_dedup_global_ref_inner(
     gref: GlobalRef,
-    env: &DedupRefEnv<'_>,
+    env: &DedupRefEnv<'_, '_>,
     depth: usize,
     visiting: &mut Vec<DataId>,
     enc: &mut DedupEncoder,
@@ -2596,13 +2597,13 @@ fn encode_dedup_global_ref_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_dedup_global_ref(
-    m: &LtoInputModule,
+fn encode_dedup_global_ref<'env, 's>(
+    m: &'env LtoInputModule,
     self_fid: FuncId,
     gref: GlobalRef,
-    alias_links: &FxHashMap<DataId, Linkage>,
-    used_set: &FxHashSet<&str>,
-    ctx: &DedupGlobalContext<'_>,
+    alias_links: &'env FxHashMap<DataId, Linkage>,
+    used_set: &'env FxHashSet<&'s str>,
+    ctx: &'env DedupGlobalContext<'env, 's>,
     post_opt_mode: bool,
     enc: &mut DedupEncoder,
 ) -> Option<()> {
@@ -2618,12 +2619,12 @@ fn encode_dedup_global_ref(
     encode_dedup_global_ref_inner(gref, &env, 0, &mut visiting, enc)
 }
 
-fn canonicalize_func_for_dedup(
-    m: &LtoInputModule,
-    func: &Function,
-    alias_links: &FxHashMap<DataId, Linkage>,
-    used_set: &FxHashSet<&str>,
-    ctx: &DedupGlobalContext<'_>,
+fn canonicalize_func_for_dedup<'a, 's>(
+    m: &'a LtoInputModule,
+    func: &'a Function,
+    alias_links: &'a FxHashMap<DataId, Linkage>,
+    used_set: &'a FxHashSet<&'s str>,
+    ctx: &'a DedupGlobalContext<'a, 's>,
     post_opt_mode: bool,
 ) -> Option<Vec<u8>> {
     let mut enc = DedupEncoder::new();
@@ -3497,39 +3498,71 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
         Vec<(usize, usize, String, u32)>,
     ) = {
         let parts_ref: &[(Module, WzModuleMeta)] = &*partitions;
+        // Only `__wz_shrod_*` names are synthesized here, so unrelated symbols can never
+        // collide. Populate `local_sym_names` lazily only when a `DataRelRo` candidate exists.
         let mut reserved_names: FxHashSet<&str> = FxHashSet::default();
-        let mut local_sym_names: FxHashSet<&str> = FxHashSet::default();
+        let mut need_local_sym_names = false;
         for (ir, meta) in parts_ref.iter() {
-            let alias_links: FxHashMap<DataId, Linkage> = meta
-                .data_aliases
-                .iter()
-                .map(|&(aid, _, l, _)| (aid, l))
-                .collect();
             for f in &ir.functions {
-                reserved_names.insert(f.name.as_str());
-                if is_local_linkage(f.meta.linkage) {
-                    local_sym_names.insert(f.name.as_str());
+                if f.name.starts_with("__wz_shrod_") {
+                    reserved_names.insert(f.name.as_str());
                 }
             }
             for a in &ir.aliases {
-                reserved_names.insert(a.name.as_str());
-                if is_local_linkage(a.linkage) {
-                    local_sym_names.insert(a.name.as_str());
+                if a.name.starts_with("__wz_shrod_") {
+                    reserved_names.insert(a.name.as_str());
                 }
             }
             for e in &ir.extern_funcs {
-                reserved_names.insert(e.name.as_str());
+                if e.name.starts_with("__wz_shrod_") {
+                    reserved_names.insert(e.name.as_str());
+                }
             }
             for (di, d) in ir.data_objects.iter().enumerate() {
-                reserved_names.insert(d.name.as_str());
-                let did = DataId::from_usize(di);
-                let is_alias = alias_links.contains_key(&did);
-                if meta.extern_data.contains(&did) && !is_alias {
-                    continue;
+                if d.name.starts_with("__wz_shrod_") {
+                    reserved_names.insert(d.name.as_str());
                 }
-                let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
-                if is_local_linkage(eff_link) {
-                    local_sym_names.insert(d.name.as_str());
+                if !need_local_sym_names
+                    && !d.relocs.is_empty()
+                    && is_local_linkage(d.linkage)
+                    && !d.writable
+                    && d.section == DataSection::Rodata
+                    && d.bytes.len() >= 8
+                    && is_safe_anon_rodata_name(&d.name)
+                    && !meta.extern_data.contains(&DataId::from_usize(di))
+                {
+                    need_local_sym_names = true;
+                }
+            }
+        }
+        let mut local_sym_names: FxHashSet<&str> = FxHashSet::default();
+        if need_local_sym_names {
+            for (ir, meta) in parts_ref.iter() {
+                let alias_links: FxHashMap<DataId, Linkage> = meta
+                    .data_aliases
+                    .iter()
+                    .map(|&(aid, _, l, _)| (aid, l))
+                    .collect();
+                for f in &ir.functions {
+                    if is_local_linkage(f.meta.linkage) {
+                        local_sym_names.insert(f.name.as_str());
+                    }
+                }
+                for a in &ir.aliases {
+                    if is_local_linkage(a.linkage) {
+                        local_sym_names.insert(a.name.as_str());
+                    }
+                }
+                for (di, d) in ir.data_objects.iter().enumerate() {
+                    let did = DataId::from_usize(di);
+                    let is_alias = alias_links.contains_key(&did);
+                    if meta.extern_data.contains(&did) && !is_alias {
+                        continue;
+                    }
+                    let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+                    if is_local_linkage(eff_link) {
+                        local_sym_names.insert(d.name.as_str());
+                    }
                 }
             }
         }
@@ -3808,9 +3841,7 @@ fn dedup_rust_locals_inner(
 
     const PARALLEL_GROUP_THRESHOLD: usize = 16;
 
-    // Precompute per-module invariants (aliases, `used_symbols`, and local data names
-    // never change across dedup rounds because only functions are promoted/removed).
-    let mut mod_local_data_names: Vec<FxHashSet<String>> = Vec::with_capacity(inputs.len());
+    // Precompute per-module invariants that do not own symbol `String`s.
     let mut mod_alias_links: Vec<FxHashMap<DataId, Linkage>> = Vec::with_capacity(inputs.len());
     let mut mod_alias_fn_targets: Vec<FxHashSet<FuncId>> = Vec::with_capacity(inputs.len());
 
@@ -3822,43 +3853,8 @@ fn dedup_rust_locals_inner(
             .map(|&(aid, _, l, _)| (aid, l))
             .collect();
         let alias_fn_targets: FxHashSet<FuncId> = m.ir.aliases.iter().map(|a| a.target).collect();
-        let mut local_data_names: FxHashSet<String> = FxHashSet::default();
-        for (di, d) in m.ir.data_objects.iter().enumerate() {
-            let did = DataId::from_usize(di);
-            let is_alias = alias_links.contains_key(&did);
-            if (m.meta.extern_data.contains(&did) && !is_alias)
-                || d.linkage == Linkage::AvailableExternally
-            {
-                continue;
-            }
-            let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
-            if is_local_linkage(eff_link) {
-                local_data_names.insert(d.name.clone());
-            }
-        }
-        mod_local_data_names.push(local_data_names);
         mod_alias_links.push(alias_links);
         mod_alias_fn_targets.push(alias_fn_targets);
-    }
-
-    let mut mod_local_func_names: Vec<FxHashSet<String>> = Vec::with_capacity(inputs.len());
-    let mut mod_local_func_counts: Vec<FxHashMap<String, usize>> =
-        Vec::with_capacity(inputs.len());
-    let mut rust_local_counts: FxHashMap<String, usize> = FxHashMap::default();
-    for m in inputs.iter() {
-        let mut local_func_names: FxHashSet<String> = FxHashSet::default();
-        let mut local_func_counts: FxHashMap<String, usize> = FxHashMap::default();
-        for f in &m.ir.functions {
-            if is_local_linkage(f.meta.linkage) {
-                local_func_names.insert(f.name.clone());
-                *local_func_counts.entry(f.name.clone()).or_insert(0) += 1;
-                if !post_opt_mode && is_rust_or_promoted_mangled(&f.name) {
-                    *rust_local_counts.entry(f.name.clone()).or_insert(0) += 1;
-                }
-            }
-        }
-        mod_local_func_names.push(local_func_names);
-        mod_local_func_counts.push(local_func_counts);
     }
 
     let mut total_removed = 0usize;
@@ -3870,8 +3866,20 @@ fn dedup_rust_locals_inner(
         let mut warm_winners: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
         {
-            if !post_opt_mode && !rust_local_counts.values().any(|&c| c >= 2) {
-                break;
+            let mut rust_local_counts: FxHashMap<&str, usize> = FxHashMap::default();
+            if !post_opt_mode {
+                for m in inputs.iter() {
+                    for f in &m.ir.functions {
+                        if is_local_linkage(f.meta.linkage)
+                            && is_rust_or_promoted_mangled(&f.name)
+                        {
+                            *rust_local_counts.entry(f.name.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if !rust_local_counts.values().any(|&c| c >= 2) {
+                    break;
+                }
             }
 
             let mut groups: FxHashMap<DedupGroupKey<'_>, Vec<(usize, usize)>> = FxHashMap::default();
@@ -3954,7 +3962,50 @@ fn dedup_rust_locals_inner(
                 break;
             }
 
-            let mod_ctxs: Vec<DedupGlobalContext<'_>> = (0..inputs.len())
+            // Build `&str`-borrowed local name tables only for modules participating in a
+            // colliding group, avoiding every symbol `String` clone during discovery.
+            let mut active_mods = vec![false; inputs.len()];
+            for &members in &colliding_groups {
+                for &(m_idx, _) in members {
+                    active_mods[m_idx] = true;
+                }
+            }
+            let mut mod_local_data_names: Vec<FxHashSet<&str>> = Vec::with_capacity(inputs.len());
+            let mut mod_local_func_names: Vec<FxHashSet<&str>> = Vec::with_capacity(inputs.len());
+            for (m_idx, m) in inputs.iter().enumerate() {
+                if !active_mods[m_idx] {
+                    mod_local_data_names.push(FxHashSet::default());
+                    mod_local_func_names.push(FxHashSet::default());
+                    continue;
+                }
+                let mut local_data_names: FxHashSet<&str> = FxHashSet::default();
+                for (di, d) in m.ir.data_objects.iter().enumerate() {
+                    let did = DataId::from_usize(di);
+                    let is_alias = mod_alias_links[m_idx].contains_key(&did);
+                    if (m.meta.extern_data.contains(&did) && !is_alias)
+                        || d.linkage == Linkage::AvailableExternally
+                    {
+                        continue;
+                    }
+                    let eff_link = mod_alias_links[m_idx]
+                        .get(&did)
+                        .copied()
+                        .unwrap_or(d.linkage);
+                    if is_local_linkage(eff_link) {
+                        local_data_names.insert(d.name.as_str());
+                    }
+                }
+                let mut local_func_names: FxHashSet<&str> = FxHashSet::default();
+                for f in &m.ir.functions {
+                    if is_local_linkage(f.meta.linkage) {
+                        local_func_names.insert(f.name.as_str());
+                    }
+                }
+                mod_local_data_names.push(local_data_names);
+                mod_local_func_names.push(local_func_names);
+            }
+
+            let mod_ctxs: Vec<DedupGlobalContext<'_, '_>> = (0..inputs.len())
                 .map(|m_idx| DedupGlobalContext {
                     local_func_names: &mod_local_func_names[m_idx],
                     local_data_names: &mod_local_data_names[m_idx],
@@ -4093,30 +4144,8 @@ fn dedup_rust_locals_inner(
             break;
         }
 
-        let mut dec_local = |m_idx: usize, name: &str| {
-            if let Some(c) = mod_local_func_counts[m_idx].get_mut(name) {
-                if *c <= 1 {
-                    mod_local_func_counts[m_idx].remove(name);
-                    mod_local_func_names[m_idx].remove(name);
-                } else {
-                    *c -= 1;
-                }
-            }
-            if !post_opt_mode
-                && is_rust_or_promoted_mangled(name)
-                && let Some(c) = rust_local_counts.get_mut(name)
-            {
-                if *c <= 1 {
-                    rust_local_counts.remove(name);
-                } else {
-                    *c -= 1;
-                }
-            }
-        };
-
         for ((m_can, fi_can), canon_name) in promoted {
             let f = &mut inputs[m_can].ir.functions[fi_can];
-            dec_local(m_can, &f.name);
             f.name = canon_name;
             f.meta.linkage = Linkage::External;
             f.meta.visibility = wz_ir::Visibility::Hidden;
@@ -4136,7 +4165,6 @@ fn dedup_rust_locals_inner(
             let mut fi_remap: Vec<Option<u32>> = vec![None; old_functions.len()];
             for (fi, func) in old_functions.into_iter().enumerate() {
                 if let Some(canon_name) = removed_map.remove(&fi) {
-                    dec_local(m_idx, &func.name);
                     let old_fid = func.id;
                     let ei = m.ir.extern_funcs.len() as u32;
                     m.ir.extern_funcs.push(ExternFunc {

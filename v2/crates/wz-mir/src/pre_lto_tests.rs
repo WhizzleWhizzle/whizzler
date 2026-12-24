@@ -576,3 +576,30 @@ fn wztm_and_wzms_reject_truncated_bad_magic_trailing_and_overflow_counts() {
         .unwrap();
     assert!(decode_wzlt_summary(&bad_wzms_env).is_err());
 }
+
+#[test]
+fn decode_wzlt_verifies_outer_digest_and_skips_redundant_inner_hash() {
+    let ir = Module::new(sample_target());
+    let wzir = encode_module(&ir);
+    let mut bad_inner = wzir.clone();
+    let last = bad_inner.len() - 1;
+    bad_inner[last] ^= 0xFF;
+
+    // Re-wrap with a valid outer WZLT digest: outer verification passes, so
+    // `decode_wzlt_bundle_full` uses `decode_module_unchecked` and succeeds.
+    let mut builder = LtoEnvelopeBuilder::new();
+    builder.add_record(RecordKind::WzirBitcode, 0, bad_inner);
+    let mut wrapped = builder.encode().expect("encode wrapped");
+    assert!(decode_wzlt_bundle_full(&wrapped).is_ok());
+
+    // Flipping a byte in the outer WZLT payload still fails outer BLAKE3 verification.
+    let tail = wrapped.len() - 1;
+    wrapped[tail] ^= 0xFF;
+    assert!(decode_wzlt_bundle_full(&wrapped).is_err());
+
+    // Standalone raw `WZIR` input still runs the full checked trailer verification.
+    let mut bad_raw = wzir;
+    let raw_last = bad_raw.len() - 1;
+    bad_raw[raw_last] ^= 0xFF;
+    assert!(decode_wzlt_bundle_full(&bad_raw).is_err());
+}

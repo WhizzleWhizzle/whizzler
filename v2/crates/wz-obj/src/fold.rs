@@ -92,14 +92,23 @@ pub(crate) fn prepare_module<'a>(
         };
     }
 
-    let mut functions: Cow<'a, [DefinedFunction]> =
-        if is_functions_canonically_sorted(&module.functions, options, format) {
+    let mut functions: Cow<'a, [DefinedFunction]> = if !options.fold_identical {
+        // Avoid cloning and re-sorting `module.functions` at `-O0` when ICF is off
+        // as long as per-function relocs, line tables, and local vars are already sorted.
+        if is_function_internals_sorted(&module.functions) {
             Cow::Borrowed(module.functions.as_slice())
         } else {
             let mut fns = module.functions.clone();
             canonicalize_functions(&mut fns, options, format);
             Cow::Owned(fns)
-        };
+        }
+    } else if is_functions_canonically_sorted(&module.functions, options, format) {
+        Cow::Borrowed(module.functions.as_slice())
+    } else {
+        let mut fns = module.functions.clone();
+        canonicalize_functions(&mut fns, options, format);
+        Cow::Owned(fns)
+    };
     let mut data: Cow<'a, [DataObject]> = if is_data_canonically_sorted(&module.data, format) {
         Cow::Borrowed(module.data.as_slice())
     } else {
@@ -422,23 +431,27 @@ fn is_relocs_sorted(relocs: &[crate::model::Relocation]) -> bool {
     })
 }
 
+fn is_function_internals_sorted(functions: &[DefinedFunction]) -> bool {
+    functions.iter().all(|func| {
+        is_relocs_sorted(&func.relocs)
+            && func.line_entries.windows(2).all(|w| {
+                (w[0].code_offset, w[0].file_id, w[0].line, w[0].column, w[0].is_stmt)
+                    <= (w[1].code_offset, w[1].file_id, w[1].line, w[1].column, w[1].is_stmt)
+            })
+            && func.local_vars.windows(2).all(|w| {
+                (w[0].scope_start, w[0].scope_end, w[0].is_param, w[0].name.as_str())
+                    <= (w[1].scope_start, w[1].scope_end, w[1].is_param, w[1].name.as_str())
+            })
+    })
+}
+
 fn is_functions_canonically_sorted(
     functions: &[DefinedFunction],
     options: &ObjectOptions,
     format: ObjectFormat,
 ) -> bool {
     functions.windows(2).all(|w| cmp_function(&w[0], &w[1], options, format) != Ordering::Greater)
-        && functions.iter().all(|func| {
-            is_relocs_sorted(&func.relocs)
-                && func.line_entries.windows(2).all(|w| {
-                    (w[0].code_offset, w[0].file_id, w[0].line, w[0].column, w[0].is_stmt)
-                        <= (w[1].code_offset, w[1].file_id, w[1].line, w[1].column, w[1].is_stmt)
-                })
-                && func.local_vars.windows(2).all(|w| {
-                    (w[0].scope_start, w[0].scope_end, w[0].is_param, w[0].name.as_str())
-                        <= (w[1].scope_start, w[1].scope_end, w[1].is_param, w[1].name.as_str())
-                })
-        })
+        && is_function_internals_sorted(functions)
 }
 
 fn is_data_canonically_sorted(data: &[DataObject], format: ObjectFormat) -> bool {
@@ -2241,5 +2254,62 @@ mod tests {
         assert_eq!(icf.functions.len(), 2);
         assert!(matches!(icf.data, Cow::Borrowed(_)));
         assert_eq!(icf.data.as_ptr(), module.data.as_ptr());
+    }
+
+    #[test]
+    fn prepare_module_borrows_unsorted_functions_when_only_fold_rodata_is_enabled() {
+        use crate::model::{LineEntry, SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mk_fn = |id: u32, name: &str, line_entries: Vec<LineEntry>| DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Global,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: Vec::new(),
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries,
+            local_vars: Vec::new(),
+        };
+        let mut module = ObjectModule::new(target);
+        module.functions.push(mk_fn(1, "zeta_fn", Vec::new()));
+        module.functions.push(mk_fn(2, "alpha_fn", Vec::new()));
+
+        let opts = ObjectOptions {
+            fold_rodata: true,
+            fold_relro: false,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let prepared = prepare_module(&target, &module, &opts);
+        assert!(matches!(prepared.functions, Cow::Borrowed(_)));
+        assert_eq!(prepared.functions.as_ptr(), module.functions.as_ptr());
+
+        // Unsorted per-function line entries still trigger canonicalization.
+        let mut unsorted_lines = ObjectModule::new(target);
+        unsorted_lines.functions.push(mk_fn(
+            1,
+            "zeta_fn",
+            vec![
+                LineEntry { code_offset: 4, file_id: 0, line: 2, column: 1, is_stmt: true },
+                LineEntry { code_offset: 0, file_id: 0, line: 1, column: 1, is_stmt: true },
+            ],
+        ));
+        unsorted_lines.functions.push(mk_fn(2, "alpha_fn", Vec::new()));
+        let prepared_lines = prepare_module(&target, &unsorted_lines, &opts);
+        assert!(matches!(prepared_lines.functions, Cow::Owned(_)));
+        assert_eq!(prepared_lines.functions[0].symbol.name, "alpha_fn");
+        assert_eq!(prepared_lines.functions[1].line_entries[0].code_offset, 0);
     }
 }
