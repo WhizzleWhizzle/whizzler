@@ -53,6 +53,7 @@ impl FunctionPass for SroaMem2RegPass {
             return Ok(PreservedAnalyses::ALL);
         }
         let mut has_noescape = escapes.contains(&EscapeKind::NoEscape);
+        let mut all_noescape = !escapes.iter().any(|&e| e != EscapeKind::NoEscape);
         let mut has_memcpy = live_insts
             .iter()
             .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
@@ -101,15 +102,30 @@ impl FunctionPass for SroaMem2RegPass {
                 break;
             }
             changed = true;
-            let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-            if !sa2 {
-                return Ok(PreservedAnalyses::CFG_ONLY
-                    .union(PreservedAnalyses::CALL_GRAPH)
-                    .union(PreservedAnalyses::EFFECTS));
+            if all_noescape {
+                // Every slot is already `NoEscape`, and forwarding only removes/redirects
+                // memcpy traffic without creating slots or worsening escapes.
+                live_insts = collect_live_insts(func);
+                let sa2 = live_insts
+                    .iter()
+                    .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot);
+                if !sa2 {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+            } else {
+                let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
+                if !sa2 {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+                escapes = e2;
+                live_insts = l2;
+                has_noescape = escapes.contains(&EscapeKind::NoEscape);
+                all_noescape = !escapes.iter().any(|&e| e != EscapeKind::NoEscape);
             }
-            escapes = e2;
-            live_insts = l2;
-            has_noescape = escapes.contains(&EscapeKind::NoEscape);
             has_memcpy = live_insts
                 .iter()
                 .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
@@ -149,14 +165,27 @@ impl FunctionPass for SroaMem2RegPass {
             )
         {
             changed = true;
-            let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
-                return Ok(PreservedAnalyses::CFG_ONLY
-                    .union(PreservedAnalyses::CALL_GRAPH)
-                    .union(PreservedAnalyses::EFFECTS));
+            if all_noescape {
+                live_insts = collect_live_insts(func);
+                if !live_insts
+                    .iter()
+                    .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
+                {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+            } else {
+                let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
+                if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+                escapes = e2;
+                live_insts = l2;
+                all_noescape = !escapes.iter().any(|&e| e != EscapeKind::NoEscape);
             }
-            escapes = e2;
-            live_insts = l2;
             traced = trace_slot_pointers(func, &live_insts, &escapes);
             if traced.0.is_empty() {
                 return Ok(PreservedAnalyses::CFG_ONLY
@@ -174,14 +203,26 @@ impl FunctionPass for SroaMem2RegPass {
             && fold_const_init_slot_loads(func, ptr_bytes, &live_insts, &traced.0, &traced.1)
         {
             changed = true;
-            let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
-                return Ok(PreservedAnalyses::CFG_ONLY
-                    .union(PreservedAnalyses::CALL_GRAPH)
-                    .union(PreservedAnalyses::EFFECTS));
+            if all_noescape {
+                live_insts = collect_live_insts(func);
+                if !live_insts
+                    .iter()
+                    .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
+                {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+            } else {
+                let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
+                if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
+                    return Ok(PreservedAnalyses::CFG_ONLY
+                        .union(PreservedAnalyses::CALL_GRAPH)
+                        .union(PreservedAnalyses::EFFECTS));
+                }
+                escapes = e2;
+                live_insts = l2;
             }
-            escapes = e2;
-            live_insts = l2;
             traced = trace_slot_pointers(func, &live_insts, &escapes);
             if traced.0.is_empty() {
                 return Ok(PreservedAnalyses::CFG_ONLY

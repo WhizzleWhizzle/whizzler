@@ -101,8 +101,16 @@ impl FunctionPass for LicmPass {
                                 !inst.flags.contains(InstFlags::VOLATILE)
                                     && (guaranteed
                                         || load_provably_safe_at_preheader(
-                                            func, module, &cfg_info, &dom, ph, inst_id, ptr_bytes,
-                                            effects, &escapes,
+                                            func,
+                                            module,
+                                            &cfg_info,
+                                            &dom,
+                                            ph,
+                                            inst_id,
+                                            ptr_bytes,
+                                            effects,
+                                            &escapes,
+                                            cfg.allow_uninit_memcpy_scalarize,
                                         ))
                                     && load_is_loop_memory_invariant(
                                         func,
@@ -2276,16 +2284,25 @@ fn inst_may_invalidate_deref(
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     target: Option<(&[EscapeKind], DerefBase)>,
 ) -> bool {
+    if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+        let Some((escapes, base)) = target else {
+            return true;
+        };
+        let Some(&slot_raw) = func.inst_raw_operands(inst).first() else {
+            return true;
+        };
+        return !base_disjoint_from_slot(func, escapes, base, SlotId::new(slot_raw));
+    }
+    // Strictly non-escaping local stack slots cannot be freed, unmapped, or concurrently
+    // mutated by any callee or other thread; only matching LifetimeStart/LifetimeEnd above
+    // affects their lifetime. Writable globals and escaped stack slots remain subject to
+    // release/fence/call invalidation checks so speculative hoisting never introduces data races.
+    if let Some((escapes, DerefBase::Slot(s))) = target
+        && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
+    {
+        return false;
+    }
     match inst.op {
-        Opcode::LifetimeStart | Opcode::LifetimeEnd => {
-            let Some((escapes, base)) = target else {
-                return true;
-            };
-            let Some(&slot_raw) = func.inst_raw_operands(inst).first() else {
-                return true;
-            };
-            !base_disjoint_from_slot(func, escapes, base, SlotId::new(slot_raw))
-        }
         Opcode::IndirectCall
         | Opcode::AtomicStore
         | Opcode::AtomicRmw
@@ -2293,7 +2310,7 @@ fn inst_may_invalidate_deref(
         | Opcode::Fence => true,
         Opcode::Store if inst.flags.contains(InstFlags::VOLATILE) => true,
         Opcode::Call | Opcode::Invoke => {
-            let readonly_call = func
+            let safe_call = func
                 .aux_calls
                 .get(inst.aux as usize)
                 .and_then(|cd| match cd.target {
@@ -2301,13 +2318,21 @@ fn inst_may_invalidate_deref(
                     _ => None,
                 })
                 .is_some_and(|s| {
-                    s.readonly
+                    (s.readonly
                         && !matches!(
                             s.alloc_kind,
                             Some(AllocatorKind::Dealloc | AllocatorKind::Realloc)
+                        ))
+                        || matches!(
+                            s.alloc_kind,
+                            Some(
+                                AllocatorKind::Alloc
+                                    | AllocatorKind::AllocZeroed
+                                    | AllocatorKind::NoAllocShimMarker
+                            )
                         )
                 });
-            !readonly_call
+            !safe_call
         }
         Opcode::InlineAsm => !func
             .aux_asm
@@ -2368,6 +2393,7 @@ fn load_provably_safe_at_preheader(
     ptr_bytes: u32,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     escapes: &[EscapeKind],
+    allow_uninit_memcpy_scalarize: bool,
 ) -> bool {
     let inst = func.insts[load_id.index()];
     let ops = func.inst_raw_operands(&inst);
@@ -2436,21 +2462,50 @@ fn load_provably_safe_at_preheader(
             return false;
         }
         let iops = func.inst_raw_operands(i);
-        let (other_ptr, other_ty, other_align) = match i.op {
-            Opcode::Load if iops.len() >= 2 => (
-                ValueId::new(iops[0]),
-                func.value_type(i.result),
-                iops[1].max(1),
-            ),
-            Opcode::Store if iops.len() >= 3 => (
-                ValueId::new(iops[0]),
-                func.value_type(ValueId::new(iops[1])),
-                iops[2].max(1),
-            ),
+        let (other_ptr, other_sz, other_align) = match i.op {
+            Opcode::Load if iops.len() >= 2 => {
+                let Some(sz) = func.value_type(i.result).and_then(|t| t.byte_size(ptr_bytes))
+                else {
+                    return false;
+                };
+                (ValueId::new(iops[0]), sz, iops[1].max(1))
+            }
+            Opcode::Store if iops.len() >= 3 => {
+                let Some(sz) = func
+                    .value_type(ValueId::new(iops[1]))
+                    .and_then(|t| t.byte_size(ptr_bytes))
+                else {
+                    return false;
+                };
+                (ValueId::new(iops[0]), sz, iops[2].max(1))
+            }
+            Opcode::Memset if iops.len() >= 4 => {
+                let Some((len_c, _)) = const_int_of(func, ValueId::new(iops[2])) else {
+                    return false;
+                };
+                let Ok(sz) = u32::try_from(len_c) else {
+                    return false;
+                };
+                if sz == 0 {
+                    return false;
+                }
+                (ValueId::new(iops[0]), sz, iops[3].max(1))
+            }
+            Opcode::Memcpy | Opcode::Memmove
+                if allow_uninit_memcpy_scalarize && iops.len() >= 4 =>
+            {
+                let Some((len_c, _)) = const_int_of(func, ValueId::new(iops[2])) else {
+                    return false;
+                };
+                let Ok(sz) = u32::try_from(len_c) else {
+                    return false;
+                };
+                if sz == 0 {
+                    return false;
+                }
+                (ValueId::new(iops[0]), sz, iops[3].max(1))
+            }
             _ => return false,
-        };
-        let Some(other_sz) = other_ty.and_then(|t| t.byte_size(ptr_bytes)) else {
-            return false;
         };
         if other_align < align {
             return false;
@@ -5692,6 +5747,88 @@ mod tests {
                 .filter(|&iid| fn_neg.insts[iid.index()].op == Opcode::Load)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn licm_hoists_memcpy_initialized_v128_slot_load_past_preheader_call() {
+        let target = TargetSpec::host();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        cfg.allow_uninit_memcpy_scalarize = true;
+        let mut mb = ModuleBuilder::new(target);
+        let clobber = mb.declare_extern(
+            "non_readonly_fn",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "hoist_v128_slot_after_call",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, body);
+        {
+            let mut fb = mb.build_function(fid);
+            let src = fb.param(0);
+            let n = fb.param(1);
+            let entry = fb.create_block();
+            ph = fb.create_block();
+            let hdr = fb.create_block();
+            body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let slot = fb.create_slot(16, 16);
+            let slot_p = fb.addr_of_slot(slot);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.memcpy(slot_p, src, c16, 16, false);
+            // Non-readonly call between memcpy and preheader cannot free a local stack slot.
+            fb.call(clobber, &[], TypeId::VOID, None, None);
+            fb.jump(ph);
+
+            fb.switch_to_block(ph);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            let _v = fb.load(slot_p, TypeId::V128_I8, 16);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut mod_cache = crate::pipeline::AnalysisCache::new();
+        let eff = mod_cache.effects_arc(&m);
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_module_effects(Some(eff));
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "V128 load from memcpy-initialized local slot must hoist into preheader past call"
+        );
+        assert_eq!(
+            f.block_insts(body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0
         );
     }
 }

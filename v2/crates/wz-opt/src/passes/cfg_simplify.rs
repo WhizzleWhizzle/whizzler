@@ -75,10 +75,19 @@ impl FunctionPass for CfgSimplifyPass {
         func: &mut Function,
         _module: Option<&Module>,
         cfg: &OptPipelineConfig,
-        _analyses: &mut FunctionAnalysisCache,
+        analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
+        }
+        // Fast-skip 1-block functions that cannot have trivial branches or switches.
+        if func.blocks.len() == 1 {
+            let last = func.blocks[0].last_inst;
+            if last.is_invalid()
+                || !matches!(func.insts[last.index()].op, Opcode::Branch | Opcode::Switch)
+            {
+                return Ok(PreservedAnalyses::ALL);
+            }
         }
 
         let mut any_changed = false;
@@ -86,25 +95,35 @@ impl FunctionPass for CfgSimplifyPass {
         let mut last_round_changed = false;
         let mut cfg_dirty = false;
         let mut pruned_any = false;
-        // Retain CfgInfo, DomTree, and sparse ValUses across rounds whenever untouched.
-        let mut shared_cfg: Option<CfgInfo> = None;
-        let mut shared_dom: Option<DomTree> = None;
+        // Reuse cached CfgInfo and DomTree from FunctionAnalysisCache without cloning,
+        // restoring them on return when CFG shape was preserved.
+        let (mut shared_cfg, mut shared_dom) = analyses.take_cfg_and_dom();
         let mut shared_val_uses: Option<ValUses> = None;
         let mut dirty_bw: FxHashSet<BlockId> = FxHashSet::default();
+        let mut may_have_switch = (0..func.blocks.len()).any(|bi| {
+            let last = func.blocks[bi].last_inst;
+            last.is_valid() && func.insts[last.index()].op == Opcode::Switch
+        });
 
         for round in 0..16 {
             let mut round_changed = false;
 
-            if lower_switches_to_bit_tests(
-                func,
-                true,
-                &mut shared_cfg,
-                &mut shared_dom,
-                &mut dirty_bw,
-            ) {
-                flush_dirty_branch_weights(func, &mut dirty_bw);
-                shared_val_uses = None;
-                round_changed = true;
+            if may_have_switch {
+                if lower_switches_to_bit_tests(
+                    func,
+                    true,
+                    &mut shared_cfg,
+                    &mut shared_dom,
+                    &mut dirty_bw,
+                ) {
+                    flush_dirty_branch_weights(func, &mut dirty_bw);
+                    shared_val_uses = None;
+                    round_changed = true;
+                }
+                may_have_switch = (0..func.blocks.len()).any(|bi| {
+                    let last = func.blocks[bi].last_inst;
+                    last.is_valid() && func.insts[last.index()].op == Opcode::Switch
+                });
             }
 
             if fold_trivial_terminators(func, &mut dirty_bw) {
@@ -148,12 +167,17 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if func.blocks.len() > 2
-                && fold_sequential_range_and_dup_branches(
+                && (fold_sequential_range_and_dup_branches(
                     func,
                     &mut shared_cfg,
                     &mut shared_val_uses,
                     &mut dirty_bw,
-                )
+                ) || fold_same_cond_diamond_branches(
+                    func,
+                    &mut shared_cfg,
+                    &mut shared_val_uses,
+                    &mut dirty_bw,
+                ))
             {
                 shared_cfg = None;
                 shared_dom = None;
@@ -298,8 +322,10 @@ impl FunctionPass for CfgSimplifyPass {
             func.recompute_cfg();
         }
         if !any_changed {
+            analyses.restore_cfg_and_dom(shared_cfg, shared_dom);
             Ok(PreservedAnalyses::ALL)
         } else if !cfg_shape_changed {
+            analyses.restore_cfg_and_dom(shared_cfg, shared_dom);
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
         } else {
             Ok(PreservedAnalyses::NONE)
@@ -3026,7 +3052,11 @@ fn is_pure_branch_only_block(
         if inst.op.is_eh_pad()
             || !matches!(
                 inst.op,
-                Opcode::ConstInt | Opcode::ConstZero | Opcode::ICmp | Opcode::FCmp
+                Opcode::ConstInt
+                    | Opcode::ConstFloat
+                    | Opcode::ConstZero
+                    | Opcode::ICmp
+                    | Opcode::FCmp
             )
         {
             return false;
@@ -3109,6 +3139,42 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
             _ => false,
         }
     };
+    let same_fval = |a: u32, b: u32| -> bool {
+        let (va, vb) = (ValueId::new(a), ValueId::new(b));
+        if va == vb {
+            return true;
+        }
+        let fbits = |v: ValueId| -> Option<(u128, TypeId)> {
+            let m = func.value_meta(v)?;
+            if m.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let inst = func.insts.get(m.def as usize)?;
+            if inst.op != Opcode::ConstFloat {
+                return None;
+            }
+            let ty = func.value_type(v)?;
+            match func.aux_consts.get(inst.ops_start as usize)? {
+                &ConstData::Float(bits) => Some((bits, ty)),
+                _ => None,
+            }
+        };
+        matches!((fbits(va), fbits(vb)), (Some((ba, ta)), Some((bb, tb))) if ba == bb && ta == tb)
+    };
+    let swap_icmp = |p: ICmpPred| -> ICmpPred {
+        match p {
+            ICmpPred::Eq => ICmpPred::Eq,
+            ICmpPred::Ne => ICmpPred::Ne,
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            ICmpPred::Ult => ICmpPred::Ugt,
+            ICmpPred::Ule => ICmpPred::Uge,
+            ICmpPred::Ugt => ICmpPred::Ult,
+            ICmpPred::Uge => ICmpPred::Ule,
+        }
+    };
 
     match i1.op {
         Opcode::ICmp => {
@@ -3122,25 +3188,21 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
                     return Some(true);
                 }
             }
-            if matches!(p1, ICmpPred::Eq | ICmpPred::Ne)
-                && same_val(o1[0], o2[1])
-                && same_val(o1[1], o2[0])
-            {
-                if p1 == p2 {
+            if same_val(o1[0], o2[1]) && same_val(o1[1], o2[0]) {
+                let p2_swapped = swap_icmp(p2);
+                if p1 == p2_swapped {
                     return Some(false);
                 }
-                if invert_icmp_pred(p1) == p2 {
+                if invert_icmp_pred(p1) == p2_swapped {
                     return Some(true);
                 }
             }
             None
         }
         Opcode::FCmp => {
-            // Only fold strictly identical `FCmp` (same predicate & operands); never invert
-            // blindly due to NaN semantics.
-            if i1.aux == i2.aux && ValueId::new(o1[0]) == ValueId::new(o2[0])
-                && ValueId::new(o1[1]) == ValueId::new(o2[1])
-            {
+            // Only fold strictly identical `FCmp` (same predicate & bitwise-equal operands);
+            // never invert blindly due to NaN semantics.
+            if i1.aux == i2.aux && same_fval(o1[0], o2[0]) && same_fval(o1[1], o2[1]) {
                 Some(false)
             } else {
                 None
@@ -3148,6 +3210,138 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
         }
         _ => None,
     }
+}
+
+/// Collapses a diamond where `bb` branches to single-predecessor pure blocks `b1` and `b2`
+/// that both branch on equivalent (or inverted) conditions to the same `(t, f)` target pair
+/// with identical PHI incoming values (common in `f32`/`f64::classify()`).
+fn fold_same_cond_diamond_branches(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_val_uses: &mut Option<ValUses>,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let num_blocks = func.blocks.len();
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let mut touched: FxHashSet<BlockId> = FxHashSet::default();
+    let mut changed = false;
+
+    for bi in 0..num_blocks {
+        let bb = BlockId::from_usize(bi);
+        if touched.contains(&bb) || !cfg.is_reachable(bb) {
+            continue;
+        }
+        let term_id = func.blocks[bi].last_inst;
+        if term_id.is_invalid() {
+            continue;
+        }
+        let term = func.insts[term_id.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let tops = func.inst_raw_operands(&term);
+        if tops.len() < 3 {
+            continue;
+        }
+        let b1 = BlockId::new(tops[1]);
+        let b2 = BlockId::new(tops[2]);
+        if b1 == b2
+            || b1 == bb
+            || b2 == bb
+            || b1 == BlockId::new(0)
+            || b2 == BlockId::new(0)
+            || touched.contains(&b1)
+            || touched.contains(&b2)
+            || cfg.preds(b1) != [bb]
+            || cfg.preds(b2) != [bb]
+        {
+            continue;
+        }
+        let t1_id = func.blocks[b1.index()].last_inst;
+        let t2_id = func.blocks[b2.index()].last_inst;
+        if t1_id.is_invalid() || t2_id.is_invalid() {
+            continue;
+        }
+        let t1_inst = func.insts[t1_id.index()];
+        let t2_inst = func.insts[t2_id.index()];
+        if t1_inst.op != Opcode::Branch || t2_inst.op != Opcode::Branch {
+            continue;
+        }
+        let o1 = func.inst_raw_operands(&t1_inst);
+        let o2 = func.inst_raw_operands(&t2_inst);
+        if o1.len() < 3 || o2.len() < 3 {
+            continue;
+        }
+        let c1 = ValueId::new(o1[0]);
+        let c2 = ValueId::new(o2[0]);
+        let t1 = BlockId::new(o1[1]);
+        let f1 = BlockId::new(o1[2]);
+        let t2 = BlockId::new(o2[1]);
+        let f2 = BlockId::new(o2[2]);
+        if t1 == f1 || t2 == f2 {
+            continue;
+        }
+        let Some(inverted) = same_or_inverted_cond(func, c1, c2) else {
+            continue;
+        };
+        let (t2_norm, f2_norm) = if inverted { (f2, t2) } else { (t2, f2) };
+        if t1 != t2_norm || f1 != f2_norm {
+            continue;
+        }
+        if t1 == bb
+            || t1 == b1
+            || t1 == b2
+            || f1 == bb
+            || f1 == b1
+            || f1 == b2
+            || touched.contains(&t1)
+            || touched.contains(&f1)
+            || cfg.preds(t1).contains(&bb)
+            || cfg.preds(f1).contains(&bb)
+        {
+            continue;
+        }
+        if !phi_incomings_match(func, t1, b1, b2) || !phi_incomings_match(func, f1, b1, b2) {
+            continue;
+        }
+        let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+        if !is_pure_branch_only_block(func, b1, t1_id, uses)
+            || !is_pure_branch_only_block(func, b2, t2_id, uses)
+        {
+            continue;
+        }
+
+        // Move `b1`'s pure condition instructions (in order) into `bb` before `term_id`,
+        // scrubbing poison-generating fast-math flags and path-sensitive `value_ranges`.
+        let mut to_move: Vec<InstId> = Vec::new();
+        let mut cur = func.blocks[b1.index()].first_inst;
+        while cur.is_valid() && cur != t1_id {
+            to_move.push(cur);
+            cur = func.inst_links[cur.index()].next;
+        }
+        for iid in to_move {
+            hoist_inst_before(func, iid, term_id);
+        }
+
+        let (b_start, b_len) = func.push_operands(&[c1.raw(), t1.raw(), f1.raw()]);
+        func.insts[term_id.index()].ops_start = b_start;
+        func.insts[term_id.index()].ops_len = b_len;
+        dirty_bw.insert(bb);
+        rename_phi_pred(func, t1, b1, bb);
+        remove_phi_incoming(func, t1, b2);
+        rename_phi_pred(func, f1, b1, bb);
+        remove_phi_incoming(func, f1, b2);
+        replace_block_with_unreachable(func, b1, t1_id, dirty_bw);
+        replace_block_with_unreachable(func, b2, t2_id, dirty_bw);
+        touched.insert(bb);
+        touched.insert(b1);
+        touched.insert(b2);
+        touched.insert(t1);
+        touched.insert(f1);
+        changed = true;
+    }
+
+    changed
 }
 
 /// Folds two consecutive single-predecessor branch patterns:
@@ -8087,5 +8281,147 @@ mod tests {
                 wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(exp)])
             );
         }
+    }
+
+    #[test]
+    fn cfg_simplify_collapses_same_condition_diamond_with_distinct_consts_and_inverted_cond() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "classify_diamond",
+            vec![wz_ir::TypeId::I64, wz_ir::TypeId::I1],
+            vec![wz_ir::TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let exp = fb.param(0);
+            let flag = fb.param(1);
+            let bb0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let t_bb = fb.create_block();
+            let f_bb = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let v1 = fb.const_int(wz_ir::TypeId::I64, 1);
+            let v2 = fb.const_int(wz_ir::TypeId::I64, 2);
+            fb.branch(flag, b1, b2);
+
+            // `b1`: tests `exp == 0x7ff` -> `(t_bb, f_bb)`.
+            fb.switch_to_block(b1);
+            let k1 = fb.const_int(wz_ir::TypeId::I64, 0x7ff);
+            let c1 = fb.icmp(ICmpPred::Eq, exp, k1);
+            fb.branch(c1, t_bb, f_bb);
+
+            // `b2`: tests inverted `exp != 0x7ff` with distinct ConstInt -> `(f_bb, t_bb)`.
+            fb.switch_to_block(b2);
+            let k2 = fb.const_int(wz_ir::TypeId::I64, 0x7ff);
+            let c2 = fb.icmp(ICmpPred::Ne, exp, k2);
+            fb.branch(c2, f_bb, t_bb);
+
+            fb.switch_to_block(t_bb);
+            let (_, pt) = fb.phi(wz_ir::TypeId::I64, &[(b1, v1), (b2, v1)]);
+            fb.ret(&[pt]);
+
+            fb.switch_to_block(f_bb);
+            let (_, pf) = fb.phi(wz_ir::TypeId::I64, &[(b1, v2), (b2, v2)]);
+            fb.ret(&[pf]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        assert_eq!(f.blocks.len(), 3, "diamond blocks b1/b2 must collapse and prune");
+        for (exp, flag, want) in [
+            (0x7ff, false, 1i64),
+            (0x7ff, true, 1),
+            (0x3ff, false, 2),
+            (0x3ff, true, 2),
+        ] {
+            let mut interp = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default());
+            let res = interp
+                .run(
+                    fid,
+                    &[
+                        wz_ir::InterpValue::i64(exp),
+                        wz_ir::InterpValue::bool_val(flag),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_keeps_diamond_when_phi_incomings_differ() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "classify_diamond_diff_phi",
+            vec![wz_ir::TypeId::I64, wz_ir::TypeId::I1],
+            vec![wz_ir::TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let exp = fb.param(0);
+            let flag = fb.param(1);
+            let bb0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let t_bb = fb.create_block();
+            let f_bb = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let v1 = fb.const_int(wz_ir::TypeId::I64, 1);
+            let v2 = fb.const_int(wz_ir::TypeId::I64, 2);
+            let v3 = fb.const_int(wz_ir::TypeId::I64, 3);
+            fb.branch(flag, b1, b2);
+
+            fb.switch_to_block(b1);
+            let k1 = fb.const_int(wz_ir::TypeId::I64, 0x7ff);
+            let c1 = fb.icmp(ICmpPred::Eq, exp, k1);
+            fb.branch(c1, t_bb, f_bb);
+
+            fb.switch_to_block(b2);
+            let k2 = fb.const_int(wz_ir::TypeId::I64, 0x7ff);
+            let c2 = fb.icmp(ICmpPred::Eq, exp, k2);
+            fb.branch(c2, t_bb, f_bb);
+
+            fb.switch_to_block(t_bb);
+            let (_, pt) = fb.phi(wz_ir::TypeId::I64, &[(b1, v1), (b2, v3)]);
+            fb.ret(&[pt]);
+
+            fb.switch_to_block(f_bb);
+            fb.ret(&[v2]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        assert_eq!(module.defined_func(fid).unwrap().blocks.len(), 5);
     }
 }

@@ -42,15 +42,11 @@ pub(crate) fn can_vectorize_scan_unroll(
     if func.blocks.len() < 3 || analyses.loop_forest(func).loops.is_empty() {
         return false;
     }
-    let cfg_info = analyses.cfg(func).clone();
-    let dom = analyses.dom_tree(func).clone();
-    let loops = analyses.loop_forest(func).clone();
-    let cold_tiers = analyses.cold_tiers(func, module).clone();
+    let (cfg_info, dom, loops, cold_tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
     loops.loops.iter().rev().any(|lp| {
         (lp.children.is_empty()
-            && analyze_scan_loop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg).is_some())
-            || analyze_fast_skip_subloop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
-                .is_some()
+            && analyze_scan_loop(func, module, cfg_info, dom, lp, cold_tiers, cfg).is_some())
+            || analyze_fast_skip_subloop(func, module, cfg_info, dom, lp, cold_tiers, cfg).is_some()
     })
 }
 
@@ -86,30 +82,30 @@ impl FunctionPass for ScanUnrollPass {
             if analyses.loop_forest(func).loops.is_empty() {
                 break;
             }
-            let cfg_info = analyses.cfg(func).clone();
-            let dom = analyses.dom_tree(func).clone();
-            let loops = analyses.loop_forest(func).clone();
-            let cold_tiers = analyses.cold_tiers(func, module).clone();
-
-            let mut next_plan: Option<LoopTransformPlan> = None;
-            for lp in loops.loops.iter().rev() {
-                if lp.header.index() >= orig_blocks || claimed.contains(&lp.header) {
-                    continue;
+            let next_plan: Option<LoopTransformPlan> = {
+                let (cfg_info, dom, loops, cold_tiers) =
+                    analyses.cfg_dom_loops_cold_tiers(func, module);
+                let mut found = None;
+                for lp in loops.loops.iter().rev() {
+                    if lp.header.index() >= orig_blocks || claimed.contains(&lp.header) {
+                        continue;
+                    }
+                    if lp.children.is_empty()
+                        && let Some(plan) =
+                            analyze_scan_loop(func, module, cfg_info, dom, lp, cold_tiers, cfg)
+                    {
+                        found = Some(LoopTransformPlan::EarlyExitScan(plan));
+                        break;
+                    }
+                    if let Some(plan) =
+                        analyze_fast_skip_subloop(func, module, cfg_info, dom, lp, cold_tiers, cfg)
+                    {
+                        found = Some(LoopTransformPlan::FastSkipSubloop(plan));
+                        break;
+                    }
                 }
-                if lp.children.is_empty()
-                    && let Some(plan) =
-                        analyze_scan_loop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
-                {
-                    next_plan = Some(LoopTransformPlan::EarlyExitScan(plan));
-                    break;
-                }
-                if let Some(plan) =
-                    analyze_fast_skip_subloop(func, module, &cfg_info, &dom, lp, &cold_tiers, cfg)
-                {
-                    next_plan = Some(LoopTransformPlan::FastSkipSubloop(plan));
-                    break;
-                }
-            }
+                found
+            };
 
             let Some(plan) = next_plan else {
                 break;
@@ -117,7 +113,8 @@ impl FunctionPass for ScanUnrollPass {
             match plan {
                 LoopTransformPlan::EarlyExitScan(p) => {
                     claimed.insert(p.hdr);
-                    emit_scan_unrolled(func, &cfg_info, &dom, &p);
+                    let (cfg_info, dom) = analyses.cfg_and_dom(func);
+                    emit_scan_unrolled(func, cfg_info, dom, &p);
                 }
                 LoopTransformPlan::FastSkipSubloop(p) => {
                     claimed.insert(p.hdr);

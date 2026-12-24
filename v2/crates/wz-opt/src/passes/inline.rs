@@ -635,17 +635,17 @@ fn inline_into_caller(
                     && !summary.is_drop_glue
                     && !is_cold_heavy
                     && callee.meta.inline_hint
-                    && non_cold_insts <= 140
-                    && callee_inst_count <= 260;
+                    && non_cold_insts <= 165
+                    && callee_inst_count <= 320;
                 // Caller total-size cap: `640` on general `Tier::Default` sites, `1600` on
                 // `Tier::Hot` (non-leaf), small (`<= 320` inst) single-caller internal helpers,
                 // and small `inline_hint` non-cold helpers inside recursive non-cold callers
-                // (`<= 1200` insts, e.g. `Number::serialize` into `Value::serialize`), while
+                // (`<= 1400` insts, e.g. `Number::serialize` into `Value::serialize`), while
                 // preserving tiny `<= 60`-inst helpers and `Hot`-tier `<= 120`-non-cold-inst
                 // leaf helpers.
                 let total_insts_cap = if call_site_tier == Tier::Hot
                     || (is_single_caller_internal && callee_inst_count <= 320)
-                    || (is_rec_hint_helper && caller_live_insts <= 1200)
+                    || (is_rec_hint_helper && caller_live_insts <= 1400)
                 {
                     MAX_CALLER_TOTAL_INSTS_OPT
                 } else {
@@ -664,7 +664,8 @@ fn inline_into_caller(
                 // into non-tiny callers (unless `always_inline` on a non-cold site, handled above).
                 // On `Tier::Hot` loop sites under `-O2`/`-O3`, allow small (`<= 50`-inst) drop
                 // glue so `HeapOptPass` can observe `__rust_dealloc` and promote/hoist temporary
-                // loop-local `Vec`/`VecDeque` allocations out of the loop.
+                // loop-local `Vec`/`VecDeque` allocations out of the loop. Elsewhere keep
+                // call/dealloc-containing `drop_glue` capped at `<= 16` insts.
                 let drop_glue_inst_limit = if call_site_tier == Tier::Hot
                     && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 {
@@ -672,11 +673,10 @@ fn inline_into_caller(
                 } else {
                     16
                 };
-                if summary.is_drop_glue
+                let block_drop_glue_calls = summary.is_drop_glue
                     && (summary.has_calls || summary.has_invoke_or_dealloc)
-                    && callee_inst_count > drop_glue_inst_limit
-                    && caller_live_insts > 40
-                {
+                    && callee_inst_count > drop_glue_inst_limit;
+                if block_drop_glue_calls && caller_live_insts > 40 {
                     continue;
                 }
                 let is_hot_small_cold_call_leaf = call_site_tier == Tier::Hot
@@ -733,9 +733,7 @@ fn inline_into_caller(
                     && caller_site_count == 1
                     && non_cold_insts <= 750
                     && callee_inst_count <= 1100
-                    && !(summary.is_drop_glue
-                        && (summary.has_calls || summary.has_invoke_or_dealloc)
-                        && callee_inst_count > 16)
+                    && !block_drop_glue_calls
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 {
                     // Single-caller internal helper in a non-cold block causes zero code-size
@@ -811,6 +809,23 @@ fn inline_into_caller(
                     && cost_insts > 80
                     && (is_cold_heavy || cost_insts > 180);
                 let bloat_penalty: u32 = if is_bloat_callee { 240 } else { 0 };
+                // Cap repetitive non-hot non-hint inlining bloat in very large callers
+                // (`User::visit_map`, `Vec<Price>::visit_seq`, `serialize_entry`).
+                let giant_caller_penalty: u32 = if caller_live_insts > 900
+                    && call_site_tier == Tier::Default
+                    && !is_single_caller_internal
+                    && !is_rec_hint_helper
+                    && !callee.meta.inline_hint
+                    && callee_inst_count > 80
+                {
+                    let excess_caller = (caller_live_insts - 900) as u32;
+                    let excess_callee = (callee_inst_count - 80) as u32;
+                    (excess_caller / 4)
+                        .saturating_add(excess_callee.saturating_mul(2))
+                        .min(600)
+                } else {
+                    0
+                };
                 let cost = compute_inline_cost(
                     caller,
                     callee,
@@ -822,7 +837,8 @@ fn inline_into_caller(
                     extra_hint_bonus,
                     apply_multi_caller_penalty,
                 )
-                .saturating_add(bloat_penalty);
+                .saturating_add(bloat_penalty)
+                .saturating_add(giant_caller_penalty);
                 if cost > threshold {
                     continue;
                 }

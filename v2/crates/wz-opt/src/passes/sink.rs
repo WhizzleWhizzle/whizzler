@@ -39,18 +39,31 @@ impl FunctionPass for SinkColdDefsPass {
         }
 
         // Fast pre-scan: skip CfgInfo/DomTree/LoopForest computation when no sinkable
-        // address materialization exists in the function.
-        let has_candidate = (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+        // address materialization or loop-exit-only pure candidate exists in the function.
+        let mut has_addr_candidate = false;
+        let mut has_exit_candidate = false;
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
                 let inst = &func.insts[iid.index()];
-                inst.result.is_valid()
-                    && matches!(
-                        inst.op,
-                        Opcode::AddrOfGlobal | Opcode::AddrOfSlot | Opcode::PtrOffset
-                    )
-            })
-        });
-        if !has_candidate {
+                if !inst.result.is_valid() {
+                    continue;
+                }
+                match inst.op {
+                    Opcode::AddrOfGlobal | Opcode::AddrOfSlot | Opcode::PtrOffset => {
+                        has_addr_candidate = true;
+                        has_exit_candidate = true;
+                    }
+                    Opcode::Add | Opcode::Sub | Opcode::ICmp => {
+                        has_exit_candidate = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_addr_candidate {
+                break;
+            }
+        }
+        if !has_addr_candidate && (func.blocks.len() < 2 || !has_exit_candidate) {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -59,13 +72,24 @@ impl FunctionPass for SinkColdDefsPass {
         if func.blocks.len() >= 2 {
             let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
 
-            // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
-            // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
-            for _ in 0..4 {
-                if !sink_one_round(func, cfg, dom, loops) {
-                    break;
+            if has_addr_candidate {
+                // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
+                // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
+                for _ in 0..4 {
+                    if !sink_one_round(func, cfg, dom, loops) {
+                        break;
+                    }
+                    any_changed = true;
                 }
-                any_changed = true;
+            }
+
+            if has_exit_candidate && !loops.loops.is_empty() {
+                for _ in 0..4 {
+                    if !sink_loop_exit_only_defs(func, cfg, dom, loops) {
+                        break;
+                    }
+                    any_changed = true;
+                }
             }
         }
 
@@ -368,6 +392,199 @@ fn sink_one_round(
             }
         }
         moved_any = true;
+    }
+
+    moved_any
+}
+
+/// Sinks loop-exit-only pure instructions (`PtrOffset`, `Add`, `Sub`, `ICmp`) whose
+/// live uses are all outside the loop and dominated by a single-predecessor exit block
+/// (`cfg.preds(exit_bb) == [exiting_bb]`).
+fn sink_loop_exit_only_defs(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loops: &LoopForest,
+) -> bool {
+    let mut moved_any = false;
+    let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
+
+    for lp in loops.loops.iter().rev() {
+        let loop_blocks: rustc_hash::FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+
+        // Collect unique single-predecessor non-EH exit blocks.
+        let mut single_pred_exits: Vec<(BlockId, BlockId)> = Vec::new();
+        for &bb in &lp.blocks {
+            let term_id = func.blocks[bb.index()].last_inst;
+            if term_id.is_invalid() || func.insts[term_id.index()].op == Opcode::Invoke {
+                continue;
+            }
+            for &succ in cfg.succs(bb) {
+                if loop_blocks.contains(&succ) {
+                    continue;
+                }
+                if cfg.preds(succ) != [bb] || !dom.dominates(bb, succ) {
+                    continue;
+                }
+                if loops.loop_depth(succ) >= lp.depth {
+                    continue;
+                }
+                let first_non_phi = func
+                    .block_insts(succ)
+                    .find(|&iid| func.insts[iid.index()].op != Opcode::Phi);
+                if let Some(fi) = first_non_phi {
+                    let fop = func.insts[fi.index()].op;
+                    if fop.is_eh_pad() || fop == Opcode::CatchSwitch {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                if !single_pred_exits.contains(&(bb, succ)) {
+                    single_pred_exits.push((bb, succ));
+                }
+            }
+        }
+        if single_pred_exits.is_empty() {
+            continue;
+        }
+
+        // Collect candidate pure definitions in reverse block order so users sink before producers.
+        let mut candidates: Vec<InstId> = Vec::new();
+        // Record `(dominance_block, inst_block, inst_id, is_phi)` for every live use of a candidate.
+        let mut use_sites: FxHashMap<ValueId, Vec<(BlockId, BlockId, InstId, bool)>> =
+            FxHashMap::default();
+        for &bb in lp.blocks.iter().rev() {
+            let mut iid = func.blocks[bb.index()].last_inst;
+            while iid.is_valid() {
+                let prev = func.inst_links[iid.index()].prev;
+                let inst = &func.insts[iid.index()];
+                if inst.result.is_valid()
+                    && matches!(
+                        inst.op,
+                        Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::ICmp
+                    )
+                {
+                    candidates.push(iid);
+                    use_sites.entry(inst.result).or_default();
+                }
+                iid = prev;
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+
+        for &bb in cfg.rpo() {
+            for iid in func.block_insts(bb) {
+                let inst = &func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    let ops = func.inst_raw_operands(inst);
+                    let mut i = 0;
+                    while i + 1 < ops.len() {
+                        let pred = BlockId::new(ops[i]);
+                        let val = ValueId::new(ops[i + 1]);
+                        if cfg.is_reachable(pred)
+                            && let Some(sites) = use_sites.get_mut(&val)
+                        {
+                            sites.push((pred, bb, iid, true));
+                        }
+                        i += 2;
+                    }
+                } else {
+                    for_each_safe_inst_use(func, inst, |v| {
+                        if let Some(sites) = use_sites.get_mut(&v) {
+                            sites.push((bb, bb, iid, false));
+                        }
+                    });
+                }
+            }
+        }
+
+        for iid in candidates {
+            let def_bb = func.inst_links[iid.index()].block;
+            if def_bb.is_invalid() || !loop_blocks.contains(&def_bb) {
+                continue;
+            }
+            let inst = func.insts[iid.index()];
+            let res = inst.result;
+            let Some(sites) = use_sites.get(&res) else {
+                continue;
+            };
+            if sites.is_empty() {
+                continue;
+            }
+            // Every live use must be outside `loop_blocks`.
+            if sites
+                .iter()
+                .any(|&(dom_bb, _, _, _)| loop_blocks.contains(&dom_bb))
+            {
+                continue;
+            }
+
+            // Pick a single-predecessor exit block that dominates every use site (and never
+            // sinks after a Phi in `exit_bb` itself).
+            let mut target_exit: Option<BlockId> = None;
+            for &(_, exit_bb) in &single_pred_exits {
+                let all_dom = sites.iter().all(|&(dom_bb, inst_bb, _, is_phi)| {
+                    if is_phi && inst_bb == exit_bb {
+                        return false;
+                    }
+                    dom.dominates(exit_bb, dom_bb)
+                });
+                if all_dom {
+                    target_exit = Some(exit_bb);
+                    break;
+                }
+            }
+            let Some(exit_bb) = target_exit else {
+                continue;
+            };
+            let Some(insert_before) = find_insert_point(func, exit_bb, res) else {
+                continue;
+            };
+            if insert_before == iid {
+                continue;
+            }
+
+            // Verify every SSA operand dominates the insertion point in `exit_bb`.
+            op_buf.clear();
+            for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
+            let operands_ok = op_buf.iter().all(|&op| {
+                let Some(meta) = func.value_meta(op) else {
+                    return false;
+                };
+                if meta.flags.contains(ValueFlags::IS_PARAM) {
+                    return true;
+                }
+                let op_iid = InstId::new(meta.def);
+                let op_bb = func.inst_links[op_iid.index()].block;
+                if op_bb.is_invalid() {
+                    return false;
+                }
+                if op_bb == exit_bb {
+                    appears_before(func, exit_bb, op_iid, insert_before)
+                } else {
+                    dom.dominates(op_bb, exit_bb)
+                }
+            });
+            if !operands_ok {
+                continue;
+            }
+
+            move_inst_before(func, iid, insert_before);
+            for &op in &op_buf {
+                if let Some(sites) = use_sites.get_mut(&op) {
+                    for site in sites.iter_mut() {
+                        if site.2 == iid && !site.3 {
+                            site.0 = exit_bb;
+                            site.1 = exit_bb;
+                        }
+                    }
+                }
+            }
+            moved_any = true;
+        }
     }
 
     moved_any
@@ -1032,5 +1249,154 @@ mod tests {
                 "must not sink for off={off_bits}, level={level:?}"
             );
         }
+    }
+
+    #[test]
+    fn sink_loop_exit_only_pure_defs_and_keep_loop_used_or_multi_pred_exit() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: `add`, `sub`, `ptr_offset`, and `icmp` used only in single-pred exit sink out.
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sink_exit_only",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_latch = fb.create_block();
+            bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c5 = fb.const_int(TypeId::I64, 5);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, zero)]);
+            let p_cur = fb.ptr_offset(p, i);
+            let b = fb.load(p_cur, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            // Exit-only chain: `i_plus = i + 1`, `exit_diff = i_plus - 5`, `exit_flag = exit_diff != 0`.
+            let i_plus = fb.add(i, one);
+            let exit_ptr = fb.ptr_offset(p, i_plus);
+            let exit_diff = fb.sub(i_plus, c5);
+            let exit_flag = fb.icmp(ICmpPred::Ne, exit_diff, zero);
+            let stop = fb.icmp(ICmpPred::Eq, b64, zero);
+            fb.branch(stop, bb_exit, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let next_i = fb.add(i, one);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+            fb.add_phi_incoming(i_phi, bb_latch, next_i);
+            fb.branch(cont, bb_hdr, bb_exit);
+
+            // Second test uses a single-predecessor exit block below.
+            fb.switch_to_block(bb_exit);
+            let pi = fb.cast(Opcode::PtrToInt, exit_ptr, TypeId::I64);
+            let flag64 = fb.cast(Opcode::ZExt, exit_flag, TypeId::I64);
+            let out = fb.add(pi, flag64);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut multi_mod = mb.finish();
+        let before_multi = block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr);
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(multi_mod.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&multi_mod).unwrap();
+        assert_eq!(
+            block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr),
+            before_multi,
+            "multi-predecessor exit must NOT receive sunk defs"
+        );
+
+        // Single-predecessor exit block: pure exit-only chain MUST sink into `bb_exit`.
+        let mut mb2 = ModuleBuilder::new(target);
+        let fid2 = mb2.declare_function(
+            "sink_single_pred_exit",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (hdr2, exit2);
+        {
+            let mut fb = mb2.build_function(fid2);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            hdr2 = fb.create_block();
+            let latch2 = fb.create_block();
+            exit2 = fb.create_block();
+            let done2 = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c5 = fb.const_int(TypeId::I64, 5);
+            fb.jump(hdr2);
+
+            fb.switch_to_block(hdr2);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, zero)]);
+            let p_cur = fb.ptr_offset(p, i);
+            let b = fb.load(p_cur, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let exit_add = fb.add(i, one);
+            let exit_ptr = fb.ptr_offset(p, exit_add);
+            let exit_sub = fb.sub(exit_add, c5);
+            let exit_cmp = fb.icmp(ICmpPred::Ne, exit_sub, zero);
+            let stop = fb.icmp(ICmpPred::Eq, b64, zero);
+            fb.branch(stop, exit2, latch2);
+
+            fb.switch_to_block(latch2);
+            let next_i = fb.add(i, one);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+            fb.add_phi_incoming(i_phi, latch2, next_i);
+            fb.branch(cont, hdr2, done2);
+
+            fb.switch_to_block(exit2);
+            let pi = fb.cast(Opcode::PtrToInt, exit_ptr, TypeId::I64);
+            let flag64 = fb.cast(Opcode::ZExt, exit_cmp, TypeId::I64);
+            let out = fb.add(pi, flag64);
+            fb.ret(&[out]);
+
+            fb.switch_to_block(done2);
+            fb.ret(&[zero]);
+            fb.finish();
+        }
+        let mut single_mod = mb2.finish();
+        let mut analyses2 = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(single_mod.defined_func_mut(fid2).unwrap(), None, &cfg, &mut analyses2)
+            .unwrap();
+        verify_module(&single_mod).unwrap();
+        let f2 = single_mod.defined_func(fid2).unwrap();
+        let hdr_ops = block_ops(f2, hdr2);
+        let exit_ops = block_ops(f2, exit2);
+        assert!(!hdr_ops.contains(&Opcode::Add), "exit-only Add must sink out of loop header");
+        assert!(!hdr_ops.contains(&Opcode::Sub), "exit-only Sub must sink out of loop header");
+        assert_eq!(
+            hdr_ops.iter().filter(|&&o| o == Opcode::PtrOffset).count(),
+            1,
+            "only loop-used PtrOffset may stay in loop header"
+        );
+        assert_eq!(
+            hdr_ops.iter().filter(|&&o| o == Opcode::ICmp).count(),
+            1,
+            "only loop branch ICmp may stay in loop header"
+        );
+        assert!(exit_ops.contains(&Opcode::Add));
+        assert!(exit_ops.contains(&Opcode::Sub));
+        assert!(exit_ops.contains(&Opcode::PtrOffset));
+        assert!(exit_ops.contains(&Opcode::ICmp));
     }
 }

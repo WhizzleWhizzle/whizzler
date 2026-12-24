@@ -2256,41 +2256,104 @@ fn lower_simd_binop<'a, 'tcx>(
         && !shape.elem_is_float
         && !shape.elem_is_ptr
         && shape.total_bytes() == 8
-        && let Some((arr, elem_bits)) = match (shape.elem_ir, shape.lanes) {
-            (TypeId::I8, 8) => Some(("8b", 8u64)),
-            (TypeId::I16, 4) => Some(("4h", 16u64)),
-            (TypeId::I32, 2) => Some(("2s", 32u64)),
+        && let Some((arr, elem_bits, vty_128)) = match (shape.elem_ir, shape.lanes) {
+            (TypeId::I8, 8) => Some(("8b", 8u64, TypeId::V128_I8)),
+            (TypeId::I16, 4) => Some(("4h", 16u64, TypeId::V128_I16)),
+            (TypeId::I32, 2) => Some(("2s", 32u64, TypeId::V128_I32)),
             _ => None,
         }
     {
         if name == "simd_shr"
             && let Some(shift) = eval_soft_vec_splat_u64(bx, rhs, shape)
-            && (1..=elem_bits).contains(&shift)
         {
-            let va = bx.ensure_scalar(lhs, TypeId::I64);
-            let mnem = if shape.elem_signed { "sshr" } else { "ushr" };
-            let asm_data = AsmData {
-                template: format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, #{shift}"),
-                operands: vec![
-                    AsmOperandKind::LateOut {
-                        constraint: "vreg".to_owned(),
-                        ty: TypeId::I64,
+            if shift == 0 {
+                return lhs;
+            }
+            if (1..=elem_bits).contains(&shift) {
+                let va = bx.ensure_scalar(lhs, TypeId::I64);
+                let mnem = if shape.elem_signed { "sshr" } else { "ushr" };
+                let asm_data = AsmData {
+                    template: format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, #{shift}"),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: va,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
                     },
-                    AsmOperandKind::In {
-                        constraint: "vreg".to_owned(),
-                        value: va,
-                    },
-                ],
-                clobbers: Vec::new(),
-                options: AsmOptions {
-                    pure_asm: true,
-                    nomem: true,
-                    nostack: true,
-                    preserves_flags: true,
-                    ..AsmOptions::default()
-                },
-            };
-            if let Some(res) = bx.emit_inline_asm(TypeId::I64, asm_data) {
+                };
+                if let Some(res) = bx.emit_inline_asm(TypeId::I64, asm_data) {
+                    return WzValue::Ssa {
+                        func: bx.func,
+                        val: res,
+                        ty: shape.wz_ty,
+                    };
+                }
+            }
+        }
+        if name == "simd_shl"
+            && let Some(shift) = eval_soft_vec_splat_u64(bx, rhs, shape)
+        {
+            if shift == 0 {
+                return lhs;
+            }
+            if shift < elem_bits {
+                let bits64 = bx.ensure_scalar(lhs, TypeId::I64);
+                let zero_v = bx.hoist_const_vec_zero(TypeId::V128_I64);
+                let packed = bx.emit_inst(
+                    Opcode::VecInsertLane,
+                    TypeId::V128_I64,
+                    &[zero_v.raw(), bits64.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let va = bx.emit_inst(
+                    Opcode::Bitcast,
+                    vty_128,
+                    &[packed.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let sh_scalar = bx.hoist_const_int(shape.elem_ir, shift);
+                let sh_vec = bx.emit_inst(
+                    Opcode::VecSplat,
+                    vty_128,
+                    &[sh_scalar.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let shifted_v = bx.emit_inst(
+                    Opcode::Shl,
+                    vty_128,
+                    &[va.raw(), sh_vec.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let out_v64 = bx.emit_inst(
+                    Opcode::Bitcast,
+                    TypeId::V128_I64,
+                    &[shifted_v.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
+                let res = bx.emit_inst(
+                    Opcode::VecExtractLane,
+                    TypeId::I64,
+                    &[out_v64.raw()],
+                    0,
+                    InstFlags::NONE,
+                );
                 return WzValue::Ssa {
                     func: bx.func,
                     val: res,
@@ -2300,15 +2363,21 @@ fn lower_simd_binop<'a, 'tcx>(
         }
         if name == "simd_add" {
             if let Some(res) =
-                try_emit_aarch64_softvec_mla(bx, lhs, rhs, shape, arr, elem_bits as u32)
+                try_emit_aarch64_softvec_mla_mls(bx, lhs, rhs, shape, arr, elem_bits as u32, false)
             {
                 return res;
             }
             if let Some(res) =
-                try_emit_aarch64_softvec_mla(bx, rhs, lhs, shape, arr, elem_bits as u32)
+                try_emit_aarch64_softvec_mla_mls(bx, rhs, lhs, shape, arr, elem_bits as u32, false)
             {
                 return res;
             }
+        }
+        if name == "simd_sub"
+            && let Some(res) =
+                try_emit_aarch64_softvec_mla_mls(bx, lhs, rhs, shape, arr, elem_bits as u32, true)
+        {
+            return res;
         }
     }
 
@@ -3454,13 +3523,14 @@ fn materialize_recovered_vec64(
     }
 }
 
-fn try_emit_aarch64_softvec_mla<'a, 'tcx>(
+fn try_emit_aarch64_softvec_mla_mls<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     acc: WzValue,
     prod: WzValue,
     shape: SimdShape<'tcx>,
     arr: &str,
     elem_bits: u32,
+    is_sub: bool,
 ) -> Option<WzValue> {
     let (rec_b, rec_c) = {
         let WzValue::Agg(aid) = prod else {
@@ -3500,8 +3570,9 @@ fn try_emit_aarch64_softvec_mla<'a, 'tcx>(
     let va = bx.ensure_scalar(acc, TypeId::I64);
     let vb = materialize_recovered_vec64(bx, rec_b, shape.elem_ir, elem_bits);
     let vc = materialize_recovered_vec64(bx, rec_c, shape.elem_ir, elem_bits);
+    let mnem = if is_sub { "mls" } else { "mla" };
     let asm_data = AsmData {
-        template: format!("mla {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}"),
+        template: format!("{mnem} {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{arr}"),
         operands: vec![
             AsmOperandKind::InOut {
                 constraint: "vreg".to_owned(),
@@ -4067,7 +4138,7 @@ fn eval_ssa_const_u128(f: &wz_ir::Function, val: ValueId, depth: u8) -> Option<u
             {
                 v &= (1u128 << src_bits) - 1;
             }
-            let bits = meta.ty.int_bits().unwrap_or(128);
+            let bits = meta.ty.int_bits()?;
             let mask = if bits >= 128 {
                 u128::MAX
             } else {
@@ -4102,17 +4173,40 @@ fn eval_ssa_const_u128(f: &wz_ir::Function, val: ValueId, depth: u8) -> Option<u
             };
             Some(signed & dst_mask)
         }
-        Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Add | Opcode::Sub => {
+        Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Shl
+        | Opcode::LShr => {
             let a = eval_ssa_const_u128(f, ValueId::new(*ops.first()?), depth - 1)?;
             let b = eval_ssa_const_u128(f, ValueId::new(*ops.get(1)?), depth - 1)?;
-            Some(match inst.op {
+            let bits = meta.ty.int_bits()?;
+            let mask = if bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            let raw = match inst.op {
                 Opcode::And => a & b,
                 Opcode::Or => a | b,
                 Opcode::Xor => a ^ b,
                 Opcode::Add => a.wrapping_add(b),
                 Opcode::Sub => a.wrapping_sub(b),
+                Opcode::Mul => a.wrapping_mul(b),
+                Opcode::Shl => {
+                    let sh = b & (u128::from(bits.saturating_sub(1)));
+                    a.wrapping_shl(sh as u32)
+                }
+                Opcode::LShr => {
+                    let sh = b & (u128::from(bits.saturating_sub(1)));
+                    (a & mask).wrapping_shr(sh as u32)
+                }
                 _ => unreachable!(),
-            })
+            };
+            Some(raw & mask)
         }
         Opcode::Load => {
             let ptr_v = ValueId::new(*ops.first()?);
@@ -5100,7 +5194,11 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
                     },
                 };
                 if let Some(res) = bx.emit_inline_asm(asm_ty, asm_data) {
-                    return Some(bx.ssa(res, asm_ty));
+                    return Some(WzValue::Ssa {
+                        func: bx.func,
+                        val: res,
+                        ty: shape.wz_ty,
+                    });
                 }
             }
         }
@@ -5310,7 +5408,11 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
                     },
                 };
                 if let Some(res) = bx.emit_inline_asm(asm_ty, asm_data) {
-                    return Some(bx.ssa(res, asm_ty));
+                    return Some(WzValue::Ssa {
+                        func: bx.func,
+                        val: res,
+                        ty: shape.wz_ty,
+                    });
                 }
             }
         }
@@ -5724,7 +5826,7 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
 
 #[cfg(test)]
 mod tests {
-    use super::eval_ssa_const_u128;
+    use super::{eval_ssa_const_u128, match_unpacked_lane_i64, recover_packed_i64_or_splat, RecoveredVec64};
     use wz_ir::{CallingConv, InstFlags, ModuleBuilder, Opcode, TargetSpec, TypeId};
 
     #[test]
@@ -5749,5 +5851,69 @@ mod tests {
         assert_eq!(eval_ssa_const_u128(f, sext_v, 8), Some(0xFFFF));
         assert_eq!(eval_ssa_const_u128(f, masked_v, 8), Some(7));
         assert_eq!(eval_ssa_const_u128(f, zext_v, 8), Some(1));
+    }
+
+    #[test]
+    fn eval_ssa_const_u128_evaluates_packed_i64_splat_arith() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function("splat_eval", vec![], vec![TypeId::I64], CallingConv::Rust);
+        let (mul_splat, shl_or_splat, shr_val);
+        {
+            let mut fb = mb.build_function(fid);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c3 = fb.const_int(TypeId::I32, 3);
+            let z3 = fb.cast(Opcode::ZExt, c3, TypeId::I64);
+            let rep = fb.const_int(TypeId::I64, 0x0000_0001_0000_0001);
+            mul_splat = fb.binop(Opcode::Mul, InstFlags::NONE, z3, rep);
+            let sh32 = fb.const_int(TypeId::I64, 32);
+            let hi = fb.binop(Opcode::Shl, InstFlags::NONE, z3, sh32);
+            shl_or_splat = fb.binop(Opcode::Or, InstFlags::NONE, z3, hi);
+            shr_val = fb.binop(Opcode::LShr, InstFlags::NONE, shl_or_splat, sh32);
+            fb.ret(&[mul_splat]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(eval_ssa_const_u128(f, mul_splat, 8), Some(0x0000_0003_0000_0003));
+        assert_eq!(eval_ssa_const_u128(f, shl_or_splat, 8), Some(0x0000_0003_0000_0003));
+        assert_eq!(eval_ssa_const_u128(f, shr_val, 8), Some(3));
+    }
+
+    #[test]
+    fn recover_packed_i64_matches_unpacked_2s_lanes_and_splat() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "recover_2s",
+            vec![TypeId::I64, TypeId::I32],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (p0, p1, l0, l1);
+        {
+            let mut fb = mb.build_function(fid);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            p0 = fb.param(0);
+            p1 = fb.param(1);
+            let sh32 = fb.const_int(TypeId::I64, 32);
+            let hi = fb.binop(Opcode::LShr, InstFlags::NONE, p0, sh32);
+            l0 = fb.cast(Opcode::Trunc, p0, TypeId::I32);
+            l1 = fb.cast(Opcode::Trunc, hi, TypeId::I32);
+            fb.ret(&[p0]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(match_unpacked_lane_i64(f, l0, 0, 32), Some(p0));
+        assert_eq!(match_unpacked_lane_i64(f, l1, 1, 32), Some(p0));
+        assert!(matches!(
+            recover_packed_i64_or_splat(f, &[l0, l1], 32),
+            Some(RecoveredVec64::Ssa(v)) if v == p0
+        ));
+        assert!(matches!(
+            recover_packed_i64_or_splat(f, &[p1, p1], 32),
+            Some(RecoveredVec64::Splat(v)) if v == p1
+        ));
     }
 }

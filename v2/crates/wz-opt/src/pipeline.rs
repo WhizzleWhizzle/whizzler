@@ -406,6 +406,48 @@ impl FunctionAnalysisCache {
         self.scev.as_ref().unwrap()
     }
 
+    /// Returns `(&CfgInfo, &DomTree, &LoopForest, &ColdTierMap)` via split borrows with zero cloning.
+    pub(crate) fn cfg_dom_loops_cold_tiers(
+        &mut self,
+        func: &Function,
+        module: Option<&Module>,
+    ) -> (&CfgInfo, &DomTree, &LoopForest, &ColdTierMap) {
+        let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        let dom = self.dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        let loops = self
+            .loops
+            .get_or_insert_with(|| LoopForest::compute(func, cfg, dom));
+        let post_dom = self
+            .post_dom
+            .get_or_insert_with(|| PostDomTree::compute(func, cfg));
+        let cold_tiers = self.cold_tiers.get_or_insert_with(|| {
+            ColdTierMap::compute_with_cold_set(
+                func,
+                module,
+                self.cold_or_noreturn.as_deref(),
+                cfg,
+                post_dom,
+                loops,
+            )
+        });
+        (&*cfg, &*dom, &*loops, &*cold_tiers)
+    }
+
+    #[inline]
+    pub(crate) fn take_cfg_and_dom(&mut self) -> (Option<CfgInfo>, Option<DomTree>) {
+        (self.cfg.take(), self.dom.take())
+    }
+
+    #[inline]
+    pub(crate) fn restore_cfg_and_dom(&mut self, cfg: Option<CfgInfo>, dom: Option<DomTree>) {
+        if cfg.is_some() {
+            self.cfg = cfg;
+        }
+        if dom.is_some() {
+            self.dom = dom;
+        }
+    }
+
     pub fn cold_tiers(&mut self, func: &Function, module: Option<&Module>) -> &ColdTierMap {
         if self.cold_tiers.is_none() {
             let cfg = self.cfg.get_or_insert_with(|| CfgInfo::compute(func));
@@ -963,11 +1005,19 @@ impl OptPipeline {
         pipe.add_function_pass(CfgSimplifyPass);
         pipe.add_function_pass(DseAdcePass);
         if level == OptLevel::Aggressive {
+            // Dirty-gate trailing O3 cleanup (including Sccp/CfgSimplify/DseAdce so unfolded
+            // constant branches left by late InstCombine/GVN/SROA collapse immediately without
+            // re-sweeping untouched functions).
             pipe.add_function_then_cleanup(
                 InstCombinePass,
-                vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)],
+                vec![
+                    Box::new(SroaMem2RegPass),
+                    Box::new(GvnPass),
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                ],
             );
-            pipe.add_function_pass(CfgSimplifyPass);
         }
         // Re-run TailRecPass after late inlining/CFG/DSE cleanup so newly exposed
         // `Call (+ LifetimeEnd*); Return` sites become sibling `TailCall`s.
