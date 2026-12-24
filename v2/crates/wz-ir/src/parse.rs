@@ -3590,6 +3590,7 @@ fn resolve_function(
         linkage: pf.linkage,
         visibility: pf.visibility,
         address_significant: pf.address_significant,
+        pin_identity: false,
     };
 
     // Map blocks, slots, regions

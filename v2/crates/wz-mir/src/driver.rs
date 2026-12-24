@@ -24,7 +24,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use rustc_ast::expand::allocator::AllocatorMethod;
@@ -63,9 +63,12 @@ use rustc_target::spec::RelocModel;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    DataId, DataRelocKind as IrDataRelocKind, DataSection as IrDataSection, FuncEntry, GlobalRef,
-    Linkage as IrLinkage, Module as IrModule, Visibility as IrVisibility, encode_module,
-    print_module, verify_module,
+    AsmOperandKind, BlockId, CallTarget, DataId, DataObject as IrDataObject,
+    DataReloc as IrDataReloc, DataRelocKind as IrDataRelocKind, DataSection as IrDataSection,
+    EhAux, EhClause, FuncEntry, FuncId, Function as IrFunction, FunctionMeta as IrFunctionMeta,
+    GlobalRef, InstFlags, Linkage as IrLinkage, Module as IrModule, Opcode,
+    Signature as IrSignature, Visibility as IrVisibility, encode_module, print_module,
+    verify_module,
 };
 use wz_obj::{
     DataObject as ObjDataObject, DebugFile, DebugFormat, DebugInfo as ObjDebugInfo, DebugVariable,
@@ -95,8 +98,9 @@ use crate::lto::{
     partition_modules_balanced_disambiguated, select_reachable_modules,
 };
 use crate::pre_lto::{
-    ModuleSymbolSummary, WzModuleBuffer, WzModuleMeta, decode_wzlt_bundle_full,
-    decode_wzlt_summary, encode_wzlt_bundle_full,
+    ModuleSymbolSummary, WzModuleBuffer, WzModuleMeta, WzSymbolSummary, decode_wzlt_bundle_full,
+    decode_wzlt_reach_summary, decode_wzlt_summary, encode_wzlt_bundle_full,
+    encode_wzlt_bundle_with_meta,
 };
 use crate::pruning_loader::clear_prune_cache;
 use crate::rmeta_loader::{CachingMetadataLoader, clear_global_rmeta_cache};
@@ -5238,6 +5242,63 @@ impl WzTargetMachine {
 
     /// Runs this machine's optimizer over `module` with an explicit optional `WFC6`
     /// cache and intra-module worker thread count.
+    /// Runs an optimization closure over `module.ir` while pinning identity-sensitive
+    /// functions (`used_symbols`, `fn_link_sections`, `fn_aligns`) against ICF deletion/merging
+    /// and remapping `fn_link_sections` / `fn_aligns` if a pass (such as ICF) compacts `func_index`.
+    fn run_opt_preserving_fn_meta(
+        module: &mut WzModule,
+        run: impl FnOnce(&mut wz_ir::Module) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let has_meta = !module.used_symbols.is_empty()
+            || !module.fn_link_sections.is_empty()
+            || !module.fn_aligns.is_empty();
+        let mut saved_sections: Vec<(String, String)> = Vec::new();
+        let mut saved_aligns: Vec<(String, u32)> = Vec::new();
+        if has_meta {
+            let used_set: HashSet<&str> = module.used_symbols.iter().map(String::as_str).collect();
+            for func in &mut module.ir.functions {
+                let mut pin = used_set.contains(func.name.as_str());
+                if let Some(sec) = module.fn_link_sections.get(&func.id) {
+                    saved_sections.push((func.name.clone(), sec.clone()));
+                    pin = true;
+                }
+                if let Some(&align) = module.fn_aligns.get(&func.id) {
+                    saved_aligns.push((func.name.clone(), align));
+                    pin = true;
+                }
+                if pin {
+                    func.meta.pin_identity = true;
+                }
+            }
+        }
+        let res = run(&mut module.ir);
+        if has_meta {
+            let mut name_to_fid: FxHashMap<&str, wz_ir::FuncId> =
+                FxHashMap::with_capacity_and_hasher(module.ir.functions.len(), Default::default());
+            for func in &mut module.ir.functions {
+                func.meta.pin_identity = false;
+                name_to_fid.insert(func.name.as_str(), func.id);
+            }
+            if !saved_sections.is_empty() {
+                module.fn_link_sections.clear();
+                for (name, sec) in saved_sections {
+                    if let Some(&fid) = name_to_fid.get(name.as_str()) {
+                        module.fn_link_sections.insert(fid, sec);
+                    }
+                }
+            }
+            if !saved_aligns.is_empty() {
+                module.fn_aligns.clear();
+                for (name, align) in saved_aligns {
+                    if let Some(&fid) = name_to_fid.get(name.as_str()) {
+                        module.fn_aligns.insert(fid, align);
+                    }
+                }
+            }
+        }
+        res
+    }
+
     pub fn optimize_module_with_cache_and_threads(
         &self,
         module: &mut WzModule,
@@ -5245,8 +5306,10 @@ impl WzTargetMachine {
         cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
-        self.optimizer
-            .optimize_with_cache_and_threads(&mut module.ir, opt_level, cache, threads.max(1))?;
+        Self::run_opt_preserving_fn_meta(module, |ir| {
+            self.optimizer
+                .optimize_with_cache_and_threads(ir, opt_level, cache, threads.max(1))
+        })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
             module.debug.invalidate_ir_anchors();
         }
@@ -5300,12 +5363,14 @@ impl WzTargetMachine {
         } else {
             active_content_cache()
         };
-        self.optimizer.optimize_pre_lto_with_threads(
-            &mut module.ir,
-            opt_level,
-            cache.as_deref(),
-            threads.max(1),
-        )?;
+        Self::run_opt_preserving_fn_meta(module, |ir| {
+            self.optimizer.optimize_pre_lto_with_threads(
+                ir,
+                opt_level,
+                cache.as_deref(),
+                threads.max(1),
+            )
+        })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
             module.debug.invalidate_ir_anchors();
         }
@@ -5326,12 +5391,14 @@ impl WzTargetMachine {
             active_content_cache()
         };
         module.pre_lto_only = false;
-        self.optimizer.optimize_post_lto_with_threads(
-            &mut module.ir,
-            opt_level,
-            cache.as_deref(),
-            threads.max(1),
-        )?;
+        Self::run_opt_preserving_fn_meta(module, |ir| {
+            self.optimizer.optimize_post_lto_with_threads(
+                ir,
+                opt_level,
+                cache.as_deref(),
+                threads.max(1),
+            )
+        })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
             module.debug.invalidate_ir_anchors();
         }
@@ -5351,12 +5418,14 @@ impl WzTargetMachine {
             active_content_cache()
         };
         module.pre_lto_only = false;
-        self.optimizer.optimize_post_lto_early_with_threads(
-            &mut module.ir,
-            opt_level,
-            cache.as_deref(),
-            threads.max(1),
-        )?;
+        Self::run_opt_preserving_fn_meta(module, |ir| {
+            self.optimizer.optimize_post_lto_early_with_threads(
+                ir,
+                opt_level,
+                cache.as_deref(),
+                threads.max(1),
+            )
+        })?;
         if opt_level != OptLevel::None && !self.optimizer.preserves_inst_ids() {
             module.debug.invalidate_ir_anchors();
         }
@@ -5375,12 +5444,14 @@ impl WzTargetMachine {
         } else {
             active_content_cache()
         };
-        self.optimizer.optimize_post_lto_late_with_threads(
-            &mut module.ir,
-            opt_level,
-            cache.as_deref(),
-            threads.max(1),
-        )
+        Self::run_opt_preserving_fn_meta(module, |ir| {
+            self.optimizer.optimize_post_lto_late_with_threads(
+                ir,
+                opt_level,
+                cache.as_deref(),
+                threads.max(1),
+            )
+        })
     }
 }
 
@@ -6172,33 +6243,45 @@ fn rlib_contains_lazy_stub(path: &std::path::Path) -> bool {
     })
 }
 
-struct ScannedArchive {
+struct PendingWzirMember {
+    member_name: String,
+    bytes: Vec<u8>,
+    summary: Option<WzSymbolSummary>,
+}
+
+struct ScannedLazyArchive {
     cnum: rustc_hir::def_id::CrateNum,
     crate_name: String,
     has_wzir: bool,
     all_wzir_lazy: bool,
-    wzir_modules: Vec<LtoInputModule>,
+    pending_wzir: Vec<PendingWzirMember>,
     native_members: Vec<(String, Vec<u8>)>,
     native_undefs: Vec<String>,
 }
 
-fn scan_rlib_archive(
+struct ScannedArchive {
+    has_wzir: bool,
+    wzir_modules: Vec<LtoInputModule>,
+    native_undefs: Vec<String>,
+}
+
+fn scan_rlib_archive_lazy(
     cnum: rustc_hir::def_id::CrateNum,
     crate_name: String,
     rlib_path: PathBuf,
     parse_wzir: bool,
-) -> Result<ScannedArchive, String> {
+) -> Result<ScannedLazyArchive, String> {
     let bytes = fs::read(&rlib_path)
         .map_err(|e| format!("failed to read rlib `{}`: {e}", rlib_path.display()))?;
     let members = match parse_ar_members(&bytes) {
         Ok(m) => m,
         Err(_) => {
-            return Ok(ScannedArchive {
+            return Ok(ScannedLazyArchive {
                 cnum,
                 crate_name,
                 has_wzir: false,
                 all_wzir_lazy: false,
-                wzir_modules: Vec::new(),
+                pending_wzir: Vec::new(),
                 native_members: Vec::new(),
                 native_undefs: Vec::new(),
             });
@@ -6208,7 +6291,6 @@ fn scan_rlib_archive(
     let mut has_wzir = false;
     let mut all_wzir_lazy = true;
     let mut raw_wzir_members: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut wzir_modules = Vec::new();
     let mut native_slices: Vec<(String, &[u8])> = Vec::new();
     let mut native_undefs = Vec::new();
 
@@ -6229,6 +6311,11 @@ fn scan_rlib_archive(
                 .is_some();
             if !is_lazy {
                 all_wzir_lazy = false;
+                if !parse_wzir {
+                    // Mixed `[lazy, eager, ...]` archive under lazy-only mode: discard
+                    // earlier lazy payloads immediately since this archive will not be absorbed.
+                    raw_wzir_members.clear();
+                }
             }
             if parse_wzir || all_wzir_lazy {
                 raw_wzir_members.push((member.name, wzir_bytes));
@@ -6256,34 +6343,207 @@ fn scan_rlib_archive(
     } else {
         Vec::new()
     };
-    if parse_wzir || all_wzir_lazy {
-        for (member_name, wzir_bytes) in raw_wzir_members {
-            let (ir, mut meta) = decode_wzlt_bundle_full(&wzir_bytes).map_err(|e| {
-                format!(
-                    "failed to decode WZLT in `{}` member `{member_name}`: {e}",
-                    rlib_path.display()
-                )
-            })?;
-            if meta.module_name.is_empty() {
-                meta.module_name = format!("{crate_name}.{member_name}");
-            }
-            wzir_modules.push(LtoInputModule {
-                crate_name: crate_name.clone(),
-                is_local: false,
-                ir,
-                meta,
-            });
-        }
-    }
-    Ok(ScannedArchive {
+    let pending_wzir = if parse_wzir || all_wzir_lazy {
+        raw_wzir_members
+            .into_iter()
+            .map(|(member_name, wzir_bytes)| {
+                let summary = decode_wzlt_reach_summary(&wzir_bytes);
+                PendingWzirMember {
+                    member_name,
+                    bytes: wzir_bytes,
+                    summary,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(ScannedLazyArchive {
         cnum,
         crate_name,
         has_wzir,
         all_wzir_lazy,
-        wzir_modules,
+        pending_wzir,
         native_members,
         native_undefs,
     })
+}
+
+fn scan_rlib_archive(
+    cnum: rustc_hir::def_id::CrateNum,
+    crate_name: String,
+    rlib_path: PathBuf,
+    parse_wzir: bool,
+) -> Result<ScannedArchive, String> {
+    let lazy = scan_rlib_archive_lazy(cnum, crate_name, rlib_path.clone(), parse_wzir)?;
+    let mut wzir_modules = Vec::with_capacity(lazy.pending_wzir.len());
+    for pending in lazy.pending_wzir {
+        let (ir, mut meta) = decode_wzlt_bundle_full(&pending.bytes).map_err(|e| {
+            format!(
+                "failed to decode WZLT in `{}` member `{}`: {e}",
+                rlib_path.display(),
+                pending.member_name
+            )
+        })?;
+        if meta.module_name.is_empty() {
+            meta.module_name = format!("{}.{}", lazy.crate_name, pending.member_name);
+        }
+        wzir_modules.push(LtoInputModule {
+            crate_name: lazy.crate_name.clone(),
+            is_local: false,
+            ir,
+            meta,
+        });
+    }
+    Ok(ScannedArchive {
+        has_wzir: lazy.has_wzir,
+        wzir_modules,
+        native_undefs: lazy.native_undefs,
+    })
+}
+
+fn symbol_name_variants(name: &str) -> impl Iterator<Item = &str> {
+    let stripped_v = name.strip_prefix('\x01');
+    let base = stripped_v.unwrap_or(name);
+    let stripped_u = base.strip_prefix('_');
+    let stripped_imp = base.strip_prefix("__imp_");
+    [Some(name), stripped_v, stripped_u, stripped_imp]
+        .into_iter()
+        .flatten()
+}
+
+/// Fast conservative BFS reachability filter over compact [`WzSymbolSummary`] records.
+///
+/// `local_summaries` holds already-decoded modules (local lazy CGUs and any legacy `.rlib`
+/// members lacking `ReachSummary`). Returns a `Vec<bool>` aligned with `pending_summaries`
+/// marking every `.rlib` member that must be fully decoded for cross-crate LTO.
+fn select_reachable_rlib_members<'a>(
+    local_summaries: &'a [WzSymbolSummary],
+    pending_summaries: &'a [WzSymbolSummary],
+    external_roots: &HashSet<String>,
+) -> Vec<bool> {
+    let n_local = local_summaries.len();
+    let total = n_local + pending_summaries.len();
+    if pending_summaries.is_empty() {
+        return Vec::new();
+    }
+
+    let all_summaries: Vec<&'a WzSymbolSummary> = local_summaries
+        .iter()
+        .chain(pending_summaries.iter())
+        .collect();
+
+    let mut sym_owners: FxHashMap<&'a str, Vec<usize>> = FxHashMap::default();
+    let mut sym_g_edges: FxHashMap<&'a str, Vec<&'a [String]>> = FxHashMap::default();
+    let mut sym_l_edges: FxHashMap<&'a str, Vec<(usize, &'a [u32])>> = FxHashMap::default();
+
+    for (m, &s) in all_summaries.iter().enumerate() {
+        for name in &s.defined_funcs {
+            sym_owners.entry(name.as_str()).or_default().push(m);
+        }
+        for name in &s.defined_data {
+            sym_owners.entry(name.as_str()).or_default().push(m);
+        }
+        for (alias_name, _) in &s.aliases {
+            sym_owners.entry(alias_name.as_str()).or_default().push(m);
+        }
+        for (def_name, refs) in &s.def_refs {
+            sym_g_edges
+                .entry(def_name.as_str())
+                .or_default()
+                .push(refs.as_slice());
+        }
+        for (def_name, lrefs) in &s.def_local_refs {
+            sym_l_edges
+                .entry(def_name.as_str())
+                .or_default()
+                .push((m, lrefs.as_slice()));
+        }
+    }
+
+    let mut live = vec![false; total];
+    let mut visited_g: FxHashSet<&'a str> = FxHashSet::default();
+    let mut visited_l: FxHashSet<(usize, u32)> = FxHashSet::default();
+    let mut global_q: VecDeque<&'a str> = VecDeque::new();
+    let mut local_q: VecDeque<(usize, u32)> = VecDeque::new();
+
+    let enqueue_global =
+        |name: &str, visited_g: &mut FxHashSet<&'a str>, global_q: &mut VecDeque<&'a str>| {
+            for cand in symbol_name_variants(name) {
+                if let Some((&k, _)) = sym_owners.get_key_value(cand)
+                    && visited_g.insert(k)
+                {
+                    global_q.push_back(k);
+                }
+            }
+        };
+    let enqueue_local = |m: usize,
+                         lid: u32,
+                         visited_l: &mut FxHashSet<(usize, u32)>,
+                         local_q: &mut VecDeque<(usize, u32)>| {
+        if visited_l.insert((m, lid)) {
+            local_q.push_back((m, lid));
+        }
+    };
+
+    for root in external_roots {
+        enqueue_global(root.as_str(), &mut visited_g, &mut global_q);
+    }
+    for (m, &s) in all_summaries.iter().enumerate() {
+        if s.has_global_asm {
+            live[m] = true;
+        }
+        for u in &s.used_symbols {
+            live[m] = true;
+            enqueue_global(u.as_str(), &mut visited_g, &mut global_q);
+        }
+        for r in &s.root_link_section_syms {
+            live[m] = true;
+            enqueue_global(r.as_str(), &mut visited_g, &mut global_q);
+        }
+        for &lid in &s.root_local_nodes {
+            live[m] = true;
+            enqueue_local(m, lid, &mut visited_l, &mut local_q);
+        }
+    }
+
+    while !global_q.is_empty() || !local_q.is_empty() {
+        while let Some(sym) = global_q.pop_front() {
+            if let Some(owners) = sym_owners.get(sym) {
+                for &m in owners {
+                    live[m] = true;
+                }
+            }
+            if let Some(g_lists) = sym_g_edges.get(sym) {
+                for &gs in g_lists {
+                    for g in gs {
+                        enqueue_global(g.as_str(), &mut visited_g, &mut global_q);
+                    }
+                }
+            }
+            if let Some(l_lists) = sym_l_edges.get(sym) {
+                for &(m, ls) in l_lists {
+                    live[m] = true;
+                    for &lid in ls {
+                        enqueue_local(m, lid, &mut visited_l, &mut local_q);
+                    }
+                }
+            }
+        }
+        while let Some((m, lid)) = local_q.pop_front() {
+            live[m] = true;
+            if let Some((gs, ls)) = all_summaries[m].local_nodes.get(lid as usize) {
+                for g in gs {
+                    enqueue_global(g.as_str(), &mut visited_g, &mut global_q);
+                }
+                for &nl in ls {
+                    enqueue_local(m, nl, &mut visited_l, &mut local_q);
+                }
+            }
+        }
+    }
+
+    live.split_off(n_local)
 }
 
 fn add_standard_runtime_roots(roots: &mut HashSet<String>) {
@@ -6494,10 +6754,10 @@ fn materialize_cross_crate_lto(
     let num_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let scanned_res: Vec<Result<ScannedArchive, String>> = if rlib_jobs.len() <= 4 {
+    let scanned_res: Vec<Result<ScannedLazyArchive, String>> = if rlib_jobs.len() <= 4 {
         rlib_jobs
             .into_iter()
-            .map(|(cnum, cname, path)| scan_rlib_archive(cnum, cname, path, absorb_eager))
+            .map(|(cnum, cname, path)| scan_rlib_archive_lazy(cnum, cname, path, absorb_eager))
             .collect()
     } else {
         let workers = num_cpus.min(rlib_jobs.len()).clamp(1, 16);
@@ -6509,7 +6769,12 @@ fn materialize_cross_crate_lto(
                     chunk
                         .iter()
                         .map(|(cnum, cname, path)| {
-                            scan_rlib_archive(*cnum, cname.clone(), path.clone(), absorb_eager)
+                            scan_rlib_archive_lazy(
+                                *cnum,
+                                cname.clone(),
+                                path.clone(),
+                                absorb_eager,
+                            )
                         })
                         .collect::<Vec<_>>()
                 }));
@@ -6665,6 +6930,7 @@ fn materialize_cross_crate_lto(
     }
 
     let mut n_native_undefs = 0usize;
+    let mut pending_rlib_members: Vec<(String, PendingWzirMember)> = Vec::new();
     for mut arch in scanned {
         n_native_undefs += arch.native_undefs.len();
         external_roots.extend(arch.native_undefs.drain(..));
@@ -6682,10 +6948,145 @@ fn materialize_cross_crate_lto(
                     temp_archives,
                 )?;
             }
-            lto_inputs.append(&mut arch.wzir_modules);
+            for pm in arch.pending_wzir {
+                pending_rlib_members.push((arch.crate_name.clone(), pm));
+            }
         }
     }
     crate::lto::expand_root_name_variants(&mut external_roots);
+
+    // 3b. Lazy `.rlib` symbol-summary pruning: decode `WZLT` payloads in parallel ONLY
+    //     for members reachable from local/external/used/link-section/global-asm roots.
+    //     Any legacy member lacking `ReachSummary` is decoded first so its outgoing edges
+    //     still participate soundly in reachability before pruning summarized members.
+    let rlib_total = pending_rlib_members.len();
+    let mut rlib_pruned = 0usize;
+    if !pending_rlib_members.is_empty() {
+        let decode_member =
+            |crate_name: String, pm: PendingWzirMember| -> Result<LtoInputModule, String> {
+                let (ir, mut meta) = decode_wzlt_bundle_full(&pm.bytes).map_err(|e| {
+                    format!(
+                        "failed to decode WZLT in `{crate_name}` member `{}`: {e}",
+                        pm.member_name
+                    )
+                })?;
+                if meta.module_name.is_empty() {
+                    meta.module_name = format!("{crate_name}.{}", pm.member_name);
+                }
+                Ok(LtoInputModule {
+                    crate_name,
+                    is_local: false,
+                    ir,
+                    meta,
+                })
+            };
+        let decode_indexed_parallel =
+            |jobs: Vec<(usize, String, PendingWzirMember)>| -> Result<Vec<(usize, LtoInputModule)>, String> {
+                if jobs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if jobs.len() <= 2 {
+                    return jobs
+                        .into_iter()
+                        .map(|(i, cn, pm)| decode_member(cn, pm).map(|im| (i, im)))
+                        .collect();
+                }
+                let workers = num_cpus.min(jobs.len()).clamp(1, 16);
+                let first_err: Mutex<Option<String>> = Mutex::new(None);
+                let queue: Mutex<VecDeque<(usize, String, PendingWzirMember)>> =
+                    Mutex::new(jobs.into_iter().collect());
+                let done: Mutex<Vec<(usize, LtoInputModule)>> = Mutex::new(Vec::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                break;
+                            }
+                            let next = queue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pop_front();
+                            let Some((orig_i, cn, pm)) = next else {
+                                break;
+                            };
+                            match decode_member(cn, pm) {
+                                Ok(im) => {
+                                    done.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((orig_i, im));
+                                }
+                                Err(e) => {
+                                    let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+                Ok(done.into_inner().unwrap_or_else(|e| e.into_inner()))
+            };
+
+        let mut decoded_slots: Vec<Option<LtoInputModule>> =
+            (0..rlib_total).map(|_| None).collect();
+        let mut legacy_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
+        let mut summarized_jobs: Vec<(usize, String, PendingWzirMember)> = Vec::new();
+        for (idx, (cn, pm)) in pending_rlib_members.into_iter().enumerate() {
+            if pm.summary.is_some() {
+                summarized_jobs.push((idx, cn, pm));
+            } else {
+                legacy_jobs.push((idx, cn, pm));
+            }
+        }
+
+        let mut seed_summaries: Vec<WzSymbolSummary> = lto_inputs
+            .iter()
+            .map(|im| WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta))
+            .collect();
+        for (orig_i, im) in decode_indexed_parallel(legacy_jobs)? {
+            seed_summaries.push(WzSymbolSummary::from_ir_and_meta(&im.ir, &im.meta));
+            decoded_slots[orig_i] = Some(im);
+        }
+
+        if !summarized_jobs.is_empty() {
+            let pending_summaries: Vec<WzSymbolSummary> = summarized_jobs
+                .iter()
+                .map(|(_, _, pm)| pm.summary.clone().expect("filtered to summarized"))
+                .collect();
+            let live_mask = select_reachable_rlib_members(
+                &seed_summaries,
+                &pending_summaries,
+                &external_roots,
+            );
+            drop(pending_summaries);
+            let live_jobs: Vec<(usize, String, PendingWzirMember)> = summarized_jobs
+                .into_iter()
+                .zip(live_mask)
+                .filter_map(|(job, is_live)| {
+                    if is_live {
+                        Some(job)
+                    } else {
+                        rlib_pruned += 1;
+                        None
+                    }
+                })
+                .collect();
+            for (orig_i, im) in decode_indexed_parallel(live_jobs)? {
+                decoded_slots[orig_i] = Some(im);
+            }
+        }
+
+        // Append in original deterministic archive/member order so tie-breaking matches
+        // eager archive decoding identically.
+        for im in decoded_slots.into_iter().flatten() {
+            lto_inputs.push(im);
+        }
+    }
 
     // 4. Demand-driven cross-crate reachability + dead-module pruning.
     let lto_log_path = std::env::var_os("WHIZZLER_LTO_LOG");
@@ -6707,32 +7108,33 @@ fn materialize_cross_crate_lto(
     let reach_ms = t_reach.elapsed().as_millis();
     // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
     // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
-    // parallel strictly over the live reachable subset before partitioning and ThinLTO
-    // import planning so `module_inst_weight` and `count_import_insts` see clean SSA IR.
+    // parallel strictly over live unoptimized modules (skipping modules that already set
+    // `WZLT_FLAG_PRE_LTO_DONE` during rlib compilation).
+    let mut pre_opt_skipped = 0usize;
     if !reachable.is_empty() && tm.opt_level != OptLevel::None {
-        let pre_threads = num_cpus.clamp(1, 16).min(reachable.len());
-        let first_err: Mutex<Option<String>> = Mutex::new(None);
-        let opt_ref = tm.optimizer.as_ref();
-        let level = tm.opt_level;
-        // Sort largest modules first so work-stealing eliminates straggler tails.
-        let mut order: Vec<usize> = (0..reachable.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(reachable[i].ir.functions.len()));
-        // Partition mutable slices into individually owned slots via a Mutex queue.
-        let mut slots: Vec<Option<crate::lto::LtoInputModule>> =
-            reachable.into_iter().map(Some).collect();
-        let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> = Mutex::new(
-            order
-                .into_iter()
-                .rev()
-                .filter_map(|i| slots[i].take().map(|m| (i, m)))
-                .collect(),
-        );
-        let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
-            Mutex::new(Vec::with_capacity(slots.len()));
-        std::thread::scope(|scope| {
-            for _ in 0..pre_threads {
-                scope.spawn(|| {
-                    loop {
+        let mut already_done: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
+        let mut need_pre_opt: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
+        for (orig_i, im) in reachable.into_iter().enumerate() {
+            if im.meta.pre_lto_optimized {
+                pre_opt_skipped += 1;
+                already_done.push((orig_i, im));
+            } else {
+                need_pre_opt.push((orig_i, im));
+            }
+        }
+        if !need_pre_opt.is_empty() {
+            let pre_threads = num_cpus.clamp(1, 16).min(need_pre_opt.len());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let opt_ref = tm.optimizer.as_ref();
+            let level = tm.opt_level;
+            // Sort largest modules first so work-stealing eliminates straggler tails.
+            need_pre_opt.sort_by_key(|(_, im)| im.ir.functions.len());
+            let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> = Mutex::new(need_pre_opt);
+            let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
+                Mutex::new(Vec::with_capacity(already_done.len() + pre_threads));
+            std::thread::scope(|scope| {
+                for _ in 0..pre_threads {
+                    scope.spawn(|| loop {
                         if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                             break;
                         }
@@ -6752,22 +7154,25 @@ fn materialize_cross_crate_lto(
                             }
                             break;
                         }
+                        im.meta.pre_lto_optimized = true;
                         gc_dead_module_items(&mut im.ir, &mut im.meta, None);
-                        done.lock().unwrap_or_else(|e| e.into_inner()).push((orig_i, im));
-                    }
-                });
+                        done.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((orig_i, im));
+                    });
+                }
+            });
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
             }
-        });
-        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(err);
+            already_done.extend(done.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
-        let mut finished = done.into_inner().unwrap_or_else(|e| e.into_inner());
-        finished.sort_by_key(|(i, _)| *i);
-        reachable = finished.into_iter().map(|(_, im)| im).collect();
+        already_done.sort_by_key(|(i, _)| *i);
+        reachable = already_done.into_iter().map(|(_, im)| im).collect();
     }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
         reachable.len(),
         external_roots.len(),
     ));
@@ -6806,20 +7211,10 @@ fn materialize_cross_crate_lto(
         gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
         post_meta.apply_to(&mut wz_mod);
 
-        let obj_bytes = tm
-            .emitter
-            .emit_wz_object_with_mono_and_threads(
-                &wz_mod,
-                &wz_mod.ir.target,
-                &opts,
-                None,
-                None,
-                fat_threads,
-            )
-            .map_err(|e| format!("FatLTO emission failed: {e}"))?;
+        demote_available_externally_in_place(&mut wz_mod.ir);
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
-        fs::write(&path, &obj_bytes)
-            .map_err(|e| format!("failed to write FatLTO object `{}`: {e}", path.display()))?;
+        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path)
+            .map_err(|e| format!("FatLTO emission failed: {e}"))?;
         vec![CompiledModule {
             name: saved_name,
             kind: ModuleKind::Regular,
@@ -6904,6 +7299,503 @@ fn materialize_cross_crate_lto(
     Ok(())
 }
 
+/// Emits or fetches from `WFC6_NS_OBJECT` a native-only object for an LTO partition
+/// or FatLTO module, attaching `WFC6_NS_MONO_BODY` metadata when enabled (respecting
+/// the ARM64 `-O0` guard) and passing `threads` into the backend emitter.
+fn write_native_object_cached(
+    tm: &WzTargetMachine,
+    opts: &EmitOptions,
+    wz_mod: &WzModule,
+    threads: usize,
+    out_path: &Path,
+) -> Result<(), String> {
+    let emitter = tm.emitter.as_ref();
+    let obj_cache = active_object_cache();
+    let explicit_mono = std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
+        .ok()
+        .as_deref()
+        .is_some_and(wz_runtime::keyword_flag_is_on);
+    let need_mono = is_mono_cache_enabled()
+        && active_content_cache().is_some()
+        && (wz_mod.ir.target.arch != Arch::AArch64
+            || opts.opt_level != OptLevel::None
+            || explicit_mono);
+    let build_id = if obj_cache.is_some() || need_mono {
+        compiler_build_id(tm.settings.rustc_version)
+    } else {
+        None
+    };
+    let cache_key = obj_cache.as_ref().and_then(|_| {
+        build_id.map(|bid| {
+            object_cache_key_with_kind(
+                &bid,
+                &tm.settings,
+                &wz_mod.ir.target,
+                emitter,
+                opts,
+                wz_mod,
+                ObjectArtifactKind::NativeOnly,
+                None,
+            )
+        })
+    });
+    if let (Some(c), Some(k)) = (&obj_cache, cache_key)
+        && let Some(hit) = c.get(WFC6_NS_OBJECT, k)
+    {
+        return fs::write(out_path, hit.as_bytes()).map_err(|e| {
+            format!(
+                "failed to write cached object `{}`: {e}",
+                out_path.display()
+            )
+        });
+    }
+    let mono_info = if need_mono {
+        build_id.map(|bid| {
+            let unwind_model = match wz_mod.ir.target.os {
+                Os::Windows => "win64_seh",
+                Os::MacOs => "macho_compact",
+                _ => "eh_frame",
+            };
+            MonoEmitInfo {
+                build_id: bid,
+                cpu_tune: tm.settings.target_cpu.clone(),
+                reloc_model: tm.settings.reloc_model.clone(),
+                unwind_model: unwind_model.to_owned(),
+            }
+        })
+    } else {
+        None
+    };
+    let obj_bytes = emitter.emit_wz_object_with_mono_and_threads(
+        wz_mod,
+        &wz_mod.ir.target,
+        opts,
+        None,
+        mono_info.as_ref(),
+        threads.max(1),
+    )?;
+    if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
+        let shared: Arc<[u8]> = obj_bytes.into();
+        c.put(WFC6_NS_OBJECT, k, Arc::clone(&shared));
+        fs::write(out_path, &*shared).map_err(|e| {
+            format!("failed to write object `{}`: {e}", out_path.display())
+        })
+    } else {
+        fs::write(out_path, &obj_bytes).map_err(|e| {
+            format!("failed to write object `{}`: {e}", out_path.display())
+        })
+    }
+}
+
+/// Builds a compact immutable `IrModule` snapshot containing only the functions named in
+/// `needed`, their transitively referenced `Internal`/`Private` helpers, referenced
+/// private `Rodata` objects, and lightweight shells for referenced global items.
+/// Allows Phase A of `emit_partitions_parallel` to run `import_thin_functions` in parallel
+/// without deep-cloning every partition.
+fn build_thin_export_snapshot(
+    src_ir: &IrModule,
+    src_ext_data: &FxHashSet<DataId>,
+    needed: &FxHashSet<String>,
+) -> (IrModule, FxHashSet<DataId>) {
+    let mut snap = IrModule::new(src_ir.target);
+    let mut snap_ext_data: FxHashSet<DataId> = FxHashSet::default();
+
+    let mut fn_by_name: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(src_ir.functions.len(), Default::default());
+    for (fi, f) in src_ir.functions.iter().enumerate() {
+        if f.meta.linkage == IrLinkage::AvailableExternally {
+            continue;
+        }
+        fn_by_name.entry(f.name.as_str()).or_insert(fi);
+    }
+
+    let mut cloned_fn_set: FxHashSet<usize> = FxHashSet::default();
+    let mut fn_queue: VecDeque<usize> = VecDeque::new();
+    let mut ext_fn_set: FxHashSet<FuncId> = FxHashSet::default();
+    let mut cloned_data_set: FxHashSet<usize> = FxHashSet::default();
+    let mut shell_data_set: FxHashSet<usize> = FxHashSet::default();
+    let mut data_queue: VecDeque<(usize, usize)> = VecDeque::new();
+
+    for name in needed {
+        if let Some(&fi) = fn_by_name.get(name.as_str())
+            && cloned_fn_set.insert(fi)
+        {
+            fn_queue.push_back(fi);
+        }
+    }
+
+    let visit_func_ref = |sfid: FuncId,
+                          cloned_fn_set: &mut FxHashSet<usize>,
+                          fn_queue: &mut VecDeque<usize>,
+                          ext_fn_set: &mut FxHashSet<FuncId>| {
+        match src_ir.func_index.get(sfid.index()).copied() {
+            Some(FuncEntry::Defined(rfi)) => {
+                let rfi_u = rfi as usize;
+                let rf = &src_ir.functions[rfi_u];
+                if cloned_fn_set.contains(&rfi_u) {
+                    return;
+                }
+                if matches!(
+                    rf.meta.linkage,
+                    IrLinkage::External | IrLinkage::LinkOnceOdr | IrLinkage::WeakOdr
+                ) {
+                    ext_fn_set.insert(sfid);
+                } else if cloned_fn_set.insert(rfi_u) {
+                    fn_queue.push_back(rfi_u);
+                }
+            }
+            Some(FuncEntry::Extern(_)) => {
+                ext_fn_set.insert(sfid);
+            }
+            None => {}
+        }
+    };
+    let visit_data_ref = |sdid: DataId,
+                          depth: usize,
+                          cloned_data_set: &mut FxHashSet<usize>,
+                          shell_data_set: &mut FxHashSet<usize>,
+                          data_queue: &mut VecDeque<(usize, usize)>| {
+        let di = sdid.index();
+        let Some(sd) = src_ir.data_objects.get(di) else {
+            return;
+        };
+        let is_global_vis = src_ext_data.contains(&sdid)
+            || matches!(
+                sd.linkage,
+                IrLinkage::External | IrLinkage::LinkOnceOdr | IrLinkage::WeakOdr
+            );
+        if is_global_vis || depth > 4 || sd.section != IrDataSection::Rodata || sd.writable {
+            if !cloned_data_set.contains(&di) {
+                shell_data_set.insert(di);
+            }
+        } else if cloned_data_set.insert(di) {
+            shell_data_set.remove(&di);
+            data_queue.push_back((di, depth));
+        }
+    };
+
+    while !fn_queue.is_empty() || !data_queue.is_empty() {
+        while let Some(fi) = fn_queue.pop_front() {
+            let func = &src_ir.functions[fi];
+            if let Some(pers) = func.meta.personality {
+                visit_func_ref(pers, &mut cloned_fn_set, &mut fn_queue, &mut ext_fn_set);
+            }
+            for bi in 0..func.blocks.len() {
+                for iid in func.block_insts(BlockId::from_usize(bi)) {
+                    let inst = func.insts[iid.index()];
+                    match inst.op {
+                        Opcode::AddrOfGlobal if inst.ops_len == 1 => {
+                            let raw = func.operand_pool[inst.ops_start as usize];
+                            if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                                visit_func_ref(
+                                    FuncId::new(raw),
+                                    &mut cloned_fn_set,
+                                    &mut fn_queue,
+                                    &mut ext_fn_set,
+                                );
+                            } else {
+                                visit_data_ref(
+                                    DataId::new(raw),
+                                    0,
+                                    &mut cloned_data_set,
+                                    &mut shell_data_set,
+                                    &mut data_queue,
+                                );
+                            }
+                        }
+                        Opcode::Call
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::Invoke => {
+                            if let Some(call) = func.aux_calls.get(inst.aux as usize)
+                                && let CallTarget::Direct(fid) = call.target
+                            {
+                                visit_func_ref(
+                                    fid,
+                                    &mut cloned_fn_set,
+                                    &mut fn_queue,
+                                    &mut ext_fn_set,
+                                );
+                            }
+                        }
+                        Opcode::LandingPad | Opcode::CatchSwitch => {
+                            if let Some(EhAux::LandingPad {
+                                personality,
+                                clauses,
+                                ..
+                            }) = func.aux_eh.get(inst.aux as usize)
+                            {
+                                visit_func_ref(
+                                    *personality,
+                                    &mut cloned_fn_set,
+                                    &mut fn_queue,
+                                    &mut ext_fn_set,
+                                );
+                                for clause in clauses {
+                                    match *clause {
+                                        EhClause::Catch(GlobalRef::Func(fid)) => visit_func_ref(
+                                            fid,
+                                            &mut cloned_fn_set,
+                                            &mut fn_queue,
+                                            &mut ext_fn_set,
+                                        ),
+                                        EhClause::Catch(GlobalRef::Data(did)) => visit_data_ref(
+                                            did,
+                                            0,
+                                            &mut cloned_data_set,
+                                            &mut shell_data_set,
+                                            &mut data_queue,
+                                        ),
+                                        EhClause::CatchAll => {}
+                                        EhClause::Filter(ref gs) => {
+                                            for &g in gs {
+                                                match g {
+                                                    GlobalRef::Func(fid) => visit_func_ref(
+                                                        fid,
+                                                        &mut cloned_fn_set,
+                                                        &mut fn_queue,
+                                                        &mut ext_fn_set,
+                                                    ),
+                                                    GlobalRef::Data(did) => visit_data_ref(
+                                                        did,
+                                                        0,
+                                                        &mut cloned_data_set,
+                                                        &mut shell_data_set,
+                                                        &mut data_queue,
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::InlineAsm => {
+                            if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                                for op in &asm.operands {
+                                    if let AsmOperandKind::Sym(g) = *op {
+                                        match g {
+                                            GlobalRef::Func(fid) => visit_func_ref(
+                                                fid,
+                                                &mut cloned_fn_set,
+                                                &mut fn_queue,
+                                                &mut ext_fn_set,
+                                            ),
+                                            GlobalRef::Data(did) => visit_data_ref(
+                                                did,
+                                                0,
+                                                &mut cloned_data_set,
+                                                &mut shell_data_set,
+                                                &mut data_queue,
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        while let Some((di, depth)) = data_queue.pop_front() {
+            for reloc in &src_ir.data_objects[di].relocs {
+                match reloc.target {
+                    GlobalRef::Data(tdid) => visit_data_ref(
+                        tdid,
+                        depth + 1,
+                        &mut cloned_data_set,
+                        &mut shell_data_set,
+                        &mut data_queue,
+                    ),
+                    GlobalRef::Func(tfid) => {
+                        visit_func_ref(tfid, &mut cloned_fn_set, &mut fn_queue, &mut ext_fn_set);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cloned_fn_vec: Vec<usize> = cloned_fn_set.into_iter().collect();
+    cloned_fn_vec.sort_unstable();
+    let mut ext_fn_vec: Vec<FuncId> = ext_fn_set.into_iter().collect();
+    ext_fn_vec.sort_by_key(|f| f.raw());
+    let mut all_data_vec: Vec<usize> = cloned_data_set
+        .iter()
+        .copied()
+        .chain(shell_data_set.iter().copied())
+        .collect();
+    all_data_vec.sort_unstable();
+
+    let mut f_remap: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+    let mut d_remap: FxHashMap<DataId, DataId> = FxHashMap::default();
+
+    for &fi in &cloned_fn_vec {
+        let sf = &src_ir.functions[fi];
+        let new_id = snap.define_function(
+            String::new(),
+            IrSignature::new(Vec::new(), Vec::new(), sf.sig.calling_conv),
+            Some(IrFunctionMeta::new(src_ir.target.features)),
+        );
+        f_remap.insert(sf.id, new_id);
+    }
+    for sfid in ext_fn_vec {
+        if f_remap.contains_key(&sfid) {
+            continue;
+        }
+        let (name, sig, linkage, visibility) = match src_ir.func_index.get(sfid.index()).copied() {
+            Some(FuncEntry::Defined(rfi)) => {
+                let rf = &src_ir.functions[rfi as usize];
+                (&rf.name, &rf.sig, rf.meta.linkage, rf.meta.visibility)
+            }
+            Some(FuncEntry::Extern(rei)) => {
+                let ext = &src_ir.extern_funcs[rei as usize];
+                (&ext.name, &ext.sig, ext.linkage, ext.visibility)
+            }
+            None => continue,
+        };
+        let new_id = snap.declare_extern_func(name.clone(), sig.clone());
+        if let FuncEntry::Extern(new_ei) = snap.func_index[new_id.index()] {
+            snap.extern_funcs[new_ei as usize].linkage = linkage;
+            snap.extern_funcs[new_ei as usize].visibility = visibility;
+        }
+        f_remap.insert(sfid, new_id);
+    }
+    for &di in &all_data_vec {
+        let sd = &src_ir.data_objects[di];
+        let new_did = DataId::from_usize(snap.data_objects.len());
+        d_remap.insert(DataId::from_usize(di), new_did);
+        if cloned_data_set.contains(&di) {
+            let mut cloned = sd.clone();
+            cloned.id = new_did;
+            cloned.relocs.clear();
+            snap.data_objects.push(cloned);
+        } else {
+            snap.data_objects.push(IrDataObject {
+                id: new_did,
+                name: sd.name.clone(),
+                align: sd.align,
+                section: sd.section,
+                linkage: sd.linkage,
+                visibility: sd.visibility,
+                writable: sd.writable,
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+            });
+            if src_ext_data.contains(&DataId::from_usize(di)) {
+                snap_ext_data.insert(new_did);
+            }
+        }
+    }
+
+    let remap_gref = |g: GlobalRef| -> Option<GlobalRef> {
+        match g {
+            GlobalRef::Func(fid) => f_remap.get(&fid).copied().map(GlobalRef::Func),
+            GlobalRef::Data(did) => d_remap.get(&did).copied().map(GlobalRef::Data),
+        }
+    };
+    for &di in &all_data_vec {
+        if !cloned_data_set.contains(&di) {
+            continue;
+        }
+        let sd = &src_ir.data_objects[di];
+        let target_did = d_remap[&DataId::from_usize(di)];
+        snap.data_objects[target_did.index()].relocs = sd
+            .relocs
+            .iter()
+            .filter_map(|r| {
+                Some(IrDataReloc {
+                    offset: r.offset,
+                    target: remap_gref(r.target)?,
+                    addend: r.addend,
+                    kind: r.kind,
+                })
+            })
+            .collect();
+    }
+    for &fi in &cloned_fn_vec {
+        let mut remapped: IrFunction = src_ir.functions[fi].clone();
+        let target_fid = f_remap[&remapped.id];
+        remapped.compact_aux_tables();
+        remapped.id = target_fid;
+        if let Some(pers) = remapped.meta.personality {
+            remapped.meta.personality = f_remap.get(&pers).copied();
+        }
+        for call in &mut remapped.aux_calls {
+            if let CallTarget::Direct(fid) = &mut call.target
+                && let Some(&mapped) = f_remap.get(fid)
+            {
+                *fid = mapped;
+            }
+        }
+        for eh in &mut remapped.aux_eh {
+            if let EhAux::LandingPad {
+                personality,
+                clauses,
+                ..
+            } = eh
+            {
+                if let Some(&mapped) = f_remap.get(personality) {
+                    *personality = mapped;
+                }
+                for clause in clauses {
+                    match clause {
+                        EhClause::Catch(g) => {
+                            if let Some(mapped) = remap_gref(*g) {
+                                *g = mapped;
+                            }
+                        }
+                        EhClause::CatchAll => {}
+                        EhClause::Filter(gs) => {
+                            for g in gs {
+                                if let Some(mapped) = remap_gref(*g) {
+                                    *g = mapped;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for asm in &mut remapped.aux_asm {
+            for op in &mut asm.operands {
+                if let AsmOperandKind::Sym(g) = op
+                    && let Some(mapped) = remap_gref(*g)
+                {
+                    *g = mapped;
+                }
+            }
+        }
+        let mut addr_ops: Vec<(usize, bool)> = Vec::new();
+        for bi in 0..remapped.blocks.len() {
+            for iid in remapped.block_insts(BlockId::from_usize(bi)) {
+                let inst = remapped.insts[iid.index()];
+                if inst.op == Opcode::AddrOfGlobal && inst.ops_len == 1 {
+                    addr_ops.push((
+                        inst.ops_start as usize,
+                        inst.flags.contains(InstFlags::GLOBAL_IS_FUNC),
+                    ));
+                }
+            }
+        }
+        for (pool_idx, is_func) in addr_ops {
+            let raw = remapped.operand_pool[pool_idx];
+            if is_func {
+                if let Some(&mapped) = f_remap.get(&FuncId::new(raw)) {
+                    remapped.operand_pool[pool_idx] = mapped.raw();
+                }
+            } else if let Some(&mapped) = d_remap.get(&DataId::new(raw)) {
+                remapped.operand_pool[pool_idx] = mapped.raw();
+            }
+        }
+        if let Some(dst) = snap.defined_func_mut(target_fid) {
+            *dst = remapped;
+        }
+    }
+
+    (snap, snap_ext_data)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_partitions_parallel(
     krate: &str,
@@ -6919,34 +7811,117 @@ fn emit_partitions_parallel(
     if n == 0 {
         return Ok(Vec::new());
     }
-    // Phase A: perform cross-partition ThinLTO imports in-place via `split_at_mut`,
-    // avoiding a full deep-clone of all ~35k functions and cutting peak LTO RSS in half.
+    let lease = if n > 1 {
+        Some(wz_runtime::codegen_threads::acquire_module_threads(1))
+    } else {
+        None
+    };
+    let total_budget = lease.as_ref().map_or(1, |l| l.threads()).clamp(1, 16);
+    let worker_count = total_budget.min(n).max(1);
+
+    // Phase A: perform cross-partition ThinLTO imports. When only one partition has a
+    // non-empty import plan, import directly in place via `split_at_mut` with zero clones.
+    // When multiple partitions import concurrently, extract compact sparse read-only
+    // export snapshots containing only planned functions/helpers/rodata and import in
+    // parallel across workers.
     if let Some((thin_data, _, _)) = thin_ctx {
-        for idx in 0..n {
-            if let Some(plan) = thin_data.import_plans.get(idx)
-                && !plan.is_empty()
-            {
-                let (left, rest) = partitions.split_at_mut(idx);
-                let (cur, right) = rest.split_first_mut().expect("valid partition index");
-                let (ref mut dst_ir, ref mut dst_meta) = *cur;
-                import_thin_functions(dst_ir, &mut dst_meta.extern_data, idx, plan, |src_idx| {
-                    if src_idx < idx {
-                        left.get(src_idx).map(|(sir, sm)| (sir, &sm.extern_data))
-                    } else if src_idx > idx {
-                        right
-                            .get(src_idx - idx - 1)
-                            .map(|(sir, sm)| (sir, &sm.extern_data))
-                    } else {
-                        None
+        let active_dsts: Vec<usize> = (0..n)
+            .filter(|&idx| {
+                thin_data
+                    .import_plans
+                    .get(idx)
+                    .is_some_and(|p| !p.is_empty())
+            })
+            .collect();
+        if active_dsts.len() == 1 {
+            let idx = active_dsts[0];
+            let plan = &thin_data.import_plans[idx];
+            let (left, rest) = partitions.split_at_mut(idx);
+            let (cur, right) = rest.split_first_mut().expect("valid partition index");
+            let (ref mut dst_ir, ref mut dst_meta) = *cur;
+            import_thin_functions(dst_ir, &mut dst_meta.extern_data, idx, plan, |src_idx| {
+                if src_idx < idx {
+                    left.get(src_idx).map(|(sir, sm)| (sir, &sm.extern_data))
+                } else if src_idx > idx {
+                    right
+                        .get(src_idx - idx - 1)
+                        .map(|(sir, sm)| (sir, &sm.extern_data))
+                } else {
+                    None
+                }
+            });
+        } else if active_dsts.len() > 1 {
+            let mut needed_by_src: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n];
+            for &dst_idx in &active_dsts {
+                for (src_idx, sym) in &thin_data.import_plans[dst_idx] {
+                    if *src_idx < n && *src_idx != dst_idx {
+                        needed_by_src[*src_idx].insert(sym.clone());
                     }
-                });
+                }
             }
+            let export_pool: Vec<Option<(IrModule, FxHashSet<DataId>)>> = partitions
+                .iter()
+                .enumerate()
+                .map(|(src_idx, (sir, sm))| {
+                    if needed_by_src[src_idx].is_empty() {
+                        None
+                    } else {
+                        Some(build_thin_export_snapshot(
+                            sir,
+                            &sm.extern_data,
+                            &needed_by_src[src_idx],
+                        ))
+                    }
+                })
+                .collect();
+            let import_workers = worker_count.min(active_dsts.len());
+            let targets: Mutex<VecDeque<(usize, &mut (IrModule, WzModuleMeta))>> = Mutex::new(
+                partitions
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        thin_data
+                            .import_plans
+                            .get(*idx)
+                            .is_some_and(|p| !p.is_empty())
+                    })
+                    .collect(),
+            );
+            std::thread::scope(|scope| {
+                let pool_ref = export_pool.as_slice();
+                for _ in 0..import_workers {
+                    scope.spawn(|| loop {
+                        let next = targets.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some((idx, (dst_ir, dst_meta))) = next else {
+                            break;
+                        };
+                        let plan = &thin_data.import_plans[idx];
+                        import_thin_functions(
+                            dst_ir,
+                            &mut dst_meta.extern_data,
+                            idx,
+                            plan,
+                            |src_idx| {
+                                if src_idx == idx {
+                                    return None;
+                                }
+                                pool_ref
+                                    .get(src_idx)
+                                    .and_then(Option::as_ref)
+                                    .map(|(sir, sext)| (sir, sext))
+                            },
+                        );
+                    });
+                }
+            });
         }
     }
 
     // Phase B: schedule owned partitions largest-first onto a dynamic work-stealing pool
     // leased through cross-process codegen tokens so heavy partitions start immediately
-    // at t=0 without oversubscribing concurrent link steps.
+    // at t=0 without oversubscribing concurrent link steps. As workers retire when the
+    // queue drains, remaining heavy tail partitions dynamically receive more intra-partition
+    // threads (clamped to `1..=8`, bounded by `total_budget / active_workers`).
     let mut work_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = partitions
         .into_iter()
         .enumerate()
@@ -6957,30 +7932,27 @@ fn emit_partitions_parallel(
         .collect();
     work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let lease = if n > 1 {
-        Some(wz_runtime::codegen_threads::acquire_module_threads(1))
-    } else {
-        None
-    };
-    let worker_count = lease
-        .as_ref()
-        .map_or(1, |l| l.threads())
-        .min(16)
-        .min(n)
-        .max(1);
-
     let pending = Mutex::new(
         work_items
             .into_iter()
             .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
             .collect::<VecDeque<_>>(),
     );
+    let active_workers = AtomicUsize::new(worker_count);
     let completed: Mutex<Vec<(usize, Result<CompiledModule, String>)>> =
         Mutex::new(Vec::with_capacity(n));
+
+    struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+    impl Drop for ActiveWorkerGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, AtomicOrdering::Release);
+        }
+    }
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
+                let _guard = ActiveWorkerGuard(&active_workers);
                 loop {
                     let next_item = pending
                         .lock()
@@ -6989,6 +7961,8 @@ fn emit_partitions_parallel(
                     let Some((orig_idx, mut ir, meta)) = next_item else {
                         break;
                     };
+                    let active = active_workers.load(AtomicOrdering::Acquire).max(1);
+                    let intra_threads = (total_budget / active).clamp(1, 8);
                     let part_name = format!("{krate}.{prefix}{orig_idx}");
                     let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
                     let res = (|| -> Result<CompiledModule, String> {
@@ -7007,7 +7981,7 @@ fn emit_partitions_parallel(
                             tm.optimize_module_post_lto_early_with_threads(
                                 &mut wz_mod,
                                 tm.opt_level,
-                                1,
+                                intra_threads,
                             )
                             .map_err(|e| {
                                 format!("partition `{part_name}` early optimization failed: {e}")
@@ -7023,7 +7997,7 @@ fn emit_partitions_parallel(
                             tm.optimize_module_post_lto_late_with_threads(
                                 &mut wz_mod,
                                 tm.opt_level,
-                                1,
+                                intra_threads,
                             )
                             .map_err(|e| {
                                 format!("partition `{part_name}` late optimization failed: {e}")
@@ -7035,20 +8009,11 @@ fn emit_partitions_parallel(
                                 exact_roots_post_dce,
                             );
                             post_meta.apply_to(&mut wz_mod);
-                        } else {
-                            demote_available_externally_in_place(&mut wz_mod.ir);
                         }
-                        let obj_bytes = tm
-                            .emitter
-                            .emit_wz_object(&wz_mod, &wz_mod.ir.target, opts)
+                        demote_available_externally_in_place(&mut wz_mod.ir);
+                        write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path)
                             .map_err(|e| format!("partition `{part_name}` emission failed: {e}"))?;
                         drop(wz_mod);
-                        fs::write(&out_path, &obj_bytes).map_err(|e| {
-                            format!(
-                                "failed to write partition object `{}`: {e}",
-                                out_path.display()
-                            )
-                        })?;
                         Ok(CompiledModule {
                             name: part_name,
                             kind: ModuleKind::Regular,
@@ -7625,9 +8590,9 @@ impl WriteBackendMethods for WzCodegenBackend {
         }
 
         let pre_lto_wzir = if artifact_kind == ObjectArtifactKind::NativeWithWzir {
-            let mut pre_mod = WzModule::from_ir(name.clone(), ir.clone());
-            meta.clone().apply_to(&mut pre_mod);
-            match encode_wzlt_bundle_full(&pre_mod, true) {
+            let mut pre_meta = meta.clone();
+            pre_meta.module_name = name.clone();
+            match encode_wzlt_bundle_with_meta(&ir, &pre_meta, true) {
                 Ok(b) => Some(b),
                 Err(e) => emit_shared_fatal(shared_emitter, e),
             }
@@ -8926,5 +9891,128 @@ mod tests {
         assert_eq!(hook.local_misses.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(hook.local_stores.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(mono_cache_min_insts(OptLevel::Default), 0);
+    }
+
+    #[test]
+    fn select_reachable_rlib_members_prunes_dead_and_follows_transitive_edges() {
+        let local = WzSymbolSummary {
+            defined_funcs: vec!["main".to_owned()],
+            def_refs: vec![("main".to_owned(), vec!["live_a".to_owned()])],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_live_a = WzSymbolSummary {
+            defined_funcs: vec!["live_a".to_owned()],
+            def_local_refs: vec![("live_a".to_owned(), vec![0])],
+            local_nodes: vec![(vec!["live_b".to_owned()], Vec::new())],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_live_b = WzSymbolSummary {
+            defined_funcs: vec!["live_b".to_owned()],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_dead = WzSymbolSummary {
+            defined_funcs: vec!["unused_fn".to_owned()],
+            def_local_refs: vec![("unused_fn".to_owned(), vec![0])],
+            local_nodes: vec![(vec!["dead_dep".to_owned()], Vec::new())],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_dead_dep = WzSymbolSummary {
+            defined_funcs: vec!["dead_dep".to_owned()],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_asm_root = WzSymbolSummary {
+            defined_funcs: vec!["asm_helper".to_owned()],
+            has_global_asm: true,
+            ..WzSymbolSummary::default()
+        };
+        let rlib_sec_root = WzSymbolSummary {
+            defined_funcs: vec!["ctor_fn".to_owned()],
+            root_link_section_syms: vec!["ctor_fn".to_owned()],
+            def_refs: vec![("ctor_fn".to_owned(), vec!["ctor_dep".to_owned()])],
+            ..WzSymbolSummary::default()
+        };
+        let rlib_ctor_dep = WzSymbolSummary {
+            defined_funcs: vec!["ctor_dep".to_owned()],
+            ..WzSymbolSummary::default()
+        };
+
+        let mut roots = HashSet::new();
+        roots.insert("_main".to_owned());
+        crate::lto::expand_root_name_variants(&mut roots);
+
+        let pending = vec![
+            rlib_live_a,
+            rlib_live_b,
+            rlib_dead,
+            rlib_dead_dep,
+            rlib_asm_root,
+            rlib_sec_root,
+            rlib_ctor_dep,
+        ];
+        let live = select_reachable_rlib_members(&[local], &pending, &roots);
+        assert_eq!(live, vec![true, true, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn lto_partition_object_cache_key_is_deterministic() {
+        use wz_ir::{CallingConv, ModuleBuilder, Signature, TypeId};
+
+        let target = host_target();
+        let mut mb = ModuleBuilder::new(target);
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let f = mb.declare_function_sig("part_fn", sig);
+        {
+            let mut fb = mb.build_function(f);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.param(0);
+            fb.ret(&[p]);
+            fb.finish();
+        }
+        let ir = mb.finish();
+
+        let mod_a = WzModule::from_ir("crate.wz_lto_p0".to_owned(), ir.clone());
+        let mod_b = WzModule::from_ir("crate.wz_lto_p7".to_owned(), ir);
+        let mut mod_c = mod_a.clone();
+        mod_c.used_symbols.push("part_fn".to_owned());
+
+        let bid = [0x42; 32];
+        let s = settings();
+        let opts = EmitOptions::default();
+        let emitter = WzIrObjectEmitter;
+
+        let ka = object_cache_key_with_kind(
+            &bid,
+            &s,
+            &target,
+            &emitter,
+            &opts,
+            &mod_a,
+            ObjectArtifactKind::NativeOnly,
+            None,
+        );
+        let kb = object_cache_key_with_kind(
+            &bid,
+            &s,
+            &target,
+            &emitter,
+            &opts,
+            &mod_b,
+            ObjectArtifactKind::NativeOnly,
+            None,
+        );
+        let kc = object_cache_key_with_kind(
+            &bid,
+            &s,
+            &target,
+            &emitter,
+            &opts,
+            &mod_c,
+            ObjectArtifactKind::NativeOnly,
+            None,
+        );
+
+        assert_eq!(ka, kb, "partition name must not perturb object cache key");
+        assert_ne!(ka, kc, "metadata change must invalidate object cache key");
     }
 }

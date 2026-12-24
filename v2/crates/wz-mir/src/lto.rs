@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, DataId, DataObject, DataReloc, DataSection, EhAux,
-    EhClause, FuncAlias, FuncEntry, FuncId, Function, FunctionMeta, GlobalRef, InstFlags, Linkage,
-    Module, Opcode, Signature, Visibility,
+    AbiExt, AsmOperandKind, BlockId, CallTarget, ConstData, DataId, DataObject, DataReloc,
+    DataSection, EhAux, EhClause, ExternFunc, FuncAlias, FuncEntry, FuncId, Function,
+    FunctionMeta, GlobalRef, InstFlags, Linkage, Module, Opcode, ParamKind, RegionKind, Signature,
+    TypeId, ValueId, Visibility,
 };
-use wz_target::{CallingConv, OptLevel};
+use wz_target::{CallingConv, CpuFeatures, OptLevel};
 
 use crate::pre_lto::{ModuleSymbolSummary, WzModuleMeta};
 
@@ -1818,17 +1819,1108 @@ fn is_local_linkage(linkage: Linkage) -> bool {
     matches!(linkage, Linkage::Internal | Linkage::Private)
 }
 
+#[inline]
+fn is_rust_mangled(name: &str) -> bool {
+    name.starts_with("_R") || name.starts_with("_ZN")
+}
+
+#[inline]
+fn mask_int_bits(v: u128, bits: u8) -> u128 {
+    if bits >= 128 {
+        v
+    } else {
+        v & ((1u128 << bits) - 1)
+    }
+}
+
+struct DedupEncoder {
+    buf: Vec<u8>,
+}
+
+impl DedupEncoder {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.u32(b.len() as u32);
+        self.buf.extend_from_slice(b);
+    }
+
+    fn opt_level(&mut self, level: OptLevel) {
+        let tag = match level {
+            OptLevel::None => 0u8,
+            OptLevel::Less => 1,
+            OptLevel::Default => 2,
+            OptLevel::Aggressive => 3,
+            OptLevel::Size => 4,
+            OptLevel::MinSize => 5,
+        };
+        self.u8(tag);
+    }
+
+    fn visibility(&mut self, vis: Visibility) {
+        let tag = match vis {
+            Visibility::Default => 0u8,
+            Visibility::Hidden => 1,
+            Visibility::Protected => 2,
+        };
+        self.u8(tag);
+    }
+
+    fn calling_conv(&mut self, cc: CallingConv) {
+        let tag = match cc {
+            CallingConv::C => 0u8,
+            CallingConv::Rust => 1,
+            CallingConv::SysV64 => 2,
+            CallingConv::Win64 => 3,
+            CallingConv::Aapcs64 => 4,
+            CallingConv::AppleAapcs64 => 5,
+            CallingConv::Fast => 6,
+            CallingConv::Tail => 7,
+            CallingConv::Cold => 8,
+            CallingConv::PreserveMost => 9,
+            CallingConv::PreserveAll => 10,
+            CallingConv::Naked => 11,
+        };
+        self.u8(tag);
+    }
+
+    fn cpu_features(&mut self, feat: CpuFeatures) {
+        match feat {
+            CpuFeatures::AArch64(a) => {
+                self.u8(0);
+                self.bool(a.neon);
+                self.bool(a.dotprod);
+                self.bool(a.lse);
+                self.bool(a.fp16);
+                self.bool(a.crc);
+                self.bool(a.sha2);
+                self.bool(a.rcpc);
+            }
+            CpuFeatures::X86_64(x) => {
+                self.u8(1);
+                self.bool(x.sse3);
+                self.bool(x.ssse3);
+                self.bool(x.sse41);
+                self.bool(x.sse42);
+                self.bool(x.popcnt);
+                self.bool(x.bmi1);
+                self.bool(x.bmi2);
+                self.bool(x.lzcnt);
+                self.bool(x.f16c);
+                self.bool(x.avx);
+                self.bool(x.avx2);
+                self.bool(x.fma);
+                self.bool(x.avx512f);
+                self.bool(x.avx512bw);
+                self.bool(x.avx512dq);
+                self.bool(x.avx512vl);
+                self.bool(x.avx512vbmi);
+                self.bool(x.avx512vpopcntdq);
+                self.bool(x.xsave_xgetbv);
+            }
+        }
+    }
+
+    fn abi_ext(&mut self, ext: AbiExt) {
+        let tag = match ext {
+            AbiExt::None => 0u8,
+            AbiExt::Zext => 1,
+            AbiExt::Sext => 2,
+        };
+        self.u8(tag);
+    }
+
+    fn signature(&mut self, sig: &Signature) {
+        self.calling_conv(sig.calling_conv);
+        self.bool(sig.variadic);
+        self.u32(sig.params.len() as u32);
+        for &ty in &sig.params {
+            self.u16(ty.raw());
+        }
+        self.u32(sig.returns.len() as u32);
+        for &ty in &sig.returns {
+            self.u16(ty.raw());
+        }
+        self.u32(sig.param_attrs.len() as u32);
+        for pa in &sig.param_attrs {
+            self.abi_ext(pa.ext);
+            match pa.kind {
+                ParamKind::Plain => self.u8(0),
+                ParamKind::SRet => self.u8(1),
+                ParamKind::ByVal { size, align } => {
+                    self.u8(2);
+                    self.u32(size);
+                    self.u32(align);
+                }
+            }
+        }
+        self.u32(sig.ret_attrs.len() as u32);
+        for ra in &sig.ret_attrs {
+            self.abi_ext(ra.ext);
+        }
+    }
+}
+
+struct DedupGlobalContext<'a> {
+    local_func_names: &'a FxHashSet<String>,
+    local_data_names: &'a FxHashSet<String>,
+}
+
+const DEDUP_TAG_SELF_FUNC: u8 = 0xF0;
+const DEDUP_TAG_GLOBAL_FUNC: u8 = 0xF1;
+const DEDUP_TAG_INDIRECT_CALL: u8 = 0xF2;
+const DEDUP_TAG_GLOBAL_DATA: u8 = 0xD1;
+const DEDUP_TAG_LOCAL_RODATA: u8 = 0xD2;
+
+fn compute_block_order(func: &Function) -> Vec<BlockId> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, Vec<BlockId>, usize)> = Vec::new();
+
+    let push_succs = |f: &Function, bb_idx: usize| -> Vec<BlockId> {
+        let last = f.blocks[bb_idx].last_inst;
+        if last.is_invalid() || last.index() >= f.insts.len() {
+            return Vec::new();
+        }
+        let mut succs = Vec::new();
+        f.for_each_terminator_succ(&f.insts[last.index()], |target| {
+            if target.is_valid() && target.index() < f.blocks.len() {
+                succs.push(target);
+            }
+        });
+        succs
+    };
+
+    visited[0] = true;
+    stack.push((0, push_succs(func, 0), 0));
+    while let Some((node, succs, next_edge)) = stack.last_mut() {
+        if *next_edge < succs.len() {
+            let target = succs[*next_edge].index();
+            *next_edge += 1;
+            if !visited[target] {
+                visited[target] = true;
+                let t_succs = push_succs(func, target);
+                stack.push((target, t_succs, 0));
+            }
+        } else {
+            postorder.push(BlockId::from_usize(*node));
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    // Append any unreachable blocks in deterministic index order so every block is compared.
+    if postorder.len() < n {
+        for (bi, &seen) in visited.iter().enumerate() {
+            if !seen {
+                postorder.push(BlockId::from_usize(bi));
+            }
+        }
+    }
+    postorder
+}
+
+fn encode_dedup_func_ref(
+    m: &LtoInputModule,
+    self_fid: FuncId,
+    fid: FuncId,
+    ctx: &DedupGlobalContext<'_>,
+    enc: &mut DedupEncoder,
+) -> Option<()> {
+    if fid == self_fid {
+        enc.u8(DEDUP_TAG_SELF_FUNC);
+        return Some(());
+    }
+    let entry = m.ir.func_index.get(fid.index()).copied()?;
+    match entry {
+        FuncEntry::Defined(cfi) => {
+            let callee = m.ir.functions.get(cfi as usize)?;
+            // Refuse to deduplicate across non-self local helper references: each module
+            // could bind that name to a different private definition (and `m_dup` cannot
+            // link to `m_can`'s internal helper).
+            if is_local_linkage(callee.meta.linkage) || ctx.local_func_names.contains(&callee.name)
+            {
+                return None;
+            }
+            enc.u8(DEDUP_TAG_GLOBAL_FUNC);
+            enc.str(&callee.name);
+            Some(())
+        }
+        FuncEntry::Extern(ei) => {
+            let ext = m.ir.extern_funcs.get(ei as usize)?;
+            if ctx.local_func_names.contains(&ext.name) {
+                return None;
+            }
+            enc.u8(DEDUP_TAG_GLOBAL_FUNC);
+            enc.str(&ext.name);
+            Some(())
+        }
+    }
+}
+
+fn encode_dedup_data_ref(
+    m: &LtoInputModule,
+    did: DataId,
+    alias_links: &FxHashMap<DataId, Linkage>,
+    used_set: &FxHashSet<&str>,
+    ctx: &DedupGlobalContext<'_>,
+    enc: &mut DedupEncoder,
+) -> Option<()> {
+    let data = m.ir.data_objects.get(did.index())?;
+    let is_alias = alias_links.contains_key(&did);
+    let is_ext = (m.meta.extern_data.contains(&did) && !is_alias)
+        || data.linkage == Linkage::AvailableExternally;
+    if is_ext {
+        if ctx.local_data_names.contains(&data.name) {
+            return None;
+        }
+        enc.u8(DEDUP_TAG_GLOBAL_DATA);
+        enc.str(&data.name);
+        return Some(());
+    }
+    let eff_link = alias_links.get(&did).copied().unwrap_or(data.linkage);
+    if is_local_linkage(eff_link) {
+        // Allow local data references only for pure, immutable, reloc-free `.rodata`
+        // constants matched by exact alignment and byte payload.
+        if is_alias
+            || data.section != DataSection::Rodata
+            || data.writable
+            || !data.relocs.is_empty()
+            || m.meta.data_link_sections.contains_key(&did)
+            || used_set.contains(data.name.as_str())
+        {
+            return None;
+        }
+        enc.u8(DEDUP_TAG_LOCAL_RODATA);
+        enc.u32(data.align);
+        enc.bytes(&data.bytes);
+        Some(())
+    } else {
+        if ctx.local_data_names.contains(&data.name) {
+            return None;
+        }
+        enc.u8(DEDUP_TAG_GLOBAL_DATA);
+        enc.str(&data.name);
+        Some(())
+    }
+}
+
+fn encode_dedup_global_ref(
+    m: &LtoInputModule,
+    self_fid: FuncId,
+    gref: GlobalRef,
+    alias_links: &FxHashMap<DataId, Linkage>,
+    used_set: &FxHashSet<&str>,
+    ctx: &DedupGlobalContext<'_>,
+    enc: &mut DedupEncoder,
+) -> Option<()> {
+    match gref {
+        GlobalRef::Func(fid) => {
+            enc.u8(0);
+            encode_dedup_func_ref(m, self_fid, fid, ctx, enc)
+        }
+        GlobalRef::Data(did) => {
+            enc.u8(1);
+            encode_dedup_data_ref(m, did, alias_links, used_set, ctx, enc)
+        }
+    }
+}
+
+fn canonicalize_func_for_dedup(
+    m: &LtoInputModule,
+    func: &Function,
+    alias_links: &FxHashMap<DataId, Linkage>,
+    used_set: &FxHashSet<&str>,
+    ctx: &DedupGlobalContext<'_>,
+) -> Option<Vec<u8>> {
+    let mut enc = DedupEncoder::new();
+
+    // 1. Exact signature, metadata (ignoring only `linkage`), alignment, param deref, param flags.
+    enc.signature(&func.sig);
+    enc.opt_level(func.meta.opt_level);
+    enc.calling_conv(func.meta.calling_conv);
+    enc.cpu_features(func.meta.target_features);
+    enc.bool(func.meta.cold);
+    enc.bool(func.meta.inline_hint);
+    enc.bool(func.meta.no_inline);
+    enc.bool(func.meta.always_inline);
+    enc.visibility(func.meta.visibility);
+    enc.bool(func.meta.address_significant);
+    match func.meta.personality {
+        None => enc.u8(0),
+        Some(pers) => {
+            enc.u8(1);
+            encode_dedup_func_ref(m, func.id, pers, ctx, &mut enc)?;
+        }
+    }
+    enc.u32(m.meta.fn_aligns.get(&func.id).copied().unwrap_or(0));
+    enc.u32(func.param_deref.len() as u32);
+    for &(pi, bytes, align) in &func.param_deref {
+        enc.u32(pi);
+        enc.u32(bytes);
+        enc.u32(align);
+    }
+    enc.u32(func.params.len() as u32);
+    for &p in &func.params {
+        enc.u16(func.value_meta(p).map_or(0, |vm| vm.flags.raw()));
+    }
+
+    // 2. Deterministic RPO (+ unreachable tail) block, SSA value, and instruction numbering.
+    let order = compute_block_order(func);
+    let mut canon_bb: Vec<Option<u32>> = vec![None; func.blocks.len()];
+    for (idx, &bb) in order.iter().enumerate() {
+        canon_bb[bb.index()] = Some(idx as u32);
+    }
+
+    let mut canon_val: Vec<u32> = vec![u32::MAX; func.values.len()];
+    let mut next_val: u32 = 0;
+    for &p in &func.params {
+        if p.is_valid() && p.index() < canon_val.len() {
+            canon_val[p.index()] = next_val;
+            next_val += 1;
+        }
+    }
+    let mut canon_inst: Vec<u32> = vec![u32::MAX; func.insts.len()];
+    let mut next_inst: u32 = 0;
+    for &bb in &order {
+        for iid in func.block_insts(bb) {
+            if iid.index() < canon_inst.len() {
+                canon_inst[iid.index()] = next_inst;
+                next_inst += 1;
+            }
+            let res = func.insts[iid.index()].result;
+            if res.is_valid() && res.index() < canon_val.len() {
+                canon_val[res.index()] = next_val;
+                next_val += 1;
+            }
+        }
+    }
+
+    let mut slot_remap: Vec<u32> = vec![u32::MAX; func.slots.len()];
+    let mut canon_slots: Vec<(u32, u32, bool)> = Vec::new();
+    let mut intern_slot = |raw_slot: u32| -> Option<u32> {
+        let idx = raw_slot as usize;
+        if idx >= slot_remap.len() {
+            return None;
+        }
+        if slot_remap[idx] == u32::MAX {
+            let cid = canon_slots.len() as u32;
+            slot_remap[idx] = cid;
+            let s = &func.slots[idx];
+            canon_slots.push((s.size, s.align, s.addr_taken));
+        }
+        Some(slot_remap[idx])
+    };
+
+    let map_val = |raw: u32| -> u32 {
+        let vid = ValueId::new(raw);
+        if vid.is_valid() && vid.index() < canon_val.len() {
+            canon_val[vid.index()]
+        } else {
+            u32::MAX
+        }
+    };
+    let map_bb = |raw: u32| -> Option<u32> {
+        let bb = BlockId::new(raw);
+        canon_bb.get(bb.index()).copied().flatten()
+    };
+
+    // 3. Emit exact slot count, blocks, flags, and instruction sequences.
+    enc.u32(func.slots.len() as u32);
+    enc.u32(order.len() as u32);
+    for &bb in &order {
+        let blk = &func.blocks[bb.index()];
+        enc.bool(blk.cold);
+        enc.u32(if blk.region.is_valid() {
+            blk.region.index() as u32
+        } else {
+            u32::MAX
+        });
+
+        let insts: Vec<_> = func.block_insts(bb).collect();
+        enc.u32(insts.len() as u32);
+        for iid in insts {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            enc.u16(inst.op as u16);
+            enc.u16(inst.flags.raw());
+
+            let res_ty = if inst.result.is_valid() {
+                let ty = func.value_type(inst.result)?;
+                let rflags = func.value_meta(inst.result).map_or(0, |vm| vm.flags.raw());
+                enc.u16(ty.raw());
+                enc.u16(rflags);
+                Some(ty)
+            } else {
+                enc.u16(TypeId::VOID.raw());
+                enc.u16(0);
+                None
+            };
+
+            match inst.op {
+                Opcode::ConstInt => {
+                    let bits = res_ty.and_then(TypeId::int_bits).unwrap_or(128);
+                    let c = match func.aux_consts.get(inst.ops_start as usize)? {
+                        ConstData::Int(v) => mask_int_bits(*v, bits),
+                        _ => return None,
+                    };
+                    enc.u128(c);
+                }
+                Opcode::ConstFloat => {
+                    let c = match func.aux_consts.get(inst.ops_start as usize)? {
+                        ConstData::Float(v) => *v,
+                        _ => return None,
+                    };
+                    enc.u128(c);
+                }
+                Opcode::ConstVec => match func.aux_consts.get(inst.ops_start as usize)? {
+                    ConstData::Vec { bytes, len } => {
+                        let n = (*len as usize).min(64);
+                        enc.bytes(&bytes[..n]);
+                    }
+                    _ => return None,
+                },
+                Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::Unreachable => {}
+                Opcode::Trap | Opcode::Fence => {
+                    enc.u16(inst.aux);
+                }
+                Opcode::Phi => {
+                    let raw_incs = func.phi_incomings(&inst);
+                    let mut incs: Vec<(u32, u32)> = Vec::with_capacity(raw_incs.len());
+                    for (pred, val) in raw_incs {
+                        let cpred = canon_bb.get(pred.index()).copied().flatten()?;
+                        incs.push((cpred, map_val(val.raw())));
+                    }
+                    incs.sort_unstable();
+                    enc.u32(incs.len() as u32);
+                    for (cp, cv) in incs {
+                        enc.u32(cp);
+                        enc.u32(cv);
+                    }
+                }
+                Opcode::Jump => {
+                    enc.u32(map_bb(*ops.first()?)?);
+                }
+                Opcode::Branch => {
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_bb(*ops.get(1)?)?);
+                    enc.u32(map_bb(*ops.get(2)?)?);
+                }
+                Opcode::Switch => {
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_bb(*ops.get(1)?)?);
+                    let sw = func.aux_switches.get(inst.aux as usize)?;
+                    let mut sorted_cases: Vec<(u128, u32)> = Vec::with_capacity(sw.cases.len());
+                    for &(k, tgt) in &sw.cases {
+                        sorted_cases.push((k, map_bb(tgt.raw())?));
+                    }
+                    sorted_cases.sort_unstable_by_key(|&(k, _)| k);
+                    enc.u32(sorted_cases.len() as u32);
+                    for (k, ctgt) in sorted_cases {
+                        enc.u128(k);
+                        enc.u32(ctgt);
+                    }
+                }
+                Opcode::Call | Opcode::TailCall | Opcode::IndirectCall | Opcode::Invoke => {
+                    let cd = func.aux_calls.get(inst.aux as usize)?;
+                    match &cd.target {
+                        CallTarget::Direct(callee) => {
+                            encode_dedup_func_ref(m, func.id, *callee, ctx, &mut enc)?;
+                        }
+                        CallTarget::Indirect(sig) => {
+                            enc.u8(DEDUP_TAG_INDIRECT_CALL);
+                            enc.signature(sig);
+                        }
+                    }
+                    match cd.fixed_arg_count {
+                        None => enc.u8(0),
+                        Some(n) => {
+                            enc.u8(1);
+                            enc.u16(n);
+                        }
+                    }
+                    match cd.funclet {
+                        None => enc.u8(0),
+                        Some(tok) => {
+                            enc.u8(1);
+                            enc.u32(map_val(tok.raw()));
+                        }
+                    }
+                    if inst.op == Opcode::Invoke {
+                        enc.u32(map_bb(*ops.first()?)?);
+                        enc.u32(map_bb(*ops.get(1)?)?);
+                        let args = ops.get(2..)?;
+                        enc.u32(args.len() as u32);
+                        for &w in args {
+                            enc.u32(map_val(w));
+                        }
+                    } else {
+                        enc.u32(ops.len() as u32);
+                        for &w in ops {
+                            enc.u32(map_val(w));
+                        }
+                    }
+                }
+                Opcode::LandingPad => match func.aux_eh.get(inst.aux as usize)? {
+                    EhAux::LandingPad {
+                        personality,
+                        is_cleanup,
+                        clauses,
+                    } => {
+                        encode_dedup_func_ref(m, func.id, *personality, ctx, &mut enc)?;
+                        enc.bool(*is_cleanup);
+                        enc.u32(clauses.len() as u32);
+                        for clause in clauses {
+                            match clause {
+                                EhClause::Catch(gref) => {
+                                    enc.u8(0);
+                                    encode_dedup_global_ref(
+                                        m,
+                                        func.id,
+                                        *gref,
+                                        alias_links,
+                                        used_set,
+                                        ctx,
+                                        &mut enc,
+                                    )?;
+                                }
+                                EhClause::CatchAll => enc.u8(1),
+                                EhClause::Filter(grefs) => {
+                                    enc.u8(2);
+                                    enc.u32(grefs.len() as u32);
+                                    for &gref in grefs {
+                                        encode_dedup_global_ref(
+                                            m,
+                                            func.id,
+                                            gref,
+                                            alias_links,
+                                            used_set,
+                                            ctx,
+                                            &mut enc,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => return None,
+                },
+                Opcode::CatchSwitch => match func.aux_eh.get(inst.aux as usize)? {
+                    EhAux::CatchSwitch {
+                        parent_pad,
+                        handlers,
+                        unwind_dest,
+                    } => {
+                        match parent_pad {
+                            None => enc.u8(0),
+                            Some(p) => {
+                                enc.u8(1);
+                                enc.u32(map_val(p.raw()));
+                            }
+                        }
+                        enc.u32(handlers.len() as u32);
+                        for &h in handlers {
+                            enc.u32(map_bb(h.raw())?);
+                        }
+                        match unwind_dest {
+                            None => enc.u8(0),
+                            Some(u) => {
+                                enc.u8(1);
+                                enc.u32(map_bb(u.raw())?);
+                            }
+                        }
+                    }
+                    _ => return None,
+                },
+                Opcode::CatchRet => {
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_bb(*ops.get(1)?)?);
+                }
+                Opcode::CleanupRet => {
+                    enc.u32(map_val(*ops.first()?));
+                    if inst.flags.contains(InstFlags::HAS_UNWIND_DEST) {
+                        enc.u32(map_bb(*ops.get(1)?)?);
+                    }
+                }
+                Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    let cs = intern_slot(*ops.first()?)?;
+                    enc.u32(cs);
+                }
+                Opcode::AddrOfGlobal => {
+                    let raw = *ops.first()?;
+                    let gref = if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                        GlobalRef::Func(FuncId::new(raw))
+                    } else {
+                        GlobalRef::Data(DataId::new(raw))
+                    };
+                    encode_dedup_global_ref(m, func.id, gref, alias_links, used_set, ctx, &mut enc)?;
+                }
+                Opcode::Load | Opcode::AtomicLoad => {
+                    enc.u16(inst.aux);
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(ops.get(1).copied().unwrap_or(0));
+                }
+                Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                    enc.u16(inst.aux);
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_val(*ops.get(1)?));
+                    enc.u32(ops.get(2).copied().unwrap_or(0));
+                }
+                Opcode::Memcpy
+                | Opcode::Memmove
+                | Opcode::Memset
+                | Opcode::AtomicCmpXchg
+                | Opcode::VecMaskedLoad
+                | Opcode::VecMaskedStore => {
+                    enc.u16(inst.aux);
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_val(*ops.get(1)?));
+                    enc.u32(map_val(*ops.get(2)?));
+                    enc.u32(ops.get(3).copied().unwrap_or(0));
+                }
+                Opcode::VecShuffle => {
+                    enc.u32(map_val(*ops.first()?));
+                    enc.u32(map_val(*ops.get(1)?));
+                    let shuf = func.aux_shuffles.get(inst.aux as usize)?;
+                    enc.bytes(shuf.as_slice());
+                }
+                Opcode::InlineAsm => {
+                    let asm = func.aux_asm.get(inst.aux as usize)?;
+                    enc.str(&asm.template);
+                    enc.bool(asm.options.pure_asm);
+                    enc.bool(asm.options.nomem);
+                    enc.bool(asm.options.readonly);
+                    enc.bool(asm.options.preserves_flags);
+                    enc.bool(asm.options.noreturn);
+                    enc.bool(asm.options.nostack);
+                    enc.bool(asm.options.att_syntax);
+                    enc.bool(asm.options.may_unwind);
+                    enc.u32(asm.clobbers.len() as u32);
+                    for cl in &asm.clobbers {
+                        enc.str(cl);
+                    }
+                    enc.u32(asm.operands.len() as u32);
+                    for op in &asm.operands {
+                        match op {
+                            AsmOperandKind::In { constraint, value } => {
+                                enc.u8(0);
+                                enc.str(constraint);
+                                enc.u32(map_val(value.raw()));
+                            }
+                            AsmOperandKind::Out { constraint, ty } => {
+                                enc.u8(1);
+                                enc.str(constraint);
+                                enc.u16(ty.raw());
+                            }
+                            AsmOperandKind::InOut {
+                                constraint,
+                                in_value,
+                                out_ty,
+                            } => {
+                                enc.u8(2);
+                                enc.str(constraint);
+                                enc.u32(map_val(in_value.raw()));
+                                enc.u16(out_ty.raw());
+                            }
+                            AsmOperandKind::LateOut { constraint, ty } => {
+                                enc.u8(3);
+                                enc.str(constraint);
+                                enc.u16(ty.raw());
+                            }
+                            AsmOperandKind::InLateOut {
+                                constraint,
+                                in_value,
+                                out_ty,
+                            } => {
+                                enc.u8(4);
+                                enc.str(constraint);
+                                enc.u32(map_val(in_value.raw()));
+                                enc.u16(out_ty.raw());
+                            }
+                            AsmOperandKind::Sym(gref) => {
+                                enc.u8(5);
+                                encode_dedup_global_ref(
+                                    m,
+                                    func.id,
+                                    *gref,
+                                    alias_links,
+                                    used_set,
+                                    ctx,
+                                    &mut enc,
+                                )?;
+                            }
+                            AsmOperandKind::Const(c) => {
+                                enc.u8(6);
+                                enc.u128(*c as u128);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    enc.u16(inst.aux);
+                    enc.u32(ops.len() as u32);
+                    for &w in ops {
+                        enc.u32(map_val(w));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Canonical stack-slot descriptors in first-encounter order.
+    enc.u32(canon_slots.len() as u32);
+    for (size, align, addr_taken) in canon_slots {
+        enc.u32(size);
+        enc.u32(align);
+        enc.bool(addr_taken);
+    }
+
+    // 5. Regions, branch weights, and value ranges.
+    enc.u32(func.regions.len() as u32);
+    for reg in &func.regions {
+        enc.u32(if reg.parent.is_valid() {
+            reg.parent.index() as u32
+        } else {
+            u32::MAX
+        });
+        match &reg.kind {
+            RegionKind::Loop {
+                header,
+                latches,
+                depth,
+            } => {
+                enc.u8(0);
+                enc.u32(map_bb(header.raw())?);
+                enc.u16(*depth);
+                let mut clatches: Vec<u32> = Vec::with_capacity(latches.len());
+                for &l in latches {
+                    clatches.push(map_bb(l.raw())?);
+                }
+                clatches.sort_unstable();
+                enc.u32(clatches.len() as u32);
+                for cl in clatches {
+                    enc.u32(cl);
+                }
+            }
+            RegionKind::Cold => {
+                enc.u8(1);
+            }
+            RegionKind::EhScope {
+                pad_inst,
+                is_funclet,
+            } => {
+                enc.u8(2);
+                let ci = canon_inst.get(pad_inst.index()).copied().unwrap_or(u32::MAX);
+                if ci == u32::MAX {
+                    return None;
+                }
+                enc.u32(ci);
+                enc.bool(*is_funclet);
+            }
+        }
+    }
+
+    let mut bws: Vec<(u32, u32, u32)> = Vec::with_capacity(func.branch_weights.len());
+    for &(bb, tw, fw) in &func.branch_weights {
+        if let Some(cbb) = canon_bb.get(bb.index()).copied().flatten() {
+            bws.push((cbb, tw, fw));
+        }
+    }
+    bws.sort_unstable();
+    enc.u32(bws.len() as u32);
+    for (cbb, tw, fw) in bws {
+        enc.u32(cbb);
+        enc.u32(tw);
+        enc.u32(fw);
+    }
+
+    let mut vrs: Vec<(u32, u128, u128)> = Vec::with_capacity(func.value_ranges.len());
+    for &(vid, vr) in &func.value_ranges {
+        let cv = map_val(vid.raw());
+        if cv != u32::MAX {
+            vrs.push((cv, vr.lo, vr.hi));
+        }
+    }
+    vrs.sort_unstable();
+    enc.u32(vrs.len() as u32);
+    for (cv, lo, hi) in vrs {
+        enc.u32(cv);
+        enc.u128(lo);
+        enc.u128(hi);
+    }
+
+    Some(enc.buf)
+}
+
+/// Deduplicates structurally identical `Internal`/`Private` Rust-mangled monomorphizations
+/// across `inputs` before remaining non-identical collisions are disambiguated.
+///
+/// The canonical copy is promoted to `Linkage::External` under a globally unique
+/// `{base}__wzdedup{m_can}_f{fi_can}` symbol name, and each identical duplicate is
+/// rewritten in place into an `ExternFunc` referencing that symbol (keeping its `FuncId`
+/// slot stable so intra-module references require no rewriting).
+fn dedup_internal_rust_symbols(
+    inputs: &mut [LtoInputModule],
+    reserved_names: &mut FxHashSet<String>,
+) {
+    if inputs.len() < 2 {
+        return;
+    }
+
+    let mut local_func_names: FxHashSet<String> = FxHashSet::default();
+    let mut local_data_names: FxHashSet<String> = FxHashSet::default();
+    let mut rust_local_counts: FxHashMap<String, usize> = FxHashMap::default();
+    let mut mod_alias_links: Vec<FxHashMap<DataId, Linkage>> = Vec::with_capacity(inputs.len());
+    let mut mod_alias_fn_targets: Vec<FxHashSet<FuncId>> = Vec::with_capacity(inputs.len());
+
+    for m in inputs.iter() {
+        let alias_links: FxHashMap<DataId, Linkage> = m
+            .meta
+            .data_aliases
+            .iter()
+            .map(|&(aid, _, l, _)| (aid, l))
+            .collect();
+        let alias_fn_targets: FxHashSet<FuncId> = m.ir.aliases.iter().map(|a| a.target).collect();
+
+        for f in &m.ir.functions {
+            if is_local_linkage(f.meta.linkage) {
+                local_func_names.insert(f.name.clone());
+                if is_rust_mangled(&f.name) {
+                    *rust_local_counts.entry(f.name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        for (di, d) in m.ir.data_objects.iter().enumerate() {
+            let did = DataId::from_usize(di);
+            let is_alias = alias_links.contains_key(&did);
+            if (m.meta.extern_data.contains(&did) && !is_alias)
+                || d.linkage == Linkage::AvailableExternally
+            {
+                continue;
+            }
+            let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+            if is_local_linkage(eff_link) {
+                local_data_names.insert(d.name.clone());
+            }
+        }
+
+        mod_alias_links.push(alias_links);
+        mod_alias_fn_targets.push(alias_fn_targets);
+    }
+
+    if !rust_local_counts.values().any(|&c| c >= 2) {
+        return;
+    }
+
+    let mut groups: FxHashMap<String, Vec<(usize, usize)>> = FxHashMap::default();
+    let mut group_order: Vec<String> = Vec::new();
+    let mut mod_used_sets: Vec<FxHashSet<&str>> = Vec::with_capacity(inputs.len());
+
+    for (m_idx, m) in inputs.iter().enumerate() {
+        let used_set: FxHashSet<&str> = m.meta.used_symbols.iter().map(String::as_str).collect();
+        let has_global_asm = !m.ir.global_asm.is_empty();
+        for (fi, f) in m.ir.functions.iter().enumerate() {
+            if !is_local_linkage(f.meta.linkage)
+                || !is_rust_mangled(&f.name)
+                || rust_local_counts.get(&f.name).copied().unwrap_or(0) < 2
+                || f.blocks.is_empty()
+                || used_set.contains(f.name.as_str())
+                || m.meta.fn_link_sections.contains_key(&f.id)
+                || mod_alias_fn_targets[m_idx].contains(&f.id)
+                || (has_global_asm
+                    && m.ir
+                        .global_asm
+                        .iter()
+                        .any(|asm| asm.contains(f.name.as_str())))
+            {
+                continue;
+            }
+            let entry = groups.entry(f.name.clone()).or_insert_with(|| {
+                group_order.push(f.name.clone());
+                Vec::new()
+            });
+            entry.push((m_idx, fi));
+        }
+        mod_used_sets.push(used_set);
+    }
+
+    let ctx = DedupGlobalContext {
+        local_func_names: &local_func_names,
+        local_data_names: &local_data_names,
+    };
+
+    let mut promoted: Vec<((usize, usize), String)> = Vec::new();
+    let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
+
+    for name in group_order {
+        let members = &groups[&name];
+        if members.len() < 2 {
+            continue;
+        }
+        let mut seen_canon: FxHashMap<Vec<u8>, (usize, usize, Option<String>)> =
+            FxHashMap::default();
+        for &(m_idx, fi) in members {
+            let m = &inputs[m_idx];
+            let f = &m.ir.functions[fi];
+            let Some(canon_key) = canonicalize_func_for_dedup(
+                m,
+                f,
+                &mod_alias_links[m_idx],
+                &mod_used_sets[m_idx],
+                &ctx,
+            ) else {
+                continue;
+            };
+            match seen_canon.get_mut(&canon_key) {
+                None => {
+                    seen_canon.insert(canon_key, (m_idx, fi, None));
+                }
+                Some((m_can, fi_can, opt_name)) => {
+                    // Never rewrite a same-module duplicate into an ExternFunc pointing to
+                    // the same module's promoted symbol; let intra-module ICF handle it.
+                    if m_idx == *m_can {
+                        continue;
+                    }
+                    let canon_name = match opt_name {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let mut cand = format!("{name}__wzdedup{m_can}_f{fi_can}");
+                            let mut n = 1u32;
+                            while !reserved_names.insert(cand.clone()) {
+                                cand = format!("{name}__wzdedup{m_can}_f{fi_can}_{n}");
+                                n += 1;
+                            }
+                            promoted.push(((*m_can, *fi_can), cand.clone()));
+                            *opt_name = Some(cand.clone());
+                            cand
+                        }
+                    };
+                    removed.entry(m_idx).or_default().insert(fi, canon_name);
+                }
+            }
+        }
+    }
+
+    if removed.is_empty() {
+        return;
+    }
+
+    for ((m_can, fi_can), canon_name) in promoted {
+        let f = &mut inputs[m_can].ir.functions[fi_can];
+        f.name = canon_name;
+        f.meta.linkage = Linkage::External;
+        f.meta.visibility = wz_ir::Visibility::Hidden;
+    }
+
+    for (m_idx, mut removed_map) in removed {
+        let m = &mut inputs[m_idx];
+        let old_functions = std::mem::take(&mut m.ir.functions);
+        let mut new_functions = Vec::with_capacity(old_functions.len() - removed_map.len());
+        let mut fi_remap: Vec<Option<u32>> = vec![None; old_functions.len()];
+        for (fi, func) in old_functions.into_iter().enumerate() {
+            if let Some(canon_name) = removed_map.remove(&fi) {
+                let old_fid = func.id;
+                let ei = m.ir.extern_funcs.len() as u32;
+                m.ir.extern_funcs.push(ExternFunc {
+                    id: old_fid,
+                    name: canon_name,
+                    sig: func.sig,
+                    linkage: Linkage::External,
+                    visibility: wz_ir::Visibility::Hidden,
+                });
+                m.ir.func_index[old_fid.index()] = FuncEntry::Extern(ei);
+                m.meta.fn_aligns.remove(&old_fid);
+                m.meta.fn_link_sections.remove(&old_fid);
+            } else {
+                let new_fi = new_functions.len() as u32;
+                fi_remap[fi] = Some(new_fi);
+                new_functions.push(func);
+            }
+        }
+        for entry in &mut m.ir.func_index {
+            if let FuncEntry::Defined(old_fi) = *entry {
+                *entry = FuncEntry::Defined(
+                    fi_remap[old_fi as usize].expect("non-removed defined function must remain"),
+                );
+            }
+        }
+        m.ir.functions = new_functions;
+    }
+}
+
 /// Renames colliding `Internal`/`Private` functions, function aliases, and non-extern
 /// data objects across `inputs` so distinct private symbols from sibling crates or CGUs
 /// never overwrite or alias one another during merging or cross-partition LTO.
+///
+/// Structurally identical Rust-mangled `Internal`/`Private` monomorphizations are first
+/// deduplicated to a single promoted `External` definition so downstream optimization,
+/// codegen, and linking avoid redundant copies.
 ///
 /// Intra-module references remain intact because `wz-ir` encodes them by dense `FuncId` /
 /// `DataId` rather than symbol name.
 pub fn disambiguate_internal_symbols(inputs: &mut [LtoInputModule]) {
     // Linker symbols share one namespace across functions, aliases, and data objects.
+    let mut reserved_names: FxHashSet<String> = FxHashSet::default();
+    for m in inputs.iter() {
+        for f in &m.ir.functions {
+            reserved_names.insert(f.name.clone());
+        }
+        for a in &m.ir.aliases {
+            reserved_names.insert(a.name.clone());
+        }
+        for e in &m.ir.extern_funcs {
+            reserved_names.insert(e.name.clone());
+        }
+        for d in &m.ir.data_objects {
+            reserved_names.insert(d.name.clone());
+        }
+    }
+
+    // Phase 0: Cross-module structural deduplication of identical Rust-mangled locals.
+    dedup_internal_rust_symbols(inputs, &mut reserved_names);
+
     let mut local_counts: FxHashMap<String, usize> = FxHashMap::default();
     let mut has_global: FxHashSet<String> = FxHashSet::default();
-    let mut reserved_names: FxHashSet<String> = FxHashSet::default();
 
     for m in inputs.iter() {
         let alias_linkages: FxHashMap<DataId, Linkage> = m
@@ -1838,7 +2930,6 @@ pub fn disambiguate_internal_symbols(inputs: &mut [LtoInputModule]) {
             .map(|&(aid, _, l, _)| (aid, l))
             .collect();
         for f in &m.ir.functions {
-            reserved_names.insert(f.name.clone());
             if is_local_linkage(f.meta.linkage) {
                 *local_counts.entry(f.name.clone()).or_insert(0) += 1;
             } else {
@@ -1846,19 +2937,14 @@ pub fn disambiguate_internal_symbols(inputs: &mut [LtoInputModule]) {
             }
         }
         for a in &m.ir.aliases {
-            reserved_names.insert(a.name.clone());
             if is_local_linkage(a.linkage) {
                 *local_counts.entry(a.name.clone()).or_insert(0) += 1;
             } else {
                 has_global.insert(a.name.clone());
             }
         }
-        for e in &m.ir.extern_funcs {
-            reserved_names.insert(e.name.clone());
-        }
         for (di, d) in m.ir.data_objects.iter().enumerate() {
             let did = DataId::from_usize(di);
-            reserved_names.insert(d.name.clone());
             let is_alias = alias_linkages.contains_key(&did);
             if (m.meta.extern_data.contains(&did) && !is_alias)
                 || d.linkage == Linkage::AvailableExternally
@@ -4860,5 +5946,360 @@ mod tests {
         assert!(dce_ir.functions.iter().any(|f| f.name == "foo"));
         assert!(dce_ir.functions.iter().any(|f| f.name == "bar"));
         assert!(!dce_ir.functions.iter().any(|f| f.name == "dead_fn"));
+    }
+
+    fn make_add_const_module(
+        target: TargetSpec,
+        crate_name: &str,
+        fn_name: &str,
+        addend: u128,
+        entry_name: &str,
+    ) -> LtoInputModule {
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let mut ir = Module::new(target);
+        let fid = ir.define_function(fn_name, sig.clone(), None);
+        ir.defined_func_mut(fid).unwrap().meta.linkage = Linkage::Internal;
+        {
+            let f = ir.defined_func_mut(fid).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let c = b.const_int(TypeId::I64, addend);
+            let sum = b.add(p0, c);
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let eid = ir.define_function(entry_name, sig, None);
+        {
+            let f = ir.defined_func_mut(eid).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let r = b.call(fid, &[p0], TypeId::I64, None, None).unwrap();
+            b.ret(&[r]);
+            b.finish();
+        }
+        LtoInputModule {
+            crate_name: crate_name.to_owned(),
+            is_local: false,
+            ir,
+            meta: WzModuleMeta {
+                module_name: format!("{crate_name}.cgu0"),
+                ..WzModuleMeta::default()
+            },
+        }
+    }
+
+    #[test]
+    fn dedup_identical_rust_mangled_internals_survive_reachability_merge_and_split() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sym = "_RNvCs123_test4same";
+        let m0 = make_add_const_module(target, "c0", sym, 42, "entry0");
+        let m1 = make_add_const_module(target, "c1", sym, 42, "entry1");
+
+        // 1. Direct disambiguation deduplicates to 1 promoted External def + 1 ExternFunc.
+        let mut disambig = vec![m0.clone(), m1.clone()];
+        disambiguate_internal_symbols(&mut disambig);
+        for im in &disambig {
+            verify_module(&im.ir).expect("deduplicated module must verify");
+        }
+        let def_m0 = disambig[0]
+            .ir
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with(&format!("{sym}__wzdedup0_f")))
+            .expect("canonical copy must be promoted with __wzdedup suffix");
+        assert_eq!(def_m0.meta.linkage, Linkage::External);
+        let canon_name = def_m0.name.clone();
+        assert!(
+            disambig[1].ir.functions.iter().all(|f| f.name != sym && f.name != canon_name),
+            "duplicate body must be removed from m1"
+        );
+        assert!(
+            disambig[1]
+                .ir
+                .extern_funcs
+                .iter()
+                .any(|e| e.name == canon_name && e.linkage == Linkage::External),
+            "m1 must hold an External declaration targeting canonical copy"
+        );
+
+        // 2. Reachability rooted ONLY at `entry1` pulls in m0's promoted canonical copy!
+        let roots: HashSet<String> = ["entry1".to_owned()].into_iter().collect();
+        let reachable = select_reachable_modules(vec![m0.clone(), m1.clone()], &roots);
+        assert_eq!(reachable.len(), 2);
+        let (merged, _) = merge_lto_modules(reachable, Some(&roots)).unwrap();
+        verify_module(&merged).expect("merged deduplicated LTO module must verify");
+        assert_eq!(
+            merged
+                .functions
+                .iter()
+                .filter(|f| f.name.contains(sym))
+                .count(),
+            1,
+            "merged LTO module must contain exactly one copy of deduplicated symbol"
+        );
+        assert!(merged.extern_funcs.is_empty());
+
+        // 3. Survives split_oversized_modules and merge_ir_modules cleanly.
+        let chunks = split_oversized_modules(disambig, 1, 10_000);
+        for ch in &chunks {
+            verify_module(&ch.ir).expect("split chunk must verify");
+        }
+        let ir_merged = merge_ir_modules(&[m0.ir, m1.ir], &roots).unwrap();
+        verify_module(&ir_merged).expect("merge_ir_modules result must verify");
+        assert_eq!(
+            ir_merged
+                .functions
+                .iter()
+                .filter(|f| f.name.contains(sym))
+                .count(),
+            1
+        );
+        assert!(ir_merged.extern_funcs.is_empty());
+    }
+
+    #[test]
+    fn dedup_self_recursive_rust_mangled_internals() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let sym = "_RNvCs123_test9countdown";
+
+        let make_mod = |crate_name: &str, entry_name: &str| {
+            let mut ir = Module::new(target);
+            let fid = ir.define_function(sym, sig.clone(), None);
+            ir.defined_func_mut(fid).unwrap().meta.linkage = Linkage::Internal;
+            {
+                let f = ir.defined_func_mut(fid).unwrap();
+                let mut b = FunctionBuilder::new(f);
+                let entry = b.create_block();
+                let base = b.create_block();
+                let rec = b.create_block();
+                b.switch_to_block(entry);
+                let p0 = b.param(0);
+                let zero = b.const_int(TypeId::I64, 0);
+                let is_zero = b.icmp(wz_ir::ICmpPred::Eq, p0, zero);
+                b.branch(is_zero, base, rec);
+                b.switch_to_block(base);
+                b.ret(&[zero]);
+                b.switch_to_block(rec);
+                let one = b.const_int(TypeId::I64, 1);
+                let nm1 = b.sub(p0, one);
+                let r = b.call(fid, &[nm1], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            let eid = ir.define_function(entry_name, sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(eid).unwrap();
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p0 = b.param(0);
+                let r = b.call(fid, &[p0], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            LtoInputModule {
+                crate_name: crate_name.to_owned(),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta {
+                    module_name: format!("{crate_name}.cgu0"),
+                    ..WzModuleMeta::default()
+                },
+            }
+        };
+
+        let mut inputs = vec![make_mod("c0", "e0"), make_mod("c1", "e1")];
+        disambiguate_internal_symbols(&mut inputs);
+        verify_module(&inputs[0].ir).unwrap();
+        verify_module(&inputs[1].ir).unwrap();
+        assert_eq!(inputs[0].ir.functions.len(), 2);
+        assert_eq!(inputs[1].ir.functions.len(), 1);
+        assert_eq!(inputs[1].ir.extern_funcs.len(), 1);
+        assert!(inputs[0].ir.functions[0].name.starts_with(&format!("{sym}__wzdedup0_f")));
+        assert_eq!(inputs[1].ir.extern_funcs[0].name, inputs[0].ir.functions[0].name);
+        let merged = merge_ir_modules(&[inputs[0].ir.clone(), inputs[1].ir.clone()], &HashSet::new()).unwrap();
+        verify_module(&merged).unwrap();
+        assert!(merged.extern_funcs.is_empty());
+    }
+
+    #[test]
+    fn dedup_refuses_different_bodies_colliding_locals_and_exclusions() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+
+        // A: Different bodies (+1 vs +2) + third copy matching copy 0 must keep copy 2 distinct.
+        {
+            let sym = "_RNvCs123_test4diff";
+            let mut inputs = vec![
+                make_add_const_module(target, "c0", sym, 1, "e0"),
+                make_add_const_module(target, "c1", sym, 2, "e1"),
+                make_add_const_module(target, "c2", sym, 1, "e2"),
+            ];
+            disambiguate_internal_symbols(&mut inputs);
+            for im in &inputs {
+                verify_module(&im.ir).unwrap();
+            }
+            assert_eq!(inputs[0].ir.functions.len(), 2);
+            assert_eq!(inputs[1].ir.functions.len(), 2, "non-identical copy must NOT merge");
+            assert_eq!(inputs[2].ir.functions.len(), 1, "identical copy 2 must merge into copy 0");
+            assert_eq!(inputs[1].ir.extern_funcs.len(), 0);
+            assert_eq!(inputs[2].ir.extern_funcs.len(), 1);
+            assert_ne!(inputs[0].ir.functions[0].name, inputs[1].ir.functions[0].name);
+        }
+
+        // B: Referencing colliding Internal helper function must refuse to merge.
+        {
+            let sym = "_RNvCs123_test8use_help";
+            let make_mod = |crate_name: &str| {
+                let mut ir = Module::new(target);
+                let h = ir.define_function("priv_help", sig.clone(), None);
+                ir.defined_func_mut(h).unwrap().meta.linkage = Linkage::Internal;
+                {
+                    let f = ir.defined_func_mut(h).unwrap();
+                    let mut b = FunctionBuilder::new(f);
+                    let bb = b.create_block();
+                    b.switch_to_block(bb);
+                    let p0 = b.param(0);
+                    b.ret(&[p0]);
+                    b.finish();
+                }
+                let fid = ir.define_function(sym, sig.clone(), None);
+                ir.defined_func_mut(fid).unwrap().meta.linkage = Linkage::Internal;
+                {
+                    let f = ir.defined_func_mut(fid).unwrap();
+                    let mut b = FunctionBuilder::new(f);
+                    let bb = b.create_block();
+                    b.switch_to_block(bb);
+                    let p0 = b.param(0);
+                    let r = b.call(h, &[p0], TypeId::I64, None, None).unwrap();
+                    b.ret(&[r]);
+                    b.finish();
+                }
+                LtoInputModule {
+                    crate_name: crate_name.to_owned(),
+                    is_local: false,
+                    ir,
+                    meta: WzModuleMeta {
+                        module_name: format!("{crate_name}.cgu0"),
+                        ..WzModuleMeta::default()
+                    },
+                }
+            };
+            let mut inputs = vec![make_mod("c0"), make_mod("c1")];
+            disambiguate_internal_symbols(&mut inputs);
+            assert_eq!(inputs[0].ir.functions.len(), 2);
+            assert_eq!(inputs[1].ir.functions.len(), 2);
+            assert!(inputs[1].ir.extern_funcs.is_empty());
+            assert_ne!(inputs[0].ir.functions[1].name, inputs[1].ir.functions[1].name);
+        }
+
+        // C: Referencing colliding writable Internal DataObject must refuse to merge.
+        {
+            let sym = "_RNvCs123_test8use_data";
+            let make_mod = |crate_name: &str, section: DataSection, bytes: Vec<u8>| {
+                let mut ir = Module::new(target);
+                let did = ir.add_data_object("local_buf", 4, section, bytes);
+                ir.data_objects[did.index()].linkage = Linkage::Internal;
+                let fid = ir.define_function(sym, sig.clone(), None);
+                ir.defined_func_mut(fid).unwrap().meta.linkage = Linkage::Internal;
+                {
+                    let f = ir.defined_func_mut(fid).unwrap();
+                    let mut b = FunctionBuilder::new(f);
+                    let bb = b.create_block();
+                    b.switch_to_block(bb);
+                    let p0 = b.param(0);
+                    let dp = b.addr_of_data(did);
+                    let lv = b.load(dp, TypeId::I32, 4);
+                    let ext = b.cast(Opcode::ZExt, lv, TypeId::I64);
+                    let sum = b.add(p0, ext);
+                    b.ret(&[sum]);
+                    b.finish();
+                }
+                LtoInputModule {
+                    crate_name: crate_name.to_owned(),
+                    is_local: false,
+                    ir,
+                    meta: WzModuleMeta {
+                        module_name: format!("{crate_name}.cgu0"),
+                        ..WzModuleMeta::default()
+                    },
+                }
+            };
+            // Writable DataObject with identical bytes -> MUST NOT merge.
+            let mut w_inputs = vec![
+                make_mod("c0", DataSection::Data, vec![1, 2, 3, 4]),
+                make_mod("c1", DataSection::Data, vec![1, 2, 3, 4]),
+            ];
+            disambiguate_internal_symbols(&mut w_inputs);
+            assert_eq!(w_inputs[0].ir.functions.len(), 1);
+            assert_eq!(w_inputs[1].ir.functions.len(), 1);
+            assert!(w_inputs[1].ir.extern_funcs.is_empty());
+            assert_ne!(w_inputs[0].ir.functions[0].name, w_inputs[1].ir.functions[0].name);
+
+            // Immutable Rodata with DIFFERENT bytes -> MUST NOT merge.
+            let mut ro_inputs = vec![
+                make_mod("c0", DataSection::Rodata, vec![1, 2, 3, 4]),
+                make_mod("c1", DataSection::Rodata, vec![9, 9, 9, 9]),
+            ];
+            disambiguate_internal_symbols(&mut ro_inputs);
+            assert_eq!(ro_inputs[0].ir.functions.len(), 1);
+            assert_eq!(ro_inputs[1].ir.functions.len(), 1);
+            assert!(ro_inputs[1].ir.extern_funcs.is_empty());
+            assert_ne!(ro_inputs[0].ir.functions[0].name, ro_inputs[1].ir.functions[0].name);
+        }
+
+        // D: `used_symbols`, `fn_link_sections`, `global_asm`, and `FuncAlias` target prevent dedup.
+        {
+            let sym = "_RNvCs123_test8excluded";
+            let mut m0 = make_add_const_module(target, "c0", sym, 5, "e0");
+            let mut m1 = make_add_const_module(target, "c1", sym, 5, "e1");
+            let mut m2 = make_add_const_module(target, "c2", sym, 5, "e2");
+            let mut m3 = make_add_const_module(target, "c3", sym, 5, "e3");
+            m0.meta.used_symbols.push(sym.to_owned());
+            let f1_id = m1.ir.functions[0].id;
+            m1.meta.fn_link_sections.insert(f1_id, ".text.custom".to_owned());
+            m2.ir.global_asm.push(format!(".quad {sym}"));
+            let f3_id = m3.ir.functions[0].id;
+            m3.ir.add_alias("ali_ext", f3_id, Linkage::External, Visibility::Default);
+            let mut inputs = vec![m0, m1, m2, m3];
+            disambiguate_internal_symbols(&mut inputs);
+            for im in &inputs {
+                assert_eq!(im.ir.functions.len(), 2);
+                assert!(im.ir.extern_funcs.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dedup_refuses_non_rust_mangled_c_static_functions() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut inputs = vec![
+            make_add_const_module(target, "c0", "helper", 9, "entry0"),
+            make_add_const_module(target, "c1", "helper", 9, "entry1"),
+        ];
+        disambiguate_internal_symbols(&mut inputs);
+        for im in &inputs {
+            verify_module(&im.ir).expect("module with disambiguated C static must verify");
+            assert_eq!(im.ir.functions.len(), 2);
+            assert!(im.ir.extern_funcs.is_empty());
+        }
+        assert_ne!(inputs[0].ir.functions[0].name, inputs[1].ir.functions[0].name);
     }
 }

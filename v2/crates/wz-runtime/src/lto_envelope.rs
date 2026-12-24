@@ -33,6 +33,10 @@ pub enum RecordKind {
     /// JSON module-level symbol summary for `wz-mir` ThinLTO / cross-crate indexing.
     /// Kept distinct from [`Self::SymbolSummary`] (binary `WZSY` v1 format).
     ModuleSummary = 6,
+    /// Compact binary reachability summary (`WZRS` v1) with string-table-indexed
+    /// definitions, aliases, roots, and outgoing symbol edges for lazy `.rlib` pruning.
+    /// Kept distinct from [`Self::SymbolSummary`] (binary `WZSY` v1 format).
+    ReachSummary = 7,
 }
 
 impl RecordKind {
@@ -45,6 +49,7 @@ impl RecordKind {
             4 => Some(Self::LinkerDirectives),
             5 => Some(Self::NativeObjectFallback),
             6 => Some(Self::ModuleSummary),
+            7 => Some(Self::ReachSummary),
             _ => None,
         }
     }
@@ -187,8 +192,7 @@ pub struct LtoEnvelopeRef<'a> {
 }
 
 impl<'a> LtoEnvelopeRef<'a> {
-    /// Decodes and verifies a `WZLT` v1 envelope with strict bounds and BLAKE3 integrity checks.
-    pub fn decode(bytes: &'a [u8]) -> Result<Self, LtoEnvelopeError> {
+    fn parse_header(bytes: &'a [u8]) -> Result<(u16, u32, Digest, &'a [u8]), LtoEnvelopeError> {
         if bytes.len() < WZLT_HEADER_SIZE {
             return Err(LtoEnvelopeError::TooShort {
                 actual: bytes.len(),
@@ -223,15 +227,7 @@ impl<'a> LtoEnvelopeRef<'a> {
             });
         }
 
-        let actual_digest = hash::blake3_bytes(payload);
-        if !hash::matches(&expected_digest, &actual_digest) {
-            return Err(LtoEnvelopeError::ChecksumMismatch {
-                expected: expected_digest,
-                actual: actual_digest,
-            });
-        }
-
-        // Guard against unbounded pre-allocation before constructing the records Vec.
+        // Guard against unbounded pre-allocation / record walks before scanning records.
         let max_possible = payload.len() / WZLT_RECORD_HEADER_SIZE;
         if (record_count as usize) > max_possible {
             return Err(LtoEnvelopeError::TooManyRecords {
@@ -240,54 +236,103 @@ impl<'a> LtoEnvelopeRef<'a> {
             });
         }
 
+        Ok((flags, record_count, expected_digest, payload))
+    }
+
+    fn parse_next_record(
+        payload: &'a [u8],
+        cursor: &mut usize,
+        index: u32,
+    ) -> Result<LtoRecordRef<'a>, LtoEnvelopeError> {
+        let remaining = payload.len().saturating_sub(*cursor);
+        if remaining < WZLT_RECORD_HEADER_SIZE {
+            return Err(LtoEnvelopeError::TruncatedRecordHeader {
+                index,
+                offset: *cursor,
+                remaining,
+            });
+        }
+
+        let hdr = &payload[*cursor..*cursor + WZLT_RECORD_HEADER_SIZE];
+        let raw_kind = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let rec_flags = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let rec_len_u64 = u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        *cursor += WZLT_RECORD_HEADER_SIZE;
+
+        let kind = RecordKind::from_u32(raw_kind)
+            .ok_or(LtoEnvelopeError::UnknownRecordKind { index, raw_kind })?;
+
+        let data_remaining = payload.len().saturating_sub(*cursor);
+        let rec_len = usize::try_from(rec_len_u64).map_err(|_| {
+            LtoEnvelopeError::TruncatedRecordPayload {
+                index,
+                declared_len: rec_len_u64,
+                remaining: data_remaining,
+            }
+        })?;
+        let end = cursor
+            .checked_add(rec_len)
+            .filter(|&e| e <= payload.len())
+            .ok_or(LtoEnvelopeError::TruncatedRecordPayload {
+                index,
+                declared_len: rec_len_u64,
+                remaining: data_remaining,
+            })?;
+
+        let rec = LtoRecordRef {
+            kind,
+            flags: rec_flags,
+            payload: &payload[*cursor..end],
+        };
+        *cursor = end;
+        Ok(rec)
+    }
+
+    /// Fast header-only lookup for the first record matching `target_kind`.
+    ///
+    /// Validates the `WZLT` v1 magic, version, total payload length, and per-record
+    /// bounds without hashing or allocating over unrelated large records such as
+    /// `WzirBitcode`. Callers that later decode the full envelope via [`Self::decode`]
+    /// still perform full BLAKE3 integrity verification over the entire payload.
+    pub fn find_record_header_only(
+        bytes: &'a [u8],
+        target_kind: RecordKind,
+    ) -> Result<Option<(u16, LtoRecordRef<'a>)>, LtoEnvelopeError> {
+        let (flags, record_count, _digest, payload) = Self::parse_header(bytes)?;
+        let mut cursor = 0usize;
+        for idx in 0..record_count {
+            let rec = Self::parse_next_record(payload, &mut cursor, idx)?;
+            if rec.kind == target_kind {
+                return Ok(Some((flags, rec)));
+            }
+        }
+        if cursor != payload.len() {
+            return Err(LtoEnvelopeError::TrailingBytes {
+                consumed: cursor,
+                total: payload.len(),
+            });
+        }
+        Ok(None)
+    }
+
+    /// Decodes and verifies a `WZLT` v1 envelope with strict bounds and BLAKE3 integrity checks.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, LtoEnvelopeError> {
+        let (flags, record_count, expected_digest, payload) = Self::parse_header(bytes)?;
+
+        let actual_digest = hash::blake3_bytes(payload);
+        if !hash::matches(&expected_digest, &actual_digest) {
+            return Err(LtoEnvelopeError::ChecksumMismatch {
+                expected: expected_digest,
+                actual: actual_digest,
+            });
+        }
+
         let mut records = Vec::with_capacity(record_count as usize);
         let mut cursor = 0usize;
-
         for idx in 0..record_count {
-            let remaining = payload.len().saturating_sub(cursor);
-            if remaining < WZLT_RECORD_HEADER_SIZE {
-                return Err(LtoEnvelopeError::TruncatedRecordHeader {
-                    index: idx,
-                    offset: cursor,
-                    remaining,
-                });
-            }
-
-            let hdr = &payload[cursor..cursor + WZLT_RECORD_HEADER_SIZE];
-            let raw_kind = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-            let rec_flags = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            let rec_len_u64 = u64::from_le_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
-            cursor += WZLT_RECORD_HEADER_SIZE;
-
-            let kind = RecordKind::from_u32(raw_kind).ok_or(LtoEnvelopeError::UnknownRecordKind {
-                index: idx,
-                raw_kind,
-            })?;
-
-            let data_remaining = payload.len().saturating_sub(cursor);
-            let rec_len = usize::try_from(rec_len_u64).map_err(|_| {
-                LtoEnvelopeError::TruncatedRecordPayload {
-                    index: idx,
-                    declared_len: rec_len_u64,
-                    remaining: data_remaining,
-                }
-            })?;
-            let end = cursor.checked_add(rec_len).filter(|&e| e <= payload.len()).ok_or(
-                LtoEnvelopeError::TruncatedRecordPayload {
-                    index: idx,
-                    declared_len: rec_len_u64,
-                    remaining: data_remaining,
-                },
-            )?;
-
-            records.push(LtoRecordRef {
-                kind,
-                flags: rec_flags,
-                payload: &payload[cursor..end],
-            });
-            cursor = end;
+            records.push(Self::parse_next_record(payload, &mut cursor, idx)?);
         }
 
         if cursor != payload.len() {
@@ -298,7 +343,7 @@ impl<'a> LtoEnvelopeRef<'a> {
         }
 
         Ok(Self {
-            version,
+            version: WZLT_VERSION_1,
             flags,
             digest: expected_digest,
             records,
@@ -559,5 +604,42 @@ mod tests {
                 remaining: 0
             })
         );
+    }
+
+    #[test]
+    fn find_record_header_only_skips_hashing_and_validates_bounds() {
+        let mut builder = LtoEnvelopeBuilder::with_flags(0b10);
+        builder
+            .add_record(RecordKind::WzirBitcode, 0, vec![0xAA; 128])
+            .add_record(RecordKind::ReachSummary, 1, b"WZRS_TEST".to_vec());
+        let mut encoded = builder.encode().unwrap();
+
+        // Flip a byte inside WzirBitcode: full decode fails BLAKE3, header-only lookup succeeds.
+        encoded[WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE] ^= 0xFF;
+        assert!(matches!(
+            LtoEnvelopeRef::decode(&encoded),
+            Err(LtoEnvelopeError::ChecksumMismatch { .. })
+        ));
+        let (flags, rec) = LtoEnvelopeRef::find_record_header_only(&encoded, RecordKind::ReachSummary)
+            .unwrap()
+            .expect("ReachSummary should be found");
+        assert_eq!(flags, 0b10);
+        assert_eq!(rec.flags, 1);
+        assert_eq!(rec.payload, b"WZRS_TEST");
+
+        // Absent kind returns Ok(None).
+        assert_eq!(
+            LtoEnvelopeRef::find_record_header_only(&encoded, RecordKind::LinkerDirectives).unwrap(),
+            None
+        );
+
+        // Truncated payload is rejected cleanly.
+        assert!(matches!(
+            LtoEnvelopeRef::find_record_header_only(
+                &encoded[..encoded.len() - 1],
+                RecordKind::ReachSummary,
+            ),
+            Err(LtoEnvelopeError::PayloadLengthMismatch { .. })
+        ));
     }
 }

@@ -1219,6 +1219,7 @@ fn decode_function(
         personality,
         linkage,
         visibility,
+        pin_identity: false,
     };
 
     // Params

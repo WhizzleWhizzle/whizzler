@@ -174,6 +174,9 @@ pub struct FunctionMeta {
     pub visibility: Visibility,
     /// Whether this function's exact runtime address is observable (governs ICF alias vs thunk).
     pub address_significant: bool,
+    /// Transient optimization hint preventing ICF from deleting/merging functions with
+    /// side-table metadata (`#[used]`, `#[link_section]`, or explicit `#[align]`).
+    pub pin_identity: bool,
 }
 
 impl FunctionMeta {
@@ -191,6 +194,7 @@ impl FunctionMeta {
             linkage: Linkage::External,
             visibility: Visibility::Default,
             address_significant: true,
+            pin_identity: false,
         }
     }
 }

@@ -217,7 +217,10 @@ impl ModulePass for BisimulationIcfPass {
 // ---------------------------------------------------------------------------
 
 fn is_icf_eligible(func: &Function, is_coff: bool) -> bool {
-    if func.blocks.is_empty() || func.name == super::multiversion::V3_PROBE_NAME {
+    if func.blocks.is_empty()
+        || func.meta.pin_identity
+        || func.name == super::multiversion::V3_PROBE_NAME
+    {
         return false;
     }
     if func.sig.calling_conv == CallingConv::Naked || func.meta.calling_conv == CallingConv::Naked {
@@ -1065,8 +1068,128 @@ enum FoldOutcome {
     Removed,
 }
 
+fn is_local_linkage(linkage: Linkage) -> bool {
+    matches!(linkage, Linkage::Internal | Linkage::Private)
+}
+
+fn strip_wz_disambig_suffix(mut name: &str) -> &str {
+    while let Some((prefix, tail)) = name.rsplit_once("__wz") {
+        let rest = match tail.as_bytes().first() {
+            Some(b'm' | b's') => &tail[1..],
+            _ => break,
+        };
+        let Some((mod_digits, after_f)) = rest.split_once("_f") else {
+            break;
+        };
+        if mod_digits.is_empty() || !mod_digits.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        let valid_tail = if let Some((fn_digits, extra)) = after_f.split_once('_') {
+            !fn_digits.is_empty()
+                && fn_digits.bytes().all(|b| b.is_ascii_digit())
+                && !extra.is_empty()
+                && extra.bytes().all(|b| b.is_ascii_digit())
+        } else {
+            !after_f.is_empty() && after_f.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !valid_tail {
+            break;
+        }
+        name = prefix;
+    }
+    name
+}
+
+fn rust_mangled_base(name: &str) -> Option<&str> {
+    let base = strip_wz_disambig_suffix(name);
+    (base.starts_with("_R") || base.starts_with("_ZN")).then_some(base)
+}
+
+fn collect_actually_addr_taken_funcs(module: &Module) -> FxHashSet<FuncId> {
+    let mut addr_taken: FxHashSet<FuncId> = FxHashSet::default();
+    let has_global_asm = !module.global_asm.is_empty();
+
+    for alias in &module.aliases {
+        addr_taken.insert(alias.target);
+    }
+    for data in &module.data_objects {
+        for reloc in &data.relocs {
+            if let GlobalRef::Func(fid) = reloc.target {
+                addr_taken.insert(fid);
+            }
+        }
+    }
+    for func in &module.functions {
+        if !is_local_linkage(func.meta.linkage) || func.meta.pin_identity {
+            addr_taken.insert(func.id);
+        }
+        if has_global_asm
+            && module
+                .global_asm
+                .iter()
+                .any(|asm| asm.contains(func.name.as_str()))
+        {
+            addr_taken.insert(func.id);
+        }
+        if let Some(pers) = func.meta.personality {
+            addr_taken.insert(pers);
+        }
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                match inst.op {
+                    Opcode::AddrOfGlobal
+                        if inst.flags.contains(InstFlags::GLOBAL_IS_FUNC)
+                            && inst.ops_len >= 1 =>
+                    {
+                        addr_taken.insert(FuncId::new(func.operand_pool[inst.ops_start as usize]));
+                    }
+                    Opcode::InlineAsm => {
+                        if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                            for op in &asm.operands {
+                                if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {
+                                    addr_taken.insert(fid);
+                                }
+                            }
+                        }
+                    }
+                    Opcode::LandingPad => {
+                        if let Some(EhAux::LandingPad {
+                            personality,
+                            clauses,
+                            ..
+                        }) = func.aux_eh.get(inst.aux as usize)
+                        {
+                            addr_taken.insert(*personality);
+                            for clause in clauses {
+                                match clause {
+                                    EhClause::Catch(GlobalRef::Func(fid)) => {
+                                        addr_taken.insert(*fid);
+                                    }
+                                    EhClause::Filter(grefs) => {
+                                        for gref in grefs {
+                                            if let GlobalRef::Func(fid) = gref {
+                                                addr_taken.insert(*fid);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    addr_taken
+}
+
 fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>) -> FoldOutcome {
     let fold_addr_sig_thunks = optimize_for_size(level);
+    let addr_taken = collect_actually_addr_taken_funcs(module);
     let data_names: FxHashSet<String> = module
         .data_objects
         .iter()
@@ -1084,22 +1207,44 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
         // Pick deterministic canonical representative:
         // 1. Exported linkage first (`External` < `WeakOdr`/`LinkOnceOdr` < `Internal` < `Private`)
         // 2. `address_significant` first (so unnamed duplicates fold cleanly onto it)
-        // 3. Lowest `FuncId`.
+        // 3. Actually address-taken first (so non-address-taken locals fold cleanly onto it)
+        // 4. Lowest `FuncId`.
         members.sort_unstable_by_key(|&fid| {
             let f = module.defined_func(fid).unwrap();
             (
                 linkage_priority(f.meta.linkage),
                 !f.meta.address_significant,
+                !addr_taken.contains(&fid),
                 fid.raw(),
             )
         });
         let canon_id = members[0];
         let canon_fn = module.defined_func(canon_id).unwrap();
+        let mut base_canon: FxHashMap<&str, FuncId> = FxHashMap::default();
+        if let Some(base) = rust_mangled_base(&canon_fn.name) {
+            base_canon.insert(base, canon_id);
+        }
 
         for &dup_id in &members[1..] {
             let dup_fn = module.defined_func(dup_id).unwrap();
-            if !dup_fn.meta.address_significant {
-                // Ensure emitting an alias (if externally visible) won't collide with a data/alias symbol.
+            let dup_is_local = is_local_linkage(dup_fn.meta.linkage);
+            let direct_target = if !dup_fn.meta.address_significant
+                || (dup_is_local && !addr_taken.contains(&dup_id))
+            {
+                Some(canon_id)
+            } else if dup_is_local && let Some(dup_base) = rust_mangled_base(&dup_fn.name) {
+                if let Some(&rep) = base_canon.get(dup_base) {
+                    Some(rep)
+                } else {
+                    base_canon.insert(dup_base, dup_id);
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(target_canon) = direct_target {
+                // Ensure emitting an alias (if externally visible or in global_asm) won't collide with a data/alias symbol.
                 let needs_alias = is_externally_visible_linkage(dup_fn.meta.linkage)
                     || module
                         .global_asm
@@ -1110,10 +1255,10 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
                 {
                     continue;
                 }
-                remove_map.insert(dup_id, canon_id);
-                touched_canons.insert(canon_id);
+                remove_map.insert(dup_id, target_canon);
+                touched_canons.insert(target_canon);
                 if !dup_fn.meta.cold {
-                    warm_canons.insert(canon_id);
+                    warm_canons.insert(target_canon);
                 }
             } else if fold_addr_sig_thunks && can_emit_tail_call_thunk(dup_fn, canon_fn) {
                 thunk_map.insert(dup_id, canon_id);
@@ -1142,6 +1287,13 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
     }
 
     // 2. Sanitize canonical representatives receiving folded duplicates.
+    // Propagate warmth through any thunked intermediate representative (e.g. a cold
+    // Rust-mangled representative that received a warm same-base duplicate).
+    for (&dup_id, &canon_id) in &thunk_map {
+        if warm_canons.contains(&dup_id) {
+            warm_canons.insert(canon_id);
+        }
+    }
     for canon_id in touched_canons {
         if let Some(canon_fn) = module.defined_func_mut(canon_id) {
             canon_fn.value_ranges.clear();
@@ -1235,7 +1387,8 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
         }
     };
     let direct_call_remap = |old_fid: FuncId| -> FuncId {
-        let redirected = thunk_map.get(&old_fid).copied().unwrap_or(old_fid);
+        let resolved = remove_map.get(&old_fid).copied().unwrap_or(old_fid);
+        let redirected = thunk_map.get(&resolved).copied().unwrap_or(resolved);
         addr_remap(redirected)
     };
 
@@ -1714,6 +1867,219 @@ mod tests {
             preserved,
             PreservedAnalyses::EFFECTS,
             "thunks-only ICF must preserve EFFECTS"
+        );
+    }
+
+    #[test]
+    fn internal_addr_sig_non_addr_taken_merges_at_o2_and_o3() {
+        for level in [OptLevel::Default, OptLevel::Aggressive] {
+            let mut mb = ModuleBuilder::new(test_target());
+            let f1 = build_add_const_fn(&mut mb, "priv_a", 13, true, Linkage::Internal);
+            let f2 = build_add_const_fn(&mut mb, "priv_b", 13, true, Linkage::Internal);
+            let main_id = mb.declare_function(
+                "main",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(main_id);
+                let x = fb.param(0);
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let r1 = fb.call(f1, &[x], TypeId::I64, None, None).unwrap();
+                let r2 = fb.call(f2, &[r1], TypeId::I64, None, None).unwrap();
+                fb.ret(&[r2]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+
+            let mut cfg = OptPipelineConfig::for_level(level, test_target());
+            cfg.verify_each = true;
+            let mut pipe = OptPipeline::empty(cfg);
+            pipe.add_module_pass(BisimulationIcfPass);
+            pipe.run_module(&mut module, None).unwrap();
+            verify_module(&module).unwrap();
+
+            assert_eq!(
+                module.functions.len(),
+                2,
+                "unobserved Internal addr_sig duplicates must merge at {level:?}"
+            );
+            assert!(module.aliases.is_empty());
+
+            let new_main = module.find_func_by_name("main").unwrap();
+            let mut interp = Interpreter::new(&module, InterpConfig::default());
+            let out = interp.run(new_main, &[InterpValue::int(4, 64)]).unwrap();
+            assert_eq!(
+                out.status,
+                InterpStatus::Returned(vec![InterpValue::int(30, 64)])
+            );
+        }
+    }
+
+    #[test]
+    fn internal_addr_sig_addr_taken_same_rust_base_merges_at_o3() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let f1 = build_add_const_fn(
+            &mut mb,
+            "_RNvCs123_4test3foo__wzm0_f1",
+            21,
+            true,
+            Linkage::Internal,
+        );
+        let f2 = build_add_const_fn(
+            &mut mb,
+            "_RNvCs123_4test3foo__wzm2_f5",
+            21,
+            true,
+            Linkage::Internal,
+        );
+        let f3 = build_add_const_fn(
+            &mut mb,
+            "_RNvCs123_4test3foo__wzs1_f9",
+            21,
+            true,
+            Linkage::Internal,
+        );
+        // Distinct Rust base name (must NOT merge with `foo` when address-taken at -O3).
+        let f_other = build_add_const_fn(
+            &mut mb,
+            "_RNvCs123_4test3bar__wzm3_f2",
+            21,
+            true,
+            Linkage::Internal,
+        );
+        let check = mb.declare_function(
+            "check",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(check);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p1 = fb.addr_of_func(f1);
+            let p2 = fb.addr_of_func(f2);
+            let p3 = fb.addr_of_func(f3);
+            let po = fb.addr_of_func(f_other);
+            let same_12 = fb.icmp(ICmpPred::Eq, p1, p2);
+            let same_13 = fb.icmp(ICmpPred::Eq, p1, p3);
+            let diff_other = fb.icmp(ICmpPred::Ne, p1, po);
+            let b1 = fb.cast(Opcode::ZExt, same_12, TypeId::I64);
+            let b2 = fb.cast(Opcode::ZExt, same_13, TypeId::I64);
+            let b3 = fb.cast(Opcode::ZExt, diff_other, TypeId::I64);
+            let r = fb.call(f2, &[x], TypeId::I64, None, None).unwrap();
+            let s1 = fb.add(r, b1);
+            let s2 = fb.add(s1, b2);
+            let s3 = fb.add(s2, b3);
+            fb.ret(&[s3]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        // `f1`, `f2`, `f3` merge into 1; `f_other` and `check` remain (3 total).
+        assert_eq!(module.functions.len(), 3);
+        let new_check = module.find_func_by_name("check").unwrap();
+        let mut interp = Interpreter::new(&module, InterpConfig::default());
+        let out = interp.run(new_check, &[InterpValue::int(10, 64)]).unwrap();
+        // (10 + 21) + 1 (same_12) + 1 (same_13) + 1 (diff_other) == 34.
+        assert_eq!(
+            out.status,
+            InterpStatus::Returned(vec![InterpValue::int(34, 64)])
+        );
+    }
+
+    #[test]
+    fn internal_addr_sig_addr_taken_distinct_names_do_not_merge_at_o3() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let f1 = build_add_const_fn(&mut mb, "fn_a", 42, true, Linkage::Internal);
+        let f2 = build_add_const_fn(&mut mb, "fn_b", 42, true, Linkage::Internal);
+        let check = mb.declare_function(
+            "check",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(check);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let pa = fb.addr_of_func(f1);
+            let pb = fb.addr_of_func(f2);
+            let neq = fb.icmp(ICmpPred::Ne, pa, pb);
+            let neq64 = fb.cast(Opcode::ZExt, neq, TypeId::I64);
+            let r2 = fb.call(f2, &[x], TypeId::I64, None, None).unwrap();
+            let out = fb.add(r2, neq64);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        assert_eq!(
+            module.functions.len(),
+            3,
+            "distinct address-taken Internal addr_sig functions MUST NOT merge at -O3"
+        );
+        assert!(module.aliases.is_empty());
+        assert_eq!(
+            module.defined_func(f2).unwrap().block_insts(BlockId::new(0)).count(),
+            3
+        );
+        let mut interp = Interpreter::new(&module, InterpConfig::default());
+        let out = interp.run(check, &[InterpValue::int(10, 64)]).unwrap();
+        // 10 + 42 + 1 (&fn_a != &fn_b) == 53.
+        assert_eq!(
+            out.status,
+            InterpStatus::Returned(vec![InterpValue::int(53, 64)])
+        );
+    }
+
+    #[test]
+    fn internal_addr_sig_data_reloc_alias_and_global_asm_prevent_direct_merge_at_o3() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let f_reloc = build_add_const_fn(&mut mb, "tbl_a", 7, true, Linkage::Internal);
+        let _f_asm = build_add_const_fn(&mut mb, "asm_b", 7, true, Linkage::Internal);
+        let f_alias = build_add_const_fn(&mut mb, "ali_c", 7, true, Linkage::Internal);
+        let tbl = mb.add_data("fn_tbl", 8, wz_ir::DataSection::Rodata, vec![0u8; 8]);
+        mb.add_data_reloc(tbl, 0, GlobalRef::Func(f_reloc), 0);
+
+        let mut module = mb.finish();
+        module.global_asm.push(".quad asm_b".to_owned());
+        module.add_alias("ext_ali_c", f_alias, Linkage::External, Visibility::Default);
+        verify_module(&module).unwrap();
+
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        cfg.verify_each = true;
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        assert_eq!(
+            module.functions.len(),
+            3,
+            "Internal addr_sig functions referenced by DataReloc, global_asm, or FuncAlias must NOT merge at -O3"
         );
     }
 }
