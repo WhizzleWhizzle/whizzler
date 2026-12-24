@@ -157,7 +157,7 @@ pub struct CompiledModule {
     pub functions: Vec<CompiledFunction>,
     /// Helper symbols that must be declared as undefined externals.
     pub helper_externs: Vec<HelperExtern>,
-    /// Backend-outlined local functions emitted under `outline_size_opt`.
+    /// Backend-outlined local functions emitted under `outline_size_opt` or cold-tail outlining at `-O2`/`-O3`.
     pub outlined_functions: Vec<OutlinedFunction>,
 }
 
@@ -273,7 +273,9 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     let prepared_env = wz_regalloc::PreparedEnv::new(regs::env_for_os(module.target.os))
         .map_err(|e| CodegenError::new(format!("wz-arm64: invalid regalloc env: {e}")))?;
     // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
-    // receives full per-function `OutlineFuncMeta`.
+    // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
+    // cache hits carry `code_end = 0` so cold-tail outlining safely skips them while still
+    // outlining freshly compiled functions after `mono_cache.store`.
     let active_hook = if ctx.outline_size_opt { None } else { mono_cache };
     let sym_ctx = MonoSymContext {
         module,

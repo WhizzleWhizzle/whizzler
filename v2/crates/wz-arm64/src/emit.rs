@@ -363,15 +363,21 @@ impl Emitter<'_> {
             return 0;
         }
         let a = &mut self.a;
-        if crate::unwind::uses_parallel_frame(self.layout) {
+        let unified = crate::unwind::uses_unified_single_sp_frame(self.layout, self.layout.os);
+        if unified || crate::unwind::uses_parallel_frame(self.layout) {
             let csr = self.layout.csr_size;
-            let frame_rec_and_csr = 16 + csr;
+            let sp_to_fp = if unified {
+                self.layout.locals_size + u64::from(csr)
+            } else {
+                u64::from(csr)
+            };
+            let total_sub = 16 + sp_to_fp;
             a.emit(A64Inst::add_imm(
                 AddSubOp::Sub,
                 Size::X,
                 Gpr::SP,
                 Gpr::SP,
-                frame_rec_and_csr as u16,
+                total_sub as u16,
             ));
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::StpX,
@@ -379,18 +385,18 @@ impl Emitter<'_> {
                 rt2: Gpr::LR,
                 rn: Gpr::SP,
                 mode: PairMode::Offset,
-                offset: csr as i16,
+                offset: sp_to_fp as i16,
             });
             a.emit(A64Inst::add_imm(
                 AddSubOp::Add,
                 Size::X,
                 Gpr::FP,
                 Gpr::SP,
-                csr as u16,
+                sp_to_fp as u16,
             ));
             let n_gpr = self.layout.gpr_pairs.len();
             for (k, &(lo, hi)) in self.layout.gpr_pairs.iter().enumerate() {
-                let off = csr - 16 * (k as u32 + 1);
+                let off = sp_to_fp - 16 * (k as u64 + 1);
                 a.emit(A64Inst::LoadStorePair {
                     op: PairOp::StpX,
                     rt: Gpr::new(hi),
@@ -401,7 +407,7 @@ impl Emitter<'_> {
                 });
             }
             for (m, &(lo, hi)) in self.layout.fpr_pairs.iter().enumerate() {
-                let off = csr - 16 * ((n_gpr + m) as u32 + 1);
+                let off = sp_to_fp - 16 * ((n_gpr + m) as u64 + 1);
                 a.emit(A64Inst::LoadStorePairFp {
                     load: false,
                     size: FpMemSize::D,
@@ -411,6 +417,11 @@ impl Emitter<'_> {
                     mode: PairMode::Offset,
                     offset: off as i16,
                 });
+            }
+            if unified {
+                // `locals_size` was folded into the single `sub sp`, and unified frames
+                // guarantee `realign == 0 && !needs_probe()`.
+                return 0;
             }
         } else {
             let win_pair_order = self.layout.os == Os::Windows;
@@ -577,47 +588,43 @@ impl Emitter<'_> {
         }
         let a = &mut self.a;
         let csr = self.layout.csr_size;
-        if crate::unwind::uses_parallel_frame(self.layout) {
-            a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
+        let unified = crate::unwind::uses_unified_single_sp_frame(self.layout, self.layout.os);
+        if unified || crate::unwind::uses_parallel_frame(self.layout) {
             let n_gpr = self.layout.gpr_pairs.len();
             for (m, &(lo, hi)) in self.layout.fpr_pairs.iter().enumerate().rev() {
-                let off = csr - 16 * ((n_gpr + m) as u32 + 1);
+                let off = -16 * ((n_gpr + m) as i16 + 1);
                 a.emit(A64Inst::LoadStorePairFp {
                     load: true,
                     size: FpMemSize::D,
                     rt: VReg::new(hi),
                     rt2: VReg::new(lo),
-                    rn: Gpr::SP,
+                    rn: Gpr::FP,
                     mode: PairMode::Offset,
-                    offset: off as i16,
+                    offset: off,
                 });
             }
             for (k, &(lo, hi)) in self.layout.gpr_pairs.iter().enumerate().rev() {
-                let off = csr - 16 * (k as u32 + 1);
+                let off = -16 * (k as i16 + 1);
                 a.emit(A64Inst::LoadStorePair {
                     op: PairOp::LdpX,
                     rt: Gpr::new(hi),
                     rt2: Gpr::new(lo),
-                    rn: Gpr::SP,
+                    rn: Gpr::FP,
                     mode: PairMode::Offset,
-                    offset: off as i16,
+                    offset: off,
                 });
             }
+            // Restore `sp` strictly after all `[x29, #-off]` CSR restores so `sp` stays
+            // below every CSR slot (max 144 B > 128 B Darwin red zone).
+            a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::LdpX,
                 rt: Gpr::FP,
                 rt2: Gpr::LR,
                 rn: Gpr::SP,
-                mode: PairMode::Offset,
-                offset: csr as i16,
+                mode: PairMode::PostIndex,
+                offset: 16,
             });
-            a.emit(A64Inst::add_imm(
-                AddSubOp::Add,
-                Size::X,
-                Gpr::SP,
-                Gpr::SP,
-                (16 + csr) as u16,
-            ));
         } else {
             let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
@@ -5151,5 +5158,220 @@ mod tests {
             count_blocks, 2,
             "block label bind must reset x17_sp_base so block 1 re-emits `add x17, sp, #0x200`"
         );
+    }
+
+    fn emit_frame_words(layout: &FrameLayout) -> (Vec<u32>, Vec<u32>) {
+        let vc = VCode::default();
+        let alloc = AllocOutput::default();
+        let mut prolog_e = Emitter {
+            a: Assembler::new(),
+            vc: &vc,
+            alloc: &alloc,
+            layout,
+            format: ObjectFormat::MachO,
+            labels: Vec::new(),
+            resolved_target: Vec::new(),
+            next_emitted: Vec::new(),
+            invoke_sites: Vec::new(),
+            epilog_labels: Vec::new(),
+            slow_epilog_spans: Vec::new(),
+            post_index: Vec::new(),
+            pair_inst: Vec::new(),
+            has_jump_table: false,
+            x17_sp_base: None,
+        };
+        let setup_nops = prolog_e.prologue(SymRef(0));
+        assert_eq!(setup_nops, 0);
+        let p_words: Vec<u32> = prolog_e
+            .a
+            .finish()
+            .expect("prolog finish")
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+
+        let mut epilog_e = Emitter {
+            a: Assembler::new(),
+            vc: &vc,
+            alloc: &alloc,
+            layout,
+            format: ObjectFormat::MachO,
+            labels: Vec::new(),
+            resolved_target: Vec::new(),
+            next_emitted: Vec::new(),
+            invoke_sites: Vec::new(),
+            epilog_labels: Vec::new(),
+            slow_epilog_spans: Vec::new(),
+            post_index: Vec::new(),
+            pair_inst: Vec::new(),
+            has_jump_table: false,
+            x17_sp_base: None,
+        };
+        epilog_e.epilogue(0);
+        let e_words: Vec<u32> = epilog_e
+            .a
+            .finish()
+            .expect("epilog finish")
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        (p_words, e_words)
+    }
+
+    #[test]
+    fn unified_single_sp_prologue_and_fp_relative_epilogue() {
+        // 1. Framed function with GPR + FPR CSR pairs and locals within 496B total.
+        let layout = FrameLayout {
+            os: Os::MacOs,
+            gpr_pairs: vec![(19, 20), (21, 22)],
+            fpr_pairs: vec![(8, 9)],
+            csr_size: 48,
+            locals_size: 32,
+            ..Default::default()
+        };
+        let (prolog, epilog) = emit_frame_words(&layout);
+        // Single `sub sp, sp, #96` (no second `sub sp`), `sp_to_fp = 80`.
+        assert_eq!(
+            prolog,
+            vec![
+                encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, 96)),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::FP,
+                    rt2: Gpr::LR,
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: 80,
+                }),
+                encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::FP, Gpr::SP, 80)),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::new(20),
+                    rt2: Gpr::new(19),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: 64,
+                }),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::new(22),
+                    rt2: Gpr::new(21),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: 48,
+                }),
+                encode(&A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::D,
+                    rt: VReg::new(9),
+                    rt2: VReg::new(8),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: 32,
+                }),
+            ]
+        );
+        // Epilogue restores CSRs directly from `x29` BEFORE `mov sp, x29`, then pops fp/lr.
+        assert_eq!(
+            epilog,
+            vec![
+                encode(&A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::D,
+                    rt: VReg::new(9),
+                    rt2: VReg::new(8),
+                    rn: Gpr::FP,
+                    mode: PairMode::Offset,
+                    offset: -48,
+                }),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::new(22),
+                    rt2: Gpr::new(21),
+                    rn: Gpr::FP,
+                    mode: PairMode::Offset,
+                    offset: -32,
+                }),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::new(20),
+                    rt2: Gpr::new(19),
+                    rn: Gpr::FP,
+                    mode: PairMode::Offset,
+                    offset: -16,
+                }),
+                encode(&A64Inst::mov(Size::X, Gpr::SP, Gpr::FP)),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::FP,
+                    rt2: Gpr::LR,
+                    rn: Gpr::SP,
+                    mode: PairMode::PostIndex,
+                    offset: 16,
+                }),
+                encode(&A64Inst::ret()),
+            ]
+        );
+
+        // 2. Framed function with `csr_size == 0` and `locals_size == 32`.
+        let no_csr = FrameLayout {
+            os: Os::Linux,
+            csr_size: 0,
+            locals_size: 32,
+            ..Default::default()
+        };
+        let (nc_prolog, nc_epilog) = emit_frame_words(&no_csr);
+        assert_eq!(
+            nc_prolog,
+            vec![
+                encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, 48)),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::FP,
+                    rt2: Gpr::LR,
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: 32,
+                }),
+                encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::FP, Gpr::SP, 32)),
+            ]
+        );
+        assert_eq!(
+            nc_epilog,
+            vec![
+                encode(&A64Inst::mov(Size::X, Gpr::SP, Gpr::FP)),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::FP,
+                    rt2: Gpr::LR,
+                    rn: Gpr::SP,
+                    mode: PairMode::PostIndex,
+                    offset: 16,
+                }),
+                encode(&A64Inst::ret()),
+            ]
+        );
+
+        // 3. Large locals (> 496B total) keep two-step prologue but use `x29`-relative epilogue.
+        let large = FrameLayout {
+            locals_size: 512,
+            ..layout.clone()
+        };
+        let (lg_prolog, lg_epilog) = emit_frame_words(&large);
+        assert_eq!(
+            lg_prolog[0],
+            encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, 64))
+        );
+        assert_eq!(
+            *lg_prolog.last().unwrap(),
+            encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, 512))
+        );
+        assert_eq!(lg_epilog, epilog);
     }
 }

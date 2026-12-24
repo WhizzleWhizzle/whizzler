@@ -100,13 +100,34 @@ pub(crate) fn uses_parallel_frame(layout: &FrameLayout) -> bool {
         && 16 + layout.csr_size <= 504
 }
 
+/// Whether `layout` uses the unified single-`sub sp` non-Windows prologue
+/// (`sub sp, sp, #(16 + csr + locals); stp fp, lr, [sp, #(locals + csr)];
+/// add fp, sp, #(locals + csr); stp ... [sp, #(locals + csr - 16*(k+1))]`).
+///
+/// The `locals_size + csr_size <= 496` bound keeps every `PairMode::Offset`
+/// displacement in `[0, 496]` (within the signed 7-bit scaled-by-8 max of `504`)
+/// and `16 + csr_size + locals_size <= 512` (well within the 12-bit `sub sp` max).
+pub(crate) fn uses_unified_single_sp_frame(layout: &FrameLayout, os: Os) -> bool {
+    os != Os::Windows
+        && !layout.frameless
+        && layout.realign == 0
+        && !layout.needs_probe()
+        && (layout.locals_size > 0 || layout.csr_size > 0)
+        && layout.locals_size.saturating_add(u64::from(layout.csr_size)) <= 496
+}
+
 fn push_framed_prolog_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
-    if uses_parallel_frame(layout) {
-        let csr = layout.csr_size;
-        // sub sp, sp, #(16 + csr)
+    let unified = uses_unified_single_sp_frame(layout, layout.os);
+    if unified || uses_parallel_frame(layout) {
+        let sp_to_fp = if unified {
+            layout.locals_size + u64::from(layout.csr_size)
+        } else {
+            u64::from(layout.csr_size)
+        };
+        // sub sp, sp, #(16 + sp_to_fp)
         ops.push(CfiOp::AdvanceLoc(4));
-        ops.push(CfiOp::DefCfaOffset(16 + u64::from(csr)));
-        // stp x29, x30, [sp, #csr]
+        ops.push(CfiOp::DefCfaOffset(16 + sp_to_fp));
+        // stp x29, x30, [sp, #sp_to_fp]
         ops.push(CfiOp::AdvanceLoc(4));
         ops.push(CfiOp::Offset {
             reg: DW_FP,
@@ -116,7 +137,7 @@ fn push_framed_prolog_cfi(ops: &mut Vec<CfiOp>, layout: &FrameLayout) {
             reg: DW_LR,
             offset: -8,
         });
-        // add x29, sp, #csr
+        // add x29, sp, #sp_to_fp (or mov x29, sp when sp_to_fp == 0)
         ops.push(CfiOp::AdvanceLoc(4));
         ops.push(CfiOp::DefCfa {
             reg: DW_FP,
@@ -209,7 +230,13 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
         ops.push(CfiOp::AdvanceLoc(offsets.slow_prolog_offset));
     }
     push_framed_prolog_cfi(&mut ops, layout);
-    let prolog_base = if uses_parallel_frame(layout) { 3 } else { 2 };
+    let prolog_base = if uses_unified_single_sp_frame(layout, layout.os)
+        || uses_parallel_frame(layout)
+    {
+        3
+    } else {
+        2
+    };
     let prolog_cfi_bytes = 4 * (prolog_base + layout.gpr_pairs.len() + layout.fpr_pairs.len()) as u32;
     let mut cur_pc = offsets.slow_prolog_offset + prolog_cfi_bytes;
 
@@ -853,12 +880,13 @@ mod tests {
             locals_size: 16,
             ..Default::default()
         };
+        assert!(uses_unified_single_sp_frame(&darwin, darwin.os));
         assert!(uses_parallel_frame(&darwin));
         assert_eq!(
             frame_cfi(&darwin),
             vec![
                 CfiOp::AdvanceLoc(4),
-                CfiOp::DefCfaOffset(64),
+                CfiOp::DefCfaOffset(80),
                 CfiOp::AdvanceLoc(4),
                 CfiOp::Offset { reg: DW_FP, offset: -16 },
                 CfiOp::Offset { reg: DW_LR, offset: -8 },
@@ -875,7 +903,7 @@ mod tests {
                 CfiOp::Offset { reg: 73, offset: -64 },
             ]
         );
-        // Verify shrink_wrap_cfi accounts for the extra 4-byte `sub sp` instruction.
+        // Verify shrink_wrap_cfi accounts for the 3-instruction unified prologue.
         let sw_ops = shrink_wrap_cfi(
             &darwin,
             &ShrinkWrapOffsets {
@@ -887,12 +915,62 @@ mod tests {
         // Prolog ends at 8 + 4 * (3 + 3) = 32, so gap to epilog at 40 is 8 bytes.
         assert!(
             sw_ops.windows(2).any(|w| w[0] == CfiOp::AdvanceLoc(8) && w[1] == CfiOp::RememberState),
-            "expected 8-byte advance from parallel prolog end (32) to epilog start (40): {sw_ops:?}"
+            "expected 8-byte advance from unified prolog end (32) to epilog start (40): {sw_ops:?}"
+        );
+        // Verify `csr_size == 0` framed functions within 496B still use unified single-`sub sp`.
+        let no_csr = FrameLayout {
+            os: Os::Linux,
+            csr_size: 0,
+            locals_size: 32,
+            ..Default::default()
+        };
+        assert!(uses_unified_single_sp_frame(&no_csr, no_csr.os));
+        assert!(!uses_parallel_frame(&no_csr));
+        assert_eq!(
+            frame_cfi(&no_csr),
+            vec![
+                CfiOp::AdvanceLoc(4),
+                CfiOp::DefCfaOffset(48),
+                CfiOp::AdvanceLoc(4),
+                CfiOp::Offset { reg: DW_FP, offset: -16 },
+                CfiOp::Offset { reg: DW_LR, offset: -8 },
+                CfiOp::AdvanceLoc(4),
+                CfiOp::DefCfa { reg: DW_FP, offset: 16 },
+            ]
+        );
+        let no_csr_sw = shrink_wrap_cfi(
+            &no_csr,
+            &ShrinkWrapOffsets {
+                slow_prolog_offset: 8,
+                ret_bb_range: (0, 8),
+                slow_epilog_ranges: vec![(28, 40)],
+            },
+        );
+        // Prolog ends at 8 + 4 * 3 = 20, so gap to epilog at 28 is 8 bytes.
+        assert!(
+            no_csr_sw
+                .windows(2)
+                .any(|w| w[0] == CfiOp::AdvanceLoc(8) && w[1] == CfiOp::RememberState),
+            "expected 8-byte advance from no-CSR unified prolog end (20) to epilog start (28): {no_csr_sw:?}"
+        );
+        // Large locals (> 496B total) fall back to two-step parallel prologue (`DefCfaOffset(16 + csr)`).
+        let large_locals = FrameLayout {
+            locals_size: 512,
+            ..darwin.clone()
+        };
+        assert!(!uses_unified_single_sp_frame(&large_locals, large_locals.os));
+        assert!(uses_parallel_frame(&large_locals));
+        assert!(matches!(frame_cfi(&large_locals)[1], CfiOp::DefCfaOffset(64)));
+        // Compact unwind encoding stays bit-exact (`UNWIND_ARM64_MODE_FRAME`).
+        assert_eq!(
+            compact_encoding(&darwin),
+            UNWIND_ARM64_MODE_FRAME | FRAME_X19_X20 | FRAME_X21_X22 | FRAME_D8_D9
         );
         let win = FrameLayout {
             os: Os::Windows,
             ..darwin.clone()
         };
+        assert!(!uses_unified_single_sp_frame(&win, win.os));
         assert!(!uses_parallel_frame(&win));
         assert!(matches!(frame_cfi(&win)[1], CfiOp::DefCfaOffset(16)));
     }

@@ -78,6 +78,14 @@ fn is_brk(w: u32) -> bool {
     (w & 0xFFE0_001F) == 0xD420_0000
 }
 
+fn is_udf(w: u32) -> bool {
+    (w & 0xFFFF_0000) == 0x0000_0000
+}
+
+fn is_noreturn_trap(w: u32) -> bool {
+    is_brk(w) || is_udf(w)
+}
+
 fn is_ret(w: u32) -> bool {
     (w & 0xFFFF_FC1F) == 0xD65F_0000
 }
@@ -212,6 +220,30 @@ pub fn outline_module_tails(
     next_sym: &mut u32,
     patchable_min_prefix: usize,
 ) -> Vec<OutlinedFunction> {
+    outline_module_tails_impl(functions, metas, format, next_sym, patchable_min_prefix, false)
+}
+
+/// Runs post-emission tail outlining restricted strictly to cold / noreturn
+/// panic and trap tails (`...; bl sym; brk/udf` and `...; brk/udf`).
+/// Normal returning epilogues (`...; ret`) are never modified.
+pub fn outline_module_cold_tails(
+    functions: &mut [CompiledFunction],
+    metas: &[OutlineFuncMeta],
+    format: ObjectFormat,
+    next_sym: &mut u32,
+    patchable_min_prefix: usize,
+) -> Vec<OutlinedFunction> {
+    outline_module_tails_impl(functions, metas, format, next_sym, patchable_min_prefix, true)
+}
+
+fn outline_module_tails_impl(
+    functions: &mut [CompiledFunction],
+    metas: &[OutlineFuncMeta],
+    format: ObjectFormat,
+    next_sym: &mut u32,
+    patchable_min_prefix: usize,
+    cold_tails_only: bool,
+) -> Vec<OutlinedFunction> {
     let mut outlined = Vec::new();
     let mut rewritten = vec![false; functions.len()];
     let mut epil_counter = 0u32;
@@ -244,9 +276,11 @@ pub fn outline_module_tails(
             if n <= MIN_TAIL_INSTS {
                 continue;
             }
-            let is_epilogue = words[n - 1] == RET_WORD;
-            let is_noreturn = !is_epilogue && n >= 2 && is_brk(words[n - 1]) && is_bl(words[n - 2]);
-            if !is_epilogue && !is_noreturn {
+            let is_epilogue = !cold_tails_only && words[n - 1] == RET_WORD;
+            let is_noreturn =
+                !is_epilogue && n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
+            let is_trap_tail = cold_tails_only && !is_noreturn && is_noreturn_trap(words[n - 1]);
+            if !is_epilogue && !is_noreturn && !is_trap_tail {
                 continue;
             }
             // On Windows COFF, keep epilogue `.xdata` scopes intact by only outlining
@@ -281,13 +315,13 @@ pub fn outline_module_tails(
                 let byte_off = (idx * 4) as u32;
                 let rel = reloc_at(byte_off);
                 let safe = if is_bl(w) {
-                    // Only allow `bl` at `n - 2` in a noreturn tail (`...; bl sym; brk #imm`),
+                    // Only allow `bl` at `n - 2` in a noreturn tail (`...; bl sym; brk/udf`),
                     // never inside an epilogue (outlining a returning `bl` breaks unwinding).
                     is_noreturn
                         && idx == n - 2
                         && rel.is_some_and(|r| reloc_kind_tag(r.kind).is_some())
-                } else if idx < n - 1 && (is_ret(w) || is_brk(w)) {
-                    // Never outline across an earlier `ret` or `brk`.
+                } else if idx < n - 1 && (is_ret(w) || is_noreturn_trap(w)) {
+                    // Never outline across an earlier `ret`, `brk`, or `udf`.
                     false
                 } else {
                     !is_pc_rel_or_branch(w) && rel.is_none()
@@ -519,5 +553,113 @@ mod tests {
         );
         assert_eq!(funcs[0].bytes, bytes);
         assert_eq!(funcs[1].bytes, bytes);
+    }
+
+    #[test]
+    fn cold_tails_outlines_panic_and_trap_tails_without_touching_hot_epilogues() {
+        let mov_x0_7 = encode(&A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: crate::enc::Size::X,
+            rd: crate::enc::Gpr::new(0),
+            imm16: 7,
+            shift: 0,
+        });
+        let mov_x1_9 = encode(&A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: crate::enc::Size::X,
+            rd: crate::enc::Gpr::new(1),
+            imm16: 9,
+            shift: 0,
+        });
+        let bl_word = 0x9400_0000u32;
+        let brk_1 = encode(&A64Inst::Brk { imm: 1 });
+        let udf_0 = encode(&A64Inst::Udf { imm: 0 });
+        let nop = encode(&A64Inst::Nop);
+        let mov_sp_fp = encode(&A64Inst::mov(
+            crate::enc::Size::X,
+            crate::enc::Gpr::SP,
+            crate::enc::Gpr::FP,
+        ));
+        let ldp_fp_lr = encode(&A64Inst::LoadStorePair {
+            op: crate::enc::PairOp::LdpX,
+            rt: crate::enc::Gpr::FP,
+            rt2: crate::enc::Gpr::LR,
+            rn: crate::enc::Gpr::SP,
+            mode: crate::enc::PairMode::PostIndex,
+            offset: 16,
+        });
+
+        let panic_words = [nop, mov_x0_7, mov_x1_9, bl_word, brk_1];
+        let panic_bytes: Vec<u8> = panic_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let panic_reloc = Relocation {
+            offset: 12,
+            symbol: ObjSymbolId(50),
+            kind: RelocKind::Arm64Call26,
+            addend: 0,
+        };
+
+        let trap_words = [nop, mov_x0_7, mov_x1_9, udf_0];
+        let trap_bytes: Vec<u8> = trap_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let epil_words = [nop, mov_sp_fp, ldp_fp_lr, RET_WORD];
+        let epil_bytes: Vec<u8> = epil_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let mk = |id: u32, bytes: &[u8], relocs: Vec<Relocation>| CompiledFunction {
+            func: FuncId::new(id),
+            bytes: bytes.to_vec(),
+            relocs,
+            align: 4,
+            unwind: frameless_stub_unwind(ObjectFormat::MachO),
+            inst_offsets: Vec::new(),
+        };
+        let mut funcs = vec![
+            mk(0, &panic_bytes, vec![panic_reloc.clone()]),
+            mk(1, &panic_bytes, vec![panic_reloc.clone()]),
+            mk(2, &panic_bytes, vec![panic_reloc]),
+            mk(3, &trap_bytes, Vec::new()),
+            mk(4, &trap_bytes, Vec::new()),
+            mk(5, &trap_bytes, Vec::new()),
+            mk(6, &epil_bytes, Vec::new()),
+            mk(7, &epil_bytes, Vec::new()),
+            mk(8, &epil_bytes, Vec::new()),
+            mk(9, &epil_bytes, Vec::new()),
+        ];
+        let metas: Vec<OutlineFuncMeta> = funcs
+            .iter()
+            .map(|cf| OutlineFuncMeta {
+                code_end: cf.bytes.len() as u32,
+                prolog_end: 4,
+                has_jump_table: false,
+                has_shrink_wrap: false,
+                has_literal_pool: false,
+            })
+            .collect();
+
+        let mut next_sym = 200u32;
+        let outlined =
+            outline_module_cold_tails(&mut funcs, &metas, ObjectFormat::MachO, &mut next_sym, 0);
+
+        // Both the panic tail (`bl; brk #1`) and trap tail (`udf #0`) must be outlined.
+        assert_eq!(outlined.len(), 2, "expected 2 cold stubs, got {outlined:?}");
+        assert!(outlined.iter().all(|o| o.name.starts_with("__wz_out_")));
+        assert!(
+            outlined
+                .iter()
+                .any(|o| o.relocs.len() == 1 && o.relocs[0].symbol == ObjSymbolId(50))
+        );
+        // Panic and trap functions must end in `b __wz_out_*` (8 bytes: `nop` + `b`).
+        for cf in &funcs[..6] {
+            assert_eq!(cf.bytes.len(), 8);
+            assert!(
+                cf.relocs
+                    .iter()
+                    .any(|r| r.offset == 4 && r.kind == RelocKind::Arm64Branch26)
+            );
+        }
+        // Normal hot epilogue functions must remain completely untouched.
+        for cf in &funcs[6..] {
+            assert_eq!(cf.bytes, epil_bytes);
+            assert!(cf.relocs.is_empty());
+        }
     }
 }
