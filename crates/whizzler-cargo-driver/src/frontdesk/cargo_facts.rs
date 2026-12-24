@@ -91,7 +91,7 @@ impl whizzler_depot::CargoFacts for ProjectFacts {
                 discovered.with_cached_config(idx, |entry| match entry {
                     CachedConfig::Missing => false,
                     CachedConfig::Dir | CachedConfig::Unreadable | CachedConfig::InvalidToml => true,
-                    CachedConfig::Parsed(doc) => doc.get("build").and_then(|b| b.get("target-dir")).is_some(),
+                    CachedConfig::Parsed { doc, .. } => doc.get("build").and_then(|b| b.get("target-dir")).is_some(),
                 })
             });
         }

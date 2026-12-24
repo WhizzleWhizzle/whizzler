@@ -39,8 +39,8 @@ use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_RE
 use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, print_of_with_max_mtime, seen_path, SeenScope, SeenStop, StatSeed};
 use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
 use self::key::{
-    bound_key, cargo_config_files, cargo_config_files_from, config_arg_contents, portable_key, registry_class,
-    shaping_env, ExeIdentity, KeyFacts, RigProfile,
+    bound_key, cargo_config_files, cargo_config_files_from, cargo_config_files_from_contents, config_arg_contents,
+    portable_key, registry_class, shaping_env, ExeIdentity, KeyFacts, RigProfile,
 };
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
@@ -128,6 +128,11 @@ pub struct CastRequest<'a> {
     /// Pre-discovered existing `.cargo/config{,.toml}` and `$CARGO_HOME/config{,.toml}`
     /// paths (in Cargo's precedence order). When `Some`, avoids re-walking ancestor dirs.
     pub cargo_config_paths: Option<&'a [PathBuf]>,
+    /// Pre-discovered and already-read `.cargo/config{,.toml}` and `$CARGO_HOME/config{,.toml}`
+    /// raw contents (in Cargo's precedence order). When `Some`, hashes these bytes directly
+    /// without re-reading the filesystem; when `None`, falls back to `cargo_config_paths`
+    /// or walking ancestor dirs.
+    pub cargo_config_contents: Option<&'a [(PathBuf, Vec<u8>)]>,
     /// Pre-canonicalized `cwd` when the caller already resolved it.
     pub canonical_cwd: Option<&'a Path>,
 }
@@ -539,9 +544,10 @@ impl Depot {
         }
 
         let lookup = |name: &str| env_of(env, name);
-        let cargo_configs = match req.cargo_config_paths {
-            Some(paths) => cargo_config_files_from(paths, &checkout_top),
-            None => {
+        let cargo_configs = match (req.cargo_config_contents, req.cargo_config_paths) {
+            (Some(contents), _) => cargo_config_files_from_contents(contents, &checkout_top),
+            (None, Some(paths)) => cargo_config_files_from(paths, &checkout_top),
+            (None, None) => {
                 let cargo_home = lookup(ENV_CARGO_HOME)
                     .map(PathBuf::from)
                     .or_else(|| crate::whereabouts::user_home_with(&lookup).map(|h| h.join(".cargo")));
@@ -1886,6 +1892,7 @@ impl SnapshotMeta {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug)]
 enum SnapshotOutcome {
     Restored { artifacts: usize, mtimes_refreshed: bool },
     Refused(String),
@@ -2310,10 +2317,10 @@ impl Depot {
             Err(why) => return SnapshotOutcome::Refused(why),
         };
         let t_after_inputs = tracing.then(Instant::now);
-        if let Err(why) = self.check_cast_artifacts(&found.record.artifacts, false) {
-            return SnapshotOutcome::Refused(why);
-        }
-        let t_after_artifacts = tracing.then(Instant::now);
+        // `!self.verify_reads()` already holds and `snapshot_dir` is a write-once APFS
+        // snapshot assembled from verified bare objects and sealed with matching
+        // `(cast_key, record_digest)` metadata; restoring clones `snapshot_dir` directly
+        // without reading `AREA_BARE`, so avoid redundant `lstat`s on bare objects here.
         if let Some(parent) = plan.shelf.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return SnapshotOutcome::Refused(format!("restore failed: {} ({e})", parent.display()));
@@ -2355,18 +2362,17 @@ impl Depot {
             self.refresh_companion_tree_mtimes(&found.key, &plan.shelf, tree_mtimes_bytes.as_deref());
             true
         };
-        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
-            (t_start, t_after_key, t_after_env, t_after_inputs, t_after_artifacts, t_after_clone)
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) =
+            (t_start, t_after_key, t_after_env, t_after_inputs, t_after_clone)
         {
-            let t6 = Instant::now();
+            let t5 = Instant::now();
             say_cast_trace(&format!(
-                "snapshot phases: key={:.2}ms env={:.2}ms inputs={:.2}ms artifacts={:.2}ms clone={:.2}ms mtime={:.2}ms (mtimes_refreshed={mtimes_refreshed})",
+                "snapshot phases: key={:.2}ms env={:.2}ms inputs={:.2}ms clone={:.2}ms mtime={:.2}ms (mtimes_refreshed={mtimes_refreshed})",
                 t1.duration_since(t0).as_secs_f64() * 1000.0,
                 t2.duration_since(t1).as_secs_f64() * 1000.0,
                 t3.duration_since(t2).as_secs_f64() * 1000.0,
                 t4.duration_since(t3).as_secs_f64() * 1000.0,
                 t5.duration_since(t4).as_secs_f64() * 1000.0,
-                t6.duration_since(t5).as_secs_f64() * 1000.0,
             ));
         }
         SnapshotOutcome::Restored { artifacts: found.record.artifacts.len(), mtimes_refreshed }
@@ -2831,6 +2837,7 @@ pub(crate) mod fixture {
                 cwd: &self.repo,
                 facts: &self.facts,
                 cargo_config_paths: None,
+                cargo_config_contents: None,
                 canonical_cwd: None,
             }
         }
@@ -3720,6 +3727,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn cast_whole_shelf_snapshot_restores_equivalently_rejects_symlinks_and_refreshes_mtimes() {
+        let _env = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, None);
         let s = scene("cast-snapshot-macos");
         let plan = s.plan().expect("clean tree plans");
         let shelf = plan.shelf();
@@ -4590,5 +4598,34 @@ mod tests {
             s.depot.try_restore_cast_snapshot(&replay_dirty, replay_dirty.found.as_ref().unwrap()),
             SnapshotOutcome::Refused(_)
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_whole_shelf_snapshot_skips_bare_area_check_when_unverified() {
+        let _env = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, None);
+        let s = scene("cast-snapshot-skip-bare");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let payload = b"\x7fELF snapshot without bare";
+        let listing = s.fake_build(shelf, payload);
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        let bare_obj = sharded_path(&s.depot.base(), AREA_BARE, &found.record.artifacts[0].key);
+        assert!(bare_obj.is_file());
+        std::fs::remove_file(&bare_obj).unwrap();
+
+        // Validated `!verify_reads` whole-shelf snapshot restores directly from `snapshot_dir`.
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay = s.plan().expect("plans");
+        match s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()) {
+            SnapshotOutcome::Restored { artifacts: 1, .. } => {}
+            other => panic!("expected snapshot restore without AREA_BARE object, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(shelf.join("app")).unwrap(), payload);
+
+        // Non-snapshot restore path (used when `verify_reads == true` or snapshot missing) still fails closed.
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(s.depot.restore_cast(&replay, &found.key, &found.record).is_err());
     }
 }

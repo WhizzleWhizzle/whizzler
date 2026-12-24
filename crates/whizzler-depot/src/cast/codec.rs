@@ -29,6 +29,9 @@ pub(crate) fn escape_field(bytes: &[u8]) -> String {
 /// that should have been escaped.
 pub(crate) fn unescape_field(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return bytes.iter().all(|&b| (0x21..=0x7E).contains(&b)).then(|| bytes.to_vec());
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -54,6 +57,10 @@ pub(crate) fn unescape_field(text: &str) -> Option<Vec<u8>> {
 
 /// Unescapes a field that must be UTF-8 text.
 pub(crate) fn unescape_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return bytes.iter().all(|&b| (0x21..=0x7E).contains(&b)).then(|| text.to_owned());
+    }
     String::from_utf8(unescape_field(text)?).ok()
 }
 
@@ -77,15 +84,27 @@ pub(crate) fn leaf_is_safe(leaf: &str) -> bool {
 
 /// `<leaf>`, `examples/<leaf>`, `deps/<leaf>`, or Cargo 1.102+ `build/<pkg>/<hash>/out/<leaf>`.
 pub(crate) fn artifact_rel_is_safe(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    match parts.as_slice() {
-        [leaf] => leaf_is_safe(leaf),
-        [dir, leaf] => (*dir == EXAMPLES_DIR || *dir == DEPS_DIR) && leaf_is_safe(leaf),
-        [build, pkg, hash, out, leaf] => {
-            *build == BUILD_DIR
+    let mut parts = rel.split('/');
+    let (Some(a), b, c, d, e, rest) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    match (a, b, c, d, e, rest) {
+        (leaf, None, _, _, _, _) => leaf_is_safe(leaf),
+        (dir, Some(leaf), None, _, _, _) => {
+            (dir == EXAMPLES_DIR || dir == DEPS_DIR) && leaf_is_safe(leaf)
+        }
+        (build, Some(pkg), Some(hash), Some(out), Some(leaf), None) => {
+            build == BUILD_DIR
                 && leaf_is_safe(pkg)
                 && leaf_is_safe(hash)
-                && *out == OUT_DIR
+                && out == OUT_DIR
                 && leaf_is_safe(leaf)
         }
         _ => false,
@@ -323,6 +342,20 @@ mod tests {
         assert_eq!(unescape_field("a%20b%25%FF"), Some(b"a b%\xff".to_vec()));
         assert_eq!(unescape_field("a%2fb"), None, "lowercase escapes are not canonical");
         assert_eq!(unescape_field("%41"), None, "printable bytes are never escaped");
+    }
+
+    #[test]
+    fn unescape_text_fast_path_matches_strict_rules() {
+        assert_eq!(unescape_text(""), Some(String::new()));
+        assert_eq!(unescape_text("deps/libfoo-1234.rlib"), Some("deps/libfoo-1234.rlib".to_string()));
+        assert_eq!(unescape_text("a%20b%25%C3%A9"), Some("a b%é".to_string()));
+        for bad in ["a b", "a\tb", "a\nb", "a\x7fb", "é", "a%2fb", "%41", "%", "%2", "a%FF"] {
+            assert_eq!(unescape_text(bad), None, "{bad:?}");
+        }
+        for bad in ["a b", "a\tb", "a\nb", "a\x7fb", "é", "a%2fb", "%41", "%", "%2"] {
+            assert_eq!(unescape_field(bad), None, "{bad:?}");
+        }
+        assert_eq!(unescape_field("plain/path"), Some(b"plain/path".to_vec()));
     }
 
     #[test]

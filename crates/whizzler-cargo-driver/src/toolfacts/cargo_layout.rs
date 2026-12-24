@@ -310,6 +310,7 @@ pub fn cargo_layout_for_build(
 /// Result of inspecting, reading, and parsing one Cargo config file once.
 /// Preserves exact fail-closed semantics across `cargo_layout`, `ConfigLayers`,
 /// and `ProjectFacts::config_moves_yard`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub(crate) enum CachedConfig {
     /// File does not exist (`NotFound`).
@@ -323,8 +324,12 @@ pub(crate) enum CachedConfig {
     /// Readable file that failed `toml_edit::DocumentMut` parsing: fail-closed in
     /// `cargo_layout` and `config_moves_yard`, skipped by `ConfigLayers`.
     InvalidToml,
-    /// Successfully parsed TOML document.
-    Parsed(DocumentMut),
+    /// Successfully parsed TOML document along with the exact raw bytes read from disk.
+    Parsed {
+        doc: DocumentMut,
+        #[cfg_attr(windows, allow(dead_code))]
+        raw: Vec<u8>,
+    },
 }
 
 fn load_cached_config(cfg: &Path) -> CachedConfig {
@@ -345,11 +350,14 @@ fn load_cached_config(cfg: &Path) -> CachedConfig {
     } else if !meta.is_file() {
         return CachedConfig::Unreadable;
     }
-    let Ok(raw) = std::fs::read_to_string(cfg) else {
+    let Ok(raw) = std::fs::read(cfg) else {
         return CachedConfig::Unreadable;
     };
-    match raw.parse::<DocumentMut>() {
-        Ok(doc) => CachedConfig::Parsed(doc),
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return CachedConfig::Unreadable;
+    };
+    match text.parse::<DocumentMut>() {
+        Ok(doc) => CachedConfig::Parsed { doc, raw },
         Err(_) => CachedConfig::InvalidToml,
     }
 }
@@ -430,13 +438,30 @@ impl DiscoveredConfigs {
         let mut docs = Vec::with_capacity(self.all_files.len());
         for idx in 0..self.all_files.len() {
             if let Some(doc) = self.with_cached_config(idx, |entry| match entry {
-                CachedConfig::Parsed(doc) => Some(doc.clone()),
+                CachedConfig::Parsed { doc, .. } => Some(doc.clone()),
                 _ => None,
             }) {
                 docs.push(doc);
             }
         }
         docs
+    }
+
+    /// Returns already-read `(path, raw_bytes)` pairs in Cargo's exact precedence order
+    /// when every discovered slot is already loaded and unambiguously known (`Missing` /
+    /// `Dir` skipped; `Parsed` included verbatim). Returns `None` if any slot is still
+    /// unloaded, `Unreadable`, or `InvalidToml` so callers fall back to reading disk.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn raw_config_contents(&self) -> Option<Vec<(PathBuf, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(self.all_files.len());
+        for (path, cell) in self.all_files.iter().zip(self.cached.iter()) {
+            match cell.get()? {
+                CachedConfig::Missing | CachedConfig::Dir => {}
+                CachedConfig::Parsed { raw, .. } => out.push((path.clone(), raw.clone())),
+                CachedConfig::Unreadable | CachedConfig::InvalidToml => return None,
+            }
+        }
+        Some(out)
     }
 }
 
@@ -813,7 +838,7 @@ fn resolve_target_dir(
         let lookup = configs.with_cached_config(idx, |entry| match entry {
             CachedConfig::Missing | CachedConfig::Dir => ConfigLookup::Continue,
             CachedConfig::Unreadable | CachedConfig::InvalidToml => ConfigLookup::Ambiguous,
-            CachedConfig::Parsed(doc) => match target_dir_in(doc) {
+            CachedConfig::Parsed { doc, .. } => match target_dir_in(doc) {
                 TargetDirEntry::Value(td) => ConfigLookup::Found(resolve_path_against(anc, Path::new(td))),
                 TargetDirEntry::Invalid => ConfigLookup::Ambiguous,
                 TargetDirEntry::Absent => ConfigLookup::Continue,
@@ -832,7 +857,7 @@ fn resolve_target_dir(
             let lookup = configs.with_cached_config(home_offset + i, |entry| match entry {
                 CachedConfig::Missing | CachedConfig::Dir => ConfigLookup::Continue,
                 CachedConfig::Unreadable | CachedConfig::InvalidToml => ConfigLookup::Ambiguous,
-                CachedConfig::Parsed(doc) => match target_dir_in(doc) {
+                CachedConfig::Parsed { doc, .. } => match target_dir_in(doc) {
                     TargetDirEntry::Value(td) => {
                         let td_path = Path::new(td);
                         if td_path.is_absolute() {
