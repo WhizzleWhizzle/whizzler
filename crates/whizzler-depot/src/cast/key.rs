@@ -238,9 +238,15 @@ pub(crate) fn cargo_config_files(cwd: &Path, checkout_top: &Path, cargo_home: Op
             candidates.push(home.join(leaf));
         }
     }
-    let mut out = Vec::new();
-    for path in candidates {
-        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+    cargo_config_files_from(&candidates, checkout_top)
+}
+
+/// Reads pre-discovered Cargo config paths in order for field 10 without re-walking
+/// ancestor directories.
+pub(crate) fn cargo_config_files_from(paths: &[PathBuf], checkout_top: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
             continue;
         }
         let shown = match path.strip_prefix(checkout_top) {
@@ -248,7 +254,7 @@ pub(crate) fn cargo_config_files(cwd: &Path, checkout_top: &Path, cargo_home: Op
             Err(_) => path.to_string_lossy().into_owned(),
         };
         // An unreadable config still changes the key (by its path), never silently.
-        let contents = std::fs::read(&path).unwrap_or_else(|_| b"\0unreadable".to_vec());
+        let contents = std::fs::read(path).unwrap_or_else(|_| b"\0unreadable".to_vec());
         out.push((shown, contents));
     }
     out

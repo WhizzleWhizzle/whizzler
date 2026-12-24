@@ -2,7 +2,8 @@
 //! *unknown* (run `git status`) or *never* (do not restore).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use wz_runtime::conductor::sha256::Sha256;
 
 use super::gitdir::{GitPlace, ObjectFormat};
-use super::{read_i128_le, read_u64_le};
-use crate::fsguard::{open_unfollowed, read_capped, swap_in_owner_note, InodeStamp};
+use super::{read_i128_le, read_u32_le, read_u64_le};
+use crate::fsguard::{open_regular_unfollowed, read_capped, swap_in_owner_note, InodeStamp};
 use crate::layout::AREA_WZ;
 
 const INDEX_SIGNATURE: &[u8; 4] = b"DIRC";
@@ -25,14 +26,17 @@ const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
 const EXT_INTENT_TO_ADD: u16 = 1 << 13;
-const PARALLEL_FROM_COUNT: usize = 1024;
+const PARALLEL_FROM_COUNT: usize = 256;
 const SMALL_PARALLEL_UNTIL_COUNT: usize = 4096;
 const SMALL_HASH_THREADS_COUNT: usize = 4;
 const HASH_THREADS_COUNT: usize = 16;
 const HASH_BATCH_COUNT: usize = 32;
 const INDEX_STAT_CACHE_DIR: &str = "git-index-stat";
-const INDEX_STAT_CACHE_MAGIC: &[u8; 8] = b"WZIS\x01\0\0\0";
+const INDEX_STAT_CACHE_MAGIC: &[u8; 8] = b"WZIS\x02\0\0\0";
 const INDEX_STAT_CACHE_BYTES: usize = 136;
+const INDEX_BLOB_CACHE_MAGIC: &[u8; 8] = b"WZIB\x01\0\0\0";
+const INDEX_BLOB_CACHE_LIMIT_BYTES: u64 = 32 << 20;
+const INDEX_BLOB_CACHE_MAX_ENTRIES: usize = 100_000;
 const INDEX_QUIESCENCE: Duration = Duration::from_secs(2);
 
 /// The answer of the fast path.
@@ -41,6 +45,14 @@ pub(crate) enum IndexVerdict {
     Clean { hashed: usize },
     Unknown,
     Never,
+}
+
+/// Verdict plus the maximum tracked entry `mtime` (ns since Unix epoch) observed
+/// during the live `symlink_metadata` sweep (zero extra syscalls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexCheckOutcome {
+    pub verdict: IndexVerdict,
+    pub max_tracked_mtime_ns: Option<i128>,
 }
 
 /// One stage-0 index entry borrowing `id` (and `name` for v2/v3) from the raw index buffer.
@@ -391,24 +403,219 @@ impl IndexStatSidecar {
     }
 }
 
-fn index_sidecar_path(depot_base: &Path, git_dir: &Path) -> (PathBuf, [u8; 32]) {
+fn index_sidecar_paths(depot_base: &Path, git_dir: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
     let canonical = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
     let mut sha = Sha256::new();
     sha.update(canonical.as_os_str().as_encoded_bytes());
     let hash = sha.finish();
     let hex = wz_runtime::conductor::sha256::hex(&hash);
-    let path = depot_base.join(AREA_WZ).join(INDEX_STAT_CACHE_DIR).join(format!("{}.idx", &hex[..32]));
-    (path, hash)
+    let dir = depot_base.join(AREA_WZ).join(INDEX_STAT_CACHE_DIR);
+    let stem = &hex[..32];
+    (dir.join(format!("{stem}.idx")), dir.join(format!("{stem}.blobs")), hash)
+}
+
+#[cfg(test)]
+fn index_sidecar_path(depot_base: &Path, git_dir: &Path) -> (PathBuf, [u8; 32]) {
+    let (idx_path, _, hash) = index_sidecar_paths(depot_base, git_dir);
+    (idx_path, hash)
 }
 
 fn load_index_sidecar(path: &Path) -> Option<IndexStatSidecar> {
-    let mut file = open_unfollowed(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() != INDEX_STAT_CACHE_BYTES as u64 {
+    let (mut file, meta) = open_regular_unfollowed(path).ok()?;
+    if meta.len() != INDEX_STAT_CACHE_BYTES as u64 {
         return None;
     }
     let bytes = read_capped(&mut file, INDEX_STAT_CACHE_BYTES as u64).ok()?;
     IndexStatSidecar::decode(&bytes)
+}
+
+/// Depot-local binary sidecar mapping `repo_rel_path` -> `(blob_oid, mode, InodeStamp)`
+/// for 2-second-quiesced non-symlink regular files verified against the Git index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlobCacheEntry {
+    oid: [u8; 32],
+    oid_len: u8,
+    mode: u32,
+    stamp: InodeStamp,
+}
+
+impl BlobCacheEntry {
+    fn from_row(entry: &StagedRow<'_>, stamp: InodeStamp) -> Option<Self> {
+        if entry.mode == MODE_LINK || entry.id.len() > 32 {
+            return None;
+        }
+        let mut oid = [0u8; 32];
+        oid[..entry.id.len()].copy_from_slice(entry.id);
+        Some(Self { oid, oid_len: entry.id.len() as u8, mode: entry.mode, stamp })
+    }
+
+    fn matches(&self, entry: &StagedRow<'_>, stamp: InodeStamp) -> bool {
+        self.mode == entry.mode
+            && self.oid_len as usize == entry.id.len()
+            && &self.oid[..entry.id.len()] == entry.id
+            && self.stamp == stamp
+    }
+}
+
+struct IndexBlobCache {
+    git_dir_hash: [u8; 32],
+    format: ObjectFormat,
+    entries: HashMap<Vec<u8>, BlobCacheEntry>,
+}
+
+impl IndexBlobCache {
+    fn empty(git_dir_hash: [u8; 32], format: ObjectFormat) -> Self {
+        Self { git_dir_hash, format, entries: HashMap::new() }
+    }
+
+    fn decode(bytes: &[u8], expected_hash: &[u8; 32], expected_format: ObjectFormat) -> Option<Self> {
+        if bytes.len() < 48 || &bytes[..8] != INDEX_BLOB_CACHE_MAGIC {
+            return None;
+        }
+        let format = match bytes[8] {
+            1 => ObjectFormat::Sha1,
+            2 => ObjectFormat::Sha256,
+            _ => return None,
+        };
+        let oid_len = format.id_bytes();
+        if format != expected_format || bytes[9] as usize != oid_len || bytes[10] != 0 || bytes[11] != 0 {
+            return None;
+        }
+        let git_dir_hash: [u8; 32] = bytes[12..44].try_into().ok()?;
+        if &git_dir_hash != expected_hash {
+            return None;
+        }
+        let mut at = 44usize;
+        let count = read_u32_le(bytes, &mut at)? as usize;
+        if count > INDEX_BLOB_CACHE_MAX_ENTRIES {
+            return None;
+        }
+        let row_min = 4 + 1 + oid_len + 4 + 8 + 8 + 8 + 16 + 16;
+        let cap = count.min(bytes.len().saturating_sub(at) / row_min);
+        let mut entries = HashMap::with_capacity(cap);
+        for _ in 0..count {
+            let path_len = read_u32_le(bytes, &mut at)? as usize;
+            let path_end = at.checked_add(path_len)?;
+            let rel_path = bytes.get(at..path_end)?;
+            if !path_is_safe(rel_path) {
+                return None;
+            }
+            at = path_end;
+            let oid_end = at.checked_add(oid_len)?;
+            let oid_slice = bytes.get(at..oid_end)?;
+            at = oid_end;
+            let mut oid = [0u8; 32];
+            oid[..oid_len].copy_from_slice(oid_slice);
+            let mode = read_u32_le(bytes, &mut at)?;
+            if !matches!(mode, MODE_FILE | MODE_EXEC) {
+                return None;
+            }
+            let dev = read_u64_le(bytes, &mut at)?;
+            let ino = read_u64_le(bytes, &mut at)?;
+            let len = read_u64_le(bytes, &mut at)?;
+            let mtime_ns = read_i128_le(bytes, &mut at)?;
+            let ctime_ns = read_i128_le(bytes, &mut at)?;
+            entries.insert(
+                rel_path.to_vec(),
+                BlobCacheEntry { oid, oid_len: oid_len as u8, mode, stamp: InodeStamp { dev, ino, len, mtime_ns, ctime_ns } },
+            );
+        }
+        (at == bytes.len()).then_some(Self { git_dir_hash, format, entries })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.encode_capped(INDEX_BLOB_CACHE_LIMIT_BYTES as usize)
+    }
+
+    fn encode_capped(&self, max_bytes: usize) -> Vec<u8> {
+        let oid_len = self.format.id_bytes();
+        let format_tag = match self.format {
+            ObjectFormat::Sha1 => 1u8,
+            ObjectFormat::Sha256 => 2u8,
+        };
+        let mut rows: Vec<(&Vec<u8>, &BlobCacheEntry)> = self
+            .entries
+            .iter()
+            .filter(|(p, e)| path_is_safe(p) && matches!(e.mode, MODE_FILE | MODE_EXEC) && e.oid_len as usize == oid_len)
+            .collect();
+        if rows.len() > INDEX_BLOB_CACHE_MAX_ENTRIES {
+            rows.sort_by_key(|(_, e)| std::cmp::Reverse(e.stamp.ctime_ns));
+            rows.truncate(INDEX_BLOB_CACHE_MAX_ENTRIES);
+        }
+        let header_bytes = 48usize;
+        let fixed_row_bytes = 4 + oid_len + 4 + 8 + 8 + 8 + 16 + 16;
+        let min_row_bytes = fixed_row_bytes + 1;
+        let est = header_bytes.saturating_add(rows.len().saturating_mul(oid_len + 96));
+        let mut out = Vec::with_capacity(est.min(max_bytes.max(header_bytes)));
+        out.extend_from_slice(INDEX_BLOB_CACHE_MAGIC);
+        out.push(format_tag);
+        out.push(oid_len as u8);
+        out.extend_from_slice(&[0u8; 2]);
+        out.extend_from_slice(&self.git_dir_hash);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut written = 0u32;
+        for (path, entry) in rows {
+            if out.len().saturating_add(min_row_bytes) > max_bytes {
+                break;
+            }
+            let Ok(path_len) = u32::try_from(path.len()) else { continue };
+            let Some(row_bytes) = fixed_row_bytes.checked_add(path.len()) else { continue };
+            if out.len().saturating_add(row_bytes) > max_bytes {
+                continue;
+            }
+            out.extend_from_slice(&path_len.to_le_bytes());
+            out.extend_from_slice(path);
+            out.extend_from_slice(&entry.oid[..oid_len]);
+            out.extend_from_slice(&entry.mode.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.dev.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.ino.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.len.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.stamp.ctime_ns.to_le_bytes());
+            written += 1;
+        }
+        out[44..48].copy_from_slice(&written.to_le_bytes());
+        out
+    }
+}
+
+fn load_index_blob_sidecar(path: &Path, expected_hash: &[u8; 32], expected_format: ObjectFormat) -> Option<IndexBlobCache> {
+    let (mut file, meta) = open_regular_unfollowed(path).ok()?;
+    if meta.len() > INDEX_BLOB_CACHE_LIMIT_BYTES {
+        return None;
+    }
+    let bytes = read_capped(&mut file, INDEX_BLOB_CACHE_LIMIT_BYTES).ok()?;
+    IndexBlobCache::decode(&bytes, expected_hash, expected_format)
+}
+
+fn save_merged_blob_cache(
+    path: &Path,
+    git_dir_hash: [u8; 32],
+    format: ObjectFormat,
+    prev: Option<IndexBlobCache>,
+    seeds: Vec<(Vec<u8>, BlobCacheEntry)>,
+    current_entries: &[StagedRow<'_>],
+) {
+    if seeds.is_empty() {
+        return;
+    }
+    let mut cache = prev.unwrap_or_else(|| IndexBlobCache::empty(git_dir_hash, format));
+    let mut dirty = false;
+    for (rel, entry) in seeds {
+        if cache.entries.get(&rel) != Some(&entry) {
+            cache.entries.insert(rel, entry);
+            dirty = true;
+        }
+    }
+    if cache.entries.len() > current_entries.len().saturating_add(256) {
+        let live: HashSet<&[u8]> = current_entries.iter().map(|e| e.name.as_ref()).collect();
+        let before = cache.entries.len();
+        cache.entries.retain(|k, _| live.contains(k.as_slice()));
+        dirty |= cache.entries.len() != before;
+    }
+    if dirty {
+        let _ = swap_in_owner_note(path, &cache.encode());
+    }
 }
 
 fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
@@ -425,23 +632,45 @@ fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
     settled(mtime) && settled(ctime)
 }
 
+fn meta_mtime_ns(meta: &std::fs::Metadata) -> i128 {
+    i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+}
+
+fn read_capped_into(file: &mut std::fs::File, cap: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
+    file.take(cap.saturating_add(1)).read_to_end(buf)?;
+    if buf.len() as u64 > cap {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "larger than allowed"));
+    }
+    Ok(())
+}
+
+fn blob_hash_header(len: usize, buf: &mut [u8; 32]) -> &[u8] {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "blob {len}\0");
+    let n = cur.position() as usize;
+    &buf[..n]
+}
+
 /// The whole fast path: parse, compare the tree, check every entry, walk the tree.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) -> IndexVerdict {
-    check_index_inner(None, place, yard, expected_tree, true, SystemTime::now()).0
+    check_index_inner(None, place, yard, expected_tree, true, SystemTime::now()).0.verdict
 }
 
-/// Like [`check_index`], reusing a 2-second-quiesced depot sidecar keyed by canonical
-/// `git_dir` and `.git/index` stat identity to skip the trailing SHA-1 checksum pass and
-/// `tree_id_of` directory hashing. Always reads index entries (checking flags/safety) and
-/// always runs the full live worktree walk and racy-file check.
+/// Like [`check_index`], reusing 2-second-quiesced depot sidecars keyed by canonical
+/// `git_dir` (`.idx` caches `object_format` + `.git/index` checksum/tree id; `.blobs`
+/// caches verified non-symlink regular file `(rel_path, blob_oid, mode) -> InodeStamp`).
+/// Always reads index entries (checking flags/safety), always runs live `symlink_metadata`
+/// on every tracked entry, and always runs the full live worktree walk.
 pub(crate) fn check_index_cached(
     depot_base: &Path,
     place: &GitPlace,
     yard: &Path,
     expected_tree: &str,
     verify_reads: bool,
-) -> IndexVerdict {
+) -> IndexCheckOutcome {
     check_index_inner(Some(depot_base), place, yard, expected_tree, verify_reads, SystemTime::now()).0
 }
 
@@ -452,104 +681,231 @@ fn check_index_inner(
     expected_tree: &str,
     verify_reads: bool,
     now: SystemTime,
-) -> (IndexVerdict, bool) {
+) -> (IndexCheckOutcome, bool, usize) {
+    let unknown = |hit: bool, blob_hits: usize| {
+        (IndexCheckOutcome { verdict: IndexVerdict::Unknown, max_tracked_mtime_ns: None }, hit, blob_hits)
+    };
     let index_path = place.git_dir.join("index");
-    let Ok(mut file) = open_unfollowed(&index_path) else { return (IndexVerdict::Unknown, false) };
-    let Ok(meta) = file.metadata() else { return (IndexVerdict::Unknown, false) };
-    if !meta.is_file() {
-        return (IndexVerdict::Unknown, false);
-    }
-    let format = super::gitdir::object_format(place);
+    let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return unknown(false, 0) };
     let stamp = InodeStamp::of(&meta);
     let quiesced = meta_is_quiesced_2s(&meta, now);
     let sidecar_target = if !verify_reads {
-        depot_base.map(|base| index_sidecar_path(base, &place.git_dir))
+        depot_base.map(|base| index_sidecar_paths(base, &place.git_dir))
     } else {
         None
     };
-    let cache_hit = if quiesced
-        && let Some((path, git_dir_hash)) = &sidecar_target
-        && let Some(cached) = load_index_sidecar(path)
+    let cached_idx = if quiesced
+        && let Some((idx_path, _, git_dir_hash)) = &sidecar_target
+        && let Some(cached) = load_index_sidecar(idx_path)
         && cached.git_dir_hash == *git_dir_hash
-        && cached.format == format
         && cached.stamp == stamp
     {
-        if hex_of(&cached.tree_oid[..format.id_bytes()]) != expected_tree {
-            return (IndexVerdict::Unknown, true);
-        }
-        true
+        Some(cached)
     } else {
-        false
+        None
     };
-    let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return (IndexVerdict::Unknown, cache_hit) };
+    let (format, cache_hit) = match cached_idx {
+        Some(cached) => {
+            if hex_of(&cached.tree_oid[..cached.format.id_bytes()]) != expected_tree {
+                return unknown(true, 0);
+            }
+            (cached.format, true)
+        }
+        None => (super::gitdir::object_format(place), false),
+    };
+    let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return unknown(cache_hit, 0) };
     let after_same = bytes.len() as u64 == stamp.len
         && file.metadata().ok().is_some_and(|m| m.is_file() && InodeStamp::of(&m) == stamp);
     if cache_hit && !after_same {
-        return (IndexVerdict::Unknown, false);
+        return unknown(false, 0);
     }
     let entries = match decode_git_index_inner(&bytes, format, !cache_hit) {
         Ok(entries) => entries,
-        Err(verdict) => return (verdict, cache_hit),
+        Err(verdict) => return (IndexCheckOutcome { verdict, max_tracked_mtime_ns: None }, cache_hit, 0),
     };
     if !cache_hit {
-        let Some(id) = tree_id_of(&entries, format) else { return (IndexVerdict::Unknown, false) };
+        let Some(id) = tree_id_of(&entries, format) else { return unknown(false, 0) };
         if hex_of(&id) != expected_tree {
-            return (IndexVerdict::Unknown, false);
+            return unknown(false, 0);
         }
         if quiesced
             && after_same
-            && let Some((path, git_dir_hash)) = &sidecar_target
+            && let Some((idx_path, _, git_dir_hash)) = &sidecar_target
             && id.len() == format.id_bytes()
         {
             let mut tree_oid = [0u8; 32];
             tree_oid[..id.len()].copy_from_slice(&id);
             let sidecar = IndexStatSidecar { git_dir_hash: *git_dir_hash, format, stamp, tree_oid };
-            let _ = swap_in_owner_note(path, &sidecar.encode());
+            let _ = swap_in_owner_note(idx_path, &sidecar.encode());
         }
     }
-    let index_mtime = meta.mtime();
-    let failed = AtomicBool::new(false);
-    if entries.len() < PARALLEL_FROM_COUNT {
+    let prev_blobs = sidecar_target
+        .as_ref()
+        .and_then(|(_, blobs_path, git_dir_hash)| load_index_blob_sidecar(blobs_path, git_dir_hash, format));
+    let ctx = BlobCheckCtx {
+        top: &place.checkout_top,
+        index_mtime: meta.mtime(),
+        format,
+        verify_reads,
+        now,
+        prev_blobs: prev_blobs.as_ref(),
+        failed: AtomicBool::new(false),
+    };
+    let (walk_ok, check_res) = if entries.len() < PARALLEL_FROM_COUNT {
         let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
         for e in &entries {
             tracked.insert(e.name.as_ref());
         }
-        if !walk_is_clean(&place.checkout_top, yard, &tracked, &failed) {
-            return (IndexVerdict::Unknown, cache_hit);
+        if !walk_is_clean(&place.checkout_top, yard, &tracked, &ctx.failed) {
+            return unknown(cache_hit, 0);
         }
-        let verdict = match check_entries(&place.checkout_top, &entries, index_mtime, format, &failed) {
-            Some(hashed) => IndexVerdict::Clean { hashed },
-            None => IndexVerdict::Unknown,
-        };
-        return (verdict, cache_hit);
-    }
-    let (walk_ok, checked) = std::thread::scope(|scope| {
-        let walk_handle = scope.spawn(|| {
-            let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
-            for e in &entries {
-                tracked.insert(e.name.as_ref());
+        (true, check_entries(&ctx, &entries))
+    } else {
+        std::thread::scope(|scope| {
+            let walk_handle = scope.spawn(|| {
+                let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
+                for e in &entries {
+                    tracked.insert(e.name.as_ref());
+                }
+                let ok = walk_is_clean(&place.checkout_top, yard, &tracked, &ctx.failed);
+                if !ok {
+                    ctx.failed.store(true, Ordering::Relaxed);
+                }
+                ok
+            });
+            let res = check_entries(&ctx, &entries);
+            if res.is_none() {
+                ctx.failed.store(true, Ordering::Relaxed);
             }
-            let ok = walk_is_clean(&place.checkout_top, yard, &tracked, &failed);
-            if !ok {
-                failed.store(true, Ordering::Relaxed);
-            }
-            ok
-        });
-        let checked = check_entries(&place.checkout_top, &entries, index_mtime, format, &failed);
-        if checked.is_none() {
-            failed.store(true, Ordering::Relaxed);
-        }
-        let walk_ok = walk_handle.join().unwrap_or(false);
-        (walk_ok, checked)
-    });
-    if !walk_ok {
-        return (IndexVerdict::Unknown, cache_hit);
-    }
-    let verdict = match checked {
-        Some(hashed) => IndexVerdict::Clean { hashed },
-        None => IndexVerdict::Unknown,
+            let walk_ok = walk_handle.join().unwrap_or(false);
+            (walk_ok, res)
+        })
     };
-    (verdict, cache_hit)
+    if !walk_ok {
+        return unknown(cache_hit, 0);
+    }
+    let Some(checked) = check_res else {
+        return unknown(cache_hit, 0);
+    };
+    if !checked.new_seeds.is_empty()
+        && let Some((_, blobs_path, git_dir_hash)) = sidecar_target
+    {
+        save_merged_blob_cache(&blobs_path, git_dir_hash, format, prev_blobs, checked.new_seeds, &entries);
+    }
+    (
+        IndexCheckOutcome {
+            verdict: IndexVerdict::Clean { hashed: checked.hashed },
+            max_tracked_mtime_ns: checked.max_mtime_ns,
+        },
+        cache_hit,
+        checked.blob_hits,
+    )
+}
+
+/// Pre-populates `<hash>.idx` and `<hash>.blobs` during `record_cast` (after
+/// `verify_clean_head_tree` succeeded) so even the first replay after a cold build
+/// hits the stat cache without re-hashing unchanged 2-second-quiesced regular files.
+pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: SystemTime) {
+    let index_path = place.git_dir.join("index");
+    let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return };
+    let stamp = InodeStamp::of(&meta);
+    let format = super::gitdir::object_format(place);
+    let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return };
+    let after_same = bytes.len() as u64 == stamp.len
+        && file.metadata().ok().is_some_and(|m| m.is_file() && InodeStamp::of(&m) == stamp);
+    if !after_same {
+        return;
+    }
+    let Ok(entries) = decode_git_index_inner(&bytes, format, true) else { return };
+    let Some(id) = tree_id_of(&entries, format) else { return };
+    let (idx_path, blobs_path, git_dir_hash) = index_sidecar_paths(depot_base, &place.git_dir);
+    if meta_is_quiesced_2s(&meta, now) && id.len() == format.id_bytes() {
+        let mut tree_oid = [0u8; 32];
+        tree_oid[..id.len()].copy_from_slice(&id);
+        let sidecar = IndexStatSidecar { git_dir_hash, format, stamp, tree_oid };
+        let _ = swap_in_owner_note(&idx_path, &sidecar.encode());
+    }
+    let prev_blobs = load_index_blob_sidecar(&blobs_path, &git_dir_hash, format);
+    let index_mtime = meta.mtime();
+    let collect_one = |entry: &StagedRow<'_>, scratch: &mut Vec<u8>| -> Option<(Vec<u8>, BlobCacheEntry)> {
+        if entry.mode == MODE_LINK {
+            return None;
+        }
+        let path = place.checkout_top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
+        let fmeta = std::fs::symlink_metadata(&path).ok()?;
+        if fmeta.file_type().is_symlink() || !fmeta.is_file() || !kind_matches(entry.mode, &fmeta) {
+            return None;
+        }
+        if !meta_is_quiesced_2s(&fmeta, now) {
+            return None;
+        }
+        let fstamp = InodeStamp::of(&fmeta);
+        if prev_blobs
+            .as_ref()
+            .and_then(|c| c.entries.get(entry.name.as_ref()))
+            .is_some_and(|e| e.matches(entry, fstamp))
+        {
+            return None;
+        }
+        if entry_stat_matches(&fmeta, entry, index_mtime) {
+            return BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e));
+        }
+        let (mut f, open_meta) = open_regular_unfollowed(&path).ok()?;
+        if InodeStamp::of(&open_meta) != fstamp || !meta_is_quiesced_2s(&open_meta, now) {
+            return None;
+        }
+        if read_capped_into(&mut f, open_meta.len(), scratch).is_err() {
+            return None;
+        }
+        let mut hbuf = [0u8; 32];
+        let header = blob_hash_header(scratch.len(), &mut hbuf);
+        if format.hash(&[header, scratch]) != entry.id {
+            return None;
+        }
+        let after = f.metadata().ok()?;
+        if !after.is_file() || InodeStamp::of(&after) != fstamp || !meta_is_quiesced_2s(&after, now) {
+            return None;
+        }
+        BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e))
+    };
+    let seeds: Vec<(Vec<u8>, BlobCacheEntry)> = if entries.len() < PARALLEL_FROM_COUNT {
+        let mut scratch = Vec::new();
+        entries.iter().filter_map(|e| collect_one(e, &mut scratch)).collect()
+    } else {
+        let cursor = AtomicUsize::new(0);
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let threads = worker_thread_count(entries.len(), cpus);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut scratch = Vec::new();
+                        let mut local = Vec::new();
+                        loop {
+                            let start = cursor.fetch_add(HASH_BATCH_COUNT, Ordering::Relaxed);
+                            if start >= entries.len() {
+                                break;
+                            }
+                            for entry in &entries[start..(start + HASH_BATCH_COUNT).min(entries.len())] {
+                                if let Some(seed) = collect_one(entry, &mut scratch) {
+                                    local.push(seed);
+                                }
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::new();
+            for h in handles {
+                if let Ok(local) = h.join() {
+                    all.extend(local);
+                }
+            }
+            all
+        })
+    };
+    save_merged_blob_cache(&blobs_path, git_dir_hash, format, prev_blobs, seeds, &entries);
 }
 
 fn worker_thread_count(entry_count: usize, cpus: usize) -> usize {
@@ -561,65 +917,63 @@ fn worker_thread_count(entry_count: usize, cpus: usize) -> usize {
     cpus.max(1).min(cap)
 }
 
-/// Checks every entry against the work tree; `None` on the first mismatch.
-fn check_entries(top: &Path, entries: &[StagedRow<'_>], index_mtime: i64, format: ObjectFormat, failed: &AtomicBool) -> Option<usize> {
-    let hashed = AtomicUsize::new(0);
-    let check = |entry: &StagedRow<'_>| match entry_matches(top, entry, index_mtime, format) {
-        Some(true) => {
-            hashed.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(false) => {}
-        None => failed.store(true, Ordering::Relaxed),
-    };
-    if entries.len() < PARALLEL_FROM_COUNT {
-        for entry in entries {
-            if failed.load(Ordering::Relaxed) {
-                return None;
-            }
-            check(entry);
-            if failed.load(Ordering::Relaxed) {
-                return None;
-            }
-        }
-    } else {
-        let cursor = AtomicUsize::new(0);
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let threads = worker_thread_count(entries.len(), cpus);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    while !failed.load(Ordering::Relaxed) {
-                        let start = cursor.fetch_add(HASH_BATCH_COUNT, Ordering::Relaxed);
-                        if start >= entries.len() {
-                            break;
-                        }
-                        for entry in &entries[start..(start + HASH_BATCH_COUNT).min(entries.len())] {
-                            if failed.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            check(entry);
-                        }
-                    }
-                });
-            }
-        });
-    }
-    (!failed.load(Ordering::Relaxed)).then(|| hashed.load(Ordering::Relaxed))
+struct BlobCheckCtx<'a> {
+    top: &'a Path,
+    index_mtime: i64,
+    format: ObjectFormat,
+    verify_reads: bool,
+    now: SystemTime,
+    prev_blobs: Option<&'a IndexBlobCache>,
+    failed: AtomicBool,
 }
 
-/// `Some(hashed?)` when the entry matches, `None` on any mismatch or error.
-fn entry_matches(top: &Path, entry: &StagedRow<'_>, index_mtime: i64, format: ObjectFormat) -> Option<bool> {
-    let path = top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    let kind_ok = match entry.mode {
+struct EntriesChecked {
+    hashed: usize,
+    blob_hits: usize,
+    max_mtime_ns: Option<i128>,
+    new_seeds: Vec<(Vec<u8>, BlobCacheEntry)>,
+}
+
+enum EntryOutcome {
+    StatMatched,
+    BlobCacheHit,
+    Hashed,
+}
+
+struct EntryCheck {
+    outcome: EntryOutcome,
+    mtime_ns: Option<i128>,
+    seed: Option<(Vec<u8>, BlobCacheEntry)>,
+}
+
+fn fold_optional_max_mtime(acc: Option<i128>, val: Option<i128>) -> Option<i128> {
+    match (acc, val) {
+        (Some(cur), Some(next)) => Some(cur.max(next)),
+        _ => None,
+    }
+}
+
+fn collect_worker_results<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>, failed: &AtomicBool) -> Vec<T> {
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.join() {
+            Ok(local) => out.push(local),
+            Err(_) => failed.store(true, Ordering::Relaxed),
+        }
+    }
+    out
+}
+
+fn kind_matches(mode: u32, meta: &std::fs::Metadata) -> bool {
+    match mode {
         MODE_LINK => meta.file_type().is_symlink(),
         MODE_EXEC => meta.is_file() && meta.mode() & 0o100 != 0,
         _ => meta.is_file() && meta.mode() & 0o100 == 0,
-    };
-    if !kind_ok {
-        return None;
     }
-    let stat_same = meta.ctime() as u32 == entry.ctime_s
+}
+
+fn entry_stat_matches(meta: &std::fs::Metadata, entry: &StagedRow<'_>, index_mtime: i64) -> bool {
+    meta.ctime() as u32 == entry.ctime_s
         && meta.ctime_nsec() as u32 == entry.ctime_ns
         && meta.mtime() as u32 == entry.mtime_s
         && meta.mtime_nsec() as u32 == entry.mtime_ns
@@ -627,18 +981,128 @@ fn entry_matches(top: &Path, entry: &StagedRow<'_>, index_mtime: i64, format: Ob
         && meta.uid() == entry.uid
         && meta.gid() == entry.gid
         && meta.len() as u32 == entry.size
-        && meta.mtime() < index_mtime;
-    if stat_same {
-        return Some(false);
-    }
-    let content = if entry.mode == MODE_LINK {
-        std::fs::read_link(&path).ok()?.as_os_str().as_bytes().to_vec()
-    } else {
-        let mut file = crate::fsguard::open_unfollowed(&path).ok()?;
-        read_capped(&mut file, meta.len()).ok()?
+        && meta.mtime() < index_mtime
+}
+
+/// Checks every entry against the work tree; `None` on the first mismatch.
+fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<EntriesChecked> {
+    let run_one = |entry: &StagedRow<'_>, scratch: &mut Vec<u8>, acc: &mut EntriesChecked| -> bool {
+        let Some(res) = entry_matches_with_buf(ctx, entry, scratch) else {
+            ctx.failed.store(true, Ordering::Relaxed);
+            return false;
+        };
+        acc.max_mtime_ns = fold_optional_max_mtime(acc.max_mtime_ns, res.mtime_ns);
+        match res.outcome {
+            EntryOutcome::StatMatched => {}
+            EntryOutcome::BlobCacheHit => acc.blob_hits += 1,
+            EntryOutcome::Hashed => acc.hashed += 1,
+        }
+        if let Some(seed) = res.seed {
+            acc.new_seeds.push(seed);
+        }
+        true
     };
-    let header = format!("blob {}\0", content.len());
-    (format.hash(&[header.as_bytes(), &content]) == entry.id).then_some(true)
+    if entries.len() < PARALLEL_FROM_COUNT {
+        let mut scratch = Vec::new();
+        let mut acc = EntriesChecked { hashed: 0, blob_hits: 0, max_mtime_ns: Some(i128::MIN), new_seeds: Vec::new() };
+        for entry in entries {
+            if ctx.failed.load(Ordering::Relaxed) || !run_one(entry, &mut scratch, &mut acc) {
+                return None;
+            }
+        }
+        return Some(acc);
+    }
+    let cursor = AtomicUsize::new(0);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let threads = worker_thread_count(entries.len(), cpus);
+    let locals: Vec<EntriesChecked> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut scratch = Vec::new();
+                    let mut local = EntriesChecked { hashed: 0, blob_hits: 0, max_mtime_ns: Some(i128::MIN), new_seeds: Vec::new() };
+                    while !ctx.failed.load(Ordering::Relaxed) {
+                        let start = cursor.fetch_add(HASH_BATCH_COUNT, Ordering::Relaxed);
+                        if start >= entries.len() {
+                            break;
+                        }
+                        for entry in &entries[start..(start + HASH_BATCH_COUNT).min(entries.len())] {
+                            if ctx.failed.load(Ordering::Relaxed) || !run_one(entry, &mut scratch, &mut local) {
+                                break;
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        collect_worker_results(handles, &ctx.failed)
+    });
+    if ctx.failed.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut merged = EntriesChecked { hashed: 0, blob_hits: 0, max_mtime_ns: Some(i128::MIN), new_seeds: Vec::new() };
+    for local in locals {
+        merged.hashed += local.hashed;
+        merged.blob_hits += local.blob_hits;
+        merged.max_mtime_ns = fold_optional_max_mtime(merged.max_mtime_ns, local.max_mtime_ns);
+        merged.new_seeds.extend(local.new_seeds);
+    }
+    Some(merged)
+}
+
+/// Checks one tracked index entry against disk, consulting `IndexBlobCache` for
+/// 2-second-quiesced non-symlink regular files when `!verify_reads`.
+fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch: &mut Vec<u8>) -> Option<EntryCheck> {
+    let path = ctx.top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !kind_matches(entry.mode, &meta) {
+        return None;
+    }
+    // Tracked symlinks poison `max_tracked_mtime_ns` (symlink target mtime is not captured).
+    let mtime_ns = if entry.mode == MODE_LINK { None } else { Some(meta_mtime_ns(&meta)) };
+    if entry_stat_matches(&meta, entry, ctx.index_mtime) {
+        return Some(EntryCheck { outcome: EntryOutcome::StatMatched, mtime_ns, seed: None });
+    }
+    if entry.mode == MODE_LINK {
+        let target = std::fs::read_link(&path).ok()?;
+        let bytes = target.as_os_str().as_bytes();
+        let mut hbuf = [0u8; 32];
+        let header = blob_hash_header(bytes.len(), &mut hbuf);
+        return (ctx.format.hash(&[header, bytes]) == entry.id)
+            .then_some(EntryCheck { outcome: EntryOutcome::Hashed, mtime_ns: None, seed: None });
+    }
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let fstamp = InodeStamp::of(&meta);
+    let quiesced = !ctx.verify_reads && meta_is_quiesced_2s(&meta, ctx.now);
+    if quiesced
+        && let Some(cache) = ctx.prev_blobs
+        && let Some(cached) = cache.entries.get(entry.name.as_ref())
+        && cached.matches(entry, fstamp)
+    {
+        return Some(EntryCheck { outcome: EntryOutcome::BlobCacheHit, mtime_ns, seed: None });
+    }
+    let (mut file, open_meta) = open_regular_unfollowed(&path).ok()?;
+    read_capped_into(&mut file, open_meta.len(), scratch).ok()?;
+    let mut hbuf = [0u8; 32];
+    let header = blob_hash_header(scratch.len(), &mut hbuf);
+    if ctx.format.hash(&[header, scratch]) != entry.id {
+        return None;
+    }
+    let seed = if quiesced
+        && InodeStamp::of(&open_meta) == fstamp
+        && file
+            .metadata()
+            .ok()
+            .is_some_and(|after| after.is_file() && InodeStamp::of(&after) == fstamp && meta_is_quiesced_2s(&after, ctx.now))
+    {
+        BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e))
+    } else {
+        None
+    };
+    Some(EntryCheck { outcome: EntryOutcome::Hashed, mtime_ns, seed })
 }
 
 /// True when every file and symlink outside the yard is tracked, nothing is
@@ -1111,51 +1575,57 @@ pub(crate) mod tests {
 
         // Fresh index (< 2s quiescence): never writes or hits sidecar.
         let now = SystemTime::now();
-        let (v0, hit0) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
-        assert!(matches!(v0, IndexVerdict::Clean { .. }));
+        let (o0, hit0, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
+        assert!(matches!(o0.verdict, IndexVerdict::Clean { .. }));
         assert!(!hit0);
         assert!(!sidecar_path.exists());
 
-        // Quiesced (>= 2s): first call populates sidecar, second hits it without rehashing.
+        // Legacy v1 magic (`WZIS\x01\0\0\0`) misses cleanly without error.
+        let mut legacy = [0u8; INDEX_STAT_CACHE_BYTES];
+        legacy[..8].copy_from_slice(b"WZIS\x01\0\0\0");
+        assert_eq!(IndexStatSidecar::decode(&legacy), None);
+
+        // Quiesced (>= 2s): first call populates v2 sidecar, second hits it without rehashing.
         let later = now + Duration::from_secs(10);
-        let (v1, hit1) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
-        assert!(matches!(v1, IndexVerdict::Clean { .. }));
+        let (o1, hit1, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(o1.verdict, IndexVerdict::Clean { .. }));
         assert!(!hit1);
         assert!(sidecar_path.is_file());
+        assert_eq!(&std::fs::read(&sidecar_path).unwrap()[..8], INDEX_STAT_CACHE_MAGIC);
 
-        let (v2, hit2) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
-        assert!(matches!(v2, IndexVerdict::Clean { .. }));
+        let (o2, hit2, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(o2.verdict, IndexVerdict::Clean { .. }));
         assert!(hit2);
 
         // `verify_reads == true` bypasses the sidecar.
-        let (v_ver, hit_ver) = check_index_inner(Some(&depot_base), &place, &yard, &tree, true, later);
-        assert!(matches!(v_ver, IndexVerdict::Clean { .. }));
+        let (o_ver, hit_ver, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, true, later);
+        assert!(matches!(o_ver.verdict, IndexVerdict::Clean { .. }));
         assert!(!hit_ver);
 
         // Different expected tree fails closed immediately even on cache hit.
-        let (v_bad_tree, hit_bad_tree) = check_index_inner(Some(&depot_base), &place, &yard, &"0".repeat(40), false, later);
-        assert_eq!(v_bad_tree, IndexVerdict::Unknown);
+        let (o_bad_tree, hit_bad_tree, _) = check_index_inner(Some(&depot_base), &place, &yard, &"0".repeat(40), false, later);
+        assert_eq!(o_bad_tree.verdict, IndexVerdict::Unknown);
         assert!(hit_bad_tree);
 
         // Same-size worktree modification is STILL caught even when the index sidecar hits!
         std::fs::write(top.join("src/lib.rs"), b"pub fn y() {}\n").unwrap();
-        let (v_dirty, hit_dirty) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
-        assert_eq!(v_dirty, IndexVerdict::Unknown);
+        let (o_dirty, hit_dirty, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_dirty.verdict, IndexVerdict::Unknown);
         assert!(hit_dirty);
         std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
         crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
 
         // Untracked file is STILL caught even when the index sidecar hits!
         std::fs::write(top.join("untracked.txt"), b"u").unwrap();
-        let (v_untracked, hit_untracked) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
-        assert_eq!(v_untracked, IndexVerdict::Unknown);
+        let (o_untracked, hit_untracked, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_untracked.verdict, IndexVerdict::Unknown);
         assert!(hit_untracked);
         std::fs::remove_file(top.join("untracked.txt")).unwrap();
 
         // Changing `.git/index` mtime/ctime invalidates the sidecar.
         crate::fsguard::set_mtime_unfollowed(&index_path, past).unwrap();
-        let (v_after_touch, hit_after_touch) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
-        assert!(matches!(v_after_touch, IndexVerdict::Clean { .. }));
+        let (o_after_touch, hit_after_touch, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(o_after_touch.verdict, IndexVerdict::Clean { .. }));
         assert!(!hit_after_touch);
 
         // `decode_git_index_inner` with `verify_checksum = false` still enforces safety flags.
@@ -1164,5 +1634,146 @@ pub(crate) mod tests {
         assert_eq!(decode_git_index_inner(&assume, ObjectFormat::Sha1, false), Err(IndexVerdict::Never));
         let bad_path = vec![entry("../escape", MODE_FILE, b"a")];
         assert_eq!(decode_git_index_inner(&build_index(2, &as_rows(&bad_path), &plain, &[]), ObjectFormat::Sha1, false), Err(IndexVerdict::Unknown));
+    }
+
+    #[test]
+    fn index_blob_stat_cache_hits_quiesces_invalidates_excludes_symlinks_and_respects_verify() {
+        let top = crate::testkit::scratch_dir("index-blobs");
+        let depot_base = crate::testkit::scratch_dir("index-blobs-depot");
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        std::os::unix::fs::symlink("src/lib.rs", top.join("link")).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "-A"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "one"]);
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+        let index_path = place.git_dir.join("index");
+        let (_, blobs_path, git_dir_hash) = index_sidecar_paths(&depot_base, &place.git_dir);
+
+        // Force racy `.git/index` (index older than tracked file) so stat_same is false,
+        // mimicking copied checkouts where `.git/index` has stale ino/ctime.
+        crate::fsguard::set_mtime_unfollowed(&index_path, past - Duration::from_secs(60)).unwrap();
+
+        // Unsettled (< 2s quiescence): never writes or hits `.blobs`.
+        let now = SystemTime::now();
+        let (o_young, _, hits_young) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
+        assert_eq!(o_young.verdict, IndexVerdict::Clean { hashed: 2 });
+        assert_eq!(hits_young, 0);
+        assert!(!blobs_path.exists());
+
+        // Quiesced (>= 2s): first call populates `.blobs` with ONLY the regular file (never the symlink).
+        let later = now + Duration::from_secs(10);
+        let (o_seed, _, hits_seed) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_seed.verdict, IndexVerdict::Clean { hashed: 2 });
+        assert_eq!(hits_seed, 0);
+        assert!(blobs_path.is_file());
+        let decoded = load_index_blob_sidecar(&blobs_path, &git_dir_hash, ObjectFormat::Sha1).expect("decoded blobs");
+        assert!(decoded.entries.contains_key(&b"src/lib.rs"[..]));
+        assert!(!decoded.entries.contains_key(&b"link"[..]), "symlinks must never be cached in .blobs");
+
+        // Second quiesced call hits `.blobs` for `src/lib.rs`; only the symlink is hashed.
+        let (o_hit, _, hits_hit) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_hit.verdict, IndexVerdict::Clean { hashed: 1 });
+        assert_eq!(hits_hit, 1);
+
+        // `verify_reads == true` bypasses `.blobs` and hashes both entries.
+        let (o_verify, _, hits_verify) = check_index_inner(Some(&depot_base), &place, &yard, &tree, true, later);
+        assert_eq!(o_verify.verdict, IndexVerdict::Clean { hashed: 2 });
+        assert_eq!(hits_verify, 0);
+
+        // Replacing `.blobs` via `prepopulate_blob_cache` warms the very first replay.
+        std::fs::remove_file(&blobs_path).unwrap();
+        prepopulate_blob_cache(&depot_base, &place, later);
+        let (o_pre, _, hits_pre) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_pre.verdict, IndexVerdict::Clean { hashed: 1 });
+        assert_eq!(hits_pre, 1);
+
+        // Same-size dirty edit invalidates `.blobs` via `InodeStamp` mismatch and returns Unknown.
+        std::fs::write(top.join("src/lib.rs"), b"pub fn y() {}\n").unwrap();
+        let (o_dirty, _, hits_dirty) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(o_dirty.verdict, IndexVerdict::Unknown);
+        assert_eq!(hits_dirty, 0);
+    }
+
+    #[test]
+    fn index_tracked_symlink_poisons_max_tracked_mtime_ns() {
+        let top = crate::testkit::scratch_dir("index-symlink-mtime");
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "-A"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "plain"]);
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+
+        // Plain tracked files yield `Some(max_tracked_mtime_ns)`.
+        let (plain_out, _, _) = check_index_inner(None, &place, &yard, &tree, false, SystemTime::now());
+        assert!(matches!(plain_out.verdict, IndexVerdict::Clean { .. }));
+        assert!(plain_out.max_tracked_mtime_ns.is_some());
+
+        // Adding a tracked symlink poisons `max_tracked_mtime_ns` to `None`, both when
+        // stat-matched and when racy/hashed.
+        std::os::unix::fs::symlink("src/lib.rs", top.join("link")).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&top.join("link"), past).unwrap();
+        super::super::fixture::git(&top, &["add", "-A"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-link"]);
+        let head2 = super::super::gitdir::read_head(&place).unwrap();
+        let tree2 = super::super::gitdir::tree_of(&top, &head2).unwrap();
+        let (stat_out, _, _) = check_index_inner(None, &place, &yard, &tree2, false, SystemTime::now());
+        assert!(matches!(stat_out.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(stat_out.max_tracked_mtime_ns, None, "stat-matched symlink must poison max_tracked_mtime_ns");
+
+        crate::fsguard::set_mtime_unfollowed(&place.git_dir.join("index"), past - Duration::from_secs(60)).unwrap();
+        let (racy_out, _, _) = check_index_inner(None, &place, &yard, &tree2, false, SystemTime::now());
+        assert!(matches!(racy_out.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(racy_out.max_tracked_mtime_ns, None, "racy hashed symlink must poison max_tracked_mtime_ns");
+    }
+
+    #[test]
+    fn check_entries_worker_panic_sets_failed_flag() {
+        let failed = AtomicBool::new(false);
+        let results: Vec<usize> = std::thread::scope(|scope| {
+            let ok_handle = scope.spawn(|| 42usize);
+            let panic_handle = scope.spawn(|| -> usize { panic!("simulated worker panic") });
+            collect_worker_results(vec![ok_handle, panic_handle], &failed)
+        });
+        assert!(failed.load(Ordering::Relaxed), "worker panic must mark check failed");
+        assert_eq!(results, vec![42]);
+    }
+
+    #[test]
+    fn index_blob_cache_encode_caps_serialized_byte_length() {
+        let hash = [0xabu8; 32];
+        let mut cache = IndexBlobCache::empty(hash, ObjectFormat::Sha1);
+        for i in 0..20u32 {
+            let rel = format!("src/dir_{i:02}/file_{i:02}.rs").into_bytes();
+            let entry = BlobCacheEntry {
+                oid: [i as u8; 32],
+                oid_len: 20,
+                mode: MODE_FILE,
+                stamp: InodeStamp { dev: 1, ino: u64::from(i), len: 10, mtime_ns: 100, ctime_ns: i128::from(i) },
+            };
+            cache.entries.insert(rel, entry);
+        }
+        let full = cache.encode();
+        assert!(full.len() > 300);
+        assert!(full.len() <= INDEX_BLOB_CACHE_LIMIT_BYTES as usize);
+
+        // Cap below full size: output strictly obeys the byte limit and decodes cleanly.
+        let cap = 300usize;
+        let capped = cache.encode_capped(cap);
+        assert!(capped.len() <= cap, "encoded {} bytes > cap {cap}", capped.len());
+        let decoded = IndexBlobCache::decode(&capped, &hash, ObjectFormat::Sha1).expect("capped cache decodes");
+        assert!(!decoded.entries.is_empty());
+        assert!(decoded.entries.len() < cache.entries.len());
     }
 }

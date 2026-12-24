@@ -153,7 +153,12 @@ pub fn cargo_home_of(env: &ConductorEnv) -> Option<PathBuf> {
     if let Some(home) = env.present_value(names::CARGO_HOME) {
         return Some(PathBuf::from(home));
     }
-    env.present_value("HOME").or_else(|| env.present_value("USERPROFILE")).map(|h| PathBuf::from(h).join(".cargo"))
+    let home = if cfg!(windows) {
+        env.present_value("USERPROFILE").or_else(|| env.present_value("HOME"))
+    } else {
+        env.present_value("HOME")
+    };
+    home.map(|h| PathBuf::from(h).join(".cargo"))
 }
 
 /// The words of alias `name`: the environment first, then the nearest config file.
@@ -277,6 +282,35 @@ mod tests {
         let got = unfold_alias("x0", &[], &chain);
         assert_eq!(got.subcommand, format!("x{ALIAS_HOPS_LIMIT_COUNT}"));
         assert_eq!(got.args.len(), ALIAS_HOPS_LIMIT_COUNT);
+    }
+
+    #[test]
+    fn cargo_home_of_matches_platform_home_precedence() {
+        let with_cargo = ConductorEnv::seeded_with([
+            ("CARGO_HOME".into(), "/custom/cargo".into()),
+            ("HOME".into(), "/unix/home".into()),
+            ("USERPROFILE".into(), "/win/profile".into()),
+        ]);
+        assert_eq!(cargo_home_of(&with_cargo), Some(PathBuf::from("/custom/cargo")));
+
+        let both = ConductorEnv::seeded_with([
+            ("HOME".into(), "/unix/home".into()),
+            ("USERPROFILE".into(), "/win/profile".into()),
+        ]);
+        let expected = if cfg!(windows) {
+            Some(PathBuf::from("/win/profile").join(".cargo"))
+        } else {
+            Some(PathBuf::from("/unix/home").join(".cargo"))
+        };
+        assert_eq!(cargo_home_of(&both), expected);
+
+        let userprofile_only = ConductorEnv::seeded_with([("USERPROFILE".into(), "/win/profile".into())]);
+        let expected_up = if cfg!(windows) {
+            Some(PathBuf::from("/win/profile").join(".cargo"))
+        } else {
+            None
+        };
+        assert_eq!(cargo_home_of(&userprofile_only), expected_up);
     }
 
     #[cfg(unix)]

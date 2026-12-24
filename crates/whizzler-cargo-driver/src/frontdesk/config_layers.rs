@@ -32,6 +32,16 @@ pub struct ConfigLayers {
 
 impl ConfigLayers {
     pub fn gather(cwd: &Path, cargo_home: Option<&Path>, words: &[OsString]) -> ConfigLayers {
+        let mut files: Vec<PathBuf> = cwd.ancestors().flat_map(|d| CONFIG_LEAVES.map(|l| d.join(".cargo").join(l))).collect();
+        if let Some(home) = cargo_home {
+            files.extend(CONFIG_LEAVES.map(|l| home.join(l)));
+        }
+        Self::from_config_paths(cwd, &files, words)
+    }
+
+    /// Builds configuration layers using pre-discovered ancestor and `$CARGO_HOME`
+    /// config paths without re-walking ancestor directories.
+    pub fn from_config_paths(cwd: &Path, config_paths: &[PathBuf], words: &[OsString]) -> ConfigLayers {
         let mut docs = Vec::new();
         for value in option_values(words, "--config", None) {
             let file = cwd.join(&value);
@@ -40,12 +50,8 @@ impl ConfigLayers {
                 docs.push(doc);
             }
         }
-        let mut files: Vec<PathBuf> = cwd.ancestors().flat_map(|d| CONFIG_LEAVES.map(|l| d.join(".cargo").join(l))).collect();
-        if let Some(home) = cargo_home {
-            files.extend(CONFIG_LEAVES.map(|l| home.join(l)));
-        }
-        for file in files {
-            if let Some(doc) = std::fs::read_to_string(&file).ok().and_then(|t| t.parse::<DocumentMut>().ok()) {
+        for file in config_paths {
+            if let Some(doc) = std::fs::read_to_string(file).ok().and_then(|t| t.parse::<DocumentMut>().ok()) {
                 docs.push(doc);
             }
         }
@@ -190,6 +196,40 @@ mod tests {
         let inline = ConfigLayers::gather(&base.join("nowhere"), None, &[OsString::from("--config"), OsString::from("profile.bench.incremental=true")]);
         assert!(profile_chooses_incremental(&none, None, &inline, "bench"));
         assert!(!profile_chooses_incremental(&none, None, &inline, "dev"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_pass_discovered_configs_match_precedence_and_layers() {
+        let base = crate::chores::burrow::scratch_den("discovered-cfg");
+        crate::chores::burrow::plant_files(
+            &base,
+            &[
+                ("ws/sub/.cargo/config.toml", b"[build]\nrustflags = [\"-Cdebuginfo=1\"]\n"),
+                ("ws/sub/.cargo/config", b"[build]\nrustflags = [\"-Cdebuginfo=0\"]\n"),
+                ("ws/.cargo/config", b"[build]\nincremental = false\n"),
+                ("home/config.toml", b"[build]\nrustdocflags = [\"-Copt-level=2\"]\n"),
+                ("home/config", b"[build]\nrustdocflags = [\"-Copt-level=0\"]\n"),
+            ],
+        );
+        let sub = std::fs::canonicalize(base.join("ws/sub")).unwrap();
+        let home = std::fs::canonicalize(base.join("home")).unwrap();
+        let discovered = crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&sub, Some(&home));
+        assert_eq!(
+            discovered.all_files,
+            vec![
+                sub.join(".cargo/config.toml"),
+                sub.join(".cargo/config"),
+                sub.parent().unwrap().join(".cargo/config"),
+                home.join("config.toml"),
+                home.join("config"),
+            ],
+            "nearest ancestor config.toml > config > parent > CARGO_HOME/config.toml > config"
+        );
+        let from_disc = ConfigLayers::from_config_paths(&sub, &discovered.all_files, &[]);
+        let from_walk = ConfigLayers::gather(&sub, Some(&home), &[]);
+        assert_eq!(from_disc.chooses_incremental(), from_walk.chooses_incremental());
+        assert_eq!(from_disc.flag_words(), from_walk.flag_words());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

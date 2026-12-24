@@ -118,7 +118,9 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
 
     // The pool is prewarmed for the root the builds claim (none when uncached), D10.1.
     let (kept, flags) = crate::surface::buildflags::strip_build_flags(&m.forwarded).unwrap_or_default();
-    let claimed_root = (!flags.uncached).then(|| whizzler_depot::claim_root(&ctx.cwd).ok().map(|c| c.real)).flatten();
+    let claimed_root = (!flags.uncached)
+        .then(|| whizzler_depot::claim_root(&ctx.cwd).ok().map(whizzler_depot::ClaimedRoot::into_real))
+        .flatten();
     let prewarm_run = crate::seams::CargoRun { subcommand: "run".into(), args: kept, flags };
     let stop = watch::install_interrupt_flag();
     ctx.voice.status_pair(lines::status_watching(&layout.tree_top));

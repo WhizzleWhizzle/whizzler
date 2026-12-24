@@ -36,10 +36,16 @@ use self::codec::{
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
 use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop, StatSeed};
 use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
-use self::key::{bound_key, cargo_config_files, config_arg_contents, portable_key, registry_class, shaping_env, ExeIdentity, RigProfile, KeyFacts};
+use self::key::{
+    bound_key, cargo_config_files, cargo_config_files_from, config_arg_contents, portable_key, registry_class,
+    shaping_env, ExeIdentity, KeyFacts, RigProfile,
+};
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
-use crate::fsguard::{has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_unfollowed, read_capped, refresh_mtime, swap_in_owner_note, chmod_path, InodeStamp};
+use crate::fsguard::{
+    has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_regular_unfollowed, open_unfollowed, read_capped,
+    refresh_mtime, swap_in_owner_note, chmod_path, InodeStamp,
+};
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
 use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_WZ};
@@ -60,6 +66,10 @@ const CAST_STAT_CACHE_HEADER: &str = "whizzler-cast-stat 1";
 const CAST_STAT_CACHE_MAGIC: &[u8; 8] = b"WZCS\x02\0\0\0";
 const CAST_STAT_CACHE_LIMIT_BYTES: u64 = 16 << 20;
 const CAST_STAT_CACHE_MAX_ENTRIES: usize = 50_000;
+const CAST_MTIME_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const CAST_SNAPSHOTS_DIR: &str = "cast-snapshots";
+const CAST_SNAPSHOT_META_MAGIC: &[u8; 8] = b"WZSS\x01\0\0\0";
+pub(crate) const CAST_SNAPSHOT_META_BYTES: usize = 96;
 const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
 const RESTORE_THREADS_COUNT: usize = 8;
 const LOCK_LEAF: &str = "Cargo.lock";
@@ -111,6 +121,11 @@ pub struct CastRequest<'a> {
     pub flag_files: &'a [(String, String)],
     pub cwd: &'a Path,
     pub facts: &'a dyn CargoFacts,
+    /// Pre-discovered existing `.cargo/config{,.toml}` and `$CARGO_HOME/config{,.toml}`
+    /// paths (in Cargo's precedence order). When `Some`, avoids re-walking ancestor dirs.
+    pub cargo_config_paths: Option<&'a [PathBuf]>,
+    /// Pre-canonicalized `cwd` when the caller already resolved it.
+    pub canonical_cwd: Option<&'a Path>,
 }
 
 /// A record found while planning.
@@ -119,6 +134,9 @@ struct FoundCast {
     key: HexKey,
     path: PathBuf,
     record: CastRecord,
+    #[cfg(target_os = "macos")]
+    record_digest: HexKey,
+    mtime: Option<SystemTime>,
 }
 
 /// The outcome of planning: keys, directories, `HEAD`, the found record (if any)
@@ -136,6 +154,10 @@ pub struct CastPlan {
     test_mode: bool,
     head: String,
     git_dir: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    common_dir: PathBuf,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    max_tracked_mtime_ns: Option<i128>,
     pre_build_index_mtime: Option<SystemTime>,
     found: Option<FoundCast>,
     suppressed: bool,
@@ -396,6 +418,15 @@ enum Cleanliness {
 }
 
 impl Depot {
+    /// Creates a handle for a root already verified `Ready` and canonicalized by
+    /// [`crate::claim_root`], avoiding redundant `inspect_root` and `canonicalize`.
+    pub fn from_claimed(claimed: crate::ClaimedRoot) -> Depot {
+        let depot = Depot::at(claimed.into_real());
+        let _ = depot.inner.real_root.set(depot.inner.root.clone());
+        let _ = depot.inner.claimed.set(());
+        depot
+    }
+
     pub fn plan_cast(&self, req: &CastRequest<'_>) -> Option<CastPlan> {
         let started = Instant::now();
         match self.plan_inner(req) {
@@ -441,7 +472,10 @@ impl Depot {
             return Err(format!("{var} is set"));
         }
         self.ensure_claimed().map_err(|e| format!("the depot is not ready ({e})"))?;
-        let cwd = std::fs::canonicalize(req.cwd).map_err(|e| format!("the working directory cannot be resolved ({e})"))?;
+        let cwd = match req.canonical_cwd {
+            Some(canon) => canon.to_path_buf(),
+            None => std::fs::canonicalize(req.cwd).map_err(|e| format!("the working directory cannot be resolved ({e})"))?,
+        };
         let cwd_was_canonical = cwd == req.cwd;
         let tree_top = req.facts.tree_top(&cwd).ok_or("there is no workspace root")?;
         let lock_bytes = std::fs::read(tree_top.join(LOCK_LEAF)).map_err(|_| "there is no readable Cargo.lock".to_string())?;
@@ -476,9 +510,15 @@ impl Depot {
         }
 
         let lookup = |name: &str| env_of(env, name);
-        let cargo_home = lookup(ENV_CARGO_HOME)
-            .map(PathBuf::from)
-            .or_else(|| crate::whereabouts::user_home_with(&lookup).map(|h| h.join(".cargo")));
+        let cargo_configs = match req.cargo_config_paths {
+            Some(paths) => cargo_config_files_from(paths, &checkout_top),
+            None => {
+                let cargo_home = lookup(ENV_CARGO_HOME)
+                    .map(PathBuf::from)
+                    .or_else(|| crate::whereabouts::user_home_with(&lookup).map(|h| h.join(".cargo")));
+                cargo_config_files(&cwd, &checkout_top, cargo_home.as_deref())
+            }
+        };
         let facts = KeyFacts {
             head: &head,
             rel_cwd: &rel_cwd,
@@ -491,7 +531,7 @@ impl Depot {
             setup_print: req.setup_print,
             exe: current_exe_identity(),
             shaping: shaping_env(env, &registry_class),
-            cargo_configs: cargo_config_files(&cwd, &checkout_top, cargo_home.as_deref()),
+            cargo_configs,
             flag_files: req.flag_files,
             host: RigProfile::current(),
         };
@@ -500,10 +540,10 @@ impl Depot {
         let found = self.load_cast(&portable).or_else(|| self.load_cast(&bound));
 
         let place = GitPlace { checkout_top: checkout_top.clone(), ..place };
-        let how = if found.is_some() {
+        let (how, max_tracked_mtime_ns) = if found.is_some() {
             self.judge_cleanliness(&place, &yard, found.as_ref())?
         } else {
-            Cleanliness::Deferred
+            (Cleanliness::Deferred, None)
         };
         let plan = CastPlan {
             portable,
@@ -517,6 +557,8 @@ impl Depot {
             test_mode: is_test_subcommand(req.subcommand),
             head,
             git_dir: place.git_dir,
+            common_dir: place.common_dir,
+            max_tracked_mtime_ns,
             pre_build_index_mtime: None,
             found,
             suppressed: false,
@@ -526,11 +568,14 @@ impl Depot {
     }
 
     /// Index fast path (Unix, record found), then `git status`.
-    fn judge_cleanliness(&self, place: &GitPlace, yard: &Path, found: Option<&FoundCast>) -> Result<Cleanliness, String> {
+    fn judge_cleanliness(&self, place: &GitPlace, yard: &Path, found: Option<&FoundCast>) -> Result<(Cleanliness, Option<i128>), String> {
         #[cfg(unix)]
         if let Some(found) = found {
-            match index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads()) {
-                index::IndexVerdict::Clean { hashed } => return Ok(Cleanliness::ByIndex { hashed }),
+            let outcome = index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads());
+            match outcome.verdict {
+                index::IndexVerdict::Clean { hashed } => {
+                    return Ok((Cleanliness::ByIndex { hashed }, outcome.max_tracked_mtime_ns));
+                }
                 index::IndexVerdict::Never => return Err("the work tree is dirty".to_string()),
                 index::IndexVerdict::Unknown => {}
             }
@@ -539,7 +584,7 @@ impl Depot {
         let _ = found;
         let started = Instant::now();
         match status::tree_is_clean(&place.checkout_top, yard) {
-            Some(true) => Ok(Cleanliness::ByStatus { ms: started.elapsed().as_millis() }),
+            Some(true) => Ok((Cleanliness::ByStatus { ms: started.elapsed().as_millis() }, None)),
             Some(false) => Err("the work tree is dirty".to_string()),
             None => Err("git status failed".to_string()),
         }
@@ -549,27 +594,72 @@ impl Depot {
         self.seek_dir(&[AREA_CASTS, key.shard()]).ok()??;
         let path = sharded_path(&self.base(), AREA_CASTS, key);
         let mut file = open_unfollowed(&path).ok()?;
-        if !file.metadata().ok()?.is_file() {
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
             return None;
         }
+        let mtime = meta.modified().ok();
         let bytes = read_capped(&mut file, CAST_RECORD_LIMIT_BYTES).ok()?;
+        #[cfg(target_os = "macos")]
+        let record_digest = crate::hexkey::hash_of_bytes(&bytes);
         let record = CastRecord::decode(&bytes)?;
-        Some(FoundCast { key: *key, path, record })
+        Some(FoundCast {
+            key: *key,
+            path,
+            record,
+            #[cfg(target_os = "macos")]
+            record_digest,
+            mtime,
+        })
     }
 
     pub fn try_cast(&self, plan: &CastPlan, started: std::time::Instant, quiet: bool) -> CastTry {
         let Some(found) = &plan.found else { return CastTry::NotRestored };
+        let finish = |artifacts: usize, hot_state_restored: bool, hot_shape: Option<String>| {
+            write_head_mark(&plan.shelf, &plan.head);
+            let needs_touch = found
+                .mtime
+                .is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or(std::time::Duration::ZERO) >= CAST_MTIME_REFRESH_INTERVAL);
+            if needs_touch {
+                let _ = refresh_mtime(&found.path);
+            }
+            if trace_on() {
+                say_cast_trace(&format!("restored {artifacts} artifact(s) in {} ms", started.elapsed().as_millis()));
+            }
+            if !quiet {
+                say_cast_restored(&plan.profile, started.elapsed().as_secs_f64(), artifacts);
+            }
+            CastTry::Restored { artifacts, hot_state_restored, hot_shape }
+        };
+        #[cfg(target_os = "macos")]
+        let snapshot_missing = match self.try_restore_cast_snapshot(plan, found) {
+            SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
+                if trace_on() {
+                    say_cast_trace(&format!(
+                        "whole-shelf clonefile restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
+                    ));
+                }
+                return finish(artifacts, false, None);
+            }
+            SnapshotOutcome::Refused(why) => {
+                trace(&why);
+                return CastTry::NotRestored;
+            }
+            SnapshotOutcome::Missing => true,
+            SnapshotOutcome::Fallback => false,
+        };
         match self.restore_cast(plan, &found.key, &found.record) {
             Ok((artifacts, hot_state_restored, hot_shape)) => {
-                write_head_mark(&plan.shelf, &plan.head);
-                let _ = refresh_mtime(&found.path);
-                if trace_on() {
-                    say_cast_trace(&format!("restored {artifacts} artifact(s) in {} ms", started.elapsed().as_millis()));
+                #[cfg(target_os = "macos")]
+                if snapshot_missing
+                    && !hot_state_restored
+                    && !self.verify_reads()
+                    && !clones_switched_off()
+                    && let Ok(_latch) = self.try_latch(LatchKind::Cast, found.key.as_str())
+                {
+                    let _ = self.record_cast_snapshot(&found.key, &found.record, &found.record_digest, plan, false);
                 }
-                if !quiet {
-                    say_cast_restored(&plan.profile, started.elapsed().as_secs_f64(), artifacts);
-                }
-                CastTry::Restored { artifacts, hot_state_restored, hot_shape }
+                finish(artifacts, hot_state_restored, hot_shape)
             }
             Err(why) => {
                 trace(&why);
@@ -759,10 +849,7 @@ impl Depot {
     }
 
     fn load_stat_cache_file(path: &Path) -> Option<CastStatCache> {
-        let mut file = open_unfollowed(path).ok()?;
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return None;
-        }
+        let (mut file, _meta) = open_regular_unfollowed(path).ok()?;
         let bytes = read_capped(&mut file, CAST_STAT_CACHE_LIMIT_BYTES).ok()?;
         Some(CastStatCache::decode(&bytes))
     }
@@ -836,53 +923,62 @@ impl Depot {
             .map(|(artifacts, hot_state_restored, hot_shape, _)| (artifacts, hot_state_restored, hot_shape))
     }
 
-    fn restore_cast_with_tally(
+    /// Validates recorded environment inputs against `plan.cargo_env`.
+    fn check_cast_env(&self, plan: &CastPlan, record: &CastRecord) -> Result<(), String> {
+        if record.env.is_empty() {
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        let env_map: HashMap<&str, &OsStr> = plan
+            .cargo_env
+            .iter()
+            .filter_map(|(k, v)| k.to_str().map(|name| (name, v.as_os_str())))
+            .collect();
+        #[cfg(windows)]
+        let env_map: HashMap<String, &OsStr> = plan
+            .cargo_env
+            .iter()
+            .filter_map(|(k, v)| k.to_str().map(|name| (name.to_ascii_uppercase(), v.as_os_str())))
+            .collect();
+        for (name, recorded) in &record.env {
+            #[cfg(not(windows))]
+            let now = env_map.get(name.as_str()).copied();
+            #[cfg(windows)]
+            let now = env_map.get(&name.to_ascii_uppercase()).copied();
+            let same = match (now, recorded) {
+                (None, None) => true,
+                (Some(val), Some(recorded)) => val.to_str() == Some(recorded.as_str()),
+                _ => false,
+            };
+            if !same {
+                return Err(cast_refused_env(name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `record.seen` and `record.external`, using `CastStatCache` when
+    /// `!verify` and returning `(tally, max_seen_mtime_ns)` (`Some(i128::MIN)` when empty;
+    /// `None` if any input is a symlink, directory, or verified with `verify == true`).
+    fn check_cast_inputs_with_max_mtime(
         &self,
         plan: &CastPlan,
         cast_key: &HexKey,
         record: &CastRecord,
-    ) -> Result<(usize, bool, Option<String>, StatCheckTally), String> {
-        if !record.env.is_empty() {
-            #[cfg(not(windows))]
-            let env_map: HashMap<&str, &OsStr> = plan
-                .cargo_env
-                .iter()
-                .filter_map(|(k, v)| k.to_str().map(|name| (name, v.as_os_str())))
-                .collect();
-            #[cfg(windows)]
-            let env_map: HashMap<String, &OsStr> = plan
-                .cargo_env
-                .iter()
-                .filter_map(|(k, v)| k.to_str().map(|name| (name.to_ascii_uppercase(), v.as_os_str())))
-                .collect();
-            for (name, recorded) in &record.env {
-                #[cfg(not(windows))]
-                let now = env_map.get(name.as_str()).copied();
-                #[cfg(windows)]
-                let now = env_map.get(&name.to_ascii_uppercase()).copied();
-                let same = match (now, recorded) {
-                    (None, None) => true,
-                    (Some(val), Some(recorded)) => val.to_str() == Some(recorded.as_str()),
-                    _ => false,
-                };
-                if !same {
-                    return Err(cast_refused_env(name));
-                }
-            }
+        verify: bool,
+    ) -> Result<(StatCheckTally, Option<i128>), String> {
+        if record.seen.is_empty() && record.external.is_empty() {
+            return Ok((StatCheckTally::default(), Some(i128::MIN)));
         }
-        let verify = self.verify_reads();
         let now = SystemTime::now();
-        let sidecar = if !verify && (!record.seen.is_empty() || !record.external.is_empty()) {
-            self.load_cast_stat_sidecar(cast_key)
-        } else {
-            None
-        };
+        let sidecar = if !verify { self.load_cast_stat_sidecar(cast_key) } else { None };
         let sidecar_present = sidecar.is_some();
         let mut stat_cache = sidecar.unwrap_or_default();
         let mut legacy_loaded = false;
         let mut legacy_cache = CastStatCache::default();
         let mut stat_dirty = false;
         let mut tally = StatCheckTally::default();
+        let mut max_mtime_ns: Option<i128> = if verify { None } else { Some(i128::MIN) };
         let mut check_input = |path: &Path, expected: &SeenPrint, label: &str| -> Result<(), String> {
             if !verify && let SeenPrint::File(expected_key) = expected {
                 let cache_key = (path.to_string_lossy().into_owned(), expected_key.as_str().to_string());
@@ -890,6 +986,11 @@ impl Depot {
                 // to `print_of`, matching compiler symlink-following semantics. Reuse the
                 // single `symlink_metadata` call on Unix; keep `InodeStamp::at` on Windows.
                 let regular_stamp = regular_inode_stamp(path, now);
+                if let Some((stamp, _)) = regular_stamp {
+                    max_mtime_ns = max_mtime_ns.map(|m| m.max(stamp.mtime_ns));
+                } else {
+                    max_mtime_ns = None;
+                }
                 if let Some((stamp, true)) = regular_stamp {
                     if stat_cache.entries.get(&cache_key) == Some(&stamp) {
                         tally.stat_hits += 1;
@@ -921,6 +1022,9 @@ impl Depot {
                 }
                 return Ok(());
             }
+            if matches!(expected, SeenPrint::Dir(_)) {
+                max_mtime_ns = None;
+            }
             if matches!(expected, SeenPrint::File(_)) {
                 tally.hashed += 1;
             }
@@ -939,6 +1043,18 @@ impl Depot {
         if stat_dirty {
             self.save_cast_stat_sidecar(cast_key, &stat_cache);
         }
+        Ok((tally, max_mtime_ns))
+    }
+
+    fn restore_cast_with_tally(
+        &self,
+        plan: &CastPlan,
+        cast_key: &HexKey,
+        record: &CastRecord,
+    ) -> Result<(usize, bool, Option<String>, StatCheckTally), String> {
+        self.check_cast_env(plan, record)?;
+        let verify = self.verify_reads();
+        let (tally, _) = self.check_cast_inputs_with_max_mtime(plan, cast_key, record, verify)?;
         let (bare_root, _) = self.check_cast_artifacts(&record.artifacts, verify)?;
         let mut rel_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
         let mut seen_rels: HashSet<&str> = HashSet::with_capacity(record.artifacts.len());
@@ -1147,6 +1263,15 @@ impl Depot {
         })();
         match outcome {
             Ok(artifacts) => {
+                #[cfg(unix)]
+                if !self.verify_reads() {
+                    let place = GitPlace {
+                        checkout_top: plan.checkout_top.clone(),
+                        git_dir: plan.git_dir.clone(),
+                        common_dir: plan.common_dir.clone(),
+                    };
+                    index::prepopulate_blob_cache(&self.base(), &place, SystemTime::now());
+                }
                 trace(&cast_recorded(artifacts, started.elapsed().as_millis()));
                 CastRecording::Recorded { artifacts }
             }
@@ -1378,12 +1503,456 @@ impl Depot {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("publish", &dest, e));
         }
-        if let Some((scene, primary_rels)) = companion
-            && let Err(why) = self.record_companion(key, scene, primary_rels)
-        {
-            trace(&format!("companion capture skipped: {why}"));
+        if let Some((scene, primary_rels)) = companion {
+            if let Err(why) = self.record_companion(key, scene, primary_rels) {
+                trace(&format!("companion capture skipped: {why}"));
+            }
+            #[cfg(target_os = "macos")]
+            if !self.verify_reads() && !clones_switched_off() {
+                let record_digest = crate::hexkey::hash_of_bytes(text.as_bytes());
+                let scene_plan = CastPlan {
+                    portable: scene.portable,
+                    bound: scene.bound,
+                    checkout_top: scene.checkout_top.clone(),
+                    checkout_given: scene.checkout_top.clone(),
+                    tree_top: scene.tree_top.clone(),
+                    yard: scene.yard.clone(),
+                    shelf: scene.shelf.clone(),
+                    profile: String::new(),
+                    test_mode: scene.test_mode,
+                    head: scene.head.clone(),
+                    git_dir: PathBuf::new(),
+                    common_dir: PathBuf::new(),
+                    max_tracked_mtime_ns: None,
+                    pre_build_index_mtime: None,
+                    found: None,
+                    suppressed: false,
+                    cargo_env: Vec::new(),
+                };
+                let _ = self.record_cast_snapshot(key, record, &record_digest, &scene_plan, true);
+            }
         }
         Ok(())
+    }
+}
+
+/// Extracts `(cast_key, record_digest)` from a whole-`<shelf>` snapshot `.meta` file
+/// header (used by `upkeep::trim` across all platforms).
+pub(crate) fn cast_snapshot_meta_owner(bytes: &[u8]) -> Option<(HexKey, HexKey)> {
+    if bytes.len() != CAST_SNAPSHOT_META_BYTES || &bytes[..8] != CAST_SNAPSHOT_META_MAGIC {
+        return None;
+    }
+    if bytes[88] > 1 || bytes[89..96].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let cast_key: [u8; 32] = bytes[8..40].try_into().ok()?;
+    let record_digest: [u8; 32] = bytes[40..72].try_into().ok()?;
+    Some((HexKey::from_digest(&cast_key), HexKey::from_digest(&record_digest)))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotMeta {
+    cast_key: HexKey,
+    record_digest: HexKey,
+    snapshot_stamp_ns: i128,
+    has_delta_dir: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl SnapshotMeta {
+    fn encode(&self) -> [u8; CAST_SNAPSHOT_META_BYTES] {
+        let mut out = [0u8; CAST_SNAPSHOT_META_BYTES];
+        out[..8].copy_from_slice(CAST_SNAPSHOT_META_MAGIC);
+        out[8..40].copy_from_slice(&self.cast_key.digest());
+        out[40..72].copy_from_slice(&self.record_digest.digest());
+        out[72..88].copy_from_slice(&self.snapshot_stamp_ns.to_le_bytes());
+        out[88] = u8::from(self.has_delta_dir);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != CAST_SNAPSHOT_META_BYTES || &bytes[..8] != CAST_SNAPSHOT_META_MAGIC {
+            return None;
+        }
+        if bytes[88] > 1 || bytes[89..96].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let cast_key: [u8; 32] = bytes[8..40].try_into().ok()?;
+        let record_digest: [u8; 32] = bytes[40..72].try_into().ok()?;
+        let mut at = 72usize;
+        let snapshot_stamp_ns = read_i128_le(bytes, &mut at)?;
+        Some(Self {
+            cast_key: HexKey::from_digest(&cast_key),
+            record_digest: HexKey::from_digest(&record_digest),
+            snapshot_stamp_ns,
+            has_delta_dir: bytes[88] != 0,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+enum SnapshotOutcome {
+    Restored { artifacts: usize, mtimes_refreshed: bool },
+    Refused(String),
+    Missing,
+    Fallback,
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_longest_existing(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    for anc in path.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(real) = std::fs::canonicalize(anc) {
+            return match path.strip_prefix(anc) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "macos")]
+fn cast_snapshot_key(
+    cast_key: &HexKey,
+    record_digest: &HexKey,
+    companion_digest: &HexKey,
+    canonical_shelf: &Path,
+    canonical_checkout: &Path,
+    canonical_tree: &Path,
+    exe: &ExeIdentity,
+) -> HexKey {
+    let mut h = Sha256::new();
+    h.field("whizzler-cast-snapshot/k2");
+    h.field(cast_key.as_str());
+    h.field(record_digest.as_str());
+    h.field(companion_digest.as_str());
+    h.field(key::os_bytes(canonical_shelf.as_os_str()));
+    h.field(key::os_bytes(canonical_checkout.as_os_str()));
+    h.field(key::os_bytes(canonical_tree.as_os_str()));
+    h.field(exe.path.as_slice());
+    h.field(exe.size.to_le_bytes());
+    h.field(exe.mtime_ns.to_le_bytes());
+    HexKey::from_digest(&h.finish())
+}
+
+#[cfg(target_os = "macos")]
+fn system_time_to_ns(t: SystemTime) -> Option<i128> {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).ok(),
+        Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+/// Folds the mtime of a regular file (when present) into `acc`. Missing files leave `acc`
+/// untouched; symlinks, non-files, or any non-`NotFound` stat error conservatively clear
+/// `acc` to `None` so callers fall back to refreshing companion mtimes.
+#[cfg(target_os = "macos")]
+fn fold_stat_mtime_ns(path: &Path, acc: &mut Option<i128>) {
+    if acc.is_none() {
+        return;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_file() => {
+            if let Some(ns) = meta.modified().ok().and_then(system_time_to_ns) {
+                *acc = acc.map(|cur| cur.max(ns));
+            } else {
+                *acc = None;
+            }
+        }
+        _ => {
+            *acc = None;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shelf_has_delta_or_splice(shelf: &Path) -> bool {
+    std::fs::symlink_metadata(shelf.join(".whizzler-delta")).is_ok()
+        || std::fs::symlink_metadata(shelf.join(".wz-splice")).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+impl Depot {
+    fn snapshot_key_for_plan(&self, cast_key: &HexKey, record_digest: &HexKey, plan: &CastPlan) -> Option<(HexKey, bool)> {
+        let (companion_digest, snapshot_safe) = self.snapshot_companion_state_digest(cast_key)?;
+        let canonical_shelf = canonical_longest_existing(&plan.shelf);
+        let canonical_checkout = canonical_longest_existing(&plan.checkout_top);
+        let canonical_tree = canonical_longest_existing(&plan.tree_top);
+        let snap_key = cast_snapshot_key(
+            cast_key,
+            record_digest,
+            &companion_digest,
+            &canonical_shelf,
+            &canonical_checkout,
+            &canonical_tree,
+            &current_exe_identity(),
+        );
+        Some((snap_key, snapshot_safe))
+    }
+
+    fn snapshot_paths(&self, snap_key: &HexKey) -> (PathBuf, PathBuf) {
+        let dir = self.base().join(AREA_WZ).join(CAST_SNAPSHOTS_DIR).join(snap_key.shard());
+        (dir.join(snap_key.as_str()), dir.join(format!("{}.meta", snap_key.as_str())))
+    }
+
+    fn snapshot_is_valid(&self, snap_key: &HexKey, cast_key: &HexKey, record_digest: &HexKey) -> bool {
+        let Ok(Some(_)) = self.seek_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap_key.shard(), snap_key.as_str()]) else {
+            return false;
+        };
+        let (_, meta_path) = self.snapshot_paths(snap_key);
+        let Ok((mut meta_file, meta_stat)) = open_regular_unfollowed(&meta_path) else {
+            return false;
+        };
+        if meta_stat.len() != CAST_SNAPSHOT_META_BYTES as u64 {
+            return false;
+        }
+        let Ok(meta_bytes) = read_capped(&mut meta_file, CAST_SNAPSHOT_META_BYTES as u64) else {
+            return false;
+        };
+        SnapshotMeta::decode(&meta_bytes).is_some_and(|meta| {
+            !meta.has_delta_dir && meta.cast_key == *cast_key && meta.record_digest == *record_digest
+        })
+    }
+
+    /// Assembles a depot-local whole-`<shelf>` APFS snapshot strictly from `CastRecord`
+    /// artifacts, expanded `*.trim-paths.json` companions, and snapshotted companion trees
+    /// (never `.wz-cast-head`, lock files, or stray shelf entries). Write-once per `snap_key`
+    /// so a live snapshot is never mutated in-place. Skips when delta/splice state is present
+    /// so dev fast-edit stays on the companion path.
+    fn record_cast_snapshot(
+        &self,
+        cast_key: &HexKey,
+        record: &CastRecord,
+        record_digest: &HexKey,
+        plan: &CastPlan,
+        check_live_shelf_for_delta: bool,
+    ) -> bool {
+        if self.verify_reads() || clones_switched_off() {
+            return false;
+        }
+        if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
+            return false;
+        }
+        let Some((snap_key, snapshot_safe)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
+            return false;
+        };
+        if !snapshot_safe {
+            return false;
+        }
+        // Write-once: if this key already has a valid directory and `.meta`, do not touch it.
+        if self.snapshot_is_valid(&snap_key, cast_key, record_digest) {
+            return true;
+        }
+        let (dest, meta_path) = self.snapshot_paths(&snap_key);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
+        }
+        let Some(trim_paths) = self.snapshot_companion_trim_paths(cast_key, plan) else {
+            return false;
+        };
+        let has_trees = self.companion_trees_present(cast_key);
+        if record.artifacts.is_empty() && trim_paths.is_empty() && !has_trees {
+            return false;
+        }
+        let Ok((bare_root, _)) = self.check_cast_artifacts(&record.artifacts, false) else {
+            return false;
+        };
+        let Ok(shard_dir) = self.ready_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap_key.shard()]) else {
+            return false;
+        };
+        let staging = shard_dir.join(format!(".wz~{}.{}.{}", snap_key.as_str(), std::process::id(), next_seq()));
+        let make_dir = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b.create(&staging)
+        };
+        if make_dir.is_err() {
+            return false;
+        }
+        let assembled = (|| -> Option<SystemTime> {
+            for artifact in &record.artifacts {
+                if !artifact_rel_is_safe(&artifact.rel) {
+                    return None;
+                }
+                let dst = staging.join(&artifact.rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).ok()?;
+                }
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                let src = bare_root.join(artifact.key.shard()).join(artifact.key.as_str());
+                duplicate_into(&src, &dst).ok()?;
+                chmod_path(&dst, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE }).ok()?;
+            }
+            for (rel, body) in &trim_paths {
+                if !artifact_rel_is_safe(rel) {
+                    return None;
+                }
+                let dst = staging.join(rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).ok()?;
+                }
+                if std::fs::symlink_metadata(&dst).is_ok() {
+                    let _ = std::fs::remove_file(&dst);
+                }
+                let mut f = mint_owner_file(&dst).ok()?;
+                f.write_all(body.as_bytes()).ok()?;
+                drop(f);
+                chmod_path(&dst, RESTORED_FILE_MODE).ok()?;
+            }
+            if has_trees {
+                let (restored, stamp_now) = self.restore_companion_trees_for_snapshot(cast_key, plan, &staging);
+                if restored == 0 {
+                    return None;
+                }
+                Some(stamp_now)
+            } else {
+                Some(SystemTime::now())
+            }
+        })();
+        let Some(stamp_now) = assembled else {
+            let _ = crate::fsguard::erase_path(&staging);
+            return false;
+        };
+        let Some(snapshot_stamp_ns) = system_time_to_ns(stamp_now) else {
+            let _ = crate::fsguard::erase_path(&staging);
+            return false;
+        };
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            let _ = crate::fsguard::erase_path(&staging);
+            return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
+        }
+        if std::fs::rename(&staging, &dest).is_err() {
+            let _ = crate::fsguard::erase_path(&staging);
+            return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
+        }
+        let meta = SnapshotMeta {
+            cast_key: *cast_key,
+            record_digest: *record_digest,
+            snapshot_stamp_ns,
+            has_delta_dir: false,
+        };
+        if swap_in_owner_note(&meta_path, &meta.encode()).is_err() {
+            let trash = shard_dir.join(format!(".wz~abort.{}.{}.{}", snap_key.as_str(), std::process::id(), next_seq()));
+            if std::fs::rename(&dest, &trash).is_ok() {
+                let _ = crate::fsguard::erase_path(&trash);
+            }
+            return false;
+        }
+        true
+    }
+
+    fn try_restore_cast_snapshot(&self, plan: &CastPlan, found: &FoundCast) -> SnapshotOutcome {
+        if self.verify_reads() || clones_switched_off() {
+            return SnapshotOutcome::Fallback;
+        }
+        match std::fs::symlink_metadata(&plan.shelf) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return SnapshotOutcome::Fallback,
+        }
+        // Refuse symlinked yard or intermediate target/<triple> directories before hashing or writing.
+        if let Ok(m) = std::fs::symlink_metadata(&plan.yard)
+            && !m.is_dir()
+        {
+            return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
+        }
+        if let Some(parent) = plan.shelf.parent()
+            && parent != plan.yard
+            && let Ok(m) = std::fs::symlink_metadata(parent)
+            && !m.is_dir()
+        {
+            return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
+        }
+        let Some((snap_key, snapshot_safe)) = self.snapshot_key_for_plan(&found.key, &found.record_digest, plan) else {
+            return SnapshotOutcome::Fallback;
+        };
+        if !snapshot_safe {
+            return SnapshotOutcome::Fallback;
+        }
+        let (_snap_path, meta_path) = self.snapshot_paths(&snap_key);
+        let (mut meta_file, meta_stat) = match open_regular_unfollowed(&meta_path) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SnapshotOutcome::Missing,
+            Err(_) => return SnapshotOutcome::Fallback,
+        };
+        if meta_stat.len() != CAST_SNAPSHOT_META_BYTES as u64 {
+            return SnapshotOutcome::Fallback;
+        }
+        let Ok(meta_bytes) = read_capped(&mut meta_file, CAST_SNAPSHOT_META_BYTES as u64) else {
+            return SnapshotOutcome::Fallback;
+        };
+        let Some(meta) = SnapshotMeta::decode(&meta_bytes) else {
+            return SnapshotOutcome::Fallback;
+        };
+        if meta.has_delta_dir || meta.cast_key != found.key || meta.record_digest != found.record_digest {
+            return SnapshotOutcome::Fallback;
+        }
+        let snapshot_dir = match self.seek_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap_key.shard(), snap_key.as_str()]) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return SnapshotOutcome::Missing,
+            Err(_) => return SnapshotOutcome::Fallback,
+        };
+        if let Err(why) = self.check_cast_env(plan, &found.record) {
+            return SnapshotOutcome::Refused(why);
+        }
+        let max_seen_mtime_ns = match self.check_cast_inputs_with_max_mtime(plan, &found.key, &found.record, false) {
+            Ok((_, max_seen)) => max_seen,
+            Err(why) => return SnapshotOutcome::Refused(why),
+        };
+        if let Err(why) = self.check_cast_artifacts(&found.record.artifacts, false) {
+            return SnapshotOutcome::Refused(why);
+        }
+        if let Some(parent) = plan.shelf.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return SnapshotOutcome::Refused(format!("restore failed: {} ({e})", parent.display()));
+            }
+            if !std::fs::symlink_metadata(&plan.yard).is_ok_and(|m| m.is_dir()) {
+                return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
+            }
+            if parent != plan.yard && !std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
+                return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
+            }
+        }
+        match std::fs::symlink_metadata(&plan.shelf) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return SnapshotOutcome::Fallback,
+        }
+        if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
+            return SnapshotOutcome::Fallback;
+        }
+        let mut max_input_mtime = if plan.tree_top == plan.checkout_top && !plan.git_dir.as_os_str().is_empty() {
+            match (plan.max_tracked_mtime_ns, max_seen_mtime_ns) {
+                (Some(tracked), Some(seen)) => Some(tracked.max(seen)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if max_input_mtime.is_some() {
+            fold_stat_mtime_ns(&plan.git_dir.join("HEAD"), &mut max_input_mtime);
+            fold_stat_mtime_ns(&plan.git_dir.join("index"), &mut max_input_mtime);
+            fold_stat_mtime_ns(&plan.tree_top.join("Cargo.toml"), &mut max_input_mtime);
+            fold_stat_mtime_ns(&plan.tree_top.join(LOCK_LEAF), &mut max_input_mtime);
+        }
+        let stamp_valid = meta.snapshot_stamp_ns >= 0
+            && system_time_to_ns(SystemTime::now()).is_some_and(|now_ns| meta.snapshot_stamp_ns < now_ns);
+        let mtimes_refreshed = if stamp_valid && max_input_mtime.is_some_and(|m| m < meta.snapshot_stamp_ns) {
+            false
+        } else {
+            self.refresh_companion_tree_mtimes(&found.key, &plan.shelf);
+            true
+        };
+        SnapshotOutcome::Restored { artifacts: found.record.artifacts.len(), mtimes_refreshed }
     }
 }
 
@@ -1744,6 +2313,8 @@ pub(crate) mod fixture {
                 flag_files: &[],
                 cwd: &self.repo,
                 facts: &self.facts,
+                cargo_config_paths: None,
+                canonical_cwd: None,
             }
         }
 
@@ -2606,5 +3177,343 @@ mod tests {
                 "present non-UTF-8 value must not match recorded None"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_whole_shelf_snapshot_restores_equivalently_rejects_symlinks_and_refreshes_mtimes() {
+        let s = scene("cast-snapshot-macos");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF snapshot body");
+        // Seed a minimal Cargo 1.102+ per-unit fingerprint and stray file in shelf.
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+                ("stray-never-snapshotted.tmp", b"stray"),
+                (".cargo-lock", b"lock"),
+            ],
+        );
+        // Age inputs so snapshot_stamp_ns is strictly newer than max_input_mtime.
+        let past = SystemTime::now() - std::time::Duration::from_secs(30);
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join("src/main.rs"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join("Cargo.toml"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join("Cargo.lock"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&s.outside, past).unwrap();
+        git(&s.repo, &["update-index", "--refresh"]);
+
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        let (snap_key, snap_safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        assert!(snap_safe);
+        let (snap_dir, meta_path) = s.depot.snapshot_paths(&snap_key);
+        assert!(snap_dir.is_dir(), "snapshot dir must exist");
+        assert!(meta_path.is_file(), "snapshot meta must exist");
+        assert!(!snap_dir.join(HEAD_MARK_LEAF).exists(), "snapshot must never hold .wz-cast-head");
+        assert!(!snap_dir.join("stray-never-snapshotted.tmp").exists(), "stray files must never leak into snapshot");
+        assert!(!snap_dir.join(".cargo-lock").exists(), ".cargo-lock must never leak into snapshot");
+
+        let meta = SnapshotMeta::decode(&std::fs::read(&meta_path).unwrap()).expect("valid meta");
+        assert_eq!(meta.cast_key, found.key);
+        assert_eq!(meta.record_digest, found.record_digest);
+        assert!(!meta.has_delta_dir);
+        assert_eq!(
+            cast_snapshot_meta_owner(&std::fs::read(&meta_path).unwrap()),
+            Some((found.key, found.record_digest))
+        );
+
+        let snap_invoked = snap_dir.join("build/app/1111aaaa/fingerprint/invoked.timestamp");
+        let snap_invoked_mtime = std::fs::metadata(&snap_invoked).unwrap().modified().unwrap();
+
+        // Remove shelf completely so warm replay hits whole-shelf clonefile(2).
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay = s.plan().expect("plans");
+        assert!(replay.holds_record());
+        match s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()) {
+            SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
+                assert_eq!(artifacts, 1);
+                assert!(!mtimes_refreshed, "max_input_mtime < snapshot_stamp_ns must skip utimensat fanout");
+            }
+            SnapshotOutcome::Refused(why) => panic!("refused: {why}"),
+            SnapshotOutcome::Missing => panic!("snapshot missing"),
+            SnapshotOutcome::Fallback => panic!("unexpected fallback"),
+        }
+        assert_eq!(std::fs::read(shelf.join("app")).unwrap(), b"\x7fELF snapshot body");
+        assert!(!shelf.join("stray-never-snapshotted.tmp").exists());
+        assert_eq!(
+            std::fs::metadata(shelf.join("build/app/1111aaaa/fingerprint/invoked.timestamp"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            snap_invoked_mtime,
+            "skipped mtime refresh must preserve snapshot's exact timestamp"
+        );
+
+        // When an input file has mtime >= snapshot_stamp_ns, fallback refreshes mtimes via TreeMtimesManifest.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let touched = SystemTime::now() + std::time::Duration::from_secs(5);
+        crate::fsguard::set_mtime_unfollowed(&s.outside, touched).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay2 = s.plan().expect("plans");
+        match s.depot.try_restore_cast_snapshot(&replay2, replay2.found.as_ref().unwrap()) {
+            SnapshotOutcome::Restored { artifacts, mtimes_refreshed } => {
+                assert_eq!(artifacts, 1);
+                assert!(mtimes_refreshed, "max_input_mtime >= snapshot_stamp_ns must trigger mtime refresh");
+            }
+            _ => panic!("expected refreshed snapshot restore"),
+        }
+        let refreshed_mtime = std::fs::metadata(shelf.join("build/app/1111aaaa/fingerprint/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(refreshed_mtime > snap_invoked_mtime, "invoked.timestamp must be refreshed");
+
+        // Symlinked shelf falls back cleanly (and try_cast refuses it without writing through).
+        std::fs::remove_dir_all(shelf).unwrap();
+        let escape = s.scratch.join("snap-escape");
+        std::fs::create_dir_all(&escape).unwrap();
+        std::os::unix::fs::symlink(&escape, shelf).unwrap();
+        let linked_plan = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&linked_plan, linked_plan.found.as_ref().unwrap()),
+            SnapshotOutcome::Fallback
+        ));
+        assert!(matches!(s.depot.try_cast(&linked_plan, Instant::now(), true), CastTry::NotRestored));
+        assert!(std::fs::read_dir(&escape).unwrap().next().is_none());
+        std::fs::remove_file(shelf).unwrap();
+
+        // Symlinked yard is refused immediately (pass symlink path directly without plan_inner canonicalizing it).
+        let real_yard = s.scratch.join("snap-yard-real");
+        std::fs::create_dir_all(&real_yard).unwrap();
+        std::fs::rename(plan.yard(), s.scratch.join("snap-yard-old")).unwrap();
+        std::os::unix::fs::symlink(&real_yard, plan.yard()).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay2, replay2.found.as_ref().unwrap()),
+            SnapshotOutcome::Refused(_)
+        ));
+        assert!(std::fs::read_dir(&real_yard).unwrap().next().is_none());
+        std::fs::remove_file(plan.yard()).unwrap();
+        std::fs::rename(s.scratch.join("snap-yard-old"), plan.yard()).unwrap();
+
+        // Symlinked snapshot_dir is rejected (never followed).
+        let fake_snap = s.scratch.join("fake-snap");
+        std::fs::create_dir_all(&fake_snap).unwrap();
+        std::fs::rename(&snap_dir, s.scratch.join("real-snap")).unwrap();
+        std::os::unix::fs::symlink(&fake_snap, &snap_dir).unwrap();
+        assert!(!shelf.exists());
+        let poisoned = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&poisoned, poisoned.found.as_ref().unwrap()),
+            SnapshotOutcome::Fallback
+        ));
+        std::fs::remove_file(&snap_dir).unwrap();
+        std::fs::rename(s.scratch.join("real-snap"), &snap_dir).unwrap();
+
+        // Presence of `.whizzler-delta/` disables snapshot creation for that build.
+        let s_delta = scene("cast-snapshot-delta");
+        let plan_delta = s_delta.plan().expect("plans");
+        let listing_delta = s_delta.fake_build(plan_delta.shelf(), b"delta-app");
+        std::fs::create_dir_all(plan_delta.shelf().join(".whizzler-delta")).unwrap();
+        assert!(matches!(s_delta.depot.record_cast(&plan_delta, &listing_delta), CastRecording::Recorded { artifacts: 1 }));
+        let delta_found = s_delta.depot.load_cast(&plan_delta.portable).expect("stored");
+        let (delta_snap_key, _) = s_delta
+            .depot
+            .snapshot_key_for_plan(&delta_found.key, &delta_found.record_digest, &plan_delta)
+            .expect("delta snap key");
+        let (delta_snap_dir, delta_meta_path) = s_delta.depot.snapshot_paths(&delta_snap_key);
+        assert!(!delta_snap_dir.exists() && !delta_meta_path.exists(), "delta builds must not create whole-shelf snapshots");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_snapshot_key_is_write_once_and_folds_record_and_companion_digests() {
+        use std::os::unix::fs::MetadataExt;
+
+        let s = scene("cast-snapshot-write-once");
+        let plan = s.plan().expect("plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF write-once");
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+            ],
+        );
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        let (snap_key, safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        assert!(safe);
+        let (snap_dir, meta_path) = s.depot.snapshot_paths(&snap_key);
+        let orig_ino = std::fs::symlink_metadata(&snap_dir).unwrap().ino();
+        let orig_meta = std::fs::read(&meta_path).unwrap();
+
+        // Calling record_cast_snapshot again for the same snap_key is write-once (does not replace snap_dir).
+        assert!(s.depot.record_cast_snapshot(&found.key, &found.record, &found.record_digest, &plan, false));
+        assert_eq!(std::fs::symlink_metadata(&snap_dir).unwrap().ino(), orig_ino, "write-once must never mutate live snap_dir");
+        assert_eq!(std::fs::read(&meta_path).unwrap(), orig_meta);
+
+        // Changing record_digest changes snap_key.
+        let other_digest = crate::hexkey::hash_of_bytes(b"different-record");
+        let (other_key, _) = s.depot.snapshot_key_for_plan(&found.key, &other_digest, &plan).expect("other key");
+        assert_ne!(other_key, snap_key, "record_digest must enter snap_key");
+
+        // Pre-existing bare dir at other_key without .meta is never overwritten in place.
+        let (bare_dir, bare_meta) = s.depot.snapshot_paths(&other_key);
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        std::fs::write(bare_dir.join("sentinel"), b"keep").unwrap();
+        let bare_ino = std::fs::symlink_metadata(&bare_dir).unwrap().ino();
+        assert!(!s.depot.record_cast_snapshot(&found.key, &found.record, &other_digest, &plan, false));
+        assert_eq!(std::fs::symlink_metadata(&bare_dir).unwrap().ino(), bare_ino);
+        assert!(bare_dir.join("sentinel").is_file());
+        assert!(!bare_meta.exists());
+
+        // Changing tree-mtimes.bin changes snap_key.
+        let tree_mtimes = s
+            .depot
+            .base()
+            .join(crate::layout::AREA_CAST_COMPANIONS)
+            .join("trees")
+            .join(found.key.shard())
+            .join(found.key.as_str())
+            .join("tree-mtimes.bin");
+        let orig_mtimes_bytes = std::fs::read(&tree_mtimes).unwrap();
+        std::fs::write(&tree_mtimes, [orig_mtimes_bytes.as_slice(), b"x"].concat()).unwrap();
+        let (mtimes_changed_key, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
+        assert_ne!(mtimes_changed_key, snap_key, "tree-mtimes.bin change must change snap_key");
+        std::fs::write(&tree_mtimes, &orig_mtimes_bytes).unwrap();
+
+        // Adding a companion manifest with `.whizzler-delta/` changes snap_key and makes snapshot_safe == false.
+        let comp_path = s
+            .depot
+            .base()
+            .join(crate::layout::AREA_CAST_COMPANIONS)
+            .join(found.key.shard())
+            .join(found.key.as_str());
+        std::fs::create_dir_all(comp_path.parent().unwrap()).unwrap();
+        let delta_manifest = serde_json::json!({
+            "wz_cast_companion": 2,
+            "splices": [],
+            "blobs": [],
+            "texts": [{"rel": ".whizzler-delta/hot-state.json", "kind": "json", "body": "{}"}],
+        })
+        .to_string();
+        std::fs::write(&comp_path, delta_manifest).unwrap();
+        let (delta_comp_key, delta_safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
+        assert_ne!(delta_comp_key, snap_key, "companion manifest change must change snap_key");
+        assert!(!delta_safe, "companion manifest with .whizzler-delta must disallow whole-shelf snapshot");
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Fallback
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_snapshot_refreshes_mtimes_on_clock_skew_git_or_manifest_touch_and_subworkspace() {
+        let s = scene("cast-snapshot-mtime-sound");
+        let plan = s.plan().expect("plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF mtime-sound");
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+            ],
+        );
+        let past = SystemTime::now() - std::time::Duration::from_secs(30);
+        for p in [
+            s.repo.join("src/main.rs"),
+            s.repo.join("Cargo.toml"),
+            s.repo.join("Cargo.lock"),
+            s.outside.clone(),
+        ] {
+            crate::fsguard::set_mtime_unfollowed(&p, past).unwrap();
+        }
+        git(&s.repo, &["update-index", "--refresh"]);
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/HEAD"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/index"), past).unwrap();
+
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        let (snap_key, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        let (_, meta_path) = s.depot.snapshot_paths(&snap_key);
+        let orig_meta_bytes = std::fs::read(&meta_path).unwrap();
+        let orig_meta = SnapshotMeta::decode(&orig_meta_bytes).unwrap();
+
+        // 1. Baseline: clean older inputs and valid past stamp -> skips refresh.
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: false }
+        ));
+
+        // 2. Backward clock skew (snapshot_stamp_ns in the future) -> forces refresh.
+        let future_meta = SnapshotMeta {
+            snapshot_stamp_ns: system_time_to_ns(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap(),
+            ..orig_meta
+        };
+        std::fs::write(&meta_path, future_meta.encode()).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+
+        // 3. Negative snapshot_stamp_ns -> forces refresh.
+        let neg_meta = SnapshotMeta { snapshot_stamp_ns: -1, ..orig_meta };
+        std::fs::write(&meta_path, neg_meta.encode()).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+        std::fs::write(&meta_path, &orig_meta_bytes).unwrap();
+
+        // 4. Touching `.git/HEAD` newer than snapshot_stamp_ns -> forces refresh.
+        let future = SystemTime::now() + std::time::Duration::from_secs(5);
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/HEAD"), future).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/HEAD"), past).unwrap();
+
+        // 5. Touching `.git/index` newer than snapshot_stamp_ns -> forces refresh.
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/index"), future).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/index"), past).unwrap();
+
+        // 5b. Touching `Cargo.lock` newer than snapshot_stamp_ns -> forces refresh.
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join("Cargo.lock"), future).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join("Cargo.lock"), past).unwrap();
+
+        // 6. `plan.tree_top != plan.checkout_top` -> conservatively forces refresh.
+        let mut sub_plan = replay.clone();
+        sub_plan.tree_top = s.repo.join("sub");
+        std::fs::create_dir_all(&sub_plan.tree_top).unwrap();
+        // Record a snapshot specifically for this sub_plan so snapshot_key matches.
+        assert!(s.depot.record_cast_snapshot(&found.key, &found.record, &found.record_digest, &sub_plan, false));
+        std::fs::remove_dir_all(shelf).unwrap();
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&sub_plan, sub_plan.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
     }
 }
