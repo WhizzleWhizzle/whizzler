@@ -125,8 +125,9 @@ pub(crate) fn prepare_module<'a>(
     //    Pass 2 folds non-cyclic `DataRelRo` objects (e.g. `panic::Location`, vtables,
     //    and `&'static str` slice structs) in a bounded fixpoint so entries referencing
     //    folded `Rodata` strings (or earlier folded `DataRelRo`s) collapse cleanly.
-    //    At `-O0` (`!fold_identical`), run at most 1 `DataRelRo` pass to avoid an
-    //    8-round Tarjan SCC fixpoint when only cheap `.rodata`/`.cstring` dedup is desired.
+    //    At `-O0` (`!fold_identical`), run at most 2 `DataRelRo` passes (breaking early
+    //    when `!changed`) to fold 2-hop immutable chains like `panic::Location` without
+    //    paying for an 8-round Tarjan SCC fixpoint.
     if options.fold_rodata {
         let retained_set: FxHashSet<ObjSymbolId> =
             module.retained_symbols.iter().copied().collect();
@@ -146,7 +147,7 @@ pub(crate) fn prepare_module<'a>(
             .filter(|d| d.section == SectionKind::DataRelRo && !d.bytes.is_empty())
             .count();
         if relro_count >= 2 {
-            let max_relro_rounds = if options.fold_identical { 8 } else { 1 };
+            let max_relro_rounds = if options.fold_identical { 8 } else { 2 };
             for _ in 0..max_relro_rounds {
                 let changed = fold_data_pass(
                     format,
@@ -1849,5 +1850,112 @@ mod tests {
             ObjSymbolId(3),
             "genuinely cold function must remain sorted after warm functions"
         );
+    }
+
+    #[test]
+    fn fold_rodata_at_o0_folds_two_hop_datarelro_chain() {
+        use crate::model::{RelocKind, Relocation, SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut module = ObjectModule::new(target);
+
+        let mk_relro = |id: u32, name: &str, target_sym: ObjSymbolId| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::DataRelRo,
+            bytes: vec![0u8; 8],
+            zero_fill_len: 0,
+            align: 8,
+            relocs: vec![Relocation {
+                offset: 0,
+                symbol: target_sym,
+                kind: RelocKind::Abs64,
+                addend: 0,
+            }],
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        };
+
+        // Shared leaf payload in Rodata.
+        module.data.push(DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(1),
+                name: "leaf_str".to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::Rodata,
+            bytes: b"file.rs".to_vec(),
+            zero_fill_len: 0,
+            align: 1,
+            relocs: Vec::new(),
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        });
+        // Hop 1 (sorted after Hop 2 so a single DataRelRo round cannot fold Hop 2!):
+        // `hop1_a` (2) and `hop1_b` (3) both reference `leaf_str` (1).
+        // `hop2_a` (4) references `hop1_a` (2); `hop2_b` (5) references `hop1_b` (3).
+        module.data.push(mk_relro(4, "aaa_hop2_a", ObjSymbolId(2)));
+        module.data.push(mk_relro(5, "aaa_hop2_b", ObjSymbolId(3)));
+        module.data.push(mk_relro(2, "zzz_hop1_a", ObjSymbolId(1)));
+        module.data.push(mk_relro(3, "zzz_hop1_b", ObjSymbolId(1)));
+        module.functions.push(DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(6),
+                name: "caller".to_owned(),
+                linkage: Linkage::Global,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: vec![Relocation {
+                offset: 0,
+                symbol: ObjSymbolId(5),
+                kind: RelocKind::Arm64Page21,
+                addend: 0,
+            }],
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+
+        let opts = ObjectOptions {
+            fold_rodata: true,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let prepared = prepare_module(&target, &module, &opts);
+        let kept: FxHashSet<u32> = prepared.data.iter().map(|d| d.symbol.id.0).collect();
+        // Hop 1 collapses to one entry (`2` or `3`), and Hop 2 collapses in round 2 (`4` or `5`).
+        assert_eq!(
+            usize::from(kept.contains(&2)) + usize::from(kept.contains(&3)),
+            1,
+            "hop 1 DataRelRo pair must fold"
+        );
+        assert_eq!(
+            usize::from(kept.contains(&4)) + usize::from(kept.contains(&5)),
+            1,
+            "hop 2 DataRelRo pair must fold within 2 rounds at -O0"
+        );
+        assert!(kept.contains(&prepared.functions[0].relocs[0].symbol.0));
     }
 }

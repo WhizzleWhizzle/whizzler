@@ -5,6 +5,8 @@
 //! constants inside edits and pseudos); `x16` is the allocator's scratch and is
 //! only used here *inside* a single pseudo instruction (never across edits).
 
+use std::collections::HashSet;
+
 use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
 use wz_obj::{UNWIND_ARM64_MODE_FRAMELESS, UnwindRecord, WinArm64UnwindData};
 use wz_regalloc::{
@@ -83,6 +85,7 @@ struct Emitter<'a> {
     post_index: Vec<Option<i16>>,
     pair_inst: Vec<Option<A64Inst>>,
     copy_dyn_32_sym: Option<SymRef>,
+    nounwind_syms: Option<&'a HashSet<SymRef>>,
     has_inline_asm: bool,
     dedup_traps: bool,
     opt_cache_enabled: bool,
@@ -126,6 +129,29 @@ pub fn emit_function_with_opt(
     emit_debug: bool,
     patchable_min_prefix: usize,
     opt_level: OptLevel,
+) -> Result<EmitOutput, CodegenError> {
+    emit_function_with_opt_and_nounwind(
+        mi,
+        l,
+        alloc,
+        layout,
+        emit_debug,
+        patchable_min_prefix,
+        opt_level,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_function_with_opt_and_nounwind(
+    mi: &ModuleInfo<'_>,
+    l: &Lowered,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    emit_debug: bool,
+    patchable_min_prefix: usize,
+    opt_level: OptLevel,
+    nounwind_syms: Option<&HashSet<SymRef>>,
 ) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
     let skip_opts = matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0;
@@ -222,6 +248,223 @@ pub fn emit_function_with_opt(
             resolved_target[b] = cur;
         }
     }
+
+    // Deduplicate identical landing-pad split blocks (e.g. multiple `Invoke` unwind edges
+    // targeting the same IR `LandingPad` that each save `(x0, x1)` to `lp_obj(pad)` and
+    // jump to `pad`). Redirecting identical split blocks to a single canonical block removes
+    // duplicate trampoline stubs from `__TEXT,__text` AND gives consecutive invokes the same
+    // landing-pad offset so `unwind.rs` coalesces their LSDA call-site entries.
+    if !l.landing_pads.is_empty() && patchable_min_prefix == 0 {
+        #[derive(PartialEq, Eq, Hash)]
+        enum LpStep {
+            Edit(Edit),
+            Paired(A64Inst),
+            Real(A64Inst),
+            Mem {
+                load: bool,
+                op: MemOp,
+                base: MBase,
+                off: i64,
+                volatile: bool,
+                zero: bool,
+                regs: [Option<PReg>; 2],
+            },
+            Const {
+                dst: PReg,
+                bits: u64,
+            },
+            FConst {
+                dst: PReg,
+                size: FpSize,
+                bits: u64,
+            },
+            FrameAddr {
+                dst: PReg,
+                obj: u32,
+                addend: i64,
+            },
+        }
+        #[derive(PartialEq, Eq, Hash)]
+        struct LpSig {
+            pad_ir: u32,
+            target: usize,
+            steps: Vec<LpStep>,
+        }
+        let mut seen_lp: std::collections::HashMap<LpSig, usize> = std::collections::HashMap::new();
+        for &(m_blk, pad_ir) in &l.landing_pads {
+            let b = m_blk as usize;
+            if b == 0 || skip_block[b] {
+                continue;
+            }
+            if let Some(sw) = layout.shrink_wrap
+                && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
+            {
+                continue;
+            }
+            let blk = &l.vcode.blocks[b];
+            if blk.end <= blk.start {
+                continue;
+            }
+            let last_i = blk.end - 1;
+            let MKind::Jump { target } = l.vcode.insts[last_i as usize].kind else {
+                continue;
+            };
+            let resolved_tgt = resolved_target[target as usize];
+            if resolved_tgt == b {
+                continue;
+            }
+            if !alloc
+                .edits_at(InstPoint::def_pt(Inst(last_i)))
+                .iter()
+                .all(|pe| matches!(pe.edit, Edit::Move { from, to, .. } if from == to))
+            {
+                continue;
+            }
+            let mut steps = Vec::new();
+            let mut ok = true;
+            for pi in blk.start..blk.end {
+                let inst = Inst(pi);
+                let vi = &l.vcode.insts[pi as usize];
+                if emit_debug
+                    && vi.ir_inst.is_some()
+                    && !matches!(vi.kind, MKind::Args | MKind::FixedDefs | MKind::Nop)
+                {
+                    ok = false;
+                    break;
+                }
+                if pi_plan.post_index.get(pi as usize).copied().flatten().is_some() {
+                    ok = false;
+                    break;
+                }
+                for pe in alloc.edits_at(InstPoint::use_pt(inst)) {
+                    if !matches!(pe.edit, Edit::Move { from, to, .. } if from == to) {
+                        steps.push(LpStep::Edit(pe.edit));
+                    }
+                }
+                if pi != last_i
+                    && !pi_plan.skip_inst.get(pi as usize).copied().unwrap_or(false)
+                    && !dead_remat.get(pi as usize).copied().unwrap_or(false)
+                {
+                    if let Some(paired) = pair_inst.get(pi as usize).copied().flatten() {
+                        steps.push(LpStep::Paired(paired));
+                    } else {
+                        let allocs = alloc.inst_allocs(inst);
+                        match &vi.kind {
+                            MKind::FixedDefs | MKind::Nop => {}
+                            MKind::Real(t) => {
+                                let g = |r: Gpr| gpr(allocs[r.index() as usize]);
+                                let v = |r: VReg| vreg(allocs[r.hw() as usize]);
+                                let mapped = map_regs(t, &g, &v);
+                                if matches!(
+                                    mapped,
+                                    A64Inst::B { .. }
+                                        | A64Inst::Bl { .. }
+                                        | A64Inst::Br { .. }
+                                        | A64Inst::Blr { .. }
+                                        | A64Inst::Ret { .. }
+                                        | A64Inst::BCond { .. }
+                                        | A64Inst::Cbz { .. }
+                                        | A64Inst::Tbz { .. }
+                                        | A64Inst::Adr { .. }
+                                        | A64Inst::Adrp { .. }
+                                        | A64Inst::LoadLiteral { .. }
+                                        | A64Inst::LoadLiteralFp { .. }
+                                ) {
+                                    ok = false;
+                                    break;
+                                }
+                                if !is_noop_self_copy(&mapped) {
+                                    steps.push(LpStep::Real(mapped));
+                                }
+                            }
+                            MKind::Mem {
+                                load,
+                                op,
+                                base,
+                                off,
+                                volatile,
+                                zero,
+                            } => {
+                                if *volatile {
+                                    ok = false;
+                                    break;
+                                }
+                                steps.push(LpStep::Mem {
+                                    load: *load,
+                                    op: *op,
+                                    base: *base,
+                                    off: *off,
+                                    volatile: *volatile,
+                                    zero: *zero,
+                                    regs: [allocs.first().copied(), allocs.get(1).copied()],
+                                });
+                            }
+                            MKind::Const { bits } => {
+                                let Some(&dst) = allocs.first() else {
+                                    ok = false;
+                                    break;
+                                };
+                                steps.push(LpStep::Const { dst, bits: *bits });
+                            }
+                            MKind::FConst { size, bits } => {
+                                let Some(&dst) = allocs.first() else {
+                                    ok = false;
+                                    break;
+                                };
+                                steps.push(LpStep::FConst {
+                                    dst,
+                                    size: *size,
+                                    bits: *bits,
+                                });
+                            }
+                            MKind::FrameAddr { obj, addend } => {
+                                let Some(&dst) = allocs.first() else {
+                                    ok = false;
+                                    break;
+                                };
+                                steps.push(LpStep::FrameAddr {
+                                    dst,
+                                    obj: *obj,
+                                    addend: *addend,
+                                });
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if pi != last_i {
+                    for pe in alloc.edits_at(InstPoint::def_pt(inst)) {
+                        if !matches!(pe.edit, Edit::Move { from, to, .. } if from == to) {
+                            steps.push(LpStep::Edit(pe.edit));
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let sig = LpSig {
+                pad_ir: pad_ir.raw(),
+                target: resolved_tgt,
+                steps,
+            };
+            if let Some(&canon_b) = seen_lp.get(&sig) {
+                skip_block[b] = true;
+                resolved_target[b] = canon_b;
+                for rt in &mut resolved_target {
+                    if *rt == b {
+                        *rt = canon_b;
+                    }
+                }
+            } else {
+                seen_lp.insert(sig, b);
+            }
+        }
+    }
+
     let mut next_emitted: Vec<Option<usize>> = vec![None; nb];
     let mut nxt_live = None;
     for b in (0..nb).rev() {
@@ -247,6 +490,7 @@ pub fn emit_function_with_opt(
         post_index: pi_plan.post_index,
         pair_inst,
         copy_dyn_32_sym: mi.copy_dyn_32_sym,
+        nounwind_syms,
         has_inline_asm: l.has_inline_asm,
         dedup_traps: true,
         opt_cache_enabled: true,
@@ -260,7 +504,7 @@ pub fn emit_function_with_opt(
     };
     let mut raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
     let mut trap_tail_labels: Vec<Option<Label>> = vec![None; nb];
-    if !skip_opts {
+    if patchable_min_prefix == 0 {
         let mut prev_trap: Option<(usize, u16)> = None;
         let mut collapsed_any = false;
         for b in 0..nb {
@@ -462,21 +706,21 @@ pub fn emit_function_with_opt(
         e.a.emit(A64Inst::Nop);
     }
 
-    e.a.peephole_redundant_zext_w(min_bytes as usize);
+    e.a.peephole_zext_and_pair_ldst(min_bytes as usize);
     if !skip_opts && patchable_min_prefix == 0 {
         e.a.peephole_ushr_xtn_to_shrn();
         e.a.peephole_elide_shrn_tst_0x8888();
-        if format != ObjectFormat::Coff
-            && e.layout.frameless
-            && e.layout.locals_size == 0
-            && e.layout.shrink_wrap.is_none()
-            && e.invoke_sites.is_empty()
-            && !e.has_inline_asm
-        {
-            e.a.peephole_tail_merge_mov_ret();
-        }
     }
-    e.a.peephole_pair_ldst(min_bytes as usize);
+    if patchable_min_prefix == 0
+        && format != ObjectFormat::Coff
+        && e.layout.frameless
+        && e.layout.locals_size == 0
+        && e.layout.shrink_wrap.is_none()
+        && e.invoke_sites.is_empty()
+        && !e.has_inline_asm
+    {
+        e.a.peephole_tail_merge_mov_ret();
+    }
 
     let code_end_lbl = e.a.new_label();
     e.a.bind(code_end_lbl);
@@ -702,7 +946,6 @@ impl Emitter<'_> {
         }
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
-        let mut probe_call_lbl: Option<Label> = None;
         if self.layout.needs_probe() {
             if self.layout.os == Os::Windows {
                 // Windows ARM64 probe protocol (spec 05 §7.1):
@@ -712,10 +955,7 @@ impl Emitter<'_> {
                 for i in seq.iter() {
                     a.emit(*i);
                 }
-                let lbl = a.new_label();
-                a.bind(lbl);
                 a.bl_sym(chkstk, 0);
-                probe_call_lbl = Some(lbl);
                 setup_nops = seq.len() + 1;
                 a.emit(A64Inst::AddSubExtended {
                     op: AddSubOp::Sub,
@@ -732,10 +972,7 @@ impl Emitter<'_> {
                 for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
                     a.emit(*i);
                 }
-                let lbl = a.new_label();
-                a.bind(lbl);
                 a.bl_sym(chkstk, 0);
-                probe_call_lbl = Some(lbl);
                 for i in materialize_imm64(X17, total, Size::X).iter() {
                     a.emit(*i);
                 }
@@ -783,9 +1020,6 @@ impl Emitter<'_> {
             // `and` (immediate) reads XZR for register 31, so go through x17.
             a.emit(A64Inst::mov(Size::X, X17, Gpr::SP));
             a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, Gpr::SP, X17, mask).expect("alignment mask"));
-        }
-        if let Some(call_lbl) = probe_call_lbl {
-            self.non_invoke_call_labels.push(call_lbl);
         }
         setup_nops
     }
@@ -955,6 +1189,11 @@ impl Emitter<'_> {
     }
 
     // ------------------------------------------------------------- helpers
+
+    #[inline]
+    fn is_nounwind_sym(&self, sym: SymRef) -> bool {
+        self.nounwind_syms.is_some_and(|set| set.contains(&sym))
+    }
 
     #[inline]
     fn record_non_invoke_call(&mut self) {
@@ -1768,10 +2007,15 @@ impl Emitter<'_> {
             MKind::Call { tgt } => {
                 self.x17_sp_base = None;
                 self.last_was_call = true;
-                self.record_non_invoke_call();
                 match tgt {
-                    CallTgt::Sym(s) => self.a.bl_sym(*s, 0),
+                    CallTgt::Sym(s) => {
+                        if !self.is_nounwind_sym(*s) {
+                            self.record_non_invoke_call();
+                        }
+                        self.a.bl_sym(*s, 0);
+                    }
                     CallTgt::Reg => {
+                        self.record_non_invoke_call();
                         let r = gpr(self.op_reg(i, 0));
                         self.a.emit(A64Inst::Blr { rn: r });
                     }
@@ -1947,7 +2191,6 @@ impl Emitter<'_> {
                 if !*inline_fast
                     && let Some(helper_sym) = self.copy_dyn_32_sym
                 {
-                    self.record_non_invoke_call();
                     self.a.bl_sym(helper_sym, 0);
                 } else {
                     self.inline_copy_dyn(dst, src, len, *sym);
@@ -2633,15 +2876,7 @@ impl Emitter<'_> {
     /// Inputs are pinned to `x0 = dst`, `x1 = src`, `x2 = len`; all caller-saved
     /// registers (`x0..=x18`, `x30`, `v0..=v7`, `v16..=v31`) are clobbered by `CallClobberSet`.
     fn inline_copy_dyn(&mut self, dst: Gpr, src: Gpr, len: Gpr, sym: SymRef) {
-        emit_copy_dyn_32_body(
-            &mut self.a,
-            dst,
-            src,
-            len,
-            sym,
-            false,
-            Some(&mut self.non_invoke_call_labels),
-        );
+        emit_copy_dyn_32_body(&mut self.a, dst, src, len, sym, false, None);
     }
 
     fn inline_fill_zero_q(&mut self, d: Gpr, q: VReg, len: u32) {
@@ -5396,6 +5631,7 @@ mod tests {
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -5502,6 +5738,7 @@ mod tests {
             post_index: pi_plan.post_index.clone(),
             pair_inst: pair_inst.clone(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -5747,6 +5984,7 @@ mod tests {
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -5917,6 +6155,7 @@ mod tests {
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6105,6 +6344,7 @@ mod tests {
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6145,6 +6385,7 @@ mod tests {
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
+            nounwind_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -7108,6 +7349,149 @@ mod tests {
             emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 12, OptLevel::None)
                 .expect("patchable o0 emit");
         assert!(em_patch.asm.code.len() >= 12);
+    }
+
+    #[test]
+    fn o0_debug_runs_trap_tail_collapse_and_tail_merge_mov_ret() {
+        let mut vc = VCode::default();
+        let x0 = vc.new_vreg(RegClass::Gpr64);
+        let x1 = vc.new_vreg(RegClass::Gpr64);
+        let mut ops = Vec::new();
+        let push = |vc: &mut VCode, ops: &mut Vec<Operand>, kind: MKind, op_list: &[Operand], ir: u32| {
+            let s = vc.ops.len() as u32;
+            vc.ops.extend_from_slice(op_list);
+            ops.extend_from_slice(op_list);
+            vc.insts.push(crate::vcode::VInst {
+                kind,
+                ops_start: s,
+                ops_len: op_list.len() as u16,
+                is_call: false,
+                is_move: None,
+                ir_inst: Some(ir),
+            });
+        };
+        let mut allocs = Vec::new();
+        let mut inst_op_start = Vec::new();
+        // b0: cond branch to b1 (ret) or b2 (trap1)
+        inst_op_start.push(allocs.len() as u32);
+        push(
+            &mut vc,
+            &mut ops,
+            MKind::BrFlags {
+                cond: Cond::Eq,
+                taken: 1,
+                not_taken: 2,
+            },
+            &[],
+            1,
+        );
+        // b1: mov x0, x1; b b5 (shared `ret` label immediately after b4's `mov x0, x1`)
+        inst_op_start.push(allocs.len() as u32);
+        push(
+            &mut vc,
+            &mut ops,
+            MKind::Real(A64Inst::mov(Size::X, Gpr::new(0), Gpr::new(1))),
+            &[Operand::Def(x0, Constraint::Fixed(px(0))), Operand::Use(x1, Constraint::Fixed(px(1)))],
+            2,
+        );
+        allocs.extend([px(0), px(1)]);
+        inst_op_start.push(allocs.len() as u32);
+        push(&mut vc, &mut ops, MKind::Jump { target: 5 }, &[], 3);
+        // b2: Trap(1)
+        inst_op_start.push(allocs.len() as u32);
+        push(&mut vc, &mut ops, MKind::Trap { imm: 1 }, &[], 4);
+        // b3: Trap(1) (consecutive duplicate -> collapsed into b2)
+        inst_op_start.push(allocs.len() as u32);
+        push(&mut vc, &mut ops, MKind::Trap { imm: 1 }, &[], 5);
+        // b4: mov x0, x1 (falls through into b5: ret, placing L_b5 between mov and ret)
+        inst_op_start.push(allocs.len() as u32);
+        push(
+            &mut vc,
+            &mut ops,
+            MKind::Real(A64Inst::mov(Size::X, Gpr::new(0), Gpr::new(1))),
+            &[Operand::Def(x0, Constraint::Fixed(px(0))), Operand::Use(x1, Constraint::Fixed(px(1)))],
+            6,
+        );
+        allocs.extend([px(0), px(1)]);
+        // b5: ret
+        inst_op_start.push(allocs.len() as u32);
+        push(&mut vc, &mut ops, MKind::Ret, &[], 7);
+        inst_op_start.push(allocs.len() as u32);
+
+        vc.blocks.push(crate::vcode::VBlock { start: 0, end: 1, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 1, end: 3, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 3, end: 4, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 4, end: 5, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 5, end: 6, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 6, end: 7, ..crate::vcode::VBlock::default() });
+
+        let alloc = AllocOutput {
+            inst_op_start,
+            allocs,
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: true,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let layout = FrameLayout {
+            os: Os::MacOs,
+            frameless: true,
+            ..FrameLayout::default()
+        };
+        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::None)
+            .expect("o0 emit");
+        let ws: Vec<u32> = em
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let brk1 = encode(&A64Inst::Brk { imm: 1 });
+        let mov_x0_x1 = encode(&A64Inst::mov(Size::X, Gpr::new(0), Gpr::new(1)));
+        assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 1, "expected trap blocks collapsed at -O0");
+        assert!(ws.iter().filter(|&&w| w == mov_x0_x1).count() == 1, "expected mov x0,x1; b L_ret tail-merged at -O0: {ws:#x?}");
+        assert!(
+            em.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug offsets must stay strictly increasing: {:?}",
+            em.inst_offsets
+        );
+
+        let em_p = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 12, OptLevel::None)
+            .expect("patchable o0 emit");
+        let ws_p: Vec<u32> = em_p
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert!(em.asm.code.len() < em_p.asm.code.len());
+        assert_eq!(ws_p.iter().filter(|&&w| w == brk1).count(), 2, "patchable mode must keep duplicate traps");
     }
 
     #[test]

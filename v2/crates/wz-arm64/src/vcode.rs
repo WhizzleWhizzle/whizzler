@@ -22,7 +22,7 @@ use crate::enc::{VArr, VecBinOp, VecShiftOp, VecUnOp};
 pub type MBlock = u32;
 
 /// Base of a memory access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MBase {
     /// The register of operand 1.
     Reg,
@@ -35,7 +35,7 @@ pub enum MBase {
 }
 
 /// Width/kind of a memory access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemOp {
     Int(LdStOp),
     Fp(FpMemSize),

@@ -2909,7 +2909,7 @@ impl<'a> Lower<'a> {
         let single_target_direct =
             single_non_default && (full_range <= 63 || mcases.len() as u128 == full_range + 1);
         let opt_speed = self.opt_level.is_optimized() && !self.opt_level.optimize_for_size();
-        let min_cases = if opt_speed { 5 } else { 4 };
+        let min_cases = if opt_speed { 8 } else { 4 };
         if bits <= 64 && mcases.len() >= min_cases && !single_target_direct {
             let n = mcases.len();
             let full_span = mcases[n - 1].0 - mcases[0].0 + 1;
@@ -2931,9 +2931,7 @@ impl<'a> Lower<'a> {
                     let dense = if opt_speed {
                         let blk = &self.cfg.blocks[self.cur as usize];
                         let hot_loop = blk.loop_depth > 0 && !blk.cold;
-                        if core.len() < 8 {
-                            span <= 8 && core_len * 4 >= span * 3
-                        } else if span <= 256 {
+                        if span <= 256 {
                             if hot_loop {
                                 // Require >= 12.5% density for sparse mid-range tables in hot loops.
                                 core_len * 8 >= span
@@ -3219,6 +3217,9 @@ impl<'a> Lower<'a> {
 
     pub(crate) fn add_entry_action(&mut self, mb: MBlock, a: EntryAction) {
         if let EntryAction::LandingPad { pad } = a {
+            if self.landing_pads.iter().any(|&(m, p)| m == mb && p == pad) {
+                return;
+            }
             self.landing_pads.push((mb, pad));
             if self.cfg.blocks[mb as usize].ir != Some(pad) {
                 let _ = self.lp_obj(pad);
@@ -6508,37 +6509,75 @@ mod tests {
             m
         };
 
-        // 6-arm dense enum (like serde_json::Value) uses JumpTable at both -O2 and -Os.
+        // 6-arm dense enum (like serde_json::Value) uses binary SwitchChain at -O2/-O3
+        // (avoiding indirect JumpTable dispatch overhead), while keeping JumpTable at -Os/-Oz.
         let m_6 = build_switch("small_enum_6", &[0, 1, 2, 3, 4, 5]);
-        let (l_speed, _, _) = compile_and_lower_with_opt(&m_6, OptLevel::Default);
+        for opt in [OptLevel::Default, OptLevel::Aggressive] {
+            let (l_speed, _, _) = compile_and_lower_with_opt(&m_6, opt);
+            assert!(
+                !l_speed
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                "6-arm dense enum must use SwitchChain (binary search) at {opt:?}"
+            );
+            assert!(
+                l_speed
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { ref cases, .. } if cases.len() == 6)),
+                "6-arm dense enum must emit SwitchChain at {opt:?}"
+            );
+        }
+        for opt in [OptLevel::Size, OptLevel::MinSize] {
+            let (l_size, _, _) = compile_and_lower_with_opt(&m_6, opt);
+            assert!(
+                l_size
+                    .vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
+                "6-arm enum must keep JumpTable at {opt:?}"
+            );
+        }
+
+        // 4-arm dense enum uses JumpTable at -Os/-Oz.
+        let m_4 = build_switch("small_enum_4", &[0, 1, 2, 3]);
+        let (l_4_min, _, _) = compile_and_lower_with_opt(&m_4, OptLevel::MinSize);
         assert!(
-            l_speed
+            l_4_min
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
-            "6-arm dense enum must emit JumpTable at OptLevel::Default"
-        );
-        let (l_size, _, _) = compile_and_lower_with_opt(&m_6, OptLevel::Size);
-        assert!(
-            l_size
-                .vcode
-                .insts
-                .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
-            "6-arm enum must keep JumpTable at OptLevel::Size"
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 4)),
+            "4-arm dense enum must emit JumpTable at OptLevel::MinSize"
         );
 
-        // 5-arm dense switch (span=6, 5*4=20 >= 6*3=18) uses JumpTable at -O2.
+        // 8-arm dense enum uses JumpTable at -O2/-O3.
+        let m_8 = build_switch("dense_8", &[0, 1, 2, 3, 4, 5, 6, 7]);
+        for opt in [OptLevel::Default, OptLevel::Aggressive] {
+            let (l_8, _, _) = compile_and_lower_with_opt(&m_8, opt);
+            assert!(
+                l_8.vcode
+                    .insts
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 8)),
+                "8-arm dense enum must emit JumpTable at {opt:?}"
+            );
+        }
+
+        // 5-arm dense switch (< 8 cases) uses SwitchChain at -O2.
         let m_5_dense = build_switch("dense_5", &[0, 1, 2, 4, 5]);
         let (l_5_dense, _, _) = compile_and_lower_with_opt(&m_5_dense, OptLevel::Default);
         assert!(
-            l_5_dense
+            !l_5_dense
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
-            "5-arm dense switch (span 6) must emit JumpTable at OptLevel::Default"
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+            "5-arm dense switch must use SwitchChain at OptLevel::Default"
         );
 
         // 5-arm sparse switch (span=8, 5*4=20 < 8*3=24) uses SwitchChain at -O2.
