@@ -501,25 +501,53 @@ pub(crate) fn stamp_file_now(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Builds the `[atime=OMIT, mtime=when]` timespec pair for `utimensat(2)`.
+#[cfg(unix)]
+pub(crate) fn mtime_timespec(when: SystemTime) -> [libc::timespec; 2] {
+    let since = when.duration_since(UNIX_EPOCH).unwrap_or_default();
+    [
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        libc::timespec { tv_sec: since.as_secs() as _, tv_nsec: since.subsec_nanos() as _ },
+    ]
+}
+
+/// Sets the modification time of `path` without following a final symlink, reusing
+/// `c_buf` to avoid per-file `CString` heap allocations in bulk sweeps.
+#[cfg(unix)]
+pub(crate) fn set_mtime_unfollowed_timespec_buf(
+    path: &Path,
+    times: &[libc::timespec; 2],
+    c_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+    c_buf.clear();
+    c_buf.extend_from_slice(bytes);
+    c_buf.push(0);
+    // SAFETY: `c_buf` is NUL-terminated with no interior NULs and `times` has 2 elements.
+    match unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_buf.as_ptr().cast(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Sets the modification time of `path` without following a final symlink.
 pub(crate) fn set_mtime_unfollowed(path: &Path, when: SystemTime) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let since = when.duration_since(UNIX_EPOCH).unwrap_or_default();
-        // Access time untouched, modification time set.
-        let times = [
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-            libc::timespec { tv_sec: since.as_secs() as _, tv_nsec: since.subsec_nanos() as _ },
-        ];
-        let Ok(target) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
-        };
-        // SAFETY: valid C string and timespec array.
-        match unsafe { libc::utimensat(libc::AT_FDCWD, target.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
+        let times = mtime_timespec(when);
+        let mut c_buf = Vec::new();
+        set_mtime_unfollowed_timespec_buf(path, &times, &mut c_buf)
     }
     #[cfg(windows)]
     {

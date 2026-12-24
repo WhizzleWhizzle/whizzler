@@ -1475,120 +1475,177 @@ fn walk_is_clean(
     gitlinks: &HashSet<&[u8]>,
     failed: &AtomicBool,
 ) -> bool {
-    let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(top.to_path_buf(), Vec::new())];
-    let mut child: Vec<u8> = Vec::new();
+    struct WalkFrame {
+        rel_len: usize,
+        pending_lens: Vec<usize>,
+    }
+    // Reusable path/relative/name buffers avoid per-subdir `PathBuf` and `Vec<u8>` allocations.
+    // Only one `ReadDir` descriptor is held open at a time (bounded FD usage at any depth).
+    let mut dir_buf: PathBuf = top.to_path_buf();
+    let mut rel_buf: Vec<u8> = Vec::new();
+    let mut names_buf: Vec<u8> = Vec::new();
+    let mut frames: Vec<WalkFrame> = Vec::new();
     let mut ignore_state = LazyIgnore::Unloaded;
     let mut nested_gitignore_dirs: Vec<Vec<u8>> = Vec::new();
     let mut ignored_by_root: Vec<Vec<u8>> = Vec::new();
     let mut tracked_dirs: Option<HashSet<&[u8]>> = None;
     let mut ignored_prefixes: Vec<Vec<u8>> = Vec::new();
     let yard_direct_leaf = (yard.parent() == Some(top)).then(|| yard.file_name()).flatten();
-    while let Some((dir, rel)) = stack.pop() {
+    let yard_inside_top = yard_direct_leaf.is_none() && yard.starts_with(top);
+    loop {
         if failed.load(Ordering::Relaxed) {
             return false;
         }
-        if !ignored_prefixes.is_empty()
-            && ignored_prefixes
-                .iter()
-                .any(|p| rel.starts_with(p.as_slice()) && (rel.len() == p.len() || rel[p.len()] == b'/'))
+        let base_len = rel_buf.len();
+        let mut pushed = false;
+        if ignored_prefixes.is_empty()
+            || !ignored_prefixes.iter().any(|p| {
+                rel_buf.starts_with(p.as_slice()) && (base_len == p.len() || rel_buf[p.len()] == b'/')
+            })
         {
-            continue;
-        }
-        let Ok(listing) = std::fs::read_dir(&dir) else { return false };
-        let base_len = rel.len();
-        let check_yard_leaf = if base_len == 0 { yard_direct_leaf } else { None };
-        let check_yard_nested = yard_direct_leaf.is_none() && yard.starts_with(&dir);
-        child.clear();
-        child.extend_from_slice(&rel);
-        if base_len > 0 {
-            child.push(b'/');
-        }
-        let prefix_len = child.len();
-        for entry in listing {
-            if failed.load(Ordering::Relaxed) {
-                return false;
+            let Ok(listing) = std::fs::read_dir(&dir_buf) else { return false };
+            let check_yard_leaf = if base_len == 0 { yard_direct_leaf } else { None };
+            let check_yard_nested = yard_inside_top && yard.starts_with(&dir_buf);
+            let names_base = names_buf.len();
+            let mut pending_lens: Vec<usize> = Vec::new();
+            if base_len > 0 {
+                rel_buf.push(b'/');
             }
-            let Ok(entry) = entry else { return false };
-            let name = entry.file_name();
-            let name_bytes = name.as_bytes();
-            if base_len == 0 && name_bytes == b".git" {
-                continue;
-            }
-            if name_bytes.eq_ignore_ascii_case(b".git") {
-                return false;
-            }
-            if check_yard_leaf == Some(name.as_os_str()) || (check_yard_nested && dir.join(&name) == yard) {
-                continue;
-            }
-            if base_len > 0
-                && name_bytes.eq_ignore_ascii_case(b".gitignore")
-                && !record_nested_gitignore_dir(
-                    &mut nested_gitignore_dirs,
-                    &ignored_by_root,
-                    &ignored_prefixes,
-                    &rel,
-                )
-            {
-                return false;
-            }
-            child.truncate(prefix_len);
-            child.extend_from_slice(name_bytes);
-            let Ok(kind) = entry.file_type() else { return false };
-            if kind.is_dir() {
-                if !gitlinks.is_empty() && gitlinks.contains(child.as_slice()) {
+            let prefix_len = rel_buf.len();
+            for entry in listing {
+                if failed.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let Ok(entry) = entry else { return false };
+                let name = entry.file_name();
+                let name_bytes = name.as_bytes();
+                if base_len == 0 && name_bytes == b".git" {
                     continue;
                 }
-                if let Some(rules) = ignore_state.loaded_rules()
-                    && !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice())
-                    && rules_match(rules, child.as_slice(), true)
+                if name_bytes.eq_ignore_ascii_case(b".git") {
+                    return false;
+                }
+                if check_yard_leaf == Some(name.as_os_str()) {
+                    continue;
+                }
+                if check_yard_nested {
+                    dir_buf.push(&name);
+                    let is_yard = dir_buf == yard;
+                    dir_buf.pop();
+                    if is_yard {
+                        continue;
+                    }
+                }
+                if base_len > 0
+                    && name_bytes.eq_ignore_ascii_case(b".gitignore")
+                    && !record_nested_gitignore_dir(
+                        &mut nested_gitignore_dirs,
+                        &ignored_by_root,
+                        &ignored_prefixes,
+                        &rel_buf[..base_len],
+                    )
                 {
-                    if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, child.clone()) {
-                        return false;
-                    }
-                    continue;
+                    return false;
                 }
-                stack.push((dir.join(&name), child.clone()));
-            } else if kind.is_file() || kind.is_symlink() {
-                if !tracked.contains(child.as_slice()) {
-                    if tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice()) {
-                        return false;
+                rel_buf.truncate(prefix_len);
+                rel_buf.extend_from_slice(name_bytes);
+                let Ok(kind) = entry.file_type() else { return false };
+                if kind.is_dir() {
+                    if !gitlinks.is_empty() && gitlinks.contains(rel_buf.as_slice()) {
+                        continue;
                     }
-                    let Some(rules) = ignore_state.load_if_needed(top, git_dir, common_dir, tracked) else {
-                        return false;
-                    };
-                    if rules_match(rules, child.as_slice(), false) {
-                        if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, child.clone()) {
+                    if let Some(rules) = ignore_state.loaded_rules()
+                        && !tracked_dirs
+                            .get_or_insert_with(|| build_tracked_dirs(tracked))
+                            .contains(rel_buf.as_slice())
+                        && rules_match(rules, rel_buf.as_slice(), true)
+                    {
+                        if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, rel_buf.clone()) {
                             return false;
                         }
                         continue;
                     }
-                    let mut ignored_anc: Option<Vec<u8>> = None;
-                    let mut end = base_len;
-                    while end > 0 {
-                        let anc = &child[..end];
-                        let anc_base = anc.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
-                        if rules_match(rules, anc, true) {
-                            if !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(anc) {
-                                ignored_anc = Some(anc.to_vec());
-                            }
-                            break;
-                        }
-                        end = anc_base.saturating_sub(1);
-                    }
-                    if let Some(anc) = ignored_anc {
-                        if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_prefixes, anc) {
+                    names_buf.extend_from_slice(name_bytes);
+                    pending_lens.push(name_bytes.len());
+                } else if kind.is_file() || kind.is_symlink() {
+                    if !tracked.contains(rel_buf.as_slice()) {
+                        if tracked_dirs
+                            .get_or_insert_with(|| build_tracked_dirs(tracked))
+                            .contains(rel_buf.as_slice())
+                        {
                             return false;
                         }
-                        break;
+                        let Some(rules) = ignore_state.load_if_needed(top, git_dir, common_dir, tracked) else {
+                            return false;
+                        };
+                        if rules_match(rules, rel_buf.as_slice(), false) {
+                            if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, rel_buf.clone()) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        let mut ignored_anc: Option<Vec<u8>> = None;
+                        let mut end = base_len;
+                        while end > 0 {
+                            let anc = &rel_buf[..end];
+                            let anc_base = anc.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
+                            if rules_match(rules, anc, true) {
+                                if !tracked_dirs
+                                    .get_or_insert_with(|| build_tracked_dirs(tracked))
+                                    .contains(anc)
+                                {
+                                    ignored_anc = Some(anc.to_vec());
+                                }
+                                break;
+                            }
+                            end = anc_base.saturating_sub(1);
+                        }
+                        if let Some(anc) = ignored_anc {
+                            if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_prefixes, anc) {
+                                return false;
+                            }
+                            names_buf.truncate(names_base);
+                            pending_lens.clear();
+                            break;
+                        }
+                        return false;
                     }
+                } else {
                     return false;
                 }
-            } else {
-                return false;
+            }
+            rel_buf.truncate(base_len);
+            if !pending_lens.is_empty() {
+                frames.push(WalkFrame { rel_len: base_len, pending_lens });
+                pushed = true;
+            }
+        }
+        if !pushed && !frames.is_empty() {
+            dir_buf.pop();
+        }
+        loop {
+            let Some(top_frame) = frames.last_mut() else {
+                return true;
+            };
+            if let Some(name_len) = top_frame.pending_lens.pop() {
+                let parent_rel_len = top_frame.rel_len;
+                let start = names_buf.len() - name_len;
+                let name_bytes = &names_buf[start..];
+                dir_buf.push(std::ffi::OsStr::from_bytes(name_bytes));
+                rel_buf.truncate(parent_rel_len);
+                if parent_rel_len > 0 {
+                    rel_buf.push(b'/');
+                }
+                rel_buf.extend_from_slice(name_bytes);
+                names_buf.truncate(start);
+                break;
+            }
+            frames.pop();
+            if !frames.is_empty() {
+                dir_buf.pop();
             }
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -2767,5 +2824,61 @@ pub(crate) mod tests {
         std::fs::write(top.join("untracked.tmp"), b"dirty\n").unwrap();
         let (dirty_out, _, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
         assert_eq!(dirty_out.verdict, IndexVerdict::Unknown);
+    }
+
+    #[test]
+    fn walk_is_clean_handles_deep_siblings_empty_dirs_nested_yard_and_ignored_ancestor() {
+        let (top, place, _, _) = init_repo_with_gitignore(
+            "index-walk-reuse-bufs",
+            b"ignored_dir/\n",
+            true,
+        );
+        // Deep tracked branch + sibling tracked branch + empty leaf/mid directories.
+        let deep_file = top.join("a/b/c/d/deep.rs");
+        let sib_file = top.join("z/mid/sib.rs");
+        std::fs::create_dir_all(deep_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sib_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(top.join("a/empty_mid")).unwrap();
+        std::fs::create_dir_all(top.join("empty_top")).unwrap();
+        std::fs::write(&deep_file, b"pub fn deep() {}\n").unwrap();
+        std::fs::write(&sib_file, b"pub fn sib() {}\n").unwrap();
+        super::super::fixture::git(&top, &["add", "a/b/c/d/deep.rs", "z/mid/sib.rs"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "branches"]);
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree2 = super::super::gitdir::tree_of(&top, &head).unwrap();
+
+        // Nested yard (not a direct child of `top`) with untracked build output is skipped cleanly.
+        let nested_yard = top.join("out/nested-target");
+        std::fs::create_dir_all(&nested_yard).unwrap();
+        std::fs::write(nested_yard.join("artifact.bin"), b"ok\n").unwrap();
+        assert!(matches!(check_index(&place, &nested_yard, &tree2), IndexVerdict::Clean { .. }));
+
+        // Ignored ancestor directory with both a subdir and an untracked file is skipped cleanly
+        // without corrupting `dir_buf` / `rel_buf` when advancing to sibling branches.
+        let ign_sub = top.join("ignored_dir/sub/deeper");
+        std::fs::create_dir_all(&ign_sub).unwrap();
+        std::fs::write(top.join("ignored_dir/trigger.tmp"), b"ignored\n").unwrap();
+        std::fs::write(ign_sub.join("more.tmp"), b"ignored\n").unwrap();
+        assert!(matches!(check_index(&place, &nested_yard, &tree2), IndexVerdict::Clean { .. }));
+
+        // Dirty file in sibling branch after popping deep/ignored branches is still caught.
+        let dirty_sib = top.join("z/mid/untracked.rs");
+        std::fs::write(&dirty_sib, b"dirty\n").unwrap();
+        assert_eq!(check_index(&place, &nested_yard, &tree2), IndexVerdict::Unknown);
+        std::fs::remove_file(&dirty_sib).unwrap();
+
+        // Dirty file next to nested yard (same parent dir `out/`) is still caught.
+        let dirty_beside_yard = top.join("out/stray.txt");
+        std::fs::write(&dirty_beside_yard, b"stray\n").unwrap();
+        assert_eq!(check_index(&place, &nested_yard, &tree2), IndexVerdict::Unknown);
+        std::fs::remove_file(&dirty_beside_yard).unwrap();
+
+        // External yard outside `top` catches untracked `out/nested-target/artifact.bin`, and
+        // returns `Clean` once `out/` is removed.
+        let ext_yard = crate::testkit::scratch_dir("index-walk-ext-yard");
+        assert_eq!(check_index(&place, &ext_yard, &tree2), IndexVerdict::Unknown);
+        std::fs::remove_dir_all(top.join("out")).unwrap();
+        assert!(matches!(check_index(&place, &ext_yard, &tree2), IndexVerdict::Clean { .. }));
+        let _ = std::fs::remove_dir_all(&ext_yard);
     }
 }

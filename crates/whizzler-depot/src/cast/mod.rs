@@ -36,7 +36,11 @@ use self::codec::{
     SeenPrint, BUILD_DIR, CAST_RECORD_LIMIT_BYTES, DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
-use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, print_of_with_max_mtime, seen_path, SeenScope, SeenStop, StatSeed};
+use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop, StatSeed};
+#[cfg(not(windows))]
+use self::inputs::{print_of_with_max_mtime_cached, DirStatCacheCtx};
+#[cfg(windows)]
+use self::inputs::print_of_with_max_mtime;
 use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
 use self::key::{
     bound_key, cargo_config_files, cargo_config_files_from, cargo_config_files_from_contents, config_arg_contents,
@@ -74,7 +78,7 @@ const CAST_SNAPSHOT_META_MAGIC: &[u8; 8] = b"WZSS\x01\0\0\0";
 pub(crate) const CAST_SNAPSHOT_META_BYTES: usize = 96;
 const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
 const RESTORE_THREADS_COUNT: usize = 8;
-const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 128;
+const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 384;
 const INPUT_CHECK_THREADS_COUNT: usize = 4;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
@@ -716,6 +720,26 @@ impl StatCacheSlot {
         }
     }
 
+    #[cfg(not(windows))]
+    fn get_by_stamp(&self, stamp: InodeStamp) -> Option<[u8; 32]> {
+        match self {
+            StatCacheSlot::One(d, cur) => (*cur == stamp).then_some(*d),
+            StatCacheSlot::Many(list) => {
+                let mut found: Option<[u8; 32]> = None;
+                for (d, cur) in list {
+                    if *cur == stamp {
+                        match found {
+                            None => found = Some(*d),
+                            Some(prev) if prev == *d => {}
+                            Some(_) => return None,
+                        }
+                    }
+                }
+                found
+            }
+        }
+    }
+
     /// Inserts `(digest, stamp)` and returns `true` if the cache changed, plus `true`
     /// in the second element if a brand-new `(path, digest)` pair was added.
     fn insert(&mut self, digest: [u8; 32], stamp: InodeStamp) -> (bool, bool) {
@@ -796,6 +820,11 @@ pub(super) fn read_i128_le(bytes: &[u8], at: &mut usize) -> Option<i128> {
 impl CastStatCache {
     fn get(&self, path: &Path, digest: &[u8; 32]) -> Option<InodeStamp> {
         self.entries.get(path)?.get(digest)
+    }
+
+    #[cfg(not(windows))]
+    fn get_by_stamp(&self, path: &Path, stamp: InodeStamp) -> Option<[u8; 32]> {
+        self.entries.get(path)?.get_by_stamp(stamp)
     }
 
     fn insert(&mut self, path: PathBuf, digest: [u8; 32], stamp: InodeStamp) -> bool {
@@ -1096,16 +1125,34 @@ impl Depot {
         record: &CastRecord,
         verify: bool,
     ) -> Result<(StatCheckTally, Option<i128>), String> {
+        self.check_cast_inputs_with_max_mtime_covering(plan, cast_key, record, verify, None)
+            .map(|(tally, max_mtime, _)| (tally, max_mtime))
+    }
+
+    /// Validates `record.seen` and `record.external`, using `CastStatCache` when
+    /// `!verify` (including child regular files inside `SeenPrint::Dir` on Unix) and
+    /// returning `(tally, max_seen_mtime_ns, covered_mask)` where `covered_mask` marks
+    /// any path in `mtime_cover_paths` already verified as a non-symlink regular file.
+    fn check_cast_inputs_with_max_mtime_covering(
+        &self,
+        plan: &CastPlan,
+        cast_key: &HexKey,
+        record: &CastRecord,
+        verify: bool,
+        mtime_cover_paths: Option<&[PathBuf; 4]>,
+    ) -> Result<(StatCheckTally, Option<i128>, u8), String> {
         struct OneCheck {
             stat_hit: bool,
             hashed: bool,
             mtime_ns: Option<i128>,
+            covered_mask: u8,
             seed: Option<(PathBuf, [u8; 32], InodeStamp)>,
+            dir_seeds: Vec<(PathBuf, [u8; 32], InodeStamp)>,
         }
         let seen_len = record.seen.len();
         let total = seen_len + record.external.len();
         if total == 0 {
-            return Ok((StatCheckTally::default(), Some(i128::MIN)));
+            return Ok((StatCheckTally::default(), Some(i128::MIN), 0));
         }
         let now = SystemTime::now();
         let sidecar = if !verify { self.load_cast_stat_sidecar(cast_key) } else { None };
@@ -1131,9 +1178,26 @@ impl Depot {
                 // single `symlink_metadata` call on Unix; keep `InodeStamp::at` on Windows.
                 let regular_stamp = regular_inode_stamp(&path, now);
                 let mtime_ns = regular_stamp.map(|(stamp, _)| stamp.mtime_ns);
+                let mut covered_mask = 0u8;
+                if regular_stamp.is_some()
+                    && let Some(targets) = mtime_cover_paths
+                {
+                    for (bit, target) in targets.iter().enumerate() {
+                        if path.as_ref() == target.as_path() {
+                            covered_mask |= 1u8 << bit;
+                        }
+                    }
+                }
                 if let Some((stamp, true)) = regular_stamp {
                     if stat_cache.get(&path, &expected_digest) == Some(stamp) {
-                        return Ok(OneCheck { stat_hit: true, hashed: false, mtime_ns, seed: None });
+                        return Ok(OneCheck {
+                            stat_hit: true,
+                            hashed: false,
+                            mtime_ns,
+                            covered_mask,
+                            seed: None,
+                            dir_seeds: Vec::new(),
+                        });
                     }
                     if !sidecar_present
                         && legacy_cache
@@ -1145,7 +1209,9 @@ impl Depot {
                             stat_hit: true,
                             hashed: false,
                             mtime_ns,
+                            covered_mask,
                             seed: Some((path.into_owned(), expected_digest, stamp)),
+                            dir_seeds: Vec::new(),
                         });
                     }
                 }
@@ -1160,27 +1226,60 @@ impl Depot {
                 } else {
                     None
                 };
-                return Ok(OneCheck { stat_hit: false, hashed: true, mtime_ns, seed });
+                return Ok(OneCheck {
+                    stat_hit: false,
+                    hashed: true,
+                    mtime_ns,
+                    covered_mask,
+                    seed,
+                    dir_seeds: Vec::new(),
+                });
             }
             if !verify && matches!(expected, SeenPrint::Dir(_)) {
-                let (actual, dir_max_mtime) =
-                    print_of_with_max_mtime(&path, &plan.yard).map_err(|_| cast_refused_input(label))?;
+                #[cfg(not(windows))]
+                let (actual, dir_max_mtime, dir_seeds) = {
+                    let lookup_dir = |child_path: &Path, stamp: InodeStamp| stat_cache.get_by_stamp(child_path, stamp);
+                    let dir_ctx = DirStatCacheCtx { lookup: &lookup_dir, now };
+                    print_of_with_max_mtime_cached(&path, &plan.yard, Some(&dir_ctx))
+                        .map_err(|_| cast_refused_input(label))?
+                };
+                #[cfg(windows)]
+                let (actual, dir_max_mtime, dir_seeds) = {
+                    let (actual, dir_max_mtime) =
+                        print_of_with_max_mtime(&path, &plan.yard).map_err(|_| cast_refused_input(label))?;
+                    (actual, dir_max_mtime, Vec::new())
+                };
                 if &actual != expected {
                     return Err(cast_refused_input(label));
                 }
-                return Ok(OneCheck { stat_hit: false, hashed: false, mtime_ns: dir_max_mtime, seed: None });
+                return Ok(OneCheck {
+                    stat_hit: false,
+                    hashed: false,
+                    mtime_ns: dir_max_mtime,
+                    covered_mask: 0,
+                    seed: None,
+                    dir_seeds,
+                });
             }
             let mtime_ns = if verify { None } else { Some(i128::MIN) };
             let hashed = matches!(expected, SeenPrint::File(_));
             if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
                 return Err(cast_refused_input(label));
             }
-            Ok(OneCheck { stat_hit: false, hashed, mtime_ns, seed: None })
+            Ok(OneCheck {
+                stat_hit: false,
+                hashed,
+                mtime_ns,
+                covered_mask: 0,
+                seed: None,
+                dir_seeds: Vec::new(),
+            })
         };
 
         type IndexedSeed = (usize, (PathBuf, [u8; 32], InodeStamp));
         let mut tally = StatCheckTally::default();
         let mut max_mtime_ns: Option<i128> = if verify { None } else { Some(i128::MIN) };
+        let mut covered_mask = 0u8;
         let mut pending_seeds: Vec<IndexedSeed> = Vec::new();
         let workers = if total >= INPUT_CHECK_PARALLEL_FROM_COUNT {
             let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
@@ -1198,7 +1297,11 @@ impl Depot {
                     tally.hashed += 1;
                 }
                 max_mtime_ns = fold_mtime(max_mtime_ns, one.mtime_ns);
+                covered_mask |= one.covered_mask;
                 if let Some(seed) = one.seed {
+                    pending_seeds.push((idx, seed));
+                }
+                for seed in one.dir_seeds {
                     pending_seeds.push((idx, seed));
                 }
             }
@@ -1212,6 +1315,7 @@ impl Depot {
                         scope.spawn(|| {
                             let mut local_tally = StatCheckTally::default();
                             let mut local_max: Option<i128> = if verify { None } else { Some(i128::MIN) };
+                            let mut local_mask = 0u8;
                             let mut local_seeds: Vec<IndexedSeed> = Vec::new();
                             let mut local_err: Option<(usize, String)> = None;
                             while !failed.load(Ordering::Relaxed) {
@@ -1228,7 +1332,11 @@ impl Depot {
                                             local_tally.hashed += 1;
                                         }
                                         local_max = fold_mtime(local_max, one.mtime_ns);
+                                        local_mask |= one.covered_mask;
                                         if let Some(seed) = one.seed {
+                                            local_seeds.push((idx, seed));
+                                        }
+                                        for seed in one.dir_seeds {
                                             local_seeds.push((idx, seed));
                                         }
                                     }
@@ -1239,7 +1347,7 @@ impl Depot {
                                     }
                                 }
                             }
-                            (local_tally, local_max, local_seeds, local_err)
+                            (local_tally, local_max, local_mask, local_seeds, local_err)
                         })
                     })
                     .collect();
@@ -1256,7 +1364,7 @@ impl Depot {
                 out
             });
             let mut first_err: Option<(usize, String)> = None;
-            for (local_tally, local_max, local_seeds, local_err) in locals {
+            for (local_tally, local_max, local_mask, local_seeds, local_err) in locals {
                 if let Some(err) = local_err
                     && first_err.as_ref().is_none_or(|(best, _)| err.0 < *best)
                 {
@@ -1265,6 +1373,7 @@ impl Depot {
                 tally.stat_hits += local_tally.stat_hits;
                 tally.hashed += local_tally.hashed;
                 max_mtime_ns = fold_mtime(max_mtime_ns, local_max);
+                covered_mask |= local_mask;
                 pending_seeds.extend(local_seeds);
             }
             if let Some((_, msg)) = first_err {
@@ -1285,7 +1394,7 @@ impl Depot {
         if stat_dirty {
             self.save_cast_stat_sidecar(cast_key, &stat_cache);
         }
-        Ok((tally, max_mtime_ns))
+        Ok((tally, max_mtime_ns, covered_mask))
     }
 
     fn restore_cast_with_tally(
@@ -2312,8 +2421,25 @@ impl Depot {
             return SnapshotOutcome::Refused(why);
         }
         let t_after_env = tracing.then(Instant::now);
-        let max_seen_mtime_ns = match self.check_cast_inputs_with_max_mtime(plan, &found.key, &found.record, false) {
-            Ok((_, max_seen)) => max_seen,
+        let cover_paths = (plan.tree_top == plan.checkout_top
+            && !plan.git_dir.as_os_str().is_empty()
+            && plan.max_tracked_mtime_ns.is_some())
+        .then(|| {
+            [
+                plan.git_dir.join("HEAD"),
+                plan.git_dir.join("index"),
+                plan.tree_top.join("Cargo.toml"),
+                plan.tree_top.join(LOCK_LEAF),
+            ]
+        });
+        let (max_seen_mtime_ns, covered_mask) = match self.check_cast_inputs_with_max_mtime_covering(
+            plan,
+            &found.key,
+            &found.record,
+            false,
+            cover_paths.as_ref(),
+        ) {
+            Ok((_, max_seen, mask)) => (max_seen, mask),
             Err(why) => return SnapshotOutcome::Refused(why),
         };
         let t_after_inputs = tracing.then(Instant::now);
@@ -2340,19 +2466,21 @@ impl Depot {
             return SnapshotOutcome::Fallback;
         }
         let t_after_clone = tracing.then(Instant::now);
-        let mut max_input_mtime = if plan.tree_top == plan.checkout_top && !plan.git_dir.as_os_str().is_empty() {
-            match (plan.max_tracked_mtime_ns, max_seen_mtime_ns) {
-                (Some(tracked), Some(seen)) => Some(tracked.max(seen)),
-                _ => None,
-            }
+        let mut max_input_mtime = if let Some(tracked) = plan.max_tracked_mtime_ns
+            && cover_paths.is_some()
+        {
+            max_seen_mtime_ns.map(|seen| tracked.max(seen))
         } else {
             None
         };
-        if max_input_mtime.is_some() {
-            fold_stat_mtime_ns(&plan.git_dir.join("HEAD"), &mut max_input_mtime);
-            fold_stat_mtime_ns(&plan.git_dir.join("index"), &mut max_input_mtime);
-            fold_stat_mtime_ns(&plan.tree_top.join("Cargo.toml"), &mut max_input_mtime);
-            fold_stat_mtime_ns(&plan.tree_top.join(LOCK_LEAF), &mut max_input_mtime);
+        if max_input_mtime.is_some()
+            && let Some(ref paths) = cover_paths
+        {
+            for (bit, p) in paths.iter().enumerate() {
+                if covered_mask & (1u8 << bit) == 0 {
+                    fold_stat_mtime_ns(p, &mut max_input_mtime);
+                }
+            }
         }
         let stamp_valid = meta.snapshot_stamp_ns >= 0
             && system_time_to_ns(SystemTime::now()).is_some_and(|now_ns| meta.snapshot_stamp_ns < now_ns);
@@ -4369,8 +4497,8 @@ mod tests {
             env: Vec::new(),
             artifacts: Vec::new(),
         };
-        // 132 entries exercises the parallel path (`>= INPUT_CHECK_PARALLEL_FROM_COUNT`).
-        let count = 132usize;
+        // 390 entries exercises the parallel path (`>= INPUT_CHECK_PARALLEL_FROM_COUNT`).
+        let count = 390usize;
         assert!(count >= INPUT_CHECK_PARALLEL_FROM_COUNT);
         let mut expected_max_mtime: Option<i128> = None;
         for i in 0..count {
@@ -4389,7 +4517,7 @@ mod tests {
         #[cfg(all(not(target_os = "macos"), not(windows)))]
         std::thread::sleep(std::time::Duration::from_millis(40));
 
-        // First parallel pass hashes all 132 quiesced files and persists the binary sidecar.
+        // First parallel pass hashes all 390 quiesced files and persists the binary sidecar.
         let (first_tally, first_max) = s
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
@@ -4438,6 +4566,8 @@ mod tests {
         std::fs::write(&dir_file, b"asset").unwrap();
         let _ = crate::fsguard::set_mtime_unfollowed(&dir_file, past);
         let _ = crate::fsguard::set_mtime_unfollowed(&dir_in, past);
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
         let expected_dir_mtime = system_time_to_ns(std::fs::metadata(&dir_in).unwrap().modified().unwrap()).unwrap();
         let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard).expect("dir print") else {
             panic!("expected dir print");
@@ -4453,6 +4583,48 @@ mod tests {
             .expect("dir check");
         assert_eq!(dir_tally, StatCheckTally { stat_hits: count, hashed: 0 });
         assert_eq!(dir_max, expected_max_mtime.map(|m| m.max(expected_dir_mtime)));
+        #[cfg(not(windows))]
+        {
+            let dir_file_stamp = regular_inode_stamp(&dir_file, SystemTime::now()).expect("dir file stamp").0;
+            let cached_after_dir = s
+                .depot
+                .load_cast_stat_sidecar(&plan.portable)
+                .expect("sidecar saved");
+            assert_eq!(
+                cached_after_dir.get_by_stamp(&dir_file, dir_file_stamp),
+                Some(crate::hexkey::hash_of_bytes(b"asset").digest()),
+                "quiesced child file inside SeenPrint::Dir must be seeded into stat cache"
+            );
+        }
+
+        // `covered_mask` marks regular files already stat'd during the same input check.
+        let cover = [
+            ext_dir.join("in-000.rs"),
+            ext_dir.join("missing.rs"),
+            ext_dir.join("in-001.rs"),
+            plan.tree_top.join(LOCK_LEAF),
+        ];
+        let (cover_tally, cover_max, cover_mask) = s
+            .depot
+            .check_cast_inputs_with_max_mtime_covering(&plan, &plan.portable, &record, false, Some(&cover))
+            .expect("cover check");
+        assert_eq!(cover_tally, StatCheckTally { stat_hits: count, hashed: 0 });
+        assert_eq!(cover_max, expected_max_mtime);
+        assert_eq!(cover_mask, 0b0101);
+
+        // A same-size mtime-preserved edit inside `SeenPrint::Dir` is still caught via ctime mismatch.
+        std::fs::write(&dir_file, b"ASSET").unwrap();
+        let _ = crate::fsguard::set_mtime_unfollowed(&dir_file, past);
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            s.depot
+                .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_dir, false)
+                .is_err(),
+            "same-size edit inside SeenPrint::Dir must invalidate cached child digest"
+        );
+        std::fs::write(&dir_file, b"asset").unwrap();
+        let _ = crate::fsguard::set_mtime_unfollowed(&dir_file, past);
 
         // A `SeenPrint::Dir` containing a symlink fails closed and poisons `max_mtime_ns` to `None`.
         #[cfg(unix)]

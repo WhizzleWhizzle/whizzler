@@ -29,8 +29,10 @@ use super::{
 use crate::cow::{clone_dir_or_fail, clones_switched_off, duplicate_into, reflink_or_fail};
 use crate::fsguard::{
     chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_regular_unfollowed,
-    open_unfollowed, read_capped, set_mtime_unfollowed, swap_in_owner_note, InodeStamp,
+    open_unfollowed, read_capped, swap_in_owner_note, InodeStamp,
 };
+#[cfg(any(not(unix), test))]
+use crate::fsguard::set_mtime_unfollowed;
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::layout::{Depot, AREA_CAST_COMPANIONS, AREA_WZ};
 
@@ -83,7 +85,8 @@ const TREE_DISCOVER_PARALLEL_FROM: usize = 16;
 const TREE_RESTORE_PARALLEL_FROM: usize = 4;
 const TREE_RESTORE_MAX_THREADS: usize = 8;
 /// Minimum number of restored files before stamping mtimes in parallel.
-const MTIME_PARALLEL_FROM: usize = 16;
+const MTIME_PARALLEL_FROM: usize = 128;
+const MTIME_MIN_PER_THREAD: usize = 64;
 const MTIME_MAX_THREADS: usize = 8;
 /// Persistent binary stat cache for quiesced source files verified by companion restore.
 const COMPANION_STAT_CACHE_DIR: &str = "companion-seen-stat";
@@ -1355,13 +1358,17 @@ impl TreeMtimesManifest {
         Some(())
     }
 
-    fn read_str(bytes: &[u8], at: &mut usize) -> Option<String> {
+    fn read_str_ref<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a str> {
         let len = read_u32_le(bytes, at)? as usize;
         let end = at.checked_add(len)?;
         let slice = bytes.get(*at..end)?;
         *at = end;
         let text = std::str::from_utf8(slice).ok()?;
-        leaf_is_safe(text).then(|| text.to_string())
+        leaf_is_safe(text).then_some(text)
+    }
+
+    fn read_str(bytes: &[u8], at: &mut usize) -> Option<String> {
+        Self::read_str_ref(bytes, at).map(str::to_string)
     }
 
     fn read_str_list(bytes: &[u8], at: &mut usize) -> Option<Vec<String>> {
@@ -1462,6 +1469,112 @@ impl TreeMtimesManifest {
         }
         (at == bytes.len()).then_some(Self { has_fp, has_inc, top_fp_entries, units })
     }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct StrListRef<'a> {
+    bytes: &'a [u8],
+    len: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> StrListRef<'a> {
+    fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    fn len(self) -> usize {
+        self.len
+    }
+
+    fn read(bytes: &'a [u8], at: &mut usize) -> Option<Self> {
+        let count = read_u32_le(bytes, at)? as usize;
+        let start = *at;
+        for _ in 0..count {
+            TreeMtimesManifest::read_str_ref(bytes, at)?;
+        }
+        Some(Self { bytes: &bytes[start..*at], len: count })
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a str> {
+        let mut at = 0usize;
+        (0..self.len).filter_map(move |_| TreeMtimesManifest::read_str_ref(self.bytes, &mut at))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct TreeMtimesUnitRef<'a> {
+    kind: u8,
+    pkg: &'a str,
+    hash: &'a str,
+    flags: u8,
+    fp_leaves: Option<StrListRef<'a>>,
+    out_leaves: Option<StrListRef<'a>>,
+}
+
+#[cfg(target_os = "macos")]
+struct TreeMtimesManifestRef<'a> {
+    has_fp: bool,
+    top_fp_entries: Option<Vec<(&'a str, StrListRef<'a>)>>,
+    units: Vec<TreeMtimesUnitRef<'a>>,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> TreeMtimesManifestRef<'a> {
+    fn decode(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() > TREE_MTIMES_LIMIT_BYTES as usize || !bytes.starts_with(TREE_MTIMES_MAGIC) {
+            return None;
+        }
+        let mut at = TREE_MTIMES_MAGIC.len();
+        let top_flags = *bytes.get(at)?;
+        at += 1;
+        let has_fp = top_flags & TOP_FLAG_FP != 0;
+        let top_fp_entries = if top_flags & TOP_FLAG_FP_LEAVES != 0 {
+            let count = read_u32_le(bytes, &mut at)? as usize;
+            let cap = count.min(bytes.len().saturating_sub(at) / 8);
+            let mut entries = Vec::with_capacity(cap);
+            for _ in 0..count {
+                let dir_name = TreeMtimesManifest::read_str_ref(bytes, &mut at)?;
+                let leaves = StrListRef::read(bytes, &mut at)?;
+                entries.push((dir_name, leaves));
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        let unit_count = read_u32_le(bytes, &mut at)? as usize;
+        let cap = unit_count.min(bytes.len().saturating_sub(at) / 10);
+        let mut units = Vec::with_capacity(cap);
+        for _ in 0..unit_count {
+            let kind = *bytes.get(at)?;
+            at += 1;
+            if kind > 2 {
+                return None;
+            }
+            let flags = *bytes.get(at)?;
+            at += 1;
+            let pkg = TreeMtimesManifest::read_str_ref(bytes, &mut at)?;
+            let hash = TreeMtimesManifest::read_str_ref(bytes, &mut at)?;
+            let fp_leaves = if flags & UNIT_FLAG_HAS_FP_LEAVES != 0 {
+                Some(StrListRef::read(bytes, &mut at)?)
+            } else {
+                None
+            };
+            let out_leaves = if flags & UNIT_FLAG_HAS_OUT_LEAVES != 0 {
+                Some(StrListRef::read(bytes, &mut at)?)
+            } else {
+                None
+            };
+            units.push(TreeMtimesUnitRef { kind, pkg, hash, flags, fp_leaves, out_leaves });
+        }
+        (at == bytes.len()).then_some(Self { has_fp, top_fp_entries, units })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_under_dir_prefix(rel: &str, dir: &str) -> bool {
+    rel.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn load_tree_mtimes_manifest(tree_dir: &Path) -> Option<TreeMtimesManifest> {
@@ -2150,10 +2263,8 @@ impl Depot {
                     || bundle.texts.iter().any(|text| {
                         let leaf = text.rel.rsplit('/').next().unwrap_or(&text.rel);
                         !companion_rel_is_safe(&text.rel)
-                            || text.rel.starts_with(&format!("{DELTA_DIR}/"))
-                            || text.rel.starts_with(&format!("{SPLICE_DIR}/"))
-                            || text.rel == DELTA_DIR
-                            || text.rel == SPLICE_DIR
+                            || is_under_dir_prefix(&text.rel, DELTA_DIR)
+                            || is_under_dir_prefix(&text.rel, SPLICE_DIR)
                             || !is_trim_paths_sidecar(leaf)
                     })
                 {
@@ -2262,10 +2373,8 @@ impl Depot {
         let mut out = Vec::with_capacity(bundle.texts.len());
         for text in &bundle.texts {
             if !companion_rel_is_safe(&text.rel)
-                || text.rel.starts_with(&format!("{DELTA_DIR}/"))
-                || text.rel.starts_with(&format!("{SPLICE_DIR}/"))
-                || text.rel == DELTA_DIR
-                || text.rel == SPLICE_DIR
+                || is_under_dir_prefix(&text.rel, DELTA_DIR)
+                || is_under_dir_prefix(&text.rel, SPLICE_DIR)
             {
                 return None;
             }
@@ -2308,16 +2417,21 @@ impl Depot {
             None
         };
         let manifest_bytes = tree_mtimes_bytes.or(owned_mtimes.as_deref());
-        if let Some(manifest) = manifest_bytes.and_then(TreeMtimesManifest::decode) {
+        if let Some(manifest) = manifest_bytes.and_then(TreeMtimesManifestRef::decode) {
             if manifest.has_fp {
                 let fp_dst = shelf.join(".fingerprint");
                 if let Some(entries) = manifest.top_fp_entries {
+                    let mut sub_dir = fp_dst;
                     for (dir_name, leaves) in entries {
-                        let sub_dir = fp_dst.join(dir_name);
+                        if leaves.is_empty() {
+                            continue;
+                        }
+                        sub_dir.push(dir_name);
                         mtime_targets.reserve(leaves.len());
-                        for leaf in leaves {
+                        for leaf in leaves.iter() {
                             mtime_targets.push(sub_dir.join(leaf));
                         }
+                        sub_dir.pop();
                     }
                 } else if let Ok(entries) = std::fs::read_dir(&fp_dst) {
                     for entry in entries.flatten() {
@@ -2328,48 +2442,60 @@ impl Depot {
                 }
             }
             for unit in manifest.units {
-                let dst_unit = shelf.join(BUILD_DIR).join(&unit.pkg).join(&unit.hash);
-                let dst_fp = dst_unit.join("fingerprint");
-                let dst_out = dst_unit.join(OUT_DIR);
-                if let Some(leaves) = unit.fp_leaves {
-                    mtime_targets.reserve(leaves.len());
-                    for leaf in leaves {
-                        mtime_targets.push(dst_fp.join(leaf));
-                    }
-                } else {
-                    push_regular_files(&dst_fp, &mut mtime_targets);
+                let needs_fp = unit.fp_leaves.is_none_or(|leaves| !leaves.is_empty());
+                let needs_out_leaves = unit.out_leaves.is_none_or(|leaves| !leaves.is_empty());
+                let needs_out_tmpl = unit.kind == 1 && unit.flags & UNIT_FLAG_HAS_OUT_TMPL != 0;
+                let needs_custom = unit.kind == 2;
+                if !needs_fp && !needs_out_leaves && !needs_out_tmpl && !needs_custom {
+                    continue;
                 }
-                let out_dest = if unit.kind == 0 { &mut mtime_targets } else { &mut script_out_files };
-                if let Some(leaves) = unit.out_leaves {
-                    if !leaves.is_empty() && std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
-                        out_dest.reserve(leaves.len());
-                        for leaf in leaves {
-                            out_dest.push(dst_out.join(leaf));
+                let dst_unit = shelf.join(BUILD_DIR).join(unit.pkg).join(unit.hash);
+                if needs_fp {
+                    let dst_fp = dst_unit.join("fingerprint");
+                    if let Some(leaves) = unit.fp_leaves {
+                        mtime_targets.reserve(leaves.len());
+                        for leaf in leaves.iter() {
+                            mtime_targets.push(dst_fp.join(leaf));
                         }
+                    } else {
+                        push_regular_files(&dst_fp, &mut mtime_targets);
                     }
-                } else {
-                    push_regular_files(&dst_out, out_dest);
                 }
-                if unit.kind == 1 && unit.flags & UNIT_FLAG_HAS_OUT_TMPL != 0 {
-                    let src_tmpl_dir = tree_dir
-                        .join(BUILD_SCRIPTS_SUBDIR)
-                        .join(&unit.pkg)
-                        .join(&unit.hash)
-                        .join("out-tmpl");
-                    if let Ok(entries) = std::fs::read_dir(&src_tmpl_dir) {
-                        for entry in entries.flatten() {
-                            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                                continue;
-                            }
-                            if let Some(name) = entry.file_name().to_str()
-                                && let Some(leaf) = name.strip_suffix(".tmpl")
-                                && leaf_is_safe(leaf)
-                            {
-                                script_out_files.push(dst_out.join(leaf));
+                if needs_out_leaves || needs_out_tmpl {
+                    let dst_out = dst_unit.join(OUT_DIR);
+                    let out_dest = if unit.kind == 0 { &mut mtime_targets } else { &mut script_out_files };
+                    if let Some(leaves) = unit.out_leaves {
+                        if !leaves.is_empty() && std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
+                            out_dest.reserve(leaves.len());
+                            for leaf in leaves.iter() {
+                                out_dest.push(dst_out.join(leaf));
                             }
                         }
+                    } else {
+                        push_regular_files(&dst_out, out_dest);
                     }
-                } else if unit.kind == 2 {
+                    if needs_out_tmpl {
+                        let src_tmpl_dir = tree_dir
+                            .join(BUILD_SCRIPTS_SUBDIR)
+                            .join(unit.pkg)
+                            .join(unit.hash)
+                            .join("out-tmpl");
+                        if let Ok(entries) = std::fs::read_dir(&src_tmpl_dir) {
+                            for entry in entries.flatten() {
+                                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                                    continue;
+                                }
+                                if let Some(name) = entry.file_name().to_str()
+                                    && let Some(leaf) = name.strip_suffix(".tmpl")
+                                    && leaf_is_safe(leaf)
+                                {
+                                    script_out_files.push(dst_out.join(leaf));
+                                }
+                            }
+                        }
+                    }
+                }
+                if needs_custom {
                     if unit.flags & UNIT_FLAG_RUN_DIR != 0 {
                         let dst_run = dst_unit.join("run");
                         mtime_targets.push(dst_run.join("stdout"));
@@ -4173,43 +4299,71 @@ fn apply_restored_mtimes(
     let n_script = script_out_files.len();
     let n_mtime = mtime_targets.len();
     let total = n_script + n_mtime + unchecked_mtime_targets.len();
-    let apply_one = |idx: usize| {
-        if idx < n_script {
-            let _ = set_mtime_unfollowed(&script_out_files[idx], script_time);
-        } else if idx < n_script + n_mtime {
-            let _ = set_mtime_unfollowed(&mtime_targets[idx - n_script], stamp_now);
-        } else {
-            let path = &unchecked_mtime_targets[idx - n_script - n_mtime];
-            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                let _ = set_mtime_unfollowed(path, stamp_now);
+    if total == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    let (script_ts, stamp_ts) = (
+        crate::fsguard::mtime_timespec(script_time),
+        crate::fsguard::mtime_timespec(stamp_now),
+    );
+    let apply_range = |start: usize, end: usize| {
+        #[cfg(unix)]
+        let mut c_buf = Vec::with_capacity(256);
+        for idx in start..end {
+            if idx < n_script {
+                #[cfg(unix)]
+                let _ = crate::fsguard::set_mtime_unfollowed_timespec_buf(
+                    &script_out_files[idx],
+                    &script_ts,
+                    &mut c_buf,
+                );
+                #[cfg(not(unix))]
+                let _ = set_mtime_unfollowed(&script_out_files[idx], script_time);
+            } else if idx < n_script + n_mtime {
+                #[cfg(unix)]
+                let _ = crate::fsguard::set_mtime_unfollowed_timespec_buf(
+                    &mtime_targets[idx - n_script],
+                    &stamp_ts,
+                    &mut c_buf,
+                );
+                #[cfg(not(unix))]
+                let _ = set_mtime_unfollowed(&mtime_targets[idx - n_script], stamp_now);
+            } else {
+                let path = &unchecked_mtime_targets[idx - n_script - n_mtime];
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                    #[cfg(unix)]
+                    let _ = crate::fsguard::set_mtime_unfollowed_timespec_buf(path, &stamp_ts, &mut c_buf);
+                    #[cfg(not(unix))]
+                    let _ = set_mtime_unfollowed(path, stamp_now);
+                }
             }
         }
     };
     if total < MTIME_PARALLEL_FROM {
-        for idx in 0..total {
-            apply_one(idx);
-        }
+        apply_range(0, total);
         return;
     }
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
         .min(MTIME_MAX_THREADS)
-        .min(total);
-    let next = AtomicUsize::new(0);
-    const CHUNK: usize = 16;
+        .min(total.div_ceil(MTIME_MIN_PER_THREAD))
+        .max(1);
+    if workers <= 1 {
+        apply_range(0, total);
+        return;
+    }
+    let chunk = total.div_ceil(workers);
+    let apply_ref = &apply_range;
     std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let start = next.fetch_add(CHUNK, Ordering::Relaxed);
-                if start >= total {
-                    break;
-                }
-                let end = (start + CHUNK).min(total);
-                for idx in start..end {
-                    apply_one(idx);
-                }
-            });
+        for w in 0..workers {
+            let start = w * chunk;
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk).min(total);
+            s.spawn(move || apply_ref(start, end));
         }
     });
 }
@@ -5673,5 +5827,154 @@ mod tests {
         let sym_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later4);
         assert!(sym_res.value.is_none());
         assert!(!sym_res.sidecar_hit);
+    }
+
+    #[test]
+    fn apply_restored_mtimes_parallel_preserves_script_fp_and_unchecked_entries() {
+        let dir = crate::testkit::scratch_dir("parallel-mtimes-160");
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let mut scripts = Vec::new();
+        let mut fps = Vec::new();
+        let mut unchecked = Vec::new();
+        for i in 0..40 {
+            let p = dir.join(format!("script-{i:03}"));
+            std::fs::write(&p, b"s").unwrap();
+            set_mtime_unfollowed(&p, old_time).unwrap();
+            scripts.push(p);
+        }
+        for i in 0..118 {
+            let p = dir.join(format!("fp-{i:03}"));
+            std::fs::write(&p, b"f").unwrap();
+            set_mtime_unfollowed(&p, old_time).unwrap();
+            fps.push(p);
+        }
+        let missing = dir.join("does-not-exist");
+        let untouched_dir = dir.join("untouched-dir");
+        std::fs::create_dir_all(&untouched_dir).unwrap();
+        set_mtime_unfollowed(&untouched_dir, old_time).unwrap();
+        let old_dir_mtime = std::fs::metadata(&untouched_dir).unwrap().modified().unwrap();
+        unchecked.push(missing.clone());
+        unchecked.push(untouched_dir.clone());
+        assert!(scripts.len() + fps.len() + unchecked.len() >= MTIME_PARALLEL_FROM);
+
+        let stamp_now = SystemTime::now();
+        let script_time = stamp_now - Duration::from_secs(1);
+        apply_restored_mtimes(&scripts, script_time, &fps, &unchecked, stamp_now);
+
+        let expected_script = std::fs::metadata(&scripts[0]).unwrap().modified().unwrap();
+        let expected_fp = std::fs::metadata(&fps[0]).unwrap().modified().unwrap();
+        assert!(expected_script < expected_fp);
+        for p in &scripts {
+            assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), expected_script);
+        }
+        for p in &fps {
+            assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), expected_fp);
+        }
+        assert!(!missing.exists());
+        assert_eq!(
+            std::fs::metadata(&untouched_dir).unwrap().modified().unwrap(),
+            old_dir_mtime
+        );
+        assert!(old_dir_mtime < expected_script);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tree_mtimes_manifest_ref_matches_owned_and_refresh_handles_empty_and_corrupt() {
+        assert!(is_under_dir_prefix(DELTA_DIR, DELTA_DIR));
+        assert!(is_under_dir_prefix(".whizzler-delta/hot-state.json", DELTA_DIR));
+        assert!(!is_under_dir_prefix(".whizzler-delta-other/x", DELTA_DIR));
+        assert!(is_under_dir_prefix(".wz-splice/tag/image.snap", SPLICE_DIR));
+
+        let manifest = TreeMtimesManifest {
+            has_fp: true,
+            has_inc: false,
+            top_fp_entries: Some(vec![
+                ("empty-0000".into(), Vec::new()),
+                ("app-1234".into(), vec!["invoked.timestamp".into()]),
+            ]),
+            units: vec![
+                TreeMtimesUnit {
+                    kind: 0,
+                    pkg: "empty".into(),
+                    hash: "h0".into(),
+                    flags: UNIT_FLAG_HAS_FP_LEAVES | UNIT_FLAG_HAS_OUT_LEAVES,
+                    fp_leaves: Some(Vec::new()),
+                    out_leaves: Some(Vec::new()),
+                },
+                TreeMtimesUnit {
+                    kind: 0,
+                    pkg: "app".into(),
+                    hash: "h1".into(),
+                    flags: UNIT_FLAG_HAS_FP_LEAVES | UNIT_FLAG_HAS_OUT_LEAVES,
+                    fp_leaves: Some(vec!["invoked.timestamp".into()]),
+                    out_leaves: Some(vec!["gen.rs".into()]),
+                },
+            ],
+        };
+        let encoded = manifest.encode().expect("encode");
+        let parsed = TreeMtimesManifestRef::decode(&encoded).expect("ref decode");
+        assert_eq!(parsed.has_fp, manifest.has_fp);
+        let top_ref = parsed.top_fp_entries.expect("top entries");
+        assert_eq!(top_ref.len(), 2);
+        assert!(top_ref[0].1.is_empty());
+        assert_eq!(top_ref[1].1.iter().collect::<Vec<_>>(), vec!["invoked.timestamp"]);
+        assert_eq!(parsed.units.len(), 2);
+        assert_eq!(parsed.units[1].pkg, "app");
+        assert_eq!(parsed.units[1].fp_leaves.unwrap().iter().collect::<Vec<_>>(), vec!["invoked.timestamp"]);
+        assert_eq!(parsed.units[1].out_leaves.unwrap().iter().collect::<Vec<_>>(), vec!["gen.rs"]);
+
+        let mut trailing = encoded.clone();
+        trailing.push(1);
+        assert!(TreeMtimesManifestRef::decode(&trailing).is_none());
+
+        let unsafe_encoded = TreeMtimesManifest {
+            units: vec![TreeMtimesUnit {
+                kind: 0,
+                pkg: "../escape".into(),
+                hash: "h1".into(),
+                flags: 0,
+                fp_leaves: None,
+                out_leaves: None,
+            }],
+            ..TreeMtimesManifest::default()
+        }
+        .encode()
+        .unwrap();
+        assert!(TreeMtimesManifestRef::decode(&unsafe_encoded).is_none());
+
+        let s = scene("tree-mtimes-ref-refresh");
+        let plan = s.plan().expect("plans");
+        let cast_key = plan.portable;
+        let tree_dir = s.depot.companion_tree_dir(&cast_key);
+        std::fs::create_dir_all(&tree_dir).unwrap();
+        let fp_ts = plan.shelf().join(".fingerprint/app-1234/invoked.timestamp");
+        let unit_ts = plan.shelf().join("build/app/h1/fingerprint/invoked.timestamp");
+        let unit_out = plan.shelf().join("build/app/h1/out/gen.rs");
+        for p in [&fp_ts, &unit_ts, &unit_out] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        for p in [&fp_ts, &unit_ts, &unit_out] {
+            set_mtime_unfollowed(p, old_time).unwrap();
+        }
+        s.depot.refresh_companion_tree_mtimes(&cast_key, plan.shelf(), Some(&encoded));
+        let out_m = std::fs::metadata(&unit_out).unwrap().modified().unwrap();
+        let fp_m = std::fs::metadata(&fp_ts).unwrap().modified().unwrap();
+        let unit_m = std::fs::metadata(&unit_ts).unwrap().modified().unwrap();
+        assert!(out_m > old_time && fp_m > old_time && unit_m > old_time);
+        assert!(out_m < fp_m);
+        assert_eq!(fp_m, unit_m);
+
+        // Corrupt trailing byte falls back to filesystem walk and still refreshes mtimes.
+        for p in [&fp_ts, &unit_ts, &unit_out] {
+            set_mtime_unfollowed(p, old_time).unwrap();
+        }
+        s.depot.refresh_companion_tree_mtimes(&cast_key, plan.shelf(), Some(&trailing));
+        assert!(std::fs::metadata(&fp_ts).unwrap().modified().unwrap() > old_time);
+        assert!(std::fs::metadata(&unit_ts).unwrap().modified().unwrap() > old_time);
+        assert!(std::fs::metadata(&unit_out).unwrap().modified().unwrap() > old_time);
     }
 }

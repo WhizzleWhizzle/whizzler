@@ -133,7 +133,8 @@ pub(crate) fn print_of(path: &Path, yard: &Path) -> Result<SeenPrint, String> {
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if meta.is_dir() {
-        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || path.join(rel) == yard;
+        let check_yard = yard.starts_with(path);
+        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || (check_yard && path.join(rel) == yard);
         return match fingerprint_tree(path, &skip, SEEN_TREE_CAP) {
             Ok(key) => Ok(SeenPrint::Dir(key)),
             Err(PrintFault::OverCap) => Err(format!("{} is too large to fingerprint", path.display())),
@@ -144,6 +145,15 @@ pub(crate) fn print_of(path: &Path, yard: &Path) -> Result<SeenPrint, String> {
     let (key, _) = digest_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(SeenPrint::File(key))
 }
+
+#[cfg(not(windows))]
+pub(crate) struct DirStatCacheCtx<'a> {
+    pub lookup: &'a (dyn Fn(&Path, InodeStamp) -> Option<[u8; 32]> + Sync),
+    pub now: SystemTime,
+}
+
+#[cfg(not(windows))]
+pub(crate) type DirStatSeed = (PathBuf, [u8; 32], InodeStamp);
 
 fn fold_mtime_ns(acc: &mut Option<i128>, meta: &std::fs::Metadata) {
     if acc.is_none() {
@@ -159,7 +169,64 @@ fn fold_mtime_ns(acc: &mut Option<i128>, meta: &std::fs::Metadata) {
 /// maximum mtime (ns since Unix epoch) across `path` itself and every visited entry.
 /// Fails closed with `None` if `path` or any visited entry is a symlink or has an
 /// unreadable or unrepresentable mtime.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn print_of_with_max_mtime(path: &Path, yard: &Path) -> io::Result<(SeenPrint, Option<i128>)> {
+    #[cfg(not(windows))]
+    {
+        print_of_with_max_mtime_cached(path, yard, None).map(|(p, m, _)| (p, m))
+    }
+    #[cfg(windows)]
+    {
+        print_of_with_max_mtime_inner(path, yard)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn print_of_with_max_mtime_cached(
+    path: &Path,
+    yard: &Path,
+    stat_ctx: Option<&DirStatCacheCtx<'_>>,
+) -> io::Result<(SeenPrint, Option<i128>, Vec<DirStatSeed>)> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, Some(i128::MIN), Vec::new())),
+        Err(e) => return Err(e),
+    };
+    let root_is_symlink = lmeta.file_type().is_symlink();
+    let meta = if root_is_symlink {
+        match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, None, Vec::new())),
+            Err(e) => return Err(e),
+        }
+    } else {
+        lmeta
+    };
+    let initial_mtime = if root_is_symlink {
+        None
+    } else {
+        meta.modified().ok().and_then(super::system_time_to_ns)
+    };
+    if meta.is_dir() {
+        let check_yard = yard.starts_with(path);
+        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || (check_yard && path.join(rel) == yard);
+        let child_stat = if root_is_symlink { None } else { stat_ctx };
+        return match fingerprint_tree_inner(path, &skip, SEEN_TREE_CAP, true, initial_mtime, child_stat) {
+            Ok((key, max_mtime, seeds)) => Ok((SeenPrint::Dir(key), max_mtime, seeds)),
+            Err(PrintFault::OverCap) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is too large to fingerprint", path.display()),
+            )),
+            Err(PrintFault::Unreadable(why)) => Err(io::Error::other(why)),
+        };
+    }
+    let mut file = std::fs::File::open(path)?;
+    let (key, _) = digest_reader(&mut file)?;
+    Ok((SeenPrint::File(key), initial_mtime, Vec::new()))
+}
+
+#[cfg(windows)]
+fn print_of_with_max_mtime_inner(path: &Path, yard: &Path) -> io::Result<(SeenPrint, Option<i128>)> {
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, Some(i128::MIN))),
@@ -181,7 +248,8 @@ pub(crate) fn print_of_with_max_mtime(path: &Path, yard: &Path) -> io::Result<(S
         meta.modified().ok().and_then(super::system_time_to_ns)
     };
     if meta.is_dir() {
-        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || path.join(rel) == yard;
+        let check_yard = yard.starts_with(path);
+        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || (check_yard && path.join(rel) == yard);
         return match fingerprint_tree_inner(path, &skip, SEEN_TREE_CAP, true, initial_mtime) {
             Ok((key, max_mtime)) => Ok((SeenPrint::Dir(key), max_mtime)),
             Err(PrintFault::OverCap) => Err(io::Error::new(
@@ -649,8 +717,20 @@ pub(crate) fn fingerprint_tree(
     skip: &dyn Fn(&str, &OsStr) -> bool,
     cap: TreeCap,
 ) -> Result<HexKey, PrintFault> {
-    fingerprint_tree_inner(root, skip, cap, false, None).map(|(key, _)| key)
+    #[cfg(not(windows))]
+    {
+        fingerprint_tree_inner(root, skip, cap, false, None, None).map(|(key, _, _)| key)
+    }
+    #[cfg(windows)]
+    {
+        fingerprint_tree_inner(root, skip, cap, false, None).map(|(key, _)| key)
+    }
 }
+
+#[cfg(not(windows))]
+type FingerprintTreeOut = (HexKey, Option<i128>, Vec<DirStatSeed>);
+#[cfg(windows)]
+type FingerprintTreeOut = (HexKey, Option<i128>);
 
 fn fingerprint_tree_inner(
     root: &Path,
@@ -658,9 +738,17 @@ fn fingerprint_tree_inner(
     cap: TreeCap,
     track_mtime: bool,
     initial_mtime: Option<i128>,
-) -> Result<(HexKey, Option<i128>), PrintFault> {
+    #[cfg(not(windows))] stat_ctx: Option<&DirStatCacheCtx<'_>>,
+) -> Result<FingerprintTreeOut, PrintFault> {
     let mut entries: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
+    #[cfg(not(windows))]
+    type PendingTreeFile = (Vec<u8>, &'static str, PathBuf, Option<(InodeStamp, bool)>);
+    #[cfg(not(windows))]
+    let mut files: Vec<PendingTreeFile> = Vec::new();
+    #[cfg(windows)]
     let mut files: Vec<(Vec<u8>, &'static str, PathBuf)> = Vec::new();
+    #[cfg(not(windows))]
+    let mut seeds: Vec<DirStatSeed> = Vec::new();
     let mut counted = 0u64;
     let mut bytes = 0u64;
     let mut max_mtime = if track_mtime { initial_mtime } else { None };
@@ -671,6 +759,7 @@ fn fingerprint_tree_inner(
             let entry = entry.map_err(|e| PrintFault::Unreadable(format!("{}: {e}", dir.display())))?;
             let name = entry.file_name();
             let name_text = name.to_string_lossy();
+            let is_utf8 = matches!(name_text, std::borrow::Cow::Borrowed(_));
             let rel = if rel_dir.is_empty() { name_text.to_string() } else { format!("{rel_dir}/{name_text}") };
             if skip(&rel, &name) {
                 continue;
@@ -687,7 +776,8 @@ fn fingerprint_tree_inner(
                 if counted > cap.entries {
                     return Err(PrintFault::OverCap);
                 }
-                entries.push((rel_bytes(&rel_dir, &name), "l", target.to_string_lossy().into_owned()));
+                let key = if is_utf8 { rel.into_bytes() } else { rel_bytes(&rel_dir, &name) };
+                entries.push((key, "l", target.to_string_lossy().into_owned()));
             } else if file_type.is_dir() {
                 if track_mtime {
                     fold_mtime_ns(&mut max_mtime, &meta);
@@ -698,8 +788,9 @@ fn fingerprint_tree_inner(
                         return Err(PrintFault::OverCap);
                     }
                 }
-                stack.push((path, rel.clone()));
-                entries.push((rel_bytes(&rel_dir, &name), "d", String::new()));
+                let key = if is_utf8 { rel.as_bytes().to_vec() } else { rel_bytes(&rel_dir, &name) };
+                stack.push((path, rel));
+                entries.push((key, "d", String::new()));
             } else if file_type.is_file() {
                 if track_mtime {
                     fold_mtime_ns(&mut max_mtime, &meta);
@@ -713,13 +804,54 @@ fn fingerprint_tree_inner(
                     return Err(PrintFault::OverCap);
                 }
                 let kind = if has_exec_bit(&meta) { "x" } else { "f" };
-                files.push((rel_bytes(&rel_dir, &name), kind, path));
+                let key = if is_utf8 { rel.into_bytes() } else { rel_bytes(&rel_dir, &name) };
+                #[cfg(not(windows))]
+                {
+                    let stamp_info = stat_ctx.map(|ctx| (InodeStamp::of(&meta), has_quiesced(&meta, ctx.now)));
+                    files.push((key, kind, path, stamp_info));
+                }
+                #[cfg(windows)]
+                files.push((key, kind, path));
             } else {
                 return Err(PrintFault::Unreadable(format!("{} is not a regular file", path.display())));
             }
         }
     }
+    #[cfg(not(windows))]
+    let hash_one = |rel: &[u8], kind: &'static str, path: &Path, stamp_info: Option<(InodeStamp, bool)>| {
+        if let (Some(ctx), Some((stamp, true))) = (stat_ctx, stamp_info) {
+            if let Some(digest) = (ctx.lookup)(path, stamp) {
+                return Ok(((rel.to_vec(), kind, HexKey::from_digest(&digest).to_string()), None));
+            }
+            let (mut file, open_meta) = crate::fsguard::open_regular_unfollowed(path)
+                .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+            let (sha, read_len) = digest_reader(&mut file)
+                .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+            let seed = (read_len == stamp.len
+                && InodeStamp::of(&open_meta) == stamp
+                && has_quiesced(&open_meta, ctx.now)
+                && file
+                    .metadata()
+                    .ok()
+                    .is_some_and(|after| {
+                        after.is_file() && InodeStamp::of(&after) == stamp && has_quiesced(&after, ctx.now)
+                    }))
+            .then(|| (path.to_path_buf(), sha.digest(), stamp));
+            return Ok(((rel.to_vec(), kind, sha.to_string()), seed));
+        }
+        let (sha, _) = digest_file(path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+        Ok::<_, PrintFault>(((rel.to_vec(), kind, sha.to_string()), None))
+    };
     if files.len() < PARALLEL_SCAN_MIN {
+        #[cfg(not(windows))]
+        for (rel, kind, path, stamp_info) in files {
+            let (entry, seed) = hash_one(&rel, kind, &path, stamp_info)?;
+            entries.push(entry);
+            if let Some(seed) = seed {
+                seeds.push(seed);
+            }
+        }
+        #[cfg(windows)]
         for (rel, kind, path) in files {
             let (sha, _) = digest_file(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
             entries.push((rel, kind, sha.to_string()));
@@ -742,10 +874,18 @@ fn fingerprint_tree_inner(
                         if i >= files.len() {
                             break;
                         }
-                        let (rel, kind, path) = &files[i];
-                        let res = digest_file(path)
-                            .map(|(sha, _)| (rel.clone(), *kind, sha.to_string()))
-                            .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())));
+                        #[cfg(not(windows))]
+                        let res = {
+                            let (rel, kind, path, stamp_info) = &files[i];
+                            hash_one(rel, kind, path, *stamp_info)
+                        };
+                        #[cfg(windows)]
+                        let res = {
+                            let (rel, kind, path) = &files[i];
+                            digest_file(path)
+                                .map(|(sha, _)| (rel.clone(), *kind, sha.to_string()))
+                                .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))
+                        };
                         if res.is_err() {
                             aborted.store(true, Ordering::Relaxed);
                         }
@@ -764,6 +904,15 @@ fn fingerprint_tree_inner(
             Ok::<_, PrintFault>(all)
         })?;
         results.sort_by_key(|(idx, _)| *idx);
+        #[cfg(not(windows))]
+        for (_, res) in results {
+            let (entry, seed) = res?;
+            entries.push(entry);
+            if let Some(seed) = seed {
+                seeds.push(seed);
+            }
+        }
+        #[cfg(windows)]
         for (_, res) in results {
             entries.push(res?);
         }
@@ -776,7 +925,14 @@ fn fingerprint_tree_inner(
         hasher.field(kind);
         hasher.field(value);
     }
-    Ok((HexKey::from_digest(&hasher.finish()), max_mtime))
+    #[cfg(not(windows))]
+    {
+        Ok((HexKey::from_digest(&hasher.finish()), max_mtime, seeds))
+    }
+    #[cfg(windows)]
+    {
+        Ok((HexKey::from_digest(&hasher.finish()), max_mtime))
+    }
 }
 
 /// The relative path as raw bytes (exact on Unix, lossy elsewhere).
