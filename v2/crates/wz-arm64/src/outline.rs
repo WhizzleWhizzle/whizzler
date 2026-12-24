@@ -46,7 +46,7 @@ struct TailKey {
 
 #[inline]
 fn candidate_net_saved(framed_bl: bool, words_len: usize, site_count: usize) -> usize {
-    let min_sites = if framed_bl && words_len < 4 { 6 } else { 2 };
+    let min_sites = if framed_bl && words_len < 4 { 4 } else { 2 };
     if site_count < min_sites {
         return 0;
     }
@@ -64,8 +64,9 @@ fn candidate_net_saved(framed_bl: bool, words_len: usize, site_count: usize) -> 
     gross_saved.saturating_sub(stub_cost)
 }
 
-/// Minimum tail length for framed `bl __wz_out_N; brk #1` stubs (3-inst tails
-/// additionally require `>= 6` sites in the profitability loop).
+/// Minimum tail length for framed `bl __wz_out_N; brk #1` stubs (`min_sites = 4`
+/// for 3-inst tails; the exact `gross_saved > stub_cost` check still prevents
+/// break-even or code-growing outlines).
 const MIN_FRAMED_BL_TAIL_INSTS: usize = 3;
 
 fn is_reserved_frame_gpr(r: u32) -> bool {
@@ -381,7 +382,7 @@ fn branch26_kind(format: ObjectFormat) -> RelocKind {
 }
 
 /// Per-function emission metadata used to enforce outlining safety invariants.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OutlineFuncMeta {
     pub code_end: u32,
     pub prolog_end: u32,
@@ -390,6 +391,12 @@ pub struct OutlineFuncMeta {
     pub has_literal_pool: bool,
     pub has_out_args: bool,
     pub(crate) is_cold: bool,
+    /// Byte ranges `[start, end)` of in-function non-code data (jump tables, literal pools,
+    /// raw data blobs, `Abs64` slots). Candidate cuts overlapping any range are rejected.
+    pub non_code_ranges: Vec<(u32, u32)>,
+    /// Resolved byte offsets of intra-function PC-relative label anchors (jump-table targets
+    /// and `adr` targets). Candidate cuts strictly before any target are rejected.
+    pub pc_rel_targets: Vec<u32>,
 }
 
 fn is_brk(w: u32) -> bool {
@@ -627,13 +634,13 @@ fn outline_module_tails_impl(
     let mut candidates: HashMap<TailKey, Vec<(usize, usize)>> = HashMap::new();
 
     for (fi, cf) in functions.iter().enumerate() {
-        let meta = metas[fi];
-        // Never rewrite functions with trailing literal pools, jump tables,
-        // shrink-wrapped CFI regions, unsafe LSDA EH tables, or non-instruction trailing data.
+        let meta = &metas[fi];
+        // Never rewrite functions with shrink-wrapped CFI regions, unsafe LSDA EH tables,
+        // non-instruction trailing data, or jump tables / literal pools missing range metadata.
+        // Functions whose jump tables / literal pools have explicit ranges are checked per-cut.
         if meta.code_end as usize != cf.bytes.len()
-            || meta.has_jump_table
             || meta.has_shrink_wrap
-            || meta.has_literal_pool
+            || ((meta.has_jump_table || meta.has_literal_pool) && meta.non_code_ranges.is_empty())
         {
             continue;
         }
@@ -741,7 +748,15 @@ fn outline_module_tails_impl(
         // Collect all internal branch targets `(src_word, tgt_word)`.
         let mut branches: Vec<(usize, usize)> = Vec::new();
         for (idx, &w) in words.iter().enumerate() {
-            if cf.relocs.iter().any(|r| r.offset == (idx * 4) as u32) {
+            let byte_off = (idx * 4) as u32;
+            if meta
+                .non_code_ranges
+                .iter()
+                .any(|&(rs, re)| byte_off < re && byte_off + 4 > rs)
+            {
+                continue;
+            }
+            if cf.relocs.iter().any(|r| r.offset == byte_off) {
                 continue;
             }
             if let Some(tgt) = decode_internal_branch_target(w, idx)
@@ -753,6 +768,20 @@ fn outline_module_tails_impl(
         }
 
         for cut in cut_lo..=(n - min_tail) {
+            let cut_byte = (cut * 4) as u32;
+            let end_byte = meta.code_end;
+            // Reject if the outlined slice overlaps any jump table, literal pool, or raw data range.
+            if meta
+                .non_code_ranges
+                .iter()
+                .any(|&(rs, re)| rs < end_byte && re > cut_byte)
+            {
+                continue;
+            }
+            // Reject if any jump-table or `adr` target lands past `cut_byte` (including `end_byte`).
+            if meta.pc_rel_targets.iter().any(|&t_off| t_off > cut_byte) {
+                continue;
+            }
             // Reject if any branch before `cut` lands strictly inside `(cut..n)`.
             if branches
                 .iter()
@@ -802,7 +831,6 @@ fn outline_module_tails_impl(
             if bad_page_pair {
                 continue;
             }
-            let cut_byte = (cut * 4) as u32;
             if format == ObjectFormat::Coff
                 && let UnwindRecord::WinArm64Unwind {
                     packed_or_xdata:
@@ -1028,6 +1056,8 @@ mod tests {
                 has_literal_pool: true,
                 has_out_args: false,
                 is_cold: false,
+                non_code_ranges: Vec::new(),
+                pc_rel_targets: Vec::new(),
             };
             2
         ];
@@ -1121,6 +1151,8 @@ mod tests {
                 has_literal_pool: false,
                 has_out_args: false,
                 is_cold: false,
+                non_code_ranges: Vec::new(),
+                pc_rel_targets: Vec::new(),
             })
             .collect();
 
@@ -1425,6 +1457,8 @@ mod tests {
             has_literal_pool: false,
             has_out_args: false,
             is_cold: false,
+            non_code_ranges: Vec::new(),
+            pc_rel_targets: Vec::new(),
         };
 
         // 1. Paired `adrp + add` panic sites with debug `inst_offsets` are outlined cleanly.
@@ -1848,5 +1882,133 @@ mod tests {
         for cf in &six_funcs {
             assert_eq!(cf.bytes.len(), 12, "4B prefix + 8B bl;brk = 12B");
         }
+    }
+
+    #[test]
+    fn cold_tails_outlines_after_earlier_jump_table_and_blocks_overlap_or_target() {
+        let nop = encode(&A64Inst::Nop);
+        let adrp_x0 = encode(&A64Inst::Adrp {
+            rd: Gpr::new(0),
+            pages: 0,
+        });
+        let add_x0 = encode(&A64Inst::add_imm(
+            crate::enc::AddSubOp::Add,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            0,
+        ));
+        let bl_word = 0x9400_0000u32;
+        let brk_1 = encode(&A64Inst::Brk { imm: 1 });
+        let panic_sym = ObjSymbolId(50);
+        let loc_sym = ObjSymbolId(77);
+        // Layout: [0..4) nop, [4..12) jump table data (even if bytes resemble branches),
+        //         [12..28) cold panic tail `adrp x0; add x0; bl panic; brk #1`.
+        let fake_b_into_tail = encode(&A64Inst::B { offset: 12 });
+        let words = [nop, fake_b_into_tail, nop, adrp_x0, add_x0, bl_word, brk_1];
+        let relocs = vec![
+            Relocation {
+                offset: 12,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64Page21,
+                addend: 0,
+            },
+            Relocation {
+                offset: 16,
+                symbol: loc_sym,
+                kind: RelocKind::Arm64PageOff12,
+                addend: 0,
+            },
+            Relocation {
+                offset: 20,
+                symbol: panic_sym,
+                kind: RelocKind::Arm64Call26,
+                addend: 0,
+            },
+        ];
+        let mk_fn = |id: u32| CompiledFunction {
+            func: FuncId::new(id),
+            bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            relocs: relocs.clone(),
+            align: 4,
+            unwind: frameless_stub_unwind(ObjectFormat::MachO),
+            inst_offsets: Vec::new(),
+        };
+
+        // 1. Jump table at [4..12) with target at cut boundary (12) still outlines [12..28).
+        let mut ok_funcs: Vec<CompiledFunction> = (0..4).map(mk_fn).collect();
+        let ok_metas = vec![
+            OutlineFuncMeta {
+                code_end: 28,
+                prolog_end: 4,
+                has_jump_table: true,
+                non_code_ranges: vec![(4, 12)],
+                pc_rel_targets: vec![12],
+                ..OutlineFuncMeta::default()
+            };
+            4
+        ];
+        let mut next_sym = 300u32;
+        let ok_out = outline_module_cold_tails(
+            &mut ok_funcs,
+            &ok_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+        );
+        assert_eq!(ok_out.len(), 1, "jump table before cold tail must allow outlining");
+        for cf in &ok_funcs {
+            assert_eq!(cf.bytes.len(), 20, "12B prefix/table + 8B bl;brk = 20B");
+        }
+
+        // 2. Jump table target strictly inside (12..28) blocks cutting across it.
+        let mut tgt_funcs: Vec<CompiledFunction> = (0..4).map(mk_fn).collect();
+        let tgt_metas = vec![
+            OutlineFuncMeta {
+                code_end: 28,
+                prolog_end: 4,
+                has_jump_table: true,
+                non_code_ranges: vec![(4, 12)],
+                pc_rel_targets: vec![20],
+                ..OutlineFuncMeta::default()
+            };
+            4
+        ];
+        assert!(
+            outline_module_cold_tails(
+                &mut tgt_funcs,
+                &tgt_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "jump table target strictly inside tail must block outlining"
+        );
+
+        // 3. Jump table / literal pool overlapping [12..28) blocks outlining.
+        let mut ov_funcs: Vec<CompiledFunction> = (0..4).map(mk_fn).collect();
+        let ov_metas = vec![
+            OutlineFuncMeta {
+                code_end: 28,
+                prolog_end: 4,
+                has_jump_table: true,
+                non_code_ranges: vec![(12, 20)],
+                pc_rel_targets: Vec::new(),
+                ..OutlineFuncMeta::default()
+            };
+            4
+        ];
+        assert!(
+            outline_module_cold_tails(
+                &mut ov_funcs,
+                &ov_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "non_code_ranges overlapping tail must block outlining"
+        );
     }
 }

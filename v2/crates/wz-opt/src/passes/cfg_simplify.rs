@@ -2217,6 +2217,10 @@ fn hoist_inst_before(func: &mut Function, iid: InstId, before: InstId) {
         let raw =
             func.insts[iid.index()].flags.raw() & !(InstFlags::NSW.raw() | InstFlags::NUW.raw());
         func.insts[iid.index()].flags = InstFlags(raw);
+    } else if matches!(op, Opcode::Shl | Opcode::LShr) {
+        let raw = func.insts[iid.index()].flags.raw()
+            & !(InstFlags::NSW.raw() | InstFlags::NUW.raw() | InstFlags::EXACT.raw());
+        func.insts[iid.index()].flags = InstFlags(raw);
     } else if matches!(
         op,
         Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FNeg | Opcode::FAbs | Opcode::FCmp
@@ -3138,8 +3142,9 @@ fn pair_to_inclusive_range(b1: RangeCheckBound, b2: RangeCheckBound) -> Option<(
     }
 }
 
-/// Checks if `b2`'s sole live/non-dead non-terminator instructions are pure `ConstInt` /
-/// `ConstZero` / `ICmp` / `FCmp` with no uses outside `b2`.
+/// Checks if `bb`'s sole live non-terminator instructions are pure constants, comparisons,
+/// or single-block-local bitwise/shift/cast ops (`And | LShr | Shl | Bitcast | ZExt`) with no
+/// uses outside `bb`.
 fn is_pure_branch_only_block(
     func: &Function,
     bb: BlockId,
@@ -3156,11 +3161,28 @@ fn is_pure_branch_only_block(
                 Opcode::ConstInt
                     | Opcode::ConstFloat
                     | Opcode::ConstZero
+                    | Opcode::And
+                    | Opcode::LShr
+                    | Opcode::Shl
+                    | Opcode::Bitcast
+                    | Opcode::ZExt
                     | Opcode::ICmp
                     | Opcode::FCmp
             )
         {
             return false;
+        }
+        if matches!(inst.op, Opcode::LShr | Opcode::Shl) {
+            let Some(bits) = func.value_type(inst.result).and_then(TypeId::int_bits) else {
+                return false;
+            };
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2
+                || !const_int_of(func, ValueId::new(ops[1]))
+                    .is_some_and(|(shift, _)| shift < u128::from(bits))
+            {
+                return false;
+            }
         }
         if inst.result.is_valid() {
             defs.push(inst.result);
@@ -3230,16 +3252,54 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
     if o1.len() < 2 || o2.len() < 2 {
         return None;
     }
-    let same_val = |a: u32, b: u32| -> bool {
+    fn same_pure_val(func: &Function, a: u32, b: u32, depth: u8) -> bool {
         let (va, vb) = (ValueId::new(a), ValueId::new(b));
         if va == vb {
             return true;
         }
         match (const_int_of(func, va), const_int_of(func, vb)) {
-            (Some((ca, ta)), Some((cb, tb))) => ca == cb && ta == tb,
-            _ => false,
+            (Some((ca, ta)), Some((cb, tb))) => return ca == cb && ta == tb,
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
         }
-    };
+        if depth == 0 || func.value_type(va) != func.value_type(vb) {
+            return false;
+        }
+        let (Some(ma), Some(mb)) = (func.value_meta(va), func.value_meta(vb)) else {
+            return false;
+        };
+        if ma.flags.contains(ValueFlags::IS_PARAM) || mb.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let (Some(ia), Some(ib)) = (func.insts.get(ma.def as usize), func.insts.get(mb.def as usize))
+        else {
+            return false;
+        };
+        if ia.op != ib.op
+            || ia.flags != ib.flags
+            || !matches!(
+                ia.op,
+                Opcode::And | Opcode::LShr | Opcode::Shl | Opcode::Bitcast | Opcode::ZExt
+            )
+        {
+            return false;
+        }
+        let oa = func.inst_raw_operands(ia);
+        let ob = func.inst_raw_operands(ib);
+        if oa.len() != ob.len() {
+            return false;
+        }
+        if ia.op == Opcode::And && oa.len() == 2 {
+            return (same_pure_val(func, oa[0], ob[0], depth - 1)
+                && same_pure_val(func, oa[1], ob[1], depth - 1))
+                || (same_pure_val(func, oa[0], ob[1], depth - 1)
+                    && same_pure_val(func, oa[1], ob[0], depth - 1));
+        }
+        oa.iter()
+            .zip(ob.iter())
+            .all(|(&xa, &xb)| same_pure_val(func, xa, xb, depth - 1))
+    }
+    let same_val = |a: u32, b: u32| -> bool { same_pure_val(func, a, b, 4) };
     let same_fval = |a: u32, b: u32| -> bool {
         let (va, vb) = (ValueId::new(a), ValueId::new(b));
         if va == vb {
@@ -8557,5 +8617,83 @@ mod tests {
             .unwrap();
         wz_ir::verify_function(&module, fid).unwrap();
         assert_eq!(module.defined_func(fid).unwrap().blocks.len(), 5);
+    }
+
+    #[test]
+    fn cfg_simplify_folds_diamond_with_local_bitcast_shift_mask_is_finite() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "is_finite_diamond_dup",
+            vec![wz_ir::TypeId::F64, wz_ir::TypeId::I1],
+            vec![wz_ir::TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let flag = fb.param(1);
+            let bb0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let t_bb = fb.create_block();
+            let f_bb = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let v1 = fb.const_int(wz_ir::TypeId::I64, 1);
+            let v2 = fb.const_int(wz_ir::TypeId::I64, 2);
+            fb.branch(flag, b1, b2);
+
+            for blk in [b1, b2] {
+                fb.switch_to_block(blk);
+                let bits = fb.cast(Opcode::Bitcast, x, wz_ir::TypeId::I64);
+                let sh52 = fb.const_int(wz_ir::TypeId::I64, 52);
+                let shr = fb.binop(Opcode::LShr, InstFlags::EXACT, bits, sh52);
+                let m = fb.const_int(wz_ir::TypeId::I64, 0x7ff);
+                let exp = fb.binop(Opcode::And, InstFlags::NONE, shr, m);
+                let c = fb.icmp(ICmpPred::Eq, exp, m);
+                fb.branch(c, t_bb, f_bb);
+            }
+
+            fb.switch_to_block(t_bb);
+            fb.ret(&[v1]);
+            fb.switch_to_block(f_bb);
+            fb.ret(&[v2]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert_eq!(f.blocks.len(), 3, "diamond with local bitcast/lshr/and must collapse");
+        for (val, flag, want) in [
+            (f64::INFINITY, false, 1i64),
+            (f64::NAN, true, 1),
+            (1.5, false, 2),
+            (-3.25, true, 2),
+        ] {
+            let mut interp = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default());
+            let res = interp
+                .run(
+                    fid,
+                    &[
+                        wz_ir::InterpValue::f64(val),
+                        wz_ir::InterpValue::bool_val(flag),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
+            );
+        }
     }
 }

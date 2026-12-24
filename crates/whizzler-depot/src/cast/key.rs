@@ -1,6 +1,7 @@
 //! The cast key (§11.8.2, D3.6): the portable key over eleven fields and the bound key,
 //! plus the build-shaping environment filter driven by the environment registry.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -149,18 +150,37 @@ impl RigProfile {
     }
 }
 
-/// Length-delimited list encoding for multi-valued fields: count, then each item.
-fn pack_items<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
-    let mut body = Vec::new();
-    let mut count = 0u64;
-    for item in items {
-        count += 1;
-        body.extend_from_slice(&(item.len() as u64).to_le_bytes());
-        body.extend_from_slice(item);
+fn os_bytes_cow(value: &OsStr) -> Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Cow::Borrowed(value.as_bytes())
     }
-    let mut out = count.to_le_bytes().to_vec();
-    out.extend(body);
-    out
+    #[cfg(not(unix))]
+    {
+        Cow::Owned(os_bytes(value))
+    }
+}
+
+/// Streams a length-delimited list encoding (`total_len`, `count`, then each
+/// `(item.len(), item)`) directly into `h`, matching `h.field(pack_items(items))`
+/// bit-for-bit without allocating intermediate `Vec<u8>` buffers.
+fn hash_packed_items<'a, I>(h: &mut Sha256, items: I)
+where
+    I: IntoIterator<Item = &'a [u8]> + Clone,
+{
+    let mut count = 0u64;
+    let mut total_len = 8u64;
+    for item in items.clone() {
+        count += 1;
+        total_len += 8 + item.len() as u64;
+    }
+    h.update(&total_len.to_le_bytes());
+    h.update(&count.to_le_bytes());
+    for item in items {
+        h.update(&(item.len() as u64).to_le_bytes());
+        h.update(item);
+    }
 }
 
 /// The portable key: tag, then the eleven fields of §11.8.2 in order.
@@ -170,21 +190,25 @@ pub(crate) fn portable_key(facts: &KeyFacts<'_>) -> HexKey {
     h.field(facts.head);
     h.field(facts.rel_cwd);
     h.field(facts.lock_bytes);
-    let words: Vec<Vec<u8>> = facts.cargo_words.iter().map(|w| os_bytes(w)).collect();
-    let mut args_items: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
-    args_items.extend(facts.config_args.iter().map(Vec::as_slice));
-    h.field(pack_items(args_items));
-    h.field(pack_items(std::iter::once(facts.profile.as_bytes()).chain(facts.targets.iter().map(|t| t.as_bytes()))));
-    h.field(pack_items([facts.compiler_banner.as_bytes(), facts.setup_print.as_bytes()]));
+    let words: Vec<Cow<'_, [u8]>> = facts.cargo_words.iter().map(|w| os_bytes_cow(w)).collect();
+    hash_packed_items(
+        &mut h,
+        words.iter().map(Cow::as_ref).chain(facts.config_args.iter().map(Vec::as_slice)),
+    );
+    hash_packed_items(
+        &mut h,
+        std::iter::once(facts.profile.as_bytes()).chain(facts.targets.iter().map(|t| t.as_bytes())),
+    );
+    hash_packed_items(&mut h, [facts.compiler_banner.as_bytes(), facts.setup_print.as_bytes()]);
     let size = facts.exe.size.to_le_bytes();
     let mtime = facts.exe.mtime_ns.to_le_bytes();
-    h.field(pack_items([facts.exe.path.as_slice(), &size, &mtime]));
-    h.field(pack_items(facts.shaping.iter().flat_map(|(n, v)| [n.as_bytes(), v.as_slice()])));
-    h.field(pack_items(facts.cargo_configs.iter().flat_map(|(p, c)| [p.as_bytes(), c.as_slice()])));
-    h.field(pack_items(facts.flag_files.iter().flat_map(|(p, sha)| [p.as_bytes(), sha.as_bytes()])));
+    hash_packed_items(&mut h, [facts.exe.path.as_slice(), &size, &mtime]);
+    hash_packed_items(&mut h, facts.shaping.iter().flat_map(|(n, v)| [n.as_bytes(), v.as_slice()]));
+    hash_packed_items(&mut h, facts.cargo_configs.iter().flat_map(|(p, c)| [p.as_bytes(), c.as_slice()]));
+    hash_packed_items(&mut h, facts.flag_files.iter().flat_map(|(p, sha)| [p.as_bytes(), sha.as_bytes()]));
     let release: &[u8] = facts.host.release.as_deref().unwrap_or(b"");
     let has_release: &[u8] = if facts.host.release.is_some() { b"1" } else { b"0" };
-    h.field(pack_items([facts.host.os.as_bytes(), facts.host.arch.as_bytes(), has_release, release]));
+    hash_packed_items(&mut h, [facts.host.os.as_bytes(), facts.host.arch.as_bytes(), has_release, release]);
     HexKey::from_digest(&h.finish())
 }
 
@@ -379,5 +403,33 @@ mod tests {
             .map(OsString::from)
             .collect();
         assert_eq!(config_arg_contents(&words, &work).len(), 2);
+    }
+
+    #[test]
+    fn cast_key_streaming_pack_matches_buffered_encoding() {
+        fn buffered_pack<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+            let mut body = Vec::new();
+            let mut count = 0u64;
+            for item in items {
+                count += 1;
+                body.extend_from_slice(&(item.len() as u64).to_le_bytes());
+                body.extend_from_slice(item);
+            }
+            let mut out = count.to_le_bytes().to_vec();
+            out.extend(body);
+            out
+        }
+        let cases: &[&[&[u8]]] = &[
+            &[],
+            &[b""],
+            &[b"build", b"--release", b"", b"alpha\0beta"],
+        ];
+        for case in cases {
+            let mut streamed = Sha256::new();
+            hash_packed_items(&mut streamed, case.iter().copied());
+            let mut buffered = Sha256::new();
+            buffered.field(buffered_pack(case.iter().copied()));
+            assert_eq!(streamed.finish(), buffered.finish());
+        }
     }
 }

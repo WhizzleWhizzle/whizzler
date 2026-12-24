@@ -475,7 +475,7 @@ fn raw_ids(paths: &[PathBuf]) -> (Vec<(PathBuf, whizzler_depot::HexKey)>, u64) {
     let mut ids = Vec::with_capacity(paths.len());
     let mut bytes = 0u64;
     for p in paths {
-        if let Ok((sha, len)) = depot_route::digest_file_memoized(p) {
+        if let Ok((sha, len)) = depot_route::digest_file_process_memoized(p) {
             ids.push((p.clone(), sha));
             bytes += len;
         }

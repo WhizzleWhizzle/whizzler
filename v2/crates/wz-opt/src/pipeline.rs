@@ -114,7 +114,7 @@ impl TargetCostModel {
             (OptLevel::Size, _) => 20,
             (OptLevel::Less, _) => 25,
             (OptLevel::Default, Tier::Cold) => 15,
-            (OptLevel::Default, Tier::Default) => 120,
+            (OptLevel::Default, Tier::Default) => 110,
             (OptLevel::Default, Tier::Hot) => 220,
             // Under -O3 with cold_tier, ColdTier blocks demote to -Os budgets!
             (OptLevel::Aggressive, Tier::Cold) => 20,
@@ -480,6 +480,9 @@ pub struct AnalysisCache {
     funcs: FxHashMap<FuncId, FunctionAnalysisCache>,
     call_graph: Option<CallGraph>,
     effects: Option<Arc<FxHashMap<FuncId, FnEffectSummary>>>,
+    cold_or_noreturn: Option<Arc<FxHashSet<FuncId>>>,
+    func_sigs: Option<Arc<FxHashMap<FuncId, Signature>>>,
+    readonly_funcs: Option<Arc<FxHashSet<FuncId>>>,
     heap_opt_summary: Option<Arc<HeapOptSummary>>,
     extern_nounwind: Option<Arc<FxHashSet<String>>>,
 }
@@ -513,9 +516,19 @@ impl AnalysisCache {
         if !preserved.contains(PreservedAnalyses::CALL_GRAPH) {
             self.call_graph = None;
             self.heap_opt_summary = None;
+            self.cold_or_noreturn = None;
+        }
+        if !preserved.contains(PreservedAnalyses::CFG) {
+            self.cold_or_noreturn = None;
+        }
+        if preserved != PreservedAnalyses::ALL {
+            self.readonly_funcs = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
+            self.cold_or_noreturn = None;
+            self.func_sigs = None;
+            self.readonly_funcs = None;
         }
     }
 
@@ -534,9 +547,14 @@ impl AnalysisCache {
         if !preserved.contains(PreservedAnalyses::CALL_GRAPH) {
             self.call_graph = None;
             self.heap_opt_summary = None;
+            self.cold_or_noreturn = None;
+            self.func_sigs = None;
+            self.readonly_funcs = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
+            self.cold_or_noreturn = None;
+            self.readonly_funcs = None;
         }
     }
 
@@ -628,6 +646,28 @@ impl AnalysisCache {
 
     pub(crate) fn effects_if_cached(&self) -> Option<&FxHashMap<FuncId, FnEffectSummary>> {
         self.effects.as_deref()
+    }
+
+    pub(crate) fn cold_or_noreturn_arc(&mut self, module: &Module) -> Arc<FxHashSet<FuncId>> {
+        Arc::clone(self.cold_or_noreturn.get_or_insert_with(|| {
+            Arc::new(crate::analysis::callgraph::compute_cold_or_noreturn_funcs(
+                module,
+            ))
+        }))
+    }
+
+    pub(crate) fn func_sigs_arc(&mut self, module: &Module) -> Arc<FxHashMap<FuncId, Signature>> {
+        Arc::clone(
+            self.func_sigs
+                .get_or_insert_with(|| Arc::new(compute_defined_func_sigs(module))),
+        )
+    }
+
+    pub(crate) fn readonly_funcs_arc(&mut self, module: &Module) -> Arc<FxHashSet<FuncId>> {
+        Arc::clone(
+            self.readonly_funcs
+                .get_or_insert_with(|| Arc::new(crate::passes::licm::compute_readonly_funcs(module))),
+        )
     }
 
     pub(crate) fn heap_opt_summary_arc(&mut self, module: &Module) -> Arc<HeapOptSummary> {
@@ -1294,6 +1334,7 @@ impl OptPipeline {
                                 &mut timer,
                                 &mut stats,
                                 false,
+                                false,
                             )?;
                             if self.config.verify_each {
                                 verify_module(module).map_err(|errs| OptError::VerifyFailed {
@@ -1407,6 +1448,44 @@ impl OptPipeline {
                     let fn_count = module.functions.len();
                     let all_indices: Vec<usize> = (0..fn_count).collect();
                     let total_insts: usize = module.functions.iter().map(|f| f.insts.len()).sum();
+                    if parallel_opt_eligible(self.config.threads, fn_count, total_insts) {
+                        // Only fuse `pass + cleanup` when `cleanup` does not rely on any
+                        // module summary that `pass` can invalidate (`heap_opt_summary`,
+                        // `cold_or_noreturn`, `readonly_funcs`); `effects` and `func_sigs`
+                        // are invariant across `FunctionPass`es.
+                        let summary_barrier_safe = (cache.effects.is_some()
+                            || pass_needs_module_effects(pass.name())
+                            || !cleanup.iter().any(|c| pass_needs_module_effects(c.name())))
+                            && (cache.func_sigs.is_some()
+                                || pass_needs_func_sigs(pass.name())
+                                || !cleanup.iter().any(|c| pass_needs_func_sigs(c.name())))
+                            && !cleanup.iter().any(|c| {
+                                pass_needs_cold_or_noreturn(c.name())
+                                    || pass_needs_readonly_funcs(c.name())
+                                    || pass_needs_heap_opt_summary(c.name())
+                            });
+                        if !self.config.verify_each && !cleanup.is_empty() && summary_barrier_safe {
+                            let mut fused: Vec<&dyn FunctionPass> =
+                                Vec::with_capacity(1 + cleanup.len());
+                            fused.push(pass.as_ref());
+                            for c in cleanup {
+                                fused.push(c.as_ref());
+                            }
+                            run_function_passes_parallel(
+                                &fused,
+                                &all_indices,
+                                module,
+                                &self.config,
+                                &mut cache,
+                                &mut timer,
+                                &mut stats,
+                                false,
+                                true,
+                            )?;
+                            stage_idx += 1;
+                            continue;
+                        }
+                    }
                     let dirty_indices =
                         if parallel_opt_eligible(self.config.threads, fn_count, total_insts) {
                             run_function_passes_parallel(
@@ -1418,20 +1497,21 @@ impl OptPipeline {
                                 &mut timer,
                                 &mut stats,
                                 true,
+                                false,
                             )?
                         } else {
-                        run_single_function_pass_seq(
-                            pass.as_ref(),
-                            &all_indices,
-                            module,
-                            &self.config,
-                            &mut cache,
-                            &mut placeholder,
-                            &mut timer,
-                            &mut stats,
-                            true,
-                        )?
-                    };
+                            run_single_function_pass_seq(
+                                pass.as_ref(),
+                                &all_indices,
+                                module,
+                                &self.config,
+                                &mut cache,
+                                &mut placeholder,
+                                &mut timer,
+                                &mut stats,
+                                true,
+                            )?
+                        };
                     if self.config.verify_each {
                         verify_module(module).map_err(|errs| OptError::VerifyFailed {
                             pass: pass.name().to_owned(),
@@ -1642,7 +1722,7 @@ fn has_cold_tier_trigger(func: &Function) -> bool {
 
 #[inline]
 fn pass_needs_func_sigs(name: &str) -> bool {
-    name == "tail_rec"
+    matches!(name, "tail_rec" | "sroa-mem2reg")
 }
 
 #[inline]
@@ -1778,19 +1858,17 @@ fn run_single_function_pass_seq(
     }
 
     let shared_cold = if pass_needs_cold_or_noreturn(pass.name()) {
-        Some(Arc::new(
-            crate::analysis::callgraph::compute_cold_or_noreturn_funcs(module),
-        ))
+        Some(cache.cold_or_noreturn_arc(module))
     } else {
         None
     };
     let shared_sigs = if pass_needs_func_sigs(pass.name()) {
-        Some(Arc::new(compute_defined_func_sigs(module)))
+        Some(cache.func_sigs_arc(module))
     } else {
         None
     };
     let shared_ro = if pass_needs_readonly_funcs(pass.name()) {
-        Some(Arc::new(crate::passes::licm::compute_readonly_funcs(module)))
+        Some(cache.readonly_funcs_arc(module))
     } else {
         None
     };
@@ -1850,9 +1928,11 @@ fn run_function_passes_parallel(
     timer: &mut OptTimer,
     stats: &mut PassStats,
     track_dirty: bool,
+    gate_rest_on_first: bool,
 ) -> Result<Vec<usize>, OptError> {
     debug_assert!(!passes.is_empty());
     debug_assert!(!track_dirty || passes.len() == 1);
+    debug_assert!(!gate_rest_on_first || !track_dirty);
 
     // Precompute shared read-only module summaries while `module.functions` is still intact,
     // computing each summary lazily ONLY if at least one pass in `passes` requires it.
@@ -1873,13 +1953,13 @@ fn run_function_passes_parallel(
             }
         }
         if pass_needs_cold_or_noreturn(name) && shared_cold.is_none() {
-            shared_cold = Some(Arc::new(crate::analysis::callgraph::compute_cold_or_noreturn_funcs(module)));
+            shared_cold = Some(cache.cold_or_noreturn_arc(module));
         }
         if pass_needs_func_sigs(name) && shared_sigs.is_none() {
-            shared_sigs = Some(Arc::new(compute_defined_func_sigs(module)));
+            shared_sigs = Some(cache.func_sigs_arc(module));
         }
         if pass_needs_readonly_funcs(name) && shared_ro.is_none() {
-            shared_ro = Some(Arc::new(crate::passes::licm::compute_readonly_funcs(module)));
+            shared_ro = Some(cache.readonly_funcs_arc(module));
         }
         if pass_needs_heap_opt_summary(name) && shared_heap_opt.is_none() {
             shared_heap_opt = Some(cache.heap_opt_summary_arc(module));
@@ -1965,6 +2045,9 @@ fn run_function_passes_parallel(
         first_err: Option<(usize, usize, OptError)>,
         dirty: Vec<usize>,
         invalidated_call_graph: bool,
+        invalidated_cfg: bool,
+        any_changed: bool,
+        executed_passes: usize,
     }
 
     let run_bucket = |mut items: Vec<(usize, Function, FunctionAnalysisCache)>,
@@ -1988,6 +2071,9 @@ fn run_function_passes_parallel(
         let mut first_err: Option<(usize, usize, OptError)> = None;
         let mut dirty = Vec::new();
         let mut invalidated_call_graph = false;
+        let mut invalidated_cfg = false;
+        let mut any_changed = false;
+        let mut executed_passes = 0usize;
 
         for (fi, func, fcache) in &mut items {
             for (pi, pass) in passes_ref.iter().enumerate() {
@@ -2006,6 +2092,7 @@ fn run_function_passes_parallel(
                 fcache.set_heap_opt_summary(None);
                 match res {
                     Ok(preserved) => {
+                        executed_passes += 1;
                         if let Some(dt) = dt {
                             timings[pi].0 += dt;
                             timings[pi].1 += 1;
@@ -2014,13 +2101,22 @@ fn run_function_passes_parallel(
                                 timings[pi].3 += 1;
                             }
                         }
-                        if track_dirty && preserved != PreservedAnalyses::ALL {
-                            dirty.push(*fi);
+                        if preserved != PreservedAnalyses::ALL {
+                            any_changed = true;
+                            if track_dirty {
+                                dirty.push(*fi);
+                            }
                         }
                         let eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
                         fcache.invalidate(eff_preserved);
                         if !eff_preserved.contains(PreservedAnalyses::CALL_GRAPH) {
                             invalidated_call_graph = true;
+                        }
+                        if !eff_preserved.contains(PreservedAnalyses::CFG) {
+                            invalidated_cfg = true;
+                        }
+                        if gate_rest_on_first && pi == 0 && preserved == PreservedAnalyses::ALL {
+                            break;
                         }
                     }
                     Err(details) => {
@@ -2047,6 +2143,9 @@ fn run_function_passes_parallel(
             first_err,
             dirty,
             invalidated_call_graph,
+            invalidated_cfg,
+            any_changed,
+            executed_passes,
         }
     };
 
@@ -2072,9 +2171,15 @@ fn run_function_passes_parallel(
     let mut best_err: Option<(usize, usize, OptError)> = None;
     let mut dirty_indices = Vec::new();
     let mut any_invalidated_cg = false;
+    let mut any_invalidated_cfg = false;
+    let mut any_changed = false;
+    let mut total_executed = 0usize;
 
     for outcome in outcomes {
         any_invalidated_cg |= outcome.invalidated_call_graph;
+        any_invalidated_cfg |= outcome.invalidated_cfg;
+        any_changed |= outcome.any_changed;
+        total_executed += outcome.executed_passes;
         if let Some((pi, fi, err)) = outcome.first_err {
             let take_err = match &best_err {
                 None => true,
@@ -2105,13 +2210,20 @@ fn run_function_passes_parallel(
     if any_invalidated_cg {
         cache.call_graph = None;
         cache.heap_opt_summary = None;
+        cache.cold_or_noreturn = None;
+    }
+    if any_invalidated_cfg {
+        cache.cold_or_noreturn = None;
+    }
+    if any_changed {
+        cache.readonly_funcs = None;
     }
 
     if let Some((_, _, err)) = best_err {
         return Err(err);
     }
 
-    stats.passes_executed += passes.len() * active_indices.len();
+    stats.passes_executed += total_executed;
     if track_dirty {
         dirty_indices.sort_unstable();
     }
@@ -2161,6 +2273,7 @@ fn run_cleanup_passes(
                     cache,
                     timer,
                     stats,
+                    false,
                     false,
                 )?;
                 if config.verify_each {
@@ -2899,7 +3012,7 @@ mod tests {
         let tm = TargetCostModel::from_target(arm64);
         assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Default, 650), 150);
         assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 550);
-        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 120);
+        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 110);
         assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Hot, 220), 220);
     }
 }

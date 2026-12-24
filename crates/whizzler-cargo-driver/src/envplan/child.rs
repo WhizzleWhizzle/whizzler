@@ -3,6 +3,8 @@
 //! A snapshot of the process environment plus the changes made to it, kept as an
 //! ordered list of pairs. On Windows names compare case-insensitively, as the OS does.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 
 /// The environment a child process will receive.
@@ -31,6 +33,26 @@ fn name_has_prefix(name: &OsStr, prefix: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
+#[derive(Hash, PartialEq, Eq)]
+enum EnvIndexKey {
+    AsciiFolded(String),
+    Raw(OsString),
+}
+
+#[cfg(windows)]
+fn env_index_key(name: &OsStr) -> EnvIndexKey {
+    match name.to_str() {
+        Some(s) => EnvIndexKey::AsciiFolded(s.to_ascii_lowercase()),
+        None => EnvIndexKey::Raw(name.to_os_string()),
+    }
+}
+
+#[cfg(not(windows))]
+fn env_index_key(name: &OsStr) -> OsString {
+    name.to_os_string()
+}
+
 impl ConductorEnv {
     /// Snapshot of the process env (OsString pairs).
     pub fn inherit() -> ConductorEnv {
@@ -39,9 +61,32 @@ impl ConductorEnv {
 
     /// An environment made of exactly these pairs (later duplicates win).
     pub fn seeded_with(pairs: impl IntoIterator<Item = (OsString, OsString)>) -> ConductorEnv {
-        let mut env = ConductorEnv::default();
-        for (k, v) in pairs {
-            env.set(k, v);
+        let iter = pairs.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut env = ConductorEnv { pairs: Vec::with_capacity(lower) };
+        let mut index = None;
+        for (k, v) in iter {
+            if lower <= 16 && env.pairs.len() < 16 && index.is_none() {
+                env.set(k, v);
+                continue;
+            }
+            let map = index.get_or_insert_with(|| {
+                let mut m = HashMap::with_capacity(env.pairs.len().max(lower));
+                for (idx, (name, _)) in env.pairs.iter().enumerate() {
+                    m.insert(env_index_key(name), idx);
+                }
+                m
+            });
+            match map.entry(env_index_key(&k)) {
+                Entry::Occupied(entry) => {
+                    env.pairs[*entry.get()].1 = v;
+                }
+                Entry::Vacant(entry) => {
+                    let idx = env.pairs.len();
+                    entry.insert(idx);
+                    env.pairs.push((k, v));
+                }
+            }
         }
         env
     }
@@ -145,5 +190,22 @@ mod tests {
         env.set("EMPTY", "");
         assert_eq!(env.text("EMPTY"), None);
         assert_eq!(env.text("WHIZZLER_HOME"), Some("/h"));
+    }
+
+    #[test]
+    fn child_env_seeded_with_dedups_large_env_preserving_order_and_last_write() {
+        let mut pairs: Vec<(OsString, OsString)> = (0..32)
+            .map(|i| (OsString::from(format!("VAR_{i:02}")), OsString::from(format!("v{i}"))))
+            .collect();
+        pairs.push((OsString::from("VAR_02"), OsString::from("updated-2")));
+        pairs.push((OsString::from("VAR_25"), OsString::from("updated-25")));
+        #[cfg(windows)]
+        pairs.push((OsString::from("var_03"), OsString::from("updated-3-case")));
+        let env = ConductorEnv::seeded_with(pairs);
+        assert_eq!(env.as_pairs().len(), 32);
+        assert_eq!(env.as_pairs()[2], (OsString::from("VAR_02"), OsString::from("updated-2")));
+        assert_eq!(env.as_pairs()[25], (OsString::from("VAR_25"), OsString::from("updated-25")));
+        #[cfg(windows)]
+        assert_eq!(env.as_pairs()[3], (OsString::from("VAR_03"), OsString::from("updated-3-case")));
     }
 }

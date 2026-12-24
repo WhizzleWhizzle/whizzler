@@ -944,7 +944,10 @@ fn forward_sret_staging_slots(
                         let sig = if callee == func.id {
                             Some(&func.sig)
                         } else {
-                            module.and_then(|m| m.func_signature(callee))
+                            analyses
+                                .func_sigs()
+                                .and_then(|sigs| sigs.get(&callee))
+                                .or_else(|| module.and_then(|m| m.func_signature(callee)))
                         };
                         sig.and_then(|s| s.sret_index())
                     }

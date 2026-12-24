@@ -231,6 +231,10 @@ pub struct AsmOutput {
     pub pool_islands: usize,
     /// Resolved `(ir_raw, byte_offset)` pairs recorded via [`Assembler::mark_debug_inst`].
     pub debug_offsets: Vec<(u32, u32)>,
+    /// Byte ranges `[start, end)` of in-function non-code data (`JumpTable`, `Pool`, `Bytes`, `Abs64`).
+    pub non_code_ranges: Vec<(u32, u32)>,
+    /// Resolved byte offsets of intra-function PC-relative label targets (`JumpTable` targets, `Adr`).
+    pub pc_rel_targets: Vec<u32>,
     labels: Vec<Option<u32>>,
     item_offs: Vec<u32>,
 }
@@ -881,6 +885,8 @@ impl Assembler {
 
         let mut code = Vec::with_capacity(total as usize);
         let mut relocs = Vec::new();
+        let mut non_code_ranges = Vec::new();
+        let mut pc_rel_targets = Vec::new();
         let mut debug_offsets: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
         let mut da_idx = 0usize;
         let put = |code: &mut Vec<u8>, w: u32| code.extend_from_slice(&w.to_le_bytes());
@@ -924,7 +930,9 @@ impl Assembler {
                     put(&mut code, word);
                 }
                 Item::Adr { rd, target } => {
-                    let disp = i64::from(label_offs[target.0 as usize].unwrap()) - i64::from(off);
+                    let t_off = label_offs[target.0 as usize].unwrap();
+                    pc_rel_targets.push(t_off);
+                    let disp = i64::from(t_off) - i64::from(off);
                     let word = try_encode(&A64Inst::Adr {
                         rd: *rd,
                         offset: disp as i32,
@@ -961,9 +969,15 @@ impl Assembler {
                         symbol: *sym,
                         addend: *addend,
                     });
+                    non_code_ranges.push((off, off + 8));
                     code.extend_from_slice(&[0; 8]);
                 }
-                Item::Bytes(b) => code.extend_from_slice(b),
+                Item::Bytes(b) => {
+                    if !b.is_empty() {
+                        non_code_ranges.push((off, off + b.len() as u32));
+                    }
+                    code.extend_from_slice(b);
+                }
                 Item::Align { align } => {
                     let pad = (align - off % align) % align;
                     let nop = encode(&A64Inst::Nop);
@@ -976,17 +990,27 @@ impl Assembler {
                 }
                 Item::JumpTable { base, targets } => {
                     let b = i64::from(label_offs[base.0 as usize].unwrap());
+                    if !targets.is_empty() {
+                        non_code_ranges.push((off, off + 4 * targets.len() as u32));
+                    }
                     for t in targets {
-                        let d = i64::from(label_offs[t.0 as usize].unwrap()) - b;
+                        let t_off = label_offs[t.0 as usize].unwrap();
+                        pc_rel_targets.push(t_off);
+                        let d = i64::from(t_off) - b;
                         put(&mut code, d as i32 as u32);
                     }
                 }
                 Item::Pool { entries, align } => {
                     let pad = (align - off % align) % align;
                     code.resize(code.len() + pad as usize, 0);
+                    let mut end_pool = off + pad;
                     for &e in entries {
                         let pe = &self.entries[e as usize];
                         code.extend_from_slice(&pe.bytes[..pe.len as usize]);
+                        end_pool += u32::from(pe.len);
+                    }
+                    if end_pool > off {
+                        non_code_ranges.push((off, end_pool));
                     }
                 }
             }
@@ -1011,6 +1035,10 @@ impl Assembler {
         {
             relocs.sort_by_key(|r| (r.offset, r.kind));
         }
+        if pc_rel_targets.len() > 1 {
+            pc_rel_targets.sort_unstable();
+            pc_rel_targets.dedup();
+        }
         Ok(AsmOutput {
             code,
             relocs,
@@ -1018,6 +1046,8 @@ impl Assembler {
             relaxed_branches: relaxed.iter().filter(|&&r| r).count(),
             pool_islands: self.pool_islands,
             debug_offsets,
+            non_code_ranges,
+            pc_rel_targets,
             labels: label_offs,
             item_offs,
         })
@@ -1035,161 +1065,12 @@ impl Assembler {
     /// - Enforces signed 7-bit scaled offset bounds (`[-256, 252]` for 32-bit, `[-512, 504]` for 64-bit,
     ///   `[-1024, 1008]` for 128-bit).
     /// - Never fuses any instruction starting at byte offset `< min_byte_offset`.
-    /// - Zero heap allocations when no pair can be fused.
-    /// - Remaps `debug_anchors` cleanly when two `Item::Word` entries collapse into one.
+    /// - Zero heap allocations (compacts `self.items` and `self.debug_anchors` in place).
     pub fn peephole_pair_ldst(&mut self, min_byte_offset: usize) {
-        if self.items.len() < 2 {
+        let n = self.items.len();
+        if n < 2 {
             return;
         }
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum LdStKind {
-            LdrX,
-            StrX,
-            LdrW,
-            StrW,
-            LdrS,
-            StrS,
-            LdrD,
-            StrD,
-            LdrQ,
-            StrQ,
-        }
-        #[inline]
-        fn decode_ldst(w: u32) -> Option<(LdStKind, u8, u8, i32)> {
-            let rt = (w & 0x1f) as u8;
-            let rn = ((w >> 5) & 0x1f) as u8;
-            // Unsigned-offset LDR/STR (GPR and SIMD/FP): bits [31:22]
-            match w & 0xffc0_0000 {
-                0xf940_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 8;
-                    return Some((LdStKind::LdrX, rt, rn, off));
-                }
-                0xf900_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 8;
-                    return Some((LdStKind::StrX, rt, rn, off));
-                }
-                0xb940_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 4;
-                    return Some((LdStKind::LdrW, rt, rn, off));
-                }
-                0xb900_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 4;
-                    return Some((LdStKind::StrW, rt, rn, off));
-                }
-                0xbd40_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 4;
-                    return Some((LdStKind::LdrS, rt, rn, off));
-                }
-                0xbd00_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 4;
-                    return Some((LdStKind::StrS, rt, rn, off));
-                }
-                0xfd40_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 8;
-                    return Some((LdStKind::LdrD, rt, rn, off));
-                }
-                0xfd00_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 8;
-                    return Some((LdStKind::StrD, rt, rn, off));
-                }
-                0x3dc0_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 16;
-                    return Some((LdStKind::LdrQ, rt, rn, off));
-                }
-                0x3d80_0000 => {
-                    let off = (((w >> 10) & 0xfff) as i32) * 16;
-                    return Some((LdStKind::StrQ, rt, rn, off));
-                }
-                _ => {}
-            }
-            // Unscaled LDUR/STUR (GPR and SIMD/FP): bits [31:21] and [11:10] == 0b00
-            let imm9 = ((((w >> 12) & 0x1ff) as i32) << 23) >> 23;
-            match w & 0xffe0_0c00 {
-                0xf840_0000 => Some((LdStKind::LdrX, rt, rn, imm9)),
-                0xf800_0000 => Some((LdStKind::StrX, rt, rn, imm9)),
-                0xb840_0000 => Some((LdStKind::LdrW, rt, rn, imm9)),
-                0xb800_0000 => Some((LdStKind::StrW, rt, rn, imm9)),
-                0xbc40_0000 => Some((LdStKind::LdrS, rt, rn, imm9)),
-                0xbc00_0000 => Some((LdStKind::StrS, rt, rn, imm9)),
-                0xfc40_0000 => Some((LdStKind::LdrD, rt, rn, imm9)),
-                0xfc00_0000 => Some((LdStKind::StrD, rt, rn, imm9)),
-                0x3cc0_0000 => Some((LdStKind::LdrQ, rt, rn, imm9)),
-                0x3c80_0000 => Some((LdStKind::StrQ, rt, rn, imm9)),
-                _ => None,
-            }
-        }
-        #[inline]
-        fn try_pair_ldst(w1: u32, w2: u32) -> Option<u32> {
-            let (k1, rt1, rn1, off1) = decode_ldst(w1)?;
-            let (k2, rt2, rn2, off2) = decode_ldst(w2)?;
-            if k1 != k2 || rn1 != rn2 {
-                return None;
-            }
-            let (step, min_off, max_off, is_load, is_fp) = match k1 {
-                LdStKind::LdrX => (8, -512, 504, true, false),
-                LdStKind::StrX => (8, -512, 504, false, false),
-                LdStKind::LdrW => (4, -256, 252, true, false),
-                LdStKind::StrW => (4, -256, 252, false, false),
-                LdStKind::LdrS => (4, -256, 252, true, true),
-                LdStKind::StrS => (4, -256, 252, false, true),
-                LdStKind::LdrD => (8, -512, 504, true, true),
-                LdStKind::StrD => (8, -512, 504, false, true),
-                LdStKind::LdrQ => (16, -1024, 1008, true, true),
-                LdStKind::StrQ => (16, -1024, 1008, false, true),
-            };
-            let pair = if off2 == off1 + step {
-                let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || rt1 != rn1));
-                safe.then_some((rt1, rt2, off1))
-            } else if off1 == off2 + step {
-                let safe =
-                    !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || (rt1 != rn1 && rt2 != rn1)));
-                safe.then_some((rt2, rt1, off2))
-            } else {
-                None
-            };
-            let (pa, pb, base_off) = pair?;
-            if base_off % step != 0 || base_off < min_off || base_off > max_off {
-                return None;
-            }
-            let gpr_rn = |r: u8| if r == 31 { Gpr::SP } else { Gpr::new(r) };
-            let inst = if is_fp {
-                let size = match k1 {
-                    LdStKind::LdrS | LdStKind::StrS => FpMemSize::S,
-                    LdStKind::LdrD | LdStKind::StrD => FpMemSize::D,
-                    LdStKind::LdrQ | LdStKind::StrQ => FpMemSize::Q,
-                    _ => unreachable!(),
-                };
-                A64Inst::LoadStorePairFp {
-                    load: is_load,
-                    size,
-                    rt: VReg::new(pa),
-                    rt2: VReg::new(pb),
-                    rn: gpr_rn(rn1),
-                    mode: crate::enc::inst::PairMode::Offset,
-                    offset: base_off as i16,
-                }
-            } else {
-                let pair_op = match k1 {
-                    LdStKind::LdrX => crate::enc::inst::PairOp::LdpX,
-                    LdStKind::StrX => crate::enc::inst::PairOp::StpX,
-                    LdStKind::LdrW => crate::enc::inst::PairOp::LdpW,
-                    LdStKind::StrW => crate::enc::inst::PairOp::StpW,
-                    _ => unreachable!(),
-                };
-                let gpr_rt = |r: u8| if r == 31 { Gpr::ZR } else { Gpr::new(r) };
-                A64Inst::LoadStorePair {
-                    op: pair_op,
-                    rt: gpr_rt(pa),
-                    rt2: gpr_rt(pb),
-                    rn: gpr_rn(rn1),
-                    mode: crate::enc::inst::PairMode::Offset,
-                    offset: base_off as i16,
-                }
-            };
-            Some(encode(&inst))
-        }
-
-        let n = self.items.len();
         // Zero-allocation fast pre-scan: return immediately if no eligible pair exists.
         let mut byte_off = 0usize;
         let mut first_fuse: Option<(usize, u32)> = None;
@@ -1208,56 +1089,67 @@ impl Assembler {
             return;
         };
 
-        let mut new_items: Vec<Item> = Vec::with_capacity(n - 1);
-        let has_anchors = !self.debug_anchors.is_empty();
-        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
-        for k in 0..first_i {
-            if has_anchors {
-                idx_map[k] = k as u32;
-            }
-            new_items.push(self.items[k].clone());
-        }
-        if has_anchors {
-            idx_map[first_i] = new_items.len() as u32;
-            idx_map[first_i + 1] = new_items.len() as u32;
-        }
-        new_items.push(Item::Word(first_word));
-        let mut i = first_i + 2;
+        let mut da_read = self.debug_anchors.partition_point(|a| (a.0 as usize) < first_i);
+        let mut da_write = da_read;
+        let mut write_idx = first_i;
+        let mut read_idx = first_i;
 
-        while i < n {
-            if has_anchors {
-                idx_map[i] = new_items.len() as u32;
-            }
-            if i + 1 < n
-                && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
-                && let Some(fused) = try_pair_ldst(*w1, *w2)
+        // First fused pair at `first_i`, `first_i + 1`.
+        drain_anchors_to(
+            &mut self.debug_anchors,
+            &mut da_read,
+            &mut da_write,
+            (first_i + 1) as u32,
+            write_idx as u32,
+        );
+        self.items[write_idx] = Item::Word(first_word);
+        write_idx += 1;
+        read_idx += 2;
+
+        while read_idx < n {
+            let fused_opt = if read_idx + 1 < n
+                && let (Item::Word(w1), Item::Word(w2)) =
+                    (&self.items[read_idx], &self.items[read_idx + 1])
             {
-                if has_anchors {
-                    idx_map[i + 1] = new_items.len() as u32;
+                try_pair_ldst(*w1, *w2)
+            } else {
+                None
+            };
+            if let Some(fused) = fused_opt {
+                drain_anchors_to(
+                    &mut self.debug_anchors,
+                    &mut da_read,
+                    &mut da_write,
+                    (read_idx + 1) as u32,
+                    write_idx as u32,
+                );
+                self.items[write_idx] = Item::Word(fused);
+                write_idx += 1;
+                read_idx += 2;
+            } else {
+                drain_anchors_to(
+                    &mut self.debug_anchors,
+                    &mut da_read,
+                    &mut da_write,
+                    read_idx as u32,
+                    write_idx as u32,
+                );
+                if write_idx != read_idx {
+                    self.items.swap(write_idx, read_idx);
                 }
-                new_items.push(Item::Word(fused));
-                i += 2;
-                continue;
+                write_idx += 1;
+                read_idx += 1;
             }
-            new_items.push(self.items[i].clone());
-            i += 1;
         }
-        if has_anchors {
-            idx_map[n] = new_items.len() as u32;
-            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
-            for &(old_idx, ir_raw) in &self.debug_anchors {
-                let new_idx = idx_map[(old_idx as usize).min(n)];
-                if let Some(last) = remapped.last_mut()
-                    && last.0 == new_idx
-                {
-                    last.1 = ir_raw;
-                } else {
-                    remapped.push((new_idx, ir_raw));
-                }
-            }
-            self.debug_anchors = remapped;
-        }
-        self.items = new_items;
+        drain_anchors_to(
+            &mut self.debug_anchors,
+            &mut da_read,
+            &mut da_write,
+            u32::MAX,
+            write_idx as u32,
+        );
+        self.debug_anchors.truncate(da_write);
+        self.items.truncate(write_idx);
     }
 
     /// Post-regalloc peephole pass fusing adjacent `Item::Word`
@@ -1708,86 +1600,16 @@ impl Assembler {
     /// Post-regalloc peephole pass that removes redundant `mov wR, wR` (`orr wR, wzr, wR`)
     /// immediately following an `Item::Word` instruction that already guarantees bits `63..32`
     /// of `xR` are zero (any 32-bit GPR write such as `umov w`, `fmov w`, `ldrb`/`ldrh`/`ldr w`,
-    /// `ldp w`, 32-bit ALU/bitfield/csel/data-proc, or 64-bit `clz`/`cls xR, xN`).
+    /// `ldp w`, 32-bit ALU/bitfield/csel/data-proc, or 64-bit `clz`/`cls xR, xN`), and removes
+    /// unpinned 64-bit self-moves (`orr xR, xzr, xR` / `orr xR, xR, xzr`).
     /// Never crosses labels, branches, relocations, or `PinnedWord` items.
     /// Never drops any instruction starting at byte offset `< min_byte_offset`.
-    /// Zero heap allocations when no instruction can be dropped.
+    /// Zero heap allocations (compacts `self.items` and `self.debug_anchors` in place).
     pub fn peephole_redundant_zext_w(&mut self, min_byte_offset: usize) {
-        if self.items.len() < 2 {
+        let n = self.items.len();
+        if n < 2 {
             return;
         }
-        #[inline]
-        fn is_mov_w_self(w: u32) -> Option<u8> {
-            // `orr wR, wzr, wR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
-            if (w & 0xFFE0_FFE0) != 0x2A00_03E0 {
-                return None;
-            }
-            let rd = (w & 0x1F) as u8;
-            let rm = ((w >> 16) & 0x1F) as u8;
-            (rd == rm && rd != 31).then_some(rd)
-        }
-        #[inline]
-        fn is_mov_x_self(w: u32) -> bool {
-            // `orr xR, xzr, xR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
-            if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
-                let rd = (w & 0x1F) as u8;
-                let rm = ((w >> 16) & 0x1F) as u8;
-                return rd == rm && rd != 31;
-            }
-            // `orr xR, xR, xzr` (shift=LSL, amount=0, rm=31, rd==rn!=31)
-            if (w & 0xFFFF_FC00) == 0xAA1F_0000 {
-                let rd = (w & 0x1F) as u8;
-                let rn = ((w >> 5) & 0x1F) as u8;
-                return rd == rn && rd != 31;
-            }
-            false
-        }
-        #[inline]
-        fn writes_zero_ext_32(w: u32, target: u8) -> bool {
-            let rd = (w & 0x1F) as u8;
-            // `ldp wD1, wD2, ...` (offset/pre/post) writes both rt and rt2 zero-extended.
-            if (w & 0xFE40_0000) == 0x2840_0000 {
-                let rt2 = ((w >> 10) & 0x1F) as u8;
-                return rd == target || rt2 == target;
-            }
-            if rd != target {
-                return false;
-            }
-            // 32-bit `AddSubImm` (add/adds/sub/subs wD, wN, #imm12{, lsl #12})
-            (w & 0x9F80_0000) == 0x1100_0000
-                // 32-bit `AddSubShifted`
-                || (w & 0x9F20_0000) == 0x0B00_0000
-                // 32-bit `LogicalShifted`
-                || (w & 0x9F00_0000) == 0x0A00_0000
-                // 32-bit `LogicalImm`
-                || (w & 0x9F80_0000) == 0x1200_0000
-                // 32-bit `MovWide` (movz/movn/movk wD)
-                || (w & 0x9F80_0000) == 0x1280_0000
-                // 32-bit `Bitfield` (sbfm/bfm/ubfm wD)
-                || (w & 0x9FC0_0000) == 0x1300_0000
-                // 32-bit `Extr`
-                || (w & 0x9FC0_0000) == 0x1380_0000
-                // 32-bit `CondSelect` (csel/csinc/csinv/csneg wD, incl. cset/cinc)
-                || (w & 0xBFE0_0800) == 0x1A80_0000
-                // 32-bit `DataProc3` (madd/msub wD)
-                || (w & 0xFFE0_0000) == 0x1B00_0000
-                // 32-bit `DataProc2` (udiv/sdiv/lslv/lsrv/asrv/rorv/crc32{b,h,w} wD)
-                || (w & 0xFFE0_0000) == 0x1AC0_0000
-                // 32-bit `DataProc1` (rbit/rev16/rev/clz/cls wD)
-                || (w & 0xFFE0_0000) == 0x5AC0_0000
-                // 64-bit `clz xD, xN` / `cls xD, xN` (result in 0..=64 -> upper 32 bits are 0)
-                || (w & 0xFFFF_FC00) == 0xDAC0_1000
-                || (w & 0xFFFF_FC00) == 0xDAC0_1400
-                // `ldrb` / `ldrh` / `ldr wD` (scaled, unscaled, pre/post, reg-offset)
-                || ((w & 0x3EC0_0000) == 0x3840_0000 && (w >> 30) != 3)
-                // `umov wD, vN.<b|h|s>[idx]` (Q == 0)
-                || (w & 0xFFE0_FC00) == 0x0E00_3C00
-                // `fmov wD, sN` / `fmov wD, hN`
-                || (w & 0xFFFF_FC00) == 0x1E26_0000
-                || (w & 0xFFFF_FC00) == 0x1EE6_0000
-        }
-
-        let n = self.items.len();
         // Zero-allocation fast pre-scan: return immediately if nothing can be dropped.
         let mut byte_off = 0usize;
         let mut prev_word: Option<u32> = None;
@@ -1812,22 +1634,19 @@ impl Assembler {
             return;
         };
 
-        let has_anchors = !self.debug_anchors.is_empty();
-        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
-        let mut new_items: Vec<Item> = Vec::with_capacity(n - 1);
-        for k in 0..first_i {
-            if has_anchors {
-                idx_map[k] = k as u32;
-            }
-            new_items.push(self.items[k].clone());
-        }
+        let mut da_read = self.debug_anchors.partition_point(|a| (a.0 as usize) < first_i);
+        let mut da_write = da_read;
+        let mut write_idx = first_i;
 
-        for i in first_i..n {
-            if has_anchors {
-                idx_map[i] = new_items.len() as u32;
-            }
-            let item = &self.items[i];
-            if let Item::Word(w) = *item {
+        for read_idx in first_i..n {
+            drain_anchors_to(
+                &mut self.debug_anchors,
+                &mut da_read,
+                &mut da_write,
+                read_idx as u32,
+                write_idx as u32,
+            );
+            if let Item::Word(w) = self.items[read_idx] {
                 if is_mov_x_self(w) {
                     // Keep `prev_word` unchanged; a 64-bit self-move is a pure no-op.
                     continue;
@@ -1843,25 +1662,143 @@ impl Assembler {
             } else {
                 prev_word = None;
             }
-            new_items.push(item.clone());
+            if write_idx != read_idx {
+                self.items.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
         }
 
-        if has_anchors {
-            idx_map[n] = new_items.len() as u32;
-            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
-            for &(old_idx, ir_raw) in &self.debug_anchors {
-                let new_idx = idx_map[(old_idx as usize).min(n)];
-                if let Some(last) = remapped.last_mut()
-                    && last.0 == new_idx
+        drain_anchors_to(
+            &mut self.debug_anchors,
+            &mut da_read,
+            &mut da_write,
+            u32::MAX,
+            write_idx as u32,
+        );
+        self.debug_anchors.truncate(da_write);
+        self.items.truncate(write_idx);
+    }
+
+    /// Fused single-pass in-place compaction combining [`Self::peephole_redundant_zext_w`]
+    /// and [`Self::peephole_pair_ldst`] with zero heap allocations (even when edits occur).
+    /// Matches running `peephole_redundant_zext_w`, `peephole_pair_ldst`, and a trailing
+    /// `peephole_redundant_zext_w` (strictly stronger than `zext -> pair` because newly
+    /// paired `ldp w` instructions also zero-extend a following redundant `mov w, w`).
+    pub fn peephole_zext_and_pair_ldst(&mut self, min_byte_offset: usize) {
+        let n = self.items.len();
+        if n < 2 {
+            return;
+        }
+        // Zero-allocation fast pre-scan: exit immediately when no edit is possible.
+        let mut byte_off = 0usize;
+        let mut prev_byte_off = 0usize;
+        let mut prev_word: Option<u32> = None;
+        let mut first_edit: Option<usize> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            if let Item::Word(w) = *item {
+                let drop = byte_off >= min_byte_offset
+                    && (is_mov_x_self(w)
+                        || is_mov_w_self(w)
+                            .is_some_and(|t| prev_word.is_some_and(|p| writes_zero_ext_32(p, t))));
+                let fuse = !drop
+                    && prev_byte_off >= min_byte_offset
+                    && prev_word.is_some_and(|p| try_pair_ldst(p, w).is_some());
+                if drop || fuse {
+                    first_edit = Some(i);
+                    break;
+                }
+                prev_byte_off = byte_off;
+                prev_word = Some(w);
+            } else {
+                prev_word = None;
+            }
+            byte_off += item_byte_len(byte_off, item, &self.entries);
+        }
+        let Some(first_i) = first_edit else {
+            return;
+        };
+
+        let mut da_read = self.debug_anchors.partition_point(|a| (a.0 as usize) < first_i);
+        let mut da_write = da_read;
+        let mut write_idx = first_i;
+        let mut out_byte_off = byte_off;
+
+        for read_idx in first_i..n {
+            if let Item::Word(w) = self.items[read_idx] {
+                if out_byte_off >= min_byte_offset
+                    && (is_mov_x_self(w)
+                        || is_mov_w_self(w)
+                            .is_some_and(|t| prev_word.is_some_and(|p| writes_zero_ext_32(p, t))))
                 {
-                    last.1 = ir_raw;
-                } else {
-                    remapped.push((new_idx, ir_raw));
+                    drain_anchors_to(
+                        &mut self.debug_anchors,
+                        &mut da_read,
+                        &mut da_write,
+                        read_idx as u32,
+                        write_idx as u32,
+                    );
+                    continue;
+                }
+                if prev_byte_off >= min_byte_offset
+                    && let Some(p) = prev_word
+                    && let Some(fused) = try_pair_ldst(p, w)
+                {
+                    let target_idx = (write_idx - 1) as u32;
+                    // Clamp any anchor previously mapped to `write_idx` (from dropped item(s)
+                    // strictly between `write_idx - 1` and `read_idx`) down onto `target_idx`.
+                    let mut clamped_ir: Option<u32> = None;
+                    while da_write > 0 && self.debug_anchors[da_write - 1].0 > target_idx {
+                        clamped_ir = clamped_ir.or(Some(self.debug_anchors[da_write - 1].1));
+                        da_write -= 1;
+                    }
+                    if let Some(ir_raw) = clamped_ir {
+                        if da_write > 0 && self.debug_anchors[da_write - 1].0 == target_idx {
+                            self.debug_anchors[da_write - 1].1 = ir_raw;
+                        } else {
+                            self.debug_anchors[da_write] = (target_idx, ir_raw);
+                            da_write += 1;
+                        }
+                    }
+                    drain_anchors_to(
+                        &mut self.debug_anchors,
+                        &mut da_read,
+                        &mut da_write,
+                        read_idx as u32,
+                        target_idx,
+                    );
+                    self.items[write_idx - 1] = Item::Word(fused);
+                    prev_word = Some(fused);
+                    continue;
                 }
             }
-            self.debug_anchors = remapped;
+            drain_anchors_to(
+                &mut self.debug_anchors,
+                &mut da_read,
+                &mut da_write,
+                read_idx as u32,
+                write_idx as u32,
+            );
+            if write_idx != read_idx {
+                self.items.swap(write_idx, read_idx);
+            }
+            let item_len = item_byte_len(out_byte_off, &self.items[write_idx], &self.entries);
+            prev_byte_off = out_byte_off;
+            out_byte_off += item_len;
+            prev_word = match self.items[write_idx] {
+                Item::Word(w) => Some(w),
+                _ => None,
+            };
+            write_idx += 1;
         }
-        self.items = new_items;
+        drain_anchors_to(
+            &mut self.debug_anchors,
+            &mut da_read,
+            &mut da_write,
+            u32::MAX,
+            write_idx as u32,
+        );
+        self.debug_anchors.truncate(da_write);
+        self.items.truncate(write_idx);
     }
 
     /// Post-regalloc peephole for frameless, zero-local functions (no shrink-wrap, no invokes,
@@ -2050,6 +1987,248 @@ impl Assembler {
         }
         self.items = new_items;
     }
+}
+
+#[inline]
+fn drain_anchors_to(
+    anchors: &mut [(u32, u32)],
+    da_read: &mut usize,
+    da_write: &mut usize,
+    max_old_idx: u32,
+    new_idx: u32,
+) {
+    while *da_read < anchors.len() && anchors[*da_read].0 <= max_old_idx {
+        let ir_raw = anchors[*da_read].1;
+        *da_read += 1;
+        if *da_write > 0 && anchors[*da_write - 1].0 == new_idx {
+            anchors[*da_write - 1].1 = ir_raw;
+        } else {
+            anchors[*da_write] = (new_idx, ir_raw);
+            *da_write += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdStKind {
+    LdrX,
+    StrX,
+    LdrW,
+    StrW,
+    LdrS,
+    StrS,
+    LdrD,
+    StrD,
+    LdrQ,
+    StrQ,
+}
+
+#[inline]
+fn decode_ldst(w: u32) -> Option<(LdStKind, u8, u8, i32)> {
+    let rt = (w & 0x1f) as u8;
+    let rn = ((w >> 5) & 0x1f) as u8;
+    // Unsigned-offset LDR/STR (GPR and SIMD/FP): bits [31:22]
+    match w & 0xffc0_0000 {
+        0xf940_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 8;
+            return Some((LdStKind::LdrX, rt, rn, off));
+        }
+        0xf900_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 8;
+            return Some((LdStKind::StrX, rt, rn, off));
+        }
+        0xb940_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 4;
+            return Some((LdStKind::LdrW, rt, rn, off));
+        }
+        0xb900_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 4;
+            return Some((LdStKind::StrW, rt, rn, off));
+        }
+        0xbd40_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 4;
+            return Some((LdStKind::LdrS, rt, rn, off));
+        }
+        0xbd00_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 4;
+            return Some((LdStKind::StrS, rt, rn, off));
+        }
+        0xfd40_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 8;
+            return Some((LdStKind::LdrD, rt, rn, off));
+        }
+        0xfd00_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 8;
+            return Some((LdStKind::StrD, rt, rn, off));
+        }
+        0x3dc0_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 16;
+            return Some((LdStKind::LdrQ, rt, rn, off));
+        }
+        0x3d80_0000 => {
+            let off = (((w >> 10) & 0xfff) as i32) * 16;
+            return Some((LdStKind::StrQ, rt, rn, off));
+        }
+        _ => {}
+    }
+    // Unscaled LDUR/STUR (GPR and SIMD/FP): bits [31:21] and [11:10] == 0b00
+    let imm9 = ((((w >> 12) & 0x1ff) as i32) << 23) >> 23;
+    match w & 0xffe0_0c00 {
+        0xf840_0000 => Some((LdStKind::LdrX, rt, rn, imm9)),
+        0xf800_0000 => Some((LdStKind::StrX, rt, rn, imm9)),
+        0xb840_0000 => Some((LdStKind::LdrW, rt, rn, imm9)),
+        0xb800_0000 => Some((LdStKind::StrW, rt, rn, imm9)),
+        0xbc40_0000 => Some((LdStKind::LdrS, rt, rn, imm9)),
+        0xbc00_0000 => Some((LdStKind::StrS, rt, rn, imm9)),
+        0xfc40_0000 => Some((LdStKind::LdrD, rt, rn, imm9)),
+        0xfc00_0000 => Some((LdStKind::StrD, rt, rn, imm9)),
+        0x3cc0_0000 => Some((LdStKind::LdrQ, rt, rn, imm9)),
+        0x3c80_0000 => Some((LdStKind::StrQ, rt, rn, imm9)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn try_pair_ldst(w1: u32, w2: u32) -> Option<u32> {
+    let (k1, rt1, rn1, off1) = decode_ldst(w1)?;
+    let (k2, rt2, rn2, off2) = decode_ldst(w2)?;
+    if k1 != k2 || rn1 != rn2 {
+        return None;
+    }
+    let (step, min_off, max_off, is_load, is_fp) = match k1 {
+        LdStKind::LdrX => (8, -512, 504, true, false),
+        LdStKind::StrX => (8, -512, 504, false, false),
+        LdStKind::LdrW => (4, -256, 252, true, false),
+        LdStKind::StrW => (4, -256, 252, false, false),
+        LdStKind::LdrS => (4, -256, 252, true, true),
+        LdStKind::StrS => (4, -256, 252, false, true),
+        LdStKind::LdrD => (8, -512, 504, true, true),
+        LdStKind::StrD => (8, -512, 504, false, true),
+        LdStKind::LdrQ => (16, -1024, 1008, true, true),
+        LdStKind::StrQ => (16, -1024, 1008, false, true),
+    };
+    let pair = if off2 == off1 + step {
+        let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || rt1 != rn1));
+        safe.then_some((rt1, rt2, off1))
+    } else if off1 == off2 + step {
+        let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || (rt1 != rn1 && rt2 != rn1)));
+        safe.then_some((rt2, rt1, off2))
+    } else {
+        None
+    };
+    let (pa, pb, base_off) = pair?;
+    if base_off % step != 0 || base_off < min_off || base_off > max_off {
+        return None;
+    }
+    let gpr_rn = |r: u8| if r == 31 { Gpr::SP } else { Gpr::new(r) };
+    let inst = if is_fp {
+        let size = match k1 {
+            LdStKind::LdrS | LdStKind::StrS => FpMemSize::S,
+            LdStKind::LdrD | LdStKind::StrD => FpMemSize::D,
+            LdStKind::LdrQ | LdStKind::StrQ => FpMemSize::Q,
+            _ => unreachable!(),
+        };
+        A64Inst::LoadStorePairFp {
+            load: is_load,
+            size,
+            rt: VReg::new(pa),
+            rt2: VReg::new(pb),
+            rn: gpr_rn(rn1),
+            mode: crate::enc::inst::PairMode::Offset,
+            offset: base_off as i16,
+        }
+    } else {
+        let pair_op = match k1 {
+            LdStKind::LdrX => crate::enc::inst::PairOp::LdpX,
+            LdStKind::StrX => crate::enc::inst::PairOp::StpX,
+            LdStKind::LdrW => crate::enc::inst::PairOp::LdpW,
+            LdStKind::StrW => crate::enc::inst::PairOp::StpW,
+            _ => unreachable!(),
+        };
+        let gpr_rt = |r: u8| if r == 31 { Gpr::ZR } else { Gpr::new(r) };
+        A64Inst::LoadStorePair {
+            op: pair_op,
+            rt: gpr_rt(pa),
+            rt2: gpr_rt(pb),
+            rn: gpr_rn(rn1),
+            mode: crate::enc::inst::PairMode::Offset,
+            offset: base_off as i16,
+        }
+    };
+    Some(encode(&inst))
+}
+
+#[inline]
+fn is_mov_w_self(w: u32) -> Option<u8> {
+    // `orr wR, wzr, wR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
+    if (w & 0xFFE0_FFE0) != 0x2A00_03E0 {
+        return None;
+    }
+    let rd = (w & 0x1F) as u8;
+    let rm = ((w >> 16) & 0x1F) as u8;
+    (rd == rm && rd != 31).then_some(rd)
+}
+
+#[inline]
+fn is_mov_x_self(w: u32) -> bool {
+    // `orr xR, xzr, xR` (shift=LSL, amount=0, rn=31, rd==rm!=31)
+    if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
+        let rd = (w & 0x1F) as u8;
+        let rm = ((w >> 16) & 0x1F) as u8;
+        return rd == rm && rd != 31;
+    }
+    // `orr xR, xR, xzr` (shift=LSL, amount=0, rm=31, rd==rn!=31)
+    if (w & 0xFFFF_FC00) == 0xAA1F_0000 {
+        let rd = (w & 0x1F) as u8;
+        let rn = ((w >> 5) & 0x1F) as u8;
+        return rd == rn && rd != 31;
+    }
+    false
+}
+
+#[inline]
+fn writes_zero_ext_32(w: u32, target: u8) -> bool {
+    let rd = (w & 0x1F) as u8;
+    // `ldp wD1, wD2, ...` (offset/pre/post) writes both rt and rt2 zero-extended.
+    if (w & 0xFE40_0000) == 0x2840_0000 {
+        let rt2 = ((w >> 10) & 0x1F) as u8;
+        return rd == target || rt2 == target;
+    }
+    if rd != target {
+        return false;
+    }
+    // 32-bit `AddSubImm` (add/adds/sub/subs wD, wN, #imm12{, lsl #12})
+    (w & 0x9F80_0000) == 0x1100_0000
+        // 32-bit `AddSubShifted`
+        || (w & 0x9F20_0000) == 0x0B00_0000
+        // 32-bit `LogicalShifted`
+        || (w & 0x9F00_0000) == 0x0A00_0000
+        // 32-bit `LogicalImm`
+        || (w & 0x9F80_0000) == 0x1200_0000
+        // 32-bit `MovWide` (movz/movn/movk wD)
+        || (w & 0x9F80_0000) == 0x1280_0000
+        // 32-bit `Bitfield` (sbfm/bfm/ubfm wD)
+        || (w & 0x9FC0_0000) == 0x1300_0000
+        // 32-bit `Extr`
+        || (w & 0x9FC0_0000) == 0x1380_0000
+        // 32-bit `CondSelect` (csel/csinc/csinv/csneg wD, incl. cset/cinc)
+        || (w & 0xBFE0_0800) == 0x1A80_0000
+        // 32-bit `DataProc3` (madd/msub wD)
+        || (w & 0xFFE0_0000) == 0x1B00_0000
+        // 32-bit `DataProc2` (udiv/sdiv/lslv/lsrv/asrv/rorv/crc32{b,h,w} wD)
+        || (w & 0xFFE0_0000) == 0x1AC0_0000
+        // 32-bit `DataProc1` (rbit/rev16/rev/clz/cls wD)
+        || (w & 0xFFE0_0000) == 0x5AC0_0000
+        // 64-bit `clz xD, xN` / `cls xD, xN` (result in 0..=64 -> upper 32 bits are 0)
+        || (w & 0xFFFF_FC00) == 0xDAC0_1000
+        || (w & 0xFFFF_FC00) == 0xDAC0_1400
+        // `ldrb` / `ldrh` / `ldr wD` (scaled, unscaled, pre/post, reg-offset)
+        || ((w & 0x3EC0_0000) == 0x3840_0000 && (w >> 30) != 3)
+        // `umov wD, vN.<b|h|s>[idx]` (Q == 0)
+        || (w & 0xFFE0_FC00) == 0x0E00_3C00
+        // `fmov wD, sN` / `fmov wD, hN`
+        || (w & 0xFFFF_FC00) == 0x1E26_0000
+        || (w & 0xFFFF_FC00) == 0x1EE6_0000
 }
 
 fn item_byte_len(off: usize, item: &Item, entries: &[PoolEntry]) -> usize {
@@ -2603,5 +2782,60 @@ mod debug_anchor_tests {
             "debug offsets must remain strictly increasing: {:?}",
             out.debug_offsets
         );
+    }
+
+    #[test]
+    fn peephole_zext_and_pair_ldst_matches_two_pass_in_place() {
+        let build = || {
+            let mut a = Assembler::new();
+            let x0 = Gpr::new(0);
+            let x1 = Gpr::new(1);
+            let x2 = Gpr::new(2);
+            let x9 = Gpr::new(9);
+            // Case 1: `ldr w1; mov w1, w1 (drop); ldr w2` -> `ldp w1, w2` with monotonic anchors.
+            a.mark_debug_inst(10);
+            a.emit(A64Inst::ldst(LdStOp::LdrW, x1, x0, AddrMode::Scaled(0)));
+            a.mark_debug_inst(11);
+            a.emit(A64Inst::mov(Size::W, x1, x1));
+            a.mark_debug_inst(12);
+            a.emit(A64Inst::ldst(LdStOp::LdrW, x2, x0, AddrMode::Scaled(4)));
+            // Case 2: `ldr w1; ldr w2` (pair to ldp w1,w2) then `mov w1, w1` (drop).
+            a.mark_debug_inst(13);
+            a.emit(A64Inst::ldst(LdStOp::LdrW, x1, x0, AddrMode::Scaled(8)));
+            a.emit(A64Inst::ldst(LdStOp::LdrW, x2, x0, AddrMode::Scaled(12)));
+            a.mark_debug_inst(14);
+            a.emit(A64Inst::mov(Size::W, x1, x1));
+            // Case 3: `str x0; mov x9, x9 (drop); str x1` with anchor ONLY on dropped `mov`.
+            a.emit(A64Inst::ldst(LdStOp::StrX, x0, Gpr::SP, AddrMode::Scaled(0)));
+            a.mark_debug_inst(15);
+            a.emit(A64Inst::mov(Size::X, x9, x9));
+            a.emit(A64Inst::ldst(LdStOp::StrX, x1, Gpr::SP, AddrMode::Scaled(8)));
+            a.mark_debug_inst(16);
+            a.emit(A64Inst::ret());
+            a
+        };
+
+        for min_off in [0usize, 4usize] {
+            let mut multi_pass = build();
+            multi_pass.peephole_redundant_zext_w(min_off);
+            multi_pass.peephole_pair_ldst(min_off);
+            multi_pass.peephole_redundant_zext_w(min_off);
+            let out_multi = multi_pass.finish().expect("multi-pass finish");
+
+            let mut fused = build();
+            fused.peephole_zext_and_pair_ldst(min_off);
+            let out_fused = fused.finish().expect("fused finish");
+
+            assert_eq!(out_fused.code, out_multi.code, "min_off={min_off}");
+            assert_eq!(
+                out_fused.debug_offsets, out_multi.debug_offsets,
+                "min_off={min_off}"
+            );
+            assert!(
+                out_fused.debug_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+                "debug offsets must be strictly increasing for min_off={min_off}: {:?}",
+                out_fused.debug_offsets
+            );
+        }
     }
 }

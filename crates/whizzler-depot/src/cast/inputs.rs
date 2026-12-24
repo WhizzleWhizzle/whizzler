@@ -1,6 +1,7 @@
 //! Directory fingerprints (D3.6, shared by casts and yields), and the cast's unseen
 //! inputs and environment inputs (§11.8.6).
 
+use std::io;
 use std::time::SystemTime;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -142,6 +143,57 @@ pub(crate) fn print_of(path: &Path, yard: &Path) -> Result<SeenPrint, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (key, _) = digest_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(SeenPrint::File(key))
+}
+
+fn fold_mtime_ns(acc: &mut Option<i128>, meta: &std::fs::Metadata) {
+    if acc.is_none() {
+        return;
+    }
+    match meta.modified().ok().and_then(super::system_time_to_ns) {
+        Some(ns) => *acc = acc.map(|cur| cur.max(ns)),
+        None => *acc = None,
+    }
+}
+
+/// Computes the exact same [`SeenPrint`] as [`print_of`] while also tracking the
+/// maximum mtime (ns since Unix epoch) across `path` itself and every visited entry.
+/// Fails closed with `None` if `path` or any visited entry is a symlink or has an
+/// unreadable or unrepresentable mtime.
+pub(crate) fn print_of_with_max_mtime(path: &Path, yard: &Path) -> io::Result<(SeenPrint, Option<i128>)> {
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, Some(i128::MIN))),
+        Err(e) => return Err(e),
+    };
+    let root_is_symlink = lmeta.file_type().is_symlink();
+    let meta = if root_is_symlink {
+        match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, None)),
+            Err(e) => return Err(e),
+        }
+    } else {
+        lmeta
+    };
+    let initial_mtime = if root_is_symlink {
+        None
+    } else {
+        meta.modified().ok().and_then(super::system_time_to_ns)
+    };
+    if meta.is_dir() {
+        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || path.join(rel) == yard;
+        return match fingerprint_tree_inner(path, &skip, SEEN_TREE_CAP, true, initial_mtime) {
+            Ok((key, max_mtime)) => Ok((SeenPrint::Dir(key), max_mtime)),
+            Err(PrintFault::OverCap) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is too large to fingerprint", path.display()),
+            )),
+            Err(PrintFault::Unreadable(why)) => Err(io::Error::other(why)),
+        };
+    }
+    let mut file = std::fs::File::open(path)?;
+    let (key, _) = digest_reader(&mut file)?;
+    Ok((SeenPrint::File(key), initial_mtime))
 }
 
 /// The absolute path of a recorded input (relative ones are below the work tree).
@@ -597,10 +649,21 @@ pub(crate) fn fingerprint_tree(
     skip: &dyn Fn(&str, &OsStr) -> bool,
     cap: TreeCap,
 ) -> Result<HexKey, PrintFault> {
+    fingerprint_tree_inner(root, skip, cap, false, None).map(|(key, _)| key)
+}
+
+fn fingerprint_tree_inner(
+    root: &Path,
+    skip: &dyn Fn(&str, &OsStr) -> bool,
+    cap: TreeCap,
+    track_mtime: bool,
+    initial_mtime: Option<i128>,
+) -> Result<(HexKey, Option<i128>), PrintFault> {
     let mut entries: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
     let mut files: Vec<(Vec<u8>, &'static str, PathBuf)> = Vec::new();
     let mut counted = 0u64;
     let mut bytes = 0u64;
+    let mut max_mtime = if track_mtime { initial_mtime } else { None };
     let mut stack: Vec<(std::path::PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel_dir)) = stack.pop() {
         let listing = std::fs::read_dir(&dir).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", dir.display())))?;
@@ -616,6 +679,9 @@ pub(crate) fn fingerprint_tree(
             let meta = std::fs::symlink_metadata(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
             let file_type = meta.file_type();
             if file_type.is_symlink() {
+                if track_mtime {
+                    max_mtime = None;
+                }
                 let target = std::fs::read_link(&path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
                 counted += 1;
                 if counted > cap.entries {
@@ -623,6 +689,9 @@ pub(crate) fn fingerprint_tree(
                 }
                 entries.push((rel_bytes(&rel_dir, &name), "l", target.to_string_lossy().into_owned()));
             } else if file_type.is_dir() {
+                if track_mtime {
+                    fold_mtime_ns(&mut max_mtime, &meta);
+                }
                 if !cap.files_only {
                     counted += 1;
                     if counted > cap.entries {
@@ -632,6 +701,9 @@ pub(crate) fn fingerprint_tree(
                 stack.push((path, rel.clone()));
                 entries.push((rel_bytes(&rel_dir, &name), "d", String::new()));
             } else if file_type.is_file() {
+                if track_mtime {
+                    fold_mtime_ns(&mut max_mtime, &meta);
+                }
                 counted += 1;
                 if counted > cap.entries {
                     return Err(PrintFault::OverCap);
@@ -704,7 +776,7 @@ pub(crate) fn fingerprint_tree(
         hasher.field(kind);
         hasher.field(value);
     }
-    Ok(HexKey::from_digest(&hasher.finish()))
+    Ok((HexKey::from_digest(&hasher.finish()), max_mtime))
 }
 
 /// The relative path as raw bytes (exact on Unix, lossy elsewhere).
@@ -1018,5 +1090,44 @@ mod tests {
         let seen = gather_seen(&shelf, &["app".to_string()], &scope).expect("absent reflog skipped");
         assert!(seen.is_empty(), "expected absent reflog to be skipped, got {seen:?}");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn print_of_with_max_mtime_matches_print_and_fails_closed_on_symlinks() {
+        let dir = scratch_dir("print-max-mtime");
+        let yard = dir.join("target");
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(assets.join("sub")).unwrap();
+        let file = assets.join("sub/theme.txt");
+        std::fs::write(&file, b"solarized").unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(60);
+        let mid = past + std::time::Duration::from_secs(10);
+        crate::fsguard::set_mtime_unfollowed(&file, mid).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&assets.join("sub"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&assets, past).unwrap();
+        let expected_ns = super::super::system_time_to_ns(std::fs::metadata(&file).unwrap().modified().unwrap()).unwrap();
+
+        let (actual, max_mtime) = print_of_with_max_mtime(&assets, &yard).expect("dir print with mtime");
+        assert_eq!(actual, print_of(&assets, &yard).expect("dir print"));
+        assert_eq!(max_mtime, Some(expected_ns));
+
+        let missing = dir.join("does-not-exist");
+        assert_eq!(print_of_with_max_mtime(&missing, &yard).unwrap(), (SeenPrint::Gone, Some(i128::MIN)));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("sub/theme.txt", assets.join("sym")).unwrap();
+            let (sym_print, sym_max) = print_of_with_max_mtime(&assets, &yard).expect("dir with symlink");
+            assert_eq!(sym_print, print_of(&assets, &yard).expect("dir print with symlink"));
+            assert_eq!(sym_max, None, "symlink inside watched dir must fail closed");
+            std::fs::remove_file(assets.join("sym")).unwrap();
+
+            let root_sym = dir.join("assets-link");
+            std::os::unix::fs::symlink(&assets, &root_sym).unwrap();
+            let (root_print, root_max) = print_of_with_max_mtime(&root_sym, &yard).expect("symlink root dir");
+            assert_eq!(root_print, print_of(&root_sym, &yard).expect("symlink root dir print"));
+            assert_eq!(root_max, None, "symlink root must fail closed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

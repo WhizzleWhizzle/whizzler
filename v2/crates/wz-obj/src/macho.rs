@@ -584,6 +584,7 @@ fn emit_macho_unwind(
     let mut fde_inputs: Vec<FdeInput<'_>> = Vec::new();
     let mut lsda_syms: Vec<SymbolId> = Vec::new();
     let mut lsda_sec: Option<SectionId> = None;
+    let mut lsda_dedup: FxHashMap<Vec<u8>, (usize, SymbolId, u64)> = FxHashMap::default();
 
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(ref unwind) = func.unwind else {
@@ -629,22 +630,7 @@ fn emit_macho_unwind(
         };
 
         let (lsda_index, lsda_sym) = if let Some(lsda_data) = lsda_opt {
-            let sec_id = *lsda_sec.get_or_insert_with(|| {
-                obj.add_section(
-                    b"__TEXT".to_vec(),
-                    b"__gcc_except_tab".to_vec(),
-                    ObjSectionKind::ReadOnlyData,
-                )
-            });
             let built = build_itanium_lsda(lsda_data, ObjectFormat::MachO);
-            let mut lsda_suffix = format!("wz_lsda_{func_idx}");
-            let mut disambig = 0u32;
-            while !emitted_l_names.insert(lsda_suffix.clone()) {
-                disambig += 1;
-                lsda_suffix = format!("wz_lsda_{func_idx}_{disambig}");
-            }
-            let label_name = format!("l_{lsda_suffix}");
-            let lsym = add_macho_local_label(obj, &label_name);
             let lsda_align = if built.relocs.is_empty()
                 && lsda_data.type_table.is_empty()
                 && lsda_data.filter_table.is_empty()
@@ -653,38 +639,69 @@ fn emit_macho_unwind(
             } else {
                 4
             };
-            let base_off = obj.add_symbol_data(lsym, sec_id, &built.bytes, lsda_align);
-            for r in built.relocs {
-                if let EhRelocTarget::Symbol(sym_id) = r.target {
-                    let target_sym = resolve_sym(sym_map, sym_id)?;
-                    let abs_off = base_off.checked_add(u64::from(r.offset)).ok_or_else(|| {
-                        ObjectError::EmitError("Mach-O LSDA relocation offset overflow".into())
-                    })?;
-                    // `object::write::Object::macho_adjust_addend` adds `+4` for x86-64
-                    // `r_pcrel = true`, writing the required `+4` implicit addend for
-                    // `DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4` when passed `r.addend` (`0`).
-                    let adj_addend = match arch {
-                        Arch::X86_64 => r.addend,
-                        Arch::AArch64 => 0,
-                    };
-                    pending_relocs
-                        .entry(sec_id)
-                        .or_default()
-                        .push(PendingMachoReloc {
-                            offset: abs_off,
-                            subtractor_first: false,
-                            reloc: ObjReloc {
-                                offset: abs_off,
-                                symbol: target_sym,
-                                addend: adj_addend,
-                                flags: got_pcrel32_flags,
-                            },
-                        });
+            // Content-deduplicate relocation-free LSDAs strictly for compact-unwind entries
+            // (`!needs_dwarf`). Apple `ld64` / `ld -r` asserts distinct LSDA atoms per
+            // `__TEXT,__eh_frame` FDE (`cfiStartsArray[i] != cfiStartsArray[i-1]`), so
+            // DWARF-fallback FDEs must each keep their own `l_wz_lsda_*` atom.
+            if !needs_dwarf
+                && built.relocs.is_empty()
+                && let Some(&(idx, lsym, prev_align)) = lsda_dedup.get(built.bytes.as_slice())
+                && prev_align == lsda_align
+            {
+                (Some(idx), Some(lsym))
+            } else {
+                let sec_id = *lsda_sec.get_or_insert_with(|| {
+                    obj.add_section(
+                        b"__TEXT".to_vec(),
+                        b"__gcc_except_tab".to_vec(),
+                        ObjSectionKind::ReadOnlyData,
+                    )
+                });
+                let mut lsda_suffix = format!("wz_lsda_{func_idx}");
+                let mut disambig = 0u32;
+                while !emitted_l_names.insert(lsda_suffix.clone()) {
+                    disambig += 1;
+                    lsda_suffix = format!("wz_lsda_{func_idx}_{disambig}");
                 }
+                let label_name = format!("l_{lsda_suffix}");
+                let lsym = add_macho_local_label(obj, &label_name);
+                let base_off = obj.add_symbol_data(lsym, sec_id, &built.bytes, lsda_align);
+                let is_reloc_free = built.relocs.is_empty();
+                for r in built.relocs {
+                    if let EhRelocTarget::Symbol(sym_id) = r.target {
+                        let target_sym = resolve_sym(sym_map, sym_id)?;
+                        let abs_off = base_off.checked_add(u64::from(r.offset)).ok_or_else(|| {
+                            ObjectError::EmitError("Mach-O LSDA relocation offset overflow".into())
+                        })?;
+                        // `object::write::Object::macho_adjust_addend` adds `+4` for x86-64
+                        // `r_pcrel = true`, writing the required `+4` implicit addend for
+                        // `DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4` when passed `r.addend` (`0`).
+                        let adj_addend = match arch {
+                            Arch::X86_64 => r.addend,
+                            Arch::AArch64 => 0,
+                        };
+                        pending_relocs
+                            .entry(sec_id)
+                            .or_default()
+                            .push(PendingMachoReloc {
+                                offset: abs_off,
+                                subtractor_first: false,
+                                reloc: ObjReloc {
+                                    offset: abs_off,
+                                    symbol: target_sym,
+                                    addend: adj_addend,
+                                    flags: got_pcrel32_flags,
+                                },
+                            });
+                    }
+                }
+                let idx = lsda_syms.len();
+                lsda_syms.push(lsym);
+                if !needs_dwarf && is_reloc_free {
+                    lsda_dedup.insert(built.bytes, (idx, lsym, lsda_align));
+                }
+                (Some(idx), Some(lsym))
             }
-            let idx = lsda_syms.len();
-            lsda_syms.push(lsym);
-            (Some(idx), Some(lsym))
         } else {
             (None, None)
         };
@@ -2352,5 +2369,171 @@ mod tests {
         );
         assert!(raw_syms.contains(&"l_dup"));
         assert!(raw_syms.contains(&"_l_dup") || raw_syms.contains(&"_L_dup"));
+    }
+
+    #[test]
+    fn macho_deduplicates_identical_reloc_free_lsdas_and_keeps_relocated_distinct() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let shared_cleanup = ItaniumLsda {
+            call_sites: vec![ItaniumCallSite {
+                start: 0,
+                length: 8,
+                landing_pad: 12,
+                action: 0,
+            }],
+            actions: Vec::new(),
+            type_table: Vec::new(),
+            filter_table: Vec::new(),
+        };
+        let mk_fn = |id: u32, name: &str, unwind: UnwindRecord| DefinedFunction {
+            symbol: decl(id, name, Linkage::Global, SymbolKind::Function),
+            bytes: [0xc0, 0x03, 0x5f, 0xd6].repeat(8),
+            align: 4,
+            relocs: Vec::new(),
+            unwind: Some(unwind),
+            cold: false,
+            address_significant: true,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        };
+        let opts = ObjectOptions {
+            unwind_info: true,
+            fold_identical: false,
+            fold_rodata: false,
+            debug_format: DebugFormat::None,
+            ..ObjectOptions::default()
+        };
+
+        // 1. Two compact-unwind functions with identical cleanup LSDAs share one LSDA blob
+        //    and both `__LD,__compact_unwind` entries relocate offset +24 to `l_wz_lsda_0`.
+        let mut m = ObjectModule::new(target);
+        m.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        m.functions.push(mk_fn(
+            1,
+            "fn_a",
+            UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_FRAME | UNWIND_HAS_LSDA,
+                fallback_cfi: None,
+                lsda: Some(shared_cleanup.clone()),
+                personality: Some(ObjSymbolId(100)),
+            },
+        ));
+        m.functions.push(mk_fn(
+            2,
+            "fn_b",
+            UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_FRAME | UNWIND_HAS_LSDA,
+                fallback_cfi: None,
+                lsda: Some(shared_cleanup.clone()),
+                personality: Some(ObjSymbolId(100)),
+            },
+        ));
+        let bytes = write_object(&target, &m, &opts).expect("dedup compact Mach-O emit");
+        let parsed = object::File::parse(bytes.as_slice()).expect("parse dedup compact");
+        let except_tab = parsed
+            .section_by_name("__gcc_except_tab")
+            .expect("missing __gcc_except_tab");
+        assert_eq!(except_tab.data().unwrap().len(), 8, "identical cleanup LSDAs must emit once");
+        let sym_names: Vec<&str> = parsed.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(sym_names.contains(&"l_wz_lsda_0"));
+        assert!(!sym_names.contains(&"l_wz_lsda_1"));
+        let cu = parsed
+            .section_by_name("__compact_unwind")
+            .expect("missing __compact_unwind");
+        let lsda_targets: Vec<&str> = cu
+            .relocations()
+            .filter(|(off, _)| *off == 24 || *off == 56)
+            .map(|(_, reloc)| match reloc.target() {
+                object::RelocationTarget::Symbol(sym_idx) => {
+                    parsed.symbol_by_index(sym_idx).unwrap().name().unwrap()
+                }
+                other => panic!("unexpected LSDA reloc target: {other:?}"),
+            })
+            .collect();
+        assert_eq!(lsda_targets, vec!["l_wz_lsda_0", "l_wz_lsda_0"]);
+
+        // 2. Two DWARF-fallback functions MUST keep distinct LSDA atoms because Apple
+        // `ld64` / `ld -r` asserts unique LSDA targets across `__TEXT,__eh_frame` FDEs.
+        let mut dm = ObjectModule::new(target);
+        dm.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        for (id, name) in [(1, "df_a"), (2, "df_b")] {
+            dm.functions.push(mk_fn(
+                id,
+                name,
+                UnwindRecord::DwarfCfi {
+                    cfi_ops: Vec::new(),
+                    lsda: Some(shared_cleanup.clone()),
+                    personality: Some(ObjSymbolId(100)),
+                },
+            ));
+        }
+        let dbytes = write_object(&target, &dm, &opts).expect("DWARF Mach-O emit");
+        let dparsed = object::File::parse(dbytes.as_slice()).expect("parse DWARF");
+        let dexcept = dparsed
+            .section_by_name("__gcc_except_tab")
+            .expect("missing __gcc_except_tab");
+        assert_eq!(dexcept.data().unwrap().len(), 16);
+        let dsyms: Vec<&str> = dparsed.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(dsyms.contains(&"l_wz_lsda_0"));
+        assert!(dsyms.contains(&"l_wz_lsda_1"));
+        assert!(dparsed.section_by_name("__eh_frame").is_some());
+
+        // 3. Relocated LSDAs (non-empty `type_table` referencing a symbol) stay distinct.
+        let catch_lsda = ItaniumLsda {
+            call_sites: vec![ItaniumCallSite {
+                start: 0,
+                length: 8,
+                landing_pad: 12,
+                action: 1,
+            }],
+            actions: vec![crate::model::ItaniumAction {
+                type_filter: 1,
+                next_disp: 0,
+            }],
+            type_table: vec![Some(ObjSymbolId(101))],
+            filter_table: Vec::new(),
+        };
+        let mut rm = ObjectModule::new(target);
+        rm.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        rm.extern_symbols.push(decl(
+            101,
+            "catch_type_info",
+            Linkage::External,
+            SymbolKind::Data,
+        ));
+        for (id, name) in [(1, "cf_a"), (2, "cf_b")] {
+            rm.functions.push(mk_fn(
+                id,
+                name,
+                UnwindRecord::MachoCompact {
+                    encoding: UNWIND_ARM64_MODE_FRAME | UNWIND_HAS_LSDA,
+                    fallback_cfi: None,
+                    lsda: Some(catch_lsda.clone()),
+                    personality: Some(ObjSymbolId(100)),
+                },
+            ));
+        }
+        let rbytes = write_object(&target, &rm, &opts).expect("reloc LSDA Mach-O emit");
+        let rparsed = object::File::parse(rbytes.as_slice()).expect("parse reloc LSDA");
+        let rsyms: Vec<&str> = rparsed.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(rsyms.contains(&"l_wz_lsda_0"));
+        assert!(rsyms.contains(&"l_wz_lsda_1"));
     }
 }

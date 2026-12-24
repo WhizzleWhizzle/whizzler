@@ -29,12 +29,12 @@ pub mod unwind;
 pub mod vcode;
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wz_ir::{FuncEntry, FuncId, GlobalRef, Linkage as IrLinkage, Module};
+use wz_ir::{CallTarget, FuncEntry, FuncId, GlobalRef, Linkage as IrLinkage, Module, Opcode};
 use wz_obj::{ObjSymbolId, RelocKind, Relocation, UnwindRecord};
 use wz_patcher::jit_patch_bundle::{
     JitData, JitDataRelocation, JitFunction, JitFunctionRelocation, JitRelocationKind,
@@ -272,6 +272,35 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         return Err(CodegenError::unsupported("module-level global_asm"));
     }
     let mi = isel::ModuleInfo::new(module, ctx);
+    let nounwind_funcs = compute_nounwind_funcs(module);
+    let mut nounwind_syms: HashSet<SymRef> = HashSet::with_capacity(nounwind_funcs.len() + 5);
+    for fid in &nounwind_funcs {
+        nounwind_syms.insert(mi.func_syms[fid.index()]);
+    }
+    for ext in &module.extern_funcs {
+        if !matches!(
+            ext.linkage,
+            IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+        ) && is_known_nounwind_symbol(&ext.name)
+        {
+            nounwind_syms.insert(mi.func_syms[ext.id.index()]);
+        }
+    }
+    for h in [
+        isel::HelperId::Memcpy,
+        isel::HelperId::Memmove,
+        isel::HelperId::Memset,
+        isel::HelperId::Chkstk,
+    ] {
+        let slot = &mi.helpers[h as usize];
+        if !slot.declared_by_module {
+            nounwind_syms.insert(slot.sym);
+        }
+    }
+    if let Some(copy_sym) = mi.copy_dyn_32_sym {
+        nounwind_syms.insert(copy_sym);
+    }
+    let nounwind_ref = &nounwind_syms;
     let prepared_env = cached_prepared_env(module.target.os)?;
     // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
     // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
@@ -311,7 +340,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             } else {
                 None
             };
-            let (cf, meta) = compile_one(&mi, prepared_env, f, ctx, opt_level, alloc)
+            let (cf, meta) = compile_one(&mi, prepared_env, f, ctx, opt_level, nounwind_ref, alloc)
                 .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
                 hook.store(&sym_ctx, f, &cf, tok);
@@ -678,12 +707,165 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
     }
 }
 
+/// Returns `true` for external symbols known never to unwind via Itanium EH.
+fn is_known_nounwind_symbol(name: &str) -> bool {
+    let stripped = name.strip_prefix('_').unwrap_or(name);
+    if matches!(
+        name,
+        "___chkstk_darwin"
+            | "__chkstk_darwin"
+            | "__chkstk"
+            | "_Unwind_GetIP"
+            | "__wz_copy_dyn_32"
+            | "__rust_alloc"
+            | "__rust_dealloc"
+            | "__rust_realloc"
+            | "__rust_alloc_zeroed"
+            | "___rust_alloc"
+            | "___rust_dealloc"
+            | "___rust_realloc"
+            | "___rust_alloc_zeroed"
+    ) || matches!(
+        stripped,
+        "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "bcmp"
+            | "memchr"
+            | "memrchr"
+            | "strlen"
+            | "strnlen"
+            | "strcmp"
+            | "strncmp"
+            | "strchr"
+            | "strrchr"
+            | "bzero"
+            | "bcopy"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "abort"
+            | "pthread_self"
+            | "getpid"
+            | "clock_gettime"
+            | "mach_absolute_time"
+            | "panic_in_cleanup"
+            | "panic_cannot_unwind"
+    ) {
+        return true;
+    }
+    // Match exact mangled `core::panicking::{panic_in_cleanup,panic_cannot_unwind}`
+    // symbols (never arbitrary substrings like `__rust_alloc_error_handler`).
+    name.contains("4core9panicking")
+        && (name.contains("16panic_in_cleanup") || name.contains("19panic_cannot_unwind"))
+}
+
+/// Computes the exact, conservative set of defined functions in `module` that can
+/// never unwind (fixed-point via reverse-call-graph worklist in `O(V + E)` time).
+fn compute_nounwind_funcs(module: &Module) -> HashSet<FuncId> {
+    let n = module.functions.len();
+    let mut nounwind = vec![true; n];
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut worklist: Vec<usize> = Vec::new();
+
+    for (di, f) in module.functions.iter().enumerate() {
+        if matches!(
+            f.meta.linkage,
+            IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+        ) {
+            nounwind[di] = false;
+            worklist.push(di);
+            continue;
+        }
+        let mut ok = true;
+        for inst in &f.insts {
+            match inst.op {
+                Opcode::Resume | Opcode::Invoke | Opcode::IndirectCall => {
+                    ok = false;
+                    break;
+                }
+                Opcode::InlineAsm => {
+                    if f.aux_asm
+                        .get(inst.aux as usize)
+                        .is_none_or(|a| a.options.may_unwind)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Call | Opcode::TailCall => {
+                    let Some(cd) = f.aux_calls.get(inst.aux as usize) else {
+                        ok = false;
+                        break;
+                    };
+                    let CallTarget::Direct(target_fid) = cd.target else {
+                        ok = false;
+                        break;
+                    };
+                    match module.func_index.get(target_fid.index()).copied() {
+                        Some(FuncEntry::Defined(callee_di)) => {
+                            let ci = callee_di as usize;
+                            if ci >= n {
+                                ok = false;
+                                break;
+                            }
+                            if ci != di {
+                                callers[ci].push(di);
+                            }
+                        }
+                        Some(FuncEntry::Extern(ei)) => {
+                            if !module.extern_funcs.get(ei as usize).is_some_and(|e| {
+                                !matches!(
+                                    e.linkage,
+                                    IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+                                ) && is_known_nounwind_symbol(&e.name)
+                            }) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !ok {
+            nounwind[di] = false;
+            worklist.push(di);
+        }
+    }
+
+    while let Some(bad) = worklist.pop() {
+        for &caller in &callers[bad] {
+            if nounwind[caller] {
+                nounwind[caller] = false;
+                worklist.push(caller);
+            }
+        }
+    }
+
+    let mut set = HashSet::new();
+    for (di, &is_nw) in nounwind.iter().enumerate() {
+        if is_nw {
+            set.insert(module.functions[di].id);
+        }
+    }
+    set
+}
+
 fn compile_one(
     mi: &isel::ModuleInfo<'_>,
     env: &wz_regalloc::PreparedEnv,
     f: &wz_ir::Function,
     ctx: &ModuleCtx<'_>,
     opt_level: OptLevel,
+    nounwind_syms: &HashSet<SymRef>,
     alloc: &mut wz_regalloc::AllocOutput,
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
@@ -705,7 +887,7 @@ fn compile_one(
         opt_level,
         f.meta.cold,
     );
-    let emitted = emit::emit_function_with_opt(
+    let emitted = emit::emit_function_with_opt_and_nounwind(
         mi,
         &lowered,
         alloc,
@@ -713,6 +895,7 @@ fn compile_one(
         ctx.emit_debug,
         ctx.patchable_min_prefix,
         opt_level,
+        Some(nounwind_syms),
     )?;
 
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()
@@ -760,6 +943,8 @@ fn compile_one(
         has_literal_pool: emitted.has_literal_pool,
         has_out_args: lowered.out_args > 0,
         is_cold: f.meta.cold,
+        non_code_ranges: emitted.asm.non_code_ranges,
+        pc_rel_targets: emitted.asm.pc_rel_targets,
     };
     Ok((cf, meta))
 }
@@ -1254,5 +1439,133 @@ mod parallel_tests {
         for cf in &compiled_jit.functions {
             assert!(cf.bytes.len() > 80, "expected full inline expansion in JIT mode, got {} B", cf.bytes.len());
         }
+    }
+
+    #[test]
+    fn lsda_coalesces_across_nounwind_calls_and_splits_across_unwinding_call() {
+        use wz_ir::{FunctionBuilder, FunctionMeta, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let void_sig = Signature::new(vec![], vec![], CallingConv::C);
+        let dealloc_sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![],
+            CallingConv::C,
+        );
+        let pers = m.declare_extern_func("rust_eh_personality", void_sig.clone());
+        let may_unwind = m.declare_extern_func("external_may_unwind", void_sig.clone());
+        let rust_dealloc = m.declare_extern_func("__rust_dealloc", dealloc_sig);
+
+        // Module-local provably nounwind helper calling only `__rust_dealloc`.
+        let local_nw = m.define_function(
+            "local_nounwind_helper",
+            void_sig.clone(),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(local_nw).unwrap();
+            let mut fb = FunctionBuilder::new(f);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let p = fb.const_int(TypeId::PTR, 0);
+            let sz = fb.const_int(TypeId::I64, 8);
+            fb.call(rust_dealloc, &[p, sz, sz], TypeId::VOID, None, None);
+            fb.ret(&[]);
+        }
+
+        let lp_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+        let build_caller = |m: &mut Module, name: &str, middle_callee: FuncId| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = m.define_function(name, void_sig.clone(), Some(meta));
+            let f = m.defined_func_mut(fid).unwrap();
+            let mut fb = FunctionBuilder::new(f);
+            let entry = fb.create_block();
+            let mid = fb.create_block();
+            let done = fb.create_block();
+            let lp = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.invoke(may_unwind, &[], TypeId::VOID, mid, lp, None, None);
+
+            fb.switch_to_block(mid);
+            if middle_callee == rust_dealloc {
+                let p = fb.const_int(TypeId::PTR, 0);
+                let sz = fb.const_int(TypeId::I64, 8);
+                fb.call(rust_dealloc, &[p, sz, sz], TypeId::VOID, None, None);
+                fb.call(local_nw, &[], TypeId::VOID, None, None);
+            } else {
+                fb.call(middle_callee, &[], TypeId::VOID, None, None);
+            }
+            fb.invoke(may_unwind, &[], TypeId::VOID, done, lp, None, None);
+
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+
+            fb.switch_to_block(lp);
+            let _ = fb.landingpad(lp_ty, pers, true, Vec::new());
+            fb.ret(&[]);
+            fid
+        };
+
+        let coalesced_fid = build_caller(&mut m, "caller_coalesced", rust_dealloc);
+        let split_fid = build_caller(&mut m, "caller_split", may_unwind);
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("compile nounwind LSDA module");
+        let lsda_of = |fid: FuncId| {
+            let cf = compiled.functions.iter().find(|c| c.func == fid).unwrap();
+            match &cf.unwind {
+                UnwindRecord::MachoCompact { lsda: Some(lsda), .. } => lsda,
+                other => panic!("expected MachoCompact LSDA, got {other:?}"),
+            }
+        };
+
+        let c_lsda = lsda_of(coalesced_fid);
+        let c_invoking: Vec<_> = c_lsda
+            .call_sites
+            .iter()
+            .filter(|cs| cs.landing_pad != 0)
+            .collect();
+        assert_eq!(
+            c_invoking.len(),
+            1,
+            "invokes separated only by __rust_dealloc + local nounwind must coalesce: {:?}",
+            c_lsda.call_sites
+        );
+
+        let s_lsda = lsda_of(split_fid);
+        let s_invoking: Vec<_> = s_lsda
+            .call_sites
+            .iter()
+            .filter(|cs| cs.landing_pad != 0)
+            .collect();
+        assert_eq!(
+            s_invoking.len(),
+            2,
+            "intervening potentially-unwinding call must prevent coalescing: {:?}",
+            s_lsda.call_sites
+        );
+        let first_end = s_invoking[0].start + s_invoking[0].length;
+        assert!(
+            s_lsda
+                .call_sites
+                .iter()
+                .any(|cs| cs.landing_pad == 0 && cs.start >= first_end && cs.start + cs.length <= s_invoking[1].start),
+            "expected lp=0 gap between split invokes: {:?}",
+            s_lsda.call_sites
+        );
     }
 }

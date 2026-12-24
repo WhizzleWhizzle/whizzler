@@ -131,6 +131,8 @@ const ABBREV_SUBROUTINE_RET: u64 = 17;
 const ABBREV_SUBROUTINE_VOID: u64 = 18;
 const ABBREV_SUBROUTINE_PARAM: u64 = 19;
 const ABBREV_CU_CONTIGUOUS: u64 = 20;
+const ABBREV_SUBPROGRAM_EXTERNAL_NO_FB: u64 = 21;
+const ABBREV_SUBPROGRAM_LOCAL_NO_FB: u64 = 22;
 
 /// Identifies one of the emitted DWARF sections.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -357,6 +359,35 @@ fn build_abbrev() -> Vec<u8> {
             (DW_AT_LOW_PC, DW_FORM_ADDR),
             (DW_AT_HIGH_PC, DW_FORM_DATA4),
             (DW_AT_FRAME_BASE, DW_FORM_EXPRLOC),
+            (DW_AT_NAME, DW_FORM_STRP),
+            (DW_AT_LINKAGE_NAME, DW_FORM_STRP),
+            (DW_AT_DECL_FILE, DW_FORM_UDATA),
+            (DW_AT_DECL_LINE, DW_FORM_UDATA),
+        ],
+    );
+    push_abbrev(
+        &mut out,
+        ABBREV_SUBPROGRAM_EXTERNAL_NO_FB,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        &[
+            (DW_AT_LOW_PC, DW_FORM_ADDR),
+            (DW_AT_HIGH_PC, DW_FORM_DATA4),
+            (DW_AT_NAME, DW_FORM_STRP),
+            (DW_AT_LINKAGE_NAME, DW_FORM_STRP),
+            (DW_AT_DECL_FILE, DW_FORM_UDATA),
+            (DW_AT_DECL_LINE, DW_FORM_UDATA),
+            (DW_AT_EXTERNAL, DW_FORM_FLAG_PRESENT),
+        ],
+    );
+    push_abbrev(
+        &mut out,
+        ABBREV_SUBPROGRAM_LOCAL_NO_FB,
+        DW_TAG_SUBPROGRAM,
+        DW_CHILDREN_YES,
+        &[
+            (DW_AT_LOW_PC, DW_FORM_ADDR),
+            (DW_AT_HIGH_PC, DW_FORM_DATA4),
             (DW_AT_NAME, DW_FORM_STRP),
             (DW_AT_LINKAGE_NAME, DW_FORM_STRP),
             (DW_AT_DECL_FILE, DW_FORM_UDATA),
@@ -1107,14 +1138,14 @@ fn build_info<'a>(
 
     for func in functions {
         let is_external = func.symbol.linkage != Linkage::Local;
-        write_uleb128(
-            &mut bytes,
-            if is_external {
-                ABBREV_SUBPROGRAM_EXTERNAL
-            } else {
-                ABBREV_SUBPROGRAM_LOCAL
-            },
-        );
+        let has_local_vars = !func.local_vars.is_empty();
+        let abbrev = match (is_external, has_local_vars) {
+            (true, true) => ABBREV_SUBPROGRAM_EXTERNAL,
+            (false, true) => ABBREV_SUBPROGRAM_LOCAL,
+            (true, false) => ABBREV_SUBPROGRAM_EXTERNAL_NO_FB,
+            (false, false) => ABBREV_SUBPROGRAM_LOCAL_NO_FB,
+        };
+        write_uleb128(&mut bytes, abbrev);
 
         let low_pc_off = bytes.len() as u32;
         bytes.extend_from_slice(&0u64.to_le_bytes());
@@ -1127,9 +1158,11 @@ fn build_info<'a>(
         });
         bytes.extend_from_slice(&(func.bytes.len() as u32).to_le_bytes());
 
-        // DW_AT_frame_base = DW_OP_call_frame_cfa (1-byte exprloc).
-        write_uleb128(&mut bytes, 1);
-        bytes.push(DW_OP_CALL_FRAME_CFA);
+        if has_local_vars {
+            // DW_AT_frame_base = DW_OP_call_frame_cfa (1-byte exprloc).
+            write_uleb128(&mut bytes, 1);
+            bytes.push(DW_OP_CALL_FRAME_CFA);
+        }
 
         // DWARF DW_AT_linkage_name uses the unprefixed ABI linkage name (no Mach-O
         // leading `_`), so it shares the exact `__debug_str` entry with DW_AT_name.
@@ -1229,7 +1262,7 @@ fn encode_location_expr(arch: Arch, loc: &DebugLocation) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DebugFile, LineEntry, SymbolDecl, SymbolKind, Visibility};
+    use crate::model::{DebugFile, DebugVariable, LineEntry, SymbolDecl, SymbolKind, Visibility};
 
     fn read_uleb128(buf: &[u8], pos: &mut usize) -> u64 {
         let mut val = 0u64;
@@ -1498,5 +1531,178 @@ mod tests {
             !strings.contains(&format!("_{sym_name}").as_str()),
             "Mach-O __debug_str must not duplicate symbol with leading underscore: {strings:?}"
         );
+    }
+
+    #[test]
+    fn subprogram_omits_frame_base_when_local_vars_empty() {
+        let ty_i64 = DebugTypeId(1);
+        let mk_fn = |id: u32, name: &str, linkage: Linkage, local_vars: Vec<DebugVariable>| {
+            DefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(id),
+                    name: name.to_owned(),
+                    linkage,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                bytes: vec![0u8; 16],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars,
+            }
+        };
+        let param = DebugVariable {
+            name: "x".to_owned(),
+            is_param: true,
+            type_id: ty_i64,
+            location: DebugLocation::FrameOffset(-8),
+            scope_start: 0,
+            scope_end: 16,
+        };
+        let functions = vec![
+            mk_fn(1, "ext_with_var", Linkage::Global, vec![param.clone()]),
+            mk_fn(2, "loc_with_var", Linkage::Local, vec![param]),
+            mk_fn(3, "ext_no_var", Linkage::Global, Vec::new()),
+            mk_fn(4, "loc_no_var", Linkage::Local, Vec::new()),
+        ];
+
+        for version in [DwarfVersion::V4, DwarfVersion::V5] {
+            let debug_info = DebugInfo {
+                producer: "wz-test".to_owned(),
+                comp_dir: "/tmp".to_owned(),
+                main_file: "lib.rs".to_owned(),
+                files: vec![DebugFile {
+                    path: "lib.rs".to_owned(),
+                    directory: Some("/tmp".to_owned()),
+                    md5: None,
+                }],
+                dwarf_version: version,
+                emit_codeview: false,
+                types: vec![DebugType::Primitive {
+                    id: ty_i64,
+                    name: "i64".to_owned(),
+                    byte_size: 8,
+                    encoding: DebugBaseEncoding::Signed,
+                }],
+            };
+
+            let built = build_dwarf(
+                Arch::AArch64,
+                ObjectFormat::Elf,
+                &debug_info,
+                &functions,
+                None,
+            );
+            let abbrev_bytes = &built
+                .sections
+                .iter()
+                .find(|s| s.kind == DwarfSectionKind::Abbrev)
+                .unwrap()
+                .bytes;
+            let info_bytes = &built
+                .sections
+                .iter()
+                .find(|s| s.kind == DwarfSectionKind::Info)
+                .unwrap()
+                .bytes;
+
+            // Parse `.debug_abbrev`.
+            type AbbrevEntry = (u64, bool, Vec<(u64, u64)>);
+            let mut abbrevs: FxHashMap<u64, AbbrevEntry> = FxHashMap::default();
+            let mut apos = 0usize;
+            while apos < abbrev_bytes.len() {
+                let code = read_uleb128(abbrev_bytes, &mut apos);
+                if code == 0 {
+                    break;
+                }
+                let tag = read_uleb128(abbrev_bytes, &mut apos);
+                let has_children = abbrev_bytes[apos] != 0;
+                apos += 1;
+                let mut attrs = Vec::new();
+                loop {
+                    let attr = read_uleb128(abbrev_bytes, &mut apos);
+                    let form = read_uleb128(abbrev_bytes, &mut apos);
+                    if attr == 0 && form == 0 {
+                        break;
+                    }
+                    attrs.push((attr, form));
+                }
+                abbrevs.insert(code, (tag, has_children, attrs));
+            }
+
+            // Parse `.debug_info` and record each DW_TAG_subprogram's abbrev and DW_AT_frame_base.
+            let unit_len = u32::from_le_bytes(info_bytes[0..4].try_into().unwrap()) as usize;
+            assert_eq!(unit_len + 4, info_bytes.len());
+            let mut pos = match version {
+                DwarfVersion::V4 => 11usize,
+                DwarfVersion::V5 => 12usize,
+            };
+            let mut depth = 0usize;
+            let mut subprograms: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
+            while pos < info_bytes.len() {
+                let code = read_uleb128(info_bytes, &mut pos);
+                if code == 0 {
+                    depth = depth.checked_sub(1).expect("unmatched DIE terminator");
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let &(tag, has_children, ref attrs) =
+                    abbrevs.get(&code).expect("unknown abbrev code");
+                let mut frame_base = None;
+                for &(attr, form) in attrs {
+                    match form {
+                        DW_FORM_ADDR => pos += 8,
+                        DW_FORM_DATA4 | DW_FORM_STRP | DW_FORM_REF4 | DW_FORM_SEC_OFFSET => {
+                            pos += 4;
+                        }
+                        DW_FORM_DATA2 => pos += 2,
+                        DW_FORM_DATA1 => pos += 1,
+                        DW_FORM_UDATA => {
+                            let _ = read_uleb128(info_bytes, &mut pos);
+                        }
+                        DW_FORM_SDATA => {
+                            let _ = read_sleb128(info_bytes, &mut pos);
+                        }
+                        DW_FORM_FLAG_PRESENT => {}
+                        DW_FORM_EXPRLOC => {
+                            let len = read_uleb128(info_bytes, &mut pos) as usize;
+                            let expr = info_bytes[pos..pos + len].to_vec();
+                            pos += len;
+                            if attr == DW_AT_FRAME_BASE {
+                                frame_base = Some(expr);
+                            }
+                        }
+                        other => panic!("unexpected DWARF form 0x{other:x}"),
+                    }
+                }
+                if tag == DW_TAG_SUBPROGRAM {
+                    subprograms.push((code, frame_base));
+                }
+                if has_children {
+                    depth += 1;
+                }
+            }
+            assert_eq!(depth, 0);
+            assert_eq!(pos, info_bytes.len());
+            assert_eq!(
+                subprograms,
+                vec![
+                    (ABBREV_SUBPROGRAM_EXTERNAL, Some(vec![DW_OP_CALL_FRAME_CFA])),
+                    (ABBREV_SUBPROGRAM_LOCAL, Some(vec![DW_OP_CALL_FRAME_CFA])),
+                    (ABBREV_SUBPROGRAM_EXTERNAL_NO_FB, None),
+                    (ABBREV_SUBPROGRAM_LOCAL_NO_FB, None),
+                ]
+            );
+        }
     }
 }

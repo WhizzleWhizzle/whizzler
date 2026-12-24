@@ -21,6 +21,8 @@
 //! moving `sp`. Objects aligned beyond 16 bytes realign `sp` downward; the
 //! epilogue always restores `sp` from `x29`.
 
+use std::cmp::Reverse;
+
 use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, RematKind};
 use wz_target::Os;
 
@@ -144,16 +146,19 @@ impl FrameLayout {
 
         let mut off = u64::from(l.out_args).next_multiple_of(16);
         let mut max_align = 16u32;
-        let mut obj_offsets = Vec::with_capacity(l.frame_objs.len());
-        for (idx, o) in l.frame_objs.iter().enumerate() {
-            if !obj_used[idx] {
-                obj_offsets.push(0);
-                continue;
-            }
+        let mut obj_offsets = vec![0u64; l.frame_objs.len()];
+        let mut used_indices: Vec<usize> = obj_used
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &used)| used.then_some(idx))
+            .collect();
+        used_indices.sort_unstable_by_key(|&idx| (Reverse(l.frame_objs[idx].align.max(1)), idx));
+        for idx in used_indices {
+            let o = &l.frame_objs[idx];
             let a = o.align.max(1);
             max_align = max_align.max(a);
             off = off.next_multiple_of(u64::from(a));
-            obj_offsets.push(off);
+            obj_offsets[idx] = off;
             off = off.saturating_add(u64::from(o.size));
         }
         let sa = alloc.spill_slots.max_align.max(16);
@@ -439,5 +444,53 @@ mod tests {
             true,
         );
         assert!(layout_cold.shrink_wrap.is_none(), "cold functions must not shrink-wrap");
+    }
+
+    #[test]
+    fn frame_objs_sorted_by_descending_alignment_shrinks_locals() {
+        use crate::isel::FrameObj;
+
+        let mut vc = VCode::default();
+        // Reference objects 0 (u8), 1 (u64), 2 (u16), 3 (u128); leave object 4 (u64) unused.
+        for obj in 0u32..4 {
+            vc.insts.push(VInst {
+                kind: MKind::FrameAddr { obj, addend: 0 },
+                ops_start: 0,
+                ops_len: 0,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        }
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 4,
+            ..VBlock::default()
+        });
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: vec![
+                FrameObj { size: 1, align: 1 },
+                FrameObj { size: 8, align: 8 },
+                FrameObj { size: 2, align: 2 },
+                FrameObj { size: 16, align: 16 },
+                FrameObj { size: 8, align: 8 }, // unused
+            ],
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 0, 0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let layout = FrameLayout::compute(&lowered, &alloc, Os::MacOs);
+        // Sorted descending alignment: obj3@0 (16B), obj1@16 (8B), obj2@24 (2B), obj0@26 (1B).
+        assert_eq!(layout.obj_offsets, vec![26, 16, 24, 0, 0]);
+        assert_eq!(layout.locals_size, 32, "descending-align packing must fit in 32B (vs 48B raw)");
     }
 }
