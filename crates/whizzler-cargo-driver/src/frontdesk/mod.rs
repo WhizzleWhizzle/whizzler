@@ -29,7 +29,7 @@ use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremen
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    has_flag, hand_depot, host_macros_by_default, is_no_run_test_build, jobs_given, load_root_manifest, lto_mapping, option_values,
+    has_flag, hand_depot, host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, option_values,
     path_with_first, profile_env_prefix, profile_folder, profile_lto_in, profile_of, manifest_home, hands_out_rlib, quiet_of,
     release_like_in, silence_cargo_lto, targets_of, wholelib_note_text, with_jobs,
 };
@@ -284,9 +284,81 @@ fn hot_state_top_level_shape(bytes: &[u8]) -> Option<&str> {
     }
 }
 
+/// Checks whether the built profile sets `incremental` while reusing an already-read
+/// and parsed root manifest, avoiding a second read/parse of `<tree_top>/Cargo.toml`.
+/// Falls back to `profile_chooses_incremental` with `tree_top` only when cross-layer
+/// `inherits` between the manifest and `layers` could affect the answer.
+fn profile_chooses_incremental_with_manifest(
+    env: &ConductorEnv,
+    tree_top: Option<&Path>,
+    root_manifest: &mut Option<toml_edit::DocumentMut>,
+    manifest_loaded: &mut bool,
+    layers: &ConfigLayers,
+    profile: &str,
+) -> bool {
+    if !*manifest_loaded {
+        *root_manifest = load_root_manifest(tree_top);
+        *manifest_loaded = true;
+    }
+    let Some(doc) = root_manifest.as_ref() else {
+        return profile_chooses_incremental(env, None, layers, profile);
+    };
+    let mut name = profile.to_string();
+    let mut saw_manifest_inherits = false;
+    for _ in 0..8 {
+        if env.get(&format!("{}INCREMENTAL", profile_env_prefix(&name))).is_some() {
+            return true;
+        }
+        let table = doc.get("profile").and_then(|p| p.get(&name));
+        if table.is_some_and(|t| t.get("incremental").is_some()) {
+            return true;
+        }
+        let inherited = table
+            .and_then(|t| t.get("inherits"))
+            .and_then(toml_edit::Item::as_str)
+            .map(str::to_string);
+        if inherited.is_some() {
+            saw_manifest_inherits = true;
+        }
+        name = match (inherited, name.as_str()) {
+            (Some(parent), _) => parent,
+            (None, "test") => "dev".into(),
+            (None, "bench") => "release".into(),
+            _ => break,
+        };
+    }
+    let any_manifest_incremental_or_inherits = doc
+        .get("profile")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|profiles| {
+            profiles
+                .iter()
+                .any(|(_, table)| table.get("incremental").is_some() || table.get("inherits").is_some())
+        });
+    if saw_manifest_inherits || any_manifest_incremental_or_inherits {
+        return profile_chooses_incremental(env, tree_top, layers, profile);
+    }
+    profile_chooses_incremental(env, None, layers, profile)
+}
+
 /// Calls `adopt_restored_hot_shape` only when `hot-state.json` exists and its
 /// recorded top-level `"shape"` differs from the current worktree's shape.
-fn maybe_adopt_restored_hot_shape(shelf: &Path, shape_fn: impl FnOnce() -> Option<String>) {
+/// When `restored_shape` is supplied by `CastTry::Restored`, skips re-reading
+/// `hot-state.json` from disk.
+fn maybe_adopt_restored_hot_shape(
+    shelf: &Path,
+    restored_shape: Option<&str>,
+    shape_fn: impl FnOnce() -> Option<String>,
+) {
+    if let Some(known) = restored_shape {
+        let Some(shape) = shape_fn() else {
+            return;
+        };
+        if known != shape {
+            crate::hotedit::adopt_restored_hot_shape(shelf, &shape);
+        }
+        return;
+    }
     let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
     let state_path = crate::hotedit::state::hot_state_file(&delta_dir);
     if !state_path.is_file() {
@@ -557,7 +629,6 @@ impl BuildErrand<'_> {
             shelf.push(target);
         }
         shelf.push(profile_folder(&profile));
-        let cold = shelf_is_cold(&yard, &shelf);
 
         let host = self.pick.host.clone();
         let policy = Policy {
@@ -644,23 +715,8 @@ impl BuildErrand<'_> {
         env.set(names::TREE_YARD, &yard);
         let cast_eligible = self.class == ErrandKind::Codegen
             || (self.class == ErrandKind::Tests && is_no_run_test_build(&words));
-        let need_incremental_check = cold
-            && !knobs.cold_incremental
-            && env.get(names::CARGO_INCREMENTAL).is_none()
-            && env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
-        let need_layers = need_incremental_check || (cast_eligible && depot.is_some());
-        let layers = need_layers.then(|| ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words));
-        let config_chooses = need_incremental_check
-            && layers.as_ref().is_some_and(|layers| {
-                layers.chooses_incremental() || profile_chooses_incremental(&env, tree_top.as_deref(), layers, &profile)
-            });
-        let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &env, config_chooses);
-        if incremental_hinted {
-            // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
-            // itself must not see CARGO_INCREMENTAL=0: it hashes the setting into every
-            // unit's metadata, so the first warm build would rebuild the whole tree.
-            env.set(names::TREE_FRESH, "1");
-        }
+        let mut layers = (cast_eligible && depot.is_some())
+            .then(|| ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words));
 
         let is_v2_engine = v2 || engine_id.starts_with(crate::toolchain::V2_PREFIX);
 
@@ -671,6 +727,7 @@ impl BuildErrand<'_> {
             } else {
                 if !manifest_loaded {
                     root_manifest = load_root_manifest(tree_top.as_deref());
+                    manifest_loaded = true;
                 }
                 profile_lto_in(&env, root_manifest.as_ref(), &profile)
             };
@@ -708,8 +765,8 @@ impl BuildErrand<'_> {
                     .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
                     || env.text(names::DEV_LAZY) == Some("1"));
             let published = lazy_mode && !unwinding_target && !noted && hands_out_rlib(&sub, &words, &project);
-            if unwinding_target || noted || published {
-                env.set(names::LAZY_LIBS, "0");
+            if let Some(val) = lazy_libs_policy(unwinding_target, noted, published) {
+                env.set(names::LAZY_LIBS, val);
             }
         }
 
@@ -781,10 +838,10 @@ impl BuildErrand<'_> {
             && crate::hotedit::fast_edit_applies(&plan);
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
-        let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv| match (&flag_files, &tree_top) {
+        let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv, inc_hinted: bool| match (&flag_files, &tree_top) {
             (Some(flag_files), Some(top)) if fast_edit_eligible => {
                 let mut handed = shape_env.pairs();
-                handed.retain(|(name, _)| name != names::DELTA && !(incremental_hinted && name == names::CARGO_INCREMENTAL));
+                handed.retain(|(name, _)| name != names::DELTA && !(inc_hinted && name == names::CARGO_INCREMENTAL));
                 let words: Vec<OsString> = crate::hotedit::state::words_without_jobs(&plan.cargo_words).into_iter().map(OsString::from).collect();
                 Some(whizzler_depot::hot_shape_print(&whizzler_depot::HotShapeFacts {
                     cargo_words: &words,
@@ -800,9 +857,9 @@ impl BuildErrand<'_> {
             }
             _ => None,
         };
-        // Fast whole-tree replay runs BEFORE creating a session directory, sweeping tmp
-        // leftovers, querying host battery/seat load, opening the seat board, or setting
-        // up native C/C++ alias symlinks / ccache settings.
+        // Fast whole-tree replay runs BEFORE scanning `build/` for cold-shelf detection,
+        // creating a session directory, sweeping tmp leftovers, querying host battery/seat
+        // load, opening the seat board, or setting up native C/C++ alias symlinks / ccache.
         let replay_enabled = wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
         let mut early_cast_planned = false;
         let mut replay_env_path: Option<Option<OsString>> = None;
@@ -815,12 +872,7 @@ impl BuildErrand<'_> {
             let mut replay_env = plan.env.clone();
             apply_native_alias_path(&mut replay_env, ctx, Some(depot));
             replay_env_path = Some(replay_env.get(names::PATH).map(OsString::from));
-            // The injected cold-target hint does not shape the tree (like the config ID,
-            // §3.3 ignores cold-target hints); a user's own CARGO_INCREMENTAL stays keyed.
-            let mut handed = replay_env.pairs();
-            if incremental_hinted {
-                handed.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
-            }
+            let handed = replay_env.pairs();
             let request = CastRequest {
                 cargo_words: &user_words,
                 subcommand: &sub,
@@ -839,14 +891,48 @@ impl BuildErrand<'_> {
             cast = depot.plan_cast(&request);
             early_cast_planned = true;
             if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
-                && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
+                && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
+                    depot.try_cast(found, started, quiet)
             {
                 if hot_state_restored {
-                    maybe_adopt_restored_hot_shape(&plan.shelf, || hot_shape(&plan, &replay_env));
+                    maybe_adopt_restored_hot_shape(
+                        &plan.shelf,
+                        restored_hot_shape.as_deref(),
+                        || hot_shape(&plan, &replay_env, false),
+                    );
                 }
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
             }
+        }
+
+        // Deferred until early replay misses so warm replays skip the `build/` scan.
+        let cold = shelf_is_cold(&plan.yard, &plan.shelf);
+        let need_incremental_check = cold
+            && !knobs.cold_incremental
+            && plan.env.get(names::CARGO_INCREMENTAL).is_none()
+            && plan.env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
+        if need_incremental_check && layers.is_none() {
+            layers = Some(ConfigLayers::gather(&ctx.cwd, cargo_home_of(&plan.env).as_deref(), &words));
+        }
+        let config_chooses = need_incremental_check
+            && layers.as_ref().is_some_and(|layers| {
+                layers.chooses_incremental()
+                    || profile_chooses_incremental_with_manifest(
+                        &plan.env,
+                        tree_top.as_deref(),
+                        &mut root_manifest,
+                        &mut manifest_loaded,
+                        layers,
+                        &profile,
+                    )
+            });
+        let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &plan.env, config_chooses);
+        if incremental_hinted {
+            // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
+            // itself must not see CARGO_INCREMENTAL=0: it hashes the setting into every
+            // unit's metadata, so the first warm build would rebuild the whole tree.
+            plan.env.set(names::TREE_FRESH, "1");
         }
 
         // Plan CPU budget early (fast sysctl/env check) so both early fast-patch and normal
@@ -890,7 +976,7 @@ impl BuildErrand<'_> {
                 } else {
                     apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref());
                 }
-                let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
+                let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
                 let (outcome, kept_candidate) = crate::hotedit::attempt_and_capture(ctx, &plan, &early_cue, preloaded);
                 if outcome == HotOutcome::Patched {
                     clock_build(build_started_us, 0);
@@ -961,10 +1047,15 @@ impl BuildErrand<'_> {
             cast = depot.plan_cast(&request);
             if (path_changed || ccache_active)
                 && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
-                && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
+                && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
+                    depot.try_cast(found, started, quiet)
             {
                 if hot_state_restored {
-                    maybe_adopt_restored_hot_shape(&plan.shelf, || hot_shape(&plan, &plan.env));
+                    maybe_adopt_restored_hot_shape(
+                        &plan.shelf,
+                        restored_hot_shape.as_deref(),
+                        || hot_shape(&plan, &plan.env, incremental_hinted),
+                    );
                 }
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
@@ -979,7 +1070,7 @@ impl BuildErrand<'_> {
                 (cue, candidate, outcome)
             }
             None => {
-                let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
+                let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
                 let mut candidate = None;
                 let mut outcome = HotOutcome::Skipped;
                 if fast_edit_eligible {
@@ -1113,7 +1204,7 @@ impl BuildErrand<'_> {
         // listing and one `build_env_names` pass and feed both consumers; on the async
         // path keep both detached workers (`spawn_cast_recorder` and `note_build_async`).
         let hot_cue_post = if code == RunCode::OK && fast_edit_eligible {
-            let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: hot_cue.started };
+            let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: hot_cue.started };
             let unchanged_noop = hot_outcome == HotOutcome::Unchanged
                 && ledger.attempts == 0
                 && records.is_empty()
@@ -1526,11 +1617,15 @@ mod tests {
         let shelf = base.join("debug");
         let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
         let mut called = false;
-        maybe_adopt_restored_hot_shape(&shelf, || {
+        maybe_adopt_restored_hot_shape(&shelf, None, || {
             called = true;
             Some("abc123".into())
         });
         assert!(!called, "shape_fn must not run when hot-state.json is absent");
+
+        // When `restored_shape` is supplied by `CastTry::Restored`, matching shape skips disk reads.
+        maybe_adopt_restored_hot_shape(&shelf, Some("abc123"), || Some("abc123".into()));
+        assert!(!delta_dir.exists(), "matching restored_shape must not touch disk");
 
         let state = crate::hotedit::state::HotState {
             shape: "abc123".into(),
@@ -1546,10 +1641,49 @@ mod tests {
         state.write(&delta_dir).unwrap();
         let state_path = crate::hotedit::state::hot_state_file(&delta_dir);
         let before = std::fs::read(&state_path).unwrap();
-        maybe_adopt_restored_hot_shape(&shelf, || Some("abc123".into()));
+        maybe_adopt_restored_hot_shape(&shelf, None, || Some("abc123".into()));
         assert_eq!(std::fs::read(&state_path).unwrap(), before);
-        maybe_adopt_restored_hot_shape(&shelf, || Some("def456".into()));
+        maybe_adopt_restored_hot_shape(&shelf, Some("abc123"), || Some("abc123".into()));
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+        maybe_adopt_restored_hot_shape(&shelf, Some("abc123"), || Some("def456".into()));
         assert_eq!(crate::hotedit::state::HotState::read(&delta_dir).unwrap().shape, "def456");
+        maybe_adopt_restored_hot_shape(&shelf, None, || Some("ghi789".into()));
+        assert_eq!(crate::hotedit::state::HotState::read(&delta_dir).unwrap().shape, "ghi789");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_chooses_incremental_with_manifest_reuses_parsed_document() {
+        let base = crate::chores::burrow::scratch_den("reuse-manifest-inc");
+        let manifest_path = base.join("Cargo.toml");
+        std::fs::write(&manifest_path, "[package]\nname = \"p\"\n[profile.release]\nlto = true\n").unwrap();
+        let mut parsed = load_root_manifest(Some(&base));
+        let mut loaded = true;
+        // Mutate Cargo.toml after initial parse: reusing `parsed` must not re-read disk.
+        std::fs::write(&manifest_path, "[package]\nname = \"p\"\n[profile.dev]\nincremental = true\n").unwrap();
+        let env = ConductorEnv::default();
+        let layers = ConfigLayers::gather(&base.join("nonexistent-dir"), None, &[]);
+        assert!(!profile_chooses_incremental_with_manifest(
+            &env,
+            Some(&base),
+            &mut parsed,
+            &mut loaded,
+            &layers,
+            "dev",
+        ));
+
+        // When the pre-parsed manifest itself specifies `[profile.dev].incremental`, return true directly.
+        let mut parsed_inc = "[package]\nname = \"p\"\n[profile.dev]\nincremental = true\n"
+            .parse::<toml_edit::DocumentMut>()
+            .ok();
+        assert!(profile_chooses_incremental_with_manifest(
+            &env,
+            Some(&base),
+            &mut parsed_inc,
+            &mut loaded,
+            &layers,
+            "test",
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 

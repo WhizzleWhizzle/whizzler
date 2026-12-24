@@ -155,23 +155,40 @@ pub(super) fn resolve(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, reme
     Ok(pick)
 }
 
+/// True when `chosen` actually needs to read the plugin's `.rustc-version` marker.
+fn pick_reads_marker(word: Option<&str>, rustup_here: bool) -> bool {
+    rustup_here && word.is_none_or(|w| FLOATING_CHANNELS.contains(&w))
+}
+
 fn chosen(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, file_want: Option<Want>, remember: Remember) -> Result<ToolchainPick, Said> {
-    let wish = wish_of(ctx, env, file_want);
-    let marker = plugin.and_then(read_vv_marker).map(|m| m.toolchain);
+    let wish = match wish_of(ctx, env, file_want) {
+        Some(Wish { want: Want::Dir(dir), source }) => return dir_toolchain(ctx, env, &dir, source, remember),
+        Some(Wish { want: Want::Named(word), source }) => Some((word, source)),
+        None => None,
+    };
     let shelf = Shelf::of(env);
     let rustup_here = find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT)).or_else(|| find_program("rustup")).is_some();
     let installed = |name: &str| rustup_here && shelf.holding(name).is_some();
     let (name, source) = match wish {
-        Some(Wish { want: Want::Dir(dir), source }) => return dir_toolchain(ctx, env, &dir, source, remember),
-        Some(Wish { want: Want::Named(word), source }) => match marker_steer(Some(&word), marker.as_deref(), &installed) {
-            Some(pinned) => (pinned, format!("{source} via {SOURCE_MARKER}")),
-            None if !rustup_here && !source.starts_with('+') => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
-            None => (word, source),
-        },
-        None => match marker_steer(None, marker.as_deref(), &installed) {
-            Some(pinned) => (pinned, SOURCE_MARKER.to_string()),
-            None => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
-        },
+        Some((word, source)) => {
+            let marker = pick_reads_marker(Some(&word), rustup_here)
+                .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
+                .flatten();
+            match marker_steer(Some(&word), marker.as_deref(), &installed) {
+                Some(pinned) => (pinned, format!("{source} via {SOURCE_MARKER}")),
+                None if !rustup_here && !source.starts_with('+') => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
+                None => (word, source),
+            }
+        }
+        None => {
+            let marker = pick_reads_marker(None, rustup_here)
+                .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
+                .flatten();
+            match marker_steer(None, marker.as_deref(), &installed) {
+                Some(pinned) => (pinned, SOURCE_MARKER.to_string()),
+                None => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
+            }
+        }
     };
     if !rustup_here {
         return Err(lines::toolchain_unusable(&name, "rustup is not installed, so a named toolchain cannot be found"));
@@ -346,6 +363,18 @@ mod tests {
         let (path, want) = toolchain_file_near(&deep).unwrap();
         assert_eq!(path, root.join("a/rust-toolchain"));
         assert_eq!(want, Some(Want::Named("nightly".into())));
+    }
+
+    #[test]
+    fn pick_reads_marker_skips_exact_channels_and_missing_rustup() {
+        assert!(pick_reads_marker(None, true));
+        assert!(pick_reads_marker(Some("stable"), true));
+        assert!(pick_reads_marker(Some("nightly"), true));
+        assert!(pick_reads_marker(Some("beta"), true));
+        assert!(!pick_reads_marker(Some("1.92.0"), true));
+        assert!(!pick_reads_marker(Some("nightly-2026-11-13"), true));
+        assert!(!pick_reads_marker(None, false));
+        assert!(!pick_reads_marker(Some("nightly"), false));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Git index v2/v3/v4 fast cleanliness check (§11.8.3, Unix only). Answers *clean*,
 //! *unknown* (run `git status`) or *never* (do not restore).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -24,7 +25,9 @@ const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
 const EXT_INTENT_TO_ADD: u16 = 1 << 13;
-const PARALLEL_FROM_COUNT: usize = 256;
+const PARALLEL_FROM_COUNT: usize = 1024;
+const SMALL_PARALLEL_UNTIL_COUNT: usize = 4096;
+const SMALL_HASH_THREADS_COUNT: usize = 4;
 const HASH_THREADS_COUNT: usize = 16;
 const HASH_BATCH_COUNT: usize = 32;
 const INDEX_STAT_CACHE_DIR: &str = "git-index-stat";
@@ -40,9 +43,9 @@ pub(crate) enum IndexVerdict {
     Never,
 }
 
-/// One stage-0 index entry.
+/// One stage-0 index entry borrowing `id` (and `name` for v2/v3) from the raw index buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StagedRow {
+pub(crate) struct StagedRow<'a> {
     pub ctime_s: u32,
     pub ctime_ns: u32,
     pub mtime_s: u32,
@@ -52,8 +55,8 @@ pub(crate) struct StagedRow {
     pub uid: u32,
     pub gid: u32,
     pub size: u32,
-    pub id: Vec<u8>,
-    pub name: Vec<u8>,
+    pub id: &'a [u8],
+    pub name: Cow<'a, [u8]>,
 }
 
 fn be32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -74,11 +77,11 @@ fn path_is_safe(name: &[u8]) -> bool {
 /// Parses an index. `Err` carries `Unknown` (structural problems) or `Never`
 /// (entries that hide work-tree state).
 #[cfg(test)]
-pub(crate) fn decode_git_index(bytes: &[u8], format: ObjectFormat) -> Result<Vec<StagedRow>, IndexVerdict> {
+pub(crate) fn decode_git_index(bytes: &[u8], format: ObjectFormat) -> Result<Vec<StagedRow<'_>>, IndexVerdict> {
     decode_git_index_inner(bytes, format, true)
 }
 
-fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: bool) -> Result<Vec<StagedRow>, IndexVerdict> {
+fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: bool) -> Result<Vec<StagedRow<'_>>, IndexVerdict> {
     use IndexVerdict::{Never, Unknown};
     let id_len = format.id_bytes();
     if bytes.len() < 12 + id_len || &bytes[..4] != INDEX_SIGNATURE {
@@ -97,14 +100,13 @@ fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: b
     }
     let count = be32(bytes, 8).ok_or(Unknown)? as usize;
     let mut at = 12usize;
-    let mut entries: Vec<StagedRow> = Vec::with_capacity(count.min(1 << 20));
-    let mut previous: Vec<u8> = Vec::new();
+    let mut entries: Vec<StagedRow<'_>> = Vec::with_capacity(count.min(1 << 20));
     for _ in 0..count {
         let start = at;
         let field = |i: usize| be32(bytes, start + 4 * i).ok_or(Unknown);
         let (ctime_s, ctime_ns, mtime_s, mtime_ns) = (field(0)?, field(1)?, field(2)?, field(3)?);
         let (ino, mode, uid, gid, size) = (field(5)?, field(6)?, field(7)?, field(8)?, field(9)?);
-        let id = bytes.get(start + 40..start + 40 + id_len).ok_or(Unknown)?.to_vec();
+        let id = bytes.get(start + 40..start + 40 + id_len).ok_or(Unknown)?;
         at = start + 40 + id_len;
         let flags = be16(bytes, at).ok_or(Unknown)?;
         at += 2;
@@ -126,7 +128,8 @@ fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: b
         if flags & FLAG_ASSUME_VALID != 0 || stage != 0 || skip_worktree || intent_to_add {
             return Err(Never);
         }
-        let name = if version == 4 {
+        let prev: &[u8] = entries.last().map_or(&[], |e| e.name.as_ref());
+        let name: Cow<'_, [u8]> = if version == 4 {
             // Prefix compression: varint (bytes to strip from the previous name), then NUL-terminated suffix.
             let mut c = *bytes.get(at).ok_or(Unknown)?;
             at += 1;
@@ -136,17 +139,18 @@ fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: b
                 at += 1;
                 strip = strip.checked_add(1).ok_or(Unknown)?.checked_mul(128).ok_or(Unknown)? + (c & 0x7f) as usize;
             }
-            if strip > previous.len() {
+            if strip > prev.len() {
                 return Err(Unknown);
             }
             let nul = bytes.get(at..body_end).ok_or(Unknown)?.iter().position(|b| *b == 0).ok_or(Unknown)?;
-            let mut name = previous[..previous.len() - strip].to_vec();
+            let mut name = Vec::with_capacity((prev.len() - strip) + nul);
+            name.extend_from_slice(&prev[..prev.len() - strip]);
             name.extend_from_slice(&bytes[at..at + nul]);
             at += nul + 1;
-            name
+            Cow::Owned(name)
         } else {
             let nul = bytes.get(at..body_end).ok_or(Unknown)?.iter().position(|b| *b == 0).ok_or(Unknown)?;
-            let name = bytes[at..at + nul].to_vec();
+            let name = Cow::Borrowed(&bytes[at..at + nul]);
             let fixed = at - start;
             let padded = (fixed + nul + 8) & !7;
             let pad = bytes.get(at + nul..start + padded).ok_or(Unknown)?;
@@ -163,10 +167,9 @@ fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: b
         if !matches!(mode, MODE_FILE | MODE_EXEC | MODE_LINK) || !path_is_safe(&name) {
             return Err(Unknown);
         }
-        if !entries.is_empty() && name <= previous {
+        if !entries.is_empty() && name.as_ref() <= prev {
             return Err(Unknown);
         }
-        previous = name.clone();
         entries.push(StagedRow { ctime_s, ctime_ns, mtime_s, mtime_ns, ino, mode, uid, gid, size, id, name });
     }
     // Extensions: optional ones (uppercase first byte) are skipped, mandatory ones are unknown.
@@ -244,7 +247,7 @@ fn check_and_prune_prefix_blobs<'a>(prefix_blobs: &mut Vec<&'a [u8]>, seg: &'a [
 /// The root tree id Git would write for these strictly byte-sorted entries.
 /// Single-pass O(N) builder: raw Git-index byte order matches Git tree order
 /// because directories sort as if their name had a trailing `'/'`.
-pub(crate) fn tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<Vec<u8>> {
+pub(crate) fn tree_id_of(entries: &[StagedRow<'_>], format: ObjectFormat) -> Option<Vec<u8>> {
     let mut stack: Vec<TreeFrame<'_>> = vec![TreeFrame {
         name: &[],
         body: Vec::new(),
@@ -252,7 +255,7 @@ pub(crate) fn tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<
     }];
     let mut prev_name: Option<&[u8]> = None;
     for entry in entries {
-        let name = entry.name.as_slice();
+        let name = entry.name.as_ref();
         if name.is_empty() {
             return None;
         }
@@ -312,7 +315,7 @@ pub(crate) fn tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<
         if !check_and_prune_prefix_blobs(&mut current.prefix_blobs, leaf, true) {
             return None;
         }
-        push_blob_entry(&mut current.body, entry.mode, leaf, &entry.id);
+        push_blob_entry(&mut current.body, entry.mode, leaf, entry.id);
     }
 
     while stack.len() > 1 {
@@ -509,7 +512,7 @@ fn check_index_inner(
     if entries.len() < PARALLEL_FROM_COUNT {
         let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
         for e in &entries {
-            tracked.insert(e.name.as_slice());
+            tracked.insert(e.name.as_ref());
         }
         if !walk_is_clean(&place.checkout_top, yard, &tracked, &failed) {
             return (IndexVerdict::Unknown, cache_hit);
@@ -524,7 +527,7 @@ fn check_index_inner(
         let walk_handle = scope.spawn(|| {
             let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
             for e in &entries {
-                tracked.insert(e.name.as_slice());
+                tracked.insert(e.name.as_ref());
             }
             let ok = walk_is_clean(&place.checkout_top, yard, &tracked, &failed);
             if !ok {
@@ -549,10 +552,19 @@ fn check_index_inner(
     (verdict, cache_hit)
 }
 
+fn worker_thread_count(entry_count: usize, cpus: usize) -> usize {
+    let cap = if entry_count < SMALL_PARALLEL_UNTIL_COUNT {
+        SMALL_HASH_THREADS_COUNT
+    } else {
+        HASH_THREADS_COUNT
+    };
+    cpus.max(1).min(cap)
+}
+
 /// Checks every entry against the work tree; `None` on the first mismatch.
-fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: ObjectFormat, failed: &AtomicBool) -> Option<usize> {
+fn check_entries(top: &Path, entries: &[StagedRow<'_>], index_mtime: i64, format: ObjectFormat, failed: &AtomicBool) -> Option<usize> {
     let hashed = AtomicUsize::new(0);
-    let check = |entry: &StagedRow| match entry_matches(top, entry, index_mtime, format) {
+    let check = |entry: &StagedRow<'_>| match entry_matches(top, entry, index_mtime, format) {
         Some(true) => {
             hashed.fetch_add(1, Ordering::Relaxed);
         }
@@ -571,7 +583,8 @@ fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: Ob
         }
     } else {
         let cursor = AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(HASH_THREADS_COUNT);
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let threads = worker_thread_count(entries.len(), cpus);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
@@ -595,8 +608,8 @@ fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: Ob
 }
 
 /// `Some(hashed?)` when the entry matches, `None` on any mismatch or error.
-fn entry_matches(top: &Path, entry: &StagedRow, index_mtime: i64, format: ObjectFormat) -> Option<bool> {
-    let path = top.join(std::ffi::OsStr::from_bytes(&entry.name));
+fn entry_matches(top: &Path, entry: &StagedRow<'_>, index_mtime: i64, format: ObjectFormat) -> Option<bool> {
+    let path = top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
     let meta = std::fs::symlink_metadata(&path).ok()?;
     let kind_ok = match entry.mode {
         MODE_LINK => meta.file_type().is_symlink(),
@@ -683,8 +696,45 @@ fn walk_is_clean(top: &Path, yard: &Path, tracked: &HashSet<&[u8]>, failed: &Ato
 pub(crate) mod tests {
     use super::*;
 
+    #[derive(Clone, Debug)]
+    pub(crate) struct OwnedEntry {
+        pub ctime_s: u32,
+        pub ctime_ns: u32,
+        pub mtime_s: u32,
+        pub mtime_ns: u32,
+        pub ino: u32,
+        pub mode: u32,
+        pub uid: u32,
+        pub gid: u32,
+        pub size: u32,
+        pub id: Vec<u8>,
+        pub name: Vec<u8>,
+    }
+
+    impl OwnedEntry {
+        fn as_row(&self) -> StagedRow<'_> {
+            StagedRow {
+                ctime_s: self.ctime_s,
+                ctime_ns: self.ctime_ns,
+                mtime_s: self.mtime_s,
+                mtime_ns: self.mtime_ns,
+                ino: self.ino,
+                mode: self.mode,
+                uid: self.uid,
+                gid: self.gid,
+                size: self.size,
+                id: &self.id,
+                name: Cow::Borrowed(&self.name),
+            }
+        }
+    }
+
+    fn as_rows(entries: &[OwnedEntry]) -> Vec<StagedRow<'_>> {
+        entries.iter().map(OwnedEntry::as_row).collect()
+    }
+
     /// Builds a v2/v3/v4 index for tests from (name, mode, id, stat) tuples.
-    pub(crate) fn build_index(version: u32, entries: &[StagedRow], flags_for: &dyn Fn(usize) -> (u16, Option<u16>), extensions: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    pub(crate) fn build_index(version: u32, entries: &[StagedRow<'_>], flags_for: &dyn Fn(usize) -> (u16, Option<u16>), extensions: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut out = b"DIRC".to_vec();
         out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
@@ -694,7 +744,7 @@ pub(crate) mod tests {
             for v in [e.ctime_s, e.ctime_ns, e.mtime_s, e.mtime_ns, 0, e.ino, e.mode, e.uid, e.gid, e.size] {
                 out.extend_from_slice(&v.to_be_bytes());
             }
-            out.extend_from_slice(&e.id);
+            out.extend_from_slice(e.id);
             let (extra_flags, ext) = flags_for(i);
             let mut flags = (e.name.len().min(0xfff) as u16) | extra_flags;
             if ext.is_some() {
@@ -705,7 +755,7 @@ pub(crate) mod tests {
                 out.extend_from_slice(&ext.to_be_bytes());
             }
             if version == 4 {
-                let common = previous.iter().zip(&e.name).take_while(|(a, b)| a == b).count();
+                let common = previous.iter().zip(e.name.iter()).take_while(|(a, b)| a == b).count();
                 let strip = previous.len() - common;
                 assert!(strip < 128);
                 out.push(strip as u8);
@@ -717,7 +767,7 @@ pub(crate) mod tests {
                 let padded = (fixed + 8) & !7;
                 out.extend(std::iter::repeat_n(0u8, padded - fixed));
             }
-            previous = e.name.clone();
+            previous = e.name.to_vec();
         }
         for (sig, body) in extensions {
             out.extend_from_slice(*sig);
@@ -729,9 +779,9 @@ pub(crate) mod tests {
         out
     }
 
-    pub(crate) fn entry(name: &str, mode: u32, content: &[u8]) -> StagedRow {
+    pub(crate) fn entry(name: &str, mode: u32, content: &[u8]) -> OwnedEntry {
         let header = format!("blob {}\0", content.len());
-        StagedRow {
+        OwnedEntry {
             ctime_s: 0,
             ctime_ns: 0,
             mtime_s: 0,
@@ -753,9 +803,21 @@ pub(crate) mod tests {
     #[test]
     fn index_parses_v2_v3_v4_and_verifies_checksum() {
         let entries = vec![entry("Cargo.toml", MODE_FILE, b"[package]"), entry("src/lib.rs", MODE_FILE, b"fn x(){}"), entry("src/main.rs", MODE_EXEC, b"fn main(){}")];
+        let rows = as_rows(&entries);
         for version in [2, 3, 4] {
-            let bytes = build_index(version, &entries, &plain, &[(b"TREE", vec![1, 2, 3])]);
-            assert_eq!(decode_git_index(&bytes, ObjectFormat::Sha1).unwrap(), entries, "v{version}");
+            let bytes = build_index(version, &rows, &plain, &[(b"TREE", vec![1, 2, 3])]);
+            let parsed = decode_git_index(&bytes, ObjectFormat::Sha1).unwrap();
+            assert_eq!(parsed, rows, "v{version}");
+            let range = bytes.as_ptr_range();
+            for row in &parsed {
+                assert!(range.contains(&row.id.as_ptr()), "v{version} id must borrow from input bytes");
+                if version == 4 {
+                    assert!(matches!(row.name, Cow::Owned(_)), "v4 prefix-compressed name allocates Cow::Owned");
+                } else {
+                    assert!(matches!(row.name, Cow::Borrowed(_)), "v{version} name must borrow zero-copy");
+                    assert!(range.contains(&row.name.as_ptr()), "v{version} name must point into input bytes");
+                }
+            }
             let mut broken = bytes.clone();
             broken[20] ^= 1;
             assert_eq!(decode_git_index(&broken, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
@@ -767,36 +829,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn index_worker_pool_caps_threads_by_entry_count() {
+        assert_eq!(worker_thread_count(1024, 16), 4);
+        assert_eq!(worker_thread_count(1024, 2), 2);
+        assert_eq!(worker_thread_count(4095, 16), 4);
+        assert_eq!(worker_thread_count(4096, 16), 16);
+        assert_eq!(worker_thread_count(4096, 32), 16);
+        assert_eq!(worker_thread_count(4096, 0), 1);
+    }
+
+    #[test]
     fn index_flags_never_and_mandatory_extensions_unknown() {
         let entries = vec![entry("a", MODE_FILE, b"a"), entry("b", MODE_FILE, b"b")];
-        let assume = build_index(2, &entries, &|i| if i == 1 { (FLAG_ASSUME_VALID, None) } else { (0, None) }, &[]);
+        let rows = as_rows(&entries);
+        let assume = build_index(2, &rows, &|i| if i == 1 { (FLAG_ASSUME_VALID, None) } else { (0, None) }, &[]);
         assert_eq!(decode_git_index(&assume, ObjectFormat::Sha1), Err(IndexVerdict::Never));
-        let staged = build_index(2, &entries, &|i| if i == 0 { (0x1000, None) } else { (0, None) }, &[]);
+        let staged = build_index(2, &rows, &|i| if i == 0 { (0x1000, None) } else { (0, None) }, &[]);
         assert_eq!(decode_git_index(&staged, ObjectFormat::Sha1), Err(IndexVerdict::Never));
-        let skip = build_index(3, &entries, &|i| if i == 0 { (0, Some(EXT_SKIP_WORKTREE)) } else { (0, None) }, &[]);
+        let skip = build_index(3, &rows, &|i| if i == 0 { (0, Some(EXT_SKIP_WORKTREE)) } else { (0, None) }, &[]);
         assert_eq!(decode_git_index(&skip, ObjectFormat::Sha1), Err(IndexVerdict::Never));
-        let ita = build_index(3, &entries, &|i| if i == 0 { (0, Some(EXT_INTENT_TO_ADD)) } else { (0, None) }, &[]);
+        let ita = build_index(3, &rows, &|i| if i == 0 { (0, Some(EXT_INTENT_TO_ADD)) } else { (0, None) }, &[]);
         assert_eq!(decode_git_index(&ita, ObjectFormat::Sha1), Err(IndexVerdict::Never));
-        let odd_ext = build_index(3, &entries, &|i| if i == 0 { (0, Some(0x0001)) } else { (0, None) }, &[]);
+        let odd_ext = build_index(3, &rows, &|i| if i == 0 { (0, Some(0x0001)) } else { (0, None) }, &[]);
         assert_eq!(decode_git_index(&odd_ext, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
-        let split = build_index(2, &entries, &plain, &[(b"link", vec![0; 20])]);
+        let split = build_index(2, &rows, &plain, &[(b"link", vec![0; 20])]);
         assert_eq!(decode_git_index(&split, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
-        let sparse = build_index(2, &entries, &plain, &[(b"sdir", vec![])]);
+        let sparse = build_index(2, &rows, &plain, &[(b"sdir", vec![])]);
         assert_eq!(decode_git_index(&sparse, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
     }
 
     #[test]
     fn index_rejects_unsorted_unsafe_and_gitlinks() {
         let unsorted = vec![entry("b", MODE_FILE, b"b"), entry("a", MODE_FILE, b"a")];
-        assert_eq!(decode_git_index(&build_index(2, &unsorted, &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
+        assert_eq!(decode_git_index(&build_index(2, &as_rows(&unsorted), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
         for bad in ["a/../b", "./a", "a//b", ".git/config", "x/.GIT/y"] {
             let e = vec![entry(bad, MODE_FILE, b"x")];
-            assert_eq!(decode_git_index(&build_index(2, &e, &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown), "{bad}");
+            assert_eq!(decode_git_index(&build_index(2, &as_rows(&e), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown), "{bad}");
         }
         let gitlink = vec![entry("sub", 0o160000, b"")];
-        assert_eq!(decode_git_index(&build_index(2, &gitlink, &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
+        assert_eq!(decode_git_index(&build_index(2, &as_rows(&gitlink), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
         // Declared name length that disagrees with the name.
-        let mut bytes = build_index(2, &[entry("abc", MODE_FILE, b"x")], &plain, &[]);
+        let one = vec![entry("abc", MODE_FILE, b"x")];
+        let mut bytes = build_index(2, &as_rows(&one), &plain, &[]);
         let flags_at = 12 + 40 + 20;
         bytes[flags_at + 1] = 2;
         let body_end = bytes.len() - 20;
@@ -805,9 +879,9 @@ pub(crate) mod tests {
         assert_eq!(decode_git_index(&bytes, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
     }
 
-    fn entry_fmt(name: &str, mode: u32, content: &[u8], format: ObjectFormat) -> StagedRow {
+    fn entry_fmt(name: &str, mode: u32, content: &[u8], format: ObjectFormat) -> OwnedEntry {
         let header = format!("blob {}\0", content.len());
-        StagedRow {
+        OwnedEntry {
             ctime_s: 0,
             ctime_ns: 0,
             mtime_s: 0,
@@ -823,7 +897,7 @@ pub(crate) mod tests {
     }
 
     /// Reference recursive tree-id builder using Git's trailing-`'/'` sort rule.
-    fn reference_tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<Vec<u8>> {
+    fn reference_tree_id_of(entries: &[StagedRow<'_>], format: ObjectFormat) -> Option<Vec<u8>> {
         enum RefNode {
             Blob { mode: u32, id: Vec<u8> },
             Tree(Vec<(Vec<u8>, RefNode)>),
@@ -862,7 +936,7 @@ pub(crate) mod tests {
                     if pos.is_some() {
                         return None;
                     }
-                    level.push((part.to_vec(), RefNode::Blob { mode: e.mode, id: e.id.clone() }));
+                    level.push((part.to_vec(), RefNode::Blob { mode: e.mode, id: e.id.to_vec() }));
                 } else {
                     let idx = match pos {
                         Some(idx) => idx,
@@ -885,17 +959,17 @@ pub(crate) mod tests {
     fn index_tree_id_matches_git_for_known_trees() {
         // A one-file tree, checked against `git write-tree`.
         let one = vec![entry("a", MODE_FILE, b"hello\n")];
-        assert_eq!(hex_of(&tree_id_of(&one, ObjectFormat::Sha1).unwrap()), "0976950c1fdbcb52435a433913017bf044b3a58f");
+        assert_eq!(hex_of(&tree_id_of(&as_rows(&one), ObjectFormat::Sha1).unwrap()), "0976950c1fdbcb52435a433913017bf044b3a58f");
         // An empty index is the empty tree.
         assert_eq!(hex_of(&tree_id_of(&[], ObjectFormat::Sha1).unwrap()), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
         let clash = vec![entry("a", MODE_FILE, b"x"), entry("a/b", MODE_FILE, b"y")];
-        assert!(tree_id_of(&clash, ObjectFormat::Sha1).is_none());
+        assert!(tree_id_of(&as_rows(&clash), ObjectFormat::Sha1).is_none());
     }
 
     #[test]
     fn index_tree_id_single_pass_matches_reference_across_edge_cases() {
         for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
-            let cases: Vec<Vec<StagedRow>> = vec![
+            let cases: Vec<Vec<OwnedEntry>> = vec![
                 // Empty tree.
                 vec![],
                 // Flat tree with mixed modes (file, exec, symlink).
@@ -939,9 +1013,10 @@ pub(crate) mod tests {
             for (idx, entries) in cases.iter().enumerate() {
                 let mut sorted = entries.clone();
                 sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                let rows = as_rows(&sorted);
                 assert_eq!(
-                    tree_id_of(&sorted, format),
-                    reference_tree_id_of(&sorted, format),
+                    tree_id_of(&rows, format),
+                    reference_tree_id_of(&rows, format),
                     "case {idx} format {format:?}"
                 );
             }
@@ -954,7 +1029,7 @@ pub(crate) mod tests {
                 entry_fmt("a.c", MODE_FILE, b"intervening3", format),
                 entry_fmt("a/x", MODE_FILE, b"dir", format),
             ];
-            assert!(tree_id_of(&separated_clash, format).is_none(), "separated root clash");
+            assert!(tree_id_of(&as_rows(&separated_clash), format).is_none(), "separated root clash");
 
             let nested_clash = vec![
                 entry_fmt("p/a", MODE_FILE, b"blob", format),
@@ -962,14 +1037,14 @@ pub(crate) mod tests {
                 entry_fmt("p/a-!", MODE_FILE, b"blob3", format),
                 entry_fmt("p/a-/x", MODE_FILE, b"dir", format),
             ];
-            assert!(tree_id_of(&nested_clash, format).is_none(), "nested separated clash");
+            assert!(tree_id_of(&as_rows(&nested_clash), format).is_none(), "nested separated clash");
 
             // Unsorted input is rejected.
             let unsorted = vec![
                 entry_fmt("b", MODE_FILE, b"b", format),
                 entry_fmt("a", MODE_FILE, b"a", format),
             ];
-            assert!(tree_id_of(&unsorted, format).is_none(), "unsorted input must fail closed");
+            assert!(tree_id_of(&as_rows(&unsorted), format).is_none(), "unsorted input must fail closed");
         }
     }
 
@@ -1085,9 +1160,9 @@ pub(crate) mod tests {
 
         // `decode_git_index_inner` with `verify_checksum = false` still enforces safety flags.
         let entries = vec![entry("a", MODE_FILE, b"a")];
-        let assume = build_index(2, &entries, &|_| (FLAG_ASSUME_VALID, None), &[]);
+        let assume = build_index(2, &as_rows(&entries), &|_| (FLAG_ASSUME_VALID, None), &[]);
         assert_eq!(decode_git_index_inner(&assume, ObjectFormat::Sha1, false), Err(IndexVerdict::Never));
         let bad_path = vec![entry("../escape", MODE_FILE, b"a")];
-        assert_eq!(decode_git_index_inner(&build_index(2, &bad_path, &plain, &[]), ObjectFormat::Sha1, false), Err(IndexVerdict::Unknown));
+        assert_eq!(decode_git_index_inner(&build_index(2, &as_rows(&bad_path), &plain, &[]), ObjectFormat::Sha1, false), Err(IndexVerdict::Unknown));
     }
 }

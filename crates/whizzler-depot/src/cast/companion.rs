@@ -39,6 +39,18 @@ const COMPANION_TREES_SUBDIR: &str = "trees";
 const BUILD_FINGERPRINTS_SUBDIR: &str = "build-fingerprints";
 const BUILD_CUSTOM_SUBDIR: &str = "build-custom";
 const BUILD_SCRIPTS_SUBDIR: &str = "build-scripts";
+const TREE_MTIMES_LEAF: &str = "tree-mtimes.bin";
+const TREE_MTIMES_MAGIC: &[u8; 8] = b"WZTM\x01\0\0\0";
+const TREE_MTIMES_LIMIT_BYTES: u64 = 16 << 20;
+const TOP_FLAG_FP: u8 = 1 << 0;
+const TOP_FLAG_INC: u8 = 1 << 1;
+const TOP_FLAG_FP_LEAVES: u8 = 1 << 2;
+const UNIT_FLAG_RUN_DIR: u8 = 1 << 0;
+const UNIT_FLAG_HAS_OUT_DIR: u8 = 1 << 1;
+const UNIT_FLAG_HAS_OUT_TMPL: u8 = 1 << 2;
+const UNIT_FLAG_HAS_FP_LEAVES: u8 = 1 << 3;
+const UNIT_FLAG_HAS_OUT_LEAVES: u8 = 1 << 4;
+const UNIT_FLAG_HAS_STDERR: u8 = 1 << 5;
 const FINGERPRINT_TREE_CAP_BYTES: u64 = 128 << 20;
 const CUSTOM_BUILD_OUT_CAP_BYTES: u64 = 16 << 20;
 const BUILD_SCRIPTS_CAP_BYTES: u64 = 64 << 20;
@@ -50,6 +62,7 @@ pub(crate) struct CompanionRestore {
     #[allow(dead_code)]
     pub(crate) restored: usize,
     pub(crate) hot_state_restored: bool,
+    pub(crate) hot_shape: Option<String>,
 }
 const COMPANION_FORMAT: u64 = 2;
 const COMPANION_LIMIT_BYTES: u64 = 64 << 20;
@@ -1051,6 +1064,251 @@ fn ensure_safe_parent_dirs(shelf: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
+fn write_new_file_in_temp_dir(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(RESTORED_FILE_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
+}
+
+/// Stages all `CustomBuild` `run/` files inside one fresh `0o700` sibling directory and
+/// publishes them with a single atomic directory swap (1 `rename` on a cold shelf instead
+/// of 3–4 per-file temp creates and renames).
+fn write_run_dir_atomic(
+    dst_unit: &Path,
+    stdout_bytes: &[u8],
+    root_output_bytes: &[u8],
+    stderr_bytes: Option<&[u8]>,
+    pid: u32,
+) -> std::io::Result<PathBuf> {
+    let dst_run = dst_unit.join("run");
+    if let Ok(meta) = std::fs::symlink_metadata(&dst_run)
+        && !meta.is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "run path is not a directory",
+        ));
+    }
+    let temp_run = dst_unit.join(format!(".run.wz~{pid}.{}", next_seq()));
+    let staged = (|| -> std::io::Result<()> {
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = builder;
+            b.mode(0o700);
+            b
+        };
+        builder.create(&temp_run)?;
+        write_new_file_in_temp_dir(&temp_run.join("stdout"), stdout_bytes)?;
+        write_new_file_in_temp_dir(&temp_run.join("root-output"), root_output_bytes)?;
+        write_new_file_in_temp_dir(&temp_run.join("invoked.timestamp"), b"")?;
+        if let Some(stderr) = stderr_bytes {
+            write_new_file_in_temp_dir(&temp_run.join("stderr"), stderr)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = erase_path(&temp_run);
+        return Err(e);
+    }
+    if let Err(e) = swap_dir_into_place(&temp_run, &dst_run) {
+        let _ = erase_path(&temp_run);
+        return Err(e);
+    }
+    Ok(dst_run)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeMtimesUnit {
+    kind: u8,
+    pkg: String,
+    hash: String,
+    flags: u8,
+    fp_leaves: Option<Vec<String>>,
+    out_leaves: Option<Vec<String>>,
+}
+
+/// Binary index of companion tree units and regular-file leaves written atomically at
+/// record time so replay skips `pkg`/`hash` directory scans and post-clone `read_dir`
+/// re-walks over `.fingerprint/*`, `build/*/*/fingerprint`, and `build/*/*/out`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TreeMtimesManifest {
+    has_fp: bool,
+    has_inc: bool,
+    top_fp_entries: Option<Vec<(String, Vec<String>)>>,
+    units: Vec<TreeMtimesUnit>,
+}
+
+impl TreeMtimesManifest {
+    fn push_str(out: &mut Vec<u8>, text: &str) -> Option<()> {
+        let len = u32::try_from(text.len()).ok()?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        Some(())
+    }
+
+    fn push_str_list(out: &mut Vec<u8>, list: &[String]) -> Option<()> {
+        let count = u32::try_from(list.len()).ok()?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for item in list {
+            Self::push_str(out, item)?;
+        }
+        Some(())
+    }
+
+    fn read_str(bytes: &[u8], at: &mut usize) -> Option<String> {
+        let len = read_u32_le(bytes, at)? as usize;
+        let end = at.checked_add(len)?;
+        let slice = bytes.get(*at..end)?;
+        *at = end;
+        let text = std::str::from_utf8(slice).ok()?;
+        leaf_is_safe(text).then(|| text.to_string())
+    }
+
+    fn read_str_list(bytes: &[u8], at: &mut usize) -> Option<Vec<String>> {
+        let count = read_u32_le(bytes, at)? as usize;
+        let cap = count.min(bytes.len().saturating_sub(*at) / 4);
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..count {
+            out.push(Self::read_str(bytes, at)?);
+        }
+        Some(out)
+    }
+
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(16 + self.units.len() * 64);
+        out.extend_from_slice(TREE_MTIMES_MAGIC);
+        let mut top_flags = 0u8;
+        if self.has_fp {
+            top_flags |= TOP_FLAG_FP;
+        }
+        if self.has_inc {
+            top_flags |= TOP_FLAG_INC;
+        }
+        if self.top_fp_entries.is_some() {
+            top_flags |= TOP_FLAG_FP_LEAVES;
+        }
+        out.push(top_flags);
+        if let Some(entries) = &self.top_fp_entries {
+            let count = u32::try_from(entries.len()).ok()?;
+            out.extend_from_slice(&count.to_le_bytes());
+            for (dir_name, leaves) in entries {
+                Self::push_str(&mut out, dir_name)?;
+                Self::push_str_list(&mut out, leaves)?;
+            }
+        }
+        let unit_count = u32::try_from(self.units.len()).ok()?;
+        out.extend_from_slice(&unit_count.to_le_bytes());
+        for unit in &self.units {
+            out.push(unit.kind);
+            out.push(unit.flags);
+            Self::push_str(&mut out, &unit.pkg)?;
+            Self::push_str(&mut out, &unit.hash)?;
+            if let Some(leaves) = &unit.fp_leaves {
+                Self::push_str_list(&mut out, leaves)?;
+            }
+            if let Some(leaves) = &unit.out_leaves {
+                Self::push_str_list(&mut out, leaves)?;
+            }
+        }
+        Some(out)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > TREE_MTIMES_LIMIT_BYTES as usize || !bytes.starts_with(TREE_MTIMES_MAGIC) {
+            return None;
+        }
+        let mut at = TREE_MTIMES_MAGIC.len();
+        let top_flags = *bytes.get(at)?;
+        at += 1;
+        let has_fp = top_flags & TOP_FLAG_FP != 0;
+        let has_inc = top_flags & TOP_FLAG_INC != 0;
+        let top_fp_entries = if top_flags & TOP_FLAG_FP_LEAVES != 0 {
+            let count = read_u32_le(bytes, &mut at)? as usize;
+            let cap = count.min(bytes.len().saturating_sub(at) / 8);
+            let mut entries = Vec::with_capacity(cap);
+            for _ in 0..count {
+                let dir_name = Self::read_str(bytes, &mut at)?;
+                let leaves = Self::read_str_list(bytes, &mut at)?;
+                entries.push((dir_name, leaves));
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        let unit_count = read_u32_le(bytes, &mut at)? as usize;
+        let cap = unit_count.min(bytes.len().saturating_sub(at) / 10);
+        let mut units = Vec::with_capacity(cap);
+        for _ in 0..unit_count {
+            let kind = *bytes.get(at)?;
+            at += 1;
+            if kind > 2 {
+                return None;
+            }
+            let flags = *bytes.get(at)?;
+            at += 1;
+            let pkg = Self::read_str(bytes, &mut at)?;
+            let hash = Self::read_str(bytes, &mut at)?;
+            let fp_leaves = if flags & UNIT_FLAG_HAS_FP_LEAVES != 0 {
+                Some(Self::read_str_list(bytes, &mut at)?)
+            } else {
+                None
+            };
+            let out_leaves = if flags & UNIT_FLAG_HAS_OUT_LEAVES != 0 {
+                Some(Self::read_str_list(bytes, &mut at)?)
+            } else {
+                None
+            };
+            units.push(TreeMtimesUnit { kind, pkg, hash, flags, fp_leaves, out_leaves });
+        }
+        (at == bytes.len()).then_some(Self { has_fp, has_inc, top_fp_entries, units })
+    }
+}
+
+fn load_tree_mtimes_manifest(tree_dir: &Path) -> Option<TreeMtimesManifest> {
+    let mut file = open_unfollowed(&tree_dir.join(TREE_MTIMES_LEAF)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES).ok()?;
+    TreeMtimesManifest::decode(&bytes)
+}
+
+fn collect_top_fp_leaves(fp_root: &Path) -> Option<Vec<(String, Vec<String>)>> {
+    let mut out = Vec::new();
+    let entries = std::fs::read_dir(fp_root).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir_name = entry.file_name().to_str()?.to_string();
+        if !leaf_is_safe(&dir_name) {
+            return None;
+        }
+        let sub_entries = std::fs::read_dir(entry.path()).ok()?;
+        let mut leaves = Vec::new();
+        for sub in sub_entries.flatten() {
+            if !sub.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let leaf = sub.file_name().to_str()?.to_string();
+            if !leaf_is_safe(&leaf) {
+                return None;
+            }
+            leaves.push(leaf);
+        }
+        out.push((dir_name, leaves));
+    }
+    Some(out)
+}
+
 impl Depot {
     fn companion_manifest_path(&self, cast_key: &HexKey) -> PathBuf {
         self.base()
@@ -1165,16 +1423,26 @@ impl Depot {
             hash: String,
             fp_dir: PathBuf,
             out_dir: Option<PathBuf>,
+            fp_leaves: Option<Vec<String>>,
+            out_leaves: Option<Vec<String>>,
             layout: CustomBuildLayout,
         }
         struct BuildScriptUnit {
             pkg: String,
             hash: String,
             fp_dir: PathBuf,
+            fp_leaves: Option<Vec<String>>,
             out_files: Vec<(String, PathBuf)>,
             out_tmpls: Vec<(String, String)>,
         }
-        let mut build_fps: Vec<(String, String, PathBuf)> = Vec::new();
+        struct BuildFpUnit {
+            pkg: String,
+            hash: String,
+            fp_dir: PathBuf,
+            fp_leaves: Option<Vec<String>>,
+            out_leaves: Option<Vec<String>>,
+        }
+        let mut build_fps: Vec<BuildFpUnit> = Vec::new();
         let mut custom_builds: Vec<CustomBuildUnit> = Vec::new();
         let mut build_scripts: Vec<BuildScriptUnit> = Vec::new();
         let build_root = scene.shelf.join(BUILD_DIR);
@@ -1207,10 +1475,11 @@ impl Depot {
                     let is_run_custom = std::fs::symlink_metadata(&run_dir).is_ok();
                     let is_legacy_custom = std::fs::symlink_metadata(&output_path).is_ok()
                         || std::fs::symlink_metadata(&root_output_path).is_ok();
-                    let (fp_has_run_build_script, fp_has_build_script) =
-                        std::fs::read_dir(&fp_dir).ok().map_or((false, false), |entries| {
+                    let (fp_has_run_build_script, fp_has_build_script, fp_leaves) =
+                        std::fs::read_dir(&fp_dir).ok().map_or((false, false, None), |entries| {
                             let mut has_run = false;
                             let mut has_bin = false;
+                            let mut leaves: Option<Vec<String>> = Some(Vec::new());
                             for e in entries.flatten() {
                                 if let Some(n) = e.file_name().to_str() {
                                     if n.starts_with("run-build-script-") {
@@ -1218,9 +1487,20 @@ impl Depot {
                                     } else if n.starts_with("build-script-") {
                                         has_bin = true;
                                     }
+                                    if e.file_type().is_ok_and(|t| t.is_file())
+                                        && let Some(ref mut list) = leaves
+                                    {
+                                        if leaf_is_safe(n) {
+                                            list.push(n.to_string());
+                                        } else {
+                                            leaves = None;
+                                        }
+                                    }
+                                } else if e.file_type().is_ok_and(|t| t.is_file()) {
+                                    leaves = None;
                                 }
                             }
-                            (has_run, has_bin)
+                            (has_run, has_bin, leaves)
                         });
                     if is_run_custom || is_legacy_custom || fp_has_run_build_script {
                         let read_templated = |path: &Path| -> Option<String> {
@@ -1264,19 +1544,21 @@ impl Depot {
                             continue;
                         }
                         let out_dir_path = hash_path.join(OUT_DIR);
-                        let captured_out = match std::fs::symlink_metadata(&out_dir_path) {
+                        let (captured_out, out_leaves) = match std::fs::symlink_metadata(&out_dir_path) {
                             Ok(meta) if meta.is_dir() => {
-                                let Some(out_bytes) = dir_logical_size_capped(&out_dir_path, remaining_out_budget) else {
+                                let Some((out_bytes, leaves)) =
+                                    dir_logical_size_and_leaves_capped(&out_dir_path, remaining_out_budget)
+                                else {
                                     continue;
                                 };
                                 if is_portable && tree_contains_needles(&out_dir_path, &path_needles) {
                                     continue;
                                 }
                                 remaining_out_budget = remaining_out_budget.saturating_sub(out_bytes);
-                                Some(out_dir_path)
+                                (Some(out_dir_path), leaves)
                             }
                             Ok(_) => continue, // symlink or non-dir at `out` -> fail closed
-                            Err(_) => None,
+                            Err(_) => (None, Some(Vec::new())),
                         };
                         remaining_budget = remaining_budget.saturating_sub(fp_bytes);
                         custom_builds.push(CustomBuildUnit {
@@ -1284,6 +1566,8 @@ impl Depot {
                             hash: hash_name,
                             fp_dir,
                             out_dir: captured_out,
+                            fp_leaves,
+                            out_leaves,
                             layout,
                         });
                         continue;
@@ -1357,16 +1641,22 @@ impl Depot {
                             pkg: pkg_name.clone(),
                             hash: hash_name,
                             fp_dir,
+                            fp_leaves,
                             out_files,
                             out_tmpls,
                         });
                         continue;
                     }
-                    if !scene.test_mode
-                        && !build_unit_out_covered(&hash_path.join(OUT_DIR), &pkg_name, &hash_name, covered_rels)
-                    {
-                        continue;
-                    }
+                    let out_leaves = if !scene.test_mode {
+                        let Some(leaves) =
+                            build_unit_out_covered(&hash_path.join(OUT_DIR), &pkg_name, &hash_name, covered_rels)
+                        else {
+                            continue;
+                        };
+                        leaves
+                    } else {
+                        None
+                    };
                     let Some(bytes) = dir_logical_size_capped(&fp_dir, remaining_budget) else {
                         continue;
                     };
@@ -1374,7 +1664,13 @@ impl Depot {
                         continue;
                     }
                     remaining_budget = remaining_budget.saturating_sub(bytes);
-                    build_fps.push((pkg_name.clone(), hash_name, fp_dir));
+                    build_fps.push(BuildFpUnit {
+                        pkg: pkg_name.clone(),
+                        hash: hash_name,
+                        fp_dir,
+                        fp_leaves,
+                        out_leaves,
+                    });
                 }
             }
         }
@@ -1390,27 +1686,49 @@ impl Depot {
             return false;
         }
         let mut cloned_any = false;
+        let mut manifest = TreeMtimesManifest::default();
         if keep_fp && clone_dir_or_fail(&fp_src, &staging.join("fingerprint")).is_ok() {
             cloned_any = true;
+            manifest.has_fp = true;
+            manifest.top_fp_entries = collect_top_fp_leaves(&fp_src);
         }
         if keep_inc && clone_dir_or_fail(&inc_src, &staging.join("incremental")).is_ok() {
             cloned_any = true;
+            manifest.has_inc = true;
         }
         if !build_fps.is_empty() {
             let bf_root = staging.join(BUILD_FINGERPRINTS_SUBDIR);
-            for (pkg, hash, fp_dir) in &build_fps {
-                let unit_parent = bf_root.join(pkg).join(hash);
+            for bf in build_fps {
+                let unit_parent = bf_root.join(&bf.pkg).join(&bf.hash);
                 if std::fs::create_dir_all(&unit_parent).is_ok()
-                    && clone_dir_or_fail(fp_dir, &unit_parent.join("fingerprint")).is_ok()
+                    && clone_dir_or_fail(&bf.fp_dir, &unit_parent.join("fingerprint")).is_ok()
                 {
                     cloned_any = true;
+                    let mut flags = 0u8;
+                    if bf.fp_leaves.is_some() {
+                        flags |= UNIT_FLAG_HAS_FP_LEAVES;
+                    }
+                    if bf.out_leaves.is_some() {
+                        flags |= UNIT_FLAG_HAS_OUT_LEAVES;
+                    }
+                    manifest.units.push(TreeMtimesUnit {
+                        kind: 0,
+                        pkg: bf.pkg,
+                        hash: bf.hash,
+                        flags,
+                        fp_leaves: bf.fp_leaves,
+                        out_leaves: bf.out_leaves,
+                    });
                 }
             }
         }
         if !custom_builds.is_empty() {
             let bc_root = staging.join(BUILD_CUSTOM_SUBDIR);
-            for cb in &custom_builds {
+            for cb in custom_builds {
                 let unit_dir = bc_root.join(&cb.pkg).join(&cb.hash);
+                let is_run_dir = matches!(&cb.layout, CustomBuildLayout::RunDir { .. });
+                let has_out_dir = cb.out_dir.is_some();
+                let has_stderr = matches!(&cb.layout, CustomBuildLayout::RunDir { stderr_tmpl: Some(_), .. });
                 let ok = (|| -> std::io::Result<()> {
                     std::fs::create_dir_all(&unit_dir)?;
                     match &cb.layout {
@@ -1434,6 +1752,30 @@ impl Depot {
                 })();
                 if ok.is_ok() {
                     cloned_any = true;
+                    let mut flags = 0u8;
+                    if is_run_dir {
+                        flags |= UNIT_FLAG_RUN_DIR;
+                    }
+                    if has_out_dir {
+                        flags |= UNIT_FLAG_HAS_OUT_DIR;
+                    }
+                    if has_stderr {
+                        flags |= UNIT_FLAG_HAS_STDERR;
+                    }
+                    if cb.fp_leaves.is_some() {
+                        flags |= UNIT_FLAG_HAS_FP_LEAVES;
+                    }
+                    if cb.out_leaves.is_some() {
+                        flags |= UNIT_FLAG_HAS_OUT_LEAVES;
+                    }
+                    manifest.units.push(TreeMtimesUnit {
+                        kind: 2,
+                        pkg: cb.pkg,
+                        hash: cb.hash,
+                        flags,
+                        fp_leaves: cb.fp_leaves,
+                        out_leaves: cb.out_leaves,
+                    });
                 } else {
                     let _ = erase_path(&unit_dir);
                 }
@@ -1441,15 +1783,16 @@ impl Depot {
         }
         if !build_scripts.is_empty() {
             let bs_root = staging.join(BUILD_SCRIPTS_SUBDIR);
-            for bs in &build_scripts {
+            for bs in build_scripts {
                 let unit_dir = bs_root.join(&bs.pkg).join(&bs.hash);
+                let has_out_tmpl = !bs.out_tmpls.is_empty();
                 let ok = (|| -> std::io::Result<()> {
                     let staged_out = unit_dir.join(OUT_DIR);
                     std::fs::create_dir_all(&staged_out)?;
                     for (leaf, src_path) in &bs.out_files {
                         duplicate_into(src_path, &staged_out.join(leaf))?;
                     }
-                    if !bs.out_tmpls.is_empty() {
+                    if has_out_tmpl {
                         let tmpl_dir = unit_dir.join("out-tmpl");
                         std::fs::create_dir_all(&tmpl_dir)?;
                         for (leaf, tmpl) in &bs.out_tmpls {
@@ -1461,6 +1804,22 @@ impl Depot {
                 })();
                 if ok.is_ok() {
                     cloned_any = true;
+                    let mut flags = UNIT_FLAG_HAS_OUT_LEAVES;
+                    if has_out_tmpl {
+                        flags |= UNIT_FLAG_HAS_OUT_TMPL;
+                    }
+                    if bs.fp_leaves.is_some() {
+                        flags |= UNIT_FLAG_HAS_FP_LEAVES;
+                    }
+                    let out_leaves = bs.out_files.into_iter().map(|(leaf, _)| leaf).collect();
+                    manifest.units.push(TreeMtimesUnit {
+                        kind: 1,
+                        pkg: bs.pkg,
+                        hash: bs.hash,
+                        flags,
+                        fp_leaves: bs.fp_leaves,
+                        out_leaves: Some(out_leaves),
+                    });
                 } else {
                     let _ = erase_path(&unit_dir);
                 }
@@ -1469,6 +1828,9 @@ impl Depot {
         if !cloned_any {
             let _ = erase_path(&staging);
             return false;
+        }
+        if let Some(encoded) = manifest.encode() {
+            let _ = write_atomic_bytes(&staging.join(TREE_MTIMES_LEAF), &encoded);
         }
         let dest = self.companion_tree_dir(cast_key);
         if swap_dir_into_place(&staging, &dest).is_err() {
@@ -1498,16 +1860,22 @@ impl Depot {
                 src: PathBuf,
                 dst: PathBuf,
                 dst_leaf: &'static str,
+                top_fp_entries: Option<Vec<(String, Vec<String>)>>,
             },
             BuildFingerprint {
                 pkg: String,
                 hash: String,
                 src_fp: PathBuf,
+                fp_leaves: Option<Vec<String>>,
+                out_leaves: Option<Vec<String>>,
             },
             BuildScript {
                 pkg: String,
                 hash: String,
                 src_unit: PathBuf,
+                has_out_tmpl: Option<bool>,
+                fp_leaves: Option<Vec<String>>,
+                out_leaves: Option<Vec<String>>,
             },
             CustomBuild {
                 pkg: String,
@@ -1515,6 +1883,9 @@ impl Depot {
                 src_unit: PathBuf,
                 is_run_dir: bool,
                 has_out_dir: bool,
+                has_stderr: Option<bool>,
+                fp_leaves: Option<Vec<String>>,
+                out_leaves: Option<Vec<String>>,
             },
         }
         struct TreeRestoreOutcome {
@@ -1531,148 +1902,235 @@ impl Depot {
         }
 
         let mut jobs: Vec<TreeRestoreJob> = Vec::new();
-        for (src_leaf, dst_leaf) in [("fingerprint", ".fingerprint"), ("incremental", "incremental")] {
-            let src = tree_dir.join(src_leaf);
-            if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
-                jobs.push(TreeRestoreJob::TopLevel { src, dst: shelf.join(dst_leaf), dst_leaf });
-            }
-        }
-
-        // Collect `<pkg>` directories from all 3 build subtrees first, then scan `<pkg>/<hash>`
-        // entries in parallel across up to `TREE_RESTORE_MAX_THREADS` threads.
-        let mut pkg_scans: Vec<(BuildRootKind, PathBuf, String)> = Vec::new();
-        for (kind, subdir) in [
-            (BuildRootKind::Fingerprint, BUILD_FINGERPRINTS_SUBDIR),
-            (BuildRootKind::Script, BUILD_SCRIPTS_SUBDIR),
-            (BuildRootKind::Custom, BUILD_CUSTOM_SUBDIR),
-        ] {
-            let root = tree_dir.join(subdir);
-            if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let Ok(pkgs) = std::fs::read_dir(&root) else { continue };
-            for pkg in pkgs.flatten() {
-                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+        let mut discovered: Vec<(BuildRootKind, String, String, TreeRestoreJob)> =
+            if let Some(manifest) = load_tree_mtimes_manifest(&tree_dir) {
+                if manifest.has_fp {
+                    jobs.push(TreeRestoreJob::TopLevel {
+                        src: tree_dir.join("fingerprint"),
+                        dst: shelf.join(".fingerprint"),
+                        dst_leaf: ".fingerprint",
+                        top_fp_entries: manifest.top_fp_entries,
+                    });
                 }
-                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
-                if !leaf_is_safe(&pkg_name) {
-                    continue;
+                if manifest.has_inc {
+                    jobs.push(TreeRestoreJob::TopLevel {
+                        src: tree_dir.join("incremental"),
+                        dst: shelf.join("incremental"),
+                        dst_leaf: "incremental",
+                        top_fp_entries: None,
+                    });
                 }
-                pkg_scans.push((kind, pkg.path(), pkg_name));
-            }
-        }
-
-        let scan_pkg = |&(kind, ref pkg_path, ref pkg_name): &(BuildRootKind, PathBuf, String)| -> Vec<(BuildRootKind, String, String, TreeRestoreJob)> {
-            let mut found = Vec::new();
-            let Ok(hashes) = std::fs::read_dir(pkg_path) else { return found };
-            for hash in hashes.flatten() {
-                if !hash.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+                let mut from_manifest = Vec::with_capacity(manifest.units.len());
+                for unit in manifest.units {
+                    let (kind, job) = match unit.kind {
+                        0 => {
+                            let src_fp = tree_dir
+                                .join(BUILD_FINGERPRINTS_SUBDIR)
+                                .join(&unit.pkg)
+                                .join(&unit.hash)
+                                .join("fingerprint");
+                            (
+                                BuildRootKind::Fingerprint,
+                                TreeRestoreJob::BuildFingerprint {
+                                    pkg: unit.pkg.clone(),
+                                    hash: unit.hash.clone(),
+                                    src_fp,
+                                    fp_leaves: unit.fp_leaves,
+                                    out_leaves: unit.out_leaves,
+                                },
+                            )
+                        }
+                        1 => {
+                            let src_unit = tree_dir.join(BUILD_SCRIPTS_SUBDIR).join(&unit.pkg).join(&unit.hash);
+                            (
+                                BuildRootKind::Script,
+                                TreeRestoreJob::BuildScript {
+                                    pkg: unit.pkg.clone(),
+                                    hash: unit.hash.clone(),
+                                    src_unit,
+                                    has_out_tmpl: Some(unit.flags & UNIT_FLAG_HAS_OUT_TMPL != 0),
+                                    fp_leaves: unit.fp_leaves,
+                                    out_leaves: unit.out_leaves,
+                                },
+                            )
+                        }
+                        _ => {
+                            let src_unit = tree_dir.join(BUILD_CUSTOM_SUBDIR).join(&unit.pkg).join(&unit.hash);
+                            (
+                                BuildRootKind::Custom,
+                                TreeRestoreJob::CustomBuild {
+                                    pkg: unit.pkg.clone(),
+                                    hash: unit.hash.clone(),
+                                    src_unit,
+                                    is_run_dir: unit.flags & UNIT_FLAG_RUN_DIR != 0,
+                                    has_out_dir: unit.flags & UNIT_FLAG_HAS_OUT_DIR != 0,
+                                    has_stderr: Some(unit.flags & UNIT_FLAG_HAS_STDERR != 0),
+                                    fp_leaves: unit.fp_leaves,
+                                    out_leaves: unit.out_leaves,
+                                },
+                            )
+                        }
+                    };
+                    from_manifest.push((kind, unit.pkg, unit.hash, job));
                 }
-                let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
-                if !leaf_is_safe(&hash_name) {
-                    continue;
-                }
-                let src_unit = hash.path();
-                match kind {
-                    BuildRootKind::Fingerprint => {
-                        let src_fp = src_unit.join("fingerprint");
-                        if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
-                            continue;
-                        }
-                        found.push((
-                            kind,
-                            pkg_name.clone(),
-                            hash_name.clone(),
-                            TreeRestoreJob::BuildFingerprint {
-                                pkg: pkg_name.clone(),
-                                hash: hash_name,
-                                src_fp,
-                            },
-                        ));
-                    }
-                    BuildRootKind::Script => {
-                        if !std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir())
-                            || !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir())
-                        {
-                            continue;
-                        }
-                        found.push((
-                            kind,
-                            pkg_name.clone(),
-                            hash_name.clone(),
-                            TreeRestoreJob::BuildScript {
-                                pkg: pkg_name.clone(),
-                                hash: hash_name,
-                                src_unit,
-                            },
-                        ));
-                    }
-                    BuildRootKind::Custom => {
-                        if !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir()) {
-                            continue;
-                        }
-                        let is_run_dir = std::fs::symlink_metadata(src_unit.join("run-stdout.tmpl")).is_ok_and(|m| m.is_file())
-                            && std::fs::symlink_metadata(src_unit.join("run-root-output.tmpl")).is_ok_and(|m| m.is_file());
-                        let is_legacy = !is_run_dir
-                            && std::fs::symlink_metadata(src_unit.join("output.tmpl")).is_ok_and(|m| m.is_file())
-                            && std::fs::symlink_metadata(src_unit.join("root-output.tmpl")).is_ok_and(|m| m.is_file());
-                        if !is_run_dir && !is_legacy {
-                            continue;
-                        }
-                        let has_out_dir = std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir());
-                        found.push((
-                            kind,
-                            pkg_name.clone(),
-                            hash_name.clone(),
-                            TreeRestoreJob::CustomBuild {
-                                pkg: pkg_name.clone(),
-                                hash: hash_name,
-                                src_unit,
-                                is_run_dir,
-                                has_out_dir,
-                            },
-                        ));
+                from_manifest
+            } else {
+                for (src_leaf, dst_leaf) in [("fingerprint", ".fingerprint"), ("incremental", "incremental")] {
+                    let src = tree_dir.join(src_leaf);
+                    if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+                        jobs.push(TreeRestoreJob::TopLevel {
+                            src,
+                            dst: shelf.join(dst_leaf),
+                            dst_leaf,
+                            top_fp_entries: None,
+                        });
                     }
                 }
-            }
-            found
-        };
 
-        let mut discovered: Vec<(BuildRootKind, String, String, TreeRestoreJob)> = if pkg_scans.len() < TREE_DISCOVER_PARALLEL_FROM {
-            pkg_scans.iter().flat_map(scan_pkg).collect()
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(4)
-                .min(TREE_RESTORE_MAX_THREADS)
-                .min(pkg_scans.len());
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(s.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= pkg_scans.len() {
-                                break;
+                // Collect `<pkg>` directories from all 3 build subtrees first, then scan `<pkg>/<hash>`
+                // entries in parallel across up to `TREE_RESTORE_MAX_THREADS` threads.
+                let mut pkg_scans: Vec<(BuildRootKind, PathBuf, String)> = Vec::new();
+                for (kind, subdir) in [
+                    (BuildRootKind::Fingerprint, BUILD_FINGERPRINTS_SUBDIR),
+                    (BuildRootKind::Script, BUILD_SCRIPTS_SUBDIR),
+                    (BuildRootKind::Custom, BUILD_CUSTOM_SUBDIR),
+                ] {
+                    let root = tree_dir.join(subdir);
+                    if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                    let Ok(pkgs) = std::fs::read_dir(&root) else { continue };
+                    for pkg in pkgs.flatten() {
+                        if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
+                        if !leaf_is_safe(&pkg_name) {
+                            continue;
+                        }
+                        pkg_scans.push((kind, pkg.path(), pkg_name));
+                    }
+                }
+
+                let scan_pkg = |&(kind, ref pkg_path, ref pkg_name): &(BuildRootKind, PathBuf, String)| -> Vec<(BuildRootKind, String, String, TreeRestoreJob)> {
+                    let mut found = Vec::new();
+                    let Ok(hashes) = std::fs::read_dir(pkg_path) else { return found };
+                    for hash in hashes.flatten() {
+                        if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                        if !leaf_is_safe(&hash_name) {
+                            continue;
+                        }
+                        let src_unit = hash.path();
+                        match kind {
+                            BuildRootKind::Fingerprint => {
+                                let src_fp = src_unit.join("fingerprint");
+                                if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
+                                    continue;
+                                }
+                                found.push((
+                                    kind,
+                                    pkg_name.clone(),
+                                    hash_name.clone(),
+                                    TreeRestoreJob::BuildFingerprint {
+                                        pkg: pkg_name.clone(),
+                                        hash: hash_name,
+                                        src_fp,
+                                        fp_leaves: None,
+                                        out_leaves: None,
+                                    },
+                                ));
                             }
-                            local.extend(scan_pkg(&pkg_scans[i]));
+                            BuildRootKind::Script => {
+                                if !std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir())
+                                    || !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir())
+                                {
+                                    continue;
+                                }
+                                found.push((
+                                    kind,
+                                    pkg_name.clone(),
+                                    hash_name.clone(),
+                                    TreeRestoreJob::BuildScript {
+                                        pkg: pkg_name.clone(),
+                                        hash: hash_name,
+                                        src_unit,
+                                        has_out_tmpl: None,
+                                        fp_leaves: None,
+                                        out_leaves: None,
+                                    },
+                                ));
+                            }
+                            BuildRootKind::Custom => {
+                                if !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir()) {
+                                    continue;
+                                }
+                                let is_run_dir = std::fs::symlink_metadata(src_unit.join("run-stdout.tmpl")).is_ok_and(|m| m.is_file())
+                                    && std::fs::symlink_metadata(src_unit.join("run-root-output.tmpl")).is_ok_and(|m| m.is_file());
+                                let is_legacy = !is_run_dir
+                                    && std::fs::symlink_metadata(src_unit.join("output.tmpl")).is_ok_and(|m| m.is_file())
+                                    && std::fs::symlink_metadata(src_unit.join("root-output.tmpl")).is_ok_and(|m| m.is_file());
+                                if !is_run_dir && !is_legacy {
+                                    continue;
+                                }
+                                let has_out_dir = std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir());
+                                found.push((
+                                    kind,
+                                    pkg_name.clone(),
+                                    hash_name.clone(),
+                                    TreeRestoreJob::CustomBuild {
+                                        pkg: pkg_name.clone(),
+                                        hash: hash_name,
+                                        src_unit,
+                                        is_run_dir,
+                                        has_out_dir,
+                                        has_stderr: None,
+                                        fp_leaves: None,
+                                        out_leaves: None,
+                                    },
+                                ));
+                            }
                         }
-                        local
-                    }));
-                }
-                let mut all = Vec::new();
-                for handle in handles {
-                    if let Ok(local) = handle.join() {
-                        all.extend(local);
                     }
+                    found
+                };
+
+                if pkg_scans.len() < TREE_DISCOVER_PARALLEL_FROM {
+                    pkg_scans.iter().flat_map(scan_pkg).collect()
+                } else {
+                    let workers = std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(4)
+                        .min(TREE_RESTORE_MAX_THREADS)
+                        .min(pkg_scans.len());
+                    let next = AtomicUsize::new(0);
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for _ in 0..workers {
+                            handles.push(s.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    if i >= pkg_scans.len() {
+                                        break;
+                                    }
+                                    local.extend(scan_pkg(&pkg_scans[i]));
+                                }
+                                local
+                            }));
+                        }
+                        let mut all = Vec::new();
+                        for handle in handles {
+                            if let Ok(local) = handle.join() {
+                                all.extend(local);
+                            }
+                        }
+                        all
+                    })
                 }
-                all
-            })
-        };
+            };
 
         // Preserve deterministic priority order: build-fingerprints -> build-scripts -> build-custom.
         discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
@@ -1705,7 +2163,7 @@ impl Depot {
                 unchecked_mtime_targets: Vec::new(),
             };
             match job {
-                TreeRestoreJob::TopLevel { src, dst, dst_leaf } => {
+                TreeRestoreJob::TopLevel { src, dst, dst_leaf, top_fp_entries } => {
                     let temp = shelf.join(format!(".{dst_leaf}.wz~{pid}.{}", next_seq()));
                     if clone_dir_or_fail(src, &temp).is_err() {
                         let _ = erase_path(&temp);
@@ -1715,19 +2173,27 @@ impl Depot {
                         let _ = erase_path(&temp);
                         return out;
                     }
-                    if *dst_leaf == ".fingerprint"
-                        && let Ok(entries) = std::fs::read_dir(dst)
-                    {
-                        for entry in entries.flatten() {
-                            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                                continue;
+                    if *dst_leaf == ".fingerprint" {
+                        if let Some(entries) = top_fp_entries {
+                            for (dir_name, leaves) in entries {
+                                let sub_dir = dst.join(dir_name);
+                                out.mtime_targets.reserve(leaves.len());
+                                for leaf in leaves {
+                                    out.mtime_targets.push(sub_dir.join(leaf));
+                                }
                             }
-                            push_regular_files_known_dir(&entry.path(), &mut out.mtime_targets);
+                        } else if let Ok(entries) = std::fs::read_dir(dst) {
+                            for entry in entries.flatten() {
+                                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                                    continue;
+                                }
+                                push_regular_files_known_dir(&entry.path(), &mut out.mtime_targets);
+                            }
                         }
                     }
                     out.restored = true;
                 }
-                TreeRestoreJob::BuildFingerprint { pkg, hash, src_fp } => {
+                TreeRestoreJob::BuildFingerprint { pkg, hash, src_fp, fp_leaves, out_leaves } => {
                     let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
                     let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
                     let dst_fp = dst_unit.join("fingerprint");
@@ -1740,11 +2206,30 @@ impl Depot {
                         let _ = erase_path(&temp);
                         return out;
                     }
-                    push_regular_files(&dst_unit.join(OUT_DIR), &mut out.script_out_files);
-                    push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    if let Some(leaves) = out_leaves {
+                        if !leaves.is_empty() {
+                            let dst_out = dst_unit.join(OUT_DIR);
+                            if std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
+                                out.script_out_files.reserve(leaves.len());
+                                for leaf in leaves {
+                                    out.script_out_files.push(dst_out.join(leaf));
+                                }
+                            }
+                        }
+                    } else {
+                        push_regular_files(&dst_unit.join(OUT_DIR), &mut out.script_out_files);
+                    }
+                    if let Some(leaves) = fp_leaves {
+                        out.mtime_targets.reserve(leaves.len());
+                        for leaf in leaves {
+                            out.mtime_targets.push(dst_fp.join(leaf));
+                        }
+                    } else {
+                        push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    }
                     out.restored = true;
                 }
-                TreeRestoreJob::BuildScript { pkg, hash, src_unit } => {
+                TreeRestoreJob::BuildScript { pkg, hash, src_unit, has_out_tmpl, fp_leaves, out_leaves } => {
                     let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
                     let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
                     let src_out = src_unit.join(OUT_DIR);
@@ -1762,7 +2247,8 @@ impl Depot {
                     }
                     let src_tmpl_dir = src_unit.join("out-tmpl");
                     let mut tmpl_ok = true;
-                    if std::fs::symlink_metadata(&src_tmpl_dir).is_ok_and(|m| m.is_dir())
+                    let mut tmpl_out_files: Vec<PathBuf> = Vec::new();
+                    if has_out_tmpl.unwrap_or_else(|| std::fs::symlink_metadata(&src_tmpl_dir).is_ok_and(|m| m.is_dir()))
                         && let Ok(entries) = std::fs::read_dir(&src_tmpl_dir)
                     {
                         for entry in entries.flatten() {
@@ -1790,6 +2276,7 @@ impl Depot {
                                 tmpl_ok = false;
                                 break;
                             }
+                            tmpl_out_files.push(dst_file);
                         }
                     }
                     if !tmpl_ok {
@@ -1804,19 +2291,37 @@ impl Depot {
                         let _ = erase_path(&temp_fp);
                         return out;
                     }
-                    push_regular_files_known_dir(&dst_out, &mut out.script_out_files);
-                    push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    if let Some(leaves) = out_leaves {
+                        out.script_out_files.reserve(leaves.len() + tmpl_out_files.len());
+                        for leaf in leaves {
+                            out.script_out_files.push(dst_out.join(leaf));
+                        }
+                        out.script_out_files.extend(tmpl_out_files);
+                    } else {
+                        push_regular_files_known_dir(&dst_out, &mut out.script_out_files);
+                    }
+                    if let Some(leaves) = fp_leaves {
+                        out.mtime_targets.reserve(leaves.len());
+                        for leaf in leaves {
+                            out.mtime_targets.push(dst_fp.join(leaf));
+                        }
+                    } else {
+                        push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    }
                     out.restored = true;
                 }
-                TreeRestoreJob::CustomBuild { pkg, hash, src_unit, is_run_dir, has_out_dir } => {
+                TreeRestoreJob::CustomBuild {
+                    pkg,
+                    hash,
+                    src_unit,
+                    is_run_dir,
+                    has_out_dir,
+                    has_stderr,
+                    fp_leaves,
+                    out_leaves,
+                } => {
                     let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
                     let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
-                    if *is_run_dir {
-                        let run_rel = format!("{unit_rel}/run");
-                        if ensure_safe_dir_cached(shelf, &run_rel, verified_dirs).is_err() {
-                            return out;
-                        }
-                    }
                     let src_fp = src_unit.join("fingerprint");
                     let dst_fp = dst_unit.join("fingerprint");
                     if *has_out_dir {
@@ -1837,27 +2342,46 @@ impl Depot {
                         let Ok(root_tmpl) = std::fs::read_to_string(src_unit.join("run-root-output.tmpl")) else { return out };
                         let stdout_expanded = expand_text(&stdout_tmpl, plan);
                         let root_expanded = expand_text(&root_tmpl, plan);
-                        let dst_run = dst_unit.join("run");
-                        let dst_stdout = dst_run.join("stdout");
-                        let dst_root_output = dst_run.join("root-output");
-                        let dst_run_ts = dst_run.join("invoked.timestamp");
-                        if write_atomic_bytes_existing(&dst_stdout, stdout_expanded.as_bytes()).is_err()
-                            || write_atomic_bytes_existing(&dst_root_output, root_expanded.as_bytes()).is_err()
-                            || write_atomic_bytes_existing(&dst_run_ts, b"").is_err()
-                        {
-                            return out;
-                        }
-                        let src_run_stderr = src_unit.join("run-stderr.tmpl");
-                        if std::fs::symlink_metadata(&src_run_stderr).is_ok_and(|m| m.is_file()) {
-                            let Ok(stderr_tmpl) = std::fs::read_to_string(&src_run_stderr) else { return out };
-                            let stderr_expanded = expand_text(&stderr_tmpl, plan);
-                            if write_atomic_bytes_existing(&dst_run.join("stderr"), stderr_expanded.as_bytes()).is_err() {
-                                return out;
+                        let stderr_expanded = match *has_stderr {
+                            Some(false) => None,
+                            Some(true) => {
+                                let Ok(mut f) = open_unfollowed(&src_unit.join("run-stderr.tmpl")) else { return out };
+                                if !f.metadata().is_ok_and(|m| m.is_file()) {
+                                    return out;
+                                }
+                                let mut text = String::new();
+                                if f.read_to_string(&mut text).is_err() {
+                                    return out;
+                                }
+                                Some(expand_text(&text, plan))
                             }
-                        }
-                        unit_mtimes.push(dst_stdout);
-                        unit_mtimes.push(dst_root_output);
-                        unit_mtimes.push(dst_run_ts);
+                            None => match open_unfollowed(&src_unit.join("run-stderr.tmpl")) {
+                                Ok(mut f) => {
+                                    if !f.metadata().is_ok_and(|m| m.is_file()) {
+                                        return out;
+                                    }
+                                    let mut text = String::new();
+                                    if f.read_to_string(&mut text).is_err() {
+                                        return out;
+                                    }
+                                    Some(expand_text(&text, plan))
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                                Err(_) => return out,
+                            },
+                        };
+                        let Ok(dst_run) = write_run_dir_atomic(
+                            &dst_unit,
+                            stdout_expanded.as_bytes(),
+                            root_expanded.as_bytes(),
+                            stderr_expanded.as_deref().map(str::as_bytes),
+                            pid,
+                        ) else {
+                            return out;
+                        };
+                        unit_mtimes.push(dst_run.join("stdout"));
+                        unit_mtimes.push(dst_run.join("root-output"));
+                        unit_mtimes.push(dst_run.join("invoked.timestamp"));
                     } else {
                         let Ok(output_tmpl) = std::fs::read_to_string(src_unit.join("output.tmpl")) else { return out };
                         let Ok(root_output_tmpl) = std::fs::read_to_string(src_unit.join("root-output.tmpl")) else { return out };
@@ -1883,12 +2407,31 @@ impl Depot {
                         let _ = erase_path(&temp_fp);
                         return out;
                     }
-                    if *has_out_dir {
+                    if let Some(leaves) = out_leaves {
+                        if !leaves.is_empty() {
+                            let dst_out = dst_unit.join(OUT_DIR);
+                            if *has_out_dir
+                                || std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir())
+                            {
+                                out.script_out_files.reserve(leaves.len());
+                                for leaf in leaves {
+                                    out.script_out_files.push(dst_out.join(leaf));
+                                }
+                            }
+                        }
+                    } else if *has_out_dir {
                         push_regular_files_known_dir(&dst_unit.join(OUT_DIR), &mut out.script_out_files);
                     } else {
                         push_regular_files(&dst_unit.join(OUT_DIR), &mut out.script_out_files);
                     }
-                    push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    if let Some(leaves) = fp_leaves {
+                        out.mtime_targets.reserve(leaves.len());
+                        for leaf in leaves {
+                            out.mtime_targets.push(dst_fp.join(leaf));
+                        }
+                    } else {
+                        push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
+                    }
                     out.mtime_targets.extend(unit_mtimes);
                     out.unchecked_mtime_targets.extend(unit_unchecked);
                     out.restored = true;
@@ -2359,7 +2902,7 @@ impl Depot {
         let tree_restored = self.restore_companion_trees(cast_key, plan);
         let manifest_path = self.companion_manifest_path(cast_key);
         let Ok(mut file) = open_unfollowed(&manifest_path) else {
-            return Ok(CompanionRestore { restored: tree_restored, hot_state_restored: false });
+            return Ok(CompanionRestore { restored: tree_restored, hot_state_restored: false, hot_shape: None });
         };
         let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).map_err(|e| e.to_string())?;
         let Some(bundle) = CompanionBundle::decode(&bytes) else {
@@ -2373,9 +2916,10 @@ impl Depot {
                 let _ = std::fs::remove_file(path);
             }
         }
-        outcome.map(|(n, hot_state_restored)| CompanionRestore {
+        outcome.map(|(n, hot_state_restored, hot_shape)| CompanionRestore {
             restored: n + tree_restored,
             hot_state_restored,
+            hot_shape,
         })
     }
 
@@ -2385,9 +2929,10 @@ impl Depot {
         bundle: &CompanionBundle,
         plan: &CastPlan,
         written_files: &mut Vec<PathBuf>,
-    ) -> Result<(usize, bool), String> {
+    ) -> Result<(usize, bool, Option<String>), String> {
         let mut restored = 0usize;
         let mut hot_state_restored = false;
+        let mut hot_shape: Option<String> = None;
 
         // Step 1: Always atomically overwrite/clone companion binary blobs so stale files
         // from earlier builds are never stamped as valid.
@@ -2545,7 +3090,12 @@ impl Depot {
                     None => expand_text(&text.body, plan),
                 },
                 "hot-state" => match parsed {
-                    Some(doc) => refresh_hot_state_doc(doc, plan, &mut source_cache),
+                    Some(doc) => {
+                        if text.rel == format!("{DELTA_DIR}/hot-state.json") {
+                            hot_shape = doc.get("shape").and_then(Value::as_str).map(str::to_string);
+                        }
+                        refresh_hot_state_doc(doc, plan, &mut source_cache)
+                    }
                     None => expand_text(&text.body, plan),
                 },
                 "json" => expand_json_value(&text.body, plan)
@@ -2561,7 +3111,7 @@ impl Depot {
             restored += 1;
         }
 
-        Ok((restored, hot_state_restored))
+        Ok((restored, hot_state_restored, hot_shape))
     }
 }
 
@@ -2866,38 +3416,43 @@ fn refresh_delta_abi_json(templated: &str, plan: &CastPlan) -> Option<String> {
     Some(doc.to_string())
 }
 
-/// Returns `true` when every entry in `<shelf>/build/<pkg>/<hash>/out/` is a regular file
-/// (excluding `.d` and `*.trim-paths.json`) covered by `covered_rels`; fails closed on
-/// subdirectories, symlinks, or unreadable entries.
+/// Returns `Some(Some(leaves))` when every entry in `<shelf>/build/<pkg>/<hash>/out/` is a
+/// regular file (excluding `.d` and `*.trim-paths.json`) covered by `covered_rels` and all
+/// regular-file leaves are safe, `Some(None)` when covered with an unsafe leaf, and `None`
+/// when uncovered or unsafe (fails closed on subdirectories, symlinks, or unreadable entries).
 fn build_unit_out_covered(
     out_dir: &Path,
     pkg_name: &str,
     hash_name: &str,
     covered_rels: &BTreeSet<String>,
-) -> bool {
+) -> Option<Option<Vec<String>>> {
     if !std::fs::symlink_metadata(out_dir).is_ok_and(|m| m.is_dir()) {
-        return true;
+        return Some(Some(Vec::new()));
     }
-    let Ok(files) = std::fs::read_dir(out_dir) else {
-        return false;
-    };
+    let files = std::fs::read_dir(out_dir).ok()?;
+    let mut leaves: Option<Vec<String>> = Some(Vec::new());
     for file in files.flatten() {
         let fpath = file.path();
-        let Ok(meta) = std::fs::symlink_metadata(&fpath) else { return false };
+        let meta = std::fs::symlink_metadata(&fpath).ok()?;
         if !meta.is_file() {
-            return false;
+            return None;
         }
-        let Some(leaf) = file.file_name().to_str().map(str::to_string) else {
-            return false;
-        };
-        if leaf.ends_with(".d") || is_trim_paths_sidecar(&leaf) {
-            continue;
+        let leaf = file.file_name().to_str()?.to_string();
+        if !leaf.ends_with(".d")
+            && !is_trim_paths_sidecar(&leaf)
+            && !covered_rels.contains(&format!("{BUILD_DIR}/{pkg_name}/{hash_name}/{OUT_DIR}/{leaf}"))
+        {
+            return None;
         }
-        if !covered_rels.contains(&format!("{BUILD_DIR}/{pkg_name}/{hash_name}/{OUT_DIR}/{leaf}")) {
-            return false;
+        if let Some(ref mut list) = leaves {
+            if leaf_is_safe(&leaf) {
+                list.push(leaf);
+            } else {
+                leaves = None;
+            }
         }
     }
-    true
+    Some(leaves)
 }
 
 /// Atomically replaces `dst` with `temp` via rename-aside + rollback so `dst` is never
@@ -3133,6 +3688,44 @@ fn tree_contains_needles(dir: &Path, needles: &[Vec<u8>]) -> bool {
     false
 }
 
+/// Returns `Some((logical_bytes, root_regular_leaves))` when `dir` is a plain directory
+/// tree (no symlinks) whose total regular-file byte length does not exceed `cap`.
+fn dir_logical_size_and_leaves_capped(dir: &Path, cap: u64) -> Option<(u64, Option<Vec<String>>)> {
+    let mut total = 0u64;
+    let mut leaves: Option<Vec<String>> = Some(Vec::new());
+    let mut stack = vec![(dir.to_path_buf(), true)];
+    while let Some((cur, is_root)) = stack.pop() {
+        let entries = std::fs::read_dir(&cur).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.is_dir() {
+                stack.push((path, false));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > cap {
+                    return None;
+                }
+                if is_root
+                    && let Some(ref mut list) = leaves
+                {
+                    if let Some(n) = entry.file_name().to_str()
+                        && leaf_is_safe(n)
+                    {
+                        list.push(n.to_string());
+                    } else {
+                        leaves = None;
+                    }
+                }
+            }
+        }
+    }
+    Some((total, leaves))
+}
+
 /// Returns `Some(logical_bytes)` when `dir` is a plain directory tree (no symlinks) whose
 /// total regular-file byte length does not exceed `cap`; `None` otherwise.
 fn dir_logical_size_capped(dir: &Path, cap: u64) -> Option<u64> {
@@ -3304,9 +3897,10 @@ mod tests {
         std::fs::write(&stale_rlib, b"STALE-OLD-RLIB").unwrap();
 
         match s.depot.try_cast(&plan2, Instant::now(), true) {
-            CastTry::Restored { artifacts, hot_state_restored } => {
+            CastTry::Restored { artifacts, hot_state_restored, hot_shape } => {
                 assert_eq!(artifacts, 1);
                 assert!(hot_state_restored);
+                assert_eq!(hot_shape.as_deref(), Some("shape-1"));
             }
             CastTry::NotRestored => panic!("worktree 2 restore failed"),
         }
@@ -3558,9 +4152,10 @@ mod tests {
         std::fs::write(&stale_hs, b"{\"hot_state\":2}").unwrap();
 
         match s.depot.try_cast(&plan2, Instant::now(), true) {
-            CastTry::Restored { artifacts, hot_state_restored } => {
+            CastTry::Restored { artifacts, hot_state_restored, hot_shape } => {
                 assert_eq!(artifacts, 1);
                 assert!(!hot_state_restored);
+                assert_eq!(hot_shape, None);
             }
             CastTry::NotRestored => panic!("worktree 2 restore failed"),
         }
@@ -3663,6 +4258,7 @@ mod tests {
         }
 
         let tree_dir = s.depot.companion_tree_dir(&plan.portable);
+        assert!(tree_dir.join(TREE_MTIMES_LEAF).is_file(), "record_companion_trees must persist tree-mtimes.bin");
         assert!(tree_dir.join("build-fingerprints/app/h1111/fingerprint/bin-app.json").is_file());
         assert!(
             !tree_dir.join("build-fingerprints/leaked").exists(),
@@ -4250,5 +4846,95 @@ mod tests {
                 .unwrap();
             assert_eq!(ts, expected_fp_ts);
         }
+    }
+
+    #[test]
+    fn write_run_dir_atomic_and_tree_mtimes_manifest_roundtrip_safely() {
+        let dir = crate::testkit::scratch_dir("run-dir-atomic");
+        let unit = dir.join("unit");
+        std::fs::create_dir_all(&unit).unwrap();
+
+        // Cold create without stderr.
+        let run = write_run_dir_atomic(&unit, b"out1", b"root1", None, std::process::id()).unwrap();
+        assert_eq!(run, unit.join("run"));
+        assert_eq!(std::fs::read(run.join("stdout")).unwrap(), b"out1");
+        assert_eq!(std::fs::read(run.join("root-output")).unwrap(), b"root1");
+        assert_eq!(std::fs::read(run.join("invoked.timestamp")).unwrap(), b"");
+        assert!(!run.join("stderr").exists());
+
+        // Warm replace with stderr leaves no temp sibling dirs behind.
+        write_run_dir_atomic(&unit, b"out2", b"root2", Some(b"err2"), std::process::id()).unwrap();
+        assert_eq!(std::fs::read(run.join("stdout")).unwrap(), b"out2");
+        assert_eq!(std::fs::read(run.join("root-output")).unwrap(), b"root2");
+        assert_eq!(std::fs::read(run.join("stderr")).unwrap(), b"err2");
+        let leftovers: Vec<_> = std::fs::read_dir(&unit)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".wz~"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+
+        // Non-directory / symlink at `run` is rejected without replacing it.
+        let file_unit = dir.join("file-unit");
+        std::fs::create_dir_all(&file_unit).unwrap();
+        std::fs::write(file_unit.join("run"), b"not-a-dir").unwrap();
+        assert!(write_run_dir_atomic(&file_unit, b"a", b"b", None, std::process::id()).is_err());
+        assert_eq!(std::fs::read(file_unit.join("run")).unwrap(), b"not-a-dir");
+
+        #[cfg(unix)]
+        {
+            let sym_unit = dir.join("sym-unit");
+            let escape = dir.join("escape");
+            std::fs::create_dir_all(&sym_unit).unwrap();
+            std::fs::create_dir_all(&escape).unwrap();
+            std::os::unix::fs::symlink(&escape, sym_unit.join("run")).unwrap();
+            assert!(write_run_dir_atomic(&sym_unit, b"a", b"b", None, std::process::id()).is_err());
+            assert!(std::fs::read_dir(&escape).unwrap().next().is_none());
+        }
+
+        // TreeMtimesManifest round-trips cleanly and rejects unsafe leaves / trailing bytes.
+        let manifest = TreeMtimesManifest {
+            has_fp: true,
+            has_inc: false,
+            top_fp_entries: Some(vec![("app-1234".into(), vec!["invoked.timestamp".into()])]),
+            units: vec![
+                TreeMtimesUnit {
+                    kind: 0,
+                    pkg: "app".into(),
+                    hash: "h1".into(),
+                    flags: UNIT_FLAG_HAS_FP_LEAVES | UNIT_FLAG_HAS_OUT_LEAVES,
+                    fp_leaves: Some(vec!["invoked.timestamp".into()]),
+                    out_leaves: Some(vec![]),
+                },
+                TreeMtimesUnit {
+                    kind: 2,
+                    pkg: "libc".into(),
+                    hash: "h2".into(),
+                    flags: UNIT_FLAG_RUN_DIR | UNIT_FLAG_HAS_OUT_DIR | UNIT_FLAG_HAS_STDERR | UNIT_FLAG_HAS_FP_LEAVES | UNIT_FLAG_HAS_OUT_LEAVES,
+                    fp_leaves: Some(vec!["invoked.timestamp".into()]),
+                    out_leaves: Some(vec!["cfg.rs".into()]),
+                },
+            ],
+        };
+        let encoded = manifest.encode().expect("encode");
+        assert_eq!(TreeMtimesManifest::decode(&encoded), Some(manifest));
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0);
+        assert!(TreeMtimesManifest::decode(&with_trailing).is_none());
+
+        let unsafe_manifest = TreeMtimesManifest {
+            units: vec![TreeMtimesUnit {
+                kind: 0,
+                pkg: "../escape".into(),
+                hash: "h1".into(),
+                flags: 0,
+                fp_leaves: None,
+                out_leaves: None,
+            }],
+            ..TreeMtimesManifest::default()
+        };
+        assert!(TreeMtimesManifest::decode(&unsafe_manifest.encode().unwrap()).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

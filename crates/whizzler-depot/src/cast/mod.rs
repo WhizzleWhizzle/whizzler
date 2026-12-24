@@ -242,7 +242,7 @@ impl CastPlan {
 }
 
 pub enum CastTry {
-    Restored { artifacts: usize, hot_state_restored: bool },
+    Restored { artifacts: usize, hot_state_restored: bool, hot_shape: Option<String> },
     NotRestored,
 }
 
@@ -295,6 +295,13 @@ fn trace(text: &str) {
     if trace_on() {
         say_cast_trace(text);
     }
+}
+
+/// Caches `ExeIdentity::current()` for the lifetime of the process so repeated
+/// `plan_cast` calls avoid redundant `current_exe()` and `stat` syscalls.
+fn current_exe_identity() -> ExeIdentity {
+    static EXE_IDENTITY: std::sync::OnceLock<ExeIdentity> = std::sync::OnceLock::new();
+    EXE_IDENTITY.get_or_init(ExeIdentity::current).clone()
 }
 
 /// A value from a Cargo environment (the last setting wins; names are
@@ -435,12 +442,17 @@ impl Depot {
         }
         self.ensure_claimed().map_err(|e| format!("the depot is not ready ({e})"))?;
         let cwd = std::fs::canonicalize(req.cwd).map_err(|e| format!("the working directory cannot be resolved ({e})"))?;
+        let cwd_was_canonical = cwd == req.cwd;
         let tree_top = req.facts.tree_top(&cwd).ok_or("there is no workspace root")?;
         let lock_bytes = std::fs::read(tree_top.join(LOCK_LEAF)).map_err(|_| "there is no readable Cargo.lock".to_string())?;
         let place = discover(&cwd).ok_or("there is no Git work tree")?;
         let head = read_head(&place).ok_or("HEAD cannot be resolved")?;
-        let checkout_top = std::fs::canonicalize(&place.checkout_top).map_err(|_| "the work tree cannot be resolved")?;
-        let checkout_given = discover(req.cwd).map(|p| p.checkout_top).unwrap_or_else(|| checkout_top.clone());
+        let checkout_top = place.checkout_top.clone();
+        let checkout_given = if cwd_was_canonical {
+            checkout_top.clone()
+        } else {
+            discover(req.cwd).map(|p| p.checkout_top).unwrap_or_else(|| checkout_top.clone())
+        };
         let rel_cwd = cwd.strip_prefix(&checkout_top).map_err(|_| "the working directory is outside the work tree")?;
         let rel_cwd = rel_cwd.to_str().ok_or("a path is not valid UTF-8")?.replace('\\', "/");
 
@@ -477,7 +489,7 @@ impl Depot {
             targets: req.targets,
             compiler_banner: req.compiler_banner,
             setup_print: req.setup_print,
-            exe: ExeIdentity::current(),
+            exe: current_exe_identity(),
             shaping: shaping_env(env, &registry_class),
             cargo_configs: cargo_config_files(&cwd, &checkout_top, cargo_home.as_deref()),
             flag_files: req.flag_files,
@@ -548,7 +560,7 @@ impl Depot {
     pub fn try_cast(&self, plan: &CastPlan, started: std::time::Instant, quiet: bool) -> CastTry {
         let Some(found) = &plan.found else { return CastTry::NotRestored };
         match self.restore_cast(plan, &found.key, &found.record) {
-            Ok((artifacts, hot_state_restored)) => {
+            Ok((artifacts, hot_state_restored, hot_shape)) => {
                 write_head_mark(&plan.shelf, &plan.head);
                 let _ = refresh_mtime(&found.path);
                 if trace_on() {
@@ -557,7 +569,7 @@ impl Depot {
                 if !quiet {
                     say_cast_restored(&plan.profile, started.elapsed().as_secs_f64(), artifacts);
                 }
-                CastTry::Restored { artifacts, hot_state_restored }
+                CastTry::Restored { artifacts, hot_state_restored, hot_shape }
             }
             Err(why) => {
                 trace(&why);
@@ -819,9 +831,9 @@ impl Depot {
     }
 
     /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
-    fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool), String> {
+    fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool, Option<String>), String> {
         self.restore_cast_with_tally(plan, cast_key, record)
-            .map(|(artifacts, hot_state_restored, _)| (artifacts, hot_state_restored))
+            .map(|(artifacts, hot_state_restored, hot_shape, _)| (artifacts, hot_state_restored, hot_shape))
     }
 
     fn restore_cast_with_tally(
@@ -829,16 +841,33 @@ impl Depot {
         plan: &CastPlan,
         cast_key: &HexKey,
         record: &CastRecord,
-    ) -> Result<(usize, bool, StatCheckTally), String> {
-        for (name, recorded) in &record.env {
-            let now = env_of(&plan.cargo_env, name).map(|v| v.into_string());
-            let same = match (now, recorded) {
-                (None, None) => true,
-                (Some(Ok(now)), Some(recorded)) => now == *recorded,
-                _ => false,
-            };
-            if !same {
-                return Err(cast_refused_env(name));
+    ) -> Result<(usize, bool, Option<String>, StatCheckTally), String> {
+        if !record.env.is_empty() {
+            #[cfg(not(windows))]
+            let env_map: HashMap<&str, &OsStr> = plan
+                .cargo_env
+                .iter()
+                .filter_map(|(k, v)| k.to_str().map(|name| (name, v.as_os_str())))
+                .collect();
+            #[cfg(windows)]
+            let env_map: HashMap<String, &OsStr> = plan
+                .cargo_env
+                .iter()
+                .filter_map(|(k, v)| k.to_str().map(|name| (name.to_ascii_uppercase(), v.as_os_str())))
+                .collect();
+            for (name, recorded) in &record.env {
+                #[cfg(not(windows))]
+                let now = env_map.get(name.as_str()).copied();
+                #[cfg(windows)]
+                let now = env_map.get(&name.to_ascii_uppercase()).copied();
+                let same = match (now, recorded) {
+                    (None, None) => true,
+                    (Some(val), Some(recorded)) => val.to_str() == Some(recorded.as_str()),
+                    _ => false,
+                };
+                if !same {
+                    return Err(cast_refused_env(name));
+                }
             }
         }
         let verify = self.verify_reads();
@@ -1023,17 +1052,17 @@ impl Depot {
                 return Err(err);
             }
         }
-        let hot_state_restored = match self.restore_companion(cast_key, plan) {
-            Ok(done) => done.hot_state_restored,
+        let (hot_state_restored, hot_shape) = match self.restore_companion(cast_key, plan) {
+            Ok(done) => (done.hot_state_restored, done.hot_shape),
             Err(why) => {
                 trace(&format!("companion restore skipped: {why}"));
-                false
+                (false, None)
             }
         };
         if !hot_state_restored {
             let _ = std::fs::remove_file(plan.shelf.join(".whizzler-delta").join("hot-state.json"));
         }
-        Ok((record.artifacts.len(), hot_state_restored, tally))
+        Ok((record.artifacts.len(), hot_state_restored, hot_shape, tally))
     }
 
     /// Synchronous recording: `listing_stdout` is the output of the listing command the binary ran (300 s limit).
@@ -2321,17 +2350,17 @@ mod tests {
         assert!(stat_path.starts_with(s.depot.base().join(AREA_WZ)), "stat cache must stay outside AREA_CASTS");
 
         // 1st restore after recording already hits the pre-populated stat cache.
-        let (_, _, first_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first restore");
+        let (_, _, _, first_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first restore");
         assert_eq!(first_tally, StatCheckTally { stat_hits: 1, hashed: 0 });
 
         // Removing the stat cache verifies restore-time warming still works cleanly.
         std::fs::remove_file(&stat_path).unwrap();
-        let (_, _, cold_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cold restore");
+        let (_, _, _, cold_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cold restore");
         assert_eq!(cold_tally, StatCheckTally { stat_hits: 0, hashed: 1 });
         assert!(stat_path.is_file(), "stat cache must be persisted at {}", stat_path.display());
 
         // Repeat restore hits the stat cache and skips SHA-256 hashing.
-        let (_, _, second_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("second restore");
+        let (_, _, _, second_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("second restore");
         assert_eq!(second_tally, StatCheckTally { stat_hits: 1, hashed: 0 });
 
         // CRITICAL SOUNDNESS: modifying a `seen` file with the exact same byte length invalidates
@@ -2379,7 +2408,7 @@ mod tests {
         assert_eq!(found.record.external.len(), 1);
 
         // Very first replay hits both `seen` and `external` in CastStatCache with zero hashes.
-        let (_, _, first) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first replay");
+        let (_, _, _, first) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first replay");
         assert_eq!(first, StatCheckTally { stat_hits: 2, hashed: 0 });
 
         // Replacing `s.outside` with a different inode carrying edited bytes invalidates the cache.
@@ -2409,7 +2438,7 @@ mod tests {
         let found = s.depot.load_cast(&plan.portable).expect("stored");
 
         // Recording already warmed the stat cache.
-        let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("warm restore");
+        let (_, _, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("warm restore");
         assert_eq!(warm, StatCheckTally { stat_hits: 1, hashed: 0 });
 
         // Enabling `verify_reads` (backing WHIZZLER_STORE_VERIFY=1) bypasses the stat cache and re-hashes.
@@ -2417,11 +2446,11 @@ mod tests {
             verify_reads: Some(true),
             ..crate::layout::DepotOptions::default()
         });
-        let (_, _, verified) = verifying.restore_cast_with_tally(&plan, &found.key, &found.record).expect("verified restore");
+        let (_, _, _, verified) = verifying.restore_cast_with_tally(&plan, &found.key, &found.record).expect("verified restore");
         assert_eq!(verified, StatCheckTally { stat_hits: 0, hashed: 1 });
 
         // Normal reads still hit the warm stat cache.
-        let (_, _, hit) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cached restore");
+        let (_, _, _, hit) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cached restore");
         assert_eq!(hit, StatCheckTally { stat_hits: 1, hashed: 0 });
     }
 
@@ -2443,9 +2472,9 @@ mod tests {
         });
 
         // `s.outside` was pre-seeded during recording; manually appended `ext_file` is warmed here.
-        let (_, _, first) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("first restore");
+        let (_, _, _, first) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("first restore");
         assert_eq!(first, StatCheckTally { stat_hits: 1, hashed: 1 });
-        let (_, _, second) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("second restore");
+        let (_, _, _, second) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("second restore");
         assert_eq!(second, StatCheckTally { stat_hits: 2, hashed: 0 });
 
         std::fs::write(&ext_file, b"bb").unwrap();
@@ -2487,7 +2516,7 @@ mod tests {
         std::fs::write(&legacy_path, legacy_text.as_bytes()).unwrap();
 
         // Replay hits the legacy text cache and promotes it into the binary per-cast sidecar.
-        let (_, _, promoted) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("legacy hit");
+        let (_, _, _, promoted) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("legacy hit");
         assert_eq!(promoted, StatCheckTally { stat_hits: 1, hashed: 0 });
         assert!(sidecar_path.is_file(), "sidecar must be materialized after legacy promotion");
         let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
@@ -2496,7 +2525,7 @@ mod tests {
 
         // Removing the legacy global file keeps the promoted binary sidecar working.
         std::fs::remove_file(&legacy_path).unwrap();
-        let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("binary hit");
+        let (_, _, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("binary hit");
         assert_eq!(warm, StatCheckTally { stat_hits: 1, hashed: 0 });
     }
 
@@ -2541,6 +2570,41 @@ mod tests {
             assert!(err.contains(k3.as_str()), "unexpected error: {err}");
             std::fs::remove_file(&orig_bbb).unwrap();
             std::fs::rename(&real_bbb, &orig_bbb).unwrap();
+        }
+    }
+
+    #[test]
+    fn cast_restore_env_map_handles_duplicates_and_non_utf8() {
+        let s = scene("cast-env-map");
+        let mut plan = s.plan().expect("clean tree plans");
+        let empty_record = CastRecord {
+            tree: "0".repeat(40),
+            artifacts: Vec::new(),
+            seen: Vec::new(),
+            env: vec![
+                ("DUP_VAR".into(), Some("new".into())),
+                ("MISSING_VAR".into(), None),
+            ],
+            external: Vec::new(),
+        };
+        plan.cargo_env.push((OsString::from("DUP_VAR"), OsString::from("old")));
+        plan.cargo_env.push((OsString::from("DUP_VAR"), OsString::from("new")));
+        assert!(s.depot.restore_cast_with_tally(&plan, &plan.portable, &empty_record).is_ok());
+
+        let stale_record = CastRecord {
+            env: vec![("DUP_VAR".into(), Some("old".into()))],
+            ..empty_record.clone()
+        };
+        assert!(s.depot.restore_cast_with_tally(&plan, &plan.portable, &stale_record).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            plan.cargo_env.push((OsString::from("MISSING_VAR"), OsString::from_vec(vec![0xff, 0xfe])));
+            assert!(
+                s.depot.restore_cast_with_tally(&plan, &plan.portable, &empty_record).is_err(),
+                "present non-UTF-8 value must not match recorded None"
+            );
         }
     }
 }
