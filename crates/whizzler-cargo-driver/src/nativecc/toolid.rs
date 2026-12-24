@@ -262,7 +262,8 @@ fn apple_shim_like(invoked: &Path, canonical: &Path) -> bool {
     cfg!(target_os = "macos")
         && (invoked.parent() == Some(Path::new("/usr/bin"))
             || canonical.parent() == Some(Path::new("/usr/bin"))
-            || canonical.to_string_lossy().contains(".xctoolchain"))
+            || canonical.to_string_lossy().contains(".xctoolchain")
+            || canonical.starts_with("/Library/Developer/CommandLineTools/"))
 }
 
 /// The SDK the compile uses: the command line, `SDKROOT`, the front end's pin (while

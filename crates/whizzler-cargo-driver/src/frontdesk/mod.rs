@@ -1327,7 +1327,9 @@ impl BuildErrand<'_> {
             plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
         }
         #[cfg(target_os = "macos")]
-        if let Some(clang) = resolve_macos_linker_cached(&ctx.home, &plan.env, &ctx.self_exe) {
+        if plan.env.present_value("TOOLCHAINS").is_none()
+            && let Some(clang) = resolve_macos_linker_cached(&ctx.home, &plan.env, &ctx.self_exe)
+        {
             plan.env.set(names::MACOS_LINKER, clang);
         }
         crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);

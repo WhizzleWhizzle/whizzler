@@ -197,6 +197,163 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
     !saw_compile
 }
 
+/// Classification of sysroot/response-file flags for macOS `/usr/bin/cc` bypass safety.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SysrootArgKind {
+    /// No `-isysroot`, `--sysroot`, or `@response-file` in `args`.
+    None,
+    /// Explicit `-isysroot` (standalone or glued) and no `--sysroot` or `@response-file`.
+    Isysroot,
+    /// `--sysroot` or `@response-file` present: never bypass `/usr/bin/cc`.
+    UnsafeToBypass,
+}
+
+/// Scans `args` for `-isysroot`, `--sysroot`, and `@response-file` arguments.
+/// Response files (`@...`) are checked before flag parsing because Clang expands them
+/// before option processing; unrelated flag values (e.g. `-o -isysroot`) are skipped.
+#[cfg(unix)]
+fn scan_sysroot_args(args: &[OsString]) -> SysrootArgKind {
+    if args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@")) {
+        return SysrootArgKind::UnsafeToBypass;
+    }
+    let mut saw_isysroot = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(word) = args[i].to_str() {
+            if word == "--sysroot" || word.starts_with("--sysroot=") {
+                return SysrootArgKind::UnsafeToBypass;
+            }
+            if word == "-isysroot" {
+                saw_isysroot = true;
+                i += 2;
+                continue;
+            }
+            if word.starts_with("-isysroot") {
+                saw_isysroot = true;
+                i += 1;
+                continue;
+            }
+            if takes_next_arg(word) {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if saw_isysroot { SysrootArgKind::Isysroot } else { SysrootArgKind::None }
+}
+
+#[cfg(target_os = "macos")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "macos")]
+fn is_valid_macos_sdk_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_dir()
+        && (path.join("SDKSettings.json").is_file() || path.join("SDKSettings.plist").is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn linker_matches_xcode_select(linker: &Path, xcode_select_link: Option<&Path>) -> bool {
+    let Some(link_path) = xcode_select_link else {
+        return true;
+    };
+    match std::fs::read_link(link_path) {
+        Ok(target) => linker.starts_with(&target),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            linker.starts_with("/Applications/Xcode.app/Contents/Developer/")
+                || linker.starts_with("/Library/Developer/CommandLineTools/")
+        }
+        Err(_) => false,
+    }
+}
+
+/// On macOS, resolves `/usr/bin/{cc,clang,c++,clang++}` directly to the cached
+/// Xcode/CLT `clang` / `clang++` binary from `__WHIZZLER_MACOS_LINKER` to bypass
+/// `/usr/bin/cc` (`xcrun`) shim overhead (~5 ms/call).
+///
+/// Safety guards:
+/// - Only applies when `DEVELOPER_DIR`, `TOOLCHAINS`, and `__WHIZZLER_CC_DEVDIR` are unset/empty.
+/// - Rejects `--sysroot` and `@response-file` arguments.
+/// - Verifies `linker` matches the active default `xcode-select` prefix and is executable
+///   (or sibling `clang++` for C++).
+/// - Validates any explicit `SDKROOT` is an absolute SDK directory containing `SDKSettings.{json,plist}`;
+///   symbolic names like `SDKROOT=macosx` or missing paths fall back to `/usr/bin/cc`.
+/// - When neither valid `SDKROOT` nor `-isysroot` is present, switches only when
+///   `usr_local_include` does not exist and `__WHIZZLER_CC_SDK` is a valid SDK directory,
+///   setting `SDKROOT` in `env`.
+#[cfg(target_os = "macos")]
+fn maybe_bypass_apple_cc_shim(
+    driver: &str,
+    real: &mut PathBuf,
+    args: &[OsString],
+    env: &mut ConductorEnv,
+    usr_local_include: &Path,
+    xcode_select_link: Option<&Path>,
+) -> bool {
+    let is_c_shim = matches!(driver, "cc" | "clang")
+        && matches!(real.to_str(), Some("/usr/bin/cc" | "/usr/bin/clang"));
+    let is_cxx_shim = matches!(driver, "c++" | "clang++")
+        && matches!(real.to_str(), Some("/usr/bin/c++" | "/usr/bin/clang++"));
+    if !is_c_shim && !is_cxx_shim {
+        return false;
+    }
+    if env.present_value(names::DEVELOPER_DIR).is_some()
+        || env.present_value("TOOLCHAINS").is_some()
+        || env.present_value(names::CC_DEVDIR).is_some()
+    {
+        return false;
+    }
+    let arg_kind = scan_sysroot_args(args);
+    if arg_kind == SysrootArgKind::UnsafeToBypass {
+        return false;
+    }
+    let has_valid_sdkroot = match env.present_value(names::SDKROOT) {
+        Some(sdk) => {
+            if !is_valid_macos_sdk_dir(Path::new(sdk)) {
+                return false;
+            }
+            true
+        }
+        None => false,
+    };
+    let Some(linker) = env.present_value(names::MACOS_LINKER).map(PathBuf::from) else {
+        return false;
+    };
+    if !linker_matches_xcode_select(&linker, xcode_select_link) {
+        return false;
+    }
+    let candidate = if is_cxx_shim {
+        let Some(dir) = linker.parent() else { return false };
+        dir.join("clang++")
+    } else {
+        linker
+    };
+    if !is_executable_file(&candidate) {
+        return false;
+    }
+    let has_sdk = has_valid_sdkroot || arg_kind == SysrootArgKind::Isysroot;
+    if !has_sdk {
+        if usr_local_include.exists() {
+            return false;
+        }
+        let Some(sdk) = env.present_value(names::CC_SDK).map(OsString::from) else {
+            return false;
+        };
+        if !is_valid_macos_sdk_dir(Path::new(&sdk)) {
+            return false;
+        }
+        env.set(names::SDKROOT, sdk);
+    }
+    *real = candidate;
+    true
+}
+
 /// Attempts to serve a cacheable C/C++ compile call through `root` (lazily pinning
 /// the macOS SDK first). Returns `None` when the call should bypass caching and run
 /// the real compiler directly.
@@ -220,6 +377,15 @@ fn try_serve_cached(
             .unwrap_or_else(whizzler_depot::home_base);
         pin_sdk_cached(&home, &mut call.env);
     }
+    #[cfg(target_os = "macos")]
+    maybe_bypass_apple_cc_shim(
+        &call.driver,
+        &mut call.real,
+        &call.args,
+        &mut call.env,
+        Path::new("/usr/local/include"),
+        Some(Path::new("/var/db/xcode_select_link")),
+    );
     let depot = whizzler_depot::Depot::natives_at(root);
     serve_cached(call, &depot, streams)
 }
@@ -266,7 +432,7 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
             if let Some(code) = try_serve_cached(&mut call, &root, &mut workbench::CcStreams { out: &mut out, err: &mut err }) {
                 return code;
             }
-            return hand_over(&real, &[], &args, &call.env);
+            return hand_over(&call.real, &[], &call.args, &call.env);
         }
     }
     hand_over(&real, &[], &args, &env)
@@ -916,5 +1082,195 @@ exit 0
         );
         assert!(bench.read("clock.tsv").lines().any(|l| l.starts_with("cc\tsrc/a.c\t") && l.ends_with("\thit")));
         let _ = std::fs::remove_dir_all(&bench.dir);
+    }
+
+    #[test]
+    fn nativecc_scan_sysroot_args_handles_isysroot_sysroot_rsp_and_value_skip() {
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        assert_eq!(scan_sysroot_args(&os(&["-isysroot", "/sdk", "-c", "a.c"])), SysrootArgKind::Isysroot);
+        assert_eq!(scan_sysroot_args(&os(&["-isysroot/sdk", "-c", "a.c"])), SysrootArgKind::Isysroot);
+        assert_eq!(scan_sysroot_args(&os(&["--sysroot", "/sdk", "-c", "a.c"])), SysrootArgKind::UnsafeToBypass);
+        assert_eq!(scan_sysroot_args(&os(&["--sysroot=/sdk", "-c", "a.c"])), SysrootArgKind::UnsafeToBypass);
+        assert_eq!(scan_sysroot_args(&os(&["-isysroot", "/sdk", "--sysroot=/other", "-c", "a.c"])), SysrootArgKind::UnsafeToBypass);
+        assert_eq!(scan_sysroot_args(&os(&["@flags.rsp", "-c", "a.c"])), SysrootArgKind::UnsafeToBypass);
+        assert_eq!(scan_sysroot_args(&os(&["-isysroot", "/sdk", "@flags.rsp", "-c", "a.c"])), SysrootArgKind::UnsafeToBypass);
+        assert_eq!(scan_sysroot_args(&os(&["-O2", "-c", "a.c", "-o", "a.o"])), SysrootArgKind::None);
+        assert_eq!(scan_sysroot_args(&os(&["-c", "a.c", "-o", "-isysroot"])), SysrootArgKind::None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nativecc_macos_direct_xcode_clang_bypass_guards_and_real_c_cxx_compiles() {
+        let dir = std::env::temp_dir().join(format!("wz-xcode-bypass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_dev = dir.join("xcode");
+        let fake_bin = fake_dev.join("bin");
+        let fake_sdk = dir.join("MacOSX.sdk");
+        let fake_usr_local = dir.join("usr_local_include");
+        let absent_usr_local = dir.join("no_usr_local_include");
+        for d in [&fake_bin, &fake_sdk, &fake_usr_local] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(fake_sdk.join("SDKSettings.json"), b"{\"Version\":\"1\"}").unwrap();
+        let fake_clang = fake_bin.join("clang");
+        let fake_clangxx = fake_bin.join("clang++");
+        std::fs::write(&fake_clang, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_clang, &fake_clangxx).unwrap();
+        let good_xcode_link = dir.join("xcode_select_good");
+        let stale_xcode_link = dir.join("xcode_select_stale");
+        std::os::unix::fs::symlink(&fake_dev, &good_xcode_link).unwrap();
+        std::os::unix::fs::symlink(dir.join("other_xcode"), &stale_xcode_link).unwrap();
+
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        let base_env = ConductorEnv::seeded_with([
+            (OsString::from(names::MACOS_LINKER), fake_clang.clone().into_os_string()),
+            (OsString::from(names::CC_SDK), fake_sdk.clone().into_os_string()),
+            (OsString::from(names::CC_DEVDIR), OsString::from("")),
+        ]);
+
+        // C shim with CC_SDK + absent /usr/local/include -> switches to direct clang and sets SDKROOT.
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        assert!(maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-c", "a.c"]), &mut env, &absent_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, fake_clang);
+        assert_eq!(env.text(names::SDKROOT), fake_sdk.to_str());
+
+        // C++ shim with sibling clang++ -> switches to direct clang++.
+        let mut real = PathBuf::from("/usr/bin/c++");
+        let mut env = base_env.clone();
+        assert!(maybe_bypass_apple_cc_shim("c++", &mut real, &os(&["-c", "a.cpp"]), &mut env, &absent_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, fake_clangxx);
+        assert_eq!(env.text(names::SDKROOT), fake_sdk.to_str());
+
+        // Symbolic/missing/non-SDK SDKROOT (e.g. `SDKROOT=macosx` or `/nonexistent`) -> keeps /usr/bin/cc.
+        let empty_dir = dir.join("not_an_sdk");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        for bad_sdk in ["macosx", "/nonexistent/sdk", empty_dir.to_str().unwrap()] {
+            let mut real = PathBuf::from("/usr/bin/cc");
+            let mut env = base_env.clone();
+            env.set(names::SDKROOT, bad_sdk);
+            assert!(
+                !maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-c", "a.c"]), &mut env, &absent_usr_local, Some(&good_xcode_link)),
+                "must reject SDKROOT={bad_sdk}"
+            );
+            assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+        }
+
+        // Valid absolute SDKROOT containing SDKSettings.json -> bypasses directly.
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        env.set(names::SDKROOT, &fake_sdk);
+        assert!(maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-c", "a.c"]), &mut env, &fake_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, fake_clang);
+
+        // `--sysroot` and `@response-file` -> never bypasses /usr/bin/cc.
+        for unsafe_args in [&["--sysroot=/sdk", "-c", "a.c"][..], &["--sysroot", "/sdk", "-c", "a.c"][..], &["@args.rsp", "-c", "a.c"][..]] {
+            let mut real = PathBuf::from("/usr/bin/cc");
+            let mut env = base_env.clone();
+            assert!(!maybe_bypass_apple_cc_shim("cc", &mut real, &os(unsafe_args), &mut env, &absent_usr_local, Some(&good_xcode_link)));
+            assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+        }
+
+        // Non-empty CC_DEVDIR or mismatched xcode-select link -> never bypasses (even with -isysroot).
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        env.set(names::CC_DEVDIR, "/Applications/Xcode-beta.app/Contents/Developer");
+        assert!(!maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-isysroot", "/custom", "-c", "a.c"]), &mut env, &absent_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        assert!(!maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-isysroot", "/custom", "-c", "a.c"]), &mut env, &absent_usr_local, Some(&stale_xcode_link)));
+        assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+
+        // When /usr/local/include exists and neither SDKROOT nor -isysroot is set -> keeps /usr/bin/cc.
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        assert!(!maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-c", "a.c"]), &mut env, &fake_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+        assert_eq!(env.text(names::SDKROOT), None);
+
+        // When -isysroot is already in args -> switches even if /usr/local/include exists, without mutating SDKROOT.
+        let mut real = PathBuf::from("/usr/bin/cc");
+        let mut env = base_env.clone();
+        assert!(maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-isysroot", "/custom", "-c", "a.c"]), &mut env, &fake_usr_local, Some(&good_xcode_link)));
+        assert_eq!(real, fake_clang);
+        assert_eq!(env.text(names::SDKROOT), None);
+
+        // DEVELOPER_DIR or TOOLCHAINS set -> never bypasses /usr/bin/cc.
+        for var in [names::DEVELOPER_DIR, "TOOLCHAINS"] {
+            let mut real = PathBuf::from("/usr/bin/cc");
+            let mut env = base_env.clone();
+            env.set(var, "/custom");
+            assert!(!maybe_bypass_apple_cc_shim("cc", &mut real, &os(&["-c", "a.c"]), &mut env, &absent_usr_local, Some(&good_xcode_link)));
+            assert_eq!(real, PathBuf::from("/usr/bin/cc"));
+        }
+
+        // Real host Apple Clang C and C++ compiles via try_serve_cached bypassing /usr/bin/cc and /usr/bin/c++.
+        let mut probe_env = ConductorEnv::inherit();
+        for name in crate::nativecc::screen::UNSEEN_COMPILER_VARS {
+            probe_env.remove(name);
+        }
+        probe_env.remove(names::SDKROOT);
+        probe_env.remove(names::DEVELOPER_DIR);
+        probe_env.remove("TOOLCHAINS");
+        probe_env.remove(names::OUT_DIR);
+        let xcrun_clang = Command::new("/usr/bin/xcrun").args(["--find", "clang"]).output().ok();
+        if let Some(out) = xcrun_clang
+            && out.status.success()
+            && let Some(host_clang) = String::from_utf8(out.stdout).ok().map(|s| PathBuf::from(s.trim())).filter(|p| is_executable_file(p))
+            && !Path::new("/usr/local/include").exists()
+        {
+            let work = std::fs::canonicalize(&dir).unwrap();
+            let src_dir = work.join("src");
+            let out_dir = work.join("out");
+            let home_dir = work.join("home");
+            for d in [&src_dir, &out_dir, &home_dir] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(src_dir.join("hello.c"), b"#include <stdio.h>\nint wz_c(void) { return (int)sizeof(FILE *); }\n").unwrap();
+            std::fs::write(src_dir.join("hello.cpp"), b"#include <vector>\nint wz_cpp() { std::vector<int> v{1, 2}; return (int)v.size(); }\n").unwrap();
+            std::thread::sleep(Duration::from_millis(1100));
+            let depot_root = work.join("depot");
+            whizzler_depot::claim_root_dir(&depot_root).unwrap();
+            probe_env.set(names::HOME, home_dir.into_os_string());
+            probe_env.set(names::MACOS_LINKER, host_clang.clone().into_os_string());
+
+            for (driver, shim, expected_bin, src_file, obj_file) in [
+                ("cc", "/usr/bin/cc", host_clang.clone(), "src/hello.c", "out/hello_c.o"),
+                ("c++", "/usr/bin/c++", host_clang.parent().unwrap().join("clang++"), "src/hello.cpp", "out/hello_cpp.o"),
+            ] {
+                let mut call = workbench::CcCall {
+                    driver: driver.into(),
+                    real: PathBuf::from(shim),
+                    args: ["-O1", "-c", src_file, "-o", obj_file].map(OsString::from).to_vec(),
+                    env: probe_env.clone(),
+                    cwd: work.clone(),
+                    stderr_tty: false,
+                };
+                let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+                let rc = try_serve_cached(&mut call, &depot_root, &mut workbench::CcStreams { out: &mut out_buf, err: &mut err_buf });
+                assert_eq!(rc, Some(RunCode::OK), "{driver} stderr: {}", String::from_utf8_lossy(&err_buf));
+                assert_eq!(call.real, expected_bin, "{driver} should bypass {shim} directly to Xcode binary");
+                assert!(work.join(obj_file).is_file());
+                // Second call hits cache with the same direct Xcode binary.
+                std::fs::remove_file(work.join(obj_file)).unwrap();
+                let mut call2 = workbench::CcCall {
+                    driver: driver.into(),
+                    real: PathBuf::from(shim),
+                    args: ["-O1", "-c", src_file, "-o", obj_file].map(OsString::from).to_vec(),
+                    env: probe_env.clone(),
+                    cwd: work.clone(),
+                    stderr_tty: false,
+                };
+                let (mut out2, mut err2) = (Vec::new(), Vec::new());
+                let rc2 = try_serve_cached(&mut call2, &depot_root, &mut workbench::CcStreams { out: &mut out2, err: &mut err2 });
+                assert_eq!(rc2, Some(RunCode::OK));
+                assert_eq!(call2.real, expected_bin);
+                assert!(work.join(obj_file).is_file());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

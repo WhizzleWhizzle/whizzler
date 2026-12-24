@@ -46,6 +46,11 @@ const HDR_MEMO_MAGIC: &[u8; 8] = b"WZHM\x01\0\0\0";
 const HDR_MEMO_QUIESCE_SECS: u64 = 2;
 /// Maximum serialized byte size of one header memo record.
 const HDR_MEMO_MAX_BYTES: u64 = 1024 * 1024;
+/// Headers at or below this byte length are read, tainted, and hashed directly in memory
+/// instead of touching `depot/hdr-memo` on disk (avoiding APFS contention under parallel cc).
+const HDR_MEMO_MIN_BYTES: u64 = 32 * 1024;
+/// Minimum candidate probes in one parent directory before `PresenceCache` runs `read_dir`.
+const PRESENCE_CACHE_LOAD_THRESHOLD: usize = 4;
 /// The output's name inside an entry.
 const OBJECT_LEAF: &str = "object";
 /// The caller's depfile's name inside an entry.
@@ -226,10 +231,41 @@ fn spare_depfile(env: &ConductorEnv) -> PathBuf {
     tmp.join(format!("wz-cc-{}-{nanos:09}.d", std::process::id()))
 }
 
+/// Conservative allowlist of `-m*` flags known to never alter include search paths.
+/// Multilib/ABI/endianness/arch flags (e.g. `-m32`, `-m64`, `-m16`, `-m31`, `-mabi=*`,
+/// `-mbig-endian`, `-mfloat-abi=*`, `-mthumb`, `-mmusl`, `-march=*`) are kept.
+fn m_flag_inert_for_search_dirs(word: &str) -> bool {
+    matches!(
+        word,
+        "-mfma"
+            | "-mpopcnt"
+            | "-maes"
+            | "-msha"
+            | "-mpclmul"
+            | "-mred-zone"
+            | "-moutline-atomics"
+            | "-mgeneral-regs-only"
+            | "-mllvm"
+    ) || word.starts_with("-mmacosx-version-min=")
+        || word.starts_with("-mmacos-version-min=")
+        || word.starts_with("-mtune=")
+        || word.starts_with("-msse")
+        || word.starts_with("-mavx")
+        || word.starts_with("-mbmi")
+        || word.starts_with("-mcrc")
+        || word.starts_with("-mcmodel=")
+        || word.starts_with("-mno-")
+        || word.starts_with("-mframe-pointer=")
+        || word.starts_with("-mbranch-protection=")
+        || word.starts_with("-mretpoline")
+}
+
 /// The words of the search-list probe: the call's words without the source and flags
-/// that never move a search directory (`-D`, `-U`, `-O`, `-g`, `-W`; `-Wl,`/`-Wp,`/`-Wa,`
-/// are already rejected by `read_cc_line`), so the files of one build share a memo even
-/// when compiled with distinct defines, optimization, debuginfo, or warning flags.
+/// that never move a search directory (`-D`, `-U`, `-O`, `-g`, `-W`, `-f*`, allowlisted
+/// search-inert `-m*`, `-std=*`, `--param`, `-Qunused-arguments`, `-pipe`, `-pthread`,
+/// `-ansi`, `-pedantic*`, `-w`, `-undef`, `-integrated-as`, `-no-integrated-as`;
+/// `-Wl,`/`-Wp,`/`-Wa,` are already rejected by `read_cc_line`), so the files of one
+/// build share a single `.ladder` memo per language and include-flag set.
 fn ladder_words(line: &CcLine) -> Vec<String> {
     let mut words: Vec<String> = Vec::with_capacity(line.probe_words.len() + 8);
     let mut skipped = false;
@@ -253,7 +289,6 @@ fn ladder_words(line: &CcLine) -> Vec<String> {
                 | "-x"
                 | "-target"
                 | "-arch"
-                | "--param"
         ) {
             words.push(w.clone());
             if let Some(val) = line.probe_words.get(i + 1) {
@@ -264,11 +299,32 @@ fn ladder_words(line: &CcLine) -> Vec<String> {
             }
             continue;
         }
+        if w == "--param" {
+            i += if line.probe_words.get(i + 1).is_some() { 2 } else { 1 };
+            continue;
+        }
         if w.starts_with("-D")
             || w.starts_with("-U")
             || w.starts_with("-O")
             || w.starts_with("-g")
             || w.starts_with("-W")
+            || w.starts_with("-f")
+            || w.starts_with("-std=")
+            || w.starts_with("--param=")
+            || m_flag_inert_for_search_dirs(w)
+            || matches!(
+                w.as_str(),
+                "-Qunused-arguments"
+                    | "-pipe"
+                    | "-pthread"
+                    | "-ansi"
+                    | "-pedantic"
+                    | "-pedantic-errors"
+                    | "-w"
+                    | "-undef"
+                    | "-integrated-as"
+                    | "-no-integrated-as"
+            )
         {
             i += 1;
             continue;
@@ -413,15 +469,69 @@ fn lookup_dir_state(state: &DirState, path: &Path, raw_path: &[u8], file_bytes: 
     }
 }
 
+/// Returns the canonical byte length of `dir` without invoking `canonicalize(dir)` when
+/// `dir` is a clean non-symlink descendant of an already-canonical `canon_cwd`.
+fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
+    if let Some(base) = canon_cwd
+        && let Ok(rel) = dir.strip_prefix(base)
+    {
+        let mut clean = true;
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                        _ => {
+                            clean = false;
+                            break;
+                        }
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    clean = false;
+                    break;
+                }
+            }
+        }
+        if clean {
+            return Some(cur.as_os_str().as_encoded_bytes().len());
+        }
+    }
+    std::fs::canonicalize(dir).ok().map(|c| c.as_os_str().as_encoded_bytes().len())
+}
+
 /// Per-TU directory-entry cache that avoids calling `symlink_metadata` for absent shadow
 /// and `__has_include` candidate paths across include directories.
 #[derive(Default)]
 struct PresenceCache {
     dirs: HashMap<PathBuf, DirState>,
+    canon_cwd: Option<PathBuf>,
+    hot_dirs: Option<HashSet<PathBuf>>,
 }
 
 impl PresenceCache {
-    fn load_dir(dir: &Path) -> DirState {
+    fn for_probes(cwd: &Path, shadows: &[String], asked: &[String]) -> Self {
+        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        for spot in shadows.iter().chain(asked.iter()) {
+            let full = cwd.join(spot);
+            if let Some(parent) = full.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                *counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+            }
+        }
+        let hot_dirs: HashSet<PathBuf> = counts
+            .into_iter()
+            .filter_map(|(dir, n)| (n >= PRESENCE_CACHE_LOAD_THRESHOLD).then_some(dir))
+            .collect();
+        let canon_cwd = std::fs::canonicalize(cwd).ok();
+        Self { dirs: HashMap::new(), canon_cwd, hot_dirs: Some(hot_dirs) }
+    }
+
+    fn load_dir(dir: &Path, canon_cwd: Option<&Path>) -> DirState {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirState::Missing,
@@ -431,11 +541,10 @@ impl PresenceCache {
         if std::fs::symlink_metadata(dir.join(".")).is_err() {
             return DirState::Fallback;
         }
-        let Ok(canon) = std::fs::canonicalize(dir) else {
+        let Some(canon_len) = canonical_dir_len(dir, canon_cwd) else {
             return DirState::Fallback;
         };
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
-        let canon_len = canon.as_os_str().as_encoded_bytes().len();
         let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
         let mut entries = HashSet::new();
         for entry in rd {
@@ -464,10 +573,15 @@ impl PresenceCache {
         if parent.as_os_str().is_empty() || file_bytes.len() > 255 || file_bytes.contains(&0) {
             return presence(path);
         }
+        if let Some(ref hot) = self.hot_dirs
+            && !hot.contains(parent)
+        {
+            return presence(path);
+        }
         if let Some(state) = self.dirs.get(parent) {
             return lookup_dir_state(state, path, raw_path, file_bytes);
         }
-        let loaded = Self::load_dir(parent);
+        let loaded = Self::load_dir(parent, self.canon_cwd.as_deref());
         let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
         self.dirs.insert(parent.to_path_buf(), loaded);
         result
@@ -671,6 +785,34 @@ fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeS
     stamp_quiesced(stamp, epoch).then_some(stamp)
 }
 
+/// True when `line` requests debug info without a prefix-map/comp-dir override, so
+/// `DW_AT_comp_dir` embeds `cwd` in the object file and `Shared` storage would always fail.
+fn embeds_debug_comp_dir(line: &CcLine) -> bool {
+    if !line.debug || line.lang == CcLang::Asm {
+        return false;
+    }
+    let mut debug_on = false;
+    for tok in &line.tokens {
+        if tok == "-g0" || tok == "-ggdb0" {
+            debug_on = false;
+        } else if tok == "-g"
+            || tok.starts_with("-gdwarf")
+            || tok.starts_with("-ggdb")
+            || tok.starts_with("-gline-tables-only")
+            || matches!(tok.as_str(), "-g1" | "-g2" | "-g3")
+        {
+            debug_on = true;
+        } else if tok.starts_with("-fdebug-prefix-map=")
+            || tok.starts_with("-ffile-prefix-map=")
+            || tok.starts_with("-fdebug-compilation-dir")
+            || tok.starts_with("-ffile-compilation-dir")
+        {
+            return false;
+        }
+    }
+    debug_on
+}
+
 /// Classifies an object as `Shared` or `Exact` and ingests it directly from disk via
 /// `put_file_digest_if_clean` / `put_file_digest` without heap-buffering the whole `.o`.
 fn select_shelf_and_store(
@@ -679,8 +821,12 @@ fn select_shelf_and_store(
     object_path: &Path,
     stderr: &[u8],
     depfile: Option<&[u8]>,
+    debug_embeds_cwd: bool,
 ) -> Result<(ShelfKind, PutReceipt), String> {
-    if masks.mentioned_in(stderr) || depfile.is_some_and(|d| masks.mentioned_in(d)) {
+    if (debug_embeds_cwd && !masks.marks().is_empty())
+        || masks.mentioned_in(stderr)
+        || depfile.is_some_and(|d| masks.mentioned_in(d))
+    {
         let receipt = depot.put_file_digest(object_path).map_err(|e| e.to_string())?;
         return Ok((ShelfKind::Exact, receipt));
     }
@@ -727,11 +873,47 @@ fn path_strictly_inside(path: &Path, sdk_roots: &[PathBuf]) -> bool {
     sdk_roots.iter().any(|root| path.starts_with(root) && path != root)
 }
 
+fn path_inside_or_eq(path: &Path, sdk_roots: &[PathBuf]) -> bool {
+    sdk_roots.iter().any(|root| path.starts_with(root))
+}
+
+/// True when `dir` is an immutable sealed SDK/builtin directory (both lexically and
+/// canonically inside or equal to `sdk_roots`), reusing `sealed_parent_cache`.
+fn is_sealed_dir_cached(
+    dir: &Path,
+    sdk_roots: &[PathBuf],
+    sealed_parent_cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if sdk_roots.is_empty() {
+        return false;
+    }
+    let Some(lexical) = lexically_normalize_abs(dir) else {
+        return false;
+    };
+    if !path_inside_or_eq(&lexical, sdk_roots) {
+        return false;
+    }
+    if dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return std::fs::canonicalize(dir).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
+    }
+    if let Some(&cached) = sealed_parent_cache.get(&lexical) {
+        return cached;
+    }
+    let sealed = std::fs::canonicalize(&lexical).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
+    sealed_parent_cache.insert(lexical, sealed);
+    sealed
+}
+
 /// True when `path` lies strictly inside one of the compiler's immutable SDK or builtin
 /// toolchain include roots both lexically (so user symlinks reached via `..` cannot be
 /// falsely sealed) and after canonicalization (so symlinks inside a sealed root cannot
-/// escape it). Normal project headers fail on the lexical check with 0 syscalls.
-fn is_sealed_header(path: &Path, sdk_roots: &[PathBuf]) -> bool {
+/// escape it). Normal project headers fail on the lexical check with 0 syscalls; non-symlink
+/// sealed headers reuse `sealed_parent_cache` to avoid repeated `canonicalize()` calls.
+fn is_sealed_header_cached(
+    path: &Path,
+    sdk_roots: &[PathBuf],
+    sealed_parent_cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
     if sdk_roots.is_empty() {
         return false;
     }
@@ -741,7 +923,32 @@ fn is_sealed_header(path: &Path, sdk_roots: &[PathBuf]) -> bool {
     if !path_strictly_inside(&lexical, sdk_roots) {
         return false;
     }
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+    let simple_non_dotdot = !raw_bytes.ends_with(b"/")
+        && !raw_bytes.ends_with(b"/.")
+        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir));
+    if simple_non_dotdot {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_symlink() {
+            let Some(parent) = lexical.parent() else {
+                return false;
+            };
+            if let Some(&cached) = sealed_parent_cache.get(parent) {
+                return cached;
+            }
+            let parent_sealed = std::fs::canonicalize(parent).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
+            sealed_parent_cache.insert(parent.to_path_buf(), parent_sealed);
+            return parent_sealed;
+        }
+    }
     std::fs::canonicalize(path).is_ok_and(|canon| path_strictly_inside(&canon, sdk_roots))
+}
+
+#[cfg(test)]
+fn is_sealed_header(path: &Path, sdk_roots: &[PathBuf]) -> bool {
+    is_sealed_header_cached(path, sdk_roots, &mut HashMap::new())
 }
 
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
@@ -783,6 +990,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     let mut probes = ready.probes.clone();
     let hdr_memo_root = depot.root().join(HDR_MEMO_DIR);
     let verify_reads = whizzler_depot::verify_on_read_requested();
+    let mut sealed_parent_cache: HashMap<PathBuf, bool> = HashMap::new();
     for input in depfile_inputs(&dep_text) {
         if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
             continue;
@@ -791,7 +999,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             return Err(format!("{input} is a precompiled header"));
         }
         let real = cwd.join(&input);
-        let sealed = is_sealed_header(&real, &ready.tool.sdk_roots);
+        let sealed = is_sealed_header_cached(&real, &ready.tool.sdk_roots, &mut sealed_parent_cache);
         if !sealed {
             let before_meta = std::fs::symlink_metadata(&real).ok();
             let before_regular = before_meta
@@ -805,6 +1013,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             }
             let before_stamp = if before_regular
                 && let Some(ref meta) = before_meta
+                && meta.len() > HDR_MEMO_MIN_BYTES
             {
                 let stamp = HeaderInodeStamp::from_meta(meta);
                 stamp_quiesced(stamp, ready.epoch).then_some(stamp)
@@ -881,7 +1090,20 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if let Some(lost) = headers.iter().find(|h| !header_placed(&h.path, &ladder, &line.source)) {
             return Err(format!("cannot tell how {} was found", lost.path));
         }
-        let facts = ShadowFacts { ladder: &ladder, roots: &line.roots, source: &line.source, headers: &headers, probes: &probes };
+        let sealed_dirs: Vec<String> = ladder
+            .rungs
+            .iter()
+            .filter(|rung| is_sealed_dir_cached(Path::new(&rung.dir), &ready.tool.sdk_roots, &mut sealed_parent_cache))
+            .map(|rung| rung.dir.clone())
+            .collect();
+        let facts = ShadowFacts {
+            ladder: &ladder,
+            roots: &line.roots,
+            source: &line.source,
+            headers: &headers,
+            probes: &probes,
+            sealed_dirs: &sealed_dirs,
+        };
         let (mut shadows, asked) = shadow_marks(&facts);
         for forced in &line.forced {
             shadows.push(format!("{forced}.gch"));
@@ -890,7 +1112,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if ready.tool.gnu {
             shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
-        let mut presence_cache = PresenceCache::default();
+        let mut presence_cache = PresenceCache::for_probes(cwd, &shadows, &asked);
         for spot in shadows {
             match presence_cache.presence(&cwd.join(&spot)) {
                 Some(false) => records.push((spot, ABSENT.into())),
@@ -914,7 +1136,14 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     if let Some((path, _)) = records.iter().find(|(p, _)| p.contains(MASK_MARK)) {
         return Err(format!("{path} contains {MASK_MARK}"));
     }
-    let (kind, receipt) = select_shelf_and_store(depot, &ready.masks, &object_path, &ran.stderr, caller_depfile.as_deref())?;
+    let (kind, receipt) = select_shelf_and_store(
+        depot,
+        &ready.masks,
+        &object_path,
+        &ran.stderr,
+        caller_depfile.as_deref(),
+        embeds_debug_comp_dir(line),
+    )?;
     let mut inputs = Vec::with_capacity(records.len());
     for (path, value) in records {
         let shaped = match kind {
@@ -1019,11 +1248,74 @@ mod tests {
         };
         let plain = ladder_words(&line(&[]));
         assert_eq!(
-            ladder_words(&line(&["-DNCC_VAL=1", "-UOLD", "-D", "SPLIT=2", "-O3", "-gdwarf-4", "-Wall", "-Wno-unused"])),
+            ladder_words(&line(&[
+                "-DNCC_VAL=1",
+                "-UOLD",
+                "-D",
+                "SPLIT=2",
+                "-O3",
+                "-gdwarf-4",
+                "-Wall",
+                "-Wno-unused",
+                "-fPIC",
+                "-fno-strict-aliasing",
+                "-mtune=apple-m1",
+                "-maes",
+                "-msha",
+                "-mno-red-zone",
+                "-moutline-atomics",
+                "-mbranch-protection=standard",
+                "-mmacosx-version-min=11.0",
+                "-mmacos-version-min=14.0",
+                "-std=c11",
+                "-pipe",
+                "-pthread",
+                "-ansi",
+                "-pedantic",
+                "-Qunused-arguments",
+                "--param",
+                "inline-unit-growth=100",
+                "--param=max-inline-insns-single=400",
+            ])),
             plain
         );
+        // Non-allowlisted `-m*` (multilib/ABI/endianness/arch), `-nostdinc`, and `-stdlib=*` remain.
+        let kept = ladder_words(&line(&[
+            "-m32",
+            "-m16",
+            "-m31",
+            "-mbig-endian",
+            "-mfloat-abi=hard",
+            "-mthumb",
+            "-mmusl",
+            "-march=armv8-a+crypto",
+            "-nostdinc",
+            "-stdlib=libc++",
+        ]));
+        for flag in ["-m32", "-m16", "-m31", "-mbig-endian", "-mfloat-abi=hard", "-mthumb", "-mmusl", "-march=armv8-a+crypto", "-nostdinc", "-stdlib=libc++"] {
+            assert!(kept.iter().any(|w| w == flag), "{flag} missing from {kept:?}");
+        }
         assert!(plain.iter().any(|w| w == "-Iinc") && plain.iter().any(|w| w == "sys"), "{plain:?}");
         assert!(!plain.iter().any(|w| w == "f0.c"));
+    }
+
+    #[test]
+    fn nativecc_embeds_debug_comp_dir_detects_unremapped_debug_flags() {
+        let parse = |words: &str| {
+            let args: Vec<OsString> = words.split_whitespace().map(OsString::from).collect();
+            read_cc_line("cc", &args).unwrap()
+        };
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -c a.c -o a.o")));
+        assert!(embeds_debug_comp_dir(&parse("-O2 -g -c a.c -o a.o")));
+        assert!(embeds_debug_comp_dir(&parse("-O2 -g -gdwarf-2 -c a.c -o a.o")));
+        assert!(embeds_debug_comp_dir(&parse("-O2 -gline-tables-only -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -g0 -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -ggdb0 -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -fdebug-prefix-map=/work=. -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -ffile-prefix-map=/work=. -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -fdebug-compilation-dir=. -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-O2 -g -ffile-compilation-dir=. -c a.c -o a.o")));
+        assert!(!embeds_debug_comp_dir(&parse("-g -c a.s -o a.o")));
     }
 
     #[test]
@@ -1302,23 +1594,28 @@ mod tests {
         let clean_obj = dir.join("clean.o");
         let clean_bytes = b"\x7fELF clean object bytes".to_vec();
         std::fs::write(&clean_obj, &clean_bytes).unwrap();
-        let (kind, receipt) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", None).unwrap();
+        let (kind, receipt) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", None, false).unwrap();
         assert_eq!(kind, ShelfKind::Shared);
         assert_eq!(receipt.key, hash_of_bytes(&clean_bytes));
         assert_eq!(receipt.size, clean_bytes.len() as u64);
 
-        let (kind_err, receipt_err) = select_shelf_and_store(&depot, &masks, &clean_obj, dir.to_string_lossy().as_bytes(), None).unwrap();
+        let (kind_dbg, receipt_dbg) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", None, true).unwrap();
+        assert_eq!(kind_dbg, ShelfKind::Exact);
+        assert_eq!(receipt_dbg.key, receipt.key);
+        assert_eq!(receipt_dbg.size, receipt.size);
+
+        let (kind_err, receipt_err) = select_shelf_and_store(&depot, &masks, &clean_obj, dir.to_string_lossy().as_bytes(), None, false).unwrap();
         assert_eq!(kind_err, ShelfKind::Exact);
         assert_eq!(receipt_err.key, receipt.key);
 
-        let (kind_dep, receipt_dep) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", Some(dir.to_string_lossy().as_bytes())).unwrap();
+        let (kind_dep, receipt_dep) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", Some(dir.to_string_lossy().as_bytes()), false).unwrap();
         assert_eq!(kind_dep, ShelfKind::Exact);
         assert_eq!(receipt_dep.key, receipt.key);
 
         let marked_obj = dir.join("marked.o");
         let marked_bytes = format!("DW_AT_comp_dir={}\0", dir.display()).into_bytes();
         std::fs::write(&marked_obj, &marked_bytes).unwrap();
-        let (kind_marked, receipt_marked) = select_shelf_and_store(&depot, &masks, &marked_obj, b"", None).unwrap();
+        let (kind_marked, receipt_marked) = select_shelf_and_store(&depot, &masks, &marked_obj, b"", None, false).unwrap();
         assert_eq!(kind_marked, ShelfKind::Exact);
         assert_eq!(receipt_marked.key, hash_of_bytes(&marked_bytes));
         assert_eq!(receipt_marked.size, marked_bytes.len() as u64);
@@ -1374,6 +1671,114 @@ mod tests {
         std::os::unix::fs::symlink(&stddef, &internal_link).unwrap();
         assert!(is_sealed_header(&internal_link, &sdk_roots));
 
+        // Parent-dir cache hits on non-symlink siblings, rejects symlinked parent escape,
+        // and rejects `..` traversal through a symlinked directory inside `sdk_roots`.
+        let sub_dir = builtin_inc.join("sub");
+        let sibling_in_sub = sub_dir.join("arm_acle.h");
+        std::fs::write(&sibling_in_sub, b"/* acle */\n").unwrap();
+        let escape_dir_link = builtin_inc.join("escape_dir");
+        std::os::unix::fs::symlink(&user_inc, &escape_dir_link).unwrap();
+        let mut parent_cache = HashMap::new();
+        assert!(is_sealed_header_cached(&nested, &sdk_roots, &mut parent_cache));
+        assert_eq!(parent_cache.get(&sub_dir), Some(&true));
+        assert!(is_sealed_header_cached(&sibling_in_sub, &sdk_roots, &mut parent_cache));
+        assert!(!is_sealed_header_cached(&escape_dir_link.join("user.h"), &sdk_roots, &mut parent_cache));
+        assert_eq!(parent_cache.get(&escape_dir_link), Some(&false));
+        assert!(!is_sealed_header_cached(&escape_dir_link.join("../inc/user.h"), &sdk_roots, &mut parent_cache));
+        assert!(!is_sealed_header_cached(&escape_link, &sdk_roots, &mut parent_cache));
+        assert!(is_sealed_header_cached(&internal_link, &sdk_roots, &mut parent_cache));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_hdr_memo_skips_small_headers_and_caches_large_headers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("hdr-memo-threshold");
+        let inc = dir.join("inc");
+        let src = dir.join("src");
+        let out = dir.join("out");
+        let home = dir.join("home");
+        for d in [&inc, &src, &out, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let small_hdr = inc.join("small.h");
+        let large_hdr = inc.join("large.h");
+        std::fs::write(&small_hdr, b"#define SMALL_VAL 1\n").unwrap();
+        let mut large_body = String::from("#define LARGE_VAL 2\n");
+        large_body.push_str(&"// padding line for header memo threshold\n".repeat(1000));
+        assert!(large_body.len() as u64 > HDR_MEMO_MIN_BYTES);
+        std::fs::write(&large_hdr, &large_body).unwrap();
+        std::fs::write(src.join("a.c"), b"#include \"small.h\"\n#include \"large.h\"\nint f(void){return SMALL_VAL+LARGE_VAL;}\n").unwrap();
+        let cc = dir.join("cc");
+        let script = format!(
+            "#!/bin/sh\n\
+case \" $* \" in\n\
+  *\" -E \"*) printf 'clang -cc1\\n#include \"...\" search starts here:\\n#include <...> search starts here:\\n {}\\nEnd of search list.\\n' >&2; exit 0 ;;\n\
+esac\n\
+if [ \"$*\" = \"-v\" ]; then printf 'fake cc 1.0\\n' >&2; exit 0; fi\n\
+if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: /nonexistent/\\nprograms: =/nonexistent/bin\\n'; exit 0; fi\n\
+out=\"\"; dep=\"\"; prev=\"\"\n\
+for w in \"$@\"; do case \"$prev\" in -o) out=\"$w\" ;; -MF) dep=\"$w\" ;; esac; prev=\"$w\"; done\n\
+printf 'obj\\n' > \"$out\"\n\
+if [ -n \"$dep\" ]; then printf '%s: src/a.c inc/small.h inc/large.h\\n' \"$out\" > \"$dep\"; fi\n\
+exit 0\n",
+            inc.display()
+        );
+        std::fs::write(&cc, script).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Wait past HDR_MEMO_QUIESCE_SECS (2s) so eligible headers are quiesced.
+        std::thread::sleep(Duration::from_millis(2200));
+
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let env = ConductorEnv::seeded_with([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from(names::HOME), home.into_os_string()),
+        ]);
+        let call = CcCall {
+            driver: "cc".into(),
+            real: cc,
+            args: ["-O2", "-Iinc", "-c", "src/a.c", "-o", "out/a.o"].map(OsString::from).to_vec(),
+            env,
+            cwd: dir.clone(),
+            stderr_tty: false,
+        };
+        let res = drive_quietly(&call, &depot);
+        assert!(matches!(res, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{res:?}");
+        let memo_root = depot_root.join(HDR_MEMO_DIR);
+        assert!(!hdr_memo_path(&memo_root, &small_hdr).exists(), "small header must bypass hdr-memo on disk");
+        assert!(hdr_memo_path(&memo_root, &large_hdr).exists(), "large header (>32 KiB) must be stored in hdr-memo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_presence_cache_for_probes_loads_only_hot_dirs() {
+        let dir = bench_dir("presence-hot");
+        let hot = dir.join("hot");
+        let cold = dir.join("cold");
+        std::fs::create_dir_all(&hot).unwrap();
+        std::fs::create_dir_all(&cold).unwrap();
+        std::fs::write(hot.join("a.h"), b"").unwrap();
+        std::fs::write(cold.join("x.h"), b"").unwrap();
+
+        let shadows: Vec<String> = vec![
+            "hot/a.h".into(),
+            "hot/b.h".into(),
+            "hot/c.h".into(),
+            "hot/d.h".into(),
+            "cold/x.h".into(),
+            "cold/y.h".into(),
+        ];
+        let mut cache = PresenceCache::for_probes(&dir, &shadows, &[]);
+        for s in &shadows {
+            let full = dir.join(s);
+            assert_eq!(cache.presence(&full), presence(&full));
+        }
+        assert!(matches!(cache.dirs.get(&hot), Some(DirState::Entries { .. })));
+        assert!(!cache.dirs.contains_key(&cold), "cold dir (<4 probes) should skip read_dir");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

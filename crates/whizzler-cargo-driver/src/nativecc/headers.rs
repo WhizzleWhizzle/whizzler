@@ -185,6 +185,15 @@ pub struct ShadowFacts<'a> {
     pub source: &'a str,
     pub headers: &'a [HeaderSeen],
     pub probes: &'a [IncludeProbe],
+    /// Immutable sealed SDK/builtin directories (verified lexically and canonically
+    /// inside `sdk_roots`) that cannot gain shadowing files without changing `tool.text`.
+    pub sealed_dirs: &'a [String],
+}
+
+/// True when `rel` is a relative include spelling with no `..` traversal.
+fn is_clean_relative(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 /// The candidate paths that must stay absent for the recorded headers to be the ones
@@ -204,10 +213,12 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
         .map(|r| LadderDir { dir: r.dir.clone(), framework: r.kind == RungFlavor::Framework })
         .collect();
     let missing: Vec<LadderDir> = facts.ladder.missing.iter().map(|d| plain(d)).collect();
+    let is_sealed_dir = |dir: &LadderDir| facts.sealed_dirs.iter().any(|s| s == &dir.dir);
     let mut shadows = BTreeSet::new();
     for header in facts.headers {
         for (at, rung) in facts.ladder.rungs.iter().enumerate() {
             let Some(spelling) = spelling_in(&header.path, rung) else { continue };
+            let clean_rel = is_clean_relative(&spelling);
             let in_project = project.iter().any(|p| p.dir == rung.dir);
             let mut earlier: Vec<&LadderDir> = includers.iter().chain(&missing).chain(&facts.ladder.rungs[..at]).collect();
             if !in_project {
@@ -215,6 +226,9 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
                 earlier.extend(project.iter());
             }
             for dir in earlier {
+                if clean_rel && is_sealed_dir(dir) {
+                    continue;
+                }
                 if let Some(spot) = spot_for(&spelling, dir)
                     && spot != header.path
                 {
@@ -225,9 +239,13 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
     }
     let mut asked = BTreeSet::new();
     for probe in facts.probes {
+        let clean_rel = is_clean_relative(&probe.name);
         let dirs = includers.iter().chain(&missing).chain(&facts.ladder.rungs).chain(&project);
         for dir in dirs {
             if !probe.quoted && includers.contains(dir) && !facts.ladder.rungs.contains(dir) {
+                continue;
+            }
+            if clean_rel && is_sealed_dir(dir) {
                 continue;
             }
             if let Some(spot) = spot_for(&probe.name, dir) {
@@ -295,7 +313,7 @@ End of search list.\n";
             HeaderSeen { path: "/sdk/System/Library/Frameworks/CoreFoundation.framework/Headers/CFBase.h".into(), sealed: true },
         ];
         let probes = vec![IncludeProbe { name: "opt.h".into(), quoted: false }];
-        let facts = ShadowFacts { ladder: &ladder, roots: &roots, source: "src/a.c", headers: &headers, probes: &probes };
+        let facts = ShadowFacts { ladder: &ladder, roots: &roots, source: "src/a.c", headers: &headers, probes: &probes, sealed_dirs: &[] };
         let (shadows, asked) = shadow_marks(&facts);
         // A project header: earlier rungs, includer dirs and missing dirs.
         for want in ["quoted/cfg.h", "src/cfg.h", "./cfg.h", "/usr/local/include/cfg.h"] {
@@ -316,5 +334,49 @@ End of search list.\n";
         assert!(!header_placed("/opt/elsewhere/x.h", &ladder, "src/a.c"));
         assert!(asked.contains(&"late/opt.h".to_string()));
         assert!(!asked.contains(&"src/opt.h".to_string()));
+    }
+
+    #[test]
+    fn nativecc_shadow_marks_skips_sealed_sdk_dirs_but_keeps_project_and_dotdot_probes() {
+        let verbose = "clang -cc1\n\
+#include \"...\" search starts here:\n\
+#include <...> search starts here:\n \
+inc\n \
+/tc/lib/clang/17/include\n \
+/sdk/usr/include\n\
+End of search list.\n";
+        let ladder = read_ladder(verbose).unwrap();
+        let roots = vec![LineRoot { dir: "inc".into(), kind: RungFlavor::Angle }];
+        let headers = vec![
+            HeaderSeen { path: "/sdk/usr/include/sys/types.h".into(), sealed: true },
+            HeaderSeen { path: "/tc/lib/clang/17/include/stddef.h".into(), sealed: true },
+        ];
+        let probes = vec![
+            IncludeProbe { name: "sys/random.h".into(), quoted: false },
+            IncludeProbe { name: "../escape.h".into(), quoted: false },
+        ];
+        let sealed_dirs = vec!["/tc/lib/clang/17/include".into(), "/sdk/usr/include".into()];
+        let facts = ShadowFacts {
+            ladder: &ladder,
+            roots: &roots,
+            source: "src/a.c",
+            headers: &headers,
+            probes: &probes,
+            sealed_dirs: &sealed_dirs,
+        };
+        let (shadows, asked) = shadow_marks(&facts);
+        // Project `-I` dir and includer dirs still shadow sealed headers.
+        assert!(shadows.contains(&"inc/sys/types.h".to_string()), "{shadows:?}");
+        assert!(shadows.contains(&"inc/stddef.h".to_string()), "{shadows:?}");
+        assert!(shadows.contains(&"src/sys/types.h".to_string()), "{shadows:?}");
+        // Sealed earlier toolchain dir is skipped for clean relative spellings.
+        assert!(!shadows.iter().any(|s| s.starts_with("/tc/lib/clang/17/include/")), "{shadows:?}");
+        assert!(!shadows.iter().any(|s| s.starts_with("/sdk/usr/include/")), "{shadows:?}");
+        // Clean `__has_include` skips sealed dirs but keeps project dirs.
+        assert!(asked.contains(&"inc/sys/random.h".to_string()), "{asked:?}");
+        assert!(!asked.contains(&"/sdk/usr/include/sys/random.h".to_string()), "{asked:?}");
+        assert!(!asked.contains(&"/tc/lib/clang/17/include/sys/random.h".to_string()), "{asked:?}");
+        // `..` escape probes are never skipped even under sealed dirs.
+        assert!(asked.contains(&"/sdk/usr/include/../escape.h".to_string()), "{asked:?}");
     }
 }
