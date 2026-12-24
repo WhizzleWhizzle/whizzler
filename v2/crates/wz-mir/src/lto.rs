@@ -228,9 +228,9 @@ pub fn recompute_partitions_extern_nounwind(
 }
 
 /// Maximum byte payload size for cross-partition immutable `.rodata` importing
-/// (covers 256-byte lookup tables such as `serde_json::ser::ESCAPE`, small string
-/// literals, and compact constant tables).
-pub const MAX_CROSS_PARTITION_RODATA_BYTES: usize = 512;
+/// (covers lookup tables such as `serde_json::ser::ESCAPE` and `blake3`'s 896-byte
+/// `MSG_SCHEDULE`, small string literals, and compact constant tables).
+pub const MAX_CROSS_PARTITION_RODATA_BYTES: usize = 2048;
 
 /// Imports small, defined, non-interposable, reloc-free immutable `.rodata` objects
 /// across ThinLTO partitions into matching extern `DataObject` declarations as
@@ -3347,10 +3347,21 @@ pub fn mark_partition_non_addr_taken_unnamed_addr(
     changed
 }
 
+const DEFAULT_DEDUP_ROUNDS: usize = 6;
+
 /// Partition variant of [`dedup_identical_functions`], wrapping/unwrapping
 /// [`LtoInputModule`] via `std::mem` swaps with zero module clones.
 pub fn dedup_identical_partition_functions(partitions: &mut [(Module, WzModuleMeta)]) -> usize {
-    if partitions.len() < 2 {
+    dedup_identical_partition_functions_with_max_rounds(partitions, DEFAULT_DEDUP_ROUNDS)
+}
+
+/// Partition variant of [`dedup_identical_functions`] bounded to at most `max_rounds`
+/// bottom-up fixpoint rounds (useful when a whole-program post-merge ICF pass follows).
+pub fn dedup_identical_partition_functions_with_max_rounds(
+    partitions: &mut [(Module, WzModuleMeta)],
+    max_rounds: usize,
+) -> usize {
+    if partitions.len() < 2 || max_rounds == 0 {
         return 0;
     }
     let placeholder_target = partitions[0].0.target;
@@ -3363,7 +3374,7 @@ pub fn dedup_identical_partition_functions(partitions: &mut [(Module, WzModuleMe
             meta: std::mem::take(meta),
         })
         .collect();
-    let removed = dedup_identical_functions(&mut inputs);
+    let removed = dedup_identical_functions_with_max_rounds(&mut inputs, max_rounds);
     for (dst, src) in partitions.iter_mut().zip(inputs) {
         dst.0 = src.ir;
         dst.1 = src.meta;
@@ -3730,7 +3741,14 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
 /// Returns the total number of duplicate definitions replaced by `ExternFunc`
 /// declarations targeting a single promoted `External` canonical symbol.
 pub fn dedup_identical_functions(inputs: &mut [LtoInputModule]) -> usize {
-    if inputs.len() < 2 {
+    dedup_identical_functions_with_max_rounds(inputs, DEFAULT_DEDUP_ROUNDS)
+}
+
+fn dedup_identical_functions_with_max_rounds(
+    inputs: &mut [LtoInputModule],
+    max_rounds: usize,
+) -> usize {
+    if inputs.len() < 2 || max_rounds == 0 {
         return 0;
     }
     let mut reserved_names: FxHashSet<String> = FxHashSet::default();
@@ -3748,7 +3766,7 @@ pub fn dedup_identical_functions(inputs: &mut [LtoInputModule]) -> usize {
             reserved_names.insert(d.name.clone());
         }
     }
-    dedup_rust_locals_inner(inputs, &mut reserved_names, true)
+    dedup_rust_locals_inner(inputs, &mut reserved_names, true, max_rounds)
 }
 
 /// Deduplicates structurally identical `Internal`/`Private` Rust-mangled monomorphizations
@@ -3762,19 +3780,19 @@ fn dedup_internal_rust_symbols(
     inputs: &mut [LtoInputModule],
     reserved_names: &mut FxHashSet<String>,
 ) {
-    let _ = dedup_rust_locals_inner(inputs, reserved_names, false);
+    let _ = dedup_rust_locals_inner(inputs, reserved_names, false, DEFAULT_DEDUP_ROUNDS);
 }
 
 fn dedup_rust_locals_inner(
     inputs: &mut [LtoInputModule],
     reserved_names: &mut FxHashSet<String>,
     post_opt_mode: bool,
+    max_rounds: usize,
 ) -> usize {
-    if inputs.len() < 2 {
+    if inputs.len() < 2 || max_rounds == 0 {
         return 0;
     }
 
-    const MAX_DEDUP_ROUNDS: usize = 6;
     const PARALLEL_GROUP_THRESHOLD: usize = 16;
 
     // Precompute per-module invariants (aliases, `used_symbols`, and local data names
@@ -3832,9 +3850,9 @@ fn dedup_rust_locals_inner(
 
     let mut total_removed = 0usize;
 
-    // Run up to 6 bottom-up fixpoint rounds so promoting leaf helpers in earlier rounds
-    // unblocks callers referencing them in later rounds.
-    for _round in 0..MAX_DEDUP_ROUNDS {
+    // Run up to `max_rounds` bottom-up fixpoint rounds so promoting leaf helpers in earlier
+    // rounds unblocks callers referencing them in later rounds.
+    for _round in 0..max_rounds {
         let mut promoted: Vec<((usize, usize), String)> = Vec::new();
         let mut warm_winners: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
@@ -8918,6 +8936,36 @@ mod tests {
         assert_eq!(esc_after_gc.linkage, Linkage::AvailableExternally);
         assert_eq!(esc_after_gc.bytes, escape_bytes);
         assert!(parts[1].1.extern_data.contains(&DataId::from_usize(esc_idx)));
+
+        // Tables up to 2048 bytes (such as `blake3`'s 896-byte `MSG_SCHEDULE`) must import.
+        let msg_schedule_bytes: Vec<u8> = (0..896).map(|i| (i % 251) as u8).collect();
+        let mut t0 = Module::new(target);
+        let ms0 = t0.add_data_object("MSG_SCHEDULE", 16, DataSection::Rodata, msg_schedule_bytes.clone());
+        t0.data_objects[ms0.index()].linkage = Linkage::External;
+        let mut t1 = Module::new(target);
+        let ms1 = t1.add_data_object("MSG_SCHEDULE", 1, DataSection::Rodata, Vec::new());
+        t1.data_objects[ms1.index()].linkage = Linkage::External;
+        let mut tm1 = WzModuleMeta {
+            module_name: "t1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        tm1.extern_data.insert(ms1);
+        let mut tparts = vec![
+            (
+                t0,
+                WzModuleMeta {
+                    module_name: "t0".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            ),
+            (t1, tm1),
+        ];
+        assert_eq!(import_immutable_rodata_into_partitions(&mut tparts), 1);
+        assert_eq!(tparts[1].0.data_objects[ms1.index()].bytes, msg_schedule_bytes);
+        assert_eq!(
+            tparts[1].0.data_objects[ms1.index()].linkage,
+            Linkage::AvailableExternally
+        );
     }
 
     #[test]
@@ -10829,6 +10877,15 @@ mod tests {
         assert_eq!(dedup_identical_partition_functions(&mut parts), 1);
         verify_module(&parts[0].0).expect("partition winner must verify");
         verify_module(&parts[1].0).expect("partition caller must verify");
+
+        // Capped variant respects `max_rounds = 0` and deduplicates when `max_rounds = 2`.
+        let (_, cm0) = mk_rec_mod(0, "_RNvCs1_test3rec__wzm2_f21", "ccaller_0");
+        let (_, cm1) = mk_rec_mod(1, "_RNvCs1_test3rec__wzm4_f55", "ccaller_1");
+        let mut cparts = vec![(cm0.ir, cm0.meta), (cm1.ir, cm1.meta)];
+        assert_eq!(dedup_identical_partition_functions_with_max_rounds(&mut cparts, 0), 0);
+        assert_eq!(dedup_identical_partition_functions_with_max_rounds(&mut cparts, 2), 1);
+        verify_module(&cparts[0].0).expect("capped winner must verify");
+        verify_module(&cparts[1].0).expect("capped caller must verify");
 
         // `AddrOfGlobal(self)` must NOT be canonicalized as a self-call.
         let mk_self_ptr_mod = |m_idx: usize, name: &str| {

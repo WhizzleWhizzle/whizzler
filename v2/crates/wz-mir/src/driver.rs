@@ -94,6 +94,7 @@ use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
     LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
     dedup_identical_functions, dedup_identical_partition_functions,
+    dedup_identical_partition_functions_with_max_rounds,
     gc_and_reinternalize_partitions, gc_dead_module_items,
     import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
     internalize_thin_module_with_keep, is_object_member_name,
@@ -2358,26 +2359,31 @@ impl Arm64Emitter {
             let extra_functions = compiled
                 .outlined_functions
                 .into_iter()
-                .map(|of| ObjDefinedFunction {
-                    symbol: SymbolDecl {
-                        id: ObjSymbolId(of.sym.0),
-                        name: of.name,
-                        linkage: ObjLinkage::Local,
-                        visibility: ObjVisibility::Default,
-                        kind: SymbolKind::Function,
-                        weak_import: false,
-                        verbatim_name: false,
-                    },
-                    bytes: of.bytes,
-                    align: of.align,
-                    relocs: of.relocs,
-                    unwind: Some(of.unwind),
-                    cold: false,
-                    address_significant: false,
-                    comdat: None,
-                    section_override: None,
-                    line_entries: Vec::new(),
-                    local_vars: Vec::new(),
+                .map(|of| {
+                    let is_cold_stub = of.name.starts_with("__wz_out_")
+                        || (!matches!(opts.opt_level, OptLevel::Size | OptLevel::MinSize)
+                            && of.name.starts_with("__wz_epil_"));
+                    ObjDefinedFunction {
+                        symbol: SymbolDecl {
+                            id: ObjSymbolId(of.sym.0),
+                            name: of.name,
+                            linkage: ObjLinkage::Local,
+                            visibility: ObjVisibility::Default,
+                            kind: SymbolKind::Function,
+                            weak_import: false,
+                            verbatim_name: false,
+                        },
+                        bytes: of.bytes,
+                        align: of.align,
+                        relocs: of.relocs,
+                        unwind: Some(of.unwind),
+                        cold: is_cold_stub,
+                        address_significant: false,
+                        comdat: None,
+                        section_override: None,
+                        line_entries: Vec::new(),
+                        local_vars: Vec::new(),
+                    }
                 })
                 .collect();
             Ok(MachineModuleCode {
@@ -6214,7 +6220,7 @@ impl CodegenBackend for WzCodegenBackend {
             "regular",
             crate::pruning_loader::snapshot_vault_stats(),
         );
-        if is_mono_cache_enabled() {
+        if is_mono_cache_enabled_for(opt_level_from_rustc(sess.opts.optimize)) {
             publish_mono_cache();
         }
         result
@@ -6802,31 +6808,172 @@ fn emit_module_artifacts(
     }
 }
 
+/// Streams `!<arch>\n` member headers using `BufReader` + `Seek`, skipping symbol tables
+/// and non-object members (`lib.rmeta`, etc.) without reading their payloads, and invokes
+/// `pred` on each `.o`/`.obj` member until one matches.
+///
+/// Handles SVR4/GNU/MSVC `//` long-name tables and BSD `#1/<len>` extended filenames with
+/// strict bounds checks. Returns `false` on I/O errors or malformed archives.
+fn rlib_any_object_member(path: &std::path::Path, mut pred: impl FnMut(&[u8]) -> bool) -> bool {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+    const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+    if file_len < AR_MAGIC.len() as u64 {
+        return false;
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    if reader.read_exact(&mut magic).is_err() || &magic != AR_MAGIC {
+        return false;
+    }
+
+    let mut pos: u64 = AR_MAGIC.len() as u64;
+    let mut long_names: Vec<u8> = Vec::new();
+    let mut member_buf: Vec<u8> = Vec::new();
+    let mut hdr = [0u8; 60];
+
+    while pos < file_len {
+        let Some(hdr_end) = pos.checked_add(60).filter(|&e| e <= file_len) else {
+            return false;
+        };
+        if reader.read_exact(&mut hdr).is_err() || &hdr[58..60] != b"`\n" {
+            return false;
+        }
+        let Ok(raw_name) = std::str::from_utf8(&hdr[0..16]) else {
+            return false;
+        };
+        let Ok(size_str) = std::str::from_utf8(&hdr[48..58]) else {
+            return false;
+        };
+        let Ok(size) = size_str.trim().parse::<u64>() else {
+            return false;
+        };
+        let Some(body_end) = hdr_end.checked_add(size).filter(|&e| e <= file_len) else {
+            return false;
+        };
+        let Some(next_pos) = body_end.checked_add(size & 1).map(|e| e.min(file_len)) else {
+            return false;
+        };
+        let pad = next_pos - body_end;
+        let trimmed = raw_name.trim_end();
+
+        if trimmed == "/" || trimmed == "/SYM64/" {
+            let Ok(delta) = i64::try_from(size.saturating_add(pad)) else {
+                return false;
+            };
+            if reader.seek(SeekFrom::Current(delta)).is_err() {
+                return false;
+            }
+            pos = next_pos;
+            continue;
+        }
+        if trimmed == "//" {
+            let Ok(table_len) = usize::try_from(size) else {
+                return false;
+            };
+            long_names.clear();
+            if reader.by_ref().take(size).read_to_end(&mut long_names).is_err()
+                || long_names.len() != table_len
+            {
+                return false;
+            }
+            if pad > 0 && reader.seek(SeekFrom::Current(pad as i64)).is_err() {
+                return false;
+            }
+            pos = next_pos;
+            continue;
+        }
+
+        let (name, payload_size) = if let Some(len_str) = trimmed.strip_prefix("#1/") {
+            let Ok(name_len) = len_str.trim().parse::<usize>() else {
+                return false;
+            };
+            let name_len_u64 = name_len as u64;
+            if name_len_u64 > size {
+                return false;
+            }
+            let mut name_bytes = vec![0u8; name_len];
+            if reader.read_exact(&mut name_bytes).is_err() {
+                return false;
+            }
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
+            let Ok(name) = std::str::from_utf8(&name_bytes[..end]) else {
+                return false;
+            };
+            (name.to_owned(), size - name_len_u64)
+        } else if let Some(off_str) = trimmed.strip_prefix('/') {
+            let Ok(off) = off_str.trim().parse::<usize>() else {
+                return false;
+            };
+            let Some(tail) = long_names.get(off..) else {
+                return false;
+            };
+            let end = tail
+                .iter()
+                .position(|&b| b == 0 || b == b'\n')
+                .unwrap_or(tail.len());
+            let slice = tail[..end].strip_suffix(b"/").unwrap_or(&tail[..end]);
+            (String::from_utf8_lossy(slice).into_owned(), size)
+        } else {
+            (trimmed.trim_end_matches('/').to_owned(), size)
+        };
+
+        if !name.starts_with("__.SYMDEF") && is_object_member_name(&name) {
+            let Ok(plen) = usize::try_from(payload_size) else {
+                return false;
+            };
+            member_buf.clear();
+            if reader
+                .by_ref()
+                .take(payload_size)
+                .read_to_end(&mut member_buf)
+                .is_err()
+                || member_buf.len() != plen
+            {
+                return false;
+            }
+            if pred(&member_buf) {
+                return true;
+            }
+            if pad > 0 && reader.seek(SeekFrom::Current(pad as i64)).is_err() {
+                return false;
+            }
+        } else {
+            let Ok(delta) = i64::try_from(payload_size.saturating_add(pad)) else {
+                return false;
+            };
+            if reader.seek(SeekFrom::Current(delta)).is_err() {
+                return false;
+            }
+        }
+        pos = next_pos;
+    }
+    false
+}
+
 /// Returns `true` if `rlib_path` is a static archive containing at least one object
 /// member with an embedded non-alloc `.wzir` (`__WZIR,__wzir`) section.
 fn rlib_contains_wzir(rlib_path: &std::path::Path) -> bool {
-    let Ok(bytes) = fs::read(rlib_path) else {
-        return false;
-    };
-    let Ok(members) = parse_ar_members(&bytes) else {
-        return false;
-    };
-    members
-        .into_iter()
-        .any(|m| is_object_member_name(&m.name) && wz_obj::read_embedded_wzir(m.bytes).is_some())
+    rlib_any_object_member(rlib_path, |bytes| {
+        wz_obj::read_embedded_wzir(bytes).is_some()
+    })
 }
 
 fn rlib_contains_lazy_stub(path: &std::path::Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    let Ok(members) = parse_ar_members(&bytes) else {
-        return false;
-    };
-    members.into_iter().any(|m| {
-        is_object_member_name(&m.name)
-            && wz_obj::inspect_wzir_member(m.bytes)
-                .is_ok_and(|info| info.wzir.is_some() && info.is_deferred)
+    rlib_any_object_member(path, |bytes| {
+        wz_obj::inspect_wzir_member(bytes)
+            .is_ok_and(|info| info.wzir.is_some() && info.is_deferred)
     })
 }
 
@@ -8904,15 +9051,16 @@ fn emit_partitions_parallel(
             post_late.push(res?);
         }
 
-        // B2.5: refresh unnamed-addr + up to 2 rounds of cross-partition function dedup +
+        // B2.5: refresh unnamed-addr + 1 round of cross-partition function dedup +
         // GC/re-internalization so functions made identical by `late` opt merge too.
+        // When `merge_post_late` is true, global `BisimulationIcfPass` runs right after
+        // the merge, so cap inner fixpoint rounds to 2 to avoid redundant serial scans.
         mark_partition_non_addr_taken_unnamed_addr(&mut post_late, ext_roots_fx);
-        for _ in 0..2 {
-            let removed = dedup_identical_partition_functions(&mut post_late);
-            if removed == 0 {
-                break;
-            }
-        }
+        let _removed = if merge_post_late {
+            dedup_identical_partition_functions_with_max_rounds(&mut post_late, 2)
+        } else {
+            dedup_identical_partition_functions(&mut post_late)
+        };
         let _post_late_rodata = dedup_cross_partition_rodata(&mut post_late);
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
@@ -11640,5 +11788,151 @@ mod tests {
         assert!(is_safe_anon_rodata_name("__wz_shrod_deadbeef"));
         assert!(!is_safe_anon_rodata_name("USER_STATIC"));
         assert!(!is_safe_anon_rodata_name("my_static"));
+    }
+
+    fn push_test_ar_entry(out: &mut Vec<u8>, name: &str, body: &[u8]) {
+        let mut hdr = [b' '; 60];
+        let nb = name.as_bytes();
+        hdr[..nb.len()].copy_from_slice(nb);
+        let sz = body.len().to_string();
+        hdr[48..48 + sz.len()].copy_from_slice(sz.as_bytes());
+        hdr[58] = b'`';
+        hdr[59] = b'\n';
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+    }
+
+    #[test]
+    fn rlib_streaming_scan_handles_gnu_bsd_long_names_skips_non_objects_and_rejects_malformed() {
+        let target = host_target();
+        let make_obj = |with_wzir: bool, deferred: bool| {
+            let mut m = ObjectModule::new(target);
+            if with_wzir {
+                m.embedded_wzir = Some(vec![1, 2, 3, 4]);
+            }
+            m.functions.push(ObjDefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(1),
+                    name: if deferred {
+                        "__wz_deferred_marker".to_owned()
+                    } else {
+                        "plain_fn".to_owned()
+                    },
+                    linkage: ObjLinkage::Global,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: false,
+                },
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            let opts = ObjectOptions {
+                fold_rodata: false,
+                fold_identical: false,
+                debug_format: DebugFormat::None,
+                ..ObjectOptions::default()
+            };
+            wz_obj::write_object(&target, &m, &opts).expect("emit test object")
+        };
+
+        let plain_obj = make_obj(false, false);
+        let wzir_obj = make_obj(true, false);
+        let lazy_obj = make_obj(true, true);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wz_rlib_scan_{}_{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_ar = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // 1. Archive with `/`, `/SYM64/`, `//`, `lib.rmeta` (skipped), plain short `.o`,
+        //    GNU long-name `.o` carrying `.wzir` (no deferred marker), and odd-size tail.
+        let mut ar_wzir = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut ar_wzir, "/", b"\x00\x00\x00\x00");
+        push_test_ar_entry(&mut ar_wzir, "/SYM64/", b"\x00\x00\x00\x00\x00\x00\x00\x00");
+        push_test_ar_entry(&mut ar_wzir, "//", b"very_long_wzir_member_name.rcgu.o/\n");
+        push_test_ar_entry(&mut ar_wzir, "lib.rmeta/", b"not-an-object-odd");
+        push_test_ar_entry(&mut ar_wzir, "plain.o/", &plain_obj);
+        push_test_ar_entry(&mut ar_wzir, "/0", &wzir_obj);
+        let p_wzir = write_ar("wzir.rlib", &ar_wzir);
+        assert!(rlib_contains_wzir(&p_wzir));
+        assert!(!rlib_contains_lazy_stub(&p_wzir));
+
+        // 2. BSD `#1/<len>` extended name carrying a lazy `.wzir` object after a skipped
+        //    `__.SYMDEF` entry.
+        let mut ar_lazy = b"!<arch>\n".to_vec();
+        let symdef_name = b"__.SYMDEF SORTED\0\0\0\0";
+        let mut symdef_body = symdef_name.to_vec();
+        symdef_body.extend_from_slice(b"junk");
+        push_test_ar_entry(&mut ar_lazy, &format!("#1/{}", symdef_name.len()), &symdef_body);
+        let bsd_name = b"bsd_lazy_stub_member.rcgu.o\0";
+        let mut bsd_body = bsd_name.to_vec();
+        bsd_body.extend_from_slice(&lazy_obj);
+        push_test_ar_entry(&mut ar_lazy, &format!("#1/{}", bsd_name.len()), &bsd_body);
+        let p_lazy = write_ar("lazy.rlib", &ar_lazy);
+        assert!(rlib_contains_wzir(&p_lazy));
+        assert!(rlib_contains_lazy_stub(&p_lazy));
+
+        // 3. Odd-length final member with missing trailing pad byte + plain object only.
+        let mut ar_plain = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut ar_plain, "plain.o/", &plain_obj);
+        push_test_ar_entry(&mut ar_plain, "notes.txt/", b"abc");
+        ar_plain.pop(); // strip final pad newline
+        let p_plain = write_ar("plain.rlib", &ar_plain);
+        assert!(!rlib_contains_wzir(&p_plain));
+        assert!(!rlib_contains_lazy_stub(&p_plain));
+
+        // 4. Malformed archives must return `false` cleanly.
+        let p_bad_magic = write_ar("bad_magic.rlib", b"not-an-archive");
+        assert!(!rlib_contains_wzir(&p_bad_magic));
+        assert!(!rlib_contains_lazy_stub(&p_bad_magic));
+
+        let mut trunc = b"!<arch>\n".to_vec();
+        trunc.extend_from_slice(b"short");
+        let p_trunc = write_ar("trunc.rlib", &trunc);
+        assert!(!rlib_contains_wzir(&p_trunc));
+
+        let mut bad_gnu = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut bad_gnu, "/99", b"OBJ");
+        let p_bad_gnu = write_ar("bad_gnu.rlib", &bad_gnu);
+        assert!(!rlib_contains_wzir(&p_bad_gnu));
+
+        let mut bad_bsd = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut bad_bsd, "#1/99", b"tiny");
+        let p_bad_bsd = write_ar("bad_bsd.rlib", &bad_bsd);
+        assert!(!rlib_contains_wzir(&p_bad_bsd));
+
+        // 5. Predicate short-circuits on matching object member before trailing bad header.
+        let mut ar_short = b"!<arch>\n".to_vec();
+        push_test_ar_entry(&mut ar_short, "hit.o/", &wzir_obj);
+        ar_short.extend_from_slice(b"corrupt-tail");
+        let p_short = write_ar("short.rlib", &ar_short);
+        let mut calls = 0usize;
+        assert!(rlib_any_object_member(&p_short, |bytes| {
+            calls += 1;
+            wz_obj::read_embedded_wzir(bytes).is_some()
+        }));
+        assert_eq!(calls, 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
