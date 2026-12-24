@@ -115,16 +115,53 @@ impl FunctionPass for GvnPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Cheap pre-scans so div/rem hoisting and heap-escape analysis skip untouched functions.
+        let mut has_div_rem = false;
+        for bi in 0..func.blocks.len() {
+            if has_div_rem {
+                break;
+            }
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                if matches!(
+                    func.insts[iid.index()].op,
+                    Opcode::UDiv | Opcode::SDiv | Opcode::URem | Opcode::SRem
+                ) {
+                    has_div_rem = true;
+                    break;
+                }
+            }
+        }
+        let has_alloc_call = module.is_some_and(|m| {
+            func.aux_calls.iter().any(|cd| {
+                matches!(
+                    cd.target,
+                    CallTarget::Direct(callee)
+                        if matches!(
+                            classify_callee_allocator(m, callee),
+                            Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+                        )
+                )
+            })
+        });
+
         // Pre-pass: if `URem(x, C)` / `SRem(x, C)` precedes `UDiv(x, C)` / `SDiv(x, C)`
         // in the same basic block with a safe non-zero non-pow2 constant divisor, move
         // the pure division before the remainder so dominator-scoped GVN rewrites the
         // remainder to `x - q * C`.
-        let hoisted_div = hoist_same_block_div_before_rem(func);
+        let hoisted_div = if has_div_rem {
+            hoist_same_block_div_before_rem(func)
+        } else {
+            false
+        };
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
         let escapes = compute_escape_map(func, effects);
         let param_safe = compute_noalias_param_safe(func, effects);
-        let heap_escapes = compute_heap_alloc_escapes(func, module, effects);
+        let heap_escapes = if has_alloc_call {
+            compute_heap_alloc_escapes(func, module, effects)
+        } else {
+            FxHashMap::default()
+        };
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
 
@@ -237,6 +274,14 @@ impl FunctionPass for GvnPass {
                                     let prev_inv = known_cmps.insert(inv.clone(), !truth);
                                     cmp_undo.push((inv, prev_inv));
                                 }
+                            }
+                            if !block_has_eh_pad(func, bb)
+                                && let Some((eq_key, ty, eq_val)) =
+                                    extract_branch_eq_const(func, &replacements, cond, truth)
+                                && !known_consts.contains_key(&eq_key)
+                            {
+                                let prev_c = known_consts.insert(eq_key, (bb, ty, eq_val));
+                                const_undo.push((eq_key, prev_c));
                             }
                         }
                         Some(EdgeFact::EqConst(key, ty, case_val))
@@ -1516,6 +1561,45 @@ fn hoist_same_block_div_before_rem(func: &mut Function) -> bool {
 fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
     func.block_insts(bb)
         .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+}
+
+fn extract_branch_eq_const(
+    func: &Function,
+    replacements: &[Option<ValueId>],
+    cond: ValueId,
+    truth: bool,
+) -> Option<(ValueId, TypeId, u128)> {
+    let meta = func.value_meta(cond)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let cmp_inst = func.insts.get(meta.def as usize)?;
+    if cmp_inst.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(cmp_inst.aux)?;
+    if !((truth && pred == ICmpPred::Eq) || (!truth && pred == ICmpPred::Ne)) {
+        return None;
+    }
+    let ops = func.inst_raw_operands(cmp_inst);
+    if ops.len() != 2 {
+        return None;
+    }
+    let lhs = resolve_val(replacements, ValueId::new(ops[0]));
+    let rhs = resolve_val(replacements, ValueId::new(ops[1]));
+    let (key, c_val) = if let Some((c, _)) = const_int_of(func, rhs) {
+        if const_int_of(func, lhs).is_some() {
+            return None;
+        }
+        (lhs, c)
+    } else if let Some((c, _)) = const_int_of(func, lhs) {
+        (rhs, c)
+    } else {
+        return None;
+    };
+    let ty = func.value_type(key)?;
+    let bits = ty.int_bits()?;
+    Some((key, ty, mask_bits(c_val, bits)))
 }
 
 fn unique_switch_case_val(
@@ -2839,6 +2923,96 @@ mod tests {
             const_int_of(f, def_val),
             None,
             "default_bb (also reachable from case_8) must NOT replace len with a constant"
+        );
+    }
+
+    #[test]
+    fn gvn_propagates_branch_eq_ne_constant_to_dominated_memcmp() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ro_lit = mb.add_data(
+            "RO_KEY",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"username".to_vec(),
+        );
+        let memcmp_fn = mb.declare_extern(
+            "memcmp",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "branch_eq_ne_prop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (then_bb, ne_eq_bb, else_bb);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let len = fb.param(1);
+            let entry = fb.create_block();
+            then_bb = fb.create_block();
+            else_bb = fb.create_block();
+            ne_eq_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let is_8 = fb.icmp(ICmpPred::Eq, len, c8);
+            fb.branch(is_8, then_bb, else_bb);
+
+            fb.switch_to_block(then_bb);
+            let lit = fb.addr_of_data(ro_lit);
+            let _cmp = fb
+                .call(memcmp_fn, &[p, lit, len], TypeId::I32, None, None)
+                .unwrap();
+            fb.ret(&[len]);
+
+            fb.switch_to_block(else_bb);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let ne_4 = fb.icmp(ICmpPred::Ne, len, c4);
+            fb.branch(ne_4, then_bb, ne_eq_bb);
+
+            fb.switch_to_block(ne_eq_bb);
+            let one = fb.const_int(TypeId::I64, 1);
+            let plus = fb.add(len, one);
+            fb.ret(&[plus]);
+            fb.finish();
+        }
+        // NOTE: `then_bb` has two preds (`entry` and `else_bb`), so let's keep it non-dominated
+        // only on the negative case; verify `ne_eq_bb` (single pred `else_bb`, false edge of
+        // `len != 4`) DOES propagate constant 4!
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut module, None).unwrap();
+        wz_ir::verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        let add_ne = f
+            .block_insts(ne_eq_bb)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Add)
+            .expect("add in ne_eq_bb must exist");
+        let lhs_ne = ValueId::new(f.inst_raw_operands(&f.insts[add_ne.index()])[0]);
+        assert_eq!(
+            const_int_of(f, lhs_ne),
+            Some((4, 64)),
+            "false edge of `len != 4` must propagate constant 4 into dominated block"
+        );
+        let call_iid = f
+            .block_insts(then_bb)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Call)
+            .expect("memcmp call must remain in then_bb");
+        let len_arg = ValueId::new(f.inst_raw_operands(&f.insts[call_iid.index()])[2]);
+        assert_eq!(
+            const_int_of(f, len_arg),
+            None,
+            "multi-pred then_bb must NOT propagate constant 8"
         );
     }
 

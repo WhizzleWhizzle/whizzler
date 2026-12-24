@@ -87,7 +87,7 @@ impl FunctionPass for SinkColdDefsPass {
 /// `Load(p)` / non-self `Store(p, v)` where `p` dies, enabling post-indexed addressing
 /// modes (`ldrb w, [x], #1`, `ldr x, [x], #8`) without changing the `InstId`/`ValueId`.
 fn sink_ptr_offsets_past_loads(func: &mut Function) -> bool {
-    let use_counts = value_use_counts(func);
+    let mut use_counts: Option<Vec<u32>> = None;
     let mut moved_any = false;
     let mut candidates: Vec<InstId> = Vec::new();
 
@@ -112,6 +112,10 @@ fn sink_ptr_offsets_past_loads(func: &mut Function) -> bool {
                 candidates.push(iid);
             }
         }
+        if candidates.is_empty() {
+            continue;
+        }
+        let use_counts = use_counts.get_or_insert_with(|| value_use_counts(func));
 
         for &p_next_id in &candidates {
             let p_next_inst = func.insts[p_next_id.index()];

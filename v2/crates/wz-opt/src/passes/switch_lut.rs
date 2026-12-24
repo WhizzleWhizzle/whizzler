@@ -61,12 +61,22 @@ impl ModulePass for SwitchLutPass {
                 continue;
             }
             let mut visited_entries: FxHashSet<BlockId> = FxHashSet::default();
+            let mut cfg_cache: Option<CfgInfo> = None;
+            let mut dom_cache: Option<DomTree> = None;
+            let mut val_uses_cache: Option<Vec<Vec<(BlockId, InstId)>>> = None;
             let mut func_changed = false;
             let mut func_emitted_rodata = false;
             loop {
                 let candidate = {
                     let func = &module.functions[fi];
-                    find_next_candidate(func, cfg, &visited_entries)
+                    find_next_candidate(
+                        func,
+                        cfg,
+                        &mut visited_entries,
+                        &mut cfg_cache,
+                        &mut dom_cache,
+                        &mut val_uses_cache,
+                    )
                 };
                 let Some(cand) = candidate else {
                     break;
@@ -105,6 +115,9 @@ impl ModulePass for SwitchLutPass {
 
                 let func = &mut module.functions[fi];
                 apply_lowering(func, &cand, &lowering, &table_ids);
+                cfg_cache = None;
+                dom_cache = None;
+                val_uses_cache = None;
                 func_changed = true;
                 any_changed = true;
             }
@@ -241,26 +254,33 @@ fn is_valid_key_type(ty: TypeId) -> bool {
 fn find_next_candidate(
     func: &Function,
     cfg_opt: &OptPipelineConfig,
-    visited: &FxHashSet<BlockId>,
+    visited: &mut FxHashSet<BlockId>,
+    cfg_cache: &mut Option<CfgInfo>,
+    dom_cache: &mut Option<DomTree>,
+    val_uses_cache: &mut Option<Vec<Vec<(BlockId, InstId)>>>,
 ) -> Option<LutCandidate> {
     if func.blocks.is_empty() {
         return None;
     }
-    let cfg = CfgInfo::compute(func);
+    let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
     for &bb in cfg.rpo() {
         if visited.contains(&bb) {
             continue;
         }
         let last = func.blocks[bb.index()].last_inst;
         if last.is_invalid() {
+            visited.insert(bb);
             continue;
         }
         let term = func.insts[last.index()];
         let cand = match term.op {
             Opcode::Switch => match_switch_pattern(func, bb, last),
-            Opcode::Branch => match_eq_chain_pattern(func, &cfg, bb),
+            Opcode::Branch => {
+                match_eq_chain_pattern(func, cfg, dom_cache, val_uses_cache, bb, visited)
+            }
             _ => None,
         };
+        visited.insert(bb);
         if let Some(c) = cand
             && choose_lowering(&c, cfg_opt).is_some()
         {
@@ -591,47 +611,57 @@ fn is_clean_chain_cond_block(func: &Function, cfg: &CfgInfo, bb: BlockId, expect
     true
 }
 
+fn build_val_uses(func: &Function) -> Vec<Vec<(BlockId, InstId)>> {
+    let mut uses: Vec<Vec<(BlockId, InstId)>> = vec![Vec::new(); func.values.len()];
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            for v in inst_value_uses(func, inst) {
+                if v.is_valid() && v.index() < uses.len() {
+                    let list = &mut uses[v.index()];
+                    if list.last() != Some(&(bb, iid)) {
+                        list.push((bb, iid));
+                    }
+                }
+            }
+        }
+    }
+    uses
+}
+
 /// Checks whether any value defined in `chain_cond_blocks` is used outside `chain_cond_blocks`
 /// (excluding incoming edges from `chain_cond_blocks` into `merge_bb`'s `Phi` nodes).
 fn chain_defs_escape(
     func: &Function,
     chain_cond_blocks: &[BlockId],
     merge_bb: Option<BlockId>,
+    val_uses_cache: &mut Option<Vec<Vec<(BlockId, InstId)>>>,
 ) -> bool {
     if chain_cond_blocks.is_empty() {
         return false;
     }
     let chain_set: FxHashSet<BlockId> = chain_cond_blocks.iter().copied().collect();
-    let mut chain_defs: FxHashSet<ValueId> = FxHashSet::default();
+    let val_uses = val_uses_cache.get_or_insert_with(|| build_val_uses(func));
     for &cb in chain_cond_blocks {
         for iid in func.block_insts(cb) {
             let res = func.insts[iid.index()].result;
-            if res.is_valid() {
-                chain_defs.insert(res);
+            if !res.is_valid() || res.index() >= val_uses.len() {
+                continue;
             }
-        }
-    }
-    if chain_defs.is_empty() {
-        return false;
-    }
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        if chain_set.contains(&bb) {
-            continue;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            if inst.op == Opcode::Phi && merge_bb == Some(bb) {
-                for (p, v) in func.phi_incomings(&inst) {
-                    if !chain_set.contains(&p) && chain_defs.contains(&v) {
-                        return true;
-                    }
+            for &(use_bb, use_iid) in &val_uses[res.index()] {
+                if chain_set.contains(&use_bb) {
+                    continue;
                 }
-            } else {
-                for v in inst_value_uses(func, &inst) {
-                    if chain_defs.contains(&v) {
-                        return true;
+                let use_inst = &func.insts[use_iid.index()];
+                if use_inst.op == Opcode::Phi && merge_bb == Some(use_bb) {
+                    for (p, v) in func.phi_incomings(use_inst) {
+                        if v == res && !chain_set.contains(&p) {
+                            return true;
+                        }
                     }
+                } else {
+                    return true;
                 }
             }
         }
@@ -643,7 +673,10 @@ fn chain_defs_escape(
 fn match_eq_chain_pattern(
     func: &Function,
     cfg: &CfgInfo,
+    dom_cache: &mut Option<DomTree>,
+    val_uses_cache: &mut Option<Vec<Vec<(BlockId, InstId)>>>,
     entry_bb: BlockId,
+    visited: &mut FxHashSet<BlockId>,
 ) -> Option<LutCandidate> {
     let (key, key_ty, c0, match0, mut next_bb) = parse_eq_branch(func, entry_bb)?;
     let (outcome, vals0, dead0) = inspect_const_arm(func, entry_bb, match0, None)?;
@@ -691,6 +724,11 @@ fn match_eq_chain_pattern(
     }
 
     if cases.len() < MIN_LUT_CASES {
+        // Any suffix starting inside `chain_cond_blocks` has strictly fewer cases and cannot
+        // reach `MIN_LUT_CASES`, so mark them visited to avoid quadratic suffix re-scans.
+        for &cb in &chain_cond_blocks {
+            visited.insert(cb);
+        }
         return None;
     }
 
@@ -698,7 +736,7 @@ fn match_eq_chain_pattern(
         LutOutcome::MergePhis { merge_bb, .. } => Some(*merge_bb),
         LutOutcome::DirectReturn { .. } => None,
     };
-    if chain_defs_escape(func, &chain_cond_blocks, merge_bb) {
+    if chain_defs_escape(func, &chain_cond_blocks, merge_bb, val_uses_cache) {
         return None;
     }
 
@@ -720,7 +758,7 @@ fn match_eq_chain_pattern(
         if chain_cond_blocks.contains(&next_bb) {
             return None;
         }
-        let dom = DomTree::compute(func, cfg);
+        let dom = dom_cache.get_or_insert_with(|| DomTree::compute(func, cfg));
         match &outcome {
             LutOutcome::MergePhis { merge_bb, phis } if next_bb == *merge_bb => {
                 // `last_cond_bb` falls through directly into `merge_bb` with non-constant
@@ -733,7 +771,7 @@ fn match_eq_chain_pattern(
                         .phi_incomings(inst)
                         .into_iter()
                         .find_map(|(p, v)| if p == last_cond_bb { Some(v) } else { None })?;
-                    if !value_dominates_block(func, &dom, inc_val, entry_bb) {
+                    if !value_dominates_block(func, dom, inc_val, entry_bb) {
                         return None;
                     }
                     def_vals.push(inc_val);
@@ -757,7 +795,7 @@ fn match_eq_chain_pattern(
                     for (p, v) in func.phi_incomings(inst) {
                         if p == last_cond_bb {
                             has_last_cond_phi = true;
-                            if !value_dominates_block(func, &dom, v, entry_bb) {
+                            if !value_dominates_block(func, dom, v, entry_bb) {
                                 return None;
                             }
                         }

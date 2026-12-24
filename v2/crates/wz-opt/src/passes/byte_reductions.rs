@@ -76,12 +76,12 @@ impl FunctionPass for ByteReductionsPass {
         let mut claimed: FxHashSet<BlockId> = FxHashSet::default();
 
         for _ in 0..orig_blocks {
+            if analyses.loop_forest(func).loops.is_empty() {
+                break;
+            }
             let cfg_info = analyses.cfg(func).clone();
             let dom = analyses.dom_tree(func).clone();
             let loops = analyses.loop_forest(func).clone();
-            if loops.loops.is_empty() {
-                break;
-            }
             let cold_tiers = analyses.cold_tiers(func, module).clone();
 
             let mut next_plan: Option<ReductionPlan> = None;

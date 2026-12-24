@@ -10,7 +10,10 @@ use wz_ir::{
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
 
-use crate::analysis::{CallGraph, Tier};
+use crate::analysis::{AllocatorKind, CallGraph, Tier, classify_allocator_symbol};
+use crate::passes::invoke_to_call::{
+    compute_interposable_unwind_taint, is_callee_guaranteed_nounwind, is_interposable_linkage,
+};
 use crate::passes::util::{
     batch_replace_uses, const_int_of, for_each_inst_value_use, rename_phi_pred,
     replace_all_uses_with, unlink_inst_clean,
@@ -18,8 +21,10 @@ use crate::passes::util::{
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
 /// Hard per-caller instruction growth cap preventing exponential blowup on diamond call graphs.
-const MAX_CALLER_INLINED_INSTS_OPT: usize = 6144;
+const MAX_CALLER_INLINED_INSTS_OPT: usize = 2048;
 const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
+/// Soft total-size cap on non-`Hot` call sites when inlining callees with `> 60` live insts.
+const MAX_CALLER_TOTAL_INSTS_OPT: usize = 2800;
 /// Per-caller instruction growth cap for non-self calls within the same mutually recursive SCC.
 const MAX_SAME_SCC_INLINED_INSTS: usize = 384;
 
@@ -62,6 +67,7 @@ impl ModulePass for InlinePass {
 
         let mut any_inlined = false;
         let mut callee_summaries: FxHashMap<FuncId, CalleeSummary> = FxHashMap::default();
+        let mut interposable_tainted: Option<FxHashSet<FuncId>> = None;
 
         // Bottom-up topological SCC order: callees are processed before callers.
         for scc in &cg.sccs {
@@ -80,6 +86,7 @@ impl ModulePass for InlinePass {
                     &scc_of,
                     &total_callers,
                     &mut callee_summaries,
+                    &mut interposable_tainted,
                 );
                 if inlined_here {
                     if let Some(caller) = module.defined_func_mut(caller_id) {
@@ -106,32 +113,81 @@ impl ModulePass for InlinePass {
 struct CalleeSummary {
     basic_ok: bool,
     has_calls: bool,
-    has_non_cold_calls: bool,
+    has_invoke_or_dealloc: bool,
+    is_drop_glue: bool,
     has_may_unwind_asm: bool,
     has_invalid_resume: bool,
     has_itanium_eh: bool,
     has_resume: bool,
     has_seh: bool,
     live_insts: usize,
-    /// Lazily populated non-cold substantive instruction count (`ColdTierMap`-aware).
-    non_cold_insts: usize,
-    /// Lazily populated cost instruction count (incorporates `ColdTierMap` under -O2/-O3).
-    cost_insts: Option<usize>,
+    /// Lazily populated `(non_cold_insts, cold_insts, has_non_cold_calls)` (`ColdTierMap`-aware).
+    cost_counts: Option<(usize, usize, bool)>,
 }
 
-fn summarize_callee(callee: &Function) -> CalleeSummary {
+fn is_drop_glue_name(name: &str) -> bool {
+    name.contains("drop_glue")
+        || name.contains("drop_in_place")
+        || name.contains("Drop4drop")
+        || (name.contains("Drop") && name.ends_with("4drop"))
+        || name.ends_with("::drop")
+}
+
+fn is_direct_leaf_nounwind(
+    module: &Module,
+    fid: FuncId,
+    tainted: &FxHashSet<FuncId>,
+) -> bool {
+    let Some(callee) = module.defined_func(fid) else {
+        return false;
+    };
+    if callee.blocks.is_empty()
+        || is_interposable_linkage(callee.meta.linkage)
+        || tainted.contains(&fid)
+    {
+        return false;
+    }
+    for bi in 0..callee.blocks.len() {
+        for iid in callee.block_insts(BlockId::from_usize(bi)) {
+            let inst = &callee.insts[iid.index()];
+            match inst.op {
+                Opcode::Call
+                | Opcode::IndirectCall
+                | Opcode::Invoke
+                | Opcode::TailCall
+                | Opcode::Resume
+                | Opcode::CatchSwitch => return false,
+                Opcode::CleanupRet if !inst.flags.contains(InstFlags::HAS_UNWIND_DEST) => {
+                    return false;
+                }
+                Opcode::InlineAsm
+                    if callee
+                        .aux_asm
+                        .get(inst.aux as usize)
+                        .is_some_and(|a| a.options.may_unwind) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
     let fail = CalleeSummary {
         basic_ok: false,
         has_calls: false,
-        has_non_cold_calls: false,
+        has_invoke_or_dealloc: false,
+        is_drop_glue: false,
         has_may_unwind_asm: false,
         has_invalid_resume: false,
         has_itanium_eh: false,
         has_resume: false,
         has_seh: false,
         live_insts: 0,
-        non_cold_insts: 0,
-        cost_insts: None,
+        cost_counts: None,
     };
     if callee.blocks.is_empty()
         || callee.meta.no_inline
@@ -157,6 +213,7 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
     }
 
     let mut has_calls = false;
+    let mut has_invoke_or_dealloc = false;
     let mut has_may_unwind_asm = false;
     let mut has_itanium_eh = false;
     let mut has_resume = false;
@@ -180,12 +237,23 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
                 }
                 Opcode::Invoke | Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
                     has_calls = true;
-                    if callee
-                        .aux_calls
-                        .get(inst.aux as usize)
-                        .is_some_and(|cd| cd.funclet.is_some())
-                    {
-                        has_seh = true;
+                    if inst.op == Opcode::Invoke {
+                        has_invoke_or_dealloc = true;
+                    }
+                    if let Some(cd) = callee.aux_calls.get(inst.aux as usize) {
+                        if cd.funclet.is_some() {
+                            has_seh = true;
+                        }
+                        if !has_invoke_or_dealloc
+                            && let CallTarget::Direct(target_cid) = cd.target
+                            && module
+                                .func_name(target_cid)
+                                .is_some_and(|n| {
+                                    classify_allocator_symbol(n) == Some(AllocatorKind::Dealloc)
+                                })
+                        {
+                            has_invoke_or_dealloc = true;
+                        }
                     }
                 }
                 Opcode::Resume => {
@@ -218,15 +286,15 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
     CalleeSummary {
         basic_ok: true,
         has_calls,
-        has_non_cold_calls: has_calls,
+        has_invoke_or_dealloc,
+        is_drop_glue: is_drop_glue_name(&callee.name),
         has_may_unwind_asm,
         has_invalid_resume: false,
         has_itanium_eh,
         has_resume,
         has_seh,
         live_insts,
-        non_cold_insts: live_insts,
-        cost_insts: None,
+        cost_counts: None,
     }
 }
 
@@ -239,7 +307,7 @@ fn get_callee_summary(
         return Some(s);
     }
     let callee = module.defined_func(callee_id)?;
-    let s = summarize_callee(callee);
+    let s = summarize_callee(module, callee);
     cache.insert(callee_id, s);
     Some(s)
 }
@@ -254,9 +322,10 @@ fn inline_into_caller(
     scc_of: &FxHashMap<FuncId, usize>,
     total_callers: &FxHashMap<FuncId, usize>,
     callee_summaries: &mut FxHashMap<FuncId, CalleeSummary>,
+    interposable_tainted: &mut Option<FxHashSet<FuncId>>,
 ) -> bool {
     // Reuse caller's cached ColdTierMap / CfgInfo and collect candidate direct Call instructions.
-    let (mut block_tiers, call_insts): (Vec<Tier>, Vec<InstId>) = {
+    let (mut block_tiers, call_insts, mut caller_live_insts): (Vec<Tier>, Vec<InstId>, usize) = {
         let Some(caller) = module.defined_func(caller_id) else {
             return false;
         };
@@ -284,15 +353,17 @@ fn inline_into_caller(
         let cfg_info = fc.cfg(caller);
 
         let mut calls = Vec::new();
+        let mut live_insts = 0usize;
         for &bb in cfg_info.rpo() {
             for iid in caller.block_insts(bb) {
+                live_insts += 1;
                 let inst = caller.insts[iid.index()];
                 if matches!(inst.op, Opcode::Call | Opcode::Invoke) {
                     calls.push(iid);
                 }
             }
         }
-        (tiers, calls)
+        (tiers, calls, live_insts)
     };
 
     if call_insts.is_empty() {
@@ -408,16 +479,12 @@ fn inline_into_caller(
                 if threshold == 0 {
                     continue;
                 }
-                let (cost_insts, non_cold_insts, has_non_cold_calls) =
-                    if let Some(cached) = summary.cost_insts {
-                        (
-                            cached as u32,
-                            summary.non_cold_insts,
-                            summary.has_non_cold_calls,
-                        )
+                let (non_cold_insts, cold_insts, has_non_cold_calls) =
+                    if let Some(cached) = summary.cost_counts {
+                        cached
                     } else {
-                        let (c, hot, non_cold_calls) = if crate::optimize_for_size(cfg.level) {
-                            (callee_inst_count, callee_inst_count, summary.has_calls)
+                        let counts = if crate::optimize_for_size(cfg.level) {
+                            (callee_inst_count, 0, summary.has_calls)
                         } else {
                             let discount_cold =
                                 matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
@@ -435,19 +502,47 @@ fn inline_into_caller(
                             count_cost_insts(callee, discount_cold, callee_tiers)
                         };
                         if let Some(entry) = callee_summaries.get_mut(&callee_id) {
-                            entry.cost_insts = Some(c);
-                            entry.non_cold_insts = hot;
-                            entry.has_non_cold_calls = non_cold_calls;
+                            entry.cost_counts = Some(counts);
                         }
-                        (c as u32, hot, non_cold_calls)
+                        counts
                     };
+                // Caller total-size cap on large callers while preserving tiny `<= 60`-inst
+                // helpers and `Hot`-tier `<= 120`-non-cold-inst leaf helpers.
+                if matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && callee_inst_count > 60
+                    && caller_live_insts + callee_inst_count > MAX_CALLER_TOTAL_INSTS_OPT
+                    && !(call_site_tier == Tier::Hot
+                        && !has_non_cold_calls
+                        && non_cold_insts <= 120)
+                {
+                    continue;
+                }
+                // Never inline large call-containing `drop_glue` / `Drop::drop` into non-tiny callers.
+                if summary.is_drop_glue
+                    && summary.has_calls
+                    && callee_inst_count > 50
+                    && caller_live_insts > 40
+                {
+                    continue;
+                }
+                let no_cold_discount = crate::optimize_for_size(cfg.level)
+                    || invoke_targets.is_some()
+                    || (callee_inst_count > 200 && call_site_tier != Tier::Hot);
+                let cost_insts = if no_cold_discount {
+                    non_cold_insts + cold_insts
+                } else {
+                    non_cold_insts + (cold_insts / 4)
+                } as u32;
                 let allow_aggressive_bonus =
                     !caller.meta.cold && (!caller_is_recursive || non_cold_insts <= 60);
                 if cfg.level == OptLevel::Aggressive
-                    && !caller.meta.cold
+                    && allow_aggressive_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
-                    && callee_inst_count <= 1400
+                    && callee_inst_count <= 450
+                    && !(summary.is_drop_glue
+                        && summary.has_invoke_or_dealloc
+                        && callee_inst_count > 40)
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 {
                     // Single-caller internal helper in a non-cold block causes zero code-size
@@ -456,7 +551,7 @@ fn inline_into_caller(
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && caller_site_count == 1
-                    && callee_inst_count <= 700
+                    && callee_inst_count <= 350
                     && matches!(
                         callee.meta.linkage,
                         Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::AvailableExternally
@@ -473,11 +568,17 @@ fn inline_into_caller(
                     && ((!summary.has_calls
                         && caller_site_count <= 2
                         && callee_inst_count <= 450)
-                        || (!has_non_cold_calls
+                        || (summary.has_calls
+                            && !has_non_cold_calls
+                            && !summary.is_drop_glue
+                            && !summary.has_invoke_or_dealloc
                             && non_cold_insts <= 80
-                            && callee_inst_count <= 450
-                            && (caller_site_count <= 2
-                                || (call_site_tier == Tier::Hot && caller_site_count <= 4))))
+                            && ((call_site_tier == Tier::Hot
+                                && caller_site_count <= 4
+                                && callee_inst_count <= 450)
+                                || (call_site_tier == Tier::Default
+                                    && caller_site_count <= 2
+                                    && callee_inst_count <= 200))))
                     && call_arg_operands(caller, &call_inst)
                         .iter()
                         .any(|&raw_arg| {
@@ -487,10 +588,9 @@ fn inline_into_caller(
                         })
                 {
                     // Single-/dual-caller true leaf helper (`<= 450` insts, e.g. `zmij::to_decimal`)
-                    // OR genuinely small cold-call-only helper (`<= 80` non-cold insts, `<= 2` sites
-                    // or `<= 4` Hot sites) taking a local StackSlot (`sret` or out-param) or constant
-                    // arg: avoids over-inlining large cold-error parsers into hot loops while still
-                    // unlocking hot helpers with cold `panic`/`grow` paths.
+                    // OR genuinely small cold-call-only helper (`<= 80` non-cold insts, `<= 180`
+                    // total insts, `<= 2` sites or `<= 4` Hot sites) taking a local StackSlot or
+                    // constant arg.
                     threshold = threshold.max(1400);
                 }
                 let cost = compute_inline_cost(
@@ -551,6 +651,26 @@ fn inline_into_caller(
             same_scc_added_insts += callee_inst_count;
         }
 
+        let callee_nounwind_targets: FxHashSet<FuncId> = if invoke_targets.is_some() {
+            let tainted = interposable_tainted
+                .get_or_insert_with(|| compute_interposable_unwind_taint(module));
+            let cached_effects = analyses.effects_if_cached();
+            let mut set = FxHashSet::default();
+            if let Some(callee_fn) = module.defined_func(callee_id) {
+                for cd in &callee_fn.aux_calls {
+                    if let CallTarget::Direct(cid) = cd.target
+                        && (is_callee_guaranteed_nounwind(module, cid, cached_effects, tainted)
+                            || is_direct_leaf_nounwind(module, cid, tainted))
+                    {
+                        set.insert(cid);
+                    }
+                }
+            }
+            set
+        } else {
+            FxHashSet::default()
+        };
+
         let (FuncEntry::Defined(caller_fi), FuncEntry::Defined(callee_fi)) = (
             module.func_index[caller_id.index()],
             module.func_index[callee_id.index()],
@@ -583,6 +703,7 @@ fn inline_into_caller(
             invoke_targets,
             caller_pad,
             ptr_int_ty,
+            &callee_nounwind_targets,
         );
 
         if callee_has_seh {
@@ -592,6 +713,7 @@ fn inline_into_caller(
             caller_has_itanium_eh_cache = Some(true);
         }
         added_insts += callee_inst_count;
+        caller_live_insts = caller_live_insts.saturating_add(callee_inst_count.saturating_sub(1));
         changed = true;
     }
 
@@ -879,7 +1001,7 @@ fn is_callee_inlinable_with_summary(
 /// Counts substantive IR instructions for the inline cost model, excluding
 /// zero-cost constants, lifetime markers, trivial jumps/returns, and slot/global
 /// address definitions that fold into addressing modes or disappear after inlining.
-/// Returns `(weighted_cost_insts, non_cold_insts, has_non_cold_calls)`.
+/// Returns `(non_cold_insts, cold_insts, has_non_cold_calls)`.
 fn count_cost_insts(
     func: &Function,
     discount_cold: bool,
@@ -926,7 +1048,7 @@ fn count_cost_insts(
             }
         }
     }
-    (hot + (cold / 4), hot, has_non_cold_calls)
+    (hot, cold, has_non_cold_calls)
 }
 
 fn compute_inline_cost(
@@ -1019,6 +1141,7 @@ fn inline_call_site(
     invoke_targets: Option<(BlockId, BlockId)>,
     caller_pad: Option<ValueId>,
     ptr_int_ty: TypeId,
+    callee_nounwind_targets: &FxHashSet<FuncId>,
 ) {
     let call_inst = caller.insts[call_iid.index()];
     let call_result = call_inst.result;
@@ -1276,6 +1399,10 @@ fn inline_call_site(
                 let mut cd = callee.aux_calls[cinst.aux as usize].clone();
                 cd.funclet = caller_pad;
                 let is_direct = matches!(cd.target, CallTarget::Direct(_));
+                let is_nounwind_direct = matches!(
+                    cd.target,
+                    CallTarget::Direct(cid) if callee_nounwind_targets.contains(&cid)
+                );
                 let call_idx = caller.aux_calls.len() as u16;
                 caller.aux_calls.push(cd);
 
@@ -1285,7 +1412,9 @@ fn inline_call_site(
                     _ => ValueId::INVALID,
                 };
 
-                if let Some(u_bb) = unwind_dest {
+                if let Some(u_bb) = unwind_dest
+                    && !is_nounwind_direct
+                {
                     let is_pair = callee.sig.returns.len() == 2;
                     let normal_target = if is_pair {
                         let split_bb = caller.create_block();
@@ -1441,7 +1570,13 @@ fn inline_call_site(
                 continue;
             }
 
+            let is_nounwind_direct_call = cinst.op == Opcode::Call
+                && matches!(
+                    callee.aux_calls.get(cinst.aux as usize).map(|cd| &cd.target),
+                    Some(CallTarget::Direct(cid)) if callee_nounwind_targets.contains(cid)
+                );
             if let Some(u_bb) = unwind_dest
+                && !is_nounwind_direct_call
                 && matches!(cinst.op, Opcode::Call | Opcode::IndirectCall)
                 && callee
                     .aux_calls
@@ -4270,5 +4405,92 @@ mod tests {
             still_calls_fb,
             "mutual-SCC callee exceeding 384 live insts must NOT inline into same SCC"
         );
+    }
+
+    #[test]
+    fn inlining_into_invoke_keeps_nounwind_calls_plain_calls() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "rust_eh_personality",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let dealloc = mb.declare_extern(
+            "__rust_dealloc",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+                vec![],
+                CallingConv::C,
+            ),
+        );
+        let panic_cleanup = mb.declare_extern(
+            "core::panicking::panic_in_cleanup",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let callee = mb.declare_function(
+            "cleanup_helper",
+            vec![TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee);
+            let p = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let sz = fb.const_int(TypeId::I64, 8);
+            let al = fb.const_int(TypeId::I64, 8);
+            fb.call(dealloc, &[p, sz, al], TypeId::VOID, None, None);
+            fb.call(panic_cleanup, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut meta = FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let caller = mb.declare_function_with_meta(
+            "caller_invoke",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let p = fb.param(0);
+            let entry = fb.create_block();
+            let normal = fb.create_block();
+            let unwind = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.invoke(callee, &[p], TypeId::VOID, normal, unwind, None, None);
+            fb.switch_to_block(normal);
+            fb.ret(&[]);
+            fb.switch_to_block(unwind);
+            let (_, lp) = fb.landingpad(TypeId::PTR, pers, true, Vec::new());
+            fb.resume(lp);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let f = module.defined_func(caller).unwrap();
+        let count_op = |op: Opcode| -> usize {
+            (0..f.blocks.len())
+                .map(|bi| {
+                    f.block_insts(BlockId::from_usize(bi))
+                        .filter(|&iid| f.insts[iid.index()].op == op)
+                        .count()
+                })
+                .sum()
+        };
+        assert_eq!(
+            count_op(Opcode::Invoke),
+            0,
+            "nounwind direct calls (__rust_dealloc, panic_in_cleanup) must stay plain Calls when inlined into an Invoke"
+        );
+        assert_eq!(count_op(Opcode::Call), 2);
+        assert_eq!(f.meta.personality, None);
     }
 }

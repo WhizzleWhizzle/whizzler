@@ -543,6 +543,10 @@ impl AnalysisCache {
         }
         Arc::clone(self.effects.as_ref().unwrap())
     }
+
+    pub(crate) fn effects_if_cached(&self) -> Option<&FxHashMap<FuncId, FnEffectSummary>> {
+        self.effects.as_deref()
+    }
 }
 
 /// Single-function optimization pass trait.
@@ -584,6 +588,7 @@ enum PipelineStage {
     ModuleThenCleanup {
         pass: Box<dyn ModulePass>,
         cleanup: Vec<Box<dyn FunctionPass>>,
+        only_if_prev_changed: bool,
     },
     /// Runs a function pass per function and immediately runs `cleanup` only on
     /// functions where `pass` returned `preserved != PreservedAnalyses::ALL`.
@@ -611,7 +616,8 @@ impl OptPipeline {
     /// Creates the canonical pipeline for `(level, target)` (`06-wz-opt.md` §1.3).
     pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
-            CfgSimplifyPass, DseAdcePass, GvnPass, InlinePass, InstCombinePass, SroaMem2RegPass,
+            CfgSimplifyPass, DseAdcePass, GvnPass, InlinePass, InstCombinePass, InvokeToCallPass,
+            SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
@@ -637,6 +643,7 @@ impl OptPipeline {
                     InlinePass,
                     vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
                 );
+                pipe.add_module_pass(InvokeToCallPass);
                 Self::add_post_lto_stages(&mut pipe, level, target);
             }
         }
@@ -691,7 +698,7 @@ impl OptPipeline {
     fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
         use crate::passes::{
             CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
-            InlinePass, InstCombinePass, SccpPass, SroaMem2RegPass, TailRecPass,
+            InlinePass, InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
         // `for_pre_lto` already ran early canonicalization (`CfgSimplify`, `Sroa`,
@@ -718,6 +725,7 @@ impl OptPipeline {
                 Box::new(DseAdcePass),
             ],
         );
+        pipe.add_module_pass(InvokeToCallPass);
         pipe.add_function_pass(TailRecPass);
         pipe.add_function_then_cleanup(
             SccpPass,
@@ -747,9 +755,7 @@ impl OptPipeline {
                     Box::new(DseAdcePass),
                 ],
             );
-        }
-        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_module_then_cleanup(
+            pipe.add_module_if_prev_changed_then_cleanup(
                 InlinePass,
                 vec![
                     Box::new(SroaMem2RegPass),
@@ -760,13 +766,14 @@ impl OptPipeline {
                     Box::new(SroaMem2RegPass),
                 ],
             );
+            pipe.add_module_pass(InvokeToCallPass);
         }
     }
 
     fn add_post_lto_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
             CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
-            InlinePass, InstCombinePass, SccpPass, SroaMem2RegPass, TailRecPass,
+            InlinePass, InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
         pipe.add_function_pass(TailRecPass);
@@ -799,8 +806,6 @@ impl OptPipeline {
                     Box::new(DseAdcePass),
                 ],
             );
-        }
-        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_module_then_cleanup(
                 InlinePass,
                 vec![
@@ -812,6 +817,20 @@ impl OptPipeline {
                     Box::new(SroaMem2RegPass),
                 ],
             );
+            pipe.add_module_pass(InvokeToCallPass);
+        } else if level == OptLevel::Default {
+            pipe.add_module_then_cleanup(
+                InlinePass,
+                vec![
+                    Box::new(SroaMem2RegPass),
+                    Box::new(InstCombinePass),
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                    Box::new(SroaMem2RegPass),
+                ],
+            );
+            pipe.add_module_pass(InvokeToCallPass);
         }
         Self::add_post_lto_late_stages(pipe, level, target);
     }
@@ -961,7 +980,8 @@ impl OptPipeline {
     /// unreachable `.rlib` functions.
     pub fn for_pre_lto(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
-            CfgSimplifyPass, DseAdcePass, InlinePass, InstCombinePass, SroaMem2RegPass,
+            CfgSimplifyPass, DseAdcePass, InlinePass, InstCombinePass, InvokeToCallPass,
+            SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
@@ -977,6 +997,9 @@ impl OptPipeline {
                 InlinePass,
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
             );
+        }
+        if !matches!(level, OptLevel::None | OptLevel::Less) {
+            pipe.add_module_pass(InvokeToCallPass);
         }
         pipe
     }
@@ -1014,6 +1037,19 @@ impl OptPipeline {
         self.stages.push(PipelineStage::ModuleThenCleanup {
             pass: Box::new(pass),
             cleanup,
+            only_if_prev_changed: false,
+        });
+    }
+
+    fn add_module_if_prev_changed_then_cleanup<P: ModulePass + 'static>(
+        &mut self,
+        pass: P,
+        cleanup: Vec<Box<dyn FunctionPass>>,
+    ) {
+        self.stages.push(PipelineStage::ModuleThenCleanup {
+            pass: Box::new(pass),
+            cleanup,
+            only_if_prev_changed: true,
         });
     }
 
@@ -1092,6 +1128,7 @@ impl OptPipeline {
             wz_ir::FunctionMeta::new(module.target.features),
         );
         let mut stage_idx = 0usize;
+        let mut last_module_changed = false;
         while stage_idx < self.stages.len() {
             match &self.stages[stage_idx] {
                 PipelineStage::Module(pass) => {
@@ -1105,6 +1142,7 @@ impl OptPipeline {
                     if let Some(t0) = t0 {
                         timer.record(pass.name(), t0.elapsed(), preserved == PreservedAnalyses::ALL);
                     }
+                    last_module_changed = preserved != PreservedAnalyses::ALL;
                     cache.invalidate_module(preserved);
                     stats.passes_executed += 1;
                     if self.config.verify_each {
@@ -1191,7 +1229,16 @@ impl OptPipeline {
                     }
                     stage_idx += 1;
                 }
-                PipelineStage::ModuleThenCleanup { pass, cleanup } => {
+                PipelineStage::ModuleThenCleanup {
+                    pass,
+                    cleanup,
+                    only_if_prev_changed,
+                } => {
+                    if *only_if_prev_changed && !last_module_changed {
+                        last_module_changed = false;
+                        stage_idx += 1;
+                        continue;
+                    }
                     let before_sigs: Vec<(FuncId, usize, usize, usize, usize)> = module
                         .functions
                         .iter()
@@ -1215,6 +1262,7 @@ impl OptPipeline {
                     if let Some(t0) = t0 {
                         timer.record(pass.name(), t0.elapsed(), preserved == PreservedAnalyses::ALL);
                     }
+                    last_module_changed = preserved != PreservedAnalyses::ALL;
                     cache.invalidate_module(preserved);
                     stats.passes_executed += 1;
                     if self.config.verify_each {
@@ -1315,7 +1363,10 @@ impl OptPipeline {
 
 #[inline]
 fn pass_needs_module_effects(name: &str) -> bool {
-    matches!(name, "gvn" | "licm" | "dse-adce" | "heap-opt")
+    matches!(
+        name,
+        "gvn" | "licm" | "dse-adce" | "heap-opt" | "stack-coloring"
+    )
 }
 
 #[inline]
@@ -2506,7 +2557,7 @@ mod tests {
         );
 
         let has_switch_lut_cleanup = post.stages.iter().any(|s| match s {
-            PipelineStage::ModuleThenCleanup { pass, cleanup } => {
+            PipelineStage::ModuleThenCleanup { pass, cleanup, .. } => {
                 pass.name() == "switch-lut"
                     && cleanup.len() == 2
                     && cleanup[0].name() == "cfg-simplify"

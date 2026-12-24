@@ -18,9 +18,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AbiExt, AsmOperandKind, BlockId, CallData, CallTarget, ConstData, EhAux, EhClause, FuncEntry,
-    FuncId, Function, GlobalRef, Inst, InstFlags, Linkage, Module, Opcode, ParamKind, Signature,
-    TypeId, ValueId, Visibility,
+    AbiExt, AsmOperandKind, BlockId, CallData, CallTarget, ConstData, DataId, DataRelocKind,
+    DataSection, EhAux, EhClause, FuncEntry, FuncId, Function, GlobalRef, Inst, InstFlags,
+    Linkage, Module, Opcode, ParamKind, Signature, TypeId, ValueId, Visibility,
 };
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, CpuFeatures, ObjectFormat, OptLevel};
@@ -396,6 +396,8 @@ const TAG_INDIRECT_CALL: u8 = 0xC1;
 const TAG_ADDR_DEFINED_UNNAMED: u8 = 0xA1;
 const TAG_ADDR_EXACT_FUNC: u8 = 0xA2;
 const TAG_ADDR_DATA: u8 = 0xA3;
+const TAG_ADDR_DATA_CANON: u8 = 0xA4;
+const MAX_CANON_DATA_DEPTH: u8 = 4;
 
 fn encode_func_ref(
     module: &Module,
@@ -426,17 +428,94 @@ fn encode_func_ref(
     }
 }
 
+fn is_unnamed_rodata_name(name: &str) -> bool {
+    name.starts_with("__wz_str_")
+        || name.starts_with("__wz_rodata_")
+        || name.starts_with("__wz_lut_")
+        || name.starts_with("__wz_typeid_")
+        || name.starts_with("anon.")
+        || name.starts_with(".L")
+}
+
+fn encode_data_ref(
+    module: &Module,
+    enc: &mut ByteEncoder,
+    defined_refs: &mut Vec<FuncId>,
+    did: DataId,
+    depth: u8,
+    visiting: &mut Vec<DataId>,
+    can_canon_rodata: bool,
+) {
+    if can_canon_rodata
+        && depth < MAX_CANON_DATA_DEPTH
+        && !visiting.contains(&did)
+        && let Some(d) = module.data_objects.get(did.index())
+        && d.section == DataSection::Rodata
+        && !d.writable
+        && !d.bytes.is_empty()
+        && matches!(d.linkage, Linkage::Internal | Linkage::Private)
+        && is_unnamed_rodata_name(&d.name)
+    {
+        enc.u8(TAG_ADDR_DATA_CANON);
+        enc.u32(d.align);
+        enc.u32(d.bytes.len() as u32);
+        enc.buf.extend_from_slice(&d.bytes);
+        enc.u32(d.relocs.len() as u32);
+        visiting.push(did);
+        let mut reloc_order: Vec<usize> = (0..d.relocs.len()).collect();
+        reloc_order.sort_unstable_by_key(|&i| d.relocs[i].offset);
+        for ri in reloc_order {
+            let reloc = &d.relocs[ri];
+            enc.u32(reloc.offset);
+            enc.u128(reloc.addend as u64 as u128);
+            match reloc.kind {
+                DataRelocKind::AbsPtr => enc.u8(0),
+                DataRelocKind::ImgRel32 => enc.u8(1),
+            }
+            match reloc.target {
+                GlobalRef::Data(target_did) => {
+                    encode_data_ref(
+                        module,
+                        enc,
+                        defined_refs,
+                        target_did,
+                        depth + 1,
+                        visiting,
+                        true,
+                    );
+                }
+                GlobalRef::Func(fid) => {
+                    encode_func_ref(module, enc, defined_refs, fid, true);
+                }
+            }
+        }
+        visiting.pop();
+        return;
+    }
+    enc.u8(TAG_ADDR_DATA);
+    enc.u32(did.raw());
+}
+
 fn encode_global_ref(
     module: &Module,
     enc: &mut ByteEncoder,
     defined_refs: &mut Vec<FuncId>,
     gref: GlobalRef,
     is_address_observable: bool,
+    can_canon_rodata: bool,
 ) {
     match gref {
         GlobalRef::Data(did) => {
-            enc.u8(TAG_ADDR_DATA);
-            enc.u32(did.raw());
+            let mut visiting = Vec::new();
+            encode_data_ref(
+                module,
+                enc,
+                defined_refs,
+                did,
+                0,
+                &mut visiting,
+                can_canon_rodata,
+            );
         }
         GlobalRef::Func(fid) => {
             encode_func_ref(module, enc, defined_refs, fid, is_address_observable);
@@ -690,6 +769,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                                         &mut defined_refs,
                                         *gref,
                                         true,
+                                        false,
                                     );
                                 }
                                 EhClause::CatchAll => enc.u8(1),
@@ -703,6 +783,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                                             &mut defined_refs,
                                             gref,
                                             true,
+                                            false,
                                         );
                                     }
                                 }
@@ -758,7 +839,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                         } else {
                             GlobalRef::Data(wz_ir::DataId::new(raw))
                         };
-                        encode_global_ref(module, &mut enc, &mut defined_refs, gref, true);
+                        encode_global_ref(module, &mut enc, &mut defined_refs, gref, true, true);
                     }
                 }
                 Opcode::Load | Opcode::AtomicLoad => {
@@ -854,6 +935,7 @@ fn canonicalize_function(module: &Module, func: &Function) -> CanonicalFunc {
                                         &mut defined_refs,
                                         *gref,
                                         true,
+                                        false,
                                     );
                                 }
                                 AsmOperandKind::Const(c) => {
@@ -2080,6 +2162,153 @@ mod tests {
             module.functions.len(),
             3,
             "Internal addr_sig functions referenced by DataReloc, global_asm, or FuncAlias must NOT merge at -O3"
+        );
+    }
+
+    #[test]
+    fn canonical_rodata_folds_private_identical_panic_locations() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let file1 = mb.add_data(
+            "__wz_str_file_1",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"src/lib.rs".to_vec(),
+        );
+        let file2 = mb.add_data(
+            "__wz_str_file_2",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"src/lib.rs".to_vec(),
+        );
+        let loc1 = mb.add_data(
+            "__wz_rodata_loc_1",
+            8,
+            wz_ir::DataSection::Rodata,
+            vec![0u8; 16],
+        );
+        let loc2 = mb.add_data(
+            "__wz_rodata_loc_2",
+            8,
+            wz_ir::DataSection::Rodata,
+            vec![0u8; 16],
+        );
+        mb.add_data_reloc(loc1, 0, GlobalRef::Data(file1), 0);
+        mb.add_data_reloc(loc2, 0, GlobalRef::Data(file2), 0);
+
+        let build_ret_data = |mb: &mut ModuleBuilder, name: &str, did: DataId| {
+            let mut meta = FunctionMeta::new(test_target().features);
+            meta.linkage = Linkage::Internal;
+            meta.address_significant = false;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![], vec![TypeId::PTR], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.addr_of_data(did);
+            fb.ret(&[p]);
+            fb.finish();
+            fid
+        };
+        let _f1 = build_ret_data(&mut mb, "panic_loc_a", loc1);
+        let _f2 = build_ret_data(&mut mb, "panic_loc_b", loc2);
+
+        let mut module = mb.finish();
+        for did in [file1, file2, loc1, loc2] {
+            module.data_objects[did.index()].linkage = Linkage::Internal;
+        }
+        verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        assert_eq!(
+            module.functions.len(),
+            1,
+            "functions referencing distinct byte-identical Internal .rodata structs must fold"
+        );
+    }
+
+    #[test]
+    fn external_rodata_distinct_statics_do_not_fold() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let ext1 = mb.add_data("EXT_A", 8, wz_ir::DataSection::Rodata, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let ext2 = mb.add_data("EXT_B", 8, wz_ir::DataSection::Rodata, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let build_ret_data = |mb: &mut ModuleBuilder, name: &str, did: DataId| {
+            let mut meta = FunctionMeta::new(test_target().features);
+            meta.linkage = Linkage::Internal;
+            meta.address_significant = false;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![], vec![TypeId::PTR], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.addr_of_data(did);
+            fb.ret(&[p]);
+            fb.finish();
+            fid
+        };
+        let _f1 = build_ret_data(&mut mb, "addr_ext_a", ext1);
+        let _f2 = build_ret_data(&mut mb, "addr_ext_b", ext2);
+
+        let mut module = mb.finish();
+        module.data_objects[ext1.index()].linkage = Linkage::External;
+        module.data_objects[ext2.index()].linkage = Linkage::External;
+        verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        assert_eq!(
+            module.functions.len(),
+            2,
+            "functions returning addresses of distinct External .rodata statics must NOT fold"
+        );
+
+        // Distinct module-private user `static S1`/`static S2` (`Linkage::Internal`, non-anonymous
+        // name) MUST also preserve distinct pointer identity and NOT fold.
+        let mut mb2 = ModuleBuilder::new(test_target());
+        let s1 = mb2.add_data(
+            "S1",
+            8,
+            wz_ir::DataSection::Rodata,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        let s2 = mb2.add_data(
+            "S2",
+            8,
+            wz_ir::DataSection::Rodata,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        let _p1 = build_ret_data(&mut mb2, "addr_s1", s1);
+        let _p2 = build_ret_data(&mut mb2, "addr_s2", s2);
+        let mut module2 = mb2.finish();
+        module2.data_objects[s1.index()].linkage = Linkage::Internal;
+        module2.data_objects[s2.index()].linkage = Linkage::Internal;
+        verify_module(&module2).unwrap();
+        let mut pipe2 = OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            test_target(),
+        ));
+        pipe2.add_module_pass(BisimulationIcfPass);
+        pipe2.run_module(&mut module2, None).unwrap();
+        verify_module(&module2).unwrap();
+        assert_eq!(
+            module2.functions.len(),
+            2,
+            "functions returning distinct Internal user statics S1/S2 must NOT fold"
         );
     }
 }

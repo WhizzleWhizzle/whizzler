@@ -546,9 +546,17 @@ fn emit_macho_unwind(
                 )
             });
             let built = build_itanium_lsda(lsda_data, ObjectFormat::MachO);
-            let label_name = format!("L_wz_lsda_{func_idx}");
+            let label_name = format!("l_wz_lsda_{func_idx}");
             let lsym = add_macho_local_label(obj, &label_name);
-            let base_off = obj.add_symbol_data(lsym, sec_id, &built.bytes, 4);
+            let lsda_align = if built.relocs.is_empty()
+                && lsda_data.type_table.is_empty()
+                && lsda_data.filter_table.is_empty()
+            {
+                1
+            } else {
+                4
+            };
+            let base_off = obj.add_symbol_data(lsym, sec_id, &built.bytes, lsda_align);
             for r in built.relocs {
                 if let EhRelocTarget::Symbol(sym_id) = r.target {
                     let target_sym = resolve_sym(sym_map, sym_id)?;
@@ -625,7 +633,7 @@ fn emit_macho_unwind(
             b"__eh_frame".to_vec(),
             ObjSectionKind::ReadOnlyData,
         );
-        let eh_anchor = add_macho_local_label(obj, "L_wz_eh_frame_begin");
+        let eh_anchor = add_macho_local_label(obj, "l_wz_eh_frame_begin");
         obj.add_symbol_data(eh_anchor, eh_sec, &built_eh.bytes, 8);
 
         for r in built_eh.relocs {
@@ -1497,8 +1505,8 @@ mod tests {
             .symbols()
             .filter_map(|s| s.name().ok())
             .collect();
-        assert!(sym_names.contains(&"L_wz_lsda_0"), "missing L_wz_lsda_0: {sym_names:?}");
-        assert!(!sym_names.contains(&"_L_wz_lsda_0"));
+        assert!(sym_names.contains(&"l_wz_lsda_0"), "missing l_wz_lsda_0: {sym_names:?}");
+        assert!(!sym_names.contains(&"_l_wz_lsda_0"));
         assert!(sym_names.contains(&"l___wz_rodata_0"), "missing l___wz_rodata_0: {sym_names:?}");
         assert!(!sym_names.contains(&"___wz_rodata_0"));
         assert!(sym_names.contains(&"l_anon.42"), "missing l_anon.42: {sym_names:?}");
@@ -1530,5 +1538,138 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn macho_cleanup_lsda_uses_1byte_align_and_linker_private_eh_frame_label() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let make_func = |id: u32, name: &str, cs_start: u32, has_type_table: bool, dwarf: bool| {
+            let lsda = ItaniumLsda {
+                call_sites: vec![ItaniumCallSite {
+                    start: cs_start,
+                    length: 4,
+                    landing_pad: 4,
+                    action: if has_type_table { 1 } else { 0 },
+                }],
+                actions: if has_type_table {
+                    vec![crate::model::ItaniumAction {
+                        type_filter: 1,
+                        next_disp: 0,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                type_table: if has_type_table {
+                    vec![Some(ObjSymbolId(101))]
+                } else {
+                    Vec::new()
+                },
+                filter_table: Vec::new(),
+            };
+            let unwind = if dwarf {
+                UnwindRecord::DwarfCfi {
+                    cfi_ops: Vec::new(),
+                    lsda: Some(lsda),
+                    personality: Some(ObjSymbolId(100)),
+                }
+            } else {
+                UnwindRecord::MachoCompact {
+                    encoding: UNWIND_ARM64_MODE_FRAME | UNWIND_HAS_LSDA,
+                    fallback_cfi: None,
+                    lsda: Some(lsda),
+                    personality: Some(ObjSymbolId(100)),
+                }
+            };
+            DefinedFunction {
+                symbol: decl(id, name, Linkage::Global, SymbolKind::Function),
+                bytes: [0xc0, 0x03, 0x5f, 0xd6].repeat(36),
+                align: 4,
+                relocs: Vec::new(),
+                unwind: Some(unwind),
+                cold: false,
+                address_significant: true,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            }
+        };
+
+        let opts = ObjectOptions {
+            unwind_info: true,
+            fold_identical: false,
+            fold_rodata: false,
+            debug_format: DebugFormat::None,
+            ..ObjectOptions::default()
+        };
+
+        // Two cleanup-only LSDAs (9 bytes + 8 bytes) must pack to 17 bytes (align 1), not 20.
+        let mut cleanup_mod = ObjectModule::new(target);
+        cleanup_mod.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        cleanup_mod.functions.push(make_func(1, "f_cleanup_9b", 128, false, false));
+        cleanup_mod.functions.push(make_func(2, "f_cleanup_8b", 0, false, false));
+        let cleanup_bytes = write_object(&target, &cleanup_mod, &opts).expect("cleanup Mach-O emit");
+        let cleanup_parsed = object::File::parse(cleanup_bytes.as_slice()).expect("parse cleanup");
+        let except_tab = cleanup_parsed
+            .section_by_name("__gcc_except_tab")
+            .expect("missing __gcc_except_tab");
+        assert_eq!(
+            except_tab.data().unwrap().len(),
+            17,
+            "cleanup-only LSDAs must pack with 1-byte alignment (9 + 8 = 17)"
+        );
+        let cleanup_syms: Vec<&str> = cleanup_parsed
+            .symbols()
+            .filter_map(|s| s.name().ok())
+            .collect();
+        assert!(cleanup_syms.contains(&"l_wz_lsda_0"));
+        assert!(cleanup_syms.contains(&"l_wz_lsda_1"));
+        assert!(!cleanup_syms.contains(&"L_wz_lsda_0"));
+
+        // Non-empty type table keeps 4-byte alignment, and DWARF fallback uses `l_wz_eh_frame_begin`.
+        let mut tt_mod = ObjectModule::new(target);
+        tt_mod.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        tt_mod.extern_symbols.push(decl(
+            101,
+            "catch_type_info",
+            Linkage::External,
+            SymbolKind::Data,
+        ));
+        tt_mod.functions.push(make_func(1, "a_cleanup_9b", 128, false, false));
+        tt_mod.functions.push(make_func(2, "z_catch_tt", 0, true, true));
+        let tt_bytes = write_object(&target, &tt_mod, &opts).expect("catch Mach-O emit");
+        let tt_parsed = object::File::parse(tt_bytes.as_slice()).expect("parse catch");
+        let tt_except = tt_parsed
+            .section_by_name("__gcc_except_tab")
+            .expect("missing __gcc_except_tab");
+        let lsda1_off = tt_parsed
+            .symbols()
+            .find(|s| s.name().ok() == Some("l_wz_lsda_1"))
+            .expect("missing l_wz_lsda_1")
+            .address()
+            - tt_except.address();
+        assert_eq!(
+            lsda1_off,
+            12,
+            "LSDA with type_table/reloc must stay 4-byte aligned after 9-byte cleanup LSDA"
+        );
+        assert!(
+            tt_except.data().unwrap().len() > 12,
+            "catch LSDA payload must follow 4-byte aligned offset 12"
+        );
+        let tt_syms: Vec<&str> = tt_parsed.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(tt_syms.contains(&"l_wz_eh_frame_begin"), "missing l_wz_eh_frame_begin: {tt_syms:?}");
+        assert!(!tt_syms.contains(&"L_wz_eh_frame_begin"));
+        assert!(!tt_syms.contains(&"_l_wz_eh_frame_begin"));
     }
 }
