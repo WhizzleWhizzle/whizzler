@@ -264,6 +264,11 @@ const CLEAN_TAIL_REC: u32 = 1 << 4;
 const CLEAN_SROA: u32 = 1 << 5;
 const CLEAN_DSE_ADCE: u32 = 1 << 6;
 const CLEAN_GVN: u32 = 1 << 7;
+const CLEAN_REASSOC: u32 = 1 << 8;
+const CLEAN_CARRIED_VALUES: u32 = 1 << 9;
+const CLEAN_NARROW_COPIES: u32 = 1 << 10;
+const CLEAN_SINK_COLD_DEFS: u32 = 1 << 11;
+const CLEAN_SWITCH_BIT_TEST: u32 = 1 << 12;
 
 const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN;
 const CLEAN_FUNC_SIGS_MASK: u32 = CLEAN_TAIL_REC | CLEAN_SROA;
@@ -298,6 +303,11 @@ fn clean_pass_bit(name: &str, func: &Function, module: &Module) -> u32 {
         // `GvnPass::callee_is_arg_mem_only` can inspect direct defined callees' bodies;
         // only cache clean state when the function has no direct calls to defined functions.
         "gvn" if !func_has_direct_defined_call(func, module) => CLEAN_GVN,
+        "reassoc" => CLEAN_REASSOC,
+        "carried-values" => CLEAN_CARRIED_VALUES,
+        "narrow-copies" => CLEAN_NARROW_COPIES,
+        "sink-cold-defs" => CLEAN_SINK_COLD_DEFS,
+        "switch-bit-test" => CLEAN_SWITCH_BIT_TEST,
         _ => 0,
     }
 }
@@ -636,7 +646,7 @@ impl FunctionAnalysisCache {
 #[derive(Default)]
 pub struct AnalysisCache {
     funcs: FxHashMap<FuncId, FunctionAnalysisCache>,
-    call_graph: Option<CallGraph>,
+    call_graph: Option<Arc<CallGraph>>,
     effects: Option<Arc<FxHashMap<FuncId, FnEffectSummary>>>,
     cold_or_noreturn: Option<Arc<FxHashSet<FuncId>>>,
     func_sigs: Option<Arc<FxHashMap<FuncId, Signature>>>,
@@ -788,14 +798,21 @@ impl AnalysisCache {
 
     pub fn call_graph(&mut self, module: &Module) -> &CallGraph {
         self.call_graph
-            .get_or_insert_with(|| CallGraph::compute(module))
+            .get_or_insert_with(|| Arc::new(CallGraph::compute(module)))
+    }
+
+    pub(crate) fn call_graph_arc(&mut self, module: &Module) -> Arc<CallGraph> {
+        Arc::clone(
+            self.call_graph
+                .get_or_insert_with(|| Arc::new(CallGraph::compute(module))),
+        )
     }
 
     pub fn effects(&mut self, module: &Module) -> &FxHashMap<FuncId, FnEffectSummary> {
         if self.effects.is_none() {
             let cg = self
                 .call_graph
-                .get_or_insert_with(|| CallGraph::compute(module));
+                .get_or_insert_with(|| Arc::new(CallGraph::compute(module)));
             self.effects = Some(Arc::new(
                 crate::analysis::alias::compute_module_effects_with_extern_nounwind(
                     module,
@@ -811,7 +828,7 @@ impl AnalysisCache {
         if self.effects.is_none() {
             let cg = self
                 .call_graph
-                .get_or_insert_with(|| CallGraph::compute(module));
+                .get_or_insert_with(|| Arc::new(CallGraph::compute(module)));
             self.effects = Some(Arc::new(
                 crate::analysis::alias::compute_module_effects_with_extern_nounwind(
                     module,

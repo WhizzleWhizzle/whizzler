@@ -1734,6 +1734,7 @@ impl FunctionPass for InstCombinePass {
             }
 
             if !round_changed || next_dirty.is_empty() {
+                analyses.note_fixpoint_reached();
                 break;
             }
             std::mem::swap(cur_dirty, next_dirty);
@@ -3227,7 +3228,7 @@ fn try_combine_inst(
             let cond = ValueId::new(ops[0]);
             let t_val = ValueId::new(ops[1]);
             let f_val = ValueId::new(ops[2]);
-            if t_val == f_val {
+            if t_val == f_val || (res_ty == TypeId::I1 && are_equiv_i1(func, t_val, f_val)) {
                 return Some(Action::ReplaceWithValue(t_val));
             }
             if let Some((c, _)) = const_int_of(func, cond) {
@@ -4870,7 +4871,15 @@ fn are_equiv_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
     }
     let (la, ra) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
     let (lb, rb) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
-    (pa == pb && la == lb && ra == rb) || (pa == swap_icmp_pred(pb) && la == rb && ra == lb)
+    let same_op = |x: ValueId, y: ValueId| -> bool {
+        x == y
+            || matches!(
+                (const_int_of(func, x), const_int_of(func, y)),
+                (Some((cx, wx)), Some((cy, wy))) if cx == cy && wx == wy
+            )
+    };
+    (pa == pb && same_op(la, lb) && same_op(ra, rb))
+        || (pa == swap_icmp_pred(pb) && same_op(la, rb) && same_op(ra, lb))
 }
 
 fn are_complementary_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
@@ -5612,17 +5621,33 @@ fn try_fold_three_way_cmp_zero(
     })
 }
 
-fn match_float_bitcast_src(func: &Function, v: ValueId, int_ty: TypeId) -> Option<ValueId> {
+fn match_float_bitcast_src(func: &Function, mut v: ValueId, int_ty: TypeId) -> Option<ValueId> {
+    let (expected_fty, abs_mask) = match int_ty {
+        TypeId::I64 => (TypeId::F64, 0x7fff_ffff_ffff_ffffu128),
+        TypeId::I32 => (TypeId::F32, 0x7fff_ffffu128),
+        _ => return None,
+    };
+    // Peel a single sign-bit clear (`x & 0x7fff_ffff_ffff_ffff` / `0x7fff_ffff`) emitted
+    // by `f64::abs()` / `f64::is_finite()` `mant == 0`-first lowerings.
+    if let Some(def) = defining_inst(func, v)
+        && def.op == Opcode::And
+    {
+        let ops = func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if const_int_of(func, b).is_some_and(|(m, _)| (m & abs_mask) == abs_mask) {
+                v = a;
+            } else if const_int_of(func, a).is_some_and(|(m, _)| (m & abs_mask) == abs_mask) {
+                v = b;
+            }
+        }
+    }
     let def = defining_inst(func, v)?;
     if def.op != Opcode::Bitcast {
         return None;
     }
     let src = ValueId::new(*func.inst_raw_operands(&def).first()?);
-    let expected_fty = match int_ty {
-        TypeId::I64 => TypeId::F64,
-        TypeId::I32 => TypeId::F32,
-        _ => return None,
-    };
     (func.value_type(src) == Some(expected_fty)).then_some(src)
 }
 
@@ -10380,5 +10405,93 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn instcombine_folds_sign_cleared_is_finite_and_equiv_i1_select() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe =
+            crate::OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+
+        let mut mb = ModuleBuilder::new(target);
+        let f_abs = mb.declare_function(
+            "abs_mask_is_finite",
+            vec![TypeId::F64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_abs);
+            let f = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let bits = fb.cast(Opcode::Bitcast, f, TypeId::I64);
+            let abs_m = fb.const_int(TypeId::I64, 0x7fff_ffff_ffff_ffff);
+            let abs_bits = fb.binop(Opcode::And, InstFlags::NONE, bits, abs_m);
+            let exp_m = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+            let exp = fb.binop(Opcode::And, InstFlags::NONE, abs_bits, exp_m);
+            let cmp = fb.icmp(ICmpPred::Ne, exp, exp_m);
+            fb.ret(&[cmp]);
+            fb.finish();
+        }
+        let f_sel = mb.declare_function(
+            "select_equiv_i1",
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_sel);
+            let cond = fb.param(0);
+            let x = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let m1 = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+            let m2 = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+            let c1 = fb.icmp(ICmpPred::Ne, x, m1);
+            let c2 = fb.icmp(ICmpPred::Ne, x, m2);
+            let s = fb.select(cond, c1, c2);
+            fb.ret(&[s]);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        for v in [0.0f64, -1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_abs,
+                &[InterpValue::f64(v)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let ops: Vec<Opcode> = after
+                .defined_func(f_abs)
+                .unwrap()
+                .block_insts(BlockId::new(0))
+                .map(|iid| after.defined_func(f_abs).unwrap().insts[iid.index()].op)
+                .collect();
+            assert!(
+                ops.contains(&Opcode::Shl) && !ops.contains(&Opcode::And),
+                "sign-cleared f64 is_finite must fold to Shl+ICmp, got {ops:?}"
+            );
+        }
+
+        let after_sel = crate::fuzz::diff_check_pipeline(
+            &module,
+            &pipe,
+            f_sel,
+            &[InterpValue::bool_val(true), InterpValue::i64(42)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let has_select = after_sel
+            .defined_func(f_sel)
+            .unwrap()
+            .block_insts(BlockId::new(0))
+            .any(|iid| after_sel.defined_func(f_sel).unwrap().insts[iid.index()].op == Opcode::Select);
+        assert!(!has_select, "Select over equivalent i1 ICmps must fold away");
     }
 }

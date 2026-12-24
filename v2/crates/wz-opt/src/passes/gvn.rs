@@ -1160,6 +1160,9 @@ impl FunctionPass for GvnPass {
                                 }
                                 continue;
                             }
+                            Opcode::InlineAsm if is_pure_nomem_inline_asm(func, &inst) => {
+                                continue;
+                            }
                             Opcode::AtomicLoad
                             | Opcode::AtomicStore
                             | Opcode::AtomicRmw
@@ -1621,6 +1624,20 @@ fn intersect_pred_mem_states(
     intersected
 }
 
+/// Returns `true` when `inst` is a side-effect-free `InlineAsm` that neither reads nor
+/// writes memory, does not touch the stack, cannot unwind or diverge, and has no clobbers.
+#[inline]
+fn is_pure_nomem_inline_asm(func: &Function, inst: &Inst) -> bool {
+    func.aux_asm.get(inst.aux as usize).is_some_and(|asm| {
+        asm.options.pure_asm
+            && asm.options.nomem
+            && asm.options.nostack
+            && !asm.options.may_unwind
+            && !asm.options.noreturn
+            && asm.clobbers.is_empty()
+    })
+}
+
 /// Returns the deduplicated non-backedge (preheader) predecessors of loop header `bb`
 /// iff `bb` heads a single-entry natural loop (`<= 128` blocks) whose blocks (including
 /// `bb` itself) execute no memory-writing or barrier instructions.
@@ -1686,6 +1703,7 @@ fn pure_ro_loop_preheaders(
             for iid in func.block_insts(n) {
                 let inst = &func.insts[iid.index()];
                 match inst.op {
+                    Opcode::InlineAsm if is_pure_nomem_inline_asm(func, inst) => {}
                     Opcode::Store
                     | Opcode::Memcpy
                     | Opcode::Memmove
@@ -2205,6 +2223,7 @@ fn callee_is_arg_mem_only(
                         break 'walk;
                     }
                 }
+                Opcode::InlineAsm if is_pure_nomem_inline_asm(callee_fn, &inst) => {}
                 Opcode::AtomicLoad
                 | Opcode::AtomicStore
                 | Opcode::AtomicRmw
@@ -4934,6 +4953,119 @@ mod tests {
             imf.block_insts(impure_hdr)
                 .any(|iid| imf.insts[iid.index()].op == Opcode::Load),
             "loop containing a possibly-aliasing Store must NOT forward preheader Load(p)"
+        );
+    }
+
+    #[test]
+    fn gvn_pure_nomem_inline_asm_preserves_ro_loop_load_forwarding() {
+        use wz_ir::{AsmData, AsmOperandKind, AsmOptions};
+
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let build = |is_pure: bool, with_clobber: bool| {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "ro_loop_asm",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_hdr;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let n = fb.param(1);
+                let bb0 = fb.create_block();
+                bb_hdr = fb.create_block();
+                let bb_exit = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let c0 = fb.const_zero(TypeId::I64);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let init_v = fb.load(p, TypeId::I64, 8);
+                fb.jump(bb_hdr);
+
+                fb.switch_to_block(bb_hdr);
+                let (phi_i, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+                let (phi_acc, acc) = fb.phi(TypeId::I64, &[(bb0, init_v)]);
+                let loop_v = fb.load(p, TypeId::I64, 8);
+                let asm = AsmData {
+                    template: "nop".to_string(),
+                    operands: vec![
+                        AsmOperandKind::Out {
+                            constraint: "reg".to_string(),
+                            ty: TypeId::I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "reg".to_string(),
+                            value: loop_v,
+                        },
+                    ],
+                    clobbers: if with_clobber {
+                        vec!["memory".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    options: AsmOptions {
+                        pure_asm: is_pure,
+                        nomem: is_pure,
+                        nostack: is_pure,
+                        ..AsmOptions::default()
+                    },
+                };
+                let asm_out = fb.inline_asm(asm, TypeId::I64).unwrap();
+                let next_acc = fb.add(acc, asm_out);
+                let next_i = fb.add(i, c1);
+                fb.add_phi_incoming(phi_i, bb_hdr, next_i);
+                fb.add_phi_incoming(phi_acc, bb_hdr, next_acc);
+                let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+                fb.branch(cont, bb_hdr, bb_exit);
+
+                fb.switch_to_block(bb_exit);
+                fb.ret(&[next_acc]);
+                fb.finish();
+            }
+            (mb.finish(), fid, bb_hdr)
+        };
+
+        // Pure nomem nostack empty-clobber InlineAsm: preheader Load(p) must be reused.
+        let (mut pure_mod, pure_fid, pure_hdr) = build(true, false);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut pure_mod, None).unwrap();
+        wz_ir::verify_module(&pure_mod).unwrap();
+        let pf = pure_mod.defined_func(pure_fid).unwrap();
+        assert!(
+            !pf.block_insts(pure_hdr)
+                .any(|iid| pf.insts[iid.index()].op == Opcode::Load),
+            "pure nomem InlineAsm must NOT block GVN preheader Load(p) forwarding"
+        );
+
+        // Impure InlineAsm (non-pure): Load(p) must remain.
+        let (mut impure_mod, impure_fid, impure_hdr) = build(false, false);
+        let mut pipe2 = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe2.add_function_pass(GvnPass);
+        pipe2.run_module(&mut impure_mod, None).unwrap();
+        wz_ir::verify_module(&impure_mod).unwrap();
+        let imf = impure_mod.defined_func(impure_fid).unwrap();
+        assert!(
+            imf.block_insts(impure_hdr)
+                .any(|iid| imf.insts[iid.index()].op == Opcode::Load),
+            "impure InlineAsm must block GVN preheader Load(p) forwarding"
+        );
+
+        // Pure+nomem InlineAsm with clobbers: Load(p) must remain.
+        let (mut clob_mod, clob_fid, clob_hdr) = build(true, true);
+        let mut pipe3 = crate::pipeline::OptPipeline::empty(cfg);
+        pipe3.add_function_pass(GvnPass);
+        pipe3.run_module(&mut clob_mod, None).unwrap();
+        wz_ir::verify_module(&clob_mod).unwrap();
+        let cf = clob_mod.defined_func(clob_fid).unwrap();
+        assert!(
+            cf.block_insts(clob_hdr)
+                .any(|iid| cf.insts[iid.index()].op == Opcode::Load),
+            "InlineAsm with clobbers must block GVN preheader Load(p) forwarding"
         );
     }
 }

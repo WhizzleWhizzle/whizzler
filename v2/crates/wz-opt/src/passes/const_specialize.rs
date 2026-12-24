@@ -51,21 +51,6 @@ impl ModulePass for ConstSpecializePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Snapshot existing symbol names to guarantee fresh clone names never collide.
-        let mut used_names: FxHashSet<String> = FxHashSet::default();
-        for f in &module.functions {
-            used_names.insert(f.name.clone());
-        }
-        for e in &module.extern_funcs {
-            used_names.insert(e.name.clone());
-        }
-        for a in &module.aliases {
-            used_names.insert(a.name.clone());
-        }
-        for d in &module.data_objects {
-            used_names.insert(d.name.clone());
-        }
-
         // Snapshot existing defined function IDs before adding clones.
         let caller_ids: Vec<FuncId> = module.functions.iter().map(|f| f.id).collect();
 
@@ -151,6 +136,30 @@ impl ModulePass for ConstSpecializePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Lazily snapshot only existing `.__wz_spec_` symbol names to guarantee fresh clone
+        // names never collide without cloning the entire module symbol table on no-op runs.
+        let mut used_names: FxHashSet<String> = FxHashSet::default();
+        for f in &module.functions {
+            if f.name.contains(".__wz_spec_") {
+                used_names.insert(f.name.clone());
+            }
+        }
+        for e in &module.extern_funcs {
+            if e.name.contains(".__wz_spec_") {
+                used_names.insert(e.name.clone());
+            }
+        }
+        for a in &module.aliases {
+            if a.name.contains(".__wz_spec_") {
+                used_names.insert(a.name.clone());
+            }
+        }
+        for d in &module.data_objects {
+            if d.name.contains(".__wz_spec_") {
+                used_names.insert(d.name.clone());
+            }
+        }
+
         // Deduplicate clones by `(callee_id, [(param_idx, bits)])`.
         let mut clone_map: FxHashMap<(FuncId, Vec<(usize, u128)>), FuncId> = FxHashMap::default();
         let mut clones_per_callee: FxHashMap<FuncId, usize> = FxHashMap::default();
@@ -166,8 +175,11 @@ impl ModulePass for ConstSpecializePass {
             let target_fid = if let Some(&existing) = clone_map.get(&key) {
                 existing
             } else {
+                if total_clones >= MAX_TOTAL_CLONES {
+                    break;
+                }
                 let per_callee = clones_per_callee.get(&callee_id).copied().unwrap_or(0);
-                if per_callee >= MAX_CLONES_PER_CALLEE || total_clones >= MAX_TOTAL_CLONES {
+                if per_callee >= MAX_CLONES_PER_CALLEE {
                     continue;
                 }
                 let Some(orig_callee) = module.defined_func(callee_id) else {

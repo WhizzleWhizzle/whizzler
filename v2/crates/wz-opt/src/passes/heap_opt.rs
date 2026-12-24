@@ -171,7 +171,7 @@ impl HeapOptSummary {
                 continue;
             }
             let has_cold_slot_shape = func.slots.iter().any(|s| {
-                s.size >= 8 && s.size <= 64 && s.size.is_multiple_of(8) && s.align >= 8
+                s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8
             });
             if !has_cold_slot_shape {
                 continue;
@@ -351,7 +351,7 @@ impl FunctionPass for HeapOptPass {
             }
             if !has_cold_slot_shape
                 && s.size >= 8
-                && s.size <= 64
+                && s.size <= 96
                 && s.size.is_multiple_of(8)
                 && s.align >= 8
             {
@@ -631,7 +631,7 @@ impl FunctionPass for ColdSlotPromotePass {
         let has_cold_slot_shape = func
             .slots
             .iter()
-            .any(|s| s.size >= 8 && s.size <= 64 && s.size.is_multiple_of(8) && s.align >= 8);
+            .any(|s| s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8);
         if !has_cold_slot_shape {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -3847,11 +3847,11 @@ fn promote_cold_call_slots(
     }
 
     // Fast zero-allocation pre-filter before allocating `eligible` / `val_slot` / `val_zero`:
-    // require at least one live `AddrOfSlot` for an eligible 8..=64B 8-byte-aligned slot AND
-    // at least 4 non-cold `Load`/`Store` instructions in the function.
+    // require at least one live `AddrOfSlot` for an eligible 8..=96B (up to 12 qword fields)
+    // 8-byte-aligned slot AND at least 4 non-cold `Load`/`Store` instructions in the function.
     let is_eligible_slot = |s_idx: usize| -> bool {
         func.slots.get(s_idx).is_some_and(|sl| {
-            sl.size >= 8 && sl.size <= 64 && sl.size.is_multiple_of(8) && sl.align >= 8
+            sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8
         })
     };
     let mut has_live_eligible_addr = false;
@@ -3887,7 +3887,7 @@ fn promote_cold_call_slots(
 
     let mut eligible = vec![false; initial_slots];
     for (s_idx, sl) in func.slots.iter().enumerate() {
-        if sl.size >= 8 && sl.size <= 64 && sl.size.is_multiple_of(8) && sl.align >= 8 {
+        if sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8 {
             eligible[s_idx] = true;
         }
     }
@@ -4015,7 +4015,7 @@ fn try_promote_cold_call_slot(
     defer_inlinable_vecdeque: bool,
 ) -> bool {
     let sl = &func.slots[slot.index()];
-    if sl.size < 8 || sl.size > 64 || !sl.size.is_multiple_of(8) || sl.align < 8 {
+    if sl.size < 8 || sl.size > 96 || !sl.size.is_multiple_of(8) || sl.align < 8 {
         return false;
     }
     let slot_size = sl.size;
@@ -8653,5 +8653,81 @@ mod tests {
             .run(&mut f, Some(&module), &cfg, &mut fc)
             .unwrap();
         assert_eq!(preserved, PreservedAnalyses::ALL);
+    }
+
+    #[test]
+    fn cold_slot_promote_handles_72b_btreemap_iter_slot() {
+        use super::{
+            ColdSlotPromotePass, FunctionAnalysisCache, FunctionPass, HeapOptSummary,
+            PreservedAnalyses,
+        };
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let mut cold_meta = wz_ir::FunctionMeta::new(target.features);
+        cold_meta.cold = true;
+        cold_meta.no_inline = true;
+        let cold_callee = mb.declare_function_with_meta(
+            "cold_drop_72b",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+            cold_meta,
+        );
+        {
+            let mut fb = mb.build_function(cold_callee);
+            let _p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let caller = mb.declare_function(
+            "caller_72b_iter",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let cold_bb = fb.create_block();
+            let ret_bb = fb.create_block();
+            fb.switch_to_block(b0);
+            let s = fb.create_slot(72, 8);
+            let p = fb.addr_of_slot(s);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let p64 = fb.ptr_offset(p, c64);
+            fb.store(p, x, 8);
+            fb.store(p64, x, 8);
+            let a = fb.load(p, TypeId::I64, 8);
+            let b = fb.load(p64, TypeId::I64, 8);
+            let sum = fb.add(a, b);
+            let z = fb.const_zero(TypeId::I64);
+            let cond = fb.icmp(wz_ir::ICmpPred::Eq, x, z);
+            fb.branch(cond, cold_bb, ret_bb);
+            fb.switch_to_block(cold_bb);
+            fb.call(cold_callee, &[p], TypeId::VOID, None, None);
+            fb.jump(ret_bb);
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let summary = std::sync::Arc::new(HeapOptSummary::compute(&module));
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_heap_opt_summary(Some(summary));
+        let mut f = module.defined_func(caller).unwrap().clone();
+        let preserved = ColdSlotPromotePass
+            .run(&mut f, Some(&module), &cfg, &mut fc)
+            .unwrap();
+        assert_ne!(
+            preserved,
+            PreservedAnalyses::ALL,
+            "72-byte 8-byte-aligned slot (e.g. BTreeMap::Iter) must be promoted by ColdSlotPromotePass"
+        );
     }
 }

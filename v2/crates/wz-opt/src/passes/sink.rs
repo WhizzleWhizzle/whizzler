@@ -90,7 +90,9 @@ impl FunctionPass for SinkColdDefsPass {
                 }
             }
 
-            if has_exit_candidate {
+            if has_exit_candidate
+                && crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
+            {
                 for _ in 0..4 {
                     let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                     if loops.loops.is_empty() {

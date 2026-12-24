@@ -182,6 +182,25 @@ impl FunctionPass for CfgSimplifyPass {
                 flags_dirty = false;
             }
             if flags.has_switch
+                && func.blocks.len() > 2
+                && collapse_identity_switch_arms(
+                    func,
+                    &mut shared_cfg,
+                    &mut shared_val_uses,
+                    &mut dirty_bw,
+                )
+            {
+                flush_dirty_branch_weights(func, &mut dirty_bw);
+                shared_cfg = None;
+                shared_dom = None;
+                shared_val_uses.invalidate();
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                flags_dirty = true;
+                round_changed = true;
+            }
+
+            if flags.has_switch
                 && lower_switches_to_bit_tests(
                     func,
                     true,
@@ -305,7 +324,29 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
-                if flags.has_non_const_branch
+                if flags.has_switch
+                    && flags.has_phi
+                    && thread_phi_switch_blocks(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                        &mut dirty_bw,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && func.blocks.len() > 2
+                    && flags.has_non_const_branch
                     && (convert_tiny_diamonds_to_select(
                         func,
                         &mut shared_cfg,
@@ -591,6 +632,76 @@ fn has_duplicate_branch_cond_use(func: &Function, facts: &[(BlockId, InstId, Val
     false
 }
 
+fn eval_icmp_const(pred: ICmpPred, a: u128, b: u128, bits: u8) -> bool {
+    let ua = mask_bits(a, bits);
+    let ub = mask_bits(b, bits);
+    match pred {
+        ICmpPred::Eq => ua == ub,
+        ICmpPred::Ne => ua != ub,
+        ICmpPred::Ult => ua < ub,
+        ICmpPred::Ule => ua <= ub,
+        ICmpPred::Ugt => ua > ub,
+        ICmpPred::Uge => ua >= ub,
+        ICmpPred::Slt => sign_extend_bits(ua, bits) < sign_extend_bits(ub, bits),
+        ICmpPred::Sle => sign_extend_bits(ua, bits) <= sign_extend_bits(ub, bits),
+        ICmpPred::Sgt => sign_extend_bits(ua, bits) > sign_extend_bits(ub, bits),
+        ICmpPred::Sge => sign_extend_bits(ua, bits) >= sign_extend_bits(ub, bits),
+    }
+}
+
+fn eval_const_int_expr(func: &Function, v: ValueId, depth: u8) -> Option<(u128, u8)> {
+    if let Some(c) = const_int_of(func, v) {
+        return Some(c);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    if !func
+        .inst_links
+        .get(meta.def as usize)
+        .is_some_and(|l| l.block.is_valid())
+    {
+        return None;
+    }
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::Not if !ops.is_empty() => {
+            let (bits, w) = eval_const_int_expr(func, ValueId::new(ops[0]), depth - 1)?;
+            Some((mask_bits(!bits, w), w))
+        }
+        Opcode::Trunc if !ops.is_empty() => {
+            let (bits, _) = eval_const_int_expr(func, ValueId::new(ops[0]), depth - 1)?;
+            let dst_w = meta.ty.int_bits()?;
+            Some((mask_bits(bits, dst_w), dst_w))
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            let (bits, src_w) = eval_const_int_expr(func, ValueId::new(ops[0]), depth - 1)?;
+            let dst_w = meta.ty.int_bits()?;
+            Some((mask_bits(mask_bits(bits, src_w), dst_w), dst_w))
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let (bits, src_w) = eval_const_int_expr(func, ValueId::new(ops[0]), depth - 1)?;
+            let dst_w = meta.ty.int_bits()?;
+            Some((mask_bits(sign_extend_bits(bits, src_w) as u128, dst_w), dst_w))
+        }
+        Opcode::ICmp if ops.len() >= 2 => {
+            let pred = ICmpPred::from_u16(inst.aux)?;
+            let (la, lw) = eval_const_int_expr(func, ValueId::new(ops[0]), depth - 1)?;
+            let (rb, rw) = eval_const_int_expr(func, ValueId::new(ops[1]), depth - 1)?;
+            if lw != rw {
+                return None;
+            }
+            Some((u128::from(eval_icmp_const(pred, la, rb, lw)), 1))
+        }
+        _ => None,
+    }
+}
+
 fn fold_trivial_terminators(func: &mut Function, dirty_bw: &mut FxHashSet<BlockId>) -> bool {
     let mut changed = false;
     let num_blocks = func.blocks.len();
@@ -615,7 +726,7 @@ fn fold_trivial_terminators(func: &mut Function, dirty_bw: &mut FxHashSet<BlockI
                 if then_bb == else_bb {
                     rewrite_to_jump(func, bb, last, then_bb, dirty_bw);
                     changed = true;
-                } else if let Some((bits, _)) = const_int_of(func, cond) {
+                } else if let Some((bits, _)) = eval_const_int_expr(func, cond, 4) {
                     let taken = if bits != 0 { then_bb } else { else_bb };
                     let not_taken = if bits != 0 { else_bb } else { then_bb };
                     rewrite_to_jump(func, bb, last, taken, dirty_bw);
@@ -659,7 +770,7 @@ fn fold_trivial_terminators(func: &mut Function, dirty_bw: &mut FxHashSet<BlockI
                 if cases_slice.iter().all(|&(_, tgt)| tgt == default_bb) {
                     rewrite_to_jump(func, bb, last, default_bb, dirty_bw);
                     changed = true;
-                } else if let Some((c, _)) = const_int_of(func, key) {
+                } else if let Some((c, _)) = eval_const_int_expr(func, key, 4) {
                     let taken = cases_slice
                         .iter()
                         .find(|&&(k, _)| k == c)
@@ -2788,6 +2899,766 @@ fn replace_block_with_unreachable(
 }
 
 // ---------------------------------------------------------------------------
+/// Collapses multiple pure constant-producing switch arms jumping to a common merge block
+/// `M` into a single shared arm when every `Phi` in `M` either carries the same value/constant
+/// across the merged arms OR literally equals each arm's unique switch case key (rewritten to
+/// pass the scrutinee directly, with `ZExt`/`Trunc` when widths differ).
+fn collapse_identity_switch_arms(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_val_uses: &mut LazyValUses,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let num_blocks = func.blocks.len();
+    let mut touched = vec![false; num_blocks];
+    let mut changed = false;
+
+    for si in 0..num_blocks {
+        if touched[si] {
+            continue;
+        }
+        let sw_bb = BlockId::from_usize(si);
+        let sw_term_id = func.blocks[si].last_inst;
+        if sw_term_id.is_invalid() {
+            continue;
+        }
+        let sw_term = func.insts[sw_term_id.index()];
+        if sw_term.op != Opcode::Switch {
+            continue;
+        }
+        let sw_ops = func.inst_raw_operands(&sw_term);
+        if sw_ops.len() < 2 {
+            continue;
+        }
+        let scrut = ValueId::new(sw_ops[0]);
+        let default_bb = BlockId::new(sw_ops[1]);
+        let sw_aux = sw_term.aux as usize;
+        let Some(scrut_ty) = func.value_type(scrut) else {
+            continue;
+        };
+        let Some(scrut_bits) = scrut_ty.int_bits() else {
+            continue;
+        };
+        if scrut_bits == 0 || scrut_bits > 64 {
+            continue;
+        }
+        let scrut_mask = mask_bits(u128::MAX, scrut_bits);
+        let Some(sw_data) = func.aux_switches.get(sw_aux) else {
+            continue;
+        };
+        if sw_data.cases.len() < 2 {
+            continue;
+        }
+
+        // Verify unique case keys and collect non-default target -> keys map.
+        let mut seen_keys: FxHashSet<u128> = FxHashSet::default();
+        let mut dup_key = false;
+        let mut arm_order: Vec<BlockId> = Vec::new();
+        let mut arm_keys: FxHashMap<BlockId, Vec<u128>> = FxHashMap::default();
+        for &(k, tgt) in &sw_data.cases {
+            let mk = k & scrut_mask;
+            if !seen_keys.insert(mk) {
+                dup_key = true;
+                break;
+            }
+            if tgt != default_bb && tgt != sw_bb && tgt != BlockId::new(0) {
+                let entry = arm_keys.entry(tgt).or_insert_with(|| {
+                    arm_order.push(tgt);
+                    Vec::new()
+                });
+                entry.push(mk);
+            }
+        }
+        if dup_key || arm_order.len() < 2 {
+            continue;
+        }
+
+        // Pre-filter syntactically pure `Const* + Jump(merge_bb)` arms grouped by `merge_bb`.
+        let mut by_merge: FxHashMap<BlockId, Vec<(BlockId, InstId)>> = FxHashMap::default();
+        let mut merge_order: Vec<BlockId> = Vec::new();
+        for &arm_bb in &arm_order {
+            if touched[arm_bb.index()] {
+                continue;
+            }
+            let arm_last = func.blocks[arm_bb.index()].last_inst;
+            if arm_last.is_invalid() {
+                continue;
+            }
+            let arm_term = func.insts[arm_last.index()];
+            if arm_term.op != Opcode::Jump {
+                continue;
+            }
+            let Some(&m_raw) = func.inst_raw_operands(&arm_term).first() else {
+                continue;
+            };
+            let merge_bb = BlockId::new(m_raw);
+            if merge_bb == sw_bb
+                || merge_bb == arm_bb
+                || merge_bb == BlockId::new(0)
+                || touched[merge_bb.index()]
+                || block_has_eh_pad(func, merge_bb)
+            {
+                continue;
+            }
+            let mut pure = true;
+            let mut cur = func.blocks[arm_bb.index()].first_inst;
+            while cur.is_valid() && cur != arm_last {
+                let op = func.insts[cur.index()].op;
+                if !matches!(op, Opcode::ConstInt | Opcode::ConstZero) {
+                    pure = false;
+                    break;
+                }
+                cur = func.inst_links[cur.index()].next;
+            }
+            if !pure {
+                continue;
+            }
+            let list = by_merge.entry(merge_bb).or_insert_with(|| {
+                merge_order.push(merge_bb);
+                Vec::new()
+            });
+            list.push((arm_bb, arm_last));
+        }
+
+        if merge_order
+            .iter()
+            .all(|m| by_merge.get(m).is_none_or(|v| v.len() < 2))
+        {
+            continue;
+        }
+
+        let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+        if !cfg.is_reachable(sw_bb) {
+            continue;
+        }
+        let val_uses = shared_val_uses.get_or_build(func);
+
+        let mut sw_modified = false;
+        for merge_bb in merge_order {
+            let candidates = by_merge.remove(&merge_bb).unwrap_or_default();
+            if candidates.len() < 2 {
+                continue;
+            }
+            let merge_phis: Vec<(InstId, TypeId, Option<u8>)> = func
+                .block_insts(merge_bb)
+                .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                .filter_map(|pid| {
+                    let ty = func.value_type(func.insts[pid.index()].result)?;
+                    Some((pid, ty, ty.int_bits()))
+                })
+                .collect();
+            if merge_phis.is_empty() {
+                continue;
+            }
+
+            #[derive(Clone)]
+            struct PhiVal {
+                val: ValueId,
+                const_bits: Option<u128>,
+                matches_key: bool,
+            }
+            struct ArmInfo {
+                bb: BlockId,
+                jump_id: InstId,
+                phi_vals: Vec<PhiVal>,
+            }
+            let mut valid_arms: Vec<ArmInfo> = Vec::new();
+            for (arm_bb, arm_last) in candidates {
+                if cfg.preds(arm_bb) != [sw_bb] {
+                    continue;
+                }
+                // Ensure no `Const*` defined inside `arm_bb` is used outside `merge_bb`'s Phis.
+                let mut defs_ok = true;
+                let mut cur = func.blocks[arm_bb.index()].first_inst;
+                while cur.is_valid() && cur != arm_last {
+                    let res = func.insts[cur.index()].result;
+                    if res.is_valid()
+                        && let Some(uses) = val_uses.get(res.index())
+                    {
+                        for &(ubb, uiid) in uses {
+                            if func.inst_links[uiid.index()].block != ubb {
+                                continue;
+                            }
+                            if ubb != merge_bb || func.insts[uiid.index()].op != Opcode::Phi {
+                                defs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !defs_ok {
+                        break;
+                    }
+                    cur = func.inst_links[cur.index()].next;
+                }
+                if !defs_ok {
+                    continue;
+                }
+
+                let keys = &arm_keys[&arm_bb];
+                let mut phi_vals: Vec<PhiVal> = Vec::with_capacity(merge_phis.len());
+                let mut phis_ok = true;
+                for &(pid, phi_ty, phi_bits_opt) in &merge_phis {
+                    let pinst = func.insts[pid.index()];
+                    let mut found: Option<ValueId> = None;
+                    let mut count = 0usize;
+                    func.for_each_phi_incoming(&pinst, |pred, v| {
+                        if pred == arm_bb {
+                            found = Some(v);
+                            count += 1;
+                        }
+                    });
+                    if count != 1 {
+                        phis_ok = false;
+                        break;
+                    }
+                    let v = found.unwrap();
+                    let const_bits = phi_bits_opt.and_then(|pb| {
+                        const_int_of(func, v).map(|(b, _)| mask_bits(b, pb))
+                    });
+                    let matches_key = if v == scrut && phi_ty == scrut_ty {
+                        true
+                    } else if keys.len() == 1
+                        && let (Some(pb), Some(cb)) = (phi_bits_opt, const_bits)
+                        && pb <= 64
+                    {
+                        let k = keys[0];
+                        if pb >= scrut_bits {
+                            cb == k
+                        } else {
+                            cb == mask_bits(k, pb)
+                        }
+                    } else {
+                        false
+                    };
+                    phi_vals.push(PhiVal {
+                        val: v,
+                        const_bits,
+                        matches_key,
+                    });
+                }
+                if phis_ok {
+                    valid_arms.push(ArmInfo {
+                        bb: arm_bb,
+                        jump_id: arm_last,
+                        phi_vals,
+                    });
+                }
+            }
+
+            if valid_arms.len() < 2 {
+                continue;
+            }
+
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            enum PhiMergeMode {
+                Same(ValueId, Option<u128>),
+                Scrut,
+            }
+            struct ArmGroup {
+                members: Vec<usize>,
+                modes: Vec<PhiMergeMode>,
+            }
+            let mut groups: Vec<ArmGroup> = Vec::new();
+            for (ai, arm) in valid_arms.iter().enumerate() {
+                let mut placed = false;
+                for g in &mut groups {
+                    let mut next_modes = g.modes.clone();
+                    let mut ok = true;
+                    let rep_arm = &valid_arms[g.members[0]];
+                    for (pi, pv) in arm.phi_vals.iter().enumerate() {
+                        match g.modes[pi] {
+                            PhiMergeMode::Same(rv, rc) => {
+                                let same = rv == pv.val
+                                    || (rc.is_some() && rc == pv.const_bits);
+                                if same {
+                                    // Keep `Same`.
+                                } else if g.members.len() == 1
+                                    && rep_arm.phi_vals[pi].matches_key
+                                    && pv.matches_key
+                                {
+                                    next_modes[pi] = PhiMergeMode::Scrut;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            PhiMergeMode::Scrut => {
+                                if !pv.matches_key {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        g.modes = next_modes;
+                        g.members.push(ai);
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    let modes = arm
+                        .phi_vals
+                        .iter()
+                        .map(|pv| PhiMergeMode::Same(pv.val, pv.const_bits))
+                        .collect();
+                    groups.push(ArmGroup {
+                        members: vec![ai],
+                        modes,
+                    });
+                }
+            }
+
+            for g in groups {
+                if g.members.len() < 2 {
+                    continue;
+                }
+                let shared_arm = valid_arms[g.members[0]].bb;
+                let removed_bbs: FxHashSet<BlockId> = g.members[1..]
+                    .iter()
+                    .map(|&idx| valid_arms[idx].bb)
+                    .collect();
+
+                if let Some(sw_mut) = func.aux_switches.get_mut(sw_aux) {
+                    for &mut (_, ref mut tgt) in &mut sw_mut.cases {
+                        if removed_bbs.contains(tgt) {
+                            *tgt = shared_arm;
+                        }
+                    }
+                }
+                dirty_bw.insert(sw_bb);
+
+                for (pi, &(pid, phi_ty, phi_bits_opt)) in merge_phis.iter().enumerate() {
+                    if g.modes[pi] == PhiMergeMode::Scrut {
+                        let pb = phi_bits_opt.expect("Scrut mode requires int phi");
+                        let replacement = if phi_ty == scrut_ty {
+                            scrut
+                        } else {
+                            let cast_op = if pb > scrut_bits {
+                                Opcode::ZExt
+                            } else {
+                                Opcode::Trunc
+                            };
+                            let next_id = func.insts.len() as u32;
+                            let cv = func.alloc_value(next_id, phi_ty, ValueFlags::NONE);
+                            let (ops_start, ops_len) = func.push_operands(&[scrut.raw()]);
+                            func.insert_inst_before(
+                                sw_term_id,
+                                Inst {
+                                    op: cast_op,
+                                    flags: InstFlags::NONE,
+                                    result: cv,
+                                    ops_start,
+                                    ops_len,
+                                    aux: 0,
+                                },
+                            );
+                            cv
+                        };
+                        let pinst = func.insts[pid.index()];
+                        let (start, len) = operand_pool_span(func, &pinst);
+                        let mut k = 0;
+                        while k + 1 < len {
+                            if BlockId::new(func.operand_pool[start + k]) == shared_arm {
+                                func.operand_pool[start + k + 1] = replacement.raw();
+                            }
+                            k += 2;
+                        }
+                    }
+                }
+
+                for &idx in &g.members[1..] {
+                    let r_bb = valid_arms[idx].bb;
+                    let r_jmp = valid_arms[idx].jump_id;
+                    remove_phi_incoming(func, merge_bb, r_bb);
+                    replace_block_with_unreachable(func, r_bb, r_jmp, dirty_bw);
+                    touched[r_bb.index()] = true;
+                }
+                touched[shared_arm.index()] = true;
+                touched[merge_bb.index()] = true;
+                sw_modified = true;
+                changed = true;
+            }
+        }
+        if sw_modified {
+            touched[sw_bb.index()] = true;
+        }
+    }
+
+    changed
+}
+
+/// Evaluates a switch scrutinee defined in merge block `m` along predecessor edge `pred`
+/// to a constant integer `(bits, width)`.
+fn eval_switch_key_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    v: ValueId,
+    depth: u8,
+) -> Option<(u128, u8)> {
+    if let Some(c) = const_int_of(func, v) {
+        return Some(c);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def_idx = meta.def as usize;
+    let def_bb = func.inst_links.get(def_idx)?.block;
+    let inst = func.insts.get(def_idx)?;
+    if inst.op == Opcode::Phi {
+        if def_bb != m {
+            return None;
+        }
+        let mut inc: Option<ValueId> = None;
+        let mut count = 0usize;
+        func.for_each_phi_incoming(inst, |p, val| {
+            if p == pred {
+                inc = Some(val);
+                count += 1;
+            }
+        });
+        if count != 1 {
+            return None;
+        }
+        return eval_const_int_expr(func, inc?, depth - 1);
+    }
+    if def_bb != m {
+        return eval_const_int_expr(func, v, depth - 1);
+    }
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::Not if !ops.is_empty() => {
+            let (bits, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            Some((mask_bits(!bits, w), w))
+        }
+        Opcode::Trunc if !ops.is_empty() => {
+            let (bits, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let dw = meta.ty.int_bits()?;
+            Some((mask_bits(bits, dw), dw))
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            let (bits, sw) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let dw = meta.ty.int_bits()?;
+            Some((mask_bits(mask_bits(bits, sw), dw), dw))
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let (bits, sw) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let dw = meta.ty.int_bits()?;
+            Some((mask_bits(sign_extend_bits(bits, sw) as u128, dw), dw))
+        }
+        Opcode::And if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (b, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            Some((mask_bits(a & b, w), w))
+        }
+        Opcode::Or if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (b, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            Some((mask_bits(a | b, w), w))
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (b, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            Some((mask_bits(a ^ b, w), w))
+        }
+        Opcode::Add if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (b, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            Some((mask_bits(a.wrapping_add(b), w), w))
+        }
+        Opcode::Sub if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (b, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            Some((mask_bits(a.wrapping_sub(b), w), w))
+        }
+        Opcode::LShr if ops.len() >= 2 => {
+            let (a, w) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let (sh, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[1]), depth - 1)?;
+            if sh >= u128::from(w) {
+                return None;
+            }
+            Some((mask_bits(mask_bits(a, w) >> (sh as u32), w), w))
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let (c, _) = eval_switch_key_along_pred(func, m, pred, ValueId::new(ops[0]), depth - 1)?;
+            let pick = if c != 0 { ops[1] } else { ops[2] };
+            eval_switch_key_along_pred(func, m, pred, ValueId::new(pick), depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Jump-threads predecessors jumping into small pure `Phi` + `Switch` dispatch blocks
+/// (`<= 4` pure non-Phi instructions, e.g. `Field`-tag switches in `visit_map`) when the
+/// predecessor's incoming value resolves the `Switch` target to a compile-time constant.
+fn thread_phi_switch_blocks(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_dom: &mut Option<DomTree>,
+    shared_val_uses: &mut LazyValUses,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let num_blocks = func.blocks.len();
+    let mut candidate_merges: Vec<BlockId> = Vec::new();
+    for mi in 1..num_blocks {
+        let first = func.blocks[mi].first_inst;
+        if first.is_invalid() || func.insts[first.index()].op != Opcode::Phi {
+            continue;
+        }
+        let m_last = func.blocks[mi].last_inst;
+        if m_last.is_invalid() || func.insts[m_last.index()].op != Opcode::Switch {
+            continue;
+        }
+        let mut pure_ok = true;
+        let mut non_phi_count = 0u32;
+        let mut cur = first;
+        while cur.is_valid() && cur != m_last {
+            let op = func.insts[cur.index()].op;
+            if op.is_eh_pad()
+                || !matches!(
+                    op,
+                    Opcode::Phi
+                        | Opcode::ICmp
+                        | Opcode::Trunc
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Select
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Not
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::LShr
+                        | Opcode::ConstInt
+                        | Opcode::ConstZero
+                )
+            {
+                pure_ok = false;
+                break;
+            }
+            if op != Opcode::Phi {
+                non_phi_count += 1;
+                if non_phi_count > 4 {
+                    pure_ok = false;
+                    break;
+                }
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        if pure_ok {
+            candidate_merges.push(BlockId::from_usize(mi));
+        }
+    }
+    if candidate_merges.is_empty() {
+        return false;
+    }
+
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let mut any_reach = false;
+    for &m in &candidate_merges {
+        if cfg.is_reachable(m) {
+            any_reach = true;
+            break;
+        }
+    }
+    if !any_reach {
+        return false;
+    }
+
+    for &m in &candidate_merges {
+        if !cfg.is_reachable(m) {
+            continue;
+        }
+        let m_last = func.blocks[m.index()].last_inst;
+        let m_term = func.insts[m_last.index()];
+        let m_ops = func.inst_raw_operands(&m_term);
+        if m_ops.len() < 2 {
+            continue;
+        }
+        let scrut = ValueId::new(m_ops[0]);
+        let default_bb = BlockId::new(m_ops[1]);
+        let sw_cases: Vec<(u128, BlockId)> = match func.aux_switches.get(m_term.aux as usize) {
+            Some(sw_data) => sw_data.cases.clone(),
+            None => continue,
+        };
+
+        // Ensure `m` is not a natural loop header.
+        let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+        if cfg.preds(m).iter().any(|&mp| dom.dominates(m, mp)) {
+            continue;
+        }
+
+        // Ensure no value defined in `m` is used outside `m`.
+        let val_uses = shared_val_uses.get_or_build(func);
+        let mut ext_used = false;
+        for iid in func.block_insts(m) {
+            let res = func.insts[iid.index()].result;
+            if res.is_valid()
+                && let Some(uses) = val_uses.get(res.index())
+            {
+                for &(ubb, uiid) in uses {
+                    if ubb != m && func.inst_links[uiid.index()].block == ubb {
+                        ext_used = true;
+                        break;
+                    }
+                }
+            }
+            if ext_used {
+                break;
+            }
+        }
+        if ext_used {
+            continue;
+        }
+
+        for &pred in cfg.preds(m) {
+            if pred == m || !cfg.is_reachable(pred) {
+                continue;
+            }
+            let p_last = func.blocks[pred.index()].last_inst;
+            if p_last.is_invalid() {
+                continue;
+            }
+            let p_term = func.insts[p_last.index()];
+            let p_ops = func.inst_raw_operands(&p_term);
+            enum PredKind {
+                Jump,
+                BrTrue(u32, u32),
+                BrFalse(u32, u32),
+            }
+            let pred_kind = match p_term.op {
+                Opcode::Jump if p_ops.first() == Some(&m.raw()) => PredKind::Jump,
+                Opcode::Branch if p_ops.len() >= 3 => {
+                    let pc = p_ops[0];
+                    let pt = BlockId::new(p_ops[1]);
+                    let pf = BlockId::new(p_ops[2]);
+                    if pt == m && pf != m {
+                        PredKind::BrTrue(pc, p_ops[2])
+                    } else if pf == m && pt != m {
+                        PredKind::BrFalse(pc, p_ops[1])
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+
+            let Some((key_bits, key_w)) = eval_switch_key_along_pred(func, m, pred, scrut, 4)
+            else {
+                continue;
+            };
+            let mask = mask_bits(u128::MAX, key_w);
+            let target = sw_cases
+                .iter()
+                .find(|&&(k, _)| (k & mask) == (key_bits & mask))
+                .map_or(default_bb, |&(_, t)| t);
+
+            if target == m
+                || target == BlockId::new(0)
+                || block_has_eh_pad(func, target)
+                || cfg.preds(target).contains(&pred)
+            {
+                continue;
+            }
+
+            // Irreducibility guard matching `thread_correlated_branches`.
+            let mut reach_from_target: FxHashSet<BlockId> = FxHashSet::default();
+            let mut work = vec![target];
+            reach_from_target.insert(target);
+            while let Some(cur_b) = work.pop() {
+                for &succ in cfg.succs(cur_b) {
+                    if succ != m && cfg.is_reachable(succ) && reach_from_target.insert(succ) {
+                        work.push(succ);
+                    }
+                }
+            }
+            let m_in_cycle = cfg.preds(m).iter().any(|&mp| reach_from_target.contains(&mp));
+            if m_in_cycle && !reach_from_target.contains(&pred) {
+                continue;
+            }
+
+            // Verify any `Phi` incoming values from `m` in `target` dominate `pred`.
+            let mut target_phi_adds: Vec<(InstId, ValueId)> = Vec::new();
+            let mut phis_ok = true;
+            for tiid in func.block_insts(target) {
+                let tinst = func.insts[tiid.index()];
+                if tinst.op != Opcode::Phi {
+                    break;
+                }
+                let mut inc: Option<ValueId> = None;
+                let mut count = 0usize;
+                func.for_each_phi_incoming(&tinst, |p, v| {
+                    if p == m {
+                        inc = Some(v);
+                        count += 1;
+                    }
+                });
+                if count != 1 {
+                    phis_ok = false;
+                    break;
+                }
+                let v = inc.unwrap();
+                let dom_ok = func.value_meta(v).is_some_and(|meta| {
+                    if meta.flags.contains(ValueFlags::IS_PARAM) {
+                        true
+                    } else {
+                        func.inst_links
+                            .get(meta.def as usize)
+                            .is_some_and(|l| l.block.is_valid() && dom.dominates(l.block, pred))
+                    }
+                });
+                if !dom_ok {
+                    phis_ok = false;
+                    break;
+                }
+                target_phi_adds.push((tiid, v));
+            }
+            if !phis_ok {
+                continue;
+            }
+
+            // Apply the edge thread: redirect `pred -> m` to `pred -> target`.
+            match pred_kind {
+                PredKind::Jump => {
+                    let (ops_start, ops_len) = func.push_operands(&[target.raw()]);
+                    func.insts[p_last.index()].ops_start = ops_start;
+                    func.insts[p_last.index()].ops_len = ops_len;
+                }
+                PredKind::BrTrue(pc, pf_raw) => {
+                    let (ops_start, ops_len) = func.push_operands(&[pc, target.raw(), pf_raw]);
+                    func.insts[p_last.index()].ops_start = ops_start;
+                    func.insts[p_last.index()].ops_len = ops_len;
+                }
+                PredKind::BrFalse(pc, pt_raw) => {
+                    let (ops_start, ops_len) = func.push_operands(&[pc, pt_raw, target.raw()]);
+                    func.insts[p_last.index()].ops_start = ops_start;
+                    func.insts[p_last.index()].ops_len = ops_len;
+                }
+            }
+            dirty_bw.insert(pred);
+            remove_phi_incoming(func, m, pred);
+            for (phi_id, val) in target_phi_adds {
+                let mut ops = func.inst_raw_operands(&func.insts[phi_id.index()]).to_vec();
+                ops.push(pred.raw());
+                ops.push(val.raw());
+                let (ops_start, ops_len) = func.push_operands(&ops);
+                func.insts[phi_id.index()].ops_start = ops_start;
+                func.insts[phi_id.index()].ops_len = ops_len;
+            }
+            return true;
+        }
+    }
+
+    false
+}
+
 // 6. Safe correlated branch jump threading
 // ---------------------------------------------------------------------------
 
@@ -3654,10 +4525,12 @@ fn is_pure_branch_only_block(
                     | Opcode::And
                     | Opcode::Or
                     | Opcode::Not
+                    | Opcode::Xor
                     | Opcode::LShr
                     | Opcode::Shl
                     | Opcode::Bitcast
                     | Opcode::ZExt
+                    | Opcode::Trunc
                     | Opcode::ICmp
                     | Opcode::FCmp
             )
@@ -3792,6 +4665,162 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
             .all(|(&xa, &xb)| same_pure_val(func, xa, xb, depth - 1))
     }
     let same_val = |a: u32, b: u32| -> bool { same_pure_val(func, a, b, 4) };
+    let swap_icmp = |p: ICmpPred| -> ICmpPred {
+        match p {
+            ICmpPred::Eq => ICmpPred::Eq,
+            ICmpPred::Ne => ICmpPred::Ne,
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            ICmpPred::Ult => ICmpPred::Ugt,
+            ICmpPred::Ule => ICmpPred::Uge,
+            ICmpPred::Ugt => ICmpPred::Ult,
+            ICmpPred::Uge => ICmpPred::Ule,
+        }
+    };
+    // Recognize canonical bit-level `f64`/`f32::is_finite` shapes even when one arm
+    // uses `and 0x7ff... == 0x7ff...`, another uses `(>> 52) & 0x7ff == 0x7ff`, and
+    // another uses `(<< 1) >=u (0x7ff << 53)` (including `mant == 0`-first diamonds).
+    let match_float_is_finite_cond = |c: ValueId| -> Option<(u32, bool)> {
+        let meta = func.value_meta(c)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        if inst.op != Opcode::ICmp {
+            return None;
+        }
+        let pred = ICmpPred::from_u16(inst.aux)?;
+        let ops = func.inst_raw_operands(inst);
+        if ops.len() < 2 {
+            return None;
+        }
+        let va = ValueId::new(ops[0]);
+        let vb = ValueId::new(ops[1]);
+        let (lhs, rhs_c, pred) = if let Some((k, _)) = const_int_of(func, vb) {
+            (va, k, pred)
+        } else if let Some((k, _)) = const_int_of(func, va) {
+            (vb, k, swap_icmp(pred))
+        } else {
+            return None;
+        };
+        let lhs_ty = func.value_type(lhs)?;
+        let (exp_mask_shifted, exp_mask_raw, shift, abs_mask, shl_thresh) = match lhs_ty {
+            TypeId::I64 => (
+                0x7ff0_0000_0000_0000u128,
+                0x7ffu128,
+                52u128,
+                0x7fff_ffff_ffff_ffffu128,
+                0x7ffu128 << 53,
+            ),
+            TypeId::I32 => (
+                0x7f80_0000u128,
+                0xffu128,
+                23u128,
+                0x7fff_ffffu128,
+                0xffu128 << 24,
+            ),
+            _ => return None,
+        };
+        let peel_abs_and_bitcast = |mut v: ValueId| -> u32 {
+            if let Some(m) = func.value_meta(v)
+                && !m.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(di) = func.insts.get(m.def as usize)
+                && di.op == Opcode::And
+            {
+                let dops = func.inst_raw_operands(di);
+                if dops.len() >= 2 {
+                    let da = ValueId::new(dops[0]);
+                    let db = ValueId::new(dops[1]);
+                    if const_int_of(func, db).is_some_and(|(k, _)| (k & abs_mask) == abs_mask) {
+                        v = da;
+                    } else if const_int_of(func, da)
+                        .is_some_and(|(k, _)| (k & abs_mask) == abs_mask)
+                    {
+                        v = db;
+                    }
+                }
+            }
+            if let Some(m) = func.value_meta(v)
+                && !m.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(di) = func.insts.get(m.def as usize)
+                && di.op == Opcode::Bitcast
+                && let Some(&src) = func.inst_raw_operands(di).first()
+            {
+                let sv = ValueId::new(src);
+                let want_fty = if lhs_ty == TypeId::I64 {
+                    TypeId::F64
+                } else {
+                    TypeId::F32
+                };
+                if func.value_type(sv) == Some(want_fty) {
+                    return sv.raw();
+                }
+            }
+            v.raw()
+        };
+        let lmeta = func.value_meta(lhs)?;
+        if lmeta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let linst = func.insts.get(lmeta.def as usize)?;
+        let lops = func.inst_raw_operands(linst);
+        if lops.len() < 2 {
+            return None;
+        }
+        let is_eq = match pred {
+            ICmpPred::Eq => true,
+            ICmpPred::Ne => false,
+            ICmpPred::Uge if rhs_c == shl_thresh && linst.op == Opcode::Shl => {
+                if const_int_of(func, ValueId::new(lops[1])).is_some_and(|(k, _)| k == 1) {
+                    return Some((peel_abs_and_bitcast(ValueId::new(lops[0])), false));
+                }
+                return None;
+            }
+            ICmpPred::Ult if rhs_c == shl_thresh && linst.op == Opcode::Shl => {
+                if const_int_of(func, ValueId::new(lops[1])).is_some_and(|(k, _)| k == 1) {
+                    return Some((peel_abs_and_bitcast(ValueId::new(lops[0])), true));
+                }
+                return None;
+            }
+            _ => return None,
+        };
+        if linst.op == Opcode::And {
+            let (inner, mval) = if let Some((k, _)) = const_int_of(func, ValueId::new(lops[1])) {
+                (ValueId::new(lops[0]), k)
+            } else if let Some((k, _)) = const_int_of(func, ValueId::new(lops[0])) {
+                (ValueId::new(lops[1]), k)
+            } else {
+                return None;
+            };
+            if mval == exp_mask_shifted && rhs_c == exp_mask_shifted {
+                return Some((peel_abs_and_bitcast(inner), !is_eq));
+            }
+            if mval == exp_mask_raw
+                && rhs_c == exp_mask_raw
+                && let Some(im) = func.value_meta(inner)
+                && !im.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(ii) = func.insts.get(im.def as usize)
+                && ii.op == Opcode::LShr
+            {
+                let iops = func.inst_raw_operands(ii);
+                if iops.len() >= 2
+                    && const_int_of(func, ValueId::new(iops[1])).is_some_and(|(k, _)| k == shift)
+                {
+                    return Some((peel_abs_and_bitcast(ValueId::new(iops[0])), !is_eq));
+                }
+            }
+        }
+        None
+    };
+    if let (Some((s1, fin1)), Some((s2, fin2))) = (
+        match_float_is_finite_cond(c1),
+        match_float_is_finite_cond(c2),
+    ) && same_val(s1, s2)
+    {
+        return Some(fin1 != fin2);
+    }
     let same_fval = |a: u32, b: u32| -> bool {
         let (va, vb) = (ValueId::new(a), ValueId::new(b));
         if va == vb {
@@ -3813,20 +4842,6 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
             }
         };
         matches!((fbits(va), fbits(vb)), (Some((ba, ta)), Some((bb, tb))) if ba == bb && ta == tb)
-    };
-    let swap_icmp = |p: ICmpPred| -> ICmpPred {
-        match p {
-            ICmpPred::Eq => ICmpPred::Eq,
-            ICmpPred::Ne => ICmpPred::Ne,
-            ICmpPred::Slt => ICmpPred::Sgt,
-            ICmpPred::Sle => ICmpPred::Sge,
-            ICmpPred::Sgt => ICmpPred::Slt,
-            ICmpPred::Sge => ICmpPred::Sle,
-            ICmpPred::Ult => ICmpPred::Ugt,
-            ICmpPred::Ule => ICmpPred::Uge,
-            ICmpPred::Ugt => ICmpPred::Ult,
-            ICmpPred::Uge => ICmpPred::Ule,
-        }
     };
 
     match i1.op {
@@ -9410,6 +10425,382 @@ mod tests {
                     wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_folds_const_expr_branches() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "const_expr_br",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            let bb1 = fb.create_block();
+            let bb2 = fb.create_block();
+            let bb3 = fb.create_block();
+            let dead = fb.create_block();
+            fb.switch_to_block(bb0);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let trunc_false = fb.cast(Opcode::Trunc, c2, TypeId::I1);
+            fb.branch(trunc_false, dead, bb1);
+
+            fb.switch_to_block(bb1);
+            let c0 = fb.const_zero(TypeId::I1);
+            let not_f = fb.unop(Opcode::Not, InstFlags::NONE, c0);
+            fb.branch(not_f, bb2, dead);
+
+            fb.switch_to_block(bb2);
+            let z_t = fb.cast(Opcode::ZExt, c0, TypeId::I64);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let eq_f = fb.icmp(ICmpPred::Eq, z_t, c10);
+            fb.branch(eq_f, dead, bb3);
+
+            fb.switch_to_block(bb3);
+            let r = fb.add(x, c2);
+            fb.ret(&[r]);
+
+            fb.switch_to_block(dead);
+            let c99 = fb.const_int(TypeId::I64, 99);
+            fb.ret(&[c99]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        assert_eq!(
+            module.defined_func(fid).unwrap().blocks.len(),
+            1,
+            "all constant-expr branches must fold to a single block"
+        );
+    }
+
+    #[test]
+    fn cfg_simplify_collapses_identity_switch_arms_and_threads_phi_switch() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // 1. Identity switch arms (`b't' => b't', b'r' => b'r', b'n' => b'n', b'"' => b'"'`).
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "identity_sw",
+            vec![TypeId::I8],
+            vec![TypeId::I8],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let b = fb.param(0);
+            let bb0 = fb.create_block();
+            let a_t = fb.create_block();
+            let a_r = fb.create_block();
+            let a_n = fb.create_block();
+            let a_q = fb.create_block();
+            let def = fb.create_block();
+            let merge = fb.create_block();
+            fb.switch_to_block(bb0);
+            fb.switch(
+                b,
+                def,
+                vec![
+                    (u128::from(b't'), a_t),
+                    (u128::from(b'r'), a_r),
+                    (u128::from(b'n'), a_n),
+                    (u128::from(b'"'), a_q),
+                ],
+            );
+            let mut incs = Vec::new();
+            for (abb, ch) in [(a_t, b't'), (a_r, b'r'), (a_n, b'n'), (a_q, b'"')] {
+                fb.switch_to_block(abb);
+                let cv = fb.const_int(TypeId::I8, u128::from(ch));
+                incs.push((abb, cv));
+                fb.jump(merge);
+            }
+            fb.switch_to_block(def);
+            let cz = fb.const_zero(TypeId::I8);
+            incs.push((def, cz));
+            fb.jump(merge);
+            fb.switch_to_block(merge);
+            let (_, out) = fb.phi(TypeId::I8, &incs);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let before_vals: Vec<_> = b"trn\"x"
+            .iter()
+            .copied()
+            .map(|ch| {
+                wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default())
+                    .run(fid, &[wz_ir::InterpValue::int(u128::from(ch), 8)])
+                    .unwrap()
+            })
+            .collect();
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let has_switch = (0..f.blocks.len()).any(|bi| {
+            f.block_insts(BlockId::from_usize(bi))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Switch)
+        });
+        assert!(
+            !has_switch,
+            "identity 4-case switch should collapse into 1 shared arm and lower to bit-test"
+        );
+        for (ch, want) in b"trn\"x".iter().copied().zip(before_vals) {
+            let got = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default())
+                .run(fid, &[wz_ir::InterpValue::int(u128::from(ch), 8)])
+                .unwrap();
+            assert_eq!(got.status, want.status);
+            assert_eq!(got.memory_digest, want.memory_digest);
+        }
+
+        // 2. `Phi` + `Switch` jump threading (Field-tag dispatch).
+        let mut mb2 = ModuleBuilder::new(target);
+        let fid2 = mb2.declare_function(
+            "phi_sw_thread",
+            vec![TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb2.build_function(fid2);
+            let flag = fb.param(0);
+            let bb0 = fb.create_block();
+            let p1 = fb.create_block();
+            let p2 = fb.create_block();
+            let disp = fb.create_block();
+            let c0_bb = fb.create_block();
+            let c1_bb = fb.create_block();
+            let def_bb = fb.create_block();
+            fb.switch_to_block(bb0);
+            fb.branch(flag, p1, p2);
+            fb.switch_to_block(p1);
+            let t0 = fb.const_int(TypeId::I8, 0);
+            fb.jump(disp);
+            fb.switch_to_block(p2);
+            let t1 = fb.const_int(TypeId::I8, 1);
+            fb.jump(disp);
+            fb.switch_to_block(disp);
+            let (_, tag) = fb.phi(TypeId::I8, &[(p1, t0), (p2, t1)]);
+            fb.switch(tag, def_bb, vec![(0, c0_bb), (1, c1_bb)]);
+            fb.switch_to_block(c0_bb);
+            let r0 = fb.const_int(TypeId::I64, 11);
+            fb.ret(&[r0]);
+            fb.switch_to_block(c1_bb);
+            let r1 = fb.const_int(TypeId::I64, 22);
+            fb.ret(&[r1]);
+            fb.switch_to_block(def_bb);
+            let r2 = fb.const_int(TypeId::I64, 33);
+            fb.ret(&[r2]);
+            fb.finish();
+        }
+        let mut mod2 = mb2.finish();
+        CfgSimplifyPass
+            .run(
+                mod2.defined_func_mut(fid2).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&mod2, fid2).unwrap();
+        for (fl, want) in [(true, 11i64), (false, 22i64)] {
+            let res = wz_ir::Interpreter::new(&mod2, wz_ir::InterpConfig::default())
+                .run(fid2, &[wz_ir::InterpValue::bool_val(fl)])
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
+            );
+        }
+        let f2 = mod2.defined_func(fid2).unwrap();
+        let has_sw2 = (0..f2.blocks.len()).any(|bi| {
+            f2.block_insts(BlockId::from_usize(bi))
+                .any(|iid| f2.insts[iid.index()].op == Opcode::Switch)
+        });
+        assert!(!has_sw2, "Phi+Switch dispatch must thread away completely");
+    }
+
+    #[test]
+    fn cfg_simplify_folds_mant_zero_first_mixed_is_finite_diamond() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "mant_first_mixed",
+            vec![TypeId::F64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let f = fb.param(0);
+            let bb0 = fb.create_block();
+            let bb_m0 = fb.create_block();
+            let bb_m1 = fb.create_block();
+            let bb_nonfin = fb.create_block();
+            let bb_fin = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let bits = fb.cast(Opcode::Bitcast, f, TypeId::I64);
+            let man_mask = fb.const_int(TypeId::I64, 0x000f_ffff_ffff_ffff);
+            let mant = fb.binop(Opcode::And, InstFlags::NONE, bits, man_mask);
+            let z = fb.const_zero(TypeId::I64);
+            let mant_zero = fb.icmp(ICmpPred::Eq, mant, z);
+            fb.branch(mant_zero, bb_m0, bb_m1);
+
+            // Arm 1: `(bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000`.
+            fb.switch_to_block(bb_m0);
+            let em1 = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+            let exp1 = fb.binop(Opcode::And, InstFlags::NONE, bits, em1);
+            let c1 = fb.icmp(ICmpPred::Eq, exp1, em1);
+            fb.branch(c1, bb_nonfin, bb_fin);
+
+            // Arm 2: `((bits >> 52) & 0x7ff) != 0x7ff` (inverted + shifted shape).
+            fb.switch_to_block(bb_m1);
+            let sh52 = fb.const_int(TypeId::I64, 52);
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, bits, sh52);
+            let em2 = fb.const_int(TypeId::I64, 0x7ff);
+            let exp2 = fb.binop(Opcode::And, InstFlags::NONE, shr, em2);
+            let c2 = fb.icmp(ICmpPred::Ne, exp2, em2);
+            fb.branch(c2, bb_fin, bb_nonfin);
+
+            fb.switch_to_block(bb_nonfin);
+            let r0 = fb.const_zero(TypeId::I64);
+            fb.ret(&[r0]);
+            fb.switch_to_block(bb_fin);
+            let r1 = fb.const_int(TypeId::I64, 1);
+            fb.ret(&[r1]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        assert_eq!(
+            module.defined_func(fid).unwrap().blocks.len(),
+            3,
+            "mant==0-first mixed is_finite diamond must collapse into 1 branch"
+        );
+        for (v, want) in [
+            (0.0f64, 1i64),
+            (-1.5, 1),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (f64::NAN, 0),
+        ] {
+            let res = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default())
+                .run(fid, &[wz_ir::InterpValue::f64(v)])
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)])
+            );
+        }
+
+        // Negative regression: `ICmp(Uge, 0xffe0..., bits << 1)` is `!is_nan`, NOT `!is_finite`.
+        // Must NOT fold with `is_finite` (`±Inf` differs!).
+        let mut mb2 = ModuleBuilder::new(target);
+        let fid2 = mb2.declare_function(
+            "neg_is_nan_vs_is_finite_diamond",
+            vec![TypeId::F64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb2.build_function(fid2);
+            let f = fb.param(0);
+            let flag = fb.param(1);
+            let bb0 = fb.create_block();
+            let bb_a = fb.create_block();
+            let bb_b = fb.create_block();
+            let bb_yes = fb.create_block();
+            let bb_no = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let bits = fb.cast(Opcode::Bitcast, f, TypeId::I64);
+            fb.branch(flag, bb_a, bb_b);
+
+            // Arm A: `0xffe0_0000_0000_0000 >=u (bits << 1)` -> `!is_nan(f)` (true for ±Inf!)
+            fb.switch_to_block(bb_a);
+            let one = fb.const_int(TypeId::I64, 1);
+            let sh = fb.binop(Opcode::Shl, InstFlags::NONE, bits, one);
+            let thresh = fb.const_int(TypeId::I64, 0x7ffu128 << 53);
+            let not_nan = fb.icmp(ICmpPred::Uge, thresh, sh);
+            fb.branch(not_nan, bb_yes, bb_no);
+
+            // Arm B: `(bits & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000` -> `is_finite(f)` (false for ±Inf!)
+            fb.switch_to_block(bb_b);
+            let em = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+            let exp = fb.binop(Opcode::And, InstFlags::NONE, bits, em);
+            let is_fin = fb.icmp(ICmpPred::Ne, exp, em);
+            fb.branch(is_fin, bb_yes, bb_no);
+
+            fb.switch_to_block(bb_yes);
+            let r1 = fb.const_int(TypeId::I64, 1);
+            fb.ret(&[r1]);
+            fb.switch_to_block(bb_no);
+            let r0 = fb.const_zero(TypeId::I64);
+            fb.ret(&[r0]);
+            fb.finish();
+        }
+        let mut mod2 = mb2.finish();
+        CfgSimplifyPass
+            .run(
+                mod2.defined_func_mut(fid2).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&mod2, fid2).unwrap();
+        for (v, flag, want) in [
+            (f64::INFINITY, true, 1i64),
+            (f64::INFINITY, false, 0i64),
+            (f64::NAN, true, 0i64),
+            (f64::NAN, false, 0i64),
+            (1.0, true, 1i64),
+            (1.0, false, 1i64),
+        ] {
+            let res = wz_ir::Interpreter::new(&mod2, wz_ir::InterpConfig::default())
+                .run(
+                    fid2,
+                    &[wz_ir::InterpValue::f64(v), wz_ir::InterpValue::bool_val(flag)],
+                )
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)]),
+                "neg_is_nan_vs_is_finite_diamond mismatch for v={v} flag={flag}"
+            );
         }
     }
 }
