@@ -35,7 +35,7 @@ enum ParsedConstraint {
 }
 
 #[derive(Copy, Clone, Debug)]
-enum ArgSlot {
+pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: GprSize },
     Vec { op_idx: u16, default_width: VecWidth },
     Const(i128),
@@ -396,11 +396,9 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     if template_uses_wide_avx {
         ctx.vcode.uses_wide_avx = true;
     }
-    // `vzeroupper` zeroes bits [511:128] of `ymm0..ymm15`/`zmm0..zmm15`.
+    // `vzeroupper`/`vzeroall` clobber upper/full YMM/ZMM state.
     if ctx.features.supports_avx()
-        && insts
-            .iter()
-            .any(|ai| matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)))
+        && insts.iter().any(|ai| matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)) || matches!(ai, AsmInst::Ext(e) if super::asm_x86_ext::is_vzeroall(e)))
     {
         for n in 0..16u8 {
             if n == SCRATCH_VEC_IDX {
@@ -431,6 +429,14 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         {
             let guard = ctx.vcode.new_vreg(RegClass::Vec128);
             m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(preg_xmm(n))));
+        }
+    }
+    if ctx.features.supports_avx512()
+        && ctx.features.avx512vl
+        && insts.iter().any(super::asm_x86_ext::inst_requires_low16_vec)
+    {
+        for n in 16..32u8 {
+            m_ops.push(Operand::EarlyClobber(ctx.vcode.new_vreg(RegClass::Vec128), Constraint::Fixed(preg_xmm(n))));
         }
     }
 
@@ -580,6 +586,7 @@ fn collect_literal_fixed_regs(
             record_literal_vec(*src2, out_vec_banks);
             record_literal_vec(*src3, out_vec_banks);
         }
+        AsmInst::Ext(e) => super::asm_x86_ext::collect_ext_literal_fixed_regs(e, out_gprs, out_vec_banks, uses_wide_avx),
     }
 }
 
@@ -970,6 +977,9 @@ fn parse_statement(
                 "inline asm prefix on 0-operand instruction `{stmt}`"
             )));
         }
+        if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(&lower_mnem, None, &[], prefixes, att_syntax, slots)? {
+            return Ok(AsmInst::Ext(ext));
+        }
         let zero = match lower_mnem.as_str() {
             "nop" => AsmZeroOp::Nop,
             "pause" => AsmZeroOp::Pause,
@@ -1001,6 +1011,9 @@ fn parse_statement(
     };
 
     let raw_operands = split_operands(rest);
+    if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(mnem, att_size, &raw_operands, prefixes, att_syntax, slots)? {
+        return Ok(AsmInst::Ext(ext));
+    }
     if raw_operands.len() == 1 {
         if mnem == "int" {
             if !prefixes.is_empty() {
@@ -1857,7 +1870,7 @@ fn split_operands(s: &str) -> Vec<&str> {
     parts
 }
 
-fn parse_operand(
+pub(super) fn parse_operand(
     raw: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
@@ -2059,7 +2072,7 @@ fn parse_intel_mem_inner(inner: &str, slots: &[ArgSlot]) -> Result<(AsmRegRef, i
     }
 }
 
-fn parse_reg_token(
+pub(super) fn parse_reg_token(
     raw: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
@@ -2095,7 +2108,7 @@ fn parse_reg_token(
     }
 }
 
-fn parse_placeholder(s: &str) -> Option<(usize, Option<char>)> {
+pub(super) fn parse_placeholder(s: &str) -> Option<(usize, Option<char>)> {
     let inner = s
         .strip_prefix("${")
         .or_else(|| s.strip_prefix('{'))?
@@ -2173,7 +2186,7 @@ fn parse_vec_reg_token(raw: &str, att_syntax: bool) -> Option<(AsmVecRegRef, Vec
     None
 }
 
-fn parse_int_literal(raw: &str) -> Result<i64, CodegenError> {
+pub(super) fn parse_int_literal(raw: &str) -> Result<i64, CodegenError> {
     let s = raw.trim();
     let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
         (true, rest.trim())

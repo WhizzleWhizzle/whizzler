@@ -3631,6 +3631,11 @@ fn emit_inline_asm(
                 let s3 = resolve_asm_vec_reg(ctx, inst, *src3)?;
                 asm.vex_fma4_reg(*width, *opcode, d, s1, s2, s3)?;
             }
+            AsmInst::Ext(ext) => {
+                let mut rg = |r| resolve_asm_reg(ctx, inst, r);
+                let mut rv = |v| resolve_asm_vec_reg(ctx, inst, v);
+                crate::isel::asm_x86_ext::emit_ext_asm(asm, &mut rg, &mut rv, ext)?;
+            }
         }
     }
     if data.noreturn {

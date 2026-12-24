@@ -13,6 +13,8 @@
 //! Anything else (SIMD vectors, `f16`/`f128`, EH, inline asm, ...) fails closed.
 
 mod asm;
+mod asm_neon_ext;
+mod asm_neon_ldst;
 mod call;
 mod float;
 mod int;

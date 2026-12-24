@@ -44,6 +44,9 @@ pub fn backend_failure(exit: Option<i32>, signalled: bool, stderr: &[u8]) -> Opt
     if exit == Some(101) && text.contains("panicked at") {
         return Some("panicked");
     }
+    if text.contains("[wz-fallback:unsupported-intrinsic]") {
+        return Some("unsupported LLVM intrinsic");
+    }
     let assembler = text.contains("error: unknown directive")
         || text.contains("error: invalid instruction")
         || (text.contains("assembler") && text.contains("error:"));
@@ -78,5 +81,27 @@ mod tests {
         assert_eq!(backend_failure(Some(101), false, b"thread 'rustc' panicked at src/x.rs"), Some("panicked"));
         assert_eq!(backend_failure(None, true, b""), Some("killed by a signal"));
         assert_eq!(backend_failure(Some(1), false, b"error: couldn't load codegen backend /x.dylib"), Some("the plugin failed to load"));
+    }
+
+    #[test]
+    fn unsupported_llvm_intrinsic_requires_opt_in_fallback_marker() {
+        assert_eq!(
+            backend_failure(
+                Some(1),
+                false,
+                b"error: wz-mir: unsupported LLVM intrinsic `llvm.aarch64.neon.foo` for target `aarch64` (set WHIZZLER_FALLBACK=llvm to retry this crate with LLVM)\n",
+            ),
+            None,
+            "default fail-closed diagnostic must not trigger LLVM fallback",
+        );
+        assert_eq!(
+            backend_failure(
+                Some(1),
+                false,
+                b"error: wz-mir: unsupported LLVM intrinsic `llvm.aarch64.neon.foo` for target `aarch64` [wz-fallback:unsupported-intrinsic]\n",
+            ),
+            Some("unsupported LLVM intrinsic"),
+            "explicit opt-in marker must trigger crate-level LLVM fallback",
+        );
     }
 }

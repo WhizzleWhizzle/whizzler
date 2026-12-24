@@ -36,6 +36,7 @@ pub mod delta_compile;
 pub mod driver;
 pub mod fast_deps;
 pub mod intrinsics;
+pub(crate) mod llvm_intrinsics;
 pub mod lto;
 pub mod pre_lto;
 pub mod pruning_loader;
@@ -45,6 +46,7 @@ pub mod rustc_compat;
 pub mod simd;
 pub mod timings;
 pub mod types;
+pub(crate) mod vendor_intrinsics;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 

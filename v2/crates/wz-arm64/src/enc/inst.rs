@@ -397,7 +397,7 @@ impl PstateField {
     }
 }
 
-/// Scalar FP one-source operations.
+/// Scalar FP one-source operations (plus scalar Advanced SIMD unary FP/convert ops).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FpUnaryOp {
     Fmov,
@@ -411,9 +411,22 @@ pub enum FpUnaryOp {
     Frinta,
     Frintx,
     Frinti,
+    /// Scalar Advanced SIMD two-register miscellaneous ops (`s`/`d` -> `s`/`d`).
+    Frecpe,
+    Frsqrte,
+    Fcvtns,
+    Fcvtnu,
+    Fcvtas,
+    Fcvtau,
+    Fcvtms,
+    Fcvtmu,
+    Fcvtps,
+    Fcvtpu,
+    Fcvtzs,
+    Fcvtzu,
 }
 
-/// Scalar FP two-source operations.
+/// Scalar FP two-source operations (plus scalar Advanced SIMD step ops).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FpBinOp {
     Fmul,
@@ -425,6 +438,9 @@ pub enum FpBinOp {
     Fmaxnm,
     Fminnm,
     Fnmul,
+    /// Scalar Advanced SIMD three-same step ops (`s`/`d`).
+    Frecps,
+    Frsqrts,
 }
 
 /// Scalar FP three-source operations.
@@ -505,9 +521,15 @@ pub enum VecBinOp {
     Fmin,
     Fmaxnm,
     Fminnm,
+    Fmaxp,
+    Fminp,
+    Fmaxnmp,
+    Fminnmp,
     Fmla,
     Fmls,
     Faddp,
+    Frecps,
+    Frsqrts,
     Fcmeq,
     Fcmge,
     Fcmgt,
@@ -568,8 +590,18 @@ pub enum VecUnOp {
     Frinti,
     Fcvtzs,
     Fcvtzu,
+    Fcvtns,
+    Fcvtnu,
+    Fcvtas,
+    Fcvtau,
+    Fcvtms,
+    Fcvtmu,
+    Fcvtps,
+    Fcvtpu,
     Scvtf,
     Ucvtf,
+    Frecpe,
+    Frsqrte,
 }
 
 /// Advanced SIMD across-lanes reductions.

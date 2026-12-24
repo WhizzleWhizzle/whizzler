@@ -353,6 +353,9 @@ impl Lower<'_> {
     }
 
     pub(crate) fn lower_int_to_fp(&mut self, signed: bool, a: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        if self.ty(a).is_vec() || self.ty(res).is_vec() {
+            return self.lower_vec_int_to_fp(signed, a, res);
+        }
         let orig_size = fp_size(self.ty(res))?;
         let sty = self.ty(a);
         let bits = int_bits(sty).ok_or_else(|| CodegenError::unsupported(&format!("int-to-float from {sty}")))?;
@@ -405,6 +408,9 @@ impl Lower<'_> {
     /// `fcvtz{s,u}` saturate and map NaN to 0 (Rust `as` semantics) for 32/64-bit
     /// results; narrower results are clamped explicitly.
     pub(crate) fn lower_fp_to_int(&mut self, signed: bool, _sat: bool, a: ValueId, res: ValueId) -> Result<(), CodegenError> {
+        if self.ty(a).is_vec() || self.ty(res).is_vec() {
+            return self.lower_vec_fp_to_int(signed, a, res);
+        }
         let orig_size = fp_size(self.ty(a))?;
         let dty = self.ty(res);
         let bits = int_bits(dty).ok_or_else(|| CodegenError::unsupported(&format!("float-to-int to {dty}")))?;
@@ -613,6 +619,56 @@ mod tests {
                     })
                 )),
                 "signed {narrow} -> f64 should convert from sign-extended X register"
+            );
+        }
+    }
+
+    #[test]
+    fn vec_fp_to_int_sat_lowers_to_neon_fcvtzs_fcvtzu() {
+        use crate::enc::{VArr, VecUnOp};
+
+        for (op, src, dst, want_op, want_arr) in [
+            (Opcode::FPToSISat, TypeId::V128_F32, TypeId::V128_I32, VecUnOp::Fcvtzs, VArr::S4),
+            (Opcode::FPToUISat, TypeId::V128_F32, TypeId::V128_I32, VecUnOp::Fcvtzu, VArr::S4),
+            (Opcode::FPToSISat, TypeId::V128_F64, TypeId::V128_I64, VecUnOp::Fcvtzs, VArr::D2),
+            (Opcode::FPToUISat, TypeId::V128_F64, TypeId::V128_I64, VecUnOp::Fcvtzu, VArr::D2),
+        ] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![src], vec![dst], CallingConv::Aapcs64);
+            let fid = m.define_function("vec_fptoint", sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let bb = f.create_block();
+                let x = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(bb);
+                let out = fb.cast(op, x, dst);
+                fb.ret(&[out]);
+            }
+            let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+            let ctx = ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: func_syms.len() as u32,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            let mi = ModuleInfo::new(&m, &ctx);
+            let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+                .expect("vector FPToSISat/FPToUISat should lower");
+            assert!(
+                lowered.vcode.insts.iter().any(|vi| matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::VecUnary { op: got_op, arr: got_arr, .. })
+                        if got_op == want_op && got_arr == want_arr
+                )),
+                "expected {want_op:?}.{want_arr:?} for {op:?} {src} -> {dst}"
             );
         }
     }
