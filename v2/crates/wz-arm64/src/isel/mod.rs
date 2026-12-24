@@ -145,6 +145,8 @@ pub struct ModuleInfo<'a> {
     pub extern_data: &'a [bool],
     pub pic: bool,
     pub helpers: Vec<Helper>,
+    /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
+    pub copy_dyn_32_sym: Option<SymRef>,
     pub next_free_sym: u32,
 }
 
@@ -204,6 +206,13 @@ impl<'a> ModuleInfo<'a> {
                 }
             })
             .collect();
+        let copy_dyn_32_sym = if ctx.patchable_min_prefix == 0 {
+            let sym = SymRef(next);
+            next += 1;
+            Some(sym)
+        } else {
+            None
+        };
         Self {
             m,
             func_syms: ctx.func_syms,
@@ -211,6 +220,7 @@ impl<'a> ModuleInfo<'a> {
             extern_data: ctx.extern_data,
             pic: ctx.pic,
             helpers,
+            copy_dyn_32_sym,
             next_free_sym: next,
         }
     }
@@ -2381,10 +2391,28 @@ impl<'a> Lower<'a> {
                 let Some(def) = self.def_inst(lhs) else {
                     continue;
                 };
+                let aops = self.f.inst_raw_operands(def);
+                if def.op == Opcode::Trunc && bits == 1 && aops.len() == 1 {
+                    let src = ValueId::new(aops[0]);
+                    if self.ty(src).is_vec()
+                        || int_bits(self.ty(src)).is_none_or(|sb| sb == 0 || sb > 64)
+                        || self.is_fused(src)
+                    {
+                        continue;
+                    }
+                    let nonzero = if c == 0 {
+                        pred == wz_ir::ICmpPred::Ne
+                    } else {
+                        pred == wz_ir::ICmpPred::Eq
+                    };
+                    let fused_trunc = (self.uses.get(lhs.index()).copied().unwrap_or(0) == 1
+                        && self.in_block(lhs, bb))
+                        .then_some(lhs);
+                    return Some((src, 0, nonzero, fused_trunc));
+                }
                 if def.op != Opcode::And {
                     continue;
                 }
-                let aops = self.f.inst_raw_operands(def);
                 if aops.len() < 2 {
                     continue;
                 }
@@ -2428,6 +2456,54 @@ impl<'a> Lower<'a> {
             return Some((b, bits - 1, pred == wz_ir::ICmpPred::Sgt, None));
         }
         None
+    }
+
+    /// Unwraps `Trunc(src, i1)` and `And(src, 1)` chains when emitting a bit-0-only
+    /// `tbz`/`tbnz ..., #0` branch so the redundant mask/trunc is skipped (and dead
+    /// single-use defs are reclaimed by VCode DCE). Never used for `cbz`/`cbnz`/`cmp`.
+    fn strip_brbit0_src(&self, mut v: ValueId) -> ValueId {
+        if self.is_o0 {
+            return v;
+        }
+        for _ in 0..4 {
+            let Some(def) = self.def_inst(v) else {
+                break;
+            };
+            let ops = self.f.inst_raw_operands(def);
+            let next = match def.op {
+                Opcode::Trunc if self.ty(v) == TypeId::I1 && ops.len() == 1 => {
+                    let src = ValueId::new(ops[0]);
+                    (!self.ty(src).is_vec()
+                        && int_bits(self.ty(src)).is_some_and(|sb| sb > 0 && sb <= 64))
+                    .then_some(src)
+                }
+                Opcode::And if ops.len() == 2 && !self.ty(v).is_vec() => {
+                    let Some(bits) = int_bits(self.ty(v)).filter(|&b| b > 0 && b <= 64) else {
+                        break;
+                    };
+                    let full_mask = mask64(bits);
+                    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    if self.ir_const_int(b).is_some_and(|c| (c as u64) & full_mask == 1) {
+                        Some(a)
+                    } else if self.ir_const_int(a).is_some_and(|c| (c as u64) & full_mask == 1) {
+                        Some(b)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            match next {
+                Some(src)
+                    if !self.is_fused(src)
+                        && matches!(self.vals.get(src.index()), Some(ValState::Reg1(_))) =>
+                {
+                    v = src;
+                }
+                _ => break,
+            }
+        }
+        v
     }
 
     fn lower_branch(&mut self, inst: &Inst) -> Result<(), CodegenError> {
@@ -2568,6 +2644,7 @@ impl<'a> Lower<'a> {
             );
             return Ok(());
         }
+        let cond = self.strip_brbit0_src(cond);
         let r = self.reg(cond)?;
         let mut o = OpList::default();
         o.ug(r);
@@ -2620,7 +2697,7 @@ impl<'a> Lower<'a> {
         let single_target_direct =
             single_non_default && (full_range <= 63 || mcases.len() as u128 == full_range + 1);
         let opt_speed = self.opt_level.is_optimized() && !self.opt_level.optimize_for_size();
-        let min_cases = if opt_speed { 8 } else { 4 };
+        let min_cases = if opt_speed { 5 } else { 4 };
         if bits <= 64 && mcases.len() >= min_cases && !single_target_direct {
             let n = mcases.len();
             let full_span = mcases[n - 1].0 - mcases[0].0 + 1;
@@ -2638,13 +2715,17 @@ impl<'a> Lower<'a> {
                     if span == 0 || span > 4096 {
                         continue;
                     }
+                    let core_len = core.len() as u128;
                     let dense = if opt_speed {
-                        (span <= 256 && core.len() >= 8)
-                            || (core.len() as u128) * 100 >= span * 40
-                            || span <= 4 * core.len() as u128 + 16
+                        if core.len() < 8 {
+                            span <= 8 && core_len * 4 >= span * 3
+                        } else if span <= 256 {
+                            true
+                        } else {
+                            core_len * 3 >= span
+                        }
                     } else {
-                        (core.len() as u128) * 100 >= span * 40
-                            || span <= 3 * core.len() as u128 + 8
+                        core_len * 100 >= span * 40 || span <= 3 * core_len + 8
                     };
                     if !dense {
                         continue;
@@ -6016,20 +6097,20 @@ mod tests {
     }
 
     #[test]
-    fn small_dense_enum_uses_branch_tree_at_speed_and_jump_table_at_size() {
+    fn small_dense_enum_uses_jump_table_and_sparse_switches_use_chain() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target);
-        let sig = Signature::new(vec![TypeId::I8], vec![TypeId::I64], CallingConv::AppleAapcs64);
-        let fid = m.define_function("small_enum_6", sig, Some(FunctionMeta::new(target.features)));
-        {
+        let build_switch = |name: &str, vals: &[u128]| {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::AppleAapcs64);
+            let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
             let f = m.defined_func_mut(fid).unwrap();
             let entry = f.create_block();
             let def_bb = f.create_block();
-            let arms: Vec<BlockId> = (0..6).map(|_| f.create_block()).collect();
+            let arms: Vec<BlockId> = (0..vals.len()).map(|_| f.create_block()).collect();
             let scrut = f.params[0];
             let mut fb = FunctionBuilder::new(f);
             fb.switch_to_block(entry);
-            let cases: Vec<(u128, BlockId)> = (0..6u128).zip(arms.iter().copied()).collect();
+            let cases: Vec<(u128, BlockId)> = vals.iter().copied().zip(arms.iter().copied()).collect();
             fb.switch(scrut, def_bb, cases);
             for (idx, &arm) in arms.iter().enumerate() {
                 fb.switch_to_block(arm);
@@ -6039,19 +6120,21 @@ mod tests {
             fb.switch_to_block(def_bb);
             let z = fb.const_int(TypeId::I64, 0);
             fb.ret(&[z]);
-        }
+            m
+        };
 
-        let (l_speed, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+        // 6-arm dense enum (like serde_json::Value) uses JumpTable at both -O2 and -Os.
+        let m_6 = build_switch("small_enum_6", &[0, 1, 2, 3, 4, 5]);
+        let (l_speed, _, _) = compile_and_lower_with_opt(&m_6, OptLevel::Default);
         assert!(
-            !l_speed
+            l_speed
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
-            "6-arm enum must NOT emit JumpTable at OptLevel::Default"
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
+            "6-arm dense enum must emit JumpTable at OptLevel::Default"
         );
-
-        let (l_size, _, _) = compile_and_lower_with_opt(&m, OptLevel::Size);
+        let (l_size, _, _) = compile_and_lower_with_opt(&m_6, OptLevel::Size);
         assert!(
             l_size
                 .vcode
@@ -6059,6 +6142,43 @@ mod tests {
                 .iter()
                 .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
             "6-arm enum must keep JumpTable at OptLevel::Size"
+        );
+
+        // 5-arm dense switch (span=6, 5*4=20 >= 6*3=18) uses JumpTable at -O2.
+        let m_5_dense = build_switch("dense_5", &[0, 1, 2, 4, 5]);
+        let (l_5_dense, _, _) = compile_and_lower_with_opt(&m_5_dense, OptLevel::Default);
+        assert!(
+            l_5_dense
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
+            "5-arm dense switch (span 6) must emit JumpTable at OptLevel::Default"
+        );
+
+        // 5-arm sparse switch (span=8, 5*4=20 < 8*3=24) uses SwitchChain at -O2.
+        let m_5_sparse = build_switch("sparse_5", &[0, 2, 4, 6, 7]);
+        let (l_5_sparse, _, _) = compile_and_lower_with_opt(&m_5_sparse, OptLevel::Default);
+        assert!(
+            !l_5_sparse
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+            "5-arm sparse switch must use SwitchChain at OptLevel::Default"
+        );
+
+        // Huge sparse switch (span=1001 > 256, 100 cases: 100*3=300 < 1001) uses SwitchChain.
+        let sparse_keys: Vec<u128> = (0..100u128).map(|i| i * 10).collect();
+        let m_huge_sparse = build_switch("huge_sparse", &sparse_keys);
+        let (l_huge_sparse, _, _) = compile_and_lower_with_opt(&m_huge_sparse, OptLevel::Default);
+        assert!(
+            !l_huge_sparse
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+            "huge sparse switch (span > 256, cases * 3 < span) must use SwitchChain at -O2"
         );
     }
 
@@ -7020,6 +7140,246 @@ mod tests {
         assert!(
             ws.iter().any(|&w| (w & 0xFFC0_0000) == 0xAD00_0000),
             "expected paired `stp q, q` in emitted 32-byte memcpy: {ws:#x?}"
+        );
+    }
+
+    #[test]
+    fn brbit0_unwraps_trunc_i1_and_and_one_without_redundant_mask() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // 1. Direct `Branch(Trunc(x, i1))` skips `and wR, wS, #1`.
+        let mut m1 = Module::new(target);
+        let fid1 = m1.define_function(
+            "br_trunc_i1",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m1.defined_func_mut(fid1).unwrap();
+            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
+            let x = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let b = fb.cast(Opcode::Trunc, x, TypeId::I1);
+            fb.branch(b, t, e);
+            fb.switch_to_block(t);
+            let c1 = fb.const_int(TypeId::I64, 10);
+            fb.ret(&[c1]);
+            fb.switch_to_block(e);
+            let c2 = fb.const_int(TypeId::I64, 20);
+            fb.ret(&[c2]);
+        }
+        let (_, ws1) = compile_and_lower(&m1);
+        assert!(
+            !ws1.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
+            "expected no `and w, w, #1` before tbz/tbnz for Trunc(x, i1): {ws1:#x?}"
+        );
+        assert!(
+            ws1.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
+            "expected tbz/tbnz bit-0 branch: {ws1:#x?}"
+        );
+
+        // 2. Direct `Branch(And(x, 1))` skips `and wR, wS, #1`.
+        let mut m2 = Module::new(target);
+        let fid2 = m2.define_function(
+            "br_and_one",
+            Signature::new(vec![TypeId::I32], vec![TypeId::I64], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m2.defined_func_mut(fid2).unwrap();
+            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
+            let x = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let one = fb.const_int(TypeId::I32, 1);
+            let masked = fb.binop(Opcode::And, InstFlags::NONE, x, one);
+            let b = fb.cast(Opcode::Trunc, masked, TypeId::I1);
+            fb.branch(b, t, e);
+            fb.switch_to_block(t);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            fb.ret(&[c1]);
+            fb.switch_to_block(e);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            fb.ret(&[c2]);
+        }
+        let (_, ws2) = compile_and_lower(&m2);
+        assert!(
+            !ws2.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
+            "expected no `and w, w, #1` before tbz/tbnz for And(x, 1): {ws2:#x?}"
+        );
+        assert!(
+            ws2.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
+            "expected tbz/tbnz bit-0 branch: {ws2:#x?}"
+        );
+
+        // 3. `ICmp(Eq, Trunc(x, i1), 0)` also branches directly on bit 0 of `x`.
+        let mut m3 = Module::new(target);
+        let fid3 = m3.define_function(
+            "br_icmp_trunc_i1",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m3.defined_func_mut(fid3).unwrap();
+            let [entry, t, e] = [f.create_block(), f.create_block(), f.create_block()];
+            let x = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let b = fb.cast(Opcode::Trunc, x, TypeId::I1);
+            let zero = fb.const_int(TypeId::I1, 0);
+            let cmp = fb.icmp(ICmpPred::Eq, b, zero);
+            fb.branch(cmp, t, e);
+            fb.switch_to_block(t);
+            let c1 = fb.const_int(TypeId::I64, 7);
+            fb.ret(&[c1]);
+            fb.switch_to_block(e);
+            let c2 = fb.const_int(TypeId::I64, 9);
+            fb.ret(&[c2]);
+        }
+        let (_, ws3) = compile_and_lower(&m3);
+        assert!(
+            !ws3.iter().any(|&w| (w & 0xFFFF_FC00) == 0x1200_0000),
+            "expected no `and w, w, #1` for ICmp(Eq, Trunc(x, i1), 0): {ws3:#x?}"
+        );
+        assert!(
+            ws3.iter().any(|&w| (w & 0x7E00_0000) == 0x3600_0000),
+            "expected tbz/tbnz bit-0 branch: {ws3:#x?}"
+        );
+    }
+
+    #[test]
+    fn neon_shuffle_lowers_rev64_rev32_rev16_and_ext_without_tbl() {
+        use crate::enc::{A64Inst, VArr, VReg as PhysVReg, VecUnOp, encode};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let make_shuf = |name: &str, ty: TypeId, mask: &[u8]| {
+            let mut m = Module::new(target);
+            let fid = m.define_function(
+                name,
+                Signature::new(vec![ty, ty], vec![ty], CallingConv::AppleAapcs64),
+                Some(FunctionMeta::new(target.features)),
+            );
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let (a, b) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let out = fb.vec_shuffle(a, b, mask);
+            fb.ret(&[out]);
+            m
+        };
+
+        let v0 = PhysVReg::new(0);
+        let cases: &[(&str, TypeId, &[u8], u32)] = &[
+            (
+                "rev64_16b",
+                TypeId::V128_I8,
+                &[7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8],
+                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::B16, v0, v0)),
+            ),
+            (
+                "rev32_16b",
+                TypeId::V128_I8,
+                &[3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12],
+                encode(&A64Inst::vec_un(VecUnOp::Rev32, VArr::B16, v0, v0)),
+            ),
+            (
+                "rev16_16b",
+                TypeId::V128_I8,
+                &[1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14],
+                encode(&A64Inst::vec_un(VecUnOp::Rev16, VArr::B16, v0, v0)),
+            ),
+            (
+                "rev64_8h",
+                TypeId::V128_I16,
+                &[3, 2, 1, 0, 7, 6, 5, 4],
+                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::H8, v0, v0)),
+            ),
+            (
+                "rev32_8h",
+                TypeId::V128_I16,
+                &[1, 0, 3, 2, 5, 4, 7, 6],
+                encode(&A64Inst::vec_un(VecUnOp::Rev32, VArr::H8, v0, v0)),
+            ),
+            (
+                "rev64_4s",
+                TypeId::V128_I32,
+                &[1, 0, 3, 2],
+                encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::S4, v0, v0)),
+            ),
+        ];
+
+        for &(name, ty, mask, want_word) in cases {
+            let m = make_shuf(name, ty, mask);
+            let (_, ws) = compile_and_lower(&m);
+            assert!(
+                ws.iter().any(|&w| (w & 0xFFFF_FC00) == want_word),
+                "{name}: expected {want_word:#010x} (ignoring rd/rn) in {ws:#x?}"
+            );
+            // Must not emit `tbl` (0x0E00_0000 / 0x4E00_0000 mask 0xBF20_8C00)
+            assert!(
+                !ws.iter().any(|&w| (w & 0xBF20_8C00) == 0x0E00_0000),
+                "{name}: must not fall back to tbl: {ws:#x?}"
+            );
+        }
+
+        // Full 128-bit reverse on V128_I32: rev64.4s + ext #8 (no tbl).
+        let m_rev128 = make_shuf("rev128_4s", TypeId::V128_I32, &[3, 2, 1, 0]);
+        let (_, ws_rev128) = compile_and_lower(&m_rev128);
+        let rev64_4s = encode(&A64Inst::vec_un(VecUnOp::Rev64, VArr::S4, v0, v0));
+        let ext_8 = encode(&A64Inst::VecExt {
+            q: true,
+            rd: v0,
+            rn: v0,
+            rm: v0,
+            index: 8,
+        });
+        assert!(
+            ws_rev128.iter().any(|&w| (w & 0xFFFF_FC00) == rev64_4s),
+            "rev128_4s: expected rev64.4s: {ws_rev128:#x?}"
+        );
+        assert!(
+            ws_rev128.iter().any(|&w| (w & 0xFFE0_FC00) == ext_8),
+            "rev128_4s: expected ext.16b #8: {ws_rev128:#x?}"
+        );
+
+        // `dup` from `VecExtractLane` and `movi.4s` for splatted immediate avoid GPR bounce.
+        let mut m_splat = Module::new(target);
+        let fid_s = m_splat.define_function(
+            "splat_extract_and_movi",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::AppleAapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_splat.defined_func_mut(fid_s).unwrap();
+            let bb = f.create_block();
+            let v = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let lane2 = fb.vec_extract_lane(v, 2);
+            let d = fb.vec_splat(lane2, TypeId::V128_I32);
+            let c100 = fb.const_int(TypeId::I32, 100);
+            let k = fb.vec_splat(c100, TypeId::V128_I32);
+            let sum = fb.add(d, k);
+            fb.ret(&[sum]);
+        }
+        let (_, ws_splat) = compile_and_lower(&m_splat);
+        // `dup v.4s, v.s[2]` has opcode 0x4E14_0400 (Q=1, imm5=0b10100 for S index 2).
+        assert!(
+            ws_splat.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4E14_0400),
+            "expected direct `dup v.4s, v.s[2]` without umov bounce: {ws_splat:#x?}"
+        );
+        // `movi v.4s, #100`
+        assert!(
+            ws_splat.iter().any(|&w| (w & 0xFFFF_FFE0) == encode(&A64Inst::VecMovi {
+                arr: VArr::S4,
+                rd: v0,
+                imm8: 100,
+                shift: 0,
+                invert: false,
+            })),
+            "expected `movi v.4s, #100` without GPR bounce: {ws_splat:#x?}"
         );
     }
 }

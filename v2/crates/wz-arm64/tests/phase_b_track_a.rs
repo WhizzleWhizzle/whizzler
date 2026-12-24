@@ -144,6 +144,29 @@ fn compile_and_link_obj_with_dwarf(
             local_vars: Vec::new(),
         });
     }
+    for of in &compiled.outlined_functions {
+        obj.functions.push(DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(of.sym.0),
+                name: of.name.clone(),
+                linkage: ObjLinkage::Local,
+                visibility: ObjVisibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: of.bytes.clone(),
+            align: of.align,
+            relocs: of.relocs.clone(),
+            unwind: Some(of.unwind.clone()),
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+    }
 
     for (idx, d) in module.data_objects.iter().enumerate() {
         let is_ext = extern_data.get(idx).copied().unwrap_or(false);

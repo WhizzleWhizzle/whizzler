@@ -556,12 +556,7 @@ fn inline_copy_dyn_matches_reference_across_all_edge_lengths() {
         bytes: cf.bytes.clone(),
         align: cf.align,
         relocs: cf.relocs.clone(),
-        unwind: Some(UnwindRecord::MachoCompact {
-            encoding: UNWIND_ARM64_MODE_FRAMELESS,
-            fallback_cfi: None,
-            lsda: None,
-            personality: None,
-        }),
+        unwind: Some(cf.unwind.clone()),
         cold: false,
         address_significant: true,
         comdat: None,
@@ -569,6 +564,23 @@ fn inline_copy_dyn_matches_reference_across_all_edge_lengths() {
         line_entries: Vec::new(),
         local_vars: Vec::new(),
     });
+    for of in &compiled.outlined_functions {
+        let mut s = sym(of.sym.0, &of.name, SymbolKind::Function);
+        s.linkage = Linkage::Local;
+        obj.functions.push(DefinedFunction {
+            symbol: s,
+            bytes: of.bytes.clone(),
+            align: of.align,
+            relocs: of.relocs.clone(),
+            unwind: Some(of.unwind.clone()),
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+    }
     let obj_bytes = write_object(
         &target,
         &obj,

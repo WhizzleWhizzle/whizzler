@@ -68,7 +68,7 @@ impl FunctionPass for CarriedValuesPass {
         }
 
         // Phase 2: Loop-carried linear recurrence offset stripping.
-        if !analyses.loop_forest(func).loops.is_empty() {
+        if func.blocks.len() > 1 && !analyses.loop_forest(func).loops.is_empty() {
             let dom = analyses.dom_tree(func).clone();
             let loops = analyses.loop_forest(func).clone();
             let scev = if changed {
@@ -1524,5 +1524,46 @@ mod tests {
             ),
             other => panic!("unexpected InlineAsm operand: {other:?}"),
         }
+    }
+
+    #[test]
+    fn carried_values_runs_phase1_and_skips_phase2_on_single_block() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "single_block_smin",
+            vec![TypeId::I32, TypeId::I32],
+            vec![TypeId::I32],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let y = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let k = fb.const_int(TypeId::I32, 7);
+            let xk = fb.binop(Opcode::Add, InstFlags::NSW, x, k);
+            let yk = fb.binop(Opcode::Add, InstFlags::NSW, y, k);
+            let cmp = fb.icmp(ICmpPred::Slt, xk, yk);
+            let mm = fb.select(cmp, xk, yk);
+            fb.ret(&[mm]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Default, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let preserved = CarriedValuesPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut cache)
+            .unwrap();
+        assert_ne!(preserved, PreservedAnalyses::ALL);
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let adds = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Add)
+            .count();
+        assert_eq!(adds, 1, "Phase 1 must hoist shared offset on 1-block function");
     }
 }

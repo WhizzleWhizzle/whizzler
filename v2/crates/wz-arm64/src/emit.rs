@@ -6,10 +6,14 @@
 //! only used here *inside* a single pseudo instruction (never across edits).
 
 use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId};
-use wz_regalloc::{AllocOutput, Block, Edit, Inst, InstPoint, PReg, RegClass, RematKind};
+use wz_obj::{UNWIND_ARM64_MODE_FRAMELESS, UnwindRecord, WinArm64UnwindData};
+use wz_regalloc::{
+    AllocOutput, Block, Constraint, Edit, Inst, InstPoint, Loc, Operand, PReg, PRegSet,
+    PlacedEdit, RegClass, RematKind,
+};
 use wz_target::{ObjectFormat, OptLevel, Os};
 
-use crate::CodegenError;
+use crate::{CodegenError, OutlinedFunction};
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
@@ -78,6 +82,10 @@ struct Emitter<'a> {
     slow_epilog_spans: Vec<(Label, Label)>,
     post_index: Vec<Option<i16>>,
     pair_inst: Vec<Option<A64Inst>>,
+    copy_dyn_32_sym: Option<SymRef>,
+    has_inline_asm: bool,
+    dedup_traps: bool,
+    last_trap_imm: Option<u16>,
     has_jump_table: bool,
     /// Cached `x17 == sp + base` offset valid within the current basic block until any
     /// write to `x17` or `sp`, label bind, branch, call, or opaque pseudo/inline-asm sequence.
@@ -127,6 +135,11 @@ pub fn emit_function_with_opt(
         Vec::new()
     } else {
         compute_ldp_stp_pairing(&l.vcode, alloc, layout, &mut pi_plan)
+    };
+    let dead_remat = if skip_opts {
+        Vec::new()
+    } else {
+        compute_dead_remat_defs(&l.vcode, alloc, &pi_plan.skip_inst)
     };
     let nb = l.vcode.blocks.len();
 
@@ -200,10 +213,73 @@ pub fn emit_function_with_opt(
         slow_epilog_spans: Vec::new(),
         post_index: pi_plan.post_index,
         pair_inst,
+        copy_dyn_32_sym: mi.copy_dyn_32_sym,
+        has_inline_asm: l.has_inline_asm,
+        dedup_traps: !skip_opts && !emit_debug,
+        last_trap_imm: None,
         has_jump_table: false,
         x17_sp_base: None,
     };
-    let raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
+    let mut raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
+    let mut trap_tail_labels: Vec<Option<Label>> = vec![None; nb];
+    if !skip_opts && !emit_debug {
+        let mut prev_trap: Option<(usize, u16)> = None;
+        let mut collapsed_any = false;
+        for b in 0..nb {
+            if skip_block[b] {
+                continue;
+            }
+            let blk = &l.vcode.blocks[b];
+            let is_special = l.landing_pads.iter().any(|&(m, _)| m as usize == b)
+                || layout
+                    .shrink_wrap
+                    .is_some_and(|sw| b == sw.slow_bb as usize || b == sw.ret_bb as usize);
+            let single_trap = if !is_special && blk.end == blk.start + 1 {
+                let i = blk.start;
+                if let MKind::Trap { imm } = l.vcode.insts[i as usize].kind
+                    && alloc.edits_at(InstPoint::use_pt(Inst(i))).is_empty()
+                    && alloc.edits_at(InstPoint::def_pt(Inst(i))).is_empty()
+                {
+                    Some(imm)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(imm) = single_trap
+                && let Some((target_b, prev_imm)) = prev_trap
+                && prev_imm == imm
+            {
+                let t_lbl = *trap_tail_labels[target_b].get_or_insert_with(|| e.a.new_label());
+                raw_labels[b] = t_lbl;
+                skip_block[b] = true;
+                collapsed_any = true;
+                continue;
+            }
+            prev_trap = if blk.end > blk.start {
+                let last_i = blk.end - 1;
+                if let MKind::Trap { imm } = l.vcode.insts[last_i as usize].kind
+                    && alloc.edits_at(InstPoint::def_pt(Inst(last_i))).is_empty()
+                {
+                    Some((b, imm))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        }
+        if collapsed_any {
+            let mut nxt_live = None;
+            for b in (0..nb).rev() {
+                e.next_emitted[b] = nxt_live;
+                if !skip_block[b] {
+                    nxt_live = Some(b);
+                }
+            }
+        }
+    }
     e.labels = (0..nb).map(|b| raw_labels[resolved_target[b]]).collect();
     let chkstk = mi.helper(HelperId::Chkstk);
     let mut prolog_setup_nops = 0usize;
@@ -224,6 +300,7 @@ pub fn emit_function_with_opt(
         }
         e.a.bind(e.labels[b]);
         e.x17_sp_base = None;
+        e.last_trap_imm = None;
         if let Some(sw) = layout.shrink_wrap
             && b == sw.slow_bb as usize
         {
@@ -236,6 +313,12 @@ pub fn emit_function_with_opt(
         for i in blk.start..blk.end {
             let inst = Inst(i);
             e.edits(InstPoint::use_pt(inst))?;
+            if i + 1 == blk.end
+                && let Some(t_lbl) = trap_tail_labels[b]
+            {
+                e.a.bind(t_lbl);
+                e.last_trap_imm = None;
+            }
             let vi = &l.vcode.insts[i as usize];
             if emit_debug
                 && let Some(ir_raw) = vi.ir_inst
@@ -245,8 +328,11 @@ pub fn emit_function_with_opt(
                 e.a.mark_debug_inst(ir_raw);
                 last_ir_inst = Some(ir_raw);
             }
-            if !pi_plan.skip_inst.get(i as usize).copied().unwrap_or(false) {
+            if !pi_plan.skip_inst.get(i as usize).copied().unwrap_or(false)
+                && !dead_remat.get(i as usize).copied().unwrap_or(false)
+            {
                 if let Some(paired) = e.pair_inst.get(i as usize).copied().flatten() {
+                    e.last_trap_imm = None;
                     e.emit_a64(paired);
                 } else {
                     e.inst(i as usize, b)?;
@@ -652,7 +738,9 @@ impl Emitter<'_> {
         } else {
             let win_pair_order = self.layout.os == Os::Windows;
             if csr == 0 {
-                a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
+                if !(self.layout.can_elide_epilogue_mov_sp_fp() && !self.has_inline_asm) {
+                    a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
+                }
             } else {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
             }
@@ -1004,6 +1092,9 @@ impl Emitter<'_> {
 
     fn edits(&mut self, pt: InstPoint) -> Result<(), CodegenError> {
         let edits = self.alloc.edits_at(pt);
+        if !edits.is_empty() {
+            self.last_trap_imm = None;
+        }
         let mut idx = 0;
         while idx < edits.len() {
             if idx + 1 < edits.len() {
@@ -1093,6 +1184,9 @@ impl Emitter<'_> {
     fn inst(&mut self, i: usize, b: usize) -> Result<(), CodegenError> {
         let vc = self.vc;
         let vi = &vc.insts[i];
+        if !matches!(&vi.kind, MKind::Trap { .. } | MKind::Nop) {
+            self.last_trap_imm = None;
+        }
         match &vi.kind {
             MKind::Real(t) => {
                 let allocs = self.alloc.inst_allocs(Inst(i as u32));
@@ -1411,7 +1505,10 @@ impl Emitter<'_> {
             }
             MKind::Trap { imm } => {
                 self.x17_sp_base = None;
-                self.a.emit(A64Inst::Brk { imm: *imm });
+                if !self.dedup_traps || self.last_trap_imm != Some(*imm) {
+                    self.a.emit(A64Inst::Brk { imm: *imm });
+                    self.last_trap_imm = Some(*imm);
+                }
             }
             MKind::InlineCopy { len, overlap } => {
                 self.x17_sp_base = None;
@@ -1419,13 +1516,20 @@ impl Emitter<'_> {
                 let s = if self.vc.inst_ops(i).len() > 1 { gpr(self.op_reg(i, 1)) } else { d };
                 self.inline_copy(i, d, s, *len, *overlap);
             }
-            MKind::InlineCopyDyn { sym } => {
+            MKind::InlineCopyDyn { sym, inline_fast } => {
                 self.x17_sp_base = None;
                 let dst = gpr(self.op_reg(i, 0));
                 let src = gpr(self.op_reg(i, 1));
                 let len = gpr(self.op_reg(i, 2));
                 debug_assert_eq!((dst, src, len), (Gpr::new(0), Gpr::new(1), Gpr::new(2)));
-                self.inline_copy_dyn(dst, src, len, *sym);
+                if !*inline_fast
+                    && let Some(helper_sym) = self.copy_dyn_32_sym
+                {
+                    self.record_non_invoke_call();
+                    self.a.bl_sym(helper_sym, 0);
+                } else {
+                    self.inline_copy_dyn(dst, src, len, *sym);
+                }
             }
             MKind::InlineFill { len, byte } => {
                 self.x17_sp_base = None;
@@ -2097,168 +2201,15 @@ impl Emitter<'_> {
     /// Inputs are pinned to `x0 = dst`, `x1 = src`, `x2 = len`; all caller-saved
     /// registers (`x0..=x18`, `x30`, `v0..=v7`, `v16..=v31`) are clobbered by `CallClobberSet`.
     fn inline_copy_dyn(&mut self, dst: Gpr, src: Gpr, len: Gpr, sym: SymRef) {
-        let q0 = VReg::new(0);
-        let q1 = VReg::new(1);
-        let t3 = Gpr::new(3);
-        let t4 = Gpr::new(4);
-        let t5 = Gpr::new(5);
-
-        let done = self.a.new_label();
-        let slow = self.a.new_label();
-        let lt16 = self.a.new_label();
-        let lt8 = self.a.new_label();
-        let lt4 = self.a.new_label();
-
-        self.a.cbz(Size::X, len, done);
-        self.a.emit(A64Inst::cmp_imm(Size::X, len, 32));
-        self.a.b_cond(Cond::Hi, slow);
-
-        // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
-        self.a.emit(A64Inst::cmp_imm(Size::X, len, 16));
-        self.a.b_cond(Cond::Lo, lt16);
-        self.a.emit(A64Inst::LoadStoreFp {
-            load: true,
-            size: FpMemSize::Q,
-            rt: q0,
-            rn: src,
-            mode: AddrMode::Scaled(0),
-        });
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
-        self.a.emit(A64Inst::LoadStoreFp {
-            load: true,
-            size: FpMemSize::Q,
-            rt: q1,
-            rn: X16,
-            mode: AddrMode::Unscaled(-16),
-        });
-        self.a.emit(A64Inst::LoadStoreFp {
-            load: false,
-            size: FpMemSize::Q,
-            rt: q0,
-            rn: dst,
-            mode: AddrMode::Scaled(0),
-        });
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
-        self.a.emit(A64Inst::LoadStoreFp {
-            load: false,
-            size: FpMemSize::Q,
-            rt: q1,
-            rn: X17,
-            mode: AddrMode::Unscaled(-16),
-        });
-        self.a.b(done);
-
-        // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
-        self.a.bind(lt16);
-        self.a.emit(A64Inst::cmp_imm(Size::X, len, 8));
-        self.a.b_cond(Cond::Lo, lt8);
-        self.a
-            .emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::LdrX,
-            X17,
-            X17,
-            AddrMode::Unscaled(-8),
-        ));
-        self.a
-            .emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::StrX,
-            X17,
-            X16,
-            AddrMode::Unscaled(-8),
-        ));
-        self.a.b(done);
-
-        // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
-        self.a.bind(lt8);
-        self.a.emit(A64Inst::cmp_imm(Size::X, len, 4));
-        self.a.b_cond(Cond::Lo, lt4);
-        self.a
-            .emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::LdrW,
-            X17,
-            X17,
-            AddrMode::Unscaled(-4),
-        ));
-        self.a
-            .emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
-        self.a
-            .emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::StrW,
-            X17,
-            X16,
-            AddrMode::Unscaled(-4),
-        ));
-        self.a.b(done);
-
-        // 1..=3 bytes: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
-        self.a.bind(lt4);
-        self.a
-            .emit(A64Inst::ldst(LdStOp::Ldrb, t3, src, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::lsr_imm(Size::X, X16, len, 1));
-        self.a
-            .emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, len, 1));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::Ldrb,
-            t4,
-            src,
-            AddrMode::Reg {
-                rm: X16,
-                extend: RegExtend::Lsl,
-                shifted: false,
-            },
-        ));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::Ldrb,
-            t5,
-            src,
-            AddrMode::Reg {
-                rm: X17,
-                extend: RegExtend::Lsl,
-                shifted: false,
-            },
-        ));
-        self.a
-            .emit(A64Inst::ldst(LdStOp::Strb, t3, dst, AddrMode::Scaled(0)));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::Strb,
-            t4,
+        emit_copy_dyn_32_body(
+            &mut self.a,
             dst,
-            AddrMode::Reg {
-                rm: X16,
-                extend: RegExtend::Lsl,
-                shifted: false,
-            },
-        ));
-        self.a.emit(A64Inst::ldst(
-            LdStOp::Strb,
-            t5,
-            dst,
-            AddrMode::Reg {
-                rm: X17,
-                extend: RegExtend::Lsl,
-                shifted: false,
-            },
-        ));
-        self.a.b(done);
-
-        // len > 32: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
-        self.a.bind(slow);
-        self.record_non_invoke_call();
-        self.a.bl_sym(sym, 0);
-
-        self.a.bind(done);
+            src,
+            len,
+            sym,
+            false,
+            Some(&mut self.non_invoke_call_labels),
+        );
     }
 
     fn inline_fill(&mut self, d: Gpr, src: Gpr, len: u32) {
@@ -4295,6 +4246,352 @@ fn compute_ldp_stp_pairing(
     pair_inst
 }
 
+fn emit_copy_dyn_32_body(
+    a: &mut Assembler,
+    dst: Gpr,
+    src: Gpr,
+    len: Gpr,
+    sym: SymRef,
+    tail_branch: bool,
+    non_invoke_call_labels: Option<&mut Vec<Label>>,
+) {
+    let q0 = VReg::new(0);
+    let q1 = VReg::new(1);
+    let t3 = Gpr::new(3);
+    let t4 = Gpr::new(4);
+    let t5 = Gpr::new(5);
+
+    let done = a.new_label();
+    let slow = a.new_label();
+    let lt16 = a.new_label();
+    let lt8 = a.new_label();
+    let lt4 = a.new_label();
+
+    a.cbz(Size::X, len, done);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 32));
+    a.b_cond(Cond::Hi, slow);
+
+    // 16..=32 bytes: two overlapping 16B NEON loads before two 16B stores.
+    a.emit(A64Inst::cmp_imm(Size::X, len, 16));
+    a.b_cond(Cond::Lo, lt16);
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: src,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, src, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: true,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X16,
+        mode: AddrMode::Unscaled(-16),
+    });
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q0,
+        rn: dst,
+        mode: AddrMode::Scaled(0),
+    });
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, dst, len));
+    a.emit(A64Inst::LoadStoreFp {
+        load: false,
+        size: FpMemSize::Q,
+        rt: q1,
+        rn: X17,
+        mode: AddrMode::Unscaled(-16),
+    });
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 8..=15 bytes: two overlapping 8B loads before two 8B stores.
+    a.bind(lt16);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 8));
+    a.b_cond(Cond::Lo, lt8);
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrX, X17, X17, AddrMode::Unscaled(-8)));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrX, X17, X16, AddrMode::Unscaled(-8)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 4..=7 bytes: two overlapping 4B loads before two 4B stores.
+    a.bind(lt8);
+    a.emit(A64Inst::cmp_imm(Size::X, len, 4));
+    a.b_cond(Cond::Lo, lt4);
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X16, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X17, src, len));
+    a.emit(A64Inst::ldst(LdStOp::LdrW, X17, X17, AddrMode::Unscaled(-4)));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X16, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, X16, dst, len));
+    a.emit(A64Inst::ldst(LdStOp::StrW, X17, X16, AddrMode::Unscaled(-4)));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // 1..=3 bytes: branchless 3-byte overlapping copy (offsets 0, len>>1, len-1).
+    a.bind(lt4);
+    a.emit(A64Inst::ldst(LdStOp::Ldrb, t3, src, AddrMode::Scaled(0)));
+    a.emit(A64Inst::lsr_imm(Size::X, X16, len, 1));
+    a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, X17, len, 1));
+    a.emit(A64Inst::ldst(
+        LdStOp::Ldrb,
+        t4,
+        src,
+        AddrMode::Reg {
+            rm: X16,
+            extend: RegExtend::Lsl,
+            shifted: false,
+        },
+    ));
+    a.emit(A64Inst::ldst(
+        LdStOp::Ldrb,
+        t5,
+        src,
+        AddrMode::Reg {
+            rm: X17,
+            extend: RegExtend::Lsl,
+            shifted: false,
+        },
+    ));
+    a.emit(A64Inst::ldst(LdStOp::Strb, t3, dst, AddrMode::Scaled(0)));
+    a.emit(A64Inst::ldst(
+        LdStOp::Strb,
+        t4,
+        dst,
+        AddrMode::Reg {
+            rm: X16,
+            extend: RegExtend::Lsl,
+            shifted: false,
+        },
+    ));
+    a.emit(A64Inst::ldst(
+        LdStOp::Strb,
+        t5,
+        dst,
+        AddrMode::Reg {
+            rm: X17,
+            extend: RegExtend::Lsl,
+            shifted: false,
+        },
+    ));
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    } else {
+        a.b(done);
+    }
+
+    // len > 32: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
+    a.bind(slow);
+    if tail_branch {
+        a.b_sym(sym, 0);
+    } else {
+        if let Some(labels) = non_invoke_call_labels {
+            let lbl = a.new_label();
+            a.bind(lbl);
+            labels.push(lbl);
+        }
+        a.bl_sym(sym, 0);
+    }
+
+    a.bind(done);
+    if tail_branch {
+        a.emit(A64Inst::ret());
+    }
+}
+
+/// Emits the shared frameless module-local `__wz_copy_dyn_32` helper stub:
+/// handles `0..=32` byte copies inline and tail-branches (`b memcpy`) for `len > 32`,
+/// preserving `x30` with zero stack frame.
+pub(crate) fn emit_copy_dyn_32_stub(
+    format: ObjectFormat,
+    sym: SymRef,
+    memcpy_sym: SymRef,
+) -> Result<OutlinedFunction, CodegenError> {
+    let mut a = Assembler::new();
+    emit_copy_dyn_32_body(
+        &mut a,
+        Gpr::new(0),
+        Gpr::new(1),
+        Gpr::new(2),
+        memcpy_sym,
+        true,
+        None,
+    );
+    let asm = a
+        .finish()
+        .map_err(|err| CodegenError::new(format!("wz-arm64: __wz_copy_dyn_32 asm error: {err:?}")))?;
+    let relocs = asm.obj_relocs_for(format);
+    let unwind = match format {
+        ObjectFormat::MachO => UnwindRecord::MachoCompact {
+            encoding: UNWIND_ARM64_MODE_FRAMELESS,
+            fallback_cfi: None,
+            lsda: None,
+            personality: None,
+        },
+        ObjectFormat::Elf => UnwindRecord::DwarfCfi {
+            cfi_ops: Vec::new(),
+            lsda: None,
+            personality: None,
+        },
+        ObjectFormat::Coff => UnwindRecord::WinArm64Unwind {
+            packed_or_xdata: WinArm64UnwindData::Extended {
+                epilog_in_header: false,
+                epilog_scopes: Vec::new(),
+                unwind_codes: vec![0xE4], // END
+            },
+            handler: None,
+            seh_func_info: None,
+        },
+    };
+    Ok(OutlinedFunction {
+        sym,
+        name: "__wz_copy_dyn_32".to_owned(),
+        bytes: asm.code,
+        relocs,
+        align: asm.align.max(4),
+        unwind,
+    })
+}
+
+fn is_pure_remat_def(kind: &MKind) -> bool {
+    matches!(
+        kind,
+        MKind::Const { .. }
+            | MKind::FConst { .. }
+            | MKind::VConst { .. }
+            | MKind::FrameAddr { .. }
+            | MKind::SymAddr { .. }
+    )
+}
+
+fn apply_edits_rev(live: &mut PRegSet, edits: &[PlacedEdit]) {
+    for pe in edits.iter().rev() {
+        match pe.edit {
+            Edit::Move { from, to, .. } => {
+                if from != to {
+                    if to.is_valid() {
+                        live.remove(to);
+                    }
+                    if from.is_valid() {
+                        live.insert(from);
+                    }
+                }
+            }
+            Edit::Spill { src, .. } => {
+                if src.is_valid() {
+                    live.insert(src);
+                }
+            }
+            Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => {
+                if dst.is_valid() {
+                    live.remove(dst);
+                }
+            }
+        }
+    }
+}
+
+/// Identifies pure single-`DefReg` rematerializable definitions (`Const`, `FConst`,
+/// `VConst`, `FrameAddr`, `SymAddr`) whose assigned physical register is never read
+/// before being overwritten or dying (e.g. when `wz-regalloc` spills the vreg to
+/// `Loc::Remat` and emits `Edit::Remat` at every actual use).
+fn compute_dead_remat_defs(vc: &VCode, alloc: &AllocOutput, skip_inst: &[bool]) -> Vec<bool> {
+    let n = vc.insts.len();
+    let mut dead = vec![false; n];
+    if n == 0 {
+        return dead;
+    }
+    let mut all_regs = PRegSet::empty();
+    for p in 0..31u8 {
+        all_regs.insert(PReg(p));
+    }
+    for p in 32..64u8 {
+        all_regs.insert(PReg(p));
+    }
+    for blk in &vc.blocks {
+        let mut live = PRegSet::empty();
+        for &succ in &blk.succs {
+            let sblk = &vc.blocks[succ.index()];
+            if blk.succs.len() > 1 && !sblk.phis.is_empty() {
+                live = all_regs;
+                break;
+            }
+            let mut succ_live = PRegSet::empty();
+            for &(_, loc) in alloc.entry_locs(succ) {
+                if let Loc::Reg(r) = loc
+                    && r.is_valid()
+                {
+                    succ_live.insert(r);
+                }
+            }
+            // Account for `EditPhase::EdgeIn` edits placed at the start of a single-predecessor
+            // successor of a multi-successor block (which run before `entry_locs(succ)`).
+            if sblk.preds.len() == 1 && blk.succs.len() > 1 && sblk.start < sblk.end {
+                let head_edits = alloc.edits_at(InstPoint::use_pt(Inst(sblk.start)));
+                let edge_in_end =
+                    head_edits.partition_point(|pe| pe.phase() == wz_regalloc::EditPhase::EdgeIn);
+                apply_edits_rev(&mut succ_live, &head_edits[..edge_in_end]);
+            }
+            live = live.union(succ_live);
+        }
+        for i in (blk.start as usize..blk.end as usize).rev() {
+            let inst = Inst(i as u32);
+            apply_edits_rev(&mut live, alloc.edits_at(InstPoint::def_pt(inst)));
+            let vi = &vc.insts[i];
+            let ops = vc.inst_ops(i);
+            let allocs = alloc.inst_allocs(inst);
+            let is_skipped = skip_inst.get(i).copied().unwrap_or(false);
+            if !vi.is_call
+                && !is_skipped
+                && is_pure_remat_def(&vi.kind)
+                && ops.len() == 1
+                && matches!(ops[0], Operand::Def(_, Constraint::AnyReg))
+                && allocs.len() == 1
+                && allocs[0].is_valid()
+                && !live.contains(allocs[0])
+            {
+                dead[i] = true;
+            } else {
+                if !is_skipped {
+                    for (op, &r) in ops.iter().zip(allocs) {
+                        if op.is_def() && r.is_valid() {
+                            live.remove(r);
+                        }
+                    }
+                    for op in ops {
+                        if let Operand::CallClobberSet(mask) = *op {
+                            for p in mask.iter() {
+                                live.remove(p);
+                            }
+                        }
+                    }
+                }
+                for (op, &r) in ops.iter().zip(allocs) {
+                    if op.is_use() && r.is_valid() {
+                        live.insert(r);
+                    }
+                }
+            }
+            apply_edits_rev(&mut live, alloc.edits_at(InstPoint::use_pt(inst)));
+        }
+    }
+    dead
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4599,6 +4896,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -4696,6 +4997,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: pi_plan.post_index.clone(),
             pair_inst: pair_inst.clone(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -4932,6 +5237,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -5093,6 +5402,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -5127,6 +5440,14 @@ mod tests {
 
         // 5. Block-level `emit_function_with_opt` label bind resets cache across blocks.
         let mut vc2 = VCode::default();
+        vc2.ops.push(Operand::Def(
+            wz_regalloc::VReg(0),
+            Constraint::AnyReg,
+        ));
+        vc2.ops.push(Operand::Def(
+            wz_regalloc::VReg(1),
+            Constraint::AnyReg,
+        ));
         vc2.insts.push(crate::vcode::VInst {
             kind: MKind::Mem {
                 load: true,
@@ -5264,6 +5585,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -5295,6 +5620,10 @@ mod tests {
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            last_trap_imm: None,
             has_jump_table: false,
             x17_sp_base: None,
         };
@@ -5576,5 +5905,219 @@ mod tests {
         assert_eq!(emitted.invoke_sites[0].start, 4);
         assert_eq!(emitted.invoke_sites[0].length, 4);
         assert_eq!(emitted.non_invoke_call_offsets, vec![0, 20]);
+    }
+
+    #[test]
+    fn dead_remat_def_suppression_handles_remat_overwrite_and_live_uses() {
+        let mut vc = VCode::default();
+        let v_dead_sym = vc.new_vreg(RegClass::Gpr64);
+        let v_dead_frame = vc.new_vreg(RegClass::Gpr64);
+        let v_live_const = vc.new_vreg(RegClass::Gpr64);
+        let v_dead_vconst = vc.new_vreg(RegClass::Vec128);
+        vc.remat[v_dead_sym.index()] = Some(RematKind::GlobalAddr(0));
+        vc.remat[v_dead_frame.index()] = Some(RematKind::StackSlotAddr(0));
+        vc.remat[v_live_const.index()] = Some(RematKind::ConstInt(7));
+        vc.remat[v_dead_vconst.index()] = Some(RematKind::ConstVecByte(0));
+        vc.remat_tables.sym.push((SymRef(1), 0, false));
+        vc.remat_tables.frame.push((0, 0));
+
+        let push = |vc: &mut VCode, kind: MKind, ops: Vec<Operand>| {
+            let s = vc.ops.len() as u32;
+            let l = ops.len() as u16;
+            vc.ops.extend(ops);
+            vc.insts.push(crate::vcode::VInst {
+                kind,
+                ops_start: s,
+                ops_len: l,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        };
+        // i0: SymAddr -> x10 (dead, immediately overwritten by i1)
+        push(
+            &mut vc,
+            MKind::SymAddr { sym: SymRef(1), addend: 0, got: false },
+            vec![Operand::Def(v_dead_sym, Constraint::AnyReg)],
+        );
+        // i1: FrameAddr -> x10 (dead, rematerialized before i3)
+        push(
+            &mut vc,
+            MKind::FrameAddr { obj: 0, addend: 0 },
+            vec![Operand::Def(v_dead_frame, Constraint::AnyReg)],
+        );
+        // i2: Const(7) -> x9 (live, used by i3 in x9 without remat)
+        push(
+            &mut vc,
+            MKind::Const { bits: 7 },
+            vec![Operand::Def(v_live_const, Constraint::AnyReg)],
+        );
+        // i3: VConst(0) -> v16 (dead, never read)
+        push(
+            &mut vc,
+            MKind::VConst { bytes: [0; 16] },
+            vec![Operand::Def(v_dead_vconst, Constraint::AnyReg)],
+        );
+        // i4: Ret using x9 (live) and x10 (rematerialized at UsePt(4)!)
+        push(
+            &mut vc,
+            MKind::Ret,
+            vec![
+                Operand::Use(v_live_const, Constraint::Fixed(px(0))),
+                Operand::Use(v_dead_frame, Constraint::Fixed(px(1))),
+            ],
+        );
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 5,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 1, 2, 3, 4, 6],
+            allocs: vec![px(10), px(10), px(9), pv(16), px(0), px(1)],
+            edits: vec![
+                PlacedEdit {
+                    point: InstPoint::use_pt(Inst(4)),
+                    order: PlacedEdit::order_key(EditPhase::OperandCopy, 0),
+                    edit: Edit::Move { from: px(9), to: px(0), class: RegClass::Gpr64 },
+                },
+                PlacedEdit {
+                    point: InstPoint::use_pt(Inst(4)),
+                    order: PlacedEdit::order_key(EditPhase::OperandCopy, 1),
+                    edit: Edit::Remat {
+                        kind: RematKind::StackSlotAddr(0),
+                        dst: px(1),
+                        class: RegClass::Gpr64,
+                        vreg: v_dead_frame,
+                    },
+                },
+            ],
+            ..AllocOutput::default()
+        };
+        let dead = compute_dead_remat_defs(&vc, &alloc, &[false; 5]);
+        assert_eq!(dead, vec![true, true, false, true, false]);
+    }
+
+    #[test]
+    fn elides_redundant_epilogue_mov_sp_fp_and_collapses_consecutive_brk() {
+        let mut vc = VCode::default();
+        let push = |vc: &mut VCode, kind: MKind| {
+            vc.insts.push(crate::vcode::VInst {
+                kind,
+                ops_start: 0,
+                ops_len: 0,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        };
+        // b0: Ret
+        push(&mut vc, MKind::Ret);
+        // b1: Trap(1)
+        push(&mut vc, MKind::Trap { imm: 1 });
+        // b2: Trap(1) (adjacent duplicate -> collapses into b1)
+        push(&mut vc, MKind::Trap { imm: 1 });
+        vc.blocks.push(crate::vcode::VBlock { start: 0, end: 1, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 1, end: 2, ..crate::vcode::VBlock::default() });
+        vc.blocks.push(crate::vcode::VBlock { start: 2, end: 3, ..crate::vcode::VBlock::default() });
+
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+
+        // Non-Windows, csr=0, locals=0, realign=0: no `mov sp, x29` (0x9100_03BF) and only 1 `brk #1`!
+        let layout_mac = FrameLayout {
+            os: Os::MacOs,
+            ..FrameLayout::default()
+        };
+        let em_mac = emit_function_with_opt(&mi, &lowered, &alloc, &layout_mac, false, 0, OptLevel::Default).unwrap();
+        let ws_mac: Vec<u32> = em_mac
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mov_sp_fp = encode(&A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
+        let brk1 = encode(&A64Inst::Brk { imm: 1 });
+        assert!(!ws_mac.contains(&mov_sp_fp), "expected mov sp, x29 elided on MacOs: {ws_mac:#x?}");
+        assert_eq!(ws_mac.iter().filter(|&&w| w == brk1).count(), 1, "expected consecutive brk #1 collapsed: {ws_mac:#x?}");
+
+        // Windows keeps `mov sp, x29` to match `.xdata` `SET_FP`.
+        let layout_win = FrameLayout {
+            os: Os::Windows,
+            ..FrameLayout::default()
+        };
+        let em_win = emit_function_with_opt(&mi, &lowered, &alloc, &layout_win, false, 0, OptLevel::Default).unwrap();
+        let ws_win: Vec<u32> = em_win
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert!(ws_win.contains(&mov_sp_fp), "Windows must keep mov sp, x29 for .xdata: {ws_win:#x?}");
+    }
+
+    #[test]
+    fn copy_dyn_32_stub_emits_frameless_tail_branch_for_macho_elf_and_coff() {
+        let copy_sym = SymRef(10);
+        let memcpy_sym = SymRef(3);
+        let b_memcpy = encode(&A64Inst::B { offset: 0 });
+        for (fmt, want_reloc, expect_macho_frameless) in [
+            (ObjectFormat::MachO, wz_obj::RelocKind::Arm64Branch26, true),
+            (ObjectFormat::Elf, wz_obj::RelocKind::Arm64Branch26, false),
+            (ObjectFormat::Coff, wz_obj::RelocKind::CoffArm64Branch26, false),
+        ] {
+            let stub = emit_copy_dyn_32_stub(fmt, copy_sym, memcpy_sym).expect("emit stub");
+            assert_eq!(stub.sym, copy_sym);
+            assert_eq!(stub.name, "__wz_copy_dyn_32");
+            assert_eq!(stub.relocs.len(), 1);
+            assert_eq!(stub.relocs[0].symbol.0, memcpy_sym.0);
+            assert_eq!(stub.relocs[0].kind, want_reloc);
+            let ws: Vec<u32> = stub
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            assert!(ws.contains(&b_memcpy), "expected tail branch `b memcpy` in stub: {ws:#x?}");
+            assert!(ws.contains(&encode(&A64Inst::ret())), "expected `ret` in stub");
+            if expect_macho_frameless {
+                assert!(matches!(
+                    stub.unwind,
+                    UnwindRecord::MachoCompact { encoding: UNWIND_ARM64_MODE_FRAMELESS, .. }
+                ));
+            }
+        }
     }
 }

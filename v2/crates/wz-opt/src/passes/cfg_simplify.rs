@@ -237,6 +237,18 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_val_uses = None;
                     round_changed = true;
                 }
+
+                if func.blocks.len() > 2
+                    && fold_dominated_branch_conds(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_val_uses = None;
+                    round_changed = true;
+                }
             }
 
             if cfg.level != OptLevel::None
@@ -3531,6 +3543,227 @@ fn fold_dominated_ult_bounds_checks(
     batch_replace_uses(func, &replacements);
     batch_unlink_insts_clean(func, &dead_iids);
     true
+}
+
+/// Propagates boolean branch conditions along non-critical edges (`cfg.preds(target) == [src]`):
+/// inside any block dominated by `then_bb` (resp. `else_bb`), uses of `cond` are replaced with
+/// `const.i1 1` (resp. `const.i1 0`), and dominated `Select(cond, a, b)` instructions fold
+/// directly to `a` (resp. `b`).
+fn fold_dominated_branch_conds(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_dom: &mut Option<DomTree>,
+    shared_val_uses: &mut Option<ValUses>,
+) -> bool {
+    let has_branch = (0..func.blocks.len()).any(|bi| {
+        let last = func.blocks[bi].last_inst;
+        if last.is_invalid() {
+            return false;
+        }
+        let term = func.insts[last.index()];
+        if term.op != Opcode::Branch {
+            return false;
+        }
+        let ops = func.inst_raw_operands(&term);
+        ops.len() >= 3
+            && ops[1] != ops[2]
+            && const_int_of(func, ValueId::new(ops[0])).is_none()
+            && func.value_type(ValueId::new(ops[0])) == Some(TypeId::I1)
+    });
+    if !has_branch {
+        return false;
+    }
+
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let mut facts: Vec<(BlockId, InstId, ValueId, BlockId, bool)> = Vec::new();
+    for &src_bb in cfg.rpo() {
+        let src_term = func.blocks[src_bb.index()].last_inst;
+        if src_term.is_invalid() {
+            continue;
+        }
+        let term = func.insts[src_term.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&term);
+        if ops.len() < 3 {
+            continue;
+        }
+        let cond = ValueId::new(ops[0]);
+        let then_bb = BlockId::new(ops[1]);
+        let else_bb = BlockId::new(ops[2]);
+        if then_bb == else_bb
+            || const_int_of(func, cond).is_some()
+            || func.value_type(cond) != Some(TypeId::I1)
+        {
+            continue;
+        }
+        if then_bb != src_bb && cfg.preds(then_bb) == [src_bb] {
+            facts.push((src_bb, src_term, cond, then_bb, true));
+        }
+        if else_bb != src_bb && cfg.preds(else_bb) == [src_bb] {
+            facts.push((src_bb, src_term, cond, else_bb, false));
+        }
+    }
+    if facts.is_empty() {
+        return false;
+    }
+
+    let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+    facts.retain(|&(_, _, cond, _, _)| {
+        cond.is_valid()
+            && uses
+                .get(cond.index())
+                .is_some_and(|list| list.len() > 1)
+    });
+    if facts.is_empty() {
+        return false;
+    }
+
+    // Clone only the candidate use lists so we can insert constants and rewrite uses cleanly.
+    let fact_uses: Vec<Vec<(BlockId, InstId)>> = facts
+        .iter()
+        .map(|&(_, _, cond, _, _)| uses[cond.index()].clone())
+        .collect();
+
+    let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+    let mut target_const_cache: FxHashMap<(BlockId, bool), ValueId> = FxHashMap::default();
+    let mut edge_const_cache: FxHashMap<(BlockId, bool), ValueId> = FxHashMap::default();
+    let mut select_repls: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead_selects: Vec<InstId> = Vec::new();
+    let mut rewritten_selects: FxHashSet<InstId> = FxHashSet::default();
+    let mut changed = false;
+
+    let get_target_const = |func: &mut Function,
+                            cache: &mut FxHashMap<(BlockId, bool), ValueId>,
+                            target_bb: BlockId,
+                            val: bool,
+                            fallback_before: InstId|
+     -> ValueId {
+        if let Some(&cv) = cache.get(&(target_bb, val)) {
+            return cv;
+        }
+        if let Some(insert_before) = crate::passes::util::first_non_phi_inst(func, target_bb) {
+            let cv = insert_const_int_before(func, insert_before, TypeId::I1, u128::from(val));
+            cache.insert((target_bb, val), cv);
+            cv
+        } else {
+            insert_const_int_before(func, fallback_before, TypeId::I1, u128::from(val))
+        }
+    };
+
+    for ((src_bb, src_term, cond, target_bb, known_bool), use_list) in
+        facts.into_iter().zip(fact_uses)
+    {
+        for (_, use_iid) in use_list {
+            if use_iid == src_term
+                || use_iid.is_invalid()
+                || use_iid.index() >= func.inst_links.len()
+            {
+                continue;
+            }
+            let use_bb = func.inst_links[use_iid.index()].block;
+            if use_bb.is_invalid() {
+                continue;
+            }
+            let uinst = func.insts[use_iid.index()];
+            if uinst.op == Opcode::Phi {
+                let mut new_ops = func.inst_raw_operands(&uinst).to_vec();
+                let mut phi_changed = false;
+                for pair in new_ops.as_chunks_mut::<2>().0 {
+                    let pred_bb = BlockId::new(pair[0]);
+                    if ValueId::new(pair[1]) != cond {
+                        continue;
+                    }
+                    let cval = if use_bb == target_bb && pred_bb == src_bb {
+                        if let Some(&cv) = edge_const_cache.get(&(src_bb, known_bool)) {
+                            cv
+                        } else {
+                            let cv = insert_const_int_before(
+                                func,
+                                src_term,
+                                TypeId::I1,
+                                u128::from(known_bool),
+                            );
+                            edge_const_cache.insert((src_bb, known_bool), cv);
+                            cv
+                        }
+                    } else if dom.dominates(target_bb, pred_bb) {
+                        let pred_last = func.blocks[pred_bb.index()].last_inst;
+                        get_target_const(
+                            func,
+                            &mut target_const_cache,
+                            target_bb,
+                            known_bool,
+                            pred_last,
+                        )
+                    } else {
+                        continue;
+                    };
+                    pair[1] = cval.raw();
+                    phi_changed = true;
+                }
+                if phi_changed {
+                    let (ops_start, ops_len) = func.push_operands(&new_ops);
+                    func.insts[use_iid.index()].ops_start = ops_start;
+                    func.insts[use_iid.index()].ops_len = ops_len;
+                    changed = true;
+                }
+                continue;
+            }
+
+            if !dom.dominates(target_bb, use_bb) {
+                continue;
+            }
+
+            if uinst.op == Opcode::Select && uinst.result.is_valid() {
+                if rewritten_selects.contains(&use_iid) {
+                    continue;
+                }
+                let sops = func.inst_raw_operands(&uinst);
+                if sops.len() >= 3 && ValueId::new(sops[0]) == cond {
+                    let chosen = if known_bool {
+                        ValueId::new(sops[1])
+                    } else {
+                        ValueId::new(sops[2])
+                    };
+                    let rep = if chosen == cond {
+                        get_target_const(
+                            func,
+                            &mut target_const_cache,
+                            target_bb,
+                            known_bool,
+                            use_iid,
+                        )
+                    } else {
+                        chosen
+                    };
+                    select_repls.insert(uinst.result, rep);
+                    rewritten_selects.insert(use_iid);
+                    dead_selects.push(use_iid);
+                    changed = true;
+                    continue;
+                }
+            }
+
+            let cval = get_target_const(
+                func,
+                &mut target_const_cache,
+                target_bb,
+                known_bool,
+                use_iid,
+            );
+            if crate::passes::util::replace_use_in_inst(func, use_iid, cond, cval) {
+                changed = true;
+            }
+        }
+    }
+
+    if !dead_selects.is_empty() {
+        batch_replace_uses(func, &select_repls);
+        batch_unlink_insts_clean(func, &dead_selects);
+    }
+    changed
 }
 
 /// Fully threads a 2-predecessor pure `Phi` + `Trunc`/`ICmp` + `Branch` merge block `M`
@@ -7696,5 +7929,163 @@ mod tests {
             unreach_count, 2,
             "root and SEH-funclet Unreachable blocks must stay isolated while same-funclet traps merge"
         );
+    }
+
+    #[test]
+    fn cfg_simplify_propagates_dominated_branch_cond_into_branch_and_select() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "dom_branch_cond",
+            vec![wz_ir::TypeId::I64, wz_ir::TypeId::I64, wz_ir::TypeId::I64],
+            vec![wz_ir::TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        let (bb_entry, bb_t, bb_t2, bb_dead, bb_f);
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let a = fb.param(1);
+            let b = fb.param(2);
+            bb_entry = fb.create_block();
+            bb_t = fb.create_block();
+            bb_t2 = fb.create_block();
+            bb_dead = fb.create_block();
+            bb_f = fb.create_block();
+
+            fb.switch_to_block(bb_entry);
+            let z = fb.const_zero(wz_ir::TypeId::I64);
+            let eq = fb.icmp(ICmpPred::Eq, x, z);
+            fb.branch(eq, bb_t, bb_f);
+
+            fb.switch_to_block(bb_t);
+            let picked = fb.select(eq, a, b);
+            fb.branch(eq, bb_t2, bb_dead);
+
+            fb.switch_to_block(bb_t2);
+            fb.ret(&[picked]);
+
+            fb.switch_to_block(bb_dead);
+            let c99 = fb.const_int(wz_ir::TypeId::I64, 99);
+            fb.ret(&[c99]);
+
+            fb.switch_to_block(bb_f);
+            let picked_f = fb.select(eq, a, b);
+            fb.ret(&[picked_f]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        wz_ir::verify_function(&before, fid).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                after.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&after, fid).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        assert!(
+            !(0..f.blocks.len()).any(|bi| {
+                f.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Select)
+            }),
+            "dominated Select(eq, a, b) must fold away on both true and false arms"
+        );
+        assert_eq!(
+            f.blocks.len(),
+            3,
+            "redundant dominated branch arm and bb_t single-pred merge must collapse cleanly"
+        );
+        let _ = (bb_entry, bb_t, bb_t2, bb_dead, bb_f);
+
+        for (x, a, b, exp) in [(0i64, 11, 22, 11), (5, 11, 22, 22)] {
+            let mut interp = wz_ir::Interpreter::new(&after, wz_ir::InterpConfig::default());
+            let res = interp
+                .run(
+                    fid,
+                    &[
+                        wz_ir::InterpValue::i64(x),
+                        wz_ir::InterpValue::i64(a),
+                        wz_ir::InterpValue::i64(b),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(exp)])
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_does_not_propagate_cond_across_critical_merge_edge() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "critical_edge_no_prop",
+            vec![wz_ir::TypeId::I64, wz_ir::TypeId::I64, wz_ir::TypeId::I64],
+            vec![wz_ir::TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let a = fb.param(1);
+            let b = fb.param(2);
+            let bb0 = fb.create_block();
+            let bb_mid = fb.create_block();
+            let bb_merge = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let z = fb.const_zero(wz_ir::TypeId::I64);
+            let eq = fb.icmp(ICmpPred::Eq, x, z);
+            // `bb_merge` is entered via both `eq == true` (from `bb0`) and `eq == false` (from `bb_mid`).
+            fb.branch(eq, bb_merge, bb_mid);
+
+            fb.switch_to_block(bb_mid);
+            fb.jump(bb_merge);
+
+            fb.switch_to_block(bb_merge);
+            let picked = fb.select(eq, a, b);
+            fb.ret(&[picked]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+
+        for (x, a, b, exp) in [(0i64, 11, 22, 11), (5, 11, 22, 22)] {
+            let mut interp = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default());
+            let res = interp
+                .run(
+                    fid,
+                    &[
+                        wz_ir::InterpValue::i64(x),
+                        wz_ir::InterpValue::i64(a),
+                        wz_ir::InterpValue::i64(b),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                res.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(exp)])
+            );
+        }
     }
 }

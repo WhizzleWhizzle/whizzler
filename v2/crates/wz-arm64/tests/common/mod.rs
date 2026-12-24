@@ -77,6 +77,21 @@ pub fn object_bytes(m: &Module) -> Result<Vec<u8>, String> {
             local_vars: Vec::new(),
         });
     }
+    for of in &compiled.outlined_functions {
+        obj.functions.push(DefinedFunction {
+            symbol: decl(of.sym.0, &of.name, Linkage::Local, SymbolKind::Function),
+            bytes: of.bytes.clone(),
+            align: of.align,
+            relocs: of.relocs.clone(),
+            unwind: Some(of.unwind.clone()),
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+    }
     for (i, d) in m.data_objects.iter().enumerate() {
         let id = nf + i as u32;
         let relocs = d

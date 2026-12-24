@@ -423,6 +423,16 @@ enum Action {
         len: usize,
         res_ty: TypeId,
     },
+    /// Combines SWAR `((a & !x) | (b & !(x ^ C)) | ...) & M` (with `(C & M) == 0`)
+    /// into `(((a | b | ...) & !x) | unmatched_or) & M`.
+    FoldSwarNotMask {
+        matched_terms: Vec<ValueId>,
+        unmatched_terms: Vec<ValueId>,
+        x: ValueId,
+        existing_not_x: Option<ValueId>,
+        mask: u128,
+        ty: TypeId,
+    },
     CanonicalizeMinMax {
         cmp_id: InstId,
         new_pred: ICmpPred,
@@ -520,6 +530,7 @@ impl FunctionPass for InstCombinePass {
                         users,
                         seen_stamp,
                         use_stamp,
+                        ptr_int_ty,
                         iid,
                         &inst,
                     )
@@ -1007,6 +1018,137 @@ impl FunctionPass for InstCombinePass {
                             }
                         }
                     }
+                    Action::FoldSwarNotMask {
+                        matched_terms,
+                        unmatched_terms,
+                        x,
+                        existing_not_x,
+                        mask,
+                        ty,
+                    } => {
+                        let mut created: Vec<InstId> = Vec::with_capacity(
+                            matched_terms.len() + unmatched_terms.len() + 3,
+                        );
+                        let mut acc = matched_terms[0];
+                        for &t in &matched_terms[1..] {
+                            let est = func.insts.len() as u32;
+                            let ov = func.alloc_value(est, ty, ValueFlags::NONE);
+                            let (o_start, o_len) = func.push_operands(&[acc.raw(), t.raw()]);
+                            let oiid = func.insert_inst_before(
+                                iid,
+                                Inst {
+                                    op: Opcode::Or,
+                                    flags: InstFlags::NONE,
+                                    result: ov,
+                                    ops_start: o_start,
+                                    ops_len: o_len,
+                                    aux: 0,
+                                },
+                            );
+                            func.values[ov.index()].def = oiid.raw();
+                            record_user(u, acc, oiid);
+                            record_user(u, t, oiid);
+                            created.push(oiid);
+                            acc = ov;
+                        }
+                        let not_x = match existing_not_x {
+                            Some(nx) => nx,
+                            None => {
+                                let est = func.insts.len() as u32;
+                                let nv = func.alloc_value(est, ty, ValueFlags::NONE);
+                                let (n_start, n_len) = func.push_operands(&[x.raw()]);
+                                let niid = func.insert_inst_before(
+                                    iid,
+                                    Inst {
+                                        op: Opcode::Not,
+                                        flags: InstFlags::NONE,
+                                        result: nv,
+                                        ops_start: n_start,
+                                        ops_len: n_len,
+                                        aux: 0,
+                                    },
+                                );
+                                func.values[nv.index()].def = niid.raw();
+                                record_user(u, x, niid);
+                                created.push(niid);
+                                nv
+                            }
+                        };
+                        let est_m = func.insts.len() as u32;
+                        let masked = func.alloc_value(est_m, ty, ValueFlags::NONE);
+                        let (m_start, m_len) = func.push_operands(&[acc.raw(), not_x.raw()]);
+                        let miid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::And,
+                                flags: InstFlags::NONE,
+                                result: masked,
+                                ops_start: m_start,
+                                ops_len: m_len,
+                                aux: 0,
+                            },
+                        );
+                        func.values[masked.index()].def = miid.raw();
+                        record_user(u, acc, miid);
+                        record_user(u, not_x, miid);
+                        created.push(miid);
+
+                        let mut combined = masked;
+                        for &ut in &unmatched_terms {
+                            let est = func.insts.len() as u32;
+                            let ov = func.alloc_value(est, ty, ValueFlags::NONE);
+                            let (o_start, o_len) = func.push_operands(&[combined.raw(), ut.raw()]);
+                            let oiid = func.insert_inst_before(
+                                iid,
+                                Inst {
+                                    op: Opcode::Or,
+                                    flags: InstFlags::NONE,
+                                    result: ov,
+                                    ops_start: o_start,
+                                    ops_len: o_len,
+                                    aux: 0,
+                                },
+                            );
+                            func.values[ov.index()].def = oiid.raw();
+                            record_user(u, combined, oiid);
+                            record_user(u, ut, oiid);
+                            created.push(oiid);
+                            combined = ov;
+                        }
+
+                        let mask_c = insert_const_int_before(func, iid, ty, mask);
+                        if *kb_computed {
+                            kb_storage.set_const(mask_c, mask, ty);
+                        }
+                        let (ops_start, ops_len) =
+                            func.push_operands(&[combined.raw(), mask_c.raw()]);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.op = Opcode::And;
+                        slot.flags = InstFlags::NONE;
+                        slot.aux = 0;
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                        record_user(u, combined, iid);
+                        record_user(u, mask_c, iid);
+
+                        for &c_iid in &created {
+                            push_dirty(c_iid, next_dirty, dirty_stamp);
+                        }
+                        push_dirty(iid, next_dirty, dirty_stamp);
+                        if inst.result.is_valid() && inst.result.index() < u.len() {
+                            for &u_iid in &u[inst.result.index()] {
+                                if func.inst_links[u_iid.index()].block.is_valid() {
+                                    push_dirty(u_iid, next_dirty, dirty_stamp);
+                                }
+                            }
+                        }
+                        if *kb_computed {
+                            created.push(iid);
+                            kb_storage.propagate_from(func, u, &created, &mut |ref_iid| {
+                                push_dirty(ref_iid, next_dirty, dirty_stamp);
+                            });
+                        }
+                    }
                     Action::CanonicalizeMinMax {
                         cmp_id,
                         new_pred,
@@ -1044,9 +1186,18 @@ impl FunctionPass for InstCombinePass {
                     }
                 }
 
-                // Enqueue sibling users of use-count-sensitive operands.
+                // Enqueue sibling users of use-count-sensitive operands, and re-enqueue
+                // defining `Call` instructions (e.g. `memcmp` whose users simplified to `== 0`).
                 for &sv in &sibling_vals_buf {
                     if sv.is_valid() && sv.index() < u.len() {
+                        if let Some(meta) = func.value_meta(sv)
+                            && !meta.flags.contains(ValueFlags::IS_PARAM)
+                            && (meta.def as usize) < func.insts.len()
+                            && func.inst_links[meta.def as usize].block.is_valid()
+                            && func.insts[meta.def as usize].op == Opcode::Call
+                        {
+                            push_dirty(InstId::new(meta.def), next_dirty, dirty_stamp);
+                        }
                         for &sib_iid in &u[sv.index()] {
                             if sib_iid != iid && func.inst_links[sib_iid.index()].block.is_valid() {
                                 push_dirty(sib_iid, next_dirty, dirty_stamp);
@@ -1134,6 +1285,7 @@ fn try_combine_inst(
     users: &mut Option<Vec<Vec<InstId>>>,
     seen_stamp: &mut Vec<u32>,
     use_stamp: &mut u32,
+    ptr_int_ty: TypeId,
     _iid: InstId,
     inst: &Inst,
 ) -> Option<Action> {
@@ -1542,9 +1694,18 @@ fn try_combine_inst(
                     ty: res_ty,
                 });
             }
-            // Range-check fold on `i1` (unsigned & signed `And` pairs).
-            if res_ty == TypeId::I1
-                && let Some(act) = try_fold_icmp_range(func, false, a, b)
+            // Range-check fold on `i1` (unsigned & signed `And` pairs) + boolean consensus.
+            if res_ty == TypeId::I1 {
+                if let Some(act) = try_fold_icmp_range(func, false, a, b) {
+                    return Some(act);
+                }
+                if let Some(act) = try_fold_i1_and_or(func, false, a, b) {
+                    return Some(act);
+                }
+            }
+            // SWAR `skip_to_escape` combine: `((a & !x) | (b & !(x ^ C))) & M` when `(C & M) == 0`.
+            if bits >= 2
+                && let Some(act) = try_fold_swar_and_or(func, res_ty, bits, a, b, ca, cb)
             {
                 return Some(act);
             }
@@ -1598,9 +1759,18 @@ fn try_combine_inst(
             {
                 return Some(Action::ReplaceWithValue(src));
             }
-            // Range-check fold on `i1` (unsigned & signed `Or` pairs).
-            if res_ty == TypeId::I1
-                && let Some(act) = try_fold_icmp_range(func, true, a, b)
+            // Range-check fold on `i1` (unsigned & signed `Or` pairs) + boolean consensus.
+            if res_ty == TypeId::I1 {
+                if let Some(act) = try_fold_icmp_range(func, true, a, b) {
+                    return Some(act);
+                }
+                if let Some(act) = try_fold_i1_and_or(func, true, a, b) {
+                    return Some(act);
+                }
+            }
+            // SWAR `skip_to_escape` combine when `& M` is pushed into each `Or` leaf.
+            if bits >= 2
+                && let Some(act) = try_fold_swar_or_pushed_mask(func, res_ty, bits, a, b)
             {
                 return Some(act);
             }
@@ -1700,6 +1870,13 @@ fn try_combine_inst(
                     _ => return None,
                 };
                 return Some(Action::ReplaceWithConst(res_ty, res));
+            }
+            // Shift-pack collapse: `(((v << k) +| c) >>u k) -> v & (mask >> k)` when `c < (1 << k)`.
+            if inst.op == Opcode::LShr
+                && cb < u128::from(bits)
+                && let Some(act) = try_fold_lshr_shl_pack(func, kb, res_ty, bits, a, cb as u32)
+            {
+                return Some(act);
             }
             None
         }
@@ -2398,8 +2575,8 @@ fn try_combine_inst(
                     _ => {}
                 }
             }
-            // Redundant zero-select folds (`Select(x == 0, 0, x) -> x`, etc.).
-            if let Some(act) = try_fold_zero_select(func, cond, t_val, f_val) {
+            // Redundant zero-select folds (`Select(x == 0, 0, x) -> x`, including `PtrToInt(p)`).
+            if let Some(act) = try_fold_zero_select(func, cond, t_val, f_val, ptr_int_ty) {
                 return Some(act);
             }
             // Min/Max idiom canonicalization & Eq/Ne select folding.
@@ -2730,16 +2907,23 @@ fn all_live_uses_are_eq_ne_zero_rec(
         let u_inst = func.insts[u_iid.index()];
         let u_ops = func.inst_raw_operands(&u_inst);
         match u_inst.op {
-            Opcode::ICmp
-                if matches!(
-                    ICmpPred::from_u16(u_inst.aux),
-                    Some(ICmpPred::Eq | ICmpPred::Ne)
-                ) && u_ops.len() >= 2 =>
-            {
+            Opcode::ICmp if u_ops.len() >= 2 => {
                 let lhs = ValueId::new(u_ops[0]);
                 let rhs = ValueId::new(u_ops[1]);
-                let ok = (lhs == target && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0))
-                    || (rhs == target && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0));
+                let ok = match ICmpPred::from_u16(u_inst.aux) {
+                    Some(ICmpPred::Eq | ICmpPred::Ne) => {
+                        (lhs == target && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0))
+                            || (rhs == target
+                                && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0))
+                    }
+                    Some(ICmpPred::Ule | ICmpPred::Ugt) => {
+                        lhs == target && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0)
+                    }
+                    Some(ICmpPred::Uge | ICmpPred::Ult) => {
+                        rhs == target && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0)
+                    }
+                    _ => false,
+                };
                 if !ok {
                     return false;
                 }
@@ -3216,6 +3400,500 @@ fn extract_const_icmp(func: &Function, v: ValueId) -> Option<(ValueId, ICmpPred,
         Some((rhs, swap_icmp_pred(pred), mask_bits(c, bits), op_ty, bits))
     } else {
         None
+    }
+}
+
+/// Matches `Not(x)`, `Not(Xor(x, C))`, `Xor(Not(x), C)`, `Xor(x, all_ones)`, or
+/// `Xor(Xor(x, C), all_ones)` where `(C & outer_mask) == 0`.
+/// Returns `(x, is_nonzero_c, existing_not_x)`.
+fn match_not_xor_under_mask(
+    func: &Function,
+    v: ValueId,
+    outer_mask: u128,
+    full_mask: u128,
+) -> Option<(ValueId, bool, Option<ValueId>)> {
+    let def = defining_inst(func, v)?;
+    let ops = func.inst_raw_operands(&def);
+    match def.op {
+        Opcode::Not if !ops.is_empty() => {
+            let inner = ValueId::new(ops[0]);
+            if let Some(xdef) = defining_inst(func, inner)
+                && xdef.op == Opcode::Xor
+            {
+                let xops = func.inst_raw_operands(&xdef);
+                if xops.len() >= 2 {
+                    let (xa, xb) = (ValueId::new(xops[0]), ValueId::new(xops[1]));
+                    if let Some((c, _)) = const_int_of(func, xb)
+                        && ((c & full_mask) & outer_mask) == 0
+                    {
+                        return Some((xa, (c & full_mask) != 0, None));
+                    }
+                    if let Some((c, _)) = const_int_of(func, xa)
+                        && ((c & full_mask) & outer_mask) == 0
+                    {
+                        return Some((xb, (c & full_mask) != 0, None));
+                    }
+                }
+            }
+            Some((inner, false, Some(v)))
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let (other, c) = if let Some((cv, _)) = const_int_of(func, b) {
+                (a, cv & full_mask)
+            } else if let Some((cv, _)) = const_int_of(func, a) {
+                (b, cv & full_mask)
+            } else {
+                return None;
+            };
+            if c == full_mask {
+                if let Some(xdef) = defining_inst(func, other)
+                    && xdef.op == Opcode::Xor
+                {
+                    let xops = func.inst_raw_operands(&xdef);
+                    if xops.len() >= 2 {
+                        let (xa, xb) = (ValueId::new(xops[0]), ValueId::new(xops[1]));
+                        if let Some((xc, _)) = const_int_of(func, xb)
+                            && ((xc & full_mask) & outer_mask) == 0
+                        {
+                            return Some((xa, (xc & full_mask) != 0, None));
+                        }
+                        if let Some((xc, _)) = const_int_of(func, xa)
+                            && ((xc & full_mask) & outer_mask) == 0
+                        {
+                            return Some((xb, (xc & full_mask) != 0, None));
+                        }
+                    }
+                }
+                return Some((other, false, Some(v)));
+            }
+            if (c & outer_mask) == 0
+                && let Some(ndef) = defining_inst(func, other)
+                && ndef.op == Opcode::Not
+                && let Some(&x_raw) = func.inst_raw_operands(&ndef).first()
+            {
+                return Some((ValueId::new(x_raw), c != 0, Some(other)));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Strips redundant outer `And(inner, M_sub)` where `(M_sub & outer_mask) == outer_mask`.
+fn strip_covering_and_mask(
+    func: &Function,
+    mut v: ValueId,
+    outer_mask: u128,
+    full_mask: u128,
+) -> ValueId {
+    for _ in 0..4 {
+        let Some(def) = defining_inst(func, v) else {
+            break;
+        };
+        if def.op != Opcode::And {
+            break;
+        }
+        let ops = func.inst_raw_operands(&def);
+        if ops.len() < 2 {
+            break;
+        }
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if let Some((c, _)) = const_int_of(func, b)
+            && ((c & full_mask) & outer_mask) == outer_mask
+        {
+            v = a;
+        } else if let Some((c, _)) = const_int_of(func, a)
+            && ((c & full_mask) & outer_mask) == outer_mask
+        {
+            v = b;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+/// Matches `term & !(x ^ C)` (or `!(x ^ C) & term`, optionally wrapped in a covering `& M_sub`).
+fn extract_swar_not_mask_leaf(
+    func: &Function,
+    leaf: ValueId,
+    outer_mask: u128,
+    full_mask: u128,
+) -> Option<(ValueId, ValueId, bool, Option<ValueId>)> {
+    let inner = strip_covering_and_mask(func, leaf, outer_mask, full_mask);
+    let def = defining_inst(func, inner)?;
+    if def.op != Opcode::And {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let b_s = strip_covering_and_mask(func, b, outer_mask, full_mask);
+    if let Some((x, nz, nx)) = match_not_xor_under_mask(func, b_s, outer_mask, full_mask) {
+        return Some((a, x, nz, nx));
+    }
+    let a_s = strip_covering_and_mask(func, a, outer_mask, full_mask);
+    if let Some((x, nz, nx)) = match_not_xor_under_mask(func, a_s, outer_mask, full_mask) {
+        return Some((b, x, nz, nx));
+    }
+    None
+}
+
+fn collect_or_leaves(func: &Function, v: ValueId, out: &mut Vec<ValueId>) -> bool {
+    if out.len() >= 8 {
+        return false;
+    }
+    if let Some(def) = defining_inst(func, v)
+        && def.op == Opcode::Or
+    {
+        let ops = func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            return collect_or_leaves(func, ValueId::new(ops[0]), out)
+                && collect_or_leaves(func, ValueId::new(ops[1]), out);
+        }
+    }
+    out.push(v);
+    true
+}
+
+fn try_fold_swar_and_or(
+    func: &Function,
+    res_ty: TypeId,
+    bits: u8,
+    a: ValueId,
+    b: ValueId,
+    ca: Option<u128>,
+    cb: Option<u128>,
+) -> Option<Action> {
+    let full_mask = mask_bits(u128::MAX, bits);
+    let (expr, outer_mask) = match (ca, cb) {
+        (None, Some(c)) => (a, c & full_mask),
+        (Some(c), None) => (b, c & full_mask),
+        _ => return None,
+    };
+    if outer_mask == 0 || outer_mask == full_mask {
+        return None;
+    }
+    let edef = defining_inst(func, expr)?;
+    if edef.op != Opcode::Or {
+        return None;
+    }
+    let mut leaves: Vec<ValueId> = Vec::with_capacity(4);
+    if !collect_or_leaves(func, expr, &mut leaves) || leaves.len() < 2 {
+        return None;
+    }
+
+    let parsed: Vec<_> = leaves
+        .iter()
+        .map(|&lf| extract_swar_not_mask_leaf(func, lf, outer_mask, full_mask))
+        .collect();
+
+    for cand in &parsed {
+        let Some(&(_, cand_x, _, _)) = cand.as_ref() else {
+            continue;
+        };
+        let mut matched_terms = Vec::new();
+        let mut unmatched_terms = Vec::new();
+        let mut existing_not_x = None;
+        for (idx, p) in parsed.iter().enumerate() {
+            if let Some(&(term, x, _, nx)) = p.as_ref()
+                && x == cand_x
+            {
+                matched_terms.push(term);
+                if existing_not_x.is_none() && nx.is_some() {
+                    existing_not_x = nx;
+                }
+            } else {
+                unmatched_terms.push(leaves[idx]);
+            }
+        }
+        if matched_terms.len() >= 2 {
+            return Some(Action::FoldSwarNotMask {
+                matched_terms,
+                unmatched_terms,
+                x: cand_x,
+                existing_not_x,
+                mask: outer_mask,
+                ty: res_ty,
+            });
+        }
+    }
+    None
+}
+
+fn try_fold_swar_or_pushed_mask(
+    func: &Function,
+    res_ty: TypeId,
+    bits: u8,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    let full_mask = mask_bits(u128::MAX, bits);
+    let split_and_const = |v: ValueId| -> Option<(ValueId, u128)> {
+        let def = defining_inst(func, v)?;
+        if def.op != Opcode::And {
+            return None;
+        }
+        let ops = func.inst_raw_operands(&def);
+        if ops.len() < 2 {
+            return None;
+        }
+        let (l, r) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if let Some((c, _)) = const_int_of(func, r) {
+            Some((l, c & full_mask))
+        } else if let Some((c, _)) = const_int_of(func, l) {
+            Some((r, c & full_mask))
+        } else {
+            None
+        }
+    };
+    let (a_in, ma) = split_and_const(a)?;
+    let (b_in, mb) = split_and_const(b)?;
+    if ma != mb || ma == 0 || ma == full_mask {
+        return None;
+    }
+    let (ta, xa, _, nxa) = extract_swar_not_mask_leaf(func, a_in, ma, full_mask)?;
+    let (tb, xb, _, nxb) = extract_swar_not_mask_leaf(func, b_in, mb, full_mask)?;
+    if xa != xb {
+        return None;
+    }
+    Some(Action::FoldSwarNotMask {
+        matched_terms: vec![ta, tb],
+        unmatched_terms: Vec::new(),
+        x: xa,
+        existing_not_x: nxa.or(nxb),
+        mask: ma,
+        ty: res_ty,
+    })
+}
+
+fn are_equiv_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(da), Some(db)) = (defining_inst(func, a), defining_inst(func, b)) else {
+        return false;
+    };
+    if da.op != Opcode::ICmp || db.op != Opcode::ICmp {
+        return false;
+    }
+    let (Some(pa), Some(pb)) = (ICmpPred::from_u16(da.aux), ICmpPred::from_u16(db.aux)) else {
+        return false;
+    };
+    let (oa, ob) = (func.inst_raw_operands(&da), func.inst_raw_operands(&db));
+    if oa.len() < 2 || ob.len() < 2 {
+        return false;
+    }
+    let (la, ra) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
+    let (lb, rb) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
+    (pa == pb && la == lb && ra == rb) || (pa == swap_icmp_pred(pb) && la == rb && ra == lb)
+}
+
+fn are_complementary_i1(func: &Function, a: ValueId, b: ValueId) -> bool {
+    if let Some(da) = defining_inst(func, a)
+        && da.op == Opcode::Not
+        && let Some(&inner) = func.inst_raw_operands(&da).first()
+        && are_equiv_i1(func, ValueId::new(inner), b)
+    {
+        return true;
+    }
+    if let Some(db) = defining_inst(func, b)
+        && db.op == Opcode::Not
+        && let Some(&inner) = func.inst_raw_operands(&db).first()
+        && are_equiv_i1(func, a, ValueId::new(inner))
+    {
+        return true;
+    }
+    let (Some(da), Some(db)) = (defining_inst(func, a), defining_inst(func, b)) else {
+        return false;
+    };
+    if da.op != Opcode::ICmp || db.op != Opcode::ICmp {
+        return false;
+    }
+    let (Some(pa), Some(pb)) = (ICmpPred::from_u16(da.aux), ICmpPred::from_u16(db.aux)) else {
+        return false;
+    };
+    let (oa, ob) = (func.inst_raw_operands(&da), func.inst_raw_operands(&db));
+    if oa.len() < 2 || ob.len() < 2 {
+        return false;
+    }
+    let (la, ra) = (ValueId::new(oa[0]), ValueId::new(oa[1]));
+    let (lb, rb) = (ValueId::new(ob[0]), ValueId::new(ob[1]));
+    let ty = func.value_type(la);
+    if ty.is_none_or(|t| !t.is_int() && t != TypeId::PTR) {
+        return false;
+    }
+    let inv_pb = invert_icmp_pred(pb);
+    (pa == inv_pb && la == lb && ra == rb)
+        || (pa == swap_icmp_pred(inv_pb) && la == rb && ra == lb)
+}
+
+/// Folds boolean consensus and absorption on `i1` (including `f64::classify()` / `is_finite`
+/// idioms `(exp == 0x7ff && mant != 0) || (exp == 0x7ff && mant == 0) -> exp == 0x7ff`
+/// and negated De Morgan forms `!(p && q) && !(p && !q) -> !p`).
+fn try_fold_i1_and_or(func: &Function, is_or: bool, a: ValueId, b: ValueId) -> Option<Action> {
+    if are_complementary_i1(func, a, b) {
+        return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(is_or)));
+    }
+    let inner_op = if is_or { Opcode::And } else { Opcode::Or };
+    let demorgan_op = if is_or { Opcode::Or } else { Opcode::And };
+
+    let extract_bin = |v: ValueId, op: Opcode| -> Option<(ValueId, ValueId)> {
+        let def = defining_inst(func, v)?;
+        if def.op != op {
+            return None;
+        }
+        let ops = func.inst_raw_operands(&def);
+        (ops.len() >= 2).then(|| (ValueId::new(ops[0]), ValueId::new(ops[1])))
+    };
+    let extract_not_bin = |v: ValueId, op: Opcode| -> Option<(ValueId, ValueId)> {
+        let def = defining_inst(func, v)?;
+        if def.op != Opcode::Not {
+            return None;
+        }
+        let inner = ValueId::new(*func.inst_raw_operands(&def).first()?);
+        extract_bin(inner, op)
+    };
+    let consensus = |x: ValueId, y: ValueId, z: ValueId, w: ValueId| -> Option<ValueId> {
+        if (are_equiv_i1(func, x, z) && are_complementary_i1(func, y, w))
+            || (are_equiv_i1(func, x, w) && are_complementary_i1(func, y, z))
+        {
+            Some(x)
+        } else if (are_equiv_i1(func, y, z) && are_complementary_i1(func, x, w))
+            || (are_equiv_i1(func, y, w) && are_complementary_i1(func, x, z))
+        {
+            Some(y)
+        } else {
+            None
+        }
+    };
+
+    if let (Some((x, y)), Some((z, w))) = (extract_bin(a, inner_op), extract_bin(b, inner_op))
+        && let Some(common) = consensus(x, y, z, w)
+    {
+        return Some(Action::ReplaceWithValue(common));
+    }
+    if let (Some((x, y)), Some((z, w))) =
+        (extract_not_bin(a, demorgan_op), extract_not_bin(b, demorgan_op))
+        && let Some(common) = consensus(x, y, z, w)
+    {
+        return Some(Action::RewriteUnary {
+            op: Opcode::Not,
+            src: common,
+        });
+    }
+    let mixed = |neg_side: (ValueId, ValueId), pos_side: (ValueId, ValueId)| -> Option<ValueId> {
+        let (x, y) = neg_side;
+        let (z, w) = pos_side;
+        if are_complementary_i1(func, x, z) && are_equiv_i1(func, y, w) {
+            Some(z)
+        } else if are_complementary_i1(func, x, w) && are_equiv_i1(func, y, z) {
+            Some(w)
+        } else if are_complementary_i1(func, y, z) && are_equiv_i1(func, x, w) {
+            Some(z)
+        } else if are_complementary_i1(func, y, w) && are_equiv_i1(func, x, z) {
+            Some(w)
+        } else {
+            None
+        }
+    };
+    if let (Some(neg), Some(pos)) = (extract_not_bin(a, demorgan_op), extract_bin(b, inner_op))
+        && let Some(res) = mixed(neg, pos)
+    {
+        return Some(Action::ReplaceWithValue(res));
+    }
+    if let (Some(neg), Some(pos)) = (extract_not_bin(b, demorgan_op), extract_bin(a, inner_op))
+        && let Some(res) = mixed(neg, pos)
+    {
+        return Some(Action::ReplaceWithValue(res));
+    }
+    if let Some((x, y)) = extract_bin(a, inner_op)
+        && (are_equiv_i1(func, x, b) || are_equiv_i1(func, y, b))
+    {
+        return Some(Action::ReplaceWithValue(b));
+    }
+    if let Some((x, y)) = extract_bin(b, inner_op)
+        && (are_equiv_i1(func, x, a) || are_equiv_i1(func, y, a))
+    {
+        return Some(Action::ReplaceWithValue(a));
+    }
+    None
+}
+
+/// Collapses `(((v << k) +| c) >>u k)` (and `(v << k) >>u k`) to `v & (mask >> k)` (or `v` when
+/// its upper `k` bits are already known zero) whenever `0 <= c < (1 << k)` cannot carry into bit `k`.
+fn try_fold_lshr_shl_pack(
+    func: &Function,
+    kb: &mut LazyKnownBits<'_>,
+    res_ty: TypeId,
+    bits: u8,
+    a: ValueId,
+    k: u32,
+) -> Option<Action> {
+    if k == 0 || k >= u32::from(bits) {
+        return None;
+    }
+    let mask = mask_bits(u128::MAX, bits);
+    let low_k_mask = (1u128 << k) - 1;
+    let hi_mask = mask & !low_k_mask;
+    let rem_mask = mask >> k;
+
+    let match_shl_k = |val: ValueId| -> Option<ValueId> {
+        let sdef = defining_inst(func, val)?;
+        if sdef.op != Opcode::Shl {
+            return None;
+        }
+        let sops = func.inst_raw_operands(&sdef);
+        if sops.len() < 2 {
+            return None;
+        }
+        let (sk, _) = const_int_of(func, ValueId::new(sops[1]))?;
+        (sk == u128::from(k)).then_some(ValueId::new(sops[0]))
+    };
+
+    let def = defining_inst(func, a)?;
+    let v = match def.op {
+        Opcode::Shl => match_shl_k(a)?,
+        Opcode::Add | Opcode::Or | Opcode::Xor => {
+            let dops = func.inst_raw_operands(&def);
+            if dops.len() < 2 {
+                return None;
+            }
+            let (l, r) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
+            let (sh_cand, other) = if let Some(v) = match_shl_k(l) {
+                (v, r)
+            } else {
+                (match_shl_k(r)?, l)
+            };
+            let fits_low_k = if let Some((c, _)) = const_int_of(func, other) {
+                ((c & mask) & hi_mask) == 0
+            } else {
+                let (oz, _) = kb.get(func, other, mask);
+                (oz & hi_mask) == hi_mask
+            };
+            if !fits_low_k {
+                return None;
+            }
+            sh_cand
+        }
+        _ => return None,
+    };
+
+    let v_hi_mask = mask & !rem_mask;
+    let (vz, _) = kb.get(func, v, mask);
+    if v_hi_mask == 0 || (vz & v_hi_mask) == v_hi_mask {
+        Some(Action::ReplaceWithValue(v))
+    } else {
+        Some(Action::RewriteBinary {
+            op: Opcode::And,
+            flags: InstFlags::NONE,
+            lhs: v,
+            rhs_const: rem_mask,
+            ty: res_ty,
+        })
     }
 }
 
@@ -3898,22 +4576,108 @@ fn is_definitely_non_zero(
     }
 }
 
+fn strip_ptr_bitcast(func: &Function, mut v: ValueId) -> ValueId {
+    for _ in 0..4 {
+        let Some(def) = defining_inst(func, v) else {
+            break;
+        };
+        if def.op != Opcode::Bitcast || func.value_type(v) != Some(TypeId::PTR) {
+            break;
+        }
+        let Some(&src_raw) = func.inst_raw_operands(&def).first() else {
+            break;
+        };
+        let src = ValueId::new(src_raw);
+        if func.value_type(src) != Some(TypeId::PTR) {
+            break;
+        }
+        v = src;
+    }
+    v
+}
+
+fn values_zero_select_equiv(
+    func: &Function,
+    sel_v: ValueId,
+    cmp_x: ValueId,
+    ptr_int_ty: TypeId,
+) -> bool {
+    if sel_v == cmp_x {
+        return true;
+    }
+    let (Some(sel_ty), Some(cmp_ty)) = (func.value_type(sel_v), func.value_type(cmp_x)) else {
+        return false;
+    };
+    if sel_ty == TypeId::PTR && cmp_ty == TypeId::PTR {
+        return strip_ptr_bitcast(func, sel_v) == strip_ptr_bitcast(func, cmp_x);
+    }
+    if sel_ty == TypeId::PTR && cmp_ty == ptr_int_ty {
+        if let Some(cdef) = defining_inst(func, cmp_x)
+            && cdef.op == Opcode::PtrToInt
+            && let Some(&p_raw) = func.inst_raw_operands(&cdef).first()
+            && strip_ptr_bitcast(func, ValueId::new(p_raw)) == strip_ptr_bitcast(func, sel_v)
+        {
+            return true;
+        }
+        if let Some(sdef) = defining_inst(func, sel_v)
+            && sdef.op == Opcode::IntToPtr
+            && let Some(&i_raw) = func.inst_raw_operands(&sdef).first()
+            && ValueId::new(i_raw) == cmp_x
+        {
+            return true;
+        }
+    }
+    if sel_ty == ptr_int_ty && cmp_ty == TypeId::PTR {
+        if let Some(sdef) = defining_inst(func, sel_v)
+            && sdef.op == Opcode::PtrToInt
+            && let Some(&p_raw) = func.inst_raw_operands(&sdef).first()
+            && strip_ptr_bitcast(func, ValueId::new(p_raw)) == strip_ptr_bitcast(func, cmp_x)
+        {
+            return true;
+        }
+        if let Some(cdef) = defining_inst(func, cmp_x)
+            && cdef.op == Opcode::IntToPtr
+            && let Some(&i_raw) = func.inst_raw_operands(&cdef).first()
+            && ValueId::new(i_raw) == sel_v
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Folds redundant zero-selects on integers and pointers:
 /// - `Select(x == 0, 0, x) -> x`
 /// - `Select(x == 0, x, 0) -> 0`
 /// - `Select(x != 0, x, 0) -> x`
 /// - `Select(x != 0, 0, x) -> 0`
+///
+/// Also handles negated conditions and pointer-width `PtrToInt(p) == 0` / `IntToPtr(i) == null`.
 fn try_fold_zero_select(
     func: &Function,
     cond: ValueId,
     t_val: ValueId,
     f_val: ValueId,
+    ptr_int_ty: TypeId,
 ) -> Option<Action> {
-    let cmp = defining_inst(func, cond)?;
+    let (cmp, negated) = {
+        let cdef = defining_inst(func, cond)?;
+        if cdef.op == Opcode::Not {
+            let inner = ValueId::new(*func.inst_raw_operands(&cdef).first()?);
+            (defining_inst(func, inner)?, true)
+        } else {
+            (cdef, false)
+        }
+    };
     if cmp.op != Opcode::ICmp {
         return None;
     }
-    let pred = ICmpPred::from_u16(cmp.aux)?;
+    let raw_pred = ICmpPred::from_u16(cmp.aux)?;
+    let pred = if negated {
+        invert_icmp_pred(raw_pred)
+    } else {
+        raw_pred
+    };
     if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
         return None;
     }
@@ -3931,28 +4695,29 @@ fn try_fold_zero_select(
         return None;
     };
     let x_ty = func.value_type(x)?;
-    if x_ty != TypeId::PTR && !x_ty.is_int() {
-        return None;
-    }
-    if func.value_type(t_val) != Some(x_ty) || func.value_type(f_val) != Some(x_ty) {
+    let sel_ty = func.value_type(t_val)?;
+    if (x_ty != TypeId::PTR && !x_ty.is_int())
+        || (sel_ty != TypeId::PTR && !sel_ty.is_int())
+        || func.value_type(f_val) != Some(sel_ty)
+    {
         return None;
     }
     let t_is_zero = is_int_or_ptr_zero(func, t_val);
     let f_is_zero = is_int_or_ptr_zero(func, f_val);
     match pred {
         ICmpPred::Eq => {
-            if t_is_zero && f_val == x {
-                Some(Action::ReplaceWithValue(x))
-            } else if t_val == x && f_is_zero {
+            if (t_is_zero && values_zero_select_equiv(func, f_val, x, ptr_int_ty))
+                || (f_is_zero && values_zero_select_equiv(func, t_val, x, ptr_int_ty))
+            {
                 Some(Action::ReplaceWithValue(f_val))
             } else {
                 None
             }
         }
         ICmpPred::Ne => {
-            if t_val == x && f_is_zero {
-                Some(Action::ReplaceWithValue(x))
-            } else if t_is_zero && f_val == x {
+            if (f_is_zero && values_zero_select_equiv(func, t_val, x, ptr_int_ty))
+                || (t_is_zero && values_zero_select_equiv(func, f_val, x, ptr_int_ty))
+            {
                 Some(Action::ReplaceWithValue(t_val))
             } else {
                 None
@@ -6608,6 +7373,384 @@ mod tests {
             ops.iter().filter(|&&o| o == Opcode::Load).count(),
             2,
             "LinkOnceAny and writable .rodata loads must NOT fold"
+        );
+    }
+
+    #[test]
+    fn instcombine_swar_skip_to_escape_combines_not_masks_and_matches_all_bytes() {
+        // Exhaustive identity check for all 256 byte values.
+        for b in 0u8..=255 {
+            let x = u64::from(b) * 0x0101_0101_0101_0101;
+            let c22 = 0x2222_2222_2222_2222u64;
+            let c5c = 0x5c5c_5c5c_5c5c_5c5cu64;
+            let c20 = 0x2020_2020_2020_2020u64;
+            let c01 = 0x0101_0101_0101_0101u64;
+            let c80 = 0x8080_8080_8080_8080u64;
+            let a = x.wrapping_sub(c20);
+            let bq = (x ^ c22).wrapping_sub(c01);
+            let bs = (x ^ c5c).wrapping_sub(c01);
+            let orig = ((a & !x) | (bq & !(x ^ c22)) | (bs & !(x ^ c5c))) & c80;
+            let folded = ((a | bq | bs) & !x) & c80;
+            assert_eq!(orig, folded, "SWAR mismatch for byte 0x{b:02x}");
+        }
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "swar_escape",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c20 = fb.const_int(TypeId::I64, 0x2020_2020_2020_2020);
+            let c01 = fb.const_int(TypeId::I64, 0x0101_0101_0101_0101);
+            let c22 = fb.const_int(TypeId::I64, 0x2222_2222_2222_2222);
+            let c5c = fb.const_int(TypeId::I64, 0x5c5c_5c5c_5c5c_5c5c);
+            let c80 = fb.const_int(TypeId::I64, 0x8080_8080_8080_8080);
+
+            let t0 = fb.sub(x, c20);
+            let nx = fb.unop(Opcode::Not, InstFlags::NONE, x);
+            let m0 = fb.binop(Opcode::And, InstFlags::NONE, t0, nx);
+
+            let xq = fb.binop(Opcode::Xor, InstFlags::NONE, x, c22);
+            let t1 = fb.sub(xq, c01);
+            let nxq = fb.unop(Opcode::Not, InstFlags::NONE, xq);
+            let m1 = fb.binop(Opcode::And, InstFlags::NONE, t1, nxq);
+
+            let xs = fb.binop(Opcode::Xor, InstFlags::NONE, x, c5c);
+            let t2 = fb.sub(xs, c01);
+            let nxs = fb.unop(Opcode::Not, InstFlags::NONE, xs);
+            let m2 = fb.binop(Opcode::And, InstFlags::NONE, t2, nxs);
+
+            let o01 = fb.binop(Opcode::Or, InstFlags::NONE, m0, m1);
+            let o012 = fb.binop(Opcode::Or, InstFlags::NONE, o01, m2);
+            let res = fb.binop(Opcode::And, InstFlags::NONE, o012, c80);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let before = mb.finish();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut after, None).unwrap();
+        wz_ir::verify_module(&after).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        let and_count = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::And)
+            .count();
+        assert_eq!(and_count, 2, "expected 1 shared `& !x` and 1 final `& 0x80..`");
+
+        for &w in &[
+            0x0000_0000_0000_0000u64,
+            0x4142_4344_4546_4748,
+            0x4142_2244_5c46_0a48,
+            0x1f20_2122_5b5c_5d7f,
+            0x8081_a2dc_fffe_0001,
+        ] {
+            let mut ib = wz_ir::Interpreter::new(&before, wz_ir::InterpConfig::default());
+            let mut ia = wz_ir::Interpreter::new(&after, wz_ir::InterpConfig::default());
+            let ob = ib.run(fid, &[InterpValue::i64(w as i64)]).unwrap();
+            let oa = ia.run(fid, &[InterpValue::i64(w as i64)]).unwrap();
+            assert_eq!(ob.status, oa.status, "SWAR IR mismatch for 0x{w:016x}");
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_f64_classify_is_finite_consensus_and_negated_forms() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid_pos = mb.declare_function(
+            "classify_non_finite",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_pos);
+            let exp = fb.param(0);
+            let mant = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c7ff = fb.const_int(TypeId::I64, 0x7ff);
+            let z = fb.const_zero(TypeId::I64);
+            let e1 = fb.icmp(ICmpPred::Eq, exp, c7ff);
+            let m_ne = fb.icmp(ICmpPred::Ne, mant, z);
+            let is_nan = fb.binop(Opcode::And, InstFlags::NONE, e1, m_ne);
+            let e2 = fb.icmp(ICmpPred::Eq, exp, c7ff);
+            let m_eq = fb.icmp(ICmpPred::Eq, mant, z);
+            let is_inf = fb.binop(Opcode::And, InstFlags::NONE, e2, m_eq);
+            let res = fb.binop(Opcode::Or, InstFlags::NONE, is_nan, is_inf);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let fid_neg = mb.declare_function(
+            "classify_is_finite_neg",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_neg);
+            let exp = fb.param(0);
+            let mant = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c7ff = fb.const_int(TypeId::I64, 0x7ff);
+            let z = fb.const_zero(TypeId::I64);
+            let e1 = fb.icmp(ICmpPred::Eq, exp, c7ff);
+            let m_ne = fb.icmp(ICmpPred::Ne, mant, z);
+            let is_nan = fb.binop(Opcode::And, InstFlags::NONE, e1, m_ne);
+            let not_nan = fb.unop(Opcode::Not, InstFlags::NONE, is_nan);
+            let e2 = fb.icmp(ICmpPred::Eq, exp, c7ff);
+            let m_eq = fb.icmp(ICmpPred::Eq, mant, z);
+            let is_inf = fb.binop(Opcode::And, InstFlags::NONE, e2, m_eq);
+            let not_inf = fb.unop(Opcode::Not, InstFlags::NONE, is_inf);
+            let res = fb.binop(Opcode::And, InstFlags::NONE, not_nan, not_inf);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut after, None).unwrap();
+        wz_ir::verify_module(&after).unwrap();
+
+        for (fid, want_not) in [(fid_pos, false), (fid_neg, true)] {
+            let f = after.defined_func(fid).unwrap();
+            let ops: Vec<Opcode> = f
+                .block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()].op)
+                .collect();
+            assert!(!ops.contains(&Opcode::And) && !ops.contains(&Opcode::Or));
+            assert_eq!(ops.contains(&Opcode::Not), want_not);
+            for (exp, mant) in [(0i64, 0i64), (0x7ff, 0), (0x7ff, 123), (0x3ff, 5)] {
+                let mut ib = wz_ir::Interpreter::new(&before, wz_ir::InterpConfig::default());
+                let mut ia = wz_ir::Interpreter::new(&after, wz_ir::InterpConfig::default());
+                let ob = ib
+                    .run(fid, &[InterpValue::i64(exp), InterpValue::i64(mant)])
+                    .unwrap();
+                let oa = ia
+                    .run(fid, &[InterpValue::i64(exp), InterpValue::i64(mant)])
+                    .unwrap();
+                assert_eq!(ob.status, oa.status);
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_collapses_shift_pack_and_rejects_carry_out() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let fid_u16_add = mb.declare_function(
+            "pack_u16_add",
+            vec![TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_u16_add);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let mask16 = fb.const_int(TypeId::I32, 0xffff);
+            let c16 = fb.const_int(TypeId::I32, 16);
+            let c1 = fb.const_int(TypeId::I32, 1);
+            let lo = fb.binop(Opcode::And, InstFlags::NONE, x, mask16);
+            let sh = fb.binop(Opcode::Shl, InstFlags::NONE, lo, c16);
+            let added = fb.add(sh, c1);
+            let res = fb.binop(Opcode::LShr, InstFlags::NONE, added, c16);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let fid_u32_add = mb.declare_function(
+            "pack_u32_add",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_u32_add);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let cm = fb.const_int(TypeId::I64, 0xffff_ffff);
+            let sh = fb.binop(Opcode::Shl, InstFlags::NONE, x, c32);
+            let added = fb.add(sh, cm);
+            let res = fb.binop(Opcode::LShr, InstFlags::NONE, added, c32);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let fid_neg = mb.declare_function(
+            "pack_u16_carry_must_not_fold",
+            vec![TypeId::I32],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_neg);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c16 = fb.const_int(TypeId::I32, 16);
+            let c_carry = fb.const_int(TypeId::I32, 1 << 16);
+            let sh = fb.binop(Opcode::Shl, InstFlags::NONE, x, c16);
+            let added = fb.add(sh, c_carry);
+            let res = fb.binop(Opcode::LShr, InstFlags::NONE, added, c16);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut after, None).unwrap();
+        wz_ir::verify_module(&after).unwrap();
+
+        for fid in [fid_u16_add, fid_u32_add] {
+            let f = after.defined_func(fid).unwrap();
+            let ops: Vec<Opcode> = f
+                .block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()].op)
+                .collect();
+            assert!(!ops.contains(&Opcode::Shl) && !ops.contains(&Opcode::LShr));
+            assert!(!ops.contains(&Opcode::Add));
+        }
+        let f_neg = after.defined_func(fid_neg).unwrap();
+        assert!(
+            f_neg
+                .block_insts(BlockId::new(0))
+                .any(|iid| f_neg.insts[iid.index()].op == Opcode::LShr),
+            "c == (1 << k) can carry into bit k and must NOT fold"
+        );
+
+        for x in [0u64, u32::MAX as u64, u64::MAX, 0x1234_5678_9abc_def0] {
+            let mut ib = wz_ir::Interpreter::new(&before, wz_ir::InterpConfig::default());
+            let mut ia = wz_ir::Interpreter::new(&after, wz_ir::InterpConfig::default());
+            assert_eq!(
+                ib.run(fid_u32_add, &[InterpValue::i64(x as i64)]).unwrap().status,
+                ia.run(fid_u32_add, &[InterpValue::i64(x as i64)]).unwrap().status
+            );
+            assert_eq!(
+                ib.run(fid_u16_add, &[InterpValue::i32(x as i32)]).unwrap().status,
+                ia.run(fid_u16_add, &[InterpValue::i32(x as i32)]).unwrap().status
+            );
+            assert_eq!(
+                ib.run(fid_neg, &[InterpValue::i32(x as i32)]).unwrap().status,
+                ia.run(fid_neg, &[InterpValue::i32(x as i32)]).unwrap().status
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_lowers_3byte_memcmp_with_ule_zero_without_slots() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let memcmp_fn = mb.declare_extern(
+            "memcmp",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "memcmp3_ule_zero",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let p1 = fb.param(0);
+            let p2 = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let z = fb.const_zero(TypeId::I32);
+            let r = fb
+                .call(memcmp_fn, &[p1, p2, c3], TypeId::I32, None, None)
+                .unwrap();
+            let eq = fb.icmp(ICmpPred::Ule, r, z);
+            fb.ret(&[eq]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.run_module(&mut module, None).unwrap();
+        wz_ir::verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        let ops: Vec<Opcode> = f
+            .block_insts(BlockId::new(0))
+            .map(|iid| f.insts[iid.index()].op)
+            .collect();
+        assert!(!ops.contains(&Opcode::Call), "3-byte memcmp must inline");
+        assert!(!ops.contains(&Opcode::AddrOfSlot), "must emit zero stack slots");
+        assert_eq!(
+            ops.iter().filter(|&&o| o == Opcode::Load).count(),
+            4,
+            "3-byte memcmp must emit 2 loads per ptr (I16 + I8)"
+        );
+    }
+
+    #[test]
+    fn instcombine_folds_ptrtoint_zero_select() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "ptrtoint_zero_select",
+            vec![TypeId::PTR],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let pi = fb.cast(Opcode::PtrToInt, p, TypeId::I64);
+            let z = fb.const_zero(TypeId::I64);
+            let null_p = fb.const_zero(TypeId::PTR);
+            let is_null = fb.icmp(ICmpPred::Eq, pi, z);
+            let sel = fb.select(is_null, null_p, p);
+            fb.ret(&[sel]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.run_module(&mut module, None).unwrap();
+        wz_ir::verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+            "Select(PtrToInt(p) == 0, null, p) must fold directly to p"
         );
     }
 }

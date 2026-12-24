@@ -807,6 +807,7 @@ impl Lower<'_> {
         let l = self.reg(len)?;
         let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
             let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
@@ -814,7 +815,13 @@ impl Lower<'_> {
                 o.raw(use_fixed(v, p));
             }
             o.clobbers = Some(self.call_clobber_set());
-            self.emit(MKind::InlineCopyDyn { sym }, o);
+            self.emit(
+                MKind::InlineCopyDyn {
+                    sym,
+                    inline_fast: in_loop,
+                },
+                o,
+            );
             return Ok(());
         }
         self.call_helper(sym, vec![(d, px(0)), (s, px(1)), (l, px(2))], &[]);
@@ -850,10 +857,14 @@ impl Lower<'_> {
             self.emit(MKind::InlineFill { len: n as u32, byte: b }, o);
             return Ok(());
         }
+        let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        let loop_depth = self.cfg.blocks[self.cur as usize].loop_depth;
         if matches!(
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
-        ) {
+        ) && !is_cold
+            && (loop_depth > 0 || self.f.insts.len() <= 100)
+        {
             let d = self.reg(dst)?;
             let l = self.reg(len)?;
             let cur = self.new_g();
@@ -1303,5 +1314,143 @@ mod tests {
             !has_inline_copy_dyn(&m_cold, OptLevel::Aggressive),
             "cold-block dynamic memcpy must emit bl memcpy"
         );
+    }
+
+    fn has_inline_fill_dyn(m: &wz_ir::Module, opt: OptLevel) -> bool {
+        let func_syms: Vec<SymRef> = (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], opt).expect("lower");
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|vi| matches!(vi.kind, MKind::InlineFillDyn { .. }))
+    }
+
+    #[test]
+    fn inline_fill_dyn_gates_on_cold_loop_and_size() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // 1. Small non-cold function (<= 100 insts) keeps InlineFillDyn.
+        let mut mb_small = ModuleBuilder::new(target);
+        let f_small = mb_small.declare_function(
+            "small_fill",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I64],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_small.build_function(f_small);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, val, len) = (fb.param(0), fb.param(1), fb.param(2));
+            fb.memset(dst, val, len, 1, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m_small = mb_small.finish();
+        m_small.defined_func_mut(f_small).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
+        assert!(has_inline_fill_dyn(&m_small, OptLevel::Default));
+
+        // 2. Large non-loop function (> 100 insts, loop_depth == 0) calls memset helper.
+        let mut mb_large = ModuleBuilder::new(target);
+        let f_large = mb_large.declare_function(
+            "large_fill",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_large.build_function(f_large);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, val, mut acc) = (fb.param(0), fb.param(1), fb.param(2));
+            let c1 = fb.const_int(TypeId::I64, 1);
+            for _ in 0..110 {
+                acc = fb.add(acc, c1);
+            }
+            fb.memset(dst, val, acc, 1, false);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut m_large = mb_large.finish();
+        m_large.defined_func_mut(f_large).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
+        assert!(!has_inline_fill_dyn(&m_large, OptLevel::Default));
+
+        // 3. Large function with memset inside a non-cold loop keeps InlineFillDyn.
+        let mut mb_loop = ModuleBuilder::new(target);
+        let f_loop = mb_loop.declare_function(
+            "large_loop_fill",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_loop.build_function(f_loop);
+            let entry = fb.create_block();
+            let loop_bb = fb.create_block();
+            let exit_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let (dst, val, mut acc) = (fb.param(0), fb.param(1), fb.param(2));
+            let c1 = fb.const_int(TypeId::I64, 1);
+            for _ in 0..110 {
+                acc = fb.add(acc, c1);
+            }
+            fb.jump(loop_bb);
+            fb.switch_to_block(loop_bb);
+            let (phi, cnt) = fb.phi(TypeId::I64, &[(entry, acc)]);
+            fb.memset(dst, val, cnt, 1, false);
+            let next = fb.sub(cnt, c1);
+            fb.add_phi_incoming(phi, loop_bb, next);
+            let z = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(wz_ir::ICmpPred::Ne, next, z);
+            fb.branch(cond, loop_bb, exit_bb);
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[next]);
+            fb.finish();
+        }
+        let mut m_loop = mb_loop.finish();
+        m_loop.defined_func_mut(f_loop).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
+        assert!(has_inline_fill_dyn(&m_loop, OptLevel::Default));
+
+        // 4. Cold block memset calls helper even in a small function.
+        let mut mb_cold = ModuleBuilder::new(target);
+        let f_cold = mb_cold.declare_function(
+            "cold_fill",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_cold.build_function(f_cold);
+            let entry = fb.create_block();
+            let cold = fb.create_block();
+            let hot = fb.create_block();
+            fb.set_block_cold(cold, true);
+            fb.switch_to_block(entry);
+            let (dst, val, n, cond) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+            fb.branch(cond, cold, hot);
+            fb.switch_to_block(cold);
+            fb.memset(dst, val, n, 1, false);
+            fb.ret(&[]);
+            fb.switch_to_block(hot);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m_cold = mb_cold.finish();
+        m_cold.defined_func_mut(f_cold).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
+        assert!(!has_inline_fill_dyn(&m_cold, OptLevel::Default));
     }
 }

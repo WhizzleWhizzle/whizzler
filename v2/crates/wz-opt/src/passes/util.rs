@@ -369,12 +369,24 @@ pub fn batch_replace_uses(
     }
     let mut remap = vec![ValueId::INVALID; remap_len];
     let mut any_effective = false;
+    let max_hops = replacements.len();
     for &k in replacements.keys() {
         if k.is_valid() && k.index() < remap.len() {
+            if remap[k.index()].is_valid() {
+                continue;
+            }
             let mut v = k;
-            for _ in 0..16 {
+            let mut steps = 0usize;
+            while steps < max_hops {
+                if v.is_valid() && v.index() < remap.len() && remap[v.index()].is_valid() {
+                    v = remap[v.index()];
+                    break;
+                }
                 match replacements.get(&v) {
-                    Some(&next) if next != v => v = next,
+                    Some(&next) if next != v => {
+                        v = next;
+                        steps += 1;
+                    }
                     _ => break,
                 }
             }

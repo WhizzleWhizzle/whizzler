@@ -170,6 +170,7 @@ pub struct MonoSymContext<'a> {
     pub data_syms: &'a [SymRef],
     pub extern_data: &'a [bool],
     pub helpers: &'a [HelperEntry],
+    pub copy_dyn_32_sym: Option<SymRef>,
     pub pic: bool,
     pub emit_debug: bool,
     pub patchable_min_prefix: usize,
@@ -283,6 +284,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         data_syms: mi.data_syms,
         extern_data: mi.extern_data,
         helpers: &mi.helpers,
+        copy_dyn_32_sym: mi.copy_dyn_32_sym,
         pic: ctx.pic,
         emit_debug: ctx.emit_debug,
         patchable_min_prefix: ctx.patchable_min_prefix,
@@ -392,7 +394,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     }
 
     let mut next_sym = mi.next_free_sym;
-    let outlined_functions = if ctx.outline_size_opt {
+    let mut outlined_functions = if ctx.outline_size_opt {
         outline::outline_module_tails(
             &mut functions,
             &outline_metas,
@@ -403,6 +405,21 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     } else {
         Vec::new()
     };
+    if let Some(copy_sym) = mi.copy_dyn_32_sym
+        && (functions
+            .iter()
+            .any(|cf| cf.relocs.iter().any(|r| r.symbol.0 == copy_sym.0))
+            || outlined_functions
+                .iter()
+                .any(|of| of.relocs.iter().any(|r| r.symbol.0 == copy_sym.0)))
+    {
+        let stub = emit::emit_copy_dyn_32_stub(
+            module.target.object_format(),
+            copy_sym,
+            mi.helper(isel::HelperId::Memcpy),
+        )?;
+        outlined_functions.push(stub);
+    }
 
     let mut used_helper_mask = 0u64;
     let helper_base = ctx.first_free_sym;
@@ -1060,6 +1077,86 @@ mod parallel_tests {
                 assert_eq!(encoding & UNWIND_ARM64_MODE_MASK, UNWIND_ARM64_MODE_FRAME);
             }
             _ => panic!("expected Mach-O unwind record for cold fn"),
+        }
+    }
+
+    #[test]
+    fn module_emits_single_shared_copy_dyn_32_stub_and_keeps_jit_inline() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let f0 = mb.declare_function(
+            "dyn_copy_a",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::C,
+        );
+        let f1 = mb.declare_function(
+            "dyn_copy_b",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::C,
+        );
+        for fid in [f0, f1] {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, src, len) = (fb.param(0), fb.param(1), fb.param(2));
+            fb.memcpy(dst, src, len, 1, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        for f in &mut m.functions {
+            f.meta.opt_level = wz_ir::OptLevel::Default;
+        }
+        let func_syms: Vec<SymRef> = (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+
+        // AOT mode: emits ONE `__wz_copy_dyn_32` stub; both callers are tiny and call it.
+        let ctx_aot = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled_aot = compile_module_with_opt(&m, &ctx_aot, OptLevel::Default).unwrap();
+        let copy_stubs: Vec<_> = compiled_aot
+            .outlined_functions
+            .iter()
+            .filter(|o| o.name == "__wz_copy_dyn_32")
+            .collect();
+        assert_eq!(copy_stubs.len(), 1, "expected exactly one shared __wz_copy_dyn_32 stub");
+        let stub_sym = copy_stubs[0].sym.0;
+        assert!(
+            compiled_aot.helper_externs.iter().any(|h| h.name == "memcpy"),
+            "stub tail branch must keep memcpy in helper_externs"
+        );
+        for cf in &compiled_aot.functions {
+            assert!(
+                cf.relocs.iter().any(|r| r.symbol.0 == stub_sym),
+                "expected caller to emit bl __wz_copy_dyn_32"
+            );
+            assert!(cf.bytes.len() <= 24, "expected tiny caller using shared stub, got {} B", cf.bytes.len());
+        }
+
+        // Patchable/JIT mode: keeps inline expansion and emits NO `__wz_copy_dyn_32` stub.
+        let mut ctx_jit = ctx_aot;
+        ctx_jit.patchable_min_prefix = 4;
+        let compiled_jit = compile_module_with_opt(&m, &ctx_jit, OptLevel::Default).unwrap();
+        assert!(
+            !compiled_jit
+                .outlined_functions
+                .iter()
+                .any(|o| o.name == "__wz_copy_dyn_32"),
+            "JIT/patchable mode must keep InlineCopyDyn inline"
+        );
+        for cf in &compiled_jit.functions {
+            assert!(cf.bytes.len() > 80, "expected full inline expansion in JIT mode, got {} B", cf.bytes.len());
         }
     }
 }
