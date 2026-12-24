@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{ObjectFormat, TargetSpec};
@@ -154,7 +153,6 @@ pub(crate) fn prepare_module<'a>(
             let retained_set: FxHashSet<ObjSymbolId> =
                 module.retained_symbols.iter().copied().collect();
             let mut canon_target_map: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-            let owned_data = data.to_mut();
             if run_rodata {
                 fold_data_pass(
                     format,
@@ -162,7 +160,7 @@ pub(crate) fn prepare_module<'a>(
                     false,
                     &mut canon_target_map,
                     &mut functions,
-                    owned_data,
+                    &mut data,
                     &mut data_aliases,
                     &mut personality,
                 );
@@ -176,7 +174,7 @@ pub(crate) fn prepare_module<'a>(
                         true,
                         &mut canon_target_map,
                         &mut functions,
-                        owned_data,
+                        &mut data,
                         &mut data_aliases,
                         &mut personality,
                     );
@@ -190,116 +188,145 @@ pub(crate) fn prepare_module<'a>(
 
     // 4. Optional Safe Identical Code Folding (ICF).
     if options.fold_identical {
-        // Functions referenced as a Win64 `UNW_FLAG_CHAININFO` parent must never be
-        // removed or folded into a `SymbolAlias`, so `.xdata` emission always has
-        // their exact parent length and parent `.xdata` offset.
-        let mut chained_parents: FxHashSet<ObjSymbolId> = FxHashSet::default();
+        // Pre-filter eligible functions by `(align, bytes.len(), relocs.len())`:
+        // unique shapes can never fold, avoiding BLAKE3 hashing and map work when
+        // nothing matches.
+        let mut shape_buckets: FxHashMap<(u32, usize, usize), (u32, bool)> = FxHashMap::default();
+        let mut has_candidate_pair = false;
         for func in functions.iter() {
-            if let Some(UnwindRecord::Win64Unwind {
-                chained_parent: Some(parent_id),
-                ..
-            }) = func.unwind
-            {
-                chained_parents.insert(parent_id);
-            }
-        }
-
-        let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-        let mut groups: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
-
-        for (idx, func) in functions.iter().enumerate() {
             if func.section_override.is_none()
                 && func.comdat.is_none()
                 && !func.bytes.is_empty()
                 && func.symbol.linkage != Linkage::Weak
             {
-                let fp = fingerprint_function(func, options);
-                groups.entry(fp).or_default().push(idx);
+                let entry = shape_buckets
+                    .entry((func.align, func.bytes.len(), func.relocs.len()))
+                    .or_insert((0, false));
+                entry.0 += 1;
+                if !func.address_significant {
+                    entry.1 = true;
+                }
+                if entry.0 >= 2 && entry.1 {
+                    has_candidate_pair = true;
+                }
             }
         }
 
-        let mut removed = vec![false; functions.len()];
-        let mut alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-        let mut merged_cold_updates: Vec<(usize, bool)> = Vec::new();
-        let mut new_aliases: Vec<SymbolAlias> = Vec::new();
-        for indices in groups.values() {
-            if indices.len() <= 1 {
-                continue;
-            }
-            let canonical_idx = indices
-                .iter()
-                .copied()
-                .find(|&i| functions[i].address_significant)
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .copied()
-                        .find(|&i| chained_parents.contains(&functions[i].symbol.id))
-                })
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .copied()
-                        .find(|&i| functions[i].symbol.linkage == Linkage::Global)
-                })
-                .unwrap_or(indices[0]);
-            let canonical_id = functions[canonical_idx].symbol.id;
-            let mut merged_cold = functions[canonical_idx].cold;
-
-            for &idx in indices {
-                if idx == canonical_idx
-                    || functions[idx].address_significant
-                    || chained_parents.contains(&functions[idx].symbol.id)
+        if has_candidate_pair {
+            // Functions referenced as a Win64 `UNW_FLAG_CHAININFO` parent must never be
+            // removed or folded into a `SymbolAlias`, so `.xdata` emission always has
+            // their exact parent length and parent `.xdata` offset.
+            let mut chained_parents: FxHashSet<ObjSymbolId> = FxHashSet::default();
+            for func in functions.iter() {
+                if let Some(UnwindRecord::Win64Unwind {
+                    chained_parent: Some(parent_id),
+                    ..
+                }) = func.unwind
                 {
+                    chained_parents.insert(parent_id);
+                }
+            }
+
+            let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+            let mut groups: FxHashMap<[u8; 32], Vec<usize>> = FxHashMap::default();
+
+            for (idx, func) in functions.iter().enumerate() {
+                if func.section_override.is_none()
+                    && func.comdat.is_none()
+                    && !func.bytes.is_empty()
+                    && func.symbol.linkage != Linkage::Weak
+                    && shape_buckets
+                        .get(&(func.align, func.bytes.len(), func.relocs.len()))
+                        .is_some_and(|&(count, has_non_addr_sig)| count >= 2 && has_non_addr_sig)
+                {
+                    let fp = fingerprint_function(func, options);
+                    groups.entry(fp).or_default().push(idx);
+                }
+            }
+
+            let mut removed = vec![false; functions.len()];
+            let mut alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+            let mut merged_cold_updates: Vec<(usize, bool)> = Vec::new();
+            let mut new_aliases: Vec<SymbolAlias> = Vec::new();
+            for indices in groups.values() {
+                if indices.len() <= 1 {
                     continue;
                 }
-                merged_cold = merged_cold && functions[idx].cold;
-                removed[idx] = true;
-                alias_target_remap.insert(functions[idx].symbol.id, canonical_id);
-                if functions[idx].symbol.linkage == Linkage::Local {
-                    remap.insert(functions[idx].symbol.id, canonical_id);
-                } else {
-                    new_aliases.push(SymbolAlias {
-                        symbol: functions[idx].symbol.clone(),
-                        target: canonical_id,
-                    });
-                }
-            }
-            if merged_cold != functions[canonical_idx].cold {
-                merged_cold_updates.push((canonical_idx, merged_cold));
-            }
-        }
+                let canonical_idx = indices
+                    .iter()
+                    .copied()
+                    .find(|&i| functions[i].address_significant)
+                    .or_else(|| {
+                        indices
+                            .iter()
+                            .copied()
+                            .find(|&i| chained_parents.contains(&functions[i].symbol.id))
+                    })
+                    .or_else(|| {
+                        indices
+                            .iter()
+                            .copied()
+                            .find(|&i| functions[i].symbol.linkage == Linkage::Global)
+                    })
+                    .unwrap_or(indices[0]);
+                let canonical_id = functions[canonical_idx].symbol.id;
+                let mut merged_cold = functions[canonical_idx].cold;
 
-        if removed.iter().any(|&r| r) {
-            let mut any_cold_changed = false;
-            {
-                let fns = functions.to_mut();
-                for (canon_idx, merged_cold) in merged_cold_updates {
-                    if fns[canon_idx].cold != merged_cold {
-                        fns[canon_idx].cold = merged_cold;
-                        any_cold_changed = true;
+                for &idx in indices {
+                    if idx == canonical_idx
+                        || functions[idx].address_significant
+                        || chained_parents.contains(&functions[idx].symbol.id)
+                    {
+                        continue;
+                    }
+                    merged_cold = merged_cold && functions[idx].cold;
+                    removed[idx] = true;
+                    alias_target_remap.insert(functions[idx].symbol.id, canonical_id);
+                    if functions[idx].symbol.linkage == Linkage::Local {
+                        remap.insert(functions[idx].symbol.id, canonical_id);
+                    } else {
+                        new_aliases.push(SymbolAlias {
+                            symbol: functions[idx].symbol.clone(),
+                            target: canonical_id,
+                        });
                     }
                 }
-                let mut keep_iter = removed.into_iter();
-                fns.retain(|_| !keep_iter.next().unwrap_or(false));
-                if any_cold_changed && options.cold_section_split {
-                    fns.sort_by(|a, b| cmp_function(a, b, options, format));
+                if merged_cold != functions[canonical_idx].cold {
+                    merged_cold_updates.push((canonical_idx, merged_cold));
                 }
             }
-            if !new_aliases.is_empty() {
-                function_aliases.to_mut().extend(new_aliases);
-            }
-            if !alias_target_remap.is_empty()
-                && function_aliases
-                    .iter()
-                    .any(|a| alias_target_remap.contains_key(&a.target))
-            {
-                for alias in function_aliases.to_mut() {
-                    alias.target = resolve_remap(&alias_target_remap, alias.target);
+
+            if removed.iter().any(|&r| r) {
+                let mut any_cold_changed = false;
+                {
+                    let fns = functions.to_mut();
+                    for (canon_idx, merged_cold) in merged_cold_updates {
+                        if fns[canon_idx].cold != merged_cold {
+                            fns[canon_idx].cold = merged_cold;
+                            any_cold_changed = true;
+                        }
+                    }
+                    let mut keep_iter = removed.into_iter();
+                    fns.retain(|_| !keep_iter.next().unwrap_or(false));
+                    if any_cold_changed && options.cold_section_split {
+                        fns.sort_by(|a, b| cmp_function(a, b, options, format));
+                    }
                 }
-            }
-            if !remap.is_empty() {
-                apply_symbol_remap(&remap, &mut functions, data.to_mut(), &mut personality);
+                if !new_aliases.is_empty() {
+                    function_aliases.to_mut().extend(new_aliases);
+                }
+                if !alias_target_remap.is_empty()
+                    && function_aliases
+                        .iter()
+                        .any(|a| alias_target_remap.contains_key(&a.target))
+                {
+                    for alias in function_aliases.to_mut() {
+                        alias.target = resolve_remap(&alias_target_remap, alias.target);
+                    }
+                }
+                if !remap.is_empty() {
+                    apply_symbol_remap(&remap, &mut functions, &mut data, &mut personality);
+                }
             }
         }
     }
@@ -499,20 +526,51 @@ fn fold_data_pass(
     datarelro_pass: bool,
     canon_target_map: &mut FxHashMap<ObjSymbolId, ObjSymbolId>,
     functions: &mut Cow<'_, [DefinedFunction]>,
-    data: &mut Vec<DataObject>,
+    data: &mut Cow<'_, [DataObject]>,
     data_aliases: &mut Cow<'_, [SymbolAlias]>,
     personality: &mut Option<ObjSymbolId>,
 ) -> bool {
+    // Pre-filter candidates by `(section_rank, bytes.len(), relocs.len())`:
+    // objects with a unique shape can never match, skipping Tarjan SCC, BLAKE3
+    // fingerprinting, and any `data.to_mut()` clone when nothing can fold.
+    let mut shape_buckets: FxHashMap<(u8, usize, usize), (u32, bool)> = FxHashMap::default();
+    let mut has_candidate_pair = false;
+    for obj in data.iter() {
+        if is_foldable_data_candidate(obj, format, datarelro_pass) {
+            let entry = shape_buckets
+                .entry((obj.section.canonical_rank(), obj.bytes.len(), obj.relocs.len()))
+                .or_insert((0, false));
+            entry.0 += 1;
+            let removable = !obj.address_significant
+                && !retained_set.contains(&obj.symbol.id)
+                && !(format == ObjectFormat::MachO
+                    && obj.section.literal_width().is_some()
+                    && obj.symbol.linkage != Linkage::Local);
+            if removable {
+                entry.1 = true;
+            }
+            if entry.0 >= 2 && entry.1 {
+                has_candidate_pair = true;
+            }
+        }
+    }
+    if !has_candidate_pair {
+        return false;
+    }
+
     let cyclic = if datarelro_pass {
         find_datarelro_cycle_members(data)
     } else {
         FxHashSet::default()
     };
 
-    let mut groups: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    let mut groups: FxHashMap<[u8; 32], Vec<usize>> = FxHashMap::default();
     for (idx, obj) in data.iter().enumerate() {
         if is_foldable_data_candidate(obj, format, datarelro_pass)
             && !(datarelro_pass && cyclic.contains(&obj.symbol.id))
+            && shape_buckets
+                .get(&(obj.section.canonical_rank(), obj.bytes.len(), obj.relocs.len()))
+                .is_some_and(|&(count, has_removable)| count >= 2 && has_removable)
         {
             let fp = fingerprint_data(obj, canon_target_map);
             groups.entry(fp).or_default().push(idx);
@@ -522,6 +580,8 @@ fn fold_data_pass(
     let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
     let mut data_alias_target_remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
     let mut removed = vec![false; data.len()];
+    let mut merged_align_updates: Vec<(usize, u32)> = Vec::new();
+    let mut new_data_aliases: Vec<SymbolAlias> = Vec::new();
 
     for indices in groups.values() {
         if indices.len() <= 1 {
@@ -595,21 +655,32 @@ fn fold_data_pass(
                 if data[idx].symbol.linkage == Linkage::Local {
                     remap.insert(data[idx].symbol.id, canonical_id);
                 } else {
-                    data_aliases.to_mut().push(SymbolAlias {
+                    new_data_aliases.push(SymbolAlias {
                         symbol: data[idx].symbol.clone(),
                         target: canonical_id,
                     });
                 }
             }
-            data[canonical_idx].align = merged_align;
+            if merged_align != data[canonical_idx].align {
+                merged_align_updates.push((canonical_idx, merged_align));
+            }
         }
     }
 
     if !removed.iter().any(|&r| r) {
         return false;
     }
-    let mut keep_iter = removed.into_iter();
-    data.retain(|_| !keep_iter.next().unwrap_or(false));
+    {
+        let owned_data = data.to_mut();
+        for (canon_idx, merged_align) in merged_align_updates {
+            owned_data[canon_idx].align = merged_align;
+        }
+        let mut keep_iter = removed.into_iter();
+        owned_data.retain(|_| !keep_iter.next().unwrap_or(false));
+    }
+    if !new_data_aliases.is_empty() {
+        data_aliases.to_mut().extend(new_data_aliases);
+    }
     if !data_alias_target_remap.is_empty()
         && data_aliases
             .iter()
@@ -728,6 +799,9 @@ fn data_fold_eq(
     {
         return false;
     }
+    if a.relocs.is_empty() {
+        return true;
+    }
     let norm_sym = |sym: ObjSymbolId, self_id: ObjSymbolId| -> Option<ObjSymbolId> {
         let resolved = resolve_remap(canon_target_map, sym);
         if resolved == self_id {
@@ -827,7 +901,7 @@ fn func_uses_any_remap(
 fn apply_symbol_remap(
     remap: &FxHashMap<ObjSymbolId, ObjSymbolId>,
     functions: &mut Cow<'_, [DefinedFunction]>,
-    data: &mut [DataObject],
+    data: &mut Cow<'_, [DataObject]>,
     personality: &mut Option<ObjSymbolId>,
 ) {
     if let Some(p) = personality {
@@ -853,17 +927,22 @@ fn apply_symbol_remap(
         }
     }
 
-    for obj in data {
-        let mut relocs_changed = false;
-        for r in &mut obj.relocs {
-            let next = resolve_remap(remap, r.symbol);
-            if next != r.symbol {
-                r.symbol = next;
-                relocs_changed = true;
+    if data
+        .iter()
+        .any(|obj| obj.relocs.iter().any(|r| remap.contains_key(&r.symbol)))
+    {
+        for obj in data.to_mut() {
+            let mut relocs_changed = false;
+            for r in &mut obj.relocs {
+                let next = resolve_remap(remap, r.symbol);
+                if next != r.symbol {
+                    r.symbol = next;
+                    relocs_changed = true;
+                }
             }
-        }
-        if relocs_changed {
-            sort_relocs(&mut obj.relocs);
+            if relocs_changed {
+                sort_relocs(&mut obj.relocs);
+            }
         }
     }
 }
@@ -2064,5 +2143,103 @@ mod tests {
         sorted_only.data.push(mk_relro(4, "relro_b", ObjSymbolId(1)));
         let borrowed = prepare_module(&target, &sorted_only, &opts);
         assert!(matches!(borrowed.data, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn fold_rodata_and_icf_borrow_without_cloning_when_nothing_matches() {
+        use crate::model::{SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut module = ObjectModule::new(target);
+        let mk_ro = |id: u32, name: &str, bytes: &[u8]| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::Rodata,
+            bytes: bytes.to_vec(),
+            zero_fill_len: 0,
+            align: 1,
+            relocs: Vec::new(),
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        };
+        // Same length + different bytes AND different lengths: both fail to fold,
+        // and neither should force a clone of `module.data`.
+        module.data.push(mk_ro(1, "ro_a", b"aaaa"));
+        module.data.push(mk_ro(2, "ro_b", b"bbbb"));
+        module.data.push(mk_ro(3, "ro_c", b"longer-unique"));
+
+        let mk_fn = |id: u32, name: &str, bytes: &[u8]| DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: bytes.to_vec(),
+            align: 4,
+            relocs: Vec::new(),
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        };
+        module
+            .functions
+            .push(mk_fn(10, "fn_a", &[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]));
+        module
+            .functions
+            .push(mk_fn(11, "fn_b", &[0x20, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]));
+
+        // `-O0` config: fold_rodata=true, fold_relro=false, fold_identical=false
+        let o0_opts = ObjectOptions {
+            fold_rodata: true,
+            fold_relro: false,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let o0 = prepare_module(&target, &module, &o0_opts);
+        assert!(matches!(o0.data, Cow::Borrowed(_)));
+        assert!(matches!(o0.functions, Cow::Borrowed(_)));
+        assert!(matches!(o0.data_aliases, Cow::Borrowed(_)));
+        assert_eq!(o0.data.as_ptr(), module.data.as_ptr());
+        assert_eq!(o0.functions.as_ptr(), module.functions.as_ptr());
+
+        // Full folding enabled, still zero matches -> zero clones.
+        let full_opts = ObjectOptions {
+            fold_rodata: true,
+            fold_relro: true,
+            fold_identical: true,
+            ..ObjectOptions::default()
+        };
+        let full = prepare_module(&target, &module, &full_opts);
+        assert!(matches!(full.data, Cow::Borrowed(_)));
+        assert!(matches!(full.functions, Cow::Borrowed(_)));
+        assert_eq!(full.data.as_ptr(), module.data.as_ptr());
+        assert_eq!(full.functions.as_ptr(), module.functions.as_ptr());
+
+        // Even when two local functions DO fold via ICF, `module.data` remains
+        // borrowed when no data object references a folded function.
+        module
+            .functions
+            .push(mk_fn(12, "fn_c", &[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]));
+        let icf = prepare_module(&target, &module, &full_opts);
+        assert!(matches!(icf.functions, Cow::Owned(_)));
+        assert_eq!(icf.functions.len(), 2);
+        assert!(matches!(icf.data, Cow::Borrowed(_)));
+        assert_eq!(icf.data.as_ptr(), module.data.as_ptr());
     }
 }

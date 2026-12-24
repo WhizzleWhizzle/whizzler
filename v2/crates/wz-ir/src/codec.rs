@@ -135,12 +135,12 @@ impl std::error::Error for CodecError {}
 // Low-level deterministic encoder / zero-panic checked decoder primitives
 // ===========================================================================
 
-struct StringInterner {
-    strings: Vec<String>,
-    map: HashMap<String, u32>,
+struct StringInterner<'a> {
+    strings: Vec<&'a str>,
+    map: HashMap<&'a str, u32>,
 }
 
-impl StringInterner {
+impl<'a> StringInterner<'a> {
     fn new() -> Self {
         Self {
             strings: Vec::new(),
@@ -148,14 +148,13 @@ impl StringInterner {
         }
     }
 
-    fn intern(&mut self, s: &str) -> u32 {
+    fn intern(&mut self, s: &'a str) -> u32 {
         if let Some(&id) = self.map.get(s) {
             return id;
         }
         let id = self.strings.len() as u32;
-        let owned = s.to_owned();
-        self.strings.push(owned.clone());
-        self.map.insert(owned, id);
+        self.strings.push(s);
+        self.map.insert(s, id);
         id
     }
 }
@@ -791,7 +790,7 @@ fn decode_global_ref(r: &mut Reader<'_>) -> Result<GlobalRef, CodecError> {
     }
 }
 
-fn encode_function(w: &mut Writer, func: &Function, interner: &mut StringInterner) {
+fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut StringInterner<'a>) {
     w.uleb(func.id.raw() as u64);
     let name_id = interner.intern(&func.name);
     w.uleb(name_id as u64);
@@ -2455,8 +2454,9 @@ fn validate_decoded_function(
 // ===========================================================================
 
 /// Deterministically serializes `module` into the `WZIR` v2 binary format with
-/// leading `b"WZIR\x01\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest.
-pub fn encode_module(module: &Module) -> Vec<u8> {
+/// leading `b"WZIR\x02\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest,
+/// appending directly into `out` without allocating an intermediate full-module buffer.
+pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
     let mut interner = StringInterner::new();
 
     // 1. Target section
@@ -2571,29 +2571,43 @@ pub fn encode_module(module: &Module) -> Vec<u8> {
     let total_section_bytes: usize = sections.iter().map(|(_, b)| b.len()).sum();
     let payload_size = body_start + total_section_bytes;
 
-    let mut out = Writer {
-        buf: Vec::with_capacity(payload_size + BLAKE3_TRAILER_LEN),
-    };
-    out.bytes(&WZIR_HEADER_PREFIX);
-    out.u32_le(0); // flags
-    out.u32_le(section_count);
-    out.u64_le(payload_size as u64);
+    let start = out.len();
+    let total_wzir_bytes = payload_size + BLAKE3_TRAILER_LEN;
+    if start == 0 {
+        out.reserve_exact(total_wzir_bytes);
+    } else {
+        // When streaming into an existing envelope buffer (e.g. `WZLT`), reserve
+        // moderate trailing headroom so subsequent compact metadata/summary records
+        // fit without reallocating and copying the multi-MB `WZIR` payload.
+        out.reserve(total_wzir_bytes + (total_wzir_bytes / 8).max(4096));
+    }
+    out.extend_from_slice(&WZIR_HEADER_PREFIX);
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&section_count.to_le_bytes());
+    out.extend_from_slice(&(payload_size as u64).to_le_bytes());
 
     let mut cur_off = body_start as u64;
     for &(kind, bytes) in &sections {
-        out.u32_le(kind);
-        out.u64_le(cur_off);
-        out.u64_le(bytes.len() as u64);
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&cur_off.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         cur_off += bytes.len() as u64;
     }
     for &(_, bytes) in &sections {
-        out.bytes(bytes);
+        out.extend_from_slice(bytes);
     }
 
-    debug_assert_eq!(out.buf.len(), payload_size);
-    let digest = blake3::hash(&out.buf);
-    out.bytes(digest.as_bytes());
-    out.buf
+    debug_assert_eq!(out.len() - start, payload_size);
+    let digest = blake3::hash(&out[start..]);
+    out.extend_from_slice(digest.as_bytes());
+}
+
+/// Deterministically serializes `module` into the `WZIR` v2 binary format with
+/// leading `b"WZIR\x02\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest.
+pub fn encode_module(module: &Module) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_module_into(module, &mut out);
+    out
 }
 
 /// Decodes a `WZIR` v2 binary buffer with strict BLAKE3 verification, bounds checking,
@@ -2967,4 +2981,45 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
         global_asm,
         aliases,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::ModuleBuilder;
+
+    #[test]
+    fn encode_module_into_matches_encode_module_with_or_without_prefix() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "add_one",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let y = fb.binop(Opcode::Add, InstFlags::NONE, x, one);
+            fb.ret(&[y]);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        let standalone = encode_module(&module);
+        let mut empty_out = Vec::new();
+        encode_module_into(&module, &mut empty_out);
+        assert_eq!(empty_out, standalone);
+
+        let prefix = b"WZLT_HEADER_PREFIX_BYTES_0123456789abcdef";
+        let mut prefixed = prefix.to_vec();
+        encode_module_into(&module, &mut prefixed);
+        assert_eq!(&prefixed[..prefix.len()], prefix);
+        assert_eq!(&prefixed[prefix.len()..], standalone.as_slice());
+        assert_eq!(decode_module(&prefixed[prefix.len()..]).unwrap(), module);
+    }
 }

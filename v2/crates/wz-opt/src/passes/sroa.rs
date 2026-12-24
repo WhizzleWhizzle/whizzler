@@ -74,8 +74,12 @@ impl FunctionPass for SroaMem2RegPass {
         if !has_noescape && !can_try_sret {
             return Ok(PreservedAnalyses::ALL);
         }
+
+        let mut scratch_guard = SroaScratchGuard::take();
+        let scratch = scratch_guard.get_mut();
+
         let mut traced = if has_noescape {
-            trace_slot_pointers(func, &live_insts, &escapes)
+            trace_slot_pointers(func, &live_insts, &escapes, scratch)
         } else {
             (FxHashMap::default(), vec![true; func.slots.len()])
         };
@@ -113,10 +117,11 @@ impl FunctionPass for SroaMem2RegPass {
                 break;
             }
             changed = true;
-            if all_noescape {
-                // Every slot is already `NoEscape`, and forwarding only removes/redirects
-                // memcpy traffic without creating slots or worsening escapes.
-                live_insts = collect_live_insts(func);
+            // Only `forward_sret_staging_slots` redirects `Call` arguments and can change
+            // escape states; `forward_staging_slot_memcpys` only forwards/removes memcpy/store
+            // traffic on already-`NoEscape` staging slots without altering escape states.
+            if all_noescape || !forwarded_sret {
+                collect_live_insts_into(func, &mut live_insts);
                 let sa2 = live_insts
                     .iter()
                     .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot);
@@ -141,7 +146,7 @@ impl FunctionPass for SroaMem2RegPass {
                 .iter()
                 .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
             traced = if has_noescape {
-                trace_slot_pointers(func, &live_insts, &escapes)
+                trace_slot_pointers(func, &live_insts, &escapes, scratch)
             } else {
                 (FxHashMap::default(), vec![true; func.slots.len()])
             };
@@ -176,28 +181,18 @@ impl FunctionPass for SroaMem2RegPass {
             )
         {
             changed = true;
-            if all_noescape {
-                live_insts = collect_live_insts(func);
-                if !live_insts
-                    .iter()
-                    .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
-                {
-                    return Ok(PreservedAnalyses::CFG_ONLY
-                        .union(PreservedAnalyses::CALL_GRAPH)
-                        .union(PreservedAnalyses::EFFECTS));
-                }
-            } else {
-                let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-                if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
-                    return Ok(PreservedAnalyses::CFG_ONLY
-                        .union(PreservedAnalyses::CALL_GRAPH)
-                        .union(PreservedAnalyses::EFFECTS));
-                }
-                escapes = e2;
-                live_insts = l2;
-                all_noescape = !escapes.iter().any(|&e| e != EscapeKind::NoEscape);
+            // `scalarize_noescape_slot_memcpys` only replaces `Memcpy` with scalar `Load`+`Store`
+            // (never storing a slot pointer value or altering calls), so `escapes` stays exact.
+            collect_live_insts_into(func, &mut live_insts);
+            if !live_insts
+                .iter()
+                .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
+            {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
             }
-            traced = trace_slot_pointers(func, &live_insts, &escapes);
+            traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
             if traced.0.is_empty() {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
@@ -214,27 +209,18 @@ impl FunctionPass for SroaMem2RegPass {
             && fold_const_init_slot_loads(func, ptr_bytes, &live_insts, &traced.0, &traced.1)
         {
             changed = true;
-            if all_noescape {
-                live_insts = collect_live_insts(func);
-                if !live_insts
-                    .iter()
-                    .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
-                {
-                    return Ok(PreservedAnalyses::CFG_ONLY
-                        .union(PreservedAnalyses::CALL_GRAPH)
-                        .union(PreservedAnalyses::EFFECTS));
-                }
-            } else {
-                let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-                if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
-                    return Ok(PreservedAnalyses::CFG_ONLY
-                        .union(PreservedAnalyses::CALL_GRAPH)
-                        .union(PreservedAnalyses::EFFECTS));
-                }
-                escapes = e2;
-                live_insts = l2;
+            // `fold_const_init_slot_loads` only replaces integer/vector `Load`s with constants,
+            // never altering slot escape states.
+            collect_live_insts_into(func, &mut live_insts);
+            if !live_insts
+                .iter()
+                .any(|&iid| func.insts[iid.index()].op == Opcode::AddrOfSlot)
+            {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
             }
-            traced = trace_slot_pointers(func, &live_insts, &escapes);
+            traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
             if traced.0.is_empty() {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
@@ -246,23 +232,48 @@ impl FunctionPass for SroaMem2RegPass {
             cfg.target.target.arch,
             wz_target::Arch::AArch64 | wz_target::Arch::X86_64
         );
-        if run_sroa(func, ptr_bytes, is_little_endian, &live_insts, &traced.0, &traced.1) {
+        if run_sroa(
+            func,
+            ptr_bytes,
+            is_little_endian,
+            &live_insts,
+            &traced.0,
+            &traced.1,
+            scratch,
+        ) {
             changed = true;
             // `run_sroa` only splits `NoEscape` slots into new scalar `NoEscape` slots accessed
             // solely via direct `AddrOfSlot` + non-volatile Load/Store/Memset/Lifetime ops, so
             // all existing escape states remain valid and every newly created slot is `NoEscape`.
             escapes.resize(func.slots.len(), EscapeKind::NoEscape);
-            live_insts = collect_live_insts(func);
-            traced = trace_slot_pointers(func, &live_insts, &escapes);
+            collect_live_insts_into(func, &mut live_insts);
+            traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
         }
 
-        if run_mem2reg(func, ptr_bytes, analyses, &live_insts, &traced.0, &traced.1) {
+        let promoted_count = run_mem2reg(
+            func,
+            ptr_bytes,
+            analyses,
+            &live_insts,
+            &traced.0,
+            &traced.1,
+            scratch,
+        );
+        let total_noescape = escapes
+            .iter()
+            .filter(|&&e| e == EscapeKind::NoEscape)
+            .count();
+        let has_remaining_noescape = promoted_count < total_noescape;
+        if promoted_count > 0 {
             changed = true;
-            live_insts = collect_live_insts(func);
-            traced = trace_slot_pointers(func, &live_insts, &escapes);
+            if is_little_endian && has_remaining_noescape {
+                collect_live_insts_into(func, &mut live_insts);
+                traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
+            }
         }
 
         if is_little_endian
+            && has_remaining_noescape
             && !traced.0.is_empty()
             && forward_same_block_slot_subloads(
                 func,
@@ -302,13 +313,142 @@ enum PtrOrigin {
     Disqualified(SlotId),
 }
 
-fn collect_live_insts(func: &Function) -> Vec<InstId> {
-    let mut out = Vec::new();
+#[derive(Default)]
+struct SroaScratch {
+    // Shared sparse active-slot mapping (`slot_idx -> dense active index`, or `u32::MAX`).
+    slot_to_dense: Vec<u32>,
+    active_slots: Vec<usize>,
+    dq: Vec<bool>,
+    // `trace_slot_pointers` scratch.
+    trace_origins: FxHashMap<ValueId, PtrOrigin>,
+    trace_worklist: Vec<ValueId>,
+    trace_ptr_offsets: FxHashMap<ValueId, Vec<(ValueId, ValueId)>>,
+    // `run_sroa` per-active-slot scratch.
+    sroa_accesses: Vec<Vec<SlotAccess>>,
+    sroa_addr_insts: Vec<Vec<InstId>>,
+    sroa_lifetime_insts: Vec<Vec<InstId>>,
+    sroa_zero_memsets: Vec<Vec<(InstId, u32, u32)>>,
+    // `run_mem2reg` per-active-slot scratch.
+    m2r_slot_ty: Vec<Option<TypeId>>,
+    m2r_has_loads: Vec<bool>,
+    m2r_loads: Vec<Vec<InstId>>,
+    m2r_stores: Vec<Vec<InstId>>,
+    m2r_zero_memsets: Vec<Vec<(InstId, u32)>>,
+    m2r_lifetimes: Vec<Vec<InstId>>,
+    m2r_addrs: Vec<Vec<InstId>>,
+}
+
+impl SroaScratch {
+    fn reset_and_trim(&mut self) {
+        self.slot_to_dense.clear();
+        self.active_slots.clear();
+        self.dq.clear();
+        self.trace_origins.clear();
+        self.trace_worklist.clear();
+        self.trace_ptr_offsets.clear();
+        for v in &mut self.sroa_accesses {
+            v.clear();
+        }
+        for v in &mut self.sroa_addr_insts {
+            v.clear();
+        }
+        for v in &mut self.sroa_lifetime_insts {
+            v.clear();
+        }
+        for v in &mut self.sroa_zero_memsets {
+            v.clear();
+        }
+        self.m2r_slot_ty.clear();
+        self.m2r_has_loads.clear();
+        for v in &mut self.m2r_loads {
+            v.clear();
+        }
+        for v in &mut self.m2r_stores {
+            v.clear();
+        }
+        for v in &mut self.m2r_zero_memsets {
+            v.clear();
+        }
+        for v in &mut self.m2r_lifetimes {
+            v.clear();
+        }
+        for v in &mut self.m2r_addrs {
+            v.clear();
+        }
+
+        const MAX_ACTIVE_KEEP: usize = 512;
+        const MAX_FLAT_KEEP: usize = 4096;
+        if self.slot_to_dense.capacity() > MAX_FLAT_KEEP {
+            self.slot_to_dense = Vec::new();
+        }
+        if self.trace_origins.capacity() > MAX_FLAT_KEEP {
+            self.trace_origins = FxHashMap::default();
+        }
+        if self.trace_ptr_offsets.capacity() > MAX_FLAT_KEEP {
+            self.trace_ptr_offsets = FxHashMap::default();
+        }
+        if self.sroa_accesses.len() > MAX_ACTIVE_KEEP {
+            self.sroa_accesses.truncate(MAX_ACTIVE_KEEP);
+            self.sroa_accesses.shrink_to_fit();
+            self.sroa_addr_insts.truncate(MAX_ACTIVE_KEEP);
+            self.sroa_addr_insts.shrink_to_fit();
+            self.sroa_lifetime_insts.truncate(MAX_ACTIVE_KEEP);
+            self.sroa_lifetime_insts.shrink_to_fit();
+            self.sroa_zero_memsets.truncate(MAX_ACTIVE_KEEP);
+            self.sroa_zero_memsets.shrink_to_fit();
+        }
+        if self.m2r_loads.len() > MAX_ACTIVE_KEEP {
+            self.m2r_loads.truncate(MAX_ACTIVE_KEEP);
+            self.m2r_loads.shrink_to_fit();
+            self.m2r_stores.truncate(MAX_ACTIVE_KEEP);
+            self.m2r_stores.shrink_to_fit();
+            self.m2r_zero_memsets.truncate(MAX_ACTIVE_KEEP);
+            self.m2r_zero_memsets.shrink_to_fit();
+            self.m2r_lifetimes.truncate(MAX_ACTIVE_KEEP);
+            self.m2r_lifetimes.shrink_to_fit();
+            self.m2r_addrs.truncate(MAX_ACTIVE_KEEP);
+            self.m2r_addrs.shrink_to_fit();
+        }
+    }
+}
+
+std::thread_local! {
+    static SROA_SCRATCH_TLS: std::cell::RefCell<SroaScratch> =
+        std::cell::RefCell::new(SroaScratch::default());
+}
+
+struct SroaScratchGuard(Option<SroaScratch>);
+
+impl SroaScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let s = SROA_SCRATCH_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(Some(s))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut SroaScratch {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for SroaScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.reset_and_trim();
+            SROA_SCRATCH_TLS.with(|cell| {
+                *cell.borrow_mut() = s;
+            });
+        }
+    }
+}
+
+fn collect_live_insts_into(func: &Function, out: &mut Vec<InstId>) {
+    out.clear();
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
         out.extend(func.block_insts(bb));
     }
-    out
 }
 
 /// Traces every SSA value derived from `AddrOfSlot(s)` (for `NoEscape` slots) through
@@ -317,6 +457,7 @@ fn trace_slot_pointers(
     func: &Function,
     live_insts: &[InstId],
     escapes: &[EscapeKind],
+    scratch: &mut SroaScratch,
 ) -> (FxHashMap<ValueId, SlotPtrInfo>, Vec<bool>) {
     let num_slots = func.slots.len();
     let mut disqualified = vec![false; num_slots];
@@ -326,9 +467,12 @@ fn trace_slot_pointers(
         }
     }
 
-    let mut origins: FxHashMap<ValueId, PtrOrigin> = FxHashMap::default();
-    let mut worklist: Vec<ValueId> = Vec::new();
-    let mut ptr_offsets_by_base: FxHashMap<ValueId, Vec<(ValueId, ValueId)>> = FxHashMap::default();
+    let origins = &mut scratch.trace_origins;
+    let worklist = &mut scratch.trace_worklist;
+    let ptr_offsets_by_base = &mut scratch.trace_ptr_offsets;
+    origins.clear();
+    worklist.clear();
+    ptr_offsets_by_base.clear();
 
     // Single pass: seed AddrOfSlot definitions and index PtrOffset instructions by base pointer.
     for &iid in live_insts {
@@ -402,8 +546,9 @@ fn trace_slot_pointers(
         }
     }
 
-    let mut exact: FxHashMap<ValueId, SlotPtrInfo> = FxHashMap::default();
-    for (vid, orig) in origins {
+    let mut exact: FxHashMap<ValueId, SlotPtrInfo> =
+        FxHashMap::with_capacity_and_hasher(origins.len(), Default::default());
+    for (&vid, &orig) in origins.iter() {
         if let PtrOrigin::Exact(info) = orig
             && !disqualified[info.slot.index()]
         {
@@ -3474,21 +3619,46 @@ fn run_sroa(
     live_insts: &[InstId],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
     base_dq: &[bool],
+    scratch: &mut SroaScratch,
 ) -> bool {
-    let mut disqualified = base_dq.to_vec();
-
     let num_slots = func.slots.len();
+    scratch.slot_to_dense.clear();
+    scratch.slot_to_dense.resize(num_slots, u32::MAX);
+    scratch.active_slots.clear();
     for (s_idx, slot) in func.slots.iter().enumerate() {
-        if slot.size == 0 {
-            disqualified[s_idx] = true;
+        if !base_dq[s_idx] && slot.size > 0 {
+            let d = scratch.active_slots.len() as u32;
+            scratch.slot_to_dense[s_idx] = d;
+            scratch.active_slots.push(s_idx);
         }
     }
+    let num_active = scratch.active_slots.len();
+    if num_active == 0 {
+        return false;
+    }
 
-    let mut slot_accesses: Vec<Vec<SlotAccess>> = vec![Vec::new(); num_slots];
-    let mut slot_addr_insts: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
-    let mut slot_lifetime_insts: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
+    scratch.dq.clear();
+    scratch.dq.resize(num_active, false);
+    if scratch.sroa_accesses.len() < num_active {
+        scratch.sroa_accesses.resize_with(num_active, Vec::new);
+        scratch.sroa_addr_insts.resize_with(num_active, Vec::new);
+        scratch.sroa_lifetime_insts.resize_with(num_active, Vec::new);
+        scratch.sroa_zero_memsets.resize_with(num_active, Vec::new);
+    }
+    for d in 0..num_active {
+        scratch.sroa_accesses[d].clear();
+        scratch.sroa_addr_insts[d].clear();
+        scratch.sroa_lifetime_insts[d].clear();
+        scratch.sroa_zero_memsets[d].clear();
+    }
+
+    let slot_to_dense = &scratch.slot_to_dense;
+    let disqualified = &mut scratch.dq;
+    let slot_accesses = &mut scratch.sroa_accesses;
+    let slot_addr_insts = &mut scratch.sroa_addr_insts;
+    let slot_lifetime_insts = &mut scratch.sroa_lifetime_insts;
     // `(inst_id, byte_offset, byte_len)` for non-volatile constant-zero Memsets.
-    let mut slot_zero_memsets: Vec<Vec<(InstId, u32, u32)>> = vec![Vec::new(); num_slots];
+    let slot_zero_memsets = &mut scratch.sroa_zero_memsets;
 
     for &iid in live_insts {
         let inst = func.insts[iid.index()];
@@ -3497,8 +3667,11 @@ fn run_sroa(
             Opcode::AddrOfSlot => {
                 if let Some(&slot_raw) = ops.first() {
                     let s = SlotId::new(slot_raw).index();
-                    if s < num_slots && !disqualified[s] {
-                        slot_addr_insts[s].push(iid);
+                    if s < num_slots {
+                        let d = slot_to_dense[s];
+                        if d != u32::MAX && !disqualified[d as usize] {
+                            slot_addr_insts[d as usize].push(iid);
+                        }
                     }
                 }
             }
@@ -3506,14 +3679,20 @@ fn run_sroa(
                 if let Some(&base_raw) = ops.first()
                     && let Some(info) = ptr_map.get(&ValueId::new(base_raw))
                 {
-                    slot_addr_insts[info.slot.index()].push(iid);
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        slot_addr_insts[d as usize].push(iid);
+                    }
                 }
             }
             Opcode::LifetimeStart | Opcode::LifetimeEnd => {
                 if let Some(&slot_raw) = ops.first() {
                     let s = SlotId::new(slot_raw).index();
                     if s < num_slots {
-                        slot_lifetime_insts[s].push(iid);
+                        let d = slot_to_dense[s];
+                        if d != u32::MAX {
+                            slot_lifetime_insts[d as usize].push(iid);
+                        }
                     }
                 }
             }
@@ -3524,24 +3703,29 @@ fn run_sroa(
                 let ptr = ValueId::new(ops[0]);
                 if let Some(&info) = ptr_map.get(&ptr) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     if inst.flags.contains(InstFlags::VOLATILE) {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
                     let Some(ty) = func.value_type(inst.result) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let Some(sz) = ty.byte_size(ptr_bytes) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let slot_sz = i128::from(func.slots[s].size);
                     if info.offset < 0 || info.offset + i128::from(sz) > slot_sz {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
-                    slot_accesses[s].push(SlotAccess {
+                    slot_accesses[di].push(SlotAccess {
                         inst_id: iid,
                         offset: info.offset as u32,
                         size: sz,
@@ -3559,28 +3743,36 @@ fn run_sroa(
                 let val = ValueId::new(ops[1]);
                 // If a slot pointer is stored as a value, disqualify it.
                 if let Some(&vinfo) = ptr_map.get(&val) {
-                    disqualified[vinfo.slot.index()] = true;
+                    let vd = slot_to_dense[vinfo.slot.index()];
+                    if vd != u32::MAX {
+                        disqualified[vd as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&ptr) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     if inst.flags.contains(InstFlags::VOLATILE) {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
                     let Some(ty) = func.value_type(val) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let Some(sz) = ty.byte_size(ptr_bytes) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let slot_sz = i128::from(func.slots[s].size);
                     if info.offset < 0 || info.offset + i128::from(sz) > slot_sz {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
-                    slot_accesses[s].push(SlotAccess {
+                    slot_accesses[di].push(SlotAccess {
                         inst_id: iid,
                         offset: info.offset as u32,
                         size: sz,
@@ -3594,7 +3786,10 @@ fn run_sroa(
                 if ops.len() < 4 {
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&info) = ptr_map.get(&v) {
-                            disqualified[info.slot.index()] = true;
+                            let d = slot_to_dense[info.slot.index()];
+                            if d != u32::MAX {
+                                disqualified[d as usize] = true;
+                            }
                         }
                     });
                     continue;
@@ -3603,13 +3798,24 @@ fn run_sroa(
                 let fill = ValueId::new(ops[1]);
                 let len = ValueId::new(ops[2]);
                 if let Some(&info) = ptr_map.get(&fill) {
-                    disqualified[info.slot.index()] = true;
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        disqualified[d as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&len) {
-                    disqualified[info.slot.index()] = true;
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        disqualified[d as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&dst) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     let slot_sz = i128::from(func.slots[s].size);
                     if !inst.flags.contains(InstFlags::VOLATILE)
                         && const_int_of(func, fill).is_some_and(|(bits, _)| bits == 0)
@@ -3618,9 +3824,9 @@ fn run_sroa(
                         && info.offset >= 0
                         && info.offset + i128::from(len_u32) <= slot_sz
                     {
-                        slot_zero_memsets[s].push((iid, info.offset as u32, len_u32));
+                        slot_zero_memsets[di].push((iid, info.offset as u32, len_u32));
                     } else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                     }
                 }
             }
@@ -3630,7 +3836,10 @@ fn run_sroa(
                 // Bitcast, Calls, etc.).
                 for_each_inst_value_use(func, &inst, |v| {
                     if let Some(&info) = ptr_map.get(&v) {
-                        disqualified[info.slot.index()] = true;
+                        let d = slot_to_dense[info.slot.index()];
+                        if d != u32::MAX {
+                            disqualified[d as usize] = true;
+                        }
                     }
                 });
             }
@@ -3641,14 +3850,14 @@ fn run_sroa(
     let mut dead_insts: Vec<InstId> = Vec::new();
     let mut load_replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
 
-    for s_idx in 0..num_slots {
-        if disqualified[s_idx] || slot_accesses[s_idx].is_empty() {
+    for (di, &s_idx) in scratch.active_slots.iter().enumerate() {
+        if disqualified[di] || slot_accesses[di].is_empty() {
             continue;
         }
 
         // Partition accesses by unique `(offset, size)`.
         let mut slices: Vec<(u32, u32, u32)> = Vec::new(); // (offset, size, max_align)
-        for acc in &slot_accesses[s_idx] {
+        for acc in &slot_accesses[di] {
             if let Some(entry) = slices
                 .iter_mut()
                 .find(|(o, sz, _)| *o == acc.offset && *sz == acc.size)
@@ -3687,7 +3896,7 @@ fn run_sroa(
             let Some(parts) = partition_overlapping_slices(
                 func,
                 &slices,
-                &slot_accesses[s_idx],
+                &slot_accesses[di],
                 orig_slot.size,
                 ptr_bytes,
             ) else {
@@ -3700,7 +3909,7 @@ fn run_sroa(
 
         // Verify every zero-Memset on this slot either completely covers or is completely
         // disjoint from each partition (no partial overlap).
-        let memsets_ok = slot_zero_memsets[s_idx].iter().all(|&(_, m_off, m_len)| {
+        let memsets_ok = slot_zero_memsets[di].iter().all(|&(_, m_off, m_len)| {
             let m_end = m_off.saturating_add(m_len);
             partitions.iter().all(|p| {
                 let s_end = p.off.saturating_add(p.size);
@@ -3764,7 +3973,7 @@ fn run_sroa(
         }
 
         // Rewrite every Load/Store on this slot onto its owning partition slot.
-        for acc in &slot_accesses[s_idx] {
+        for acc in &slot_accesses[di] {
             let p_idx = partitions
                 .iter()
                 .position(|p| {
@@ -3845,7 +4054,7 @@ fn run_sroa(
         }
 
         // Split zero-Memsets onto each covered child scalar slot and unlink the original.
-        for &(m_iid, m_off, m_len) in &slot_zero_memsets[s_idx] {
+        for &(m_iid, m_off, m_len) in &slot_zero_memsets[di] {
             let m_end = m_off.saturating_add(m_len);
             let fill_val = ValueId::new(func.inst_raw_operands(&func.insts[m_iid.index()])[1]);
             for (p, &child_slot) in partitions.iter().zip(&new_slot_ids) {
@@ -3874,7 +4083,7 @@ fn run_sroa(
         }
 
         // Duplicate LifetimeStart/LifetimeEnd onto each child slot and unlink the original.
-        for &lt_iid in &slot_lifetime_insts[s_idx] {
+        for &lt_iid in &slot_lifetime_insts[di] {
             let op = func.insts[lt_iid.index()].op;
             for (p, &child_slot) in partitions.iter().zip(&new_slot_ids) {
                 let (ops_start, ops_len) = func.push_operands(&[child_slot.raw()]);
@@ -3901,7 +4110,7 @@ fn run_sroa(
         }
 
         // Unlink now-dead PtrOffsets and AddrOfSlots for the split aggregate slot.
-        dead_insts.extend(slot_addr_insts[s_idx].iter().rev().copied());
+        dead_insts.extend(slot_addr_insts[di].iter().rev().copied());
 
         changed = true;
     }
@@ -3961,17 +4170,54 @@ fn run_mem2reg(
     live_insts: &[InstId],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
     base_dq: &[bool],
-) -> bool {
-    let mut disqualified = base_dq.to_vec();
-
+    scratch: &mut SroaScratch,
+) -> usize {
     let num_slots = func.slots.len();
-    let mut slot_ty: Vec<Option<TypeId>> = vec![None; num_slots];
-    let mut slot_has_loads = vec![false; num_slots];
-    let mut slot_loads: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
-    let mut slot_stores: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
-    let mut slot_zero_memsets: Vec<Vec<(InstId, u32)>> = vec![Vec::new(); num_slots];
-    let mut slot_lifetimes: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
-    let mut slot_addrs: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
+    scratch.slot_to_dense.clear();
+    scratch.slot_to_dense.resize(num_slots, u32::MAX);
+    scratch.active_slots.clear();
+    for s_idx in 0..num_slots {
+        if !base_dq[s_idx] {
+            let d = scratch.active_slots.len() as u32;
+            scratch.slot_to_dense[s_idx] = d;
+            scratch.active_slots.push(s_idx);
+        }
+    }
+    let num_active = scratch.active_slots.len();
+    if num_active == 0 {
+        return 0;
+    }
+
+    scratch.dq.clear();
+    scratch.dq.resize(num_active, false);
+    scratch.m2r_slot_ty.clear();
+    scratch.m2r_slot_ty.resize(num_active, None);
+    scratch.m2r_has_loads.clear();
+    scratch.m2r_has_loads.resize(num_active, false);
+    if scratch.m2r_loads.len() < num_active {
+        scratch.m2r_loads.resize_with(num_active, Vec::new);
+        scratch.m2r_stores.resize_with(num_active, Vec::new);
+        scratch.m2r_zero_memsets.resize_with(num_active, Vec::new);
+        scratch.m2r_lifetimes.resize_with(num_active, Vec::new);
+        scratch.m2r_addrs.resize_with(num_active, Vec::new);
+    }
+    for d in 0..num_active {
+        scratch.m2r_loads[d].clear();
+        scratch.m2r_stores[d].clear();
+        scratch.m2r_zero_memsets[d].clear();
+        scratch.m2r_lifetimes[d].clear();
+        scratch.m2r_addrs[d].clear();
+    }
+
+    let slot_to_dense = &scratch.slot_to_dense;
+    let disqualified = &mut scratch.dq;
+    let slot_ty = &mut scratch.m2r_slot_ty;
+    let slot_has_loads = &mut scratch.m2r_has_loads;
+    let slot_loads = &mut scratch.m2r_loads;
+    let slot_stores = &mut scratch.m2r_stores;
+    let slot_zero_memsets = &mut scratch.m2r_zero_memsets;
+    let slot_lifetimes = &mut scratch.m2r_lifetimes;
+    let slot_addrs = &mut scratch.m2r_addrs;
 
     for &iid in live_insts {
         let inst = func.insts[iid.index()];
@@ -3980,8 +4226,11 @@ fn run_mem2reg(
             Opcode::AddrOfSlot => {
                 if let Some(&slot_raw) = ops.first() {
                     let s = SlotId::new(slot_raw).index();
-                    if s < num_slots && !disqualified[s] {
-                        slot_addrs[s].push(iid);
+                    if s < num_slots {
+                        let d = slot_to_dense[s];
+                        if d != u32::MAX && !disqualified[d as usize] {
+                            slot_addrs[d as usize].push(iid);
+                        }
                     }
                 }
             }
@@ -3989,12 +4238,16 @@ fn run_mem2reg(
                 if let Some(&base_raw) = ops.first()
                     && let Some(&info) = ptr_map.get(&ValueId::new(base_raw))
                 {
-                    if let Some(&res_info) = ptr_map.get(&inst.result)
-                        && res_info.offset == 0
-                    {
-                        slot_addrs[info.slot.index()].push(iid);
-                    } else {
-                        disqualified[info.slot.index()] = true;
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        let di = d as usize;
+                        if let Some(&res_info) = ptr_map.get(&inst.result)
+                            && res_info.offset == 0
+                        {
+                            slot_addrs[di].push(iid);
+                        } else {
+                            disqualified[di] = true;
+                        }
                     }
                 }
             }
@@ -4002,7 +4255,10 @@ fn run_mem2reg(
                 if let Some(&slot_raw) = ops.first() {
                     let s = SlotId::new(slot_raw).index();
                     if s < num_slots {
-                        slot_lifetimes[s].push(iid);
+                        let d = slot_to_dense[s];
+                        if d != u32::MAX {
+                            slot_lifetimes[d as usize].push(iid);
+                        }
                     }
                 }
             }
@@ -4013,37 +4269,42 @@ fn run_mem2reg(
                 let ptr = ValueId::new(ops[0]);
                 if let Some(&info) = ptr_map.get(&ptr) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     if info.offset != 0 || inst.flags.contains(InstFlags::VOLATILE) {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
                     let Some(ty) = func.value_type(inst.result) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let Some(sz) = ty.byte_size(ptr_bytes) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     if !ty.is_memory_type() || sz > func.slots[s].size {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
-                    match slot_ty[s] {
-                        None => slot_ty[s] = Some(ty),
+                    match slot_ty[di] {
+                        None => slot_ty[di] = Some(ty),
                         Some(prev) if prev == ty => {}
                         Some(prev) if can_same_size_cast(prev, ty) => {
                             if ty.is_int() && !prev.is_int() {
-                                slot_ty[s] = Some(ty);
+                                slot_ty[di] = Some(ty);
                             }
                         }
                         Some(_) => {
-                            disqualified[s] = true;
+                            disqualified[di] = true;
                             continue;
                         }
                     }
-                    slot_has_loads[s] = true;
-                    slot_loads[s].push(iid);
+                    slot_has_loads[di] = true;
+                    slot_loads[di].push(iid);
                 }
             }
             Opcode::Store => {
@@ -4053,47 +4314,58 @@ fn run_mem2reg(
                 let ptr = ValueId::new(ops[0]);
                 let val = ValueId::new(ops[1]);
                 if let Some(&vinfo) = ptr_map.get(&val) {
-                    disqualified[vinfo.slot.index()] = true;
+                    let vd = slot_to_dense[vinfo.slot.index()];
+                    if vd != u32::MAX {
+                        disqualified[vd as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&ptr) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     if info.offset != 0 || inst.flags.contains(InstFlags::VOLATILE) {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
                     let Some(ty) = func.value_type(val) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     let Some(sz) = ty.byte_size(ptr_bytes) else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     };
                     if !ty.is_memory_type() || sz > func.slots[s].size {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                         continue;
                     }
-                    match slot_ty[s] {
-                        None => slot_ty[s] = Some(ty),
+                    match slot_ty[di] {
+                        None => slot_ty[di] = Some(ty),
                         Some(prev) if prev == ty => {}
                         Some(prev) if can_same_size_cast(prev, ty) => {
                             if ty.is_int() && !prev.is_int() {
-                                slot_ty[s] = Some(ty);
+                                slot_ty[di] = Some(ty);
                             }
                         }
                         Some(_) => {
-                            disqualified[s] = true;
+                            disqualified[di] = true;
                             continue;
                         }
                     }
-                    slot_stores[s].push(iid);
+                    slot_stores[di].push(iid);
                 }
             }
             Opcode::Memset => {
                 if ops.len() < 4 {
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&info) = ptr_map.get(&v) {
-                            disqualified[info.slot.index()] = true;
+                            let d = slot_to_dense[info.slot.index()];
+                            if d != u32::MAX {
+                                disqualified[d as usize] = true;
+                            }
                         }
                     });
                     continue;
@@ -4102,13 +4374,24 @@ fn run_mem2reg(
                 let fill = ValueId::new(ops[1]);
                 let len = ValueId::new(ops[2]);
                 if let Some(&info) = ptr_map.get(&fill) {
-                    disqualified[info.slot.index()] = true;
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        disqualified[d as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&len) {
-                    disqualified[info.slot.index()] = true;
+                    let d = slot_to_dense[info.slot.index()];
+                    if d != u32::MAX {
+                        disqualified[d as usize] = true;
+                    }
                 }
                 if let Some(&info) = ptr_map.get(&dst) {
                     let s = info.slot.index();
+                    let d = slot_to_dense[s];
+                    if d == u32::MAX {
+                        continue;
+                    }
+                    let di = d as usize;
                     if !inst.flags.contains(InstFlags::VOLATILE)
                         && info.offset == 0
                         && const_int_of(func, fill).is_some_and(|(bits, _)| bits == 0)
@@ -4116,43 +4399,46 @@ fn run_mem2reg(
                         && let Ok(len_u32) = u32::try_from(len_bits)
                         && len_u32 <= func.slots[s].size
                     {
-                        slot_zero_memsets[s].push((iid, len_u32));
+                        slot_zero_memsets[di].push((iid, len_u32));
                     } else {
-                        disqualified[s] = true;
+                        disqualified[di] = true;
                     }
                 }
             }
             _ => {
                 for_each_inst_value_use(func, &inst, |v| {
                     if let Some(&info) = ptr_map.get(&v) {
-                        disqualified[info.slot.index()] = true;
+                        let d = slot_to_dense[info.slot.index()];
+                        if d != u32::MAX {
+                            disqualified[d as usize] = true;
+                        }
                     }
                 });
             }
         }
     }
 
-    let has_any_promotable = (0..num_slots).any(|s_idx| {
-        if disqualified[s_idx] {
+    let has_any_promotable = (0..num_active).any(|di| {
+        if disqualified[di] {
             return false;
         }
-        let Some(ty) = slot_ty[s_idx] else {
+        let Some(ty) = slot_ty[di] else {
             return false;
         };
-        if !slot_zero_memsets[s_idx].is_empty() {
+        if !slot_zero_memsets[di].is_empty() {
             let Some(ty_sz) = ty.byte_size(ptr_bytes) else {
                 return false;
             };
-            if slot_zero_memsets[s_idx].iter().any(|&(_, len)| len < ty_sz) {
+            if slot_zero_memsets[di].iter().any(|&(_, len)| len < ty_sz) {
                 return false;
             }
         }
-        !slot_loads[s_idx].is_empty()
-            || !slot_stores[s_idx].is_empty()
-            || !slot_zero_memsets[s_idx].is_empty()
+        !slot_loads[di].is_empty()
+            || !slot_stores[di].is_empty()
+            || !slot_zero_memsets[di].is_empty()
     });
     if !has_any_promotable {
-        return false;
+        return 0;
     }
 
     let (cfg, dom) = analyses.cfg_and_dom(func);
@@ -4165,24 +4451,24 @@ fn run_mem2reg(
     let mut unreachable_loads: Vec<(InstId, usize)> = Vec::new();
     let mut unreachable_dead: Vec<InstId> = Vec::new();
 
-    for s_idx in 0..num_slots {
-        if disqualified[s_idx] {
+    for (di, &s_idx) in scratch.active_slots.iter().enumerate() {
+        if disqualified[di] {
             continue;
         }
-        let Some(ty) = slot_ty[s_idx] else {
+        let Some(ty) = slot_ty[di] else {
             continue;
         };
-        if !slot_zero_memsets[s_idx].is_empty() {
+        if !slot_zero_memsets[di].is_empty() {
             let Some(ty_sz) = ty.byte_size(ptr_bytes) else {
                 continue;
             };
-            if slot_zero_memsets[s_idx].iter().any(|&(_, len)| len < ty_sz) {
+            if slot_zero_memsets[di].iter().any(|&(_, len)| len < ty_sz) {
                 continue;
             }
         }
-        if slot_loads[s_idx].is_empty()
-            && slot_stores[s_idx].is_empty()
-            && slot_zero_memsets[s_idx].is_empty()
+        if slot_loads[di].is_empty()
+            && slot_stores[di].is_empty()
+            && slot_zero_memsets[di].is_empty()
         {
             continue;
         }
@@ -4191,7 +4477,7 @@ fn run_mem2reg(
         let mut def_block_set: FxHashSet<BlockId> = FxHashSet::default();
         let mut def_blocks: Vec<BlockId> = Vec::new();
 
-        for &st_iid in &slot_stores[s_idx] {
+        for &st_iid in &slot_stores[di] {
             let bb = func.inst_links[st_iid.index()].block;
             if cfg.is_reachable(bb) {
                 if def_block_set.insert(bb) {
@@ -4203,7 +4489,7 @@ fn run_mem2reg(
                 unreachable_dead.push(st_iid);
             }
         }
-        for &(ms_iid, _) in &slot_zero_memsets[s_idx] {
+        for &(ms_iid, _) in &slot_zero_memsets[di] {
             let bb = func.inst_links[ms_iid.index()].block;
             if cfg.is_reachable(bb) {
                 if def_block_set.insert(bb) {
@@ -4215,7 +4501,7 @@ fn run_mem2reg(
                 unreachable_dead.push(ms_iid);
             }
         }
-        for &lt_iid in &slot_lifetimes[s_idx] {
+        for &lt_iid in &slot_lifetimes[di] {
             let bb = func.inst_links[lt_iid.index()].block;
             if cfg.is_reachable(bb) {
                 block_has_work[bb.index()] = true;
@@ -4232,7 +4518,7 @@ fn run_mem2reg(
                 unreachable_dead.push(lt_iid);
             }
         }
-        for &ld_iid in &slot_loads[s_idx] {
+        for &ld_iid in &slot_loads[di] {
             let bb = func.inst_links[ld_iid.index()].block;
             if cfg.is_reachable(bb) {
                 block_has_work[bb.index()] = true;
@@ -4245,15 +4531,15 @@ fn run_mem2reg(
         promoted.push(PromotableSlot {
             slot_id: SlotId::from_usize(s_idx),
             ty,
-            has_loads: slot_has_loads[s_idx],
+            has_loads: slot_has_loads[di],
             def_blocks,
-            addr_insts: std::mem::take(&mut slot_addrs[s_idx]),
-            lifetime_insts: std::mem::take(&mut slot_lifetimes[s_idx]),
+            addr_insts: std::mem::take(&mut slot_addrs[di]),
+            lifetime_insts: std::mem::take(&mut slot_lifetimes[di]),
         });
     }
 
     if promoted.is_empty() {
-        return false;
+        return 0;
     }
 
     let num_promo = promoted.len();
@@ -4575,7 +4861,7 @@ fn run_mem2reg(
 
     batch_unlink_insts_clean(func, &dead_insts);
 
-    true
+    promoted.len()
 }
 
 fn resolve_value(replacements: &FxHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
@@ -5908,7 +6194,7 @@ mod tests {
             {
                 let f = direct_after.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
-                let traced = trace_slot_pointers(f, &live, &escapes);
+                let traced = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
                 assert!(forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
                 wz_ir::verify_module(&direct_after).unwrap();
                 let f = direct_after.defined_func(fid).unwrap();
@@ -5986,7 +6272,7 @@ mod tests {
             {
                 let f = direct_after.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
-                let traced = trace_slot_pointers(f, &live, &escapes);
+                let traced = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
                 assert!(forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
                 wz_ir::verify_module(&direct_after).unwrap();
                 let f = direct_after.defined_func(fid).unwrap();
@@ -6108,7 +6394,7 @@ mod tests {
             let mut m = module.clone();
             let f = m.defined_func_mut(fid).unwrap();
             let (escapes, live, _) = compute_escape_map_with_live(f, None);
-            let traced = trace_slot_pointers(f, &live, &escapes);
+            let traced = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
             let did = forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1);
             wz_ir::verify_module(&m).unwrap();
             assert!(!did, "{label}: staging-slot forwarding must NOT fire");
@@ -6538,14 +6824,14 @@ mod tests {
             {
                 let f = m_strict.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
-                let traced = trace_slot_pointers(f, &live, &escapes);
+                let traced = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
                 assert!(!forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
             }
             let mut m_native = base;
             {
                 let f = m_native.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
-                let traced = trace_slot_pointers(f, &live, &escapes);
+                let traced = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
                 assert!(forward_staging_slot_memcpys(f, 8, true, &live, &traced.0, &traced.1));
             }
             wz_ir::verify_module(&m_native).unwrap();

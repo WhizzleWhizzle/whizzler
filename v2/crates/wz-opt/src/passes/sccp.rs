@@ -117,6 +117,116 @@ impl Lattice {
     }
 }
 
+#[derive(Default)]
+struct SccpScratch {
+    vr_map: FxHashMap<ValueId, ValueRange>,
+    user_counts: Vec<u32>,
+    last_user: Vec<InstId>,
+    user_edges: Vec<(u32, InstId)>,
+    user_offsets: Vec<u32>,
+    user_insts: Vec<InstId>,
+    has_wide_phi: Vec<bool>,
+    wide_phi_edge_incomings: FxHashMap<(BlockId, BlockId), Vec<(InstId, ValueId)>>,
+    wide_phi_val_users: FxHashMap<ValueId, Vec<(InstId, BlockId)>>,
+    lattice: Vec<Lattice>,
+    range_updates: Vec<u8>,
+    in_ssa_worklist: Vec<bool>,
+    term_saturated: Vec<bool>,
+    seen_block_stamp: Vec<u32>,
+    block_stamp: u32,
+    exec_blocks: Vec<bool>,
+    exec_edges: FxHashSet<(BlockId, BlockId)>,
+    edge_worklist: Vec<(BlockId, BlockId)>,
+    ssa_worklist: Vec<ValueId>,
+    replacements: FxHashMap<ValueId, ValueId>,
+    dead_iids: Vec<InstId>,
+}
+
+impl SccpScratch {
+    fn reset_and_trim(&mut self) {
+        self.vr_map.clear();
+        self.user_counts.clear();
+        self.last_user.clear();
+        self.user_edges.clear();
+        self.user_offsets.clear();
+        self.user_insts.clear();
+        self.has_wide_phi.clear();
+        self.wide_phi_edge_incomings.clear();
+        self.wide_phi_val_users.clear();
+        self.lattice.clear();
+        self.range_updates.clear();
+        self.in_ssa_worklist.clear();
+        self.term_saturated.clear();
+        self.exec_blocks.clear();
+        self.exec_edges.clear();
+        self.edge_worklist.clear();
+        self.ssa_worklist.clear();
+        self.replacements.clear();
+        self.dead_iids.clear();
+
+        const MAX_KEEP: usize = 8192;
+        if self.user_counts.capacity() > MAX_KEEP {
+            self.user_counts = Vec::new();
+            self.last_user = Vec::new();
+            self.user_offsets = Vec::new();
+            self.lattice = Vec::new();
+            self.range_updates = Vec::new();
+            self.in_ssa_worklist = Vec::new();
+        }
+        if self.user_edges.capacity() > MAX_KEEP * 2 {
+            self.user_edges = Vec::new();
+            self.user_insts = Vec::new();
+        }
+        if self.seen_block_stamp.capacity() > MAX_KEEP {
+            self.seen_block_stamp = Vec::new();
+            self.block_stamp = 0;
+        }
+        if self.exec_edges.capacity() > MAX_KEEP {
+            self.exec_edges = FxHashSet::default();
+        }
+        if self.wide_phi_edge_incomings.capacity() > 1024 {
+            self.wide_phi_edge_incomings = FxHashMap::default();
+        }
+        if self.wide_phi_val_users.capacity() > 1024 {
+            self.wide_phi_val_users = FxHashMap::default();
+        }
+        if self.replacements.capacity() > 2048 {
+            self.replacements = FxHashMap::default();
+        }
+    }
+}
+
+std::thread_local! {
+    static SCCP_SCRATCH_TLS: std::cell::RefCell<SccpScratch> =
+        std::cell::RefCell::new(SccpScratch::default());
+}
+
+struct SccpScratchGuard(Option<SccpScratch>);
+
+impl SccpScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let s = SCCP_SCRATCH_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(Some(s))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut SccpScratch {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for SccpScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.reset_and_trim();
+            SCCP_SCRATCH_TLS.with(|cell| {
+                *cell.borrow_mut() = s;
+            });
+        }
+    }
+}
+
 impl FunctionPass for SccpPass {
     fn name(&self) -> &'static str {
         "sccp"
@@ -132,22 +242,29 @@ impl FunctionPass for SccpPass {
         if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
+        // Zero-allocation pre-scan: when `value_ranges` is empty, SCCP can only fold an
+        // integer constant/rodata load into a foldable integer op, correlated-eq Phi, or
+        // Branch/Switch terminator. Skip allocating lattice/CSR/worklists whenever either
+        // a constant seed or a foldable consumer is absent.
         if func.value_ranges.is_empty() {
-            if func.blocks.len() == 1 {
-                let mut has_const = false;
-                let mut has_foldable_op = false;
-                for iid in func.block_insts(BlockId::new(0)) {
-                    let op = func.insts[iid.index()].op;
-                    match op {
-                        Opcode::ConstInt
-                        | Opcode::ConstFloat
-                        | Opcode::ConstZero
-                        | Opcode::ConstUndef
-                        | Opcode::ConstPoison
-                        | Opcode::ConstVec => has_const = true,
-                        Opcode::AddrOfGlobal if module.is_some() => has_const = true,
-                        Opcode::Load if module.is_some() => has_foldable_op = true,
-                        Opcode::Add
+            let has_module = module.is_some();
+            let mut has_const = false;
+            let mut has_foldable_op = false;
+            'scan: for bi in 0..func.blocks.len() {
+                for iid in func.block_insts(BlockId::from_usize(bi)) {
+                    let inst = &func.insts[iid.index()];
+                    match inst.op {
+                        Opcode::ConstInt | Opcode::ConstZero => has_const = true,
+                        Opcode::AddrOfGlobal if has_module => has_const = true,
+                        Opcode::Load
+                            if has_module && !inst.flags.contains(InstFlags::VOLATILE) =>
+                        {
+                            has_foldable_op = true;
+                        }
+                        Opcode::Phi
+                        | Opcode::Branch
+                        | Opcode::Switch
+                        | Opcode::Add
                         | Opcode::Sub
                         | Opcode::Mul
                         | Opcode::SDiv
@@ -170,46 +287,52 @@ impl FunctionPass for SccpPass {
                         | Opcode::Bswap
                         | Opcode::BitRev
                         | Opcode::ICmp
-                        | Opcode::FCmp
                         | Opcode::Select
                         | Opcode::Trunc
                         | Opcode::ZExt
-                        | Opcode::SExt
-                        | Opcode::Bitcast => has_foldable_op = true,
+                        | Opcode::SExt => has_foldable_op = true,
                         _ => {}
                     }
                     if has_const && has_foldable_op {
-                        break;
+                        break 'scan;
                     }
                 }
-                if !(has_const && has_foldable_op) {
-                    return Ok(PreservedAnalyses::ALL);
-                }
-            } else {
-                let has_const = (0..func.blocks.len()).any(|bi| {
-                    func.block_insts(BlockId::from_usize(bi)).any(|iid| {
-                        matches!(
-                            func.insts[iid.index()].op,
-                            Opcode::ConstInt
-                                | Opcode::ConstFloat
-                                | Opcode::ConstZero
-                                | Opcode::ConstUndef
-                                | Opcode::ConstPoison
-                                | Opcode::ConstVec
-                        ) || (module.is_some() && func.insts[iid.index()].op == Opcode::AddrOfGlobal)
-                    })
-                });
-                if !has_const {
-                    return Ok(PreservedAnalyses::ALL);
-                }
+            }
+            if !(has_const && has_foldable_op) {
+                return Ok(PreservedAnalyses::ALL);
             }
         }
 
         let num_blocks = func.blocks.len();
         let num_vals = func.values.len();
 
+        let mut scratch_guard = SccpScratchGuard::take();
+        let SccpScratch {
+            vr_map,
+            user_counts,
+            last_user,
+            user_edges,
+            user_offsets,
+            user_insts,
+            has_wide_phi,
+            wide_phi_edge_incomings,
+            wide_phi_val_users,
+            lattice,
+            range_updates,
+            in_ssa_worklist,
+            term_saturated,
+            seen_block_stamp,
+            block_stamp,
+            exec_blocks,
+            exec_edges,
+            edge_worklist,
+            ssa_worklist,
+            replacements,
+            dead_iids,
+        } = scratch_guard.get_mut();
+
         // Index declared `ValueRange` metadata.
-        let mut vr_map: FxHashMap<ValueId, ValueRange> = FxHashMap::default();
+        vr_map.clear();
         for &(vid, range) in &func.value_ranges {
             vr_map.insert(vid, range);
         }
@@ -219,14 +342,15 @@ impl FunctionPass for SccpPass {
         // individual heap `Vec`s. Blocks with wide Phis (> WIDE_PHI_THRESHOLD incomings)
         // are indexed separately by `(pred, bb)` and by incoming `ValueId` for O(1) incremental
         // Phi updates.
-        let mut user_counts: Vec<u32> = vec![0; num_vals];
-        let mut last_user: Vec<InstId> = vec![InstId::INVALID; num_vals];
-        let mut user_edges: Vec<(u32, InstId)> = Vec::with_capacity(func.insts.len() * 2);
-        let mut has_wide_phi: Vec<bool> = vec![false; num_blocks];
-        let mut wide_phi_edge_incomings: FxHashMap<(BlockId, BlockId), Vec<(InstId, ValueId)>> =
-            FxHashMap::default();
-        let mut wide_phi_val_users: FxHashMap<ValueId, Vec<(InstId, BlockId)>> =
-            FxHashMap::default();
+        user_counts.clear();
+        user_counts.resize(num_vals, 0);
+        last_user.clear();
+        last_user.resize(num_vals, InstId::INVALID);
+        user_edges.clear();
+        has_wide_phi.clear();
+        has_wide_phi.resize(num_blocks, false);
+        wide_phi_edge_incomings.clear();
+        wide_phi_val_users.clear();
 
         for (bi, is_wide) in has_wide_phi.iter_mut().enumerate().take(num_blocks) {
             let bb = BlockId::from_usize(bi);
@@ -268,30 +392,32 @@ impl FunctionPass for SccpPass {
                 });
             }
         }
-        drop(last_user);
-        let mut user_offsets: Vec<u32> = Vec::with_capacity(num_vals + 1);
+        user_offsets.clear();
+        user_offsets.reserve(num_vals + 1);
         let mut total_uses = 0u32;
-        for c in &mut user_counts {
+        for c in user_counts.iter_mut() {
             let start = total_uses;
             total_uses += *c;
             user_offsets.push(start);
             *c = start;
         }
         user_offsets.push(total_uses);
-        let mut user_insts: Vec<InstId> = vec![InstId::INVALID; total_uses as usize];
-        for (vi, iid) in user_edges {
+        user_insts.clear();
+        user_insts.resize(total_uses as usize, InstId::INVALID);
+        for &(vi, iid) in user_edges.iter() {
             let pos = user_counts[vi as usize] as usize;
             user_counts[vi as usize] = (pos + 1) as u32;
             user_insts[pos] = iid;
         }
-        drop(user_counts);
 
-        let mut lattice = vec![Lattice::Top; num_vals];
-        let mut range_updates = vec![0u8; num_vals];
-        let mut in_ssa_worklist = vec![false; num_vals];
-        let mut term_saturated = vec![false; num_blocks];
-        let mut seen_block_stamp: Vec<u32> = Vec::new();
-        let mut block_stamp: u32 = 0;
+        lattice.clear();
+        lattice.resize(num_vals, Lattice::Top);
+        range_updates.clear();
+        range_updates.resize(num_vals, 0);
+        in_ssa_worklist.clear();
+        in_ssa_worklist.resize(num_vals, false);
+        term_saturated.clear();
+        term_saturated.resize(num_blocks, false);
 
         // Initialize parameter lattice states (respecting `ValueRange` metadata if attached).
         for &p in &func.params {
@@ -306,10 +432,11 @@ impl FunctionPass for SccpPass {
             }
         }
 
-        let mut exec_blocks = vec![false; num_blocks];
-        let mut exec_edges: FxHashSet<(BlockId, BlockId)> = FxHashSet::default();
-        let mut edge_worklist: Vec<(BlockId, BlockId)> = Vec::new();
-        let mut ssa_worklist: Vec<ValueId> = Vec::new();
+        exec_blocks.clear();
+        exec_blocks.resize(num_blocks, false);
+        exec_edges.clear();
+        edge_worklist.clear();
+        ssa_worklist.clear();
 
         // Seed entry block bb0 as executable.
         exec_blocks[0] = true;
@@ -317,16 +444,16 @@ impl FunctionPass for SccpPass {
             func,
             module,
             BlockId::new(0),
-            &vr_map,
-            &exec_edges,
-            &mut lattice,
-            &mut range_updates,
-            &mut term_saturated,
-            &mut seen_block_stamp,
-            &mut block_stamp,
-            &mut edge_worklist,
-            &mut ssa_worklist,
-            &mut in_ssa_worklist,
+            vr_map,
+            exec_edges,
+            lattice,
+            range_updates,
+            term_saturated,
+            seen_block_stamp,
+            block_stamp,
+            edge_worklist,
+            ssa_worklist,
+            in_ssa_worklist,
         );
 
         // Joint CFG + SSA worklist fixed-point solver.
@@ -354,12 +481,12 @@ impl FunctionPass for SccpPass {
                                 update_lattice(
                                     inst.result,
                                     Lattice::Overdefined,
-                                    &vr_map,
+                                    vr_map,
                                     ty,
-                                    &mut lattice,
-                                    &mut range_updates,
-                                    &mut ssa_worklist,
-                                    &mut in_ssa_worklist,
+                                    lattice,
+                                    range_updates,
+                                    ssa_worklist,
+                                    in_ssa_worklist,
                                 );
                             }
                         }
@@ -369,27 +496,27 @@ impl FunctionPass for SccpPass {
                         src,
                         dst,
                         has_wide_phi[dst.index()],
-                        &wide_phi_edge_incomings,
-                        &vr_map,
-                        &mut lattice,
-                        &mut range_updates,
-                        &mut ssa_worklist,
-                        &mut in_ssa_worklist,
+                        wide_phi_edge_incomings,
+                        vr_map,
+                        lattice,
+                        range_updates,
+                        ssa_worklist,
+                        in_ssa_worklist,
                     );
                     eval_block_non_phis(
                         func,
                         module,
                         dst,
-                        &vr_map,
-                        &exec_edges,
-                        &mut lattice,
-                        &mut range_updates,
-                        &mut term_saturated,
-                        &mut seen_block_stamp,
-                        &mut block_stamp,
-                        &mut edge_worklist,
-                        &mut ssa_worklist,
-                        &mut in_ssa_worklist,
+                        vr_map,
+                        exec_edges,
+                        lattice,
+                        range_updates,
+                        term_saturated,
+                        seen_block_stamp,
+                        block_stamp,
+                        edge_worklist,
+                        ssa_worklist,
+                        in_ssa_worklist,
                     );
                 } else {
                     // Destination already executable: incrementally meet its Phi nodes for `(src, dst)`.
@@ -398,12 +525,12 @@ impl FunctionPass for SccpPass {
                         src,
                         dst,
                         has_wide_phi[dst.index()],
-                        &wide_phi_edge_incomings,
-                        &vr_map,
-                        &mut lattice,
-                        &mut range_updates,
-                        &mut ssa_worklist,
-                        &mut in_ssa_worklist,
+                        wide_phi_edge_incomings,
+                        vr_map,
+                        lattice,
+                        range_updates,
+                        ssa_worklist,
+                        in_ssa_worklist,
                     );
                 }
             }
@@ -423,7 +550,7 @@ impl FunctionPass for SccpPass {
                         if inst.op == Opcode::Phi {
                             if inst.result.is_valid() && inst.result.index() < num_vals {
                                 let ty = func.values[inst.result.index()].ty;
-                                if ty.is_int() && !is_saturated(inst.result, ty, &vr_map, &lattice)
+                                if ty.is_int() && !is_saturated(inst.result, ty, vr_map, lattice)
                                 {
                                     let mut has_exec = false;
                                     func.for_each_phi_incoming(&inst, |pred, val| {
@@ -438,12 +565,12 @@ impl FunctionPass for SccpPass {
                                         update_lattice(
                                             inst.result,
                                             lat_vid,
-                                            &vr_map,
+                                            vr_map,
                                             ty,
-                                            &mut lattice,
-                                            &mut range_updates,
-                                            &mut ssa_worklist,
-                                            &mut in_ssa_worklist,
+                                            lattice,
+                                            range_updates,
+                                            ssa_worklist,
+                                            in_ssa_worklist,
                                         );
                                     }
                                 }
@@ -454,16 +581,16 @@ impl FunctionPass for SccpPass {
                                 module,
                                 use_bb,
                                 use_iid,
-                                &vr_map,
-                                &exec_edges,
-                                &mut lattice,
-                                &mut range_updates,
-                                &mut term_saturated,
-                                &mut seen_block_stamp,
-                                &mut block_stamp,
-                                &mut edge_worklist,
-                                &mut ssa_worklist,
-                                &mut in_ssa_worklist,
+                                vr_map,
+                                exec_edges,
+                                lattice,
+                                range_updates,
+                                term_saturated,
+                                seen_block_stamp,
+                                block_stamp,
+                                edge_worklist,
+                                ssa_worklist,
+                                in_ssa_worklist,
                             );
                         }
                     }
@@ -479,16 +606,16 @@ impl FunctionPass for SccpPass {
                             let phi_res = func.insts[phi_iid.index()].result;
                             if phi_res.is_valid() && phi_res.index() < num_vals {
                                 let ty = func.values[phi_res.index()].ty;
-                                if ty.is_int() && !is_saturated(phi_res, ty, &vr_map, &lattice) {
+                                if ty.is_int() && !is_saturated(phi_res, ty, vr_map, lattice) {
                                     update_lattice(
                                         phi_res,
                                         lat_vid,
-                                        &vr_map,
+                                        vr_map,
                                         ty,
-                                        &mut lattice,
-                                        &mut range_updates,
-                                        &mut ssa_worklist,
-                                        &mut in_ssa_worklist,
+                                        lattice,
+                                        range_updates,
+                                        ssa_worklist,
+                                        in_ssa_worklist,
                                     );
                                 }
                             }
@@ -501,9 +628,8 @@ impl FunctionPass for SccpPass {
         // Rewrite phase 1: materialize constant integer SSA values and unlink pure folded ops.
     let mut val_changed = false;
     let mut cfg_changed = false;
-    let mut replacements: rustc_hash::FxHashMap<ValueId, ValueId> =
-        rustc_hash::FxHashMap::default();
-    let mut dead_iids: Vec<InstId> = Vec::new();
+    replacements.clear();
+    dead_iids.clear();
 
     // Also replace parameters with singleton `ValueRange [c, c]` if used.
     if !vr_map.is_empty()
@@ -590,14 +716,14 @@ impl FunctionPass for SccpPass {
     }
 
     if !replacements.is_empty() {
-        crate::passes::util::batch_replace_uses(func, &replacements);
+        crate::passes::util::batch_replace_uses(func, replacements);
     }
-    batch_unlink_insts_clean(func, &dead_iids);
+    batch_unlink_insts_clean(func, dead_iids);
 
         // Rewrite phase 1b: correlated-equality Phi folding (`phi [pred_i: C_i], [pred_j: x] -> x`
         // when every constant incoming `C_i` is proved equal to `x` along edge `pred_i -> bb`,
         // e.g. `try_allocate_in`'s `cap = phi([zero_size_bb: 0], [alloc_bb: n]) -> n`).
-        if fold_correlated_eq_phis(func, &exec_blocks, analyses) {
+        if fold_correlated_eq_phis(func, exec_blocks, analyses) {
             val_changed = true;
         }
 

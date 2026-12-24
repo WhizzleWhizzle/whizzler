@@ -5287,6 +5287,25 @@ fn resolve_canonical_backend_image() -> Option<PathBuf> {
 /// BLAKE3 of the canonical backend plugin image, cached per resolved file path so pooled
 /// `whizzlerd-v2` workers and direct `rustc` invocations share the exact same digest.
 fn backend_image_digest() -> Option<[u8; 32]> {
+    if let Ok(hex) = std::env::var("__WHIZZLER_BACKEND_BLAKE3")
+        && hex.len() == 64
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        let mut digest = [0u8; 32];
+        let bytes = hex.as_bytes();
+        for i in 0..32 {
+            let hi = match bytes[2 * i] {
+                b'0'..=b'9' => bytes[2 * i] - b'0',
+                b => b - b'a' + 10,
+            };
+            let lo = match bytes[2 * i + 1] {
+                b'0'..=b'9' => bytes[2 * i + 1] - b'0',
+                b => b - b'a' + 10,
+            };
+            digest[i] = (hi << 4) | lo;
+        }
+        return Some(digest);
+    }
     static DIGESTS: OnceLock<RwLock<FxHashMap<PathBuf, [u8; 32]>>> = OnceLock::new();
     let path = resolve_canonical_backend_image()?;
     let canon = fs::canonicalize(&path).unwrap_or(path);

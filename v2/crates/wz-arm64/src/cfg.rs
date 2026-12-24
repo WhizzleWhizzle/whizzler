@@ -3,12 +3,10 @@
 //! irreducible control flow (retreating edges whose target does not dominate the
 //! source simply do not form a loop).
 
-use std::collections::HashMap;
-
 use wz_ir::{BlockId, Function, Opcode};
 use wz_target::OptLevel;
 
-use crate::CodegenError;
+use crate::{CodegenError, FxHashMap};
 
 /// One machine block of the CFG.
 #[derive(Clone, Debug)]
@@ -29,7 +27,7 @@ pub struct MachCfg {
     /// IR block -> machine block (`None` if unreachable).
     pub ir_to_m: Vec<Option<u32>>,
     /// Edge `(ir_from, ir_to)` -> machine block that the branch in `ir_from` targets.
-    pub edge_target: HashMap<(u32, u32), u32>,
+    pub(crate) edge_target: FxHashMap<(u32, u32), u32>,
     /// Reachable IR predecessors of each IR block.
     pub ir_preds: Vec<Vec<BlockId>>,
     /// Immediate dominator of each machine block (empty at `-O0`/`-O1`).
@@ -176,7 +174,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
 
     // Index `branch_weights` by IR block id when present so both coldness propagation
     // and hot fallthrough layout can consult them in O(1).
-    let bw_by_ir: HashMap<u32, (u32, u32)> = f
+    let bw_by_ir: FxHashMap<u32, (u32, u32)> = f
         .branch_weights
         .iter()
         .map(|&(bb, tw, fw)| (bb.raw(), (tw, fw)))
@@ -255,7 +253,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         }
     }
     let mut node_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut edge_node: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut edge_node: FxHashMap<(u32, u32), usize> = FxHashMap::default();
     for b in 0..n {
         if !reach[b] {
             continue;
@@ -381,7 +379,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
     }
 
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
-    let mut edge_weights: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_weights: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for b in 0..n {
         if !reach[b] {
             continue;

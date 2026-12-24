@@ -694,6 +694,56 @@ fn select_shelf_and_store(
     }
 }
 
+/// Lexically normalizes an absolute path (resolving `.` and `..` without following symlinks).
+/// Returns `None` if `path` is not absolute or if `..` would traverse above the root.
+fn lexically_normalize_abs(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    let mut depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                normalized.pop();
+                depth -= 1;
+            }
+            std::path::Component::Normal(part) => {
+                normalized.push(part);
+                depth += 1;
+            }
+        }
+    }
+    Some(normalized)
+}
+
+fn path_strictly_inside(path: &Path, sdk_roots: &[PathBuf]) -> bool {
+    sdk_roots.iter().any(|root| path.starts_with(root) && path != root)
+}
+
+/// True when `path` lies strictly inside one of the compiler's immutable SDK or builtin
+/// toolchain include roots both lexically (so user symlinks reached via `..` cannot be
+/// falsely sealed) and after canonicalization (so symlinks inside a sealed root cannot
+/// escape it). Normal project headers fail on the lexical check with 0 syscalls.
+fn is_sealed_header(path: &Path, sdk_roots: &[PathBuf]) -> bool {
+    if sdk_roots.is_empty() {
+        return false;
+    }
+    let Some(lexical) = lexically_normalize_abs(path) else {
+        return false;
+    };
+    if !path_strictly_inside(&lexical, sdk_roots) {
+        return false;
+    }
+    std::fs::canonicalize(path).is_ok_and(|canon| path_strictly_inside(&canon, sdk_roots))
+}
+
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
 fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile: Option<&Path>, before: Option<(u64, u64, u64, i64, i64)>, compile_ms: u64) -> Result<ShelfKind, String> {
     let line = &ready.line;
@@ -741,7 +791,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             return Err(format!("{input} is a precompiled header"));
         }
         let real = cwd.join(&input);
-        let sealed = ready.tool.sdk_roots.iter().any(|root| real.starts_with(root));
+        let sealed = is_sealed_header(&real, &ready.tool.sdk_roots);
         if !sealed {
             let before_meta = std::fs::symlink_metadata(&real).ok();
             let before_regular = before_meta
@@ -1273,6 +1323,240 @@ mod tests {
         assert_eq!(receipt_marked.key, hash_of_bytes(&marked_bytes));
         assert_eq!(receipt_marked.size, marked_bytes.len() as u64);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_sealed_header_check_seals_builtin_include_and_tracks_user_headers() {
+        let dir = bench_dir("sealed-check");
+        let builtin_inc = dir.join("toolchain/lib/clang/17/include");
+        let sibling_inc = dir.join("toolchain/lib/clang/17/include_user");
+        let user_inc = dir.join("inc");
+        for d in [&builtin_inc, &sibling_inc, &user_inc] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let stddef = builtin_inc.join("stddef.h");
+        let nested = builtin_inc.join("sub/arm_neon.h");
+        let sibling = sibling_inc.join("foo.h");
+        let user_hdr = user_inc.join("user.h");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&stddef, b"typedef unsigned long size_t;\n").unwrap();
+        std::fs::write(&nested, b"/* neon */\n").unwrap();
+        std::fs::write(&sibling, b"int s;\n").unwrap();
+        std::fs::write(&user_hdr, b"int u;\n").unwrap();
+
+        let sdk_roots = vec![builtin_inc.clone()];
+        assert!(is_sealed_header(&stddef, &sdk_roots));
+        assert!(is_sealed_header(&nested, &sdk_roots));
+        assert!(is_sealed_header(&builtin_inc.join("../include/stddef.h"), &sdk_roots));
+        assert!(!is_sealed_header(&builtin_inc, &sdk_roots), "root directory itself is not a sealed header");
+        assert!(!is_sealed_header(Path::new("inc/user.h"), &sdk_roots), "relative path is never sealed");
+        assert!(!is_sealed_header(&user_hdr, &sdk_roots));
+        assert!(!is_sealed_header(&sibling, &sdk_roots));
+        assert!(!is_sealed_header(&builtin_inc.join("../../../../inc/user.h"), &sdk_roots));
+
+        // (a) A user-controlled symlink pointing to a sealed header (including when reached via `..`)
+        // must NOT be treated as sealed.
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let user_link = user_inc.join("my_stddef.h");
+        std::os::unix::fs::symlink(&stddef, &user_link).unwrap();
+        assert!(!is_sealed_header(&user_link, &sdk_roots));
+        assert!(!is_sealed_header(&src_dir.join("../inc/my_stddef.h"), &sdk_roots));
+
+        // (b) A symlink inside a sealed root pointing outside `sdk_roots` must NOT be treated as sealed.
+        let escape_link = builtin_inc.join("escape.h");
+        std::os::unix::fs::symlink(&user_hdr, &escape_link).unwrap();
+        assert!(!is_sealed_header(&escape_link, &sdk_roots));
+
+        // A symlink inside a sealed root pointing to another header inside `sdk_roots` stays sealed.
+        let internal_link = builtin_inc.join("stddef_alias.h");
+        std::os::unix::fs::symlink(&stddef, &internal_link).unwrap();
+        assert!(is_sealed_header(&internal_link, &sdk_roots));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_clang_builtin_headers_are_sealed_while_user_headers_are_hashed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("sealed-builtin-e2e");
+        let bin_dir = dir.join("toolchain/bin");
+        let res_dir = dir.join("toolchain/lib/clang/17");
+        let res_inc = res_dir.join("include");
+        let user_inc = dir.join("inc");
+        let src_dir = dir.join("src");
+        let out_dir = dir.join("out");
+        let home = dir.join("home");
+        for d in [&bin_dir, &res_inc, &user_inc, &src_dir, &out_dir, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let builtin_stddef = res_inc.join("stddef.h");
+        std::fs::write(
+            &builtin_stddef,
+            b"/* When clang modules are enabled, this header is a textual header */\ntypedef unsigned long size_t;\n",
+        )
+        .unwrap();
+        let user_hdr = user_inc.join("user.h");
+        std::fs::write(&user_hdr, b"#define USER_VAL 7\n").unwrap();
+        std::fs::write(src_dir.join("a.c"), b"#include <stddef.h>\n#include \"user.h\"\nint f(void) { return USER_VAL; }\n").unwrap();
+
+        let cc = bin_dir.join("clang");
+        let script = format!(
+            "#!/bin/sh\n\
+case \" $* \" in\n\
+  *\" -E \"*) printf 'clang -cc1\\n#include \"...\" search starts here:\\n#include <...> search starts here:\\n {}\\n {}\\nEnd of search list.\\n' >&2; exit 0 ;;\n\
+esac\n\
+if [ \"$*\" = \"-v\" ]; then printf 'clang version 17.0.0\\nInstalledDir: {}\\n' >&2; exit 0; fi\n\
+if [ \"$*\" = \"-print-resource-dir\" ]; then printf '{}\\n'; exit 0; fi\n\
+if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: {}/\\nprograms: ={}\\n'; exit 0; fi\n\
+out=\"\"; dep=\"\"; prev=\"\"; src=\"\"\n\
+for word in \"$@\"; do\n\
+  case \"$prev\" in -o) out=\"$word\" ;; -MF) dep=\"$word\" ;; esac\n\
+  case \"$word\" in *.c) src=\"$word\" ;; esac\n\
+  prev=\"$word\"\n\
+done\n\
+cat \"$src\" \"{}\" > \"$out\"\n\
+if [ -n \"$dep\" ]; then printf '%s: %s %s %s\\n' \"$out\" \"$src\" \"{}\" \"inc/user.h\" > \"$dep\"; fi\n\
+exit 0\n",
+            user_inc.display(),
+            res_inc.display(),
+            bin_dir.display(),
+            res_dir.display(),
+            res_dir.display(),
+            bin_dir.display(),
+            user_hdr.display(),
+            builtin_stddef.display(),
+        );
+        std::fs::write(&cc, script).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let env = ConductorEnv::seeded_with([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from(names::HOME), home.into_os_string()),
+        ]);
+        let make_call = || CcCall {
+            driver: "cc".into(),
+            real: cc.clone(),
+            args: ["-O2", "-Iinc", "-c", "src/a.c", "-o", "out/a.o"].map(OsString::from).to_vec(),
+            env: env.clone(),
+            cwd: dir.clone(),
+            stderr_tty: false,
+        };
+
+        let first = drive_quietly(&make_call(), &depot);
+        assert!(matches!(first, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{first:?}");
+
+        // Inspect stored entry: user.h is hashed, builtin stddef.h is NOT hashed, and inc/stddef.h is tracked as absent shadow.
+        let ready = ready_call(&make_call()).expect("ready call");
+        assert!(ready.tool.sdk_roots.contains(&res_inc), "sdk_roots={:?}", ready.tool.sdk_roots);
+        let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
+        let user_sha = digest_file(&user_hdr).unwrap().0.as_str().to_string();
+        assert!(
+            found.record.inputs.iter().any(|(p, v)| p.ends_with("inc/user.h") && v == &user_sha),
+            "user header must be hashed in inputs: {:?}",
+            found.record.inputs
+        );
+        assert!(
+            !found.record.inputs.iter().any(|(p, _)| p == &builtin_stddef.to_string_lossy()),
+            "sealed builtin header must not be hashed in inputs: {:?}",
+            found.record.inputs
+        );
+        assert!(
+            found.record.inputs.iter().any(|(p, v)| p.ends_with("inc/stddef.h") && v == ABSENT),
+            "project shadow spot for sealed stddef.h must still be recorded: {:?}",
+            found.record.inputs
+        );
+
+        // Second compile hits the cache.
+        std::fs::remove_file(out_dir.join("a.o")).unwrap();
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Hit { .. }));
+
+        // Modifying user.h invalidates the cache (user headers are still tracked normally).
+        std::fs::write(&user_hdr, b"#define USER_VAL 99\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }));
+
+        // Adding a shadowing inc/stddef.h invalidates the cache.
+        std::fs::write(user_inc.join("stddef.h"), b"/* local override */\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Compiled { code: RunCode::OK, .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_real_clang_compile_with_stddef_caches_and_seals_builtins() {
+        let mut env = ConductorEnv::inherit();
+        for name in crate::nativecc::screen::UNSEEN_COMPILER_VARS {
+            env.remove(name);
+        }
+        env.remove(names::OUT_DIR);
+        let Some(real) = host_cc(&env) else {
+            eprintln!("skipped: no C compiler on PATH");
+            return;
+        };
+        let dir = bench_dir("real-stddef");
+        env.set(names::HOME, dir.join("home").as_os_str());
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("inc/val.h"), b"#define WZ_STDDEF_VAL 7\n").unwrap();
+        std::fs::write(
+            dir.join("src/a.c"),
+            b"#include <stddef.h>\n#include <stdint.h>\n#include \"val.h\"\nsize_t wz_sz(void) { return sizeof(uint64_t) + WZ_STDDEF_VAL; }\n",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let make_call = || CcCall {
+            driver: "cc".into(),
+            real: real.clone(),
+            args: ["-O1", "-Iinc", "-c", "src/a.c", "-o", "out/a.o"].map(OsString::from).to_vec(),
+            env: env.clone(),
+            cwd: dir.clone(),
+            stderr_tty: false,
+        };
+
+        let first = drive_quietly(&make_call(), &depot);
+        match first {
+            CcOutcome::Compiled { code, stored, .. } => {
+                assert_eq!(code, RunCode::OK);
+                assert!(stored.is_ok(), "compile including <stddef.h> must be stored, got: {stored:?}");
+            }
+            other => panic!("expected Compiled, got {other:?}"),
+        }
+
+        let ready = ready_call(&make_call()).expect("ready call");
+        assert!(ready.identity.recalled, "second ready_call should recall cached ccid");
+        let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
+        assert!(
+            found.record.inputs.iter().any(|(p, _)| p.ends_with("inc/val.h")),
+            "project header inc/val.h must be tracked: {:?}",
+            found.record.inputs
+        );
+        if !ready.tool.gnu && ready.tool.text.to_ascii_lowercase().contains("clang") {
+            assert!(
+                ready.tool.text.contains("resource-include "),
+                "clang tool print should record resource-include: {}",
+                ready.tool.text
+            );
+            assert!(
+                !found.record.inputs.iter().any(|(p, v)| v != ABSENT && p.contains("/lib/clang/") && p.ends_with("/stddef.h")),
+                "clang builtin stddef.h must be sealed (not hashed in inputs): {:?}",
+                found.record.inputs
+            );
+        }
+
+        std::fs::remove_file(dir.join("out/a.o")).unwrap();
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Hit { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -82,6 +82,10 @@ pub fn keyed_env_rows(env: &ConductorEnv) -> Result<Vec<(String, Option<String>)
     Ok(rows)
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -119,12 +123,290 @@ fn has_asm_include(bytes: &[u8]) -> bool {
     })
 }
 
-/// `clang` blanks `module` (the `#pragma clang module` family, also via `_Pragma`).
+fn skip_line_continuation(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'\\') {
+        return None;
+    }
+    match bytes.get(at + 1) {
+        Some(b'\n') => Some(at + 2),
+        Some(b'\r') if bytes.get(at + 2) == Some(&b'\n') => Some(at + 3),
+        _ => None,
+    }
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    match memmem::find(&bytes[start + 2..], b"*/") {
+        Some(rel) => start + 2 + rel + 2,
+        None => bytes.len(),
+    }
+}
+
+fn skip_line_comment(bytes: &[u8], mut at: usize) -> usize {
+    at += 2;
+    while at < bytes.len() {
+        if let Some(next) = skip_line_continuation(bytes, at) {
+            at = next;
+            continue;
+        }
+        if bytes[at] == b'\n' {
+            return at;
+        }
+        at += 1;
+    }
+    at
+}
+
+fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut at = start + 1;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            if let Some(next) = skip_line_continuation(bytes, at) {
+                at = next;
+                continue;
+            }
+            at += 1;
+            while let Some(next) = skip_line_continuation(bytes, at) {
+                at = next;
+            }
+            if at < bytes.len() {
+                at += 1;
+            }
+            continue;
+        }
+        if bytes[at] == quote {
+            return at + 1;
+        }
+        if bytes[at] == b'\n' {
+            return at;
+        }
+        at += 1;
+    }
+    at
+}
+
+fn parse_raw_string_literal(bytes: &[u8], quote_at: usize) -> Option<(&[u8], usize)> {
+    if bytes.get(quote_at) != Some(&b'"') {
+        return None;
+    }
+    let delim_start = quote_at + 1;
+    let mut open = delim_start;
+    while open < bytes.len() && open - delim_start <= 16 {
+        let b = bytes[open];
+        if b == b'(' {
+            let delim = &bytes[delim_start..open];
+            let body_start = open + 1;
+            let mut pos = body_start;
+            while let Some(rel) = memchr::memchr(b')', &bytes[pos..]) {
+                let close = pos + rel;
+                let after_delim = close + 1 + delim.len();
+                if bytes.get(close + 1..after_delim) == Some(delim) && bytes.get(after_delim) == Some(&b'"') {
+                    return Some((&bytes[body_start..close], after_delim + 1));
+                }
+                pos = close + 1;
+            }
+            return None;
+        }
+        if b == b')' || b == b'\\' || b.is_ascii_whitespace() {
+            return None;
+        }
+        open += 1;
+    }
+    None
+}
+
+/// Skips horizontal whitespace, backslash-newline continuations, and `/* ... */` comments.
+fn skip_directive_space(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() {
+        if matches!(bytes[at], b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r') {
+            at += 1;
+        } else if let Some(next) = skip_line_continuation(bytes, at) {
+            at = next;
+        } else if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            at = skip_block_comment(bytes, at);
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// Skips any whitespace, line continuations, and line/block comments.
+fn skip_c_space(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() {
+        if bytes[at].is_ascii_whitespace() {
+            at += 1;
+        } else if let Some(next) = skip_line_continuation(bytes, at) {
+            at = next;
+        } else if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            at = skip_block_comment(bytes, at);
+        } else if bytes[at] == b'/' && bytes.get(at + 1) == Some(&b'/') {
+            at = skip_line_comment(bytes, at);
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+fn match_ident_word(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
+    if bytes[at..].starts_with(word) && bytes.get(at + word.len()).is_none_or(|b| !is_ident_byte(*b)) {
+        Some(at + word.len())
+    } else {
+        None
+    }
+}
+
+fn pragma_body_is_clang_module(bytes: &[u8], start: usize, allow_newlines: bool) -> bool {
+    let skip = |pos| if allow_newlines { skip_c_space(bytes, pos) } else { skip_directive_space(bytes, pos) };
+    let at = skip(start);
+    let Some(after_clang) = match_ident_word(bytes, at, b"clang") else {
+        return false;
+    };
+    let at = skip(after_clang);
+    match_ident_word(bytes, at, b"module").is_some()
+}
+
+fn matches_pragma_clang_module(bytes: &[u8], hash_at: usize) -> bool {
+    let at = skip_directive_space(bytes, hash_at + 1);
+    let Some(after_pragma) = match_ident_word(bytes, at, b"pragma") else {
+        return false;
+    };
+    pragma_body_is_clang_module(bytes, after_pragma, false)
+}
+
+fn matches_pragma_operator_clang_module(bytes: &[u8], after_op: usize) -> bool {
+    let at = skip_c_space(bytes, after_op);
+    if bytes.get(at) != Some(&b'(') {
+        return false;
+    }
+    let mut at = skip_c_space(bytes, at + 1);
+    let mut raw = false;
+    if bytes[at..].starts_with(b"u8R\"") {
+        at += 3;
+        raw = true;
+    } else if matches!(bytes.get(at), Some(b'L' | b'u' | b'U')) && bytes[at + 1..].starts_with(b"R\"") {
+        at += 2;
+        raw = true;
+    } else if bytes[at..].starts_with(b"R\"") {
+        at += 1;
+        raw = true;
+    } else if bytes[at..].starts_with(b"u8\"") {
+        at += 2;
+    } else if matches!(bytes.get(at), Some(b'L' | b'u' | b'U')) && bytes.get(at + 1) == Some(&b'"') {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'"') {
+        return false;
+    }
+    if raw {
+        return parse_raw_string_literal(bytes, at).is_some_and(|(body, _)| pragma_body_is_clang_module(body, 0, true));
+    }
+    let mut destringized = Vec::new();
+    let mut pos = at + 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            if let Some(next) = skip_line_continuation(bytes, pos) {
+                pos = next;
+                continue;
+            }
+            pos += 1;
+            while let Some(next) = skip_line_continuation(bytes, pos) {
+                pos = next;
+            }
+            if let Some(&esc) = bytes.get(pos) {
+                if matches!(esc, b'"' | b'\\') {
+                    destringized.push(esc);
+                } else {
+                    destringized.push(b'\\');
+                    destringized.push(esc);
+                }
+                pos += 1;
+                continue;
+            }
+            return false;
+        }
+        if bytes[pos] == b'"' {
+            return pragma_body_is_clang_module(&destringized, 0, true);
+        }
+        if bytes[pos] == b'\n' {
+            return false;
+        }
+        destringized.push(bytes[pos]);
+        pos += 1;
+    }
+    false
+}
+
+/// Real `#pragma clang module ...` directives and `_Pragma("clang module ...")` operators,
+/// ignoring line/block comments and ordinary string literals.
 fn has_clang_module_pragma(bytes: &[u8]) -> bool {
-    memmem::find_iter(bytes, b"clang").any(|at| {
-        let next = skip_blanks(bytes, at + 5);
-        next > at + 5 && bytes[next..].starts_with(b"module")
-    })
+    if memmem::find(bytes, b"clang").is_none() || memmem::find(bytes, b"module").is_none() {
+        return false;
+    }
+    let mut i = 0;
+    let mut at_line_start = true;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r' => i += 1,
+            b'\n' => {
+                at_line_start = true;
+                i += 1;
+            }
+            b'\\' => {
+                if let Some(next) = skip_line_continuation(bytes, i) {
+                    i = next;
+                } else {
+                    at_line_start = false;
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => i = skip_line_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i),
+            quote @ (b'"' | b'\'') => {
+                at_line_start = false;
+                i = skip_quoted_literal(bytes, i, quote);
+            }
+            b'#' => {
+                if at_line_start && matches_pragma_clang_module(bytes, i) {
+                    return true;
+                }
+                at_line_start = false;
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                at_line_start = false;
+                i += 1;
+                while i < bytes.len()
+                    && (is_ident_byte(bytes[i])
+                        || (bytes[i] == b'\'' && bytes.get(i + 1).is_some_and(|n| is_ident_byte(*n))))
+                {
+                    i += 1;
+                }
+            }
+            b if is_ident_start(b) => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &bytes[start..i];
+                at_line_start = false;
+                if ident == b"_Pragma" && matches_pragma_operator_clang_module(bytes, i) {
+                    return true;
+                }
+                if matches!(ident, b"R" | b"LR" | b"uR" | b"UR" | b"u8R") && bytes.get(i) == Some(&b'"') {
+                    if let Some((_, end)) = parse_raw_string_literal(bytes, i) {
+                        i = end;
+                    }
+                }
+            }
+            _ => {
+                at_line_start = false;
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Why this text must not be cached, if anything. `source` adds the rules that only
@@ -239,6 +521,62 @@ mod tests {
         assert_eq!(text_taint(b"#pragma clang module import Foo\n", false), Some("#pragma clang module"));
         assert_eq!(text_taint(b"#pragma GCC pch_preprocess \"x.gch\"\n", false), Some("a GCC PCH pragma"));
         assert_eq!(text_taint(b"#include <embedded.h>\nint embed_count;\n", true), None);
+    }
+
+    #[test]
+    fn nativecc_clang_module_pragma_ignores_comments_and_strings_but_catches_real_directives() {
+        // Exact block comment from Xcode 17's `usr/lib/clang/17/include/stddef.h`.
+        let xcode17_stddef = br#"/*
+ * This header is designed to be included multiple times.
+ *
+ * When clang modules are enabled, this header is a textual header to support
+ * the multiple include behavior. As such, it doesn't directly declare anything
+ * so that it doesn't add duplicate declarations to all of its includers'
+ * modules.
+ */
+typedef __SIZE_TYPE__ size_t;
+"#;
+        assert!(!has_clang_module_pragma(xcode17_stddef));
+        assert_eq!(text_taint(xcode17_stddef, false), None);
+
+        // Comments and string literals must not trigger false positives.
+        for benign in [
+            &b"// #pragma clang module import foo\n"[..],
+            &b"// continued comment \\\n#pragma clang module import foo\n"[..],
+            &b"/* #pragma clang module import foo */\n"[..],
+            &b"/* #pragma clang module */\nint x;\n"[..],
+            &b"const char *s = \"#pragma clang module import foo\";\n"[..],
+            &b"const char *s = \"_Pragma(\\\"clang module import foo\\\")\";\n"[..],
+            &b"const char *s = R\"(#pragma clang module import foo)\";\n"[..],
+            &b"int x; #pragma clang module import foo\n"[..],
+            &b"int x; /* multi\nline */ #pragma clang module import foo\n"[..],
+            &b"#pragma clang diagnostic ignored \"-Wunused\"\n"[..],
+            &b"#pragma clang modules\n"[..],
+            &b"void my_Pragma(const char *s);\nvoid f(void) { my_Pragma(\"clang module import foo\"); }\n"[..],
+            &b"#\npragma clang module import foo\n"[..],
+        ] {
+            assert!(!has_clang_module_pragma(benign), "expected false for {:?}", String::from_utf8_lossy(benign));
+            assert_eq!(text_taint(benign, false), None);
+        }
+
+        // Real preprocessor directives and `_Pragma(...)` operators must still be caught.
+        for tainted in [
+            &b"#pragma clang module import foo\n"[..],
+            &b"#  pragma clang   module begin\n"[..],
+            &b"  \t #pragma\tclang\tmodule end\n"[..],
+            &b"/* leading */ #pragma /* a */ clang /* b */ module load foo\n"[..],
+            &b"#pragma \\\n  clang \\\n  module import foo\n"[..],
+            &b"_Pragma(\"clang module import foo\")\n"[..],
+            &b"_Pragma ( \"  clang   module  begin\" )\n"[..],
+            &b"#define M _Pragma(\"clang module import foo\")\n"[..],
+            &b"_Pragma(\n  L\"clang\tmodule import foo\"\n)\n"[..],
+            &b"int x = 1'000; _Pragma(\"clang module import foo\");\n"[..],
+            &b"const char *s = \"hello\\\\\nn\"; _Pragma(\"clang module import foo\");\n"[..],
+            &b"_Pragma(R\"(clang module import foo)\")\n"[..],
+        ] {
+            assert!(has_clang_module_pragma(tainted), "expected true for {:?}", String::from_utf8_lossy(tainted));
+            assert_eq!(text_taint(tainted, false), Some("#pragma clang module"));
+        }
     }
 
     #[test]

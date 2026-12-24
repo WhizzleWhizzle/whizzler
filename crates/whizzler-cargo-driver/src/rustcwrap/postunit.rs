@@ -8,7 +8,7 @@ use whizzler_depot::HexKey;
 
 use crate::envplan::names;
 use crate::rustcwrap::depinfo::{add_env_deps, unremap_workspace};
-use crate::rustcwrap::wzid::write_wzid;
+use crate::rustcwrap::wzid::{read_wzid, write_wzid, wzid_path, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::{ClockLog, ClockRow, UnitFacts};
 
@@ -61,6 +61,37 @@ pub fn record_ids(outputs: &[(PathBuf, HexKey)], unit: Option<&HexKey>, complete
     }
 }
 
+#[cfg(unix)]
+fn pre_rename_identity(path: &Path) -> Option<(u64, u64, u64, i128)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then(|| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        )
+    })
+}
+
+/// Removes the stale pre-rename `<exe>.wzid` and writes `<inner>.wzid` with the exact
+/// post-rename `FileStamp` only when `inner` still carries the exact `(dev, ino, len, mod_ns)`
+/// observed on `exe` immediately before `wrap_build_script` renamed it.
+#[cfg(unix)]
+fn transfer_wzid_to_inner(
+    exe: &Path,
+    inner: &Path,
+    pre_identity: Option<(u64, u64, u64, i128)>,
+    recorded: Option<WzidStamp>,
+) {
+    let _ = std::fs::remove_file(wzid_path(exe));
+    let (Some(before), Some(id)) = (pre_identity, recorded) else { return };
+    if pre_rename_identity(inner) == Some(before) {
+        write_wzid(inner, &id.sha, id.unit.as_ref(), id.complete);
+    }
+}
+
 /// Wraps a freshly linked build-script binary with the depot's shim (Unix, depot present).
 pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
     if !cfg!(unix) || !job.line.is_setup_script() || !job.line.links_artifact() {
@@ -73,7 +104,15 @@ pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
     let (Some(dir), Some(stem)) = (job.line.out_dir.as_deref(), job.line.artifact_stem()) else { return };
     let exe = dir.join(&stem);
     if exe.is_file() {
-        let _ = whizzler_depot::wrap_build_script(&exe, root);
+        #[cfg(unix)]
+        {
+            let pre_identity = pre_rename_identity(&exe);
+            let recorded = read_wzid(&exe);
+            if whizzler_depot::wrap_build_script(&exe, root) == whizzler_depot::ShimOutcome::Wrapped {
+                let inner = dir.join(format!("{stem}.wz-inner"));
+                transfer_wzid_to_inner(&exe, &inner, pre_identity, recorded);
+            }
+        }
     }
 }
 
@@ -194,6 +233,41 @@ mod tests {
         let v2_job = UnitJob { plugin_unit: true, dress, ..llvm_job };
         note_for_hotedit(&v2_job, &[], None);
         assert!(!recipe.exists(), "v2 plugin unit must enter hotedit::note_unit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_wzid_to_inner_removes_stale_pre_rename_wzid_and_checks_identity() {
+        let dir = crate::chores::burrow::scratch_den("postunit-transfer-wzid");
+        let exe = dir.join("build_script_build-1");
+        let inner = dir.join("build_script_build-1.wz-inner");
+        std::fs::write(&exe, b"script binary").unwrap();
+        let sha = whizzler_depot::digest_file(&exe).unwrap().0;
+        let unit = whizzler_depot::hash_of_bytes(b"unit");
+        write_wzid(&exe, &sha, Some(&unit), true);
+
+        let pre_id = pre_rename_identity(&exe);
+        let recorded = read_wzid(&exe);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(&exe, &inner).unwrap();
+        transfer_wzid_to_inner(&exe, &inner, pre_id, recorded.clone());
+
+        assert!(!wzid_path(&exe).exists(), "stale pre-rename <exe>.wzid must be removed");
+        assert_eq!(read_wzid(&inner), recorded, "post-rename <inner>.wzid must match inner's exact stamp");
+
+        // Mismatched inner file (different inode/content) must NOT inherit the old SHA.
+        let other_exe = dir.join("build_script_build-2");
+        let other_inner = dir.join("build_script_build-2.wz-inner");
+        std::fs::write(&other_exe, b"orig").unwrap();
+        let pre2 = pre_rename_identity(&other_exe);
+        write_wzid(&other_exe, &sha, Some(&unit), true);
+        let rec2 = read_wzid(&other_exe);
+        std::fs::write(&other_inner, b"different file").unwrap();
+        transfer_wzid_to_inner(&other_exe, &other_inner, pre2, rec2);
+        assert!(!wzid_path(&other_exe).exists());
+        assert!(!wzid_path(&other_inner).exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

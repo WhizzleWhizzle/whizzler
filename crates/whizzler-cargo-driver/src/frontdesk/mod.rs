@@ -56,6 +56,181 @@ fn macro_opt_for_profile(release: bool) -> &'static str {
     if release { MACRO_OPT } else { MACRO_OPT_DEBUG }
 }
 
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fast check whether any ancestor of `start` holds a `.git` entry (directory or gitfile),
+/// letting non-Git crates skip `ConfigLayers` / `plan_cast` work immediately.
+fn has_git_ancestor(start: &Path) -> bool {
+    let mut cursor = Some(start);
+    while let Some(dir) = cursor {
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return true;
+        }
+        cursor = dir.parent();
+    }
+    false
+}
+
+/// Resolves the 64-char lowercase hex BLAKE3 digest of `plugin` from `engine_id` (x86-64)
+/// or from `<home>/cache/engine-memo/<key>.memo` written by `judge_engine`, falling back
+/// to hashing the file once if the memo was skipped for an unsettled plugin binary.
+fn plugin_blake3_hex(plugin: &Path, engine_id: &str, home: &Path) -> Option<String> {
+    if let Some(hex) = engine_id
+        .strip_prefix(crate::toolchain::V2_PREFIX)
+        .and_then(|rest| rest.strip_prefix("blake3-"))
+        && is_lower_hex_64(hex)
+    {
+        return Some(hex.to_string());
+    }
+    let canonical = std::fs::canonicalize(plugin).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    let slot = {
+        let mut sha = wz_runtime::conductor::sha256::Sha256::new();
+        sha.update(canonical.as_os_str().as_encoded_bytes());
+        home.join("cache").join("engine-memo").join(format!("{}.memo", &sha.hex()[..32]))
+    };
+    if let Ok(text) = std::fs::read_to_string(&slot)
+        && let Some(hex) = read_memo_blake3(&text, &canonical, &meta)
+    {
+        return Some(hex);
+    }
+    wz_runtime::hash::blake3_file(&canonical)
+        .ok()
+        .map(|digest| wz_runtime::hash::hex_of(&digest))
+}
+
+fn memo_escape_path(path: &Path) -> String {
+    let mut out = String::new();
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte == b'%' || !(0x20..0x7f).contains(&byte) {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(byte as char);
+        }
+    }
+    out
+}
+
+fn read_memo_blake3(text: &str, canonical: &Path, meta: &std::fs::Metadata) -> Option<String> {
+    let mut lines = text.lines();
+    if lines.next()? != "wz-engine-memo 3" {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_ALGO: &str = "blake3";
+    #[cfg(not(target_arch = "x86_64"))]
+    const EXPECTED_ALGO: &str = "sha256";
+    #[cfg(unix)]
+    let (dev, ino, len, mod_ns, chg_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        )
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, len, mod_ns, chg_ns) = {
+        let since = |t: std::io::Result<SystemTime>| {
+            t.ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128)
+        };
+        let m = since(meta.modified());
+        (0u64, 0u64, meta.len(), m, m)
+    };
+    let mut next_val = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
+    if next_val("algo")? != EXPECTED_ALGO || next_val("path")? != memo_escape_path(canonical) {
+        return None;
+    }
+    if next_val("dev")?.parse::<u64>().ok()? != dev
+        || next_val("ino")?.parse::<u64>().ok()? != ino
+        || next_val("len")?.parse::<u64>().ok()? != len
+        || next_val("mod_ns")?.parse::<i128>().ok()? != mod_ns
+        || next_val("chg_ns")?.parse::<i128>().ok()? != chg_ns
+    {
+        return None;
+    }
+    let _digest = next_val("digest")?;
+    let blake3 = next_val("blake3")?.trim();
+    is_lower_hex_64(blake3).then(|| blake3.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "macos")]
+fn xcode_clang_cache_key(env: &ConductorEnv, xcode_select_link: &Path, xcode_default_clang: &Path) -> Option<String> {
+    if env.present_value("TOOLCHAINS").is_some() {
+        return None;
+    }
+    let devdir = env.get(names::DEVELOPER_DIR).map(OsString::from).unwrap_or_default();
+    let mut h = wz_runtime::conductor::sha256::Sha256::new();
+    h.field(b"whizzler-xcode-clang/v1");
+    h.field(devdir.as_encoded_bytes());
+    if devdir.is_empty() {
+        match std::fs::read_link(xcode_select_link) {
+            Ok(target) => h.field(target.as_os_str().as_encoded_bytes()),
+            Err(_) => h.field(b"no-xcode-select-link"),
+        }
+        h.field(crate::pool::berth::inode_stamp(xcode_select_link));
+        h.field(crate::pool::berth::inode_stamp(xcode_default_clang));
+    }
+    Some(h.hex())
+}
+
+/// Resolves and caches the real Xcode/CLT `clang` binary on macOS under
+/// `<home>/cache/xcode-clang.v1` so Rust link invocations bypass both `whizzler cc-alias`
+/// and `/usr/bin/cc` (`xcrun`). Returns `None` when a custom `cc` sits ahead of `/usr/bin/cc`
+/// on `PATH` or when resolution fails, letting `rustc` fall back cleanly to default `cc`.
+#[cfg(target_os = "macos")]
+fn resolve_macos_linker_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
+    let real_cc = crate::nativecc::alias::seek_real_tool("cc", env, self_exe)?;
+    if real_cc != Path::new("/usr/bin/cc") {
+        return None;
+    }
+    let cache_key = xcode_clang_cache_key(
+        env,
+        Path::new("/var/db/xcode_select_link"),
+        Path::new("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"),
+    );
+    let reprobe = flag_is_on(env.get(names::REPROBE));
+    let cache_path = home.join("cache").join("xcode-clang.v1");
+    if !reprobe
+        && let Some(expected_key) = cache_key.as_deref()
+        && let Ok(text) = std::fs::read_to_string(&cache_path)
+        && let Some((cached_key, cached_clang)) = text.split_once('\n')
+    {
+        let candidate = Path::new(cached_clang.trim());
+        if cached_key == expected_key && is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    let mut cmd = Command::new("/usr/bin/xcrun");
+    cmd.args(["--find", "clang"]);
+    env.apply(&mut cmd);
+    let out = crate::toolfacts::run::run_bounded(&mut cmd, Duration::from_secs(10)).ok()?;
+    let clang = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let candidate = Path::new(&clang);
+    if !out.status.success() || !is_executable_file(candidate) {
+        return None;
+    }
+    if let Some(cache_key) = cache_key {
+        let payload = format!("{cache_key}\n{clang}\n");
+        if let Some(parent) = cache_path.parent() {
+            let _ = whizzler_depot::mint_owner_dirs(parent);
+            let _ = whizzler_depot::swap_in_owner_note(&cache_path, payload.as_bytes());
+        }
+    }
+    Some(candidate.to_path_buf())
+}
+
 /// Prepends whizzler's native C/C++ alias dir to `PATH` without touching disk,
 /// matching `nativecc::prepare`'s `PATH` shaping so the early whole-tree replay key
 /// matches recordings captured after `nativecc::prepare`.
@@ -742,6 +917,11 @@ impl BuildErrand<'_> {
         match (&plugin, codegen_class) {
             (Some(p), true) => {
                 env.set(names::GEN_DYLIB, p);
+                if let Some(b3) = plugin_blake3_hex(p, &engine_id, &ctx.home) {
+                    env.set(names::BACKEND_BLAKE3, b3);
+                } else {
+                    env.remove(names::BACKEND_BLAKE3);
+                }
                 if cfg!(windows)
                     && let Some(dir) = p.parent()
                     && !dir.as_os_str().is_empty()
@@ -750,7 +930,10 @@ impl BuildErrand<'_> {
                     env.set(names::PATH, path);
                 }
             }
-            _ => env.remove(names::GEN_DYLIB),
+            _ => {
+                env.remove(names::GEN_DYLIB);
+                env.remove(names::BACKEND_BLAKE3);
+            }
         }
         put_switch(&mut env, names::GEN_EH, policy.eh);
         put_switch(&mut env, names::GEN_EH_MSVC, policy.eh_msvc);
@@ -777,8 +960,14 @@ impl BuildErrand<'_> {
             env.set(names::TREE_TOP, top);
         }
         env.set(names::TREE_YARD, &yard);
-        let cast_eligible = self.class == ErrandKind::Codegen
-            || (self.class == ErrandKind::Tests && is_no_run_test_build(&words));
+        let in_git_tree = has_git_ancestor(tree_top.as_deref().unwrap_or(&ctx.cwd))
+            || (tree_top.as_deref() != Some(ctx.cwd.as_path()) && has_git_ancestor(&ctx.cwd))
+            || ctx_configs
+                .as_ref()
+                .is_some_and(|d| d.canon_cwd != ctx.cwd && has_git_ancestor(&d.canon_cwd));
+        let cast_eligible = (self.class == ErrandKind::Codegen
+            || (self.class == ErrandKind::Tests && is_no_run_test_build(&words)))
+            && (in_git_tree || flag_is_on(env.get(names::REPLAY_TRACE)));
         let mut layers = if cast_eligible && depot.is_some() {
             let discovered = ctx_configs.get_or_insert_with(|| {
                 let canon_cwd = crate::toolfacts::cargo_layout::canonical_clean(&ctx.cwd);
@@ -889,10 +1078,20 @@ impl BuildErrand<'_> {
         );
         let facts = CachedCargoFacts::new(&raw_facts);
         let mut cast = None;
+        let fast_edit_eligible = (matches!(sub.as_str(), "build" | "b")
+            || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
+            && !self.flags.uncached
+            && crate::hotedit::fast_edit_applies(&plan);
+        if layers.is_none() && fast_edit_eligible && plan.depot.is_some() {
+            layers = Some(match raw_facts.discovered_for(&ctx.cwd) {
+                Some(discovered) => ConfigLayers::from_discovered(&ctx.cwd, discovered, &words),
+                None => ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words),
+            });
+        }
         // Files named by the build's flags are keyed by content; one that cannot be read
         // makes whole-tree restore not applicable (never keyed around).
         let flag_files = if let Some(layers) = layers.as_ref()
-            && cast_eligible
+            && (cast_eligible || fast_edit_eligible)
             && plan.depot.is_some()
         {
             let bases: Vec<PathBuf> = tree_top.iter().cloned().chain([ctx.cwd.clone()]).collect();
@@ -908,10 +1107,6 @@ impl BuildErrand<'_> {
         } else {
             None
         };
-        let fast_edit_eligible = (matches!(sub.as_str(), "build" | "b")
-            || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
-            && !self.flags.uncached
-            && crate::hotedit::fast_edit_applies(&plan);
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
         let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv, inc_hinted: bool| match (&flag_files, &tree_top) {
@@ -1130,6 +1325,10 @@ impl BuildErrand<'_> {
         let user_words = plan.cargo_words.clone();
         if !jobs_given(&words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
             plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(clang) = resolve_macos_linker_cached(&ctx.home, &plan.env, &ctx.self_exe) {
+            plan.env.set(names::MACOS_LINKER, clang);
         }
         crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);
 
@@ -1960,5 +2159,136 @@ mod tests {
         ] {
             assert!(!cast_env_unchanged(&base, &changed), "expected change detected for {changed:?}");
         }
+    }
+
+    #[test]
+    fn has_git_ancestor_detects_git_dir_and_gitfile_and_skips_non_git() {
+        let base = crate::chores::burrow::scratch_den("git-ancestor");
+        let plain = base.join("plain/sub");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(!has_git_ancestor(&plain), "scratch dir under /tmp must not have .git");
+
+        let repo = base.join("repo/nested/pkg");
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(has_git_ancestor(&repo));
+
+        let wt = base.join("wt/sub");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(base.join("wt/.git"), b"gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        assert!(has_git_ancestor(&wt));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugin_blake3_hex_reuses_x86_engine_id_or_engine_memo() {
+        let base = crate::chores::burrow::scratch_den("plugin-b3");
+        let home = base.join("home");
+        let plugin = base.join("libplugin.dylib");
+        std::fs::write(&plugin, b"fake plugin binary").unwrap();
+        let expected = wz_runtime::hash::blake3_hex(b"fake plugin binary");
+
+        // Fast path: x86-64 `whizzler-v2:blake3-<hex>` extracts directly without reading disk.
+        let fake_hex = "a".repeat(64);
+        assert_eq!(
+            plugin_blake3_hex(Path::new("/nonexistent"), &format!("whizzler-v2:blake3-{fake_hex}"), &home),
+            Some(fake_hex),
+        );
+
+        // Fallback when memo is absent hashes once and matches BLAKE3 of file bytes.
+        assert_eq!(plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home), Some(expected));
+
+        // Settled memo v3 hit returns the memoized BLAKE3 without re-hashing the file.
+        let canonical = std::fs::canonicalize(&plugin).unwrap();
+        let meta = std::fs::metadata(&canonical).unwrap();
+        #[cfg(unix)]
+        let (dev, ino, mod_ns, chg_ns) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.dev(),
+                meta.ino(),
+                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, mod_ns, chg_ns) = (0u64, 0u64, 0i128, 0i128);
+        let sentinel = "b".repeat(64);
+        let mut sha = wz_runtime::conductor::sha256::Sha256::new();
+        sha.update(canonical.as_os_str().as_encoded_bytes());
+        let slot = home.join("cache/engine-memo").join(format!("{}.memo", &sha.hex()[..32]));
+        let algo = if cfg!(target_arch = "x86_64") { "blake3" } else { "sha256" };
+        let esc_path = memo_escape_path(&canonical);
+        let body = format!(
+            "wz-engine-memo 3\nalgo {algo}\npath {esc_path}\ndev {dev}\nino {ino}\nlen {}\nmod_ns {mod_ns}\nchg_ns {chg_ns}\ndigest {}\nblake3 {sentinel}\ndriver -\n",
+            meta.len(),
+            "0".repeat(64),
+        );
+        whizzler_depot::swap_in_owner_note(&slot, body.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home), Some(sentinel));
+            // Mismatched path or algo must reject the memo and fall back to hashing the file.
+            let bad_path = body.replace(&format!("path {esc_path}\n"), "path /wrong/plugin.dylib\n");
+            whizzler_depot::swap_in_owner_note(&slot, bad_path.as_bytes()).unwrap();
+            assert_eq!(
+                plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home),
+                Some(wz_runtime::hash::blake3_hex(b"fake plugin binary")),
+            );
+            let bad_algo = body.replace(&format!("algo {algo}\n"), "algo md5\n");
+            whizzler_depot::swap_in_owner_note(&slot, bad_algo.as_bytes()).unwrap();
+            assert_eq!(
+                plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home),
+                Some(wz_runtime::hash::blake3_hex(b"fake plugin binary")),
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_linker_cache_reuses_valid_entry_and_respects_custom_cc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = crate::chores::burrow::scratch_den("macos-linker-cache");
+        let home = base.join("home");
+        let fake_bin = base.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_clang = base.join("clang");
+        std::fs::write(&fake_clang, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Custom `cc` ahead of `/usr/bin/cc` on PATH must not be bypassed.
+        let custom_cc = fake_bin.join("cc");
+        std::fs::write(&custom_cc, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&custom_cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let custom_env = ConductorEnv::seeded_with([(
+            OsString::from(names::PATH),
+            OsString::from(format!("{}:/usr/bin:/bin", fake_bin.display())),
+        )]);
+        assert_eq!(resolve_macos_linker_cached(&home, &custom_env, Path::new("/nonexistent/whizzler")), None);
+
+        // Pre-populated `xcode-clang.v1` with matching key returns cached clang without spawning xcrun.
+        let std_env = ConductorEnv::seeded_with([
+            (OsString::from(names::PATH), OsString::from("/usr/bin:/bin")),
+            (OsString::from(names::DEVELOPER_DIR), OsString::from("/fake/dev/dir")),
+        ]);
+        let key = xcode_clang_cache_key(
+            &std_env,
+            Path::new("/var/db/xcode_select_link"),
+            Path::new("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"),
+        )
+        .unwrap();
+        let cache_path = home.join("cache/xcode-clang.v1");
+        whizzler_depot::mint_owner_dirs(cache_path.parent().unwrap()).unwrap();
+        whizzler_depot::swap_in_owner_note(&cache_path, format!("{key}\n{}\n", fake_clang.display()).as_bytes()).unwrap();
+        assert_eq!(
+            resolve_macos_linker_cached(&home, &std_env, Path::new("/nonexistent/whizzler")),
+            Some(fake_clang),
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -38,10 +38,17 @@ fn toolchain_binary(program: &Path, now: SystemTime) -> Option<FileStamp> {
     whizzler_depot::has_quiesced(&meta, now).then(|| FileStamp::of(&meta))
 }
 
-/// True for pure `rustc -vV` / `rustc -v -V` version queries whose output depends only
-/// on the real toolchain binary and environment, never on `cwd`.
+/// True for pure `rustc` version queries (`-vV`, `-v -V`, `-V`, `--version`,
+/// `--version --verbose`, `-v --version`) whose output depends only on the real
+/// toolchain binary and environment, never on `cwd`.
 fn is_version_probe(args: &[OsString], stdin: &[u8]) -> bool {
-    stdin.is_empty() && (args == [OsStr::new("-vV")] || args == [OsStr::new("-v"), OsStr::new("-V")])
+    stdin.is_empty()
+        && (args == [OsStr::new("-vV")]
+            || args == [OsStr::new("-v"), OsStr::new("-V")]
+            || args == [OsStr::new("--version")]
+            || args == [OsStr::new("-V")]
+            || args == [OsStr::new("--version"), OsStr::new("--verbose")]
+            || args == [OsStr::new("-v"), OsStr::new("--version")])
 }
 
 /// The cache key of a probe; `None` when it must run fresh.
@@ -173,6 +180,35 @@ mod tests {
         let split_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-v"), OsString::from("-V")], b"", &dir_b, &env).unwrap();
         assert_eq!(split_a, split_b);
         assert_ne!(vv_a, split_a);
+
+        let ver_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--version")], b"", &dir_a, &env).unwrap();
+        let ver_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--version")], b"", &dir_b, &env).unwrap();
+        assert_eq!(ver_a, ver_b, "--version must be cwd-independent");
+        assert_ne!(ver_a, vv_a);
+
+        let short_v_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-V")], b"", &dir_a, &env).unwrap();
+        let short_v_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("-V")], b"", &dir_b, &env).unwrap();
+        assert_eq!(short_v_a, short_v_b, "-V must be cwd-independent");
+        assert_ne!(short_v_a, ver_a);
+        assert_ne!(short_v_a, vv_a);
+
+        let long_vv_a = probe_memo_key(
+            std::slice::from_ref(&rustc),
+            &[OsString::from("--version"), OsString::from("--verbose")],
+            b"",
+            &dir_a,
+            &env,
+        )
+        .unwrap();
+        let long_vv_b = probe_memo_key(
+            std::slice::from_ref(&rustc),
+            &[OsString::from("--version"), OsString::from("--verbose")],
+            b"",
+            &dir_b,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(long_vv_a, long_vv_b, "--version --verbose must be cwd-independent");
 
         let cfg_a = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--print=cfg")], b"", &dir_a, &env).unwrap();
         let cfg_b = probe_memo_key(std::slice::from_ref(&rustc), &[OsString::from("--print=cfg")], b"", &dir_b, &env).unwrap();

@@ -59,28 +59,21 @@ impl FunctionPass for NarrowCopiesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: narrow-copies only shrinks a non-volatile Memcpy (const len 1..=65536)
-        // or non-volatile Store of a same-block non-volatile Load (>= 2 B) when EITHER the
-        // function has a live `AddrOfSlot` (Case 1: NoEscape slot dead-padding/partial-read)
-        // OR there is a subsequent Store/Memcpy/Memset in the same block (Case 2: overwrite).
+        // Fast zero-allocation pre-scan: narrow-copies only shrinks a non-volatile Memcpy
+        // (const len 1..=65536) or non-volatile Store of a same-block non-volatile Load (>= 2 B)
+        // when EITHER its `dst` traces through `PtrOffset`/`Bitcast` to a local `AddrOfSlot`
+        // (Case 1: NoEscape slot dead-padding/partial-read) OR a subsequent non-volatile
+        // Store/Memcpy/Memset follows in the same block before any barrier (Case 2: overwrite).
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let mut saw_live_slot = false;
-        let mut saw_any_copy_cand = false;
+        let has_slots = !func.slots.is_empty();
         let mut has_candidate = false;
         'scan: for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
             let mut seen_copy_in_block = false;
             for iid in func.block_insts(bb) {
                 let inst = func.insts[iid.index()];
-                if inst.op == Opcode::AddrOfSlot {
-                    saw_live_slot = true;
-                    if saw_any_copy_cand {
-                        has_candidate = true;
-                        break 'scan;
-                    }
-                    continue;
-                }
                 if inst.flags.contains(InstFlags::VOLATILE) {
+                    seen_copy_in_block = false;
                     continue;
                 }
                 match inst.op {
@@ -94,11 +87,10 @@ impl FunctionPass for NarrowCopiesPass {
                             && const_int_of(func, ValueId::new(ops[2]))
                                 .is_some_and(|(l, _)| (1..=u128::from(MAX_COPY_LEN)).contains(&l))
                         {
-                            if saw_live_slot {
+                            if has_slots && ptr_traces_to_slot(func, ValueId::new(ops[0])) {
                                 has_candidate = true;
                                 break 'scan;
                             }
-                            saw_any_copy_cand = true;
                             seen_copy_in_block = true;
                         }
                     }
@@ -129,13 +121,31 @@ impl FunctionPass for NarrowCopiesPass {
                             })
                             && meta.ty.byte_size(ptr_bytes).is_some_and(|sz| sz >= 2)
                         {
-                            if saw_live_slot {
+                            if has_slots && ptr_traces_to_slot(func, ValueId::new(ops[0])) {
                                 has_candidate = true;
                                 break 'scan;
                             }
-                            saw_any_copy_cand = true;
                             seen_copy_in_block = true;
                         }
+                    }
+                    Opcode::Call
+                    | Opcode::IndirectCall
+                    | Opcode::TailCall
+                    | Opcode::Invoke
+                    | Opcode::Memmove
+                    | Opcode::AtomicLoad
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg
+                    | Opcode::VecMaskedLoad
+                    | Opcode::VecMaskedStore
+                    | Opcode::Fence => {
+                        seen_copy_in_block = false;
+                    }
+                    Opcode::InlineAsm
+                        if classify_inst_effect(func, &inst, None) != EffectKind::Pure =>
+                    {
+                        seen_copy_in_block = false;
                     }
                     _ => {}
                 }
@@ -160,6 +170,40 @@ impl FunctionPass for NarrowCopiesPass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+/// Zero-allocation mirror of [`decompose_affine_ptr`]'s base check: returns `true` iff
+/// `ptr` traces through `PtrOffset`/`Bitcast` (up to 32 steps) to an `AddrOfSlot`.
+#[inline]
+fn ptr_traces_to_slot(func: &Function, mut ptr: ValueId) -> bool {
+    for _ in 0..32 {
+        let Some(meta) = func.value_meta(ptr) else {
+            return false;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(&inst) = func.insts.get(meta.def as usize) else {
+            return false;
+        };
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot => return !ops.is_empty(),
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                ptr = ValueId::new(ops[0]);
+            }
+            Opcode::Bitcast if !ops.is_empty() && func.value_type(ptr) == Some(TypeId::PTR) => {
+                let src = ValueId::new(ops[0]);
+                if func.value_type(src) == Some(TypeId::PTR) {
+                    ptr = src;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

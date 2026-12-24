@@ -99,6 +99,188 @@ enum WalkEvent {
     Leave,
 }
 
+type KnownConstEntry = (BlockId, TypeId, u128);
+
+/// Thread-local reusable scratch buffers for [`GvnPass`] eliminating ~30 per-function
+/// heap allocations/deallocations while keeping 100% deterministic, bit-identical output.
+#[derive(Default)]
+struct GvnScratch {
+    decomp_cache: FxHashMap<ValueId, PtrDecomp>,
+    arg_mem_only_memo: FxHashMap<(FuncId, bool), bool>,
+    pure_loop_cache: FxHashMap<BlockId, Option<Vec<BlockId>>>,
+    branch_eq_facts: Vec<(ValueId, TypeId, u128)>,
+    expr_table: FxHashMap<ExprKey, ValueId>,
+    undo_log: Vec<ExprKey>,
+    scope_marks: Vec<usize>,
+    div_table: FxHashMap<(bool, TypeId, ValueId, u128), ValueId>,
+    div_undo: Vec<(bool, TypeId, ValueId, u128)>,
+    div_marks: Vec<usize>,
+    divs_to_clear_exact: Vec<ValueId>,
+    rems_to_rewrite: Vec<(InstId, TypeId, ValueId, ValueId, u128)>,
+    known_bools: FxHashMap<ValueId, bool>,
+    bool_undo: Vec<(ValueId, Option<bool>)>,
+    bool_marks: Vec<usize>,
+    known_consts: FxHashMap<ValueId, KnownConstEntry>,
+    const_undo: Vec<(ValueId, Option<KnownConstEntry>)>,
+    const_marks: Vec<usize>,
+    eq_const_rewrites: Vec<(InstId, ValueId, BlockId, TypeId, u128)>,
+    phi_const_rewrites: Vec<(InstId, BlockId, ValueId, BlockId, TypeId, u128)>,
+    known_cmps: FxHashMap<ExprKey, bool>,
+    cmp_undo: Vec<(ExprKey, Option<bool>)>,
+    cmp_marks: Vec<usize>,
+    val_to_cmp_key: FxHashMap<ValueId, ExprKey>,
+    mem_states: Vec<Option<Vec<MemEntry>>>,
+    mem_consumers: Vec<u32>,
+    replacements: Vec<Option<ValueId>>,
+    dead_insts: Vec<InstId>,
+    branches_to_fold: Vec<(BlockId, InstId, BlockId, BlockId)>,
+    worklist: Vec<WalkEvent>,
+}
+
+impl GvnScratch {
+    fn prepare(&mut self, num_blocks: usize, num_vals: usize) {
+        self.decomp_cache.clear();
+        self.arg_mem_only_memo.clear();
+        self.pure_loop_cache.clear();
+        self.branch_eq_facts.clear();
+        self.expr_table.clear();
+        self.undo_log.clear();
+        self.scope_marks.clear();
+        self.div_table.clear();
+        self.div_undo.clear();
+        self.div_marks.clear();
+        self.divs_to_clear_exact.clear();
+        self.rems_to_rewrite.clear();
+        self.known_bools.clear();
+        self.bool_undo.clear();
+        self.bool_marks.clear();
+        self.known_consts.clear();
+        self.const_undo.clear();
+        self.const_marks.clear();
+        self.eq_const_rewrites.clear();
+        self.phi_const_rewrites.clear();
+        self.known_cmps.clear();
+        self.cmp_undo.clear();
+        self.cmp_marks.clear();
+        self.val_to_cmp_key.clear();
+        self.mem_states.clear();
+        self.mem_states.resize(num_blocks, None);
+        self.mem_consumers.clear();
+        self.mem_consumers.resize(num_blocks, 0);
+        self.replacements.clear();
+        self.replacements.resize(num_vals, None);
+        self.dead_insts.clear();
+        self.branches_to_fold.clear();
+        self.worklist.clear();
+    }
+
+    fn reset_and_trim(&mut self) {
+        self.decomp_cache.clear();
+        self.arg_mem_only_memo.clear();
+        self.pure_loop_cache.clear();
+        self.branch_eq_facts.clear();
+        self.expr_table.clear();
+        self.undo_log.clear();
+        self.scope_marks.clear();
+        self.div_table.clear();
+        self.div_undo.clear();
+        self.div_marks.clear();
+        self.divs_to_clear_exact.clear();
+        self.rems_to_rewrite.clear();
+        self.known_bools.clear();
+        self.bool_undo.clear();
+        self.bool_marks.clear();
+        self.known_consts.clear();
+        self.const_undo.clear();
+        self.const_marks.clear();
+        self.eq_const_rewrites.clear();
+        self.phi_const_rewrites.clear();
+        self.known_cmps.clear();
+        self.cmp_undo.clear();
+        self.cmp_marks.clear();
+        self.val_to_cmp_key.clear();
+        self.mem_states.clear();
+        self.mem_consumers.clear();
+        self.replacements.clear();
+        self.dead_insts.clear();
+        self.branches_to_fold.clear();
+        self.worklist.clear();
+
+        const MAX_MAP_KEEP: usize = 4096;
+        const MAX_VEC_KEEP: usize = 8192;
+        if self.decomp_cache.capacity() > MAX_MAP_KEEP {
+            self.decomp_cache = FxHashMap::default();
+        }
+        if self.arg_mem_only_memo.capacity() > MAX_MAP_KEEP {
+            self.arg_mem_only_memo = FxHashMap::default();
+        }
+        if self.pure_loop_cache.capacity() > MAX_MAP_KEEP {
+            self.pure_loop_cache = FxHashMap::default();
+        }
+        if self.expr_table.capacity() > MAX_MAP_KEEP {
+            self.expr_table = FxHashMap::default();
+        }
+        if self.div_table.capacity() > MAX_MAP_KEEP {
+            self.div_table = FxHashMap::default();
+        }
+        if self.known_bools.capacity() > MAX_MAP_KEEP {
+            self.known_bools = FxHashMap::default();
+        }
+        if self.known_consts.capacity() > MAX_MAP_KEEP {
+            self.known_consts = FxHashMap::default();
+        }
+        if self.known_cmps.capacity() > MAX_MAP_KEEP {
+            self.known_cmps = FxHashMap::default();
+        }
+        if self.val_to_cmp_key.capacity() > MAX_MAP_KEEP {
+            self.val_to_cmp_key = FxHashMap::default();
+        }
+        if self.replacements.capacity() > MAX_VEC_KEEP {
+            self.replacements = Vec::new();
+        }
+        if self.mem_states.capacity() > MAX_VEC_KEEP {
+            self.mem_states = Vec::new();
+        }
+        if self.undo_log.capacity() > MAX_VEC_KEEP {
+            self.undo_log = Vec::new();
+        }
+        if self.worklist.capacity() > MAX_VEC_KEEP {
+            self.worklist = Vec::new();
+        }
+    }
+}
+
+std::thread_local! {
+    static GVN_SCRATCH_TLS: std::cell::RefCell<GvnScratch> =
+        std::cell::RefCell::new(GvnScratch::default());
+}
+
+struct GvnScratchGuard(Option<GvnScratch>);
+
+impl GvnScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let s = GVN_SCRATCH_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(Some(s))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut GvnScratch {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for GvnScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.reset_and_trim();
+            GVN_SCRATCH_TLS.with(|cell| {
+                *cell.borrow_mut() = s;
+            });
+        }
+    }
+}
+
 impl FunctionPass for GvnPass {
     fn name(&self) -> &'static str {
         "gvn"
@@ -301,40 +483,42 @@ impl FunctionPass for GvnPass {
             FxHashMap::default()
         };
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
-        let mut arg_mem_only_memo: FxHashMap<(FuncId, bool), bool> = FxHashMap::default();
-        let mut pure_loop_cache: FxHashMap<BlockId, Option<Vec<BlockId>>> = FxHashMap::default();
-        let mut branch_eq_facts: Vec<(ValueId, TypeId, u128)> = Vec::new();
+        let mut scratch_guard = GvnScratchGuard::take();
+        let scratch = scratch_guard.get_mut();
+        scratch.prepare(func.blocks.len(), func.values.len());
+        let GvnScratch {
+            decomp_cache,
+            arg_mem_only_memo,
+            pure_loop_cache,
+            branch_eq_facts,
+            expr_table,
+            undo_log,
+            scope_marks,
+            div_table,
+            div_undo,
+            div_marks,
+            divs_to_clear_exact,
+            rems_to_rewrite,
+            known_bools,
+            bool_undo,
+            bool_marks,
+            known_consts,
+            const_undo,
+            const_marks,
+            eq_const_rewrites,
+            phi_const_rewrites,
+            known_cmps,
+            cmp_undo,
+            cmp_marks,
+            val_to_cmp_key,
+            mem_states,
+            mem_consumers,
+            replacements,
+            dead_insts,
+            branches_to_fold,
+            worklist,
+        } = scratch;
 
-        let mut expr_table: FxHashMap<ExprKey, ValueId> = FxHashMap::default();
-        let mut undo_log: Vec<ExprKey> = Vec::new();
-        let mut scope_marks: Vec<usize> = Vec::new();
-        let mut div_table: FxHashMap<(bool, TypeId, ValueId, u128), ValueId> = FxHashMap::default();
-        let mut div_undo: Vec<(bool, TypeId, ValueId, u128)> = Vec::new();
-        let mut div_marks: Vec<usize> = Vec::new();
-        let mut divs_to_clear_exact: Vec<ValueId> = Vec::new();
-        let mut rems_to_rewrite: Vec<(InstId, TypeId, ValueId, ValueId, u128)> = Vec::new();
-        let mut known_bools: FxHashMap<ValueId, bool> = FxHashMap::default();
-        let mut bool_undo: Vec<(ValueId, Option<bool>)> = Vec::new();
-        let mut bool_marks: Vec<usize> = Vec::new();
-        type KnownConstEntry = (BlockId, TypeId, u128);
-        let mut known_consts: FxHashMap<ValueId, KnownConstEntry> = FxHashMap::default();
-        let mut const_undo: Vec<(ValueId, Option<KnownConstEntry>)> = Vec::new();
-        let mut const_marks: Vec<usize> = Vec::new();
-        let mut eq_const_rewrites: Vec<(InstId, ValueId, BlockId, TypeId, u128)> = Vec::new();
-        let mut phi_const_rewrites: Vec<(InstId, BlockId, ValueId, BlockId, TypeId, u128)> =
-            Vec::new();
-        let mut known_cmps: FxHashMap<ExprKey, bool> = FxHashMap::default();
-        let mut cmp_undo: Vec<(ExprKey, Option<bool>)> = Vec::new();
-        let mut cmp_marks: Vec<usize> = Vec::new();
-        let mut val_to_cmp_key: FxHashMap<ValueId, ExprKey> = FxHashMap::default();
-        let mut mem_states: Vec<Option<Vec<MemEntry>>> = vec![None; func.blocks.len()];
-        let mut mem_consumers: Vec<u32> = vec![0; func.blocks.len()];
-        let mut replacements: Vec<Option<ValueId>> = vec![None; func.values.len()];
-        let mut dead_insts: Vec<InstId> = Vec::new();
-        let mut branches_to_fold: Vec<(BlockId, InstId, BlockId, BlockId)> = Vec::new();
-
-        let mut worklist: Vec<WalkEvent> = Vec::with_capacity(func.blocks.len() * 2);
         worklist.push(WalkEvent::Enter(BlockId::new(0), None));
 
         while let Some(ev) = worklist.pop() {
@@ -422,9 +606,9 @@ impl FunctionPass for GvnPass {
                                 &replacements,
                                 cond,
                                 truth,
-                                &mut branch_eq_facts,
+                                branch_eq_facts,
                             );
-                            for &(eq_key, ty, eq_val) in &branch_eq_facts {
+                            for &(eq_key, ty, eq_val) in branch_eq_facts.iter() {
                                 if let std::collections::hash_map::Entry::Vacant(e) =
                                     known_consts.entry(eq_key)
                                 {
@@ -441,9 +625,9 @@ impl FunctionPass for GvnPass {
                                 key,
                                 ty,
                                 case_val,
-                                &mut branch_eq_facts,
+                                branch_eq_facts,
                             );
-                            for &(eq_key, eq_ty, eq_val) in &branch_eq_facts {
+                            for &(eq_key, eq_ty, eq_val) in branch_eq_facts.iter() {
                                 if let std::collections::hash_map::Entry::Vacant(e) =
                                     known_consts.entry(eq_key)
                                 {
@@ -464,8 +648,8 @@ impl FunctionPass for GvnPass {
                     let mut mem_state = match (preds, dom.idom(bb)) {
                         ([single_pred], Some(idom)) if *single_pred == idom => {
                             take_or_clone_mem_state(
-                                &mut mem_states,
-                                &mut mem_consumers,
+                                mem_states,
+                                mem_consumers,
                                 *single_pred,
                             )
                         }
@@ -477,8 +661,8 @@ impl FunctionPass for GvnPass {
                                 dom,
                                 bb,
                                 preds,
-                                &mut mem_states,
-                                &mut mem_consumers,
+                                mem_states,
+                                mem_consumers,
                             )
                         }
                         _ if preds.iter().any(|&p| dom.dominates(bb, p)) => {
@@ -488,12 +672,12 @@ impl FunctionPass for GvnPass {
                                 dom,
                                 effects,
                                 bb,
-                                &mut pure_loop_cache,
+                                pure_loop_cache,
                             ) {
                                 if let [single_ph] = preheaders.as_slice() {
                                     let mut inherited = take_or_clone_mem_state(
-                                        &mut mem_states,
-                                        &mut mem_consumers,
+                                        mem_states,
+                                        mem_consumers,
                                         *single_ph,
                                     );
                                     inherited.retain(|entry| {
@@ -507,8 +691,8 @@ impl FunctionPass for GvnPass {
                                         dom,
                                         bb,
                                         &preheaders,
-                                        &mut mem_states,
-                                        &mut mem_consumers,
+                                        mem_states,
+                                        mem_consumers,
                                     )
                                 }
                             } else {
@@ -643,7 +827,7 @@ impl FunctionPass for GvnPass {
                                     let ptr = resolve_val(&replacements, ValueId::new(ptr_raw));
                                     let size_u64 = u64::from(size);
                                     if !mem_state.is_empty() {
-                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
+                                        ensure_decomp(decomp_cache, func, module, ptr);
                                     }
                                     if let Some(found) = mem_state.iter().rev().find(|e| {
                                         e.ty == res_ty
@@ -663,7 +847,7 @@ impl FunctionPass for GvnPass {
                                         replacements[inst.result.index()] = Some(found.val);
                                         dead_insts.push(inst_id);
                                     } else {
-                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
+                                        ensure_decomp(decomp_cache, func, module, ptr);
                                         if mem_state.len() >= MAX_MEM_STATE {
                                             mem_state.drain(..MAX_MEM_STATE / 4);
                                         }
@@ -690,7 +874,7 @@ impl FunctionPass for GvnPass {
                                         && let Some(size) = val_ty.byte_size(ptr_bytes)
                                     {
                                         let size_u64 = u64::from(size);
-                                        ensure_decomp(&mut decomp_cache, func, module, ptr);
+                                        ensure_decomp(decomp_cache, func, module, ptr);
                                         mem_state.retain(|e| {
                                             e.ptr != ptr
                                                 && alias_cached(
@@ -763,7 +947,7 @@ impl FunctionPass for GvnPass {
                                             .get(arg0_idx)
                                             .map(|&w| resolve_val(&replacements, ValueId::new(w)));
                                         if let Some(fp) = freed_ptr {
-                                            ensure_decomp(&mut decomp_cache, func, module, fp);
+                                            ensure_decomp(decomp_cache, func, module, fp);
                                         }
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
@@ -799,7 +983,7 @@ impl FunctionPass for GvnPass {
                                             for &w in args {
                                                 let av = resolve_val(&replacements, ValueId::new(w));
                                                 if func.value_type(av) == Some(TypeId::PTR) {
-                                                    ensure_decomp(&mut decomp_cache, func, module, av);
+                                                    ensure_decomp(decomp_cache, func, module, av);
                                                 }
                                             }
                                         }
@@ -815,7 +999,7 @@ impl FunctionPass for GvnPass {
                                                 func.id,
                                                 m,
                                                 effects,
-                                                &mut arg_mem_only_memo,
+                                                arg_mem_only_memo,
                                                 &mut visiting,
                                                 &mut hit_cycle,
                                                 4,
@@ -901,7 +1085,7 @@ impl FunctionPass for GvnPass {
                                         for &w in args {
                                             let av = resolve_val(&replacements, ValueId::new(w));
                                             if func.value_type(av) == Some(TypeId::PTR) {
-                                                ensure_decomp(&mut decomp_cache, func, module, av);
+                                                ensure_decomp(decomp_cache, func, module, av);
                                             }
                                         }
                                     }
@@ -958,7 +1142,7 @@ impl FunctionPass for GvnPass {
                                     let len = const_int_of(func, ValueId::new(ops[2]))
                                         .map_or(0, |(c, _)| u64::try_from(c).unwrap_or(0));
                                     if !mem_state.is_empty() {
-                                        ensure_decomp(&mut decomp_cache, func, module, dst);
+                                        ensure_decomp(decomp_cache, func, module, dst);
                                     }
                                     mem_state.retain(|e| {
                                         alias_cached(
@@ -1121,7 +1305,7 @@ impl FunctionPass for GvnPass {
                                     dom,
                                     effects,
                                     s,
-                                    &mut pure_loop_cache,
+                                    pure_loop_cache,
                                 )
                                 && preheaders.contains(&bb)
                             {
@@ -1181,7 +1365,7 @@ impl FunctionPass for GvnPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        for raw_div in divs_to_clear_exact {
+        for raw_div in divs_to_clear_exact.drain(..) {
             let q = resolve_val(&replacements, raw_div);
             if let Some(def_idx) = func
                 .value_meta(q)
@@ -1195,7 +1379,7 @@ impl FunctionPass for GvnPass {
         }
 
         // Materialize `rem(x, C) -> x - q * C` rewrites before applying replacements.
-        for (rem_iid, ty, raw_x, raw_q, c) in rems_to_rewrite {
+        for (rem_iid, ty, raw_x, raw_q, c) in rems_to_rewrite.drain(..) {
             let x = resolve_val(&replacements, raw_x);
             let q = resolve_val(&replacements, raw_q);
             // Soundness: clear `InstFlags::EXACT` on `q` so `x - q * C` cannot inherit
@@ -1255,17 +1439,17 @@ impl FunctionPass for GvnPass {
         // Apply dominator-scoped `Switch`-case constant replacements.
         if !eq_const_rewrites.is_empty() || !phi_const_rewrites.is_empty() {
             let mut const_cache: FxHashMap<(BlockId, TypeId, u128), ValueId> = FxHashMap::default();
-            for (use_iid, raw_old_val, dom_root, ty, c) in eq_const_rewrites {
+            for (use_iid, raw_old_val, dom_root, ty, c) in eq_const_rewrites.drain(..) {
                 if func.inst_links[use_iid.index()].block.is_invalid() {
                     continue;
                 }
-                let old_val = resolve_val(&replacements, raw_old_val);
+                let old_val = resolve_val(replacements, raw_old_val);
                 let c_val = *const_cache
                     .entry((dom_root, ty, c))
                     .or_insert_with(|| insert_const_int_at_block_top(func, dom_root, ty, c));
                 replace_use_in_inst(func, use_iid, old_val, c_val);
             }
-            for (phi_iid, inc_pred, raw_old_val, dom_root, ty, c) in phi_const_rewrites {
+            for (phi_iid, inc_pred, raw_old_val, dom_root, ty, c) in phi_const_rewrites.drain(..) {
                 if func.inst_links[phi_iid.index()].block.is_invalid() {
                     continue;
                 }
@@ -1302,7 +1486,7 @@ impl FunctionPass for GvnPass {
         }
 
         if !branches_to_fold.is_empty() {
-            for (bb, term_iid, taken, not_taken) in branches_to_fold {
+            for (bb, term_iid, taken, not_taken) in branches_to_fold.drain(..) {
                 let (ops_start, ops_len) = func.push_operands(&[taken.raw()]);
                 func.insts[term_iid.index()] = Inst {
                     op: Opcode::Jump,

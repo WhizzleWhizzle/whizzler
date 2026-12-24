@@ -157,6 +157,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Turn off the whizzlerd pool; every unit spawns rustc" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_SIZE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Pool workers per lane, 1-32" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_EXE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "The whizzlerd executable to use" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_COLD", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Route cold builds through the whizzlerd pool instead of direct rustc" },
     CanonicalWhizzlerSpec { name: "WHIZZLERD_SOCK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Explicit whizzlerd daemon socket or endpoint file" },
     // --- Hot-edit & binary patching ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_HOTEDIT_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Never skip Cargo for a fast edit" },
@@ -449,6 +450,18 @@ const STANDARD_VARS: &[EnvSpec] = &[
         class: NEUTRAL,
         disables_lto_object_cache: false,
         description: "Windows executable extension list",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_BACKEND_BLAKE3",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Driver-memoized 64-hex BLAKE3 digest of the active backend plugin binary",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_MACOS_LINKER",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Driver-resolved macOS Xcode/CLT clang path bypassing xcrun and cc-alias",
     },
 ];
 
@@ -929,6 +942,15 @@ mod tests {
         assert!(!disables_lto_object_cache("WHIZZLER_WORKER_MAX_RSS_MB"));
         assert!(!affects_codegen("WHIZZLER_V2_PLUGIN"));
         assert!(!affects_codegen("WHIZZLER_FAST_DEPS"));
+        assert_eq!(class_of("WHIZZLER_POOL_COLD"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("WHIZZLER_POOL_COLD"));
+        assert!(!disables_lto_object_cache("WHIZZLER_POOL_COLD"));
+        assert_eq!(class_of("__WHIZZLER_BACKEND_BLAKE3"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("__WHIZZLER_BACKEND_BLAKE3"));
+        assert!(!disables_lto_object_cache("__WHIZZLER_BACKEND_BLAKE3"));
+        assert_eq!(class_of("__WHIZZLER_MACOS_LINKER"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("__WHIZZLER_MACOS_LINKER"));
+        assert!(!disables_lto_object_cache("__WHIZZLER_MACOS_LINKER"));
         assert!(!affects_codegen("UNREGISTERED_VAR"));
         assert_eq!(lookup("UNREGISTERED_VAR"), None);
 

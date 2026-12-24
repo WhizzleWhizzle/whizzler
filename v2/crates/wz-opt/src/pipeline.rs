@@ -250,6 +250,10 @@ pub struct FunctionAnalysisCache {
     /// Set by an idempotent full-function fixpoint pass (e.g. `CfgSimplifyPass`) when it
     /// mutated the function but exited its internal loop on a clean no-op sweep.
     fixpoint_reached: bool,
+    /// Set when a CFG-mutating pass (e.g. `CfgSimplifyPass`) hands back freshly computed
+    /// post-mutation `cfg`/`dom` so `invalidate(NONE)` keeps them instead of forcing the
+    /// next pass to recompute them immediately.
+    fresh_cfg_dom: bool,
 }
 
 const CLEAN_CFG_SIMPLIFY: u32 = 1 << 0;
@@ -322,13 +326,14 @@ impl FunctionAnalysisCache {
 
     /// Invalidates every analysis bit NOT present in `preserved`.
     pub fn invalidate(&mut self, preserved: PreservedAnalyses) {
+        let keep_fresh = std::mem::take(&mut self.fresh_cfg_dom);
         if preserved != PreservedAnalyses::ALL {
             self.clean_passes = 0;
         }
-        if !preserved.contains(PreservedAnalyses::CFG) {
+        if !preserved.contains(PreservedAnalyses::CFG) && !keep_fresh {
             self.cfg = None;
         }
-        if !preserved.contains(PreservedAnalyses::DOM_TREE) {
+        if !preserved.contains(PreservedAnalyses::DOM_TREE) && !keep_fresh {
             self.dom = None;
         }
         if !preserved.contains(PreservedAnalyses::POST_DOM_TREE) {
@@ -575,6 +580,11 @@ impl FunctionAnalysisCache {
     }
 
     #[inline]
+    pub(crate) fn has_cfg(&self) -> bool {
+        self.cfg.is_some()
+    }
+
+    #[inline]
     pub(crate) fn take_cfg_and_dom(&mut self) -> (Option<CfgInfo>, Option<DomTree>) {
         (self.cfg.take(), self.dom.take())
     }
@@ -587,6 +597,16 @@ impl FunctionAnalysisCache {
         if dom.is_some() {
             self.dom = dom;
         }
+    }
+
+    /// Stores freshly computed post-mutation `CfgInfo`/`DomTree` that remain valid after
+    /// the pass's final edit so the next pass can reuse them even when `PreservedAnalyses::NONE`
+    /// is returned.
+    #[inline]
+    pub(crate) fn restore_fresh_cfg_and_dom(&mut self, cfg: Option<CfgInfo>, dom: Option<DomTree>) {
+        self.cfg = cfg;
+        self.dom = dom;
+        self.fresh_cfg_dom = self.cfg.is_some() || self.dom.is_some();
     }
 
     pub fn cold_tiers(&mut self, func: &Function, module: Option<&Module>) -> &ColdTierMap {
@@ -1367,6 +1387,7 @@ impl OptPipeline {
                 details: format!("unknown or extern function {func_id}"),
             });
         };
+        analyses.fresh_cfg_dom = false;
         let preserved = pass
             .run(func, None, cfg, analyses)
             .map_err(|details| OptError::PassFailed {
@@ -2051,10 +2072,13 @@ fn run_single_function_pass_seq(
         fcache.set_readonly_funcs(shared_ro.clone());
         fcache.set_heap_opt_summary(shared_heap_opt.clone());
         fcache.fixpoint_reached = false;
+        fcache.fresh_cfg_dom = false;
+        let had_calls = !placeholder.aux_calls.is_empty();
         let t0 = timer.start();
         let res = pass.run(placeholder, Some(module), config, fcache);
         let dt = t0.map(|t| t.elapsed());
         let reached_fp = fcache.take_fixpoint_reached();
+        let has_calls_after = !placeholder.aux_calls.is_empty();
         fcache.set_cold_or_noreturn(None);
         fcache.set_func_sigs(None);
         fcache.set_readonly_funcs(None);
@@ -2074,7 +2098,13 @@ fn run_single_function_pass_seq(
         // never increase a function's memory/unwind/capture effects, so the
         // module-wide conservative `FnEffectSummary` remains sound across them
         // (recomputed only when a ModulePass alters the call graph).
-        cache.invalidate_function(fid, preserved.union(PreservedAnalyses::EFFECTS));
+        // Likewise, if a function had zero calls before and after the pass,
+        // the module-wide call graph cannot have changed.
+        let mut eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
+        if !had_calls && !has_calls_after {
+            eff_preserved = eff_preserved.union(PreservedAnalyses::CALL_GRAPH);
+        }
+        cache.invalidate_function(fid, eff_preserved);
         if preserved == PreservedAnalyses::ALL {
             cache
                 .func_cache(fid)
@@ -2265,10 +2295,13 @@ fn run_function_passes_parallel(
                 fcache.set_readonly_funcs(s.ro.clone());
                 fcache.set_heap_opt_summary(s.heap_opt.clone());
                 fcache.fixpoint_reached = false;
+                fcache.fresh_cfg_dom = false;
+                let had_calls = !func.aux_calls.is_empty();
                 let t0 = opt_time.then(std::time::Instant::now);
                 let res = pass.run(func, Some(module_ref), config, fcache);
                 let dt = t0.map(|t| t.elapsed());
                 let reached_fp = fcache.take_fixpoint_reached();
+                let has_calls_after = !func.aux_calls.is_empty();
                 fcache.set_cold_or_noreturn(None);
                 fcache.set_func_sigs(None);
                 fcache.set_readonly_funcs(None);
@@ -2290,7 +2323,10 @@ fn run_function_passes_parallel(
                                 dirty.push(*fi);
                             }
                         }
-                        let eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
+                        let mut eff_preserved = preserved.union(PreservedAnalyses::EFFECTS);
+                        if !had_calls && !has_calls_after {
+                            eff_preserved = eff_preserved.union(PreservedAnalyses::CALL_GRAPH);
+                        }
                         fcache.invalidate(eff_preserved);
                         if preserved == PreservedAnalyses::ALL {
                             fcache.mark_pass_clean(pass_name, func, module_ref, summary_gens);

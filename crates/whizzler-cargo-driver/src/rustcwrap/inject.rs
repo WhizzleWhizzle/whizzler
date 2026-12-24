@@ -168,6 +168,19 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             dress.redirected = true;
         }
     }
+    #[cfg(target_os = "macos")]
+    if apple_link
+        && !dress.redirected
+        && !line.user_linker()
+        && !line.has_knob("linker-flavor")
+        && let Some(linker) = base.present_value(names::MACOS_LINKER).and_then(|v| v.to_str())
+        && is_executable_file(std::path::Path::new(linker))
+    {
+        // Bypass `whizzler cc-alias` and `/usr/bin/cc` (`xcrun`) by invoking the resolved
+        // Xcode/CLT `clang` directly. Kept unkeyed (matching default `cc` behavior where
+        // `explicit-linker` stays `0`) so depot keys remain portable across Xcode paths.
+        push(&mut dress, format!("-Clinker={linker}"), false);
+    }
 
     if plugin_unit {
         let strip: Vec<_> = dress
@@ -200,6 +213,13 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
 /// A standard-library crate built from the sysroot sources (`-Zbuild-std`).
 fn sysroot_crate(line: &RustcLine) -> bool {
     line.input.as_deref().is_some_and(|i| i.contains("/lib/rustlib/src/rust/library/") || i.contains("\\lib\\rustlib\\src\\rust\\library\\"))
+}
+
+#[cfg(target_os = "macos")]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_absolute()
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
 #[cfg(test)]
@@ -473,5 +493,58 @@ mod tests {
         let pm = dress(&h, "--crate-name m m.rs --crate-type proc-macro", true, false, &env_of(&[]));
         assert!(pm.flags.contains(&"-Copt-level=0".to_string()), "{:?}", pm.flags);
         assert!(!pm.flags.contains(&"-Copt-level=1".to_string()), "{:?}", pm.flags);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_linker_handoff_injects_direct_clang_without_perturbing_keys_or_redirects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::chores::burrow::scratch_den("inject-macos-linker");
+        let fake_clang = dir.join("clang");
+        std::fs::write(&fake_clang, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let non_exec = dir.join("not-exec");
+        std::fs::write(&non_exec, b"nope").unwrap();
+
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let clang_str = fake_clang.to_str().unwrap();
+        let expected_flag = format!("-Clinker={clang_str}");
+        let base = env_of(&[(names::MACOS_LINKER, clang_str)]);
+
+        // Release exe, build script, proc-macro, and dylib receive direct `-Clinker=<clang>` unkeyed.
+        for args in [
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3",
+            "--crate-name build_script_build build.rs --crate-type bin --emit=link",
+            "--crate-name m src/lib.rs --crate-type proc-macro --emit=link",
+            "--crate-name d src/lib.rs --crate-type dylib --emit=link",
+        ] {
+            let d = dress(&mac, args, true, false, &base);
+            assert!(d.flags.contains(&expected_flag), "missing {expected_flag} for `{args}`: {:?}", d.flags);
+            assert!(
+                !d.keyed_flags.contains(&expected_flag),
+                "driver-injected macOS clang must stay unkeyed for `{args}`: {:?}",
+                d.keyed_flags
+            );
+        }
+
+        // User-specified `-Clinker`, explicit `-C linker-flavor=...`, non-linking rlib, and non-Apple targets stay untouched.
+        for args in [
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C linker=/custom/ld",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C linker-flavor=ld",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clinker-flavor=ld",
+            "--crate-name lib src/lib.rs --crate-type rlib --emit=link -C opt-level=3",
+            "--crate-name app src/main.rs --crate-type bin --emit=link --target x86_64-unknown-linux-gnu",
+        ] {
+            let d = dress(&mac, args, true, false, &base);
+            assert!(!d.flags.contains(&expected_flag), "unexpected {expected_flag} for `{args}`: {:?}", d.flags);
+        }
+
+        // Missing or non-executable path falls back cleanly to default `cc`.
+        let bad_base = env_of(&[(names::MACOS_LINKER, non_exec.to_str().unwrap())]);
+        let d_bad = dress(&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3", true, false, &bad_base);
+        assert!(!d_bad.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_bad.flags);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

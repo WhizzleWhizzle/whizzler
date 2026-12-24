@@ -8,8 +8,6 @@
 //! expressible in compact form. [`dwarf_record`] describes the same frame as DWARF
 //! CFI (used when compact unwind is disabled, and as documentation of the frame).
 
-use std::collections::HashMap;
-
 use wz_ir::BlockId;
 use wz_obj::{
     CfiOp, ItaniumAction, ItaniumCallSite, ItaniumLsda, ObjSymbolId, UNWIND_ARM64_MODE_DWARF,
@@ -18,6 +16,7 @@ use wz_obj::{
 };
 use wz_target::Os;
 
+use crate::FxHashMap;
 use crate::enc::SymRef;
 use crate::frame::FrameLayout;
 
@@ -503,12 +502,13 @@ fn build_itanium_lsda_impl(
     landing_pads: &[(BlockId, ItaniumLpDesc)],
     code_end: u32,
 ) -> ItaniumLsda {
-    let lp_map: HashMap<BlockId, &ItaniumLpDesc> = landing_pads.iter().map(|(b, d)| (*b, d)).collect();
+    let lp_map: FxHashMap<BlockId, &ItaniumLpDesc> =
+        landing_pads.iter().map(|(b, d)| (*b, d)).collect();
     let mut type_table: Vec<Option<ObjSymbolId>> = Vec::new();
     let mut filter_table: Vec<u8> = Vec::new();
     let mut actions: Vec<ItaniumAction> = Vec::new();
     let mut action_byte_cursor: u32 = 0;
-    let mut lp_action_cache: HashMap<BlockId, u32> = HashMap::new();
+    let mut lp_action_cache: FxHashMap<BlockId, u32> = FxHashMap::default();
     let mut invoke_sites: Vec<ItaniumCallSite> = Vec::with_capacity(sites.len());
 
     for site in sites {

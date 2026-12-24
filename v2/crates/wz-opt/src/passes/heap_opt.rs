@@ -74,6 +74,9 @@ pub struct HeapOptSummary {
     pub vecdeque_grow: FxHashSet<FuncId>,
     pub cold_or_no_inline: FxHashSet<FuncId>,
     pub nocapture_params: FxHashSet<(FuncId, usize)>,
+    pub alloc_callees: FxHashSet<FuncId>,
+    pub alloc_zeroed_callees: FxHashSet<FuncId>,
+    pub dealloc_callees: FxHashSet<FuncId>,
 }
 
 impl HeapOptSummary {
@@ -83,6 +86,27 @@ impl HeapOptSummary {
         if module.functions.iter().all(|f| f.aux_calls.is_empty()) {
             return summary;
         }
+        // Pre-classify allocator callees once per module so `HeapOptPass::run` never
+        // repeats symbol string lookups on every function's `aux_calls`.
+        let mut classify_and_record = |fid: FuncId| match classify_callee_allocator(module, fid) {
+            Some(AllocatorKind::Alloc) => {
+                summary.alloc_callees.insert(fid);
+            }
+            Some(AllocatorKind::AllocZeroed) => {
+                summary.alloc_zeroed_callees.insert(fid);
+            }
+            Some(AllocatorKind::Dealloc) => {
+                summary.dealloc_callees.insert(fid);
+            }
+            _ => {}
+        };
+        for ef in &module.extern_funcs {
+            classify_and_record(ef.id);
+        }
+        for func in &module.functions {
+            classify_and_record(func.id);
+        }
+
         let mut drop_candidates: Vec<FuncId> = Vec::new();
 
         for func in &module.functions {
@@ -343,43 +367,93 @@ impl FunctionPass for HeapOptPass {
         let mut has_dealloc_call = false;
         let mut has_cold_callee = false;
         if has_any_call {
-            for cd in &func.aux_calls {
-                let CallTarget::Direct(callee) = cd.target else {
-                    continue;
-                };
-                match classify_callee_allocator(module, callee) {
-                    Some(AllocatorKind::Alloc) => {
-                        has_alloc_only = true;
-                        has_alloc_or_zeroed = true;
-                    }
-                    Some(AllocatorKind::AllocZeroed) => {
-                        has_alloc_or_zeroed = true;
-                    }
-                    Some(AllocatorKind::Dealloc) => {
-                        has_dealloc_call = true;
-                    }
-                    _ => {}
-                }
-                if has_cold_slot_shape && !has_cold_callee {
-                    if let Some(s) = summary_ref {
-                        if s.cold_or_no_inline.contains(&callee)
-                            || s.buffer_only_drop_glue.contains(&callee)
+            if let Some(s) = summary_ref {
+                let any_alloc_in_mod = !s.alloc_callees.is_empty()
+                    || !s.alloc_zeroed_callees.is_empty()
+                    || !s.dealloc_callees.is_empty();
+                let need_cold = has_cold_slot_shape
+                    && (!s.cold_or_no_inline.is_empty() || !s.buffer_only_drop_glue.is_empty());
+                if any_alloc_in_mod || need_cold {
+                    for cd in &func.aux_calls {
+                        let CallTarget::Direct(callee) = cd.target else {
+                            continue;
+                        };
+                        if any_alloc_in_mod {
+                            if !has_alloc_only && s.alloc_callees.contains(&callee) {
+                                has_alloc_only = true;
+                                has_alloc_or_zeroed = true;
+                            } else if !has_alloc_or_zeroed
+                                && s.alloc_zeroed_callees.contains(&callee)
+                            {
+                                has_alloc_or_zeroed = true;
+                            } else if !has_dealloc_call && s.dealloc_callees.contains(&callee) {
+                                has_dealloc_call = true;
+                            }
+                        }
+                        if need_cold
+                            && !has_cold_callee
+                            && (s.cold_or_no_inline.contains(&callee)
+                                || s.buffer_only_drop_glue.contains(&callee))
                         {
                             has_cold_callee = true;
                         }
-                    } else if module.defined_func(callee).is_some_and(|c| {
-                        c.meta.cold
-                            || c.meta.no_inline
-                            || (c.sig.params.as_slice() == [TypeId::PTR]
-                                && c.sig.returns.is_empty()
-                                && matches!(c.meta.linkage, Linkage::Internal | Linkage::Private))
-                    }) {
+                    }
+                }
+            } else {
+                for cd in &func.aux_calls {
+                    let CallTarget::Direct(callee) = cd.target else {
+                        continue;
+                    };
+                    match classify_callee_allocator(module, callee) {
+                        Some(AllocatorKind::Alloc) => {
+                            has_alloc_only = true;
+                            has_alloc_or_zeroed = true;
+                        }
+                        Some(AllocatorKind::AllocZeroed) => {
+                            has_alloc_or_zeroed = true;
+                        }
+                        Some(AllocatorKind::Dealloc) => {
+                            has_dealloc_call = true;
+                        }
+                        _ => {}
+                    }
+                    if has_cold_slot_shape
+                        && !has_cold_callee
+                        && module.defined_func(callee).is_some_and(|c| {
+                            c.meta.cold
+                                || c.meta.no_inline
+                                || (c.sig.params.as_slice() == [TypeId::PTR]
+                                    && c.sig.returns.is_empty()
+                                    && matches!(
+                                        c.meta.linkage,
+                                        Linkage::Internal | Linkage::Private
+                                    ))
+                        })
+                    {
                         has_cold_callee = true;
                     }
                 }
             }
         }
-        let has_sub_one_and_ult = if func.blocks.len() >= 3 {
+        // O(B) gate: `fold_reverse_index_bounds` can only fold when a dominating unsigned-LT
+        // branch exists (`extract_ult_cond`). Avoid scanning every instruction of every
+        // >=3-block function when no such branch terminator exists.
+        let has_ult_branch_term = func.blocks.len() >= 3
+            && (0..func.blocks.len()).any(|bi| {
+                let last = func.blocks[bi].last_inst;
+                if last.is_invalid() {
+                    return false;
+                }
+                let term = &func.insts[last.index()];
+                if term.op != Opcode::Branch {
+                    return false;
+                }
+                let ops = func.inst_raw_operands(term);
+                ops.len() >= 3
+                    && ops[1] != ops[2]
+                    && extract_ult_cond(func, ValueId::new(ops[0])).is_some()
+            });
+        let has_sub_one_and_ult = if has_ult_branch_term {
             let mut found_rev_cmp = false;
             'scan: for bi in 0..func.blocks.len() {
                 for iid in func.block_insts(BlockId::from_usize(bi)) {
@@ -3772,36 +3846,50 @@ fn promote_cold_call_slots(
         return false;
     }
 
-    // Fast O(N) multi-slot pre-filter: find eligible 8..=64B 8-byte-aligned slots that
-    // actually receive BOTH at least one direct call argument at offset 0 AND >= 4 non-cold
-    // Load/Store accesses. Avoids scanning the entire function once per slot.
-    let mut eligible = vec![false; initial_slots];
-    let mut any_eligible = false;
-    for (s_idx, sl) in func.slots.iter().enumerate() {
-        if sl.size >= 8 && sl.size <= 64 && sl.size.is_multiple_of(8) && sl.align >= 8 {
-            eligible[s_idx] = true;
-            any_eligible = true;
+    // Fast zero-allocation pre-filter before allocating `eligible` / `val_slot` / `val_zero`:
+    // require at least one live `AddrOfSlot` for an eligible 8..=64B 8-byte-aligned slot AND
+    // at least 4 non-cold `Load`/`Store` instructions in the function.
+    let is_eligible_slot = |s_idx: usize| -> bool {
+        func.slots.get(s_idx).is_some_and(|sl| {
+            sl.size >= 8 && sl.size <= 64 && sl.size.is_multiple_of(8) && sl.align >= 8
+        })
+    };
+    let mut has_live_eligible_addr = false;
+    let mut non_cold_mem_ops = 0u32;
+    'prescan: for bi in 0..func.blocks.len() {
+        let is_cold_bb = func.blocks[bi].cold;
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = &func.insts[iid.index()];
+            match inst.op {
+                Opcode::AddrOfSlot
+                    if !has_live_eligible_addr
+                        && inst.result.is_valid()
+                        && func
+                            .inst_raw_operands(inst)
+                            .first()
+                            .is_some_and(|&raw| is_eligible_slot(SlotId::new(raw).index())) =>
+                {
+                    has_live_eligible_addr = true;
+                }
+                Opcode::Load | Opcode::Store if !is_cold_bb && non_cold_mem_ops < 4 => {
+                    non_cold_mem_ops += 1;
+                }
+                _ => {}
+            }
+            if has_live_eligible_addr && non_cold_mem_ops >= 4 {
+                break 'prescan;
+            }
         }
     }
-    if !any_eligible {
+    if !has_live_eligible_addr || non_cold_mem_ops < 4 {
         return false;
     }
 
-    // Fast zero-allocation check before allocating per-value `val_slot` / `val_zero` tables:
-    // skip functions whose eligible 8..=64B slots were already promoted (no live `AddrOfSlot`).
-    let has_live_eligible_addr = (0..func.blocks.len()).any(|bi| {
-        func.block_insts(BlockId::from_usize(bi)).any(|iid| {
-            let inst = &func.insts[iid.index()];
-            inst.op == Opcode::AddrOfSlot
-                && inst.result.is_valid()
-                && func.inst_raw_operands(inst).first().is_some_and(|&raw| {
-                    let s_idx = SlotId::new(raw).index();
-                    s_idx < initial_slots && eligible[s_idx]
-                })
-        })
-    });
-    if !has_live_eligible_addr {
-        return false;
+    let mut eligible = vec![false; initial_slots];
+    for (s_idx, sl) in func.slots.iter().enumerate() {
+        if sl.size >= 8 && sl.size <= 64 && sl.size.is_multiple_of(8) && sl.align >= 8 {
+            eligible[s_idx] = true;
+        }
     }
 
     let num_vals = func.values.len();

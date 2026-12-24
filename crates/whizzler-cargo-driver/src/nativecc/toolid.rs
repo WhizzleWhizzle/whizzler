@@ -8,9 +8,10 @@
 //! compiler path and stat, the probe-relevant environment and the command-line
 //! sysroot, and voided when any file the identity was read from changes.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -26,7 +27,7 @@ use crate::toolfacts::run::find_on_path;
 /// Bound on every identity probe spawn.
 const PROBE_WAIT: Duration = Duration::from_secs(60);
 /// Version tag of the identity memo key.
-const TOOLPRINT_MEMO_TAG: &str = "whizzler-cc-toolprint-memo/k1";
+const TOOLPRINT_MEMO_TAG: &str = "whizzler-cc-toolprint-memo/k2";
 /// File kind of an identity answer.
 const TOOLPRINT_SHEET_KIND: &str = "tool";
 /// Where `xcode-select` keeps the active developer directory (the `/usr/bin` shims follow it).
@@ -124,7 +125,7 @@ fn stat_line(path: &Path) -> Result<String, String> {
     ))
 }
 
-fn probe_output(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<String, String> {
+fn probe_raw(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<Output, String> {
     let mut cmd = Command::new(real);
     cmd.args(words);
     env.apply(&mut cmd);
@@ -133,9 +134,106 @@ fn probe_output(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<Strin
     if !out.status.success() {
         return Err(format!("`{} {}` exited with {}", real.display(), words.join(" "), out.status));
     }
+    Ok(out)
+}
+
+fn probe_output(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<String, String> {
+    let out = probe_raw(real, words, env)?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(text)
+}
+
+fn probe_stdout(real: &Path, words: &[&str], env: &ConductorEnv) -> Result<String, String> {
+    let out = probe_raw(real, words, env)?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Non-root toolchain prefix of a compiler binary (e.g. `.../usr/bin/clang` -> `.../usr`).
+fn toolchain_prefix_of_bin(bin: &Path) -> Option<PathBuf> {
+    let prefix = bin.parent()?.parent()?;
+    // Never treat `/` as a compiler toolchain prefix.
+    prefix.parent()?;
+    Some(prefix.to_path_buf())
+}
+
+/// True when `real_inc` sits under `<prefix>/lib*/.../clang/.../include`.
+fn is_clang_resource_include_under(real_inc: &Path, prefix: &Path) -> bool {
+    let Ok(rel) = real_inc.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    let Some(first_str) = first.to_str() else {
+        return false;
+    };
+    if !matches!(first_str, "lib" | "lib32" | "lib64" | "libx32" | "libexec") {
+        return false;
+    }
+    let mut saw_clang = false;
+    let mut last: Option<&OsStr> = None;
+    for comp in comps {
+        let Component::Normal(part) = comp else {
+            return false;
+        };
+        if part == "clang" {
+            saw_clang = true;
+        }
+        last = Some(part);
+    }
+    saw_clang && last == Some(OsStr::new("include"))
+}
+
+/// Resolves Clang's builtin resource include directory (`<resource-dir>/include`), returning
+/// `(raw_include, canonical_include)` only when it exists on disk and belongs to the
+/// fingerprinted compiler binary's toolchain tree.
+fn clang_builtin_include_dir(
+    resource_dir: &Path,
+    canonical_compiler: &Path,
+    installed_dir: Option<&Path>,
+    installed_clang_fingerprinted: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    let raw_text = resource_dir.to_str()?;
+    if raw_text.is_empty() || raw_text.contains(['\n', '\r']) || !resource_dir.is_absolute() {
+        return None;
+    }
+    let raw_inc = resource_dir.join("include");
+    if !raw_inc.is_dir() {
+        return None;
+    }
+    let real_inc = std::fs::canonicalize(&raw_inc).ok()?;
+    if !real_inc.is_dir() {
+        return None;
+    }
+    let mut prefixes = Vec::new();
+    if let Some(p) = toolchain_prefix_of_bin(canonical_compiler) {
+        prefixes.push(p);
+    }
+    if installed_clang_fingerprinted
+        && let Some(dir) = installed_dir
+        && dir.is_absolute()
+    {
+        let installed_clang = dir.join("clang");
+        if let Some(p) = toolchain_prefix_of_bin(&installed_clang) {
+            prefixes.push(p);
+        }
+        if let Ok(real_clang) = std::fs::canonicalize(&installed_clang)
+            && let Some(p) = toolchain_prefix_of_bin(&real_clang)
+        {
+            prefixes.push(p);
+        }
+        if let Ok(real_dir) = std::fs::canonicalize(dir)
+            && let Some(p) = real_dir.parent().filter(|p| p.parent().is_some())
+        {
+            prefixes.push(p.to_path_buf());
+        }
+    }
+    prefixes
+        .iter()
+        .any(|prefix| is_clang_resource_include_under(&real_inc, prefix))
+        .then_some((raw_inc, real_inc))
 }
 
 /// Config files named by a `-v` banner (clang `Configuration file:`, GCC `Reading specs from`).
@@ -261,13 +359,18 @@ fn sketch_with_witnesses(
         text.push_str(&format!("config {file} {sha}\n"));
         seen.push(spot);
     }
+    let mut installed_dir: Option<PathBuf> = None;
+    let mut installed_clang_fingerprinted = false;
     if let Some(dir) = banner.lines().find_map(|l| l.strip_prefix("InstalledDir: ")) {
-        let clang = Path::new(dir.trim()).join("clang");
-        seen.push(PathBuf::from(dir.trim()));
+        let dir_path = PathBuf::from(dir.trim());
+        let clang = dir_path.join("clang");
+        seen.push(dir_path.clone());
         seen.push(clang.clone());
         if clang.is_file() {
             text.push_str(&format!("installed {} {}\n", clang.display(), stat_line(&clang)?));
+            installed_clang_fingerprinted = true;
         }
+        installed_dir = Some(dir_path);
     }
     if let Some(listing) = listing {
         let dirs = program_dirs(&listing);
@@ -295,17 +398,42 @@ fn sketch_with_witnesses(
         }
     }
     let mut sdk_roots = Vec::new();
+    let mut push_root = |root: PathBuf| {
+        if !sdk_roots.contains(&root) {
+            sdk_roots.push(root);
+        }
+    };
     if apple {
         let sdk = pick_sdk(env, sysroot_word, cwd, &mut seen)?;
         text.push_str(&sdk_lines(&sdk, &mut seen)?);
-        if let Ok(real_sdk) = std::fs::canonicalize(&sdk)
-            && real_sdk != sdk
-        {
-            sdk_roots.push(real_sdk);
+        let real_sdk = std::fs::canonicalize(&sdk).ok();
+        push_root(sdk);
+        if let Some(real_sdk) = real_sdk {
+            push_root(real_sdk);
         }
-        sdk_roots.insert(0, sdk);
     }
     let gnu = banner.contains("gcc version") && !banner.contains("clang version");
+    let is_clang = !gnu && banner.to_ascii_lowercase().contains("clang");
+    if is_clang
+        && let Ok(raw_res) = probe_stdout(&invoked, &["-print-resource-dir"], env)
+        && let Some((raw_inc, real_inc)) = clang_builtin_include_dir(
+            Path::new(&raw_res),
+            canonical,
+            installed_dir.as_deref(),
+            installed_clang_fingerprinted,
+        )
+        && let Ok(inc_stat) = stat_line(&real_inc)
+    {
+        text.push_str(&format!("resource-include {} {inc_stat}\n", real_inc.display()));
+        if !raw_inc.components().any(|c| matches!(c, Component::ParentDir)) {
+            seen.push(raw_inc.clone());
+            push_root(raw_inc);
+        }
+        if !seen.contains(&real_inc) {
+            seen.push(real_inc.clone());
+        }
+        push_root(real_inc);
+    }
     Ok((ToolPrint { text, sdk_roots, gnu }, seen))
 }
 
@@ -414,5 +542,96 @@ mod tests {
         std::fs::write(dir.join("SDKSettings.json"), b"{\"Version\":\"2\"}").unwrap();
         assert_ne!(first, sdk_lines(&dir, &mut Vec::new()).unwrap(), "an in-place SDK upgrade changes the identity");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_clang_builtin_include_dir_validates_toolchain_ownership() {
+        let tmp = std::env::temp_dir().canonicalize().expect("canonical temp dir");
+        let root = tmp.join(format!("wz-cc-resdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let toolchain = root.join("toolchain");
+        let bin_dir = toolchain.join("bin");
+        let res_dir = toolchain.join("lib/clang/17");
+        let res_inc = res_dir.join("include");
+        let project_inc = root.join("project/lib/clang/17/include");
+        let sys_inc = toolchain.join("include");
+        for dir in [&bin_dir, &res_inc, &project_inc, &sys_inc] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let clang_bin = bin_dir.join("clang");
+        std::fs::write(&clang_bin, b"#!/bin/sh\n").unwrap();
+
+        // Resource dir tied to canonical compiler is accepted.
+        let found = clang_builtin_include_dir(&res_dir, &clang_bin, None, false).expect("valid resource dir");
+        assert_eq!(found, (res_inc.clone(), res_inc.clone()));
+
+        // Symlinked shim compiler works when InstalledDir/clang is fingerprinted, rejected otherwise.
+        let shim_dir = root.join("shim/bin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim_bin = shim_dir.join("cc");
+        std::fs::write(&shim_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(clang_builtin_include_dir(&res_dir, &shim_bin, Some(&bin_dir), false), None);
+        assert_eq!(clang_builtin_include_dir(&res_dir, &shim_bin, Some(&bin_dir), true), Some((res_inc.clone(), res_inc.clone())));
+
+        // Unrelated user/project dirs, non-standard lib dirs, nonexistent dirs, and relative paths are rejected.
+        let library_inc = toolchain.join("library/clang/17/include");
+        std::fs::create_dir_all(&library_inc).unwrap();
+        assert_eq!(clang_builtin_include_dir(&toolchain.join("library/clang/17"), &clang_bin, None, false), None);
+        assert_eq!(clang_builtin_include_dir(&res_dir, &shim_bin, Some(Path::new("relative/bin")), true), None);
+        assert_eq!(clang_builtin_include_dir(&root.join("project/lib/clang/17"), &clang_bin, None, false), None);
+        assert_eq!(clang_builtin_include_dir(&toolchain, &clang_bin, None, false), None);
+        assert_eq!(clang_builtin_include_dir(&toolchain.join("lib/clang/99"), &clang_bin, None, false), None);
+        assert_eq!(clang_builtin_include_dir(Path::new("relative/lib/clang/17"), &clang_bin, None, false), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nativecc_sight_tool_print_caches_clang_builtin_include_in_sdk_roots() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().canonicalize().expect("canonical temp dir");
+        let root = tmp.join(format!("wz-cc-toolprint-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("toolchain/bin");
+        let res_dir = root.join("toolchain/lib/clang/17");
+        let res_inc = res_dir.join("include");
+        let home = root.join("home");
+        for dir in [&bin_dir, &res_inc, &home] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let cc = bin_dir.join("clang");
+        let script = format!(
+            "#!/bin/sh\n\
+if [ \"$*\" = \"-v\" ]; then printf 'clang version 17.0.0\\nInstalledDir: {}\\n' >&2; exit 0; fi\n\
+if [ \"$*\" = \"-print-resource-dir\" ]; then printf '{}\\n'; exit 0; fi\n\
+if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: {}/\\nprograms: ={}\\n'; exit 0; fi\n\
+exit 1\n",
+            bin_dir.display(),
+            res_dir.display(),
+            res_dir.display(),
+            bin_dir.display(),
+        );
+        std::fs::write(&cc, script).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Wait for quiescence so the memo is filed and recalled cleanly.
+        std::thread::sleep(Duration::from_millis(1100));
+
+        let env = ConductorEnv::seeded_with([
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/usr/bin:/bin")),
+            (std::ffi::OsString::from(names::HOME), home.into_os_string()),
+        ]);
+        let fresh = sight_tool_print(&cc, &env, None, &root).expect("fresh clang tool print");
+        assert!(!fresh.recalled);
+        assert!(!fresh.print.gnu);
+        assert!(fresh.print.sdk_roots.contains(&res_inc), "sdk_roots={:?}", fresh.print.sdk_roots);
+        assert!(fresh.print.text.contains(&format!("resource-include {}", res_inc.display())), "{}", fresh.print.text);
+
+        let memo = sight_tool_print(&cc, &env, None, &root).expect("recalled clang tool print");
+        assert!(memo.recalled);
+        assert!(memo.print.sdk_roots.contains(&res_inc), "recalled sdk_roots={:?}", memo.print.sdk_roots);
+        assert_eq!(memo.print.text, fresh.print.text);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

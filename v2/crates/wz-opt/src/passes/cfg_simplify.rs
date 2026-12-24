@@ -19,23 +19,79 @@ use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, Pr
 /// Sparse value -> `(BlockId, InstId)` use map built lazily at most once per CFG mutation epoch.
 type ValUses = Vec<Vec<(BlockId, InstId)>>;
 
-fn build_val_uses(func: &Function) -> ValUses {
-    let mut uses: ValUses = vec![Vec::new(); func.values.len()];
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            for_each_inst_value_use(func, &inst, |v| {
-                if v.is_valid() && v.index() < uses.len() {
-                    let list = &mut uses[v.index()];
-                    if list.last().copied() != Some((bb, iid)) {
-                        list.push((bb, iid));
-                    }
-                }
-            });
-        }
+/// Thread-local reusable `ValUses` cache avoiding repeated `Vec<Vec<_>>` heap allocations
+/// across rounds and functions while preserving 100% deterministic iteration order.
+#[derive(Default)]
+struct LazyValUses {
+    uses: ValUses,
+    valid: bool,
+}
+
+std::thread_local! {
+    static CFG_VAL_USES_TLS: std::cell::RefCell<ValUses> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl LazyValUses {
+    fn take_from_tls() -> Self {
+        let uses = CFG_VAL_USES_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self { uses, valid: false }
     }
-    uses
+
+    fn return_to_tls(mut self) {
+        for v in &mut self.uses {
+            v.clear();
+        }
+        if self.uses.len() > 4096 {
+            self.uses.truncate(4096);
+            self.uses.shrink_to_fit();
+        }
+        CFG_VAL_USES_TLS.with(|cell| {
+            *cell.borrow_mut() = self.uses;
+        });
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    #[inline]
+    fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    #[inline]
+    fn as_mut_if_valid(&mut self) -> Option<&mut ValUses> {
+        self.valid.then_some(&mut self.uses)
+    }
+
+    fn get_or_build(&mut self, func: &Function) -> &mut ValUses {
+        if !self.valid {
+            for v in &mut self.uses {
+                v.clear();
+            }
+            let n = func.values.len();
+            if self.uses.len() < n {
+                self.uses.resize_with(n, Vec::new);
+            }
+            for bi in 0..func.blocks.len() {
+                let bb = BlockId::from_usize(bi);
+                for iid in func.block_insts(bb) {
+                    let inst = func.insts[iid.index()];
+                    for_each_inst_value_use(func, &inst, |v| {
+                        if v.is_valid() && v.index() < n {
+                            let list = &mut self.uses[v.index()];
+                            if list.last().copied() != Some((bb, iid)) {
+                                list.push((bb, iid));
+                            }
+                        }
+                    });
+                }
+            }
+            self.valid = true;
+        }
+        &mut self.uses
+    }
 }
 
 #[inline]
@@ -59,6 +115,14 @@ fn flush_dirty_branch_weights(func: &mut Function, dirty_bw: &mut FxHashSet<Bloc
         func.branch_weights.retain(|&(b, _, _)| !dirty_bw.contains(&b));
     }
     dirty_bw.clear();
+}
+
+#[inline]
+fn flush_dirty_value_ranges(func: &mut Function, dirty_vr: &mut FxHashSet<ValueId>) {
+    if !dirty_vr.is_empty() && !func.value_ranges.is_empty() {
+        func.value_ranges.retain(|&(v, _)| !dirty_vr.contains(&v));
+    }
+    dirty_vr.clear();
 }
 
 /// CFG simplification and jump-threading pass (`06-wz-opt.md` §3.6).
@@ -95,16 +159,28 @@ impl FunctionPass for CfgSimplifyPass {
         let mut last_round_changed = false;
         let mut cfg_dirty = false;
         let mut pruned_any = false;
+        let mut pruned_initial = false;
         // Reuse cached CfgInfo and DomTree from FunctionAnalysisCache without cloning,
-        // restoring them on return when CFG shape was preserved.
+        // restoring them on return when CFG shape was preserved (or freshly computed at fixpoint).
         let (mut shared_cfg, mut shared_dom) = analyses.take_cfg_and_dom();
-        let mut shared_val_uses: Option<ValUses> = None;
+        let mut shared_val_uses = LazyValUses::take_from_tls();
         let mut dirty_bw: FxHashSet<BlockId> = FxHashSet::default();
+        let mut dirty_vr: FxHashSet<ValueId> = FxHashSet::default();
+        let mut flags = CfgScanFlags::default();
+        let mut flags_dirty = true;
 
-        for round in 0..16 {
+        // Generous outer cap (48) so restarting immediately after a CFG-mutating heavy
+        // subpass never starves deep simplification chains while avoiding cascading
+        // `CfgInfo`/`DomTree`/`ValUses` rebuilds on dirty unpruned CFGs.
+        for _round in 0..48 {
             let mut round_changed = false;
-            let mut flags = scan_cfg_flags(func);
 
+            // Phase 0: Lower 2-outcome switches to bit-tests before `fold_trivial_terminators`
+            // so dense switches keep bitmask lowering priority over Or-chains.
+            if flags_dirty {
+                flags = scan_cfg_flags(func);
+                flags_dirty = false;
+            }
             if flags.has_switch
                 && lower_switches_to_bit_tests(
                     func,
@@ -115,55 +191,97 @@ impl FunctionPass for CfgSimplifyPass {
                 )
             {
                 flush_dirty_branch_weights(func, &mut dirty_bw);
-                shared_val_uses = None;
+                shared_val_uses.invalidate();
                 flags.has_non_const_branch = true;
                 flags.has_ult_branch = true;
+                flags_dirty = true;
                 round_changed = true;
             }
 
-            if fold_trivial_terminators(func, &mut dirty_bw) {
-                flush_dirty_branch_weights(func, &mut dirty_bw);
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses = None;
-                cfg_dirty = true;
-                cfg_shape_changed = true;
-                round_changed = true;
-            }
+            // Phase 1: Converge cheap local cleanups (zero `ValUses`, minimal `DomTree`)
+            // before entering heavy branch/diamond/threading/dominance subpasses.
+            for _cheap in 0..8 {
+                let mut cheap_changed = false;
 
-            if (round == 0 || cfg_dirty)
-                && func.blocks.len() > 1
-                && prune_unreachable_blocks_no_eh_scrub(func)
-            {
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses = None;
-                cfg_dirty = false;
-                cfg_shape_changed = true;
-                pruned_any = true;
-                round_changed = true;
-            }
-
-            if func.blocks.len() > 1 {
-                if flags.has_phi && simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom) {
-                    shared_val_uses = None;
-                    round_changed = true;
-                }
-
-                flush_dirty_branch_weights(func, &mut dirty_bw);
-                if collapse_single_pred_merges(func, &mut shared_cfg) {
+                if fold_trivial_terminators(func, &mut dirty_bw) {
+                    flush_dirty_branch_weights(func, &mut dirty_bw);
                     shared_cfg = None;
                     shared_dom = None;
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
                     cfg_dirty = true;
                     cfg_shape_changed = true;
+                    flags_dirty = true;
+                    cheap_changed = true;
+                }
+
+                if (!pruned_initial || cfg_dirty) && func.blocks.len() > 1 {
+                    pruned_initial = true;
+                    if prune_unreachable_blocks_no_eh_scrub(func) {
+                        shared_cfg = None;
+                        shared_dom = None;
+                        shared_val_uses.invalidate();
+                        cfg_dirty = false;
+                        cfg_shape_changed = true;
+                        pruned_any = true;
+                        flags_dirty = true;
+                        cheap_changed = true;
+                    }
+                }
+
+                if func.blocks.len() > 1 {
+                    if (flags_dirty || flags.has_phi)
+                        && simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom)
+                    {
+                        shared_val_uses.invalidate();
+                        flags_dirty = true;
+                        cheap_changed = true;
+                    }
+
+                    flush_dirty_branch_weights(func, &mut dirty_bw);
+                    if collapse_single_pred_merges(func, &mut shared_cfg) {
+                        shared_cfg = None;
+                        shared_dom = None;
+                        shared_val_uses.invalidate();
+                        cfg_dirty = true;
+                        cfg_shape_changed = true;
+                        flags_dirty = true;
+                        // Re-prune newly orphaned merged blocks and fold chains before heavier passes.
+                        round_changed = true;
+                        continue;
+                    }
+
+                    if collapse_empty_self_loop_latches(func, &mut shared_cfg, &mut dirty_bw) {
+                        shared_cfg = None;
+                        shared_dom = None;
+                        shared_val_uses.invalidate();
+                        cfg_dirty = true;
+                        cfg_shape_changed = true;
+                        flags_dirty = true;
+                        round_changed = true;
+                        continue;
+                    }
+                }
+
+                if cheap_changed {
                     round_changed = true;
+                } else {
+                    break;
                 }
             }
 
-            if func.blocks.len() > 2
-                && flags.has_non_const_branch
-                && (fold_sequential_range_and_dup_branches(
+            if flags_dirty {
+                flags = scan_cfg_flags(func);
+                flags_dirty = false;
+            }
+
+            // Phase 2: Heavy branch/diamond/threading/dominance subpasses.
+            // Whenever a CFG-mutating subpass fires, immediately restart the outer loop so
+            // Phase 1 prunes dead blocks & collapses single-pred merges instead of rebuilding
+            // `CfgInfo`/`DomTree`/`ValUses` multiple times on a dirty unpruned CFG.
+            let mut heavy_cfg_mutated = false;
+
+            if func.blocks.len() > 2 && flags.has_non_const_branch {
+                if fold_sequential_range_and_dup_branches(
                     func,
                     &mut shared_cfg,
                     &mut shared_val_uses,
@@ -173,46 +291,46 @@ impl FunctionPass for CfgSimplifyPass {
                     &mut shared_cfg,
                     &mut shared_val_uses,
                     &mut dirty_bw,
-                ))
-            {
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses = None;
-                cfg_dirty = true;
-                cfg_shape_changed = true;
-                round_changed = true;
+                    &mut dirty_vr,
+                ) {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
             }
 
-            if func.blocks.len() > 1
-                && collapse_empty_self_loop_latches(func, &mut shared_cfg, &mut dirty_bw)
-            {
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses = None;
-                cfg_dirty = true;
-                cfg_shape_changed = true;
-                round_changed = true;
-            }
-
-            if func.blocks.len() > 2 {
+            if !heavy_cfg_mutated && func.blocks.len() > 2 {
                 if flags.has_non_const_branch
-                    && (convert_tiny_diamonds_to_select(func, &mut shared_cfg, &mut dirty_bw)
-                        || fold_identical_diamond_arms(
-                            func,
-                            &mut shared_cfg,
-                            &mut shared_val_uses,
-                            &mut dirty_bw,
-                        ))
+                    && (convert_tiny_diamonds_to_select(
+                        func,
+                        &mut shared_cfg,
+                        &mut dirty_bw,
+                        &mut dirty_vr,
+                    ) || fold_identical_diamond_arms(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_val_uses,
+                        &mut dirty_bw,
+                        &mut dirty_vr,
+                    ))
                 {
                     shared_cfg = None;
                     shared_dom = None;
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
                     cfg_dirty = true;
                     cfg_shape_changed = true;
+                    flags_dirty = true;
                     round_changed = true;
+                    heavy_cfg_mutated = true;
                 }
 
-                if flags.has_phi
+                if !heavy_cfg_mutated
+                    && flags.has_phi
                     && flags.has_non_const_branch
                     && thread_full_phi_merge_branches(
                         func,
@@ -223,13 +341,15 @@ impl FunctionPass for CfgSimplifyPass {
                 {
                     shared_cfg = None;
                     shared_dom = None;
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
                     cfg_dirty = true;
                     cfg_shape_changed = true;
+                    flags_dirty = true;
                     round_changed = true;
+                    heavy_cfg_mutated = true;
                 }
 
-                if func.blocks.len() > 2
+                if !heavy_cfg_mutated
                     && flags.has_non_const_branch
                     && thread_correlated_branches(
                         func,
@@ -241,13 +361,15 @@ impl FunctionPass for CfgSimplifyPass {
                 {
                     shared_cfg = None;
                     shared_dom = None;
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
                     cfg_dirty = true;
                     cfg_shape_changed = true;
+                    flags_dirty = true;
                     round_changed = true;
+                    heavy_cfg_mutated = true;
                 }
 
-                if func.blocks.len() > 2
+                if !heavy_cfg_mutated
                     && flags.has_phi
                     && flags.has_non_const_branch
                     && thread_null_check_diamond(
@@ -259,21 +381,24 @@ impl FunctionPass for CfgSimplifyPass {
                 {
                     shared_cfg = None;
                     shared_dom = None;
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
                     cfg_dirty = true;
                     cfg_shape_changed = true;
+                    flags_dirty = true;
                     round_changed = true;
+                    heavy_cfg_mutated = true;
                 }
 
-                if func.blocks.len() > 2
+                if !heavy_cfg_mutated
                     && flags.has_ult_branch
                     && fold_dominated_ult_bounds_checks(func, &mut shared_cfg, &mut shared_dom)
                 {
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
+                    flags_dirty = true;
                     round_changed = true;
                 }
 
-                if func.blocks.len() > 2
+                if !heavy_cfg_mutated
                     && flags.has_non_const_branch
                     && fold_dominated_branch_conds(
                         func,
@@ -282,21 +407,24 @@ impl FunctionPass for CfgSimplifyPass {
                         &mut shared_val_uses,
                     )
                 {
-                    shared_val_uses = None;
+                    shared_val_uses.invalidate();
+                    flags_dirty = true;
                     round_changed = true;
                 }
             }
 
-            if cfg.level != OptLevel::None
+            if !heavy_cfg_mutated
+                && cfg.level != OptLevel::None
                 && func.blocks.len() > 2
                 && flags.trap_count_ge_2
                 && merge_identical_cold_trap_blocks(func, &mut shared_cfg)
             {
                 shared_cfg = None;
                 shared_dom = None;
-                shared_val_uses = None;
+                shared_val_uses.invalidate();
                 cfg_dirty = true;
                 cfg_shape_changed = true;
+                flags_dirty = true;
                 round_changed = true;
             }
 
@@ -310,7 +438,9 @@ impl FunctionPass for CfgSimplifyPass {
             }
         }
 
+        shared_val_uses.return_to_tls();
         flush_dirty_branch_weights(func, &mut dirty_bw);
+        flush_dirty_value_ranges(func, &mut dirty_vr);
 
         // Final cleanup pass only when the loop hit its round cap after a mutation that
         // could have left newly orphaned blocks.
@@ -319,6 +449,8 @@ impl FunctionPass for CfgSimplifyPass {
             && func.blocks.len() > 1
             && prune_unreachable_blocks_no_eh_scrub(func)
         {
+            shared_cfg = None;
+            shared_dom = None;
             cfg_dirty = false;
             cfg_shape_changed = true;
             pruned_any = true;
@@ -345,6 +477,7 @@ impl FunctionPass for CfgSimplifyPass {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH))
         } else {
             if !last_round_changed {
+                analyses.restore_fresh_cfg_and_dom(shared_cfg, shared_dom);
                 analyses.note_fixpoint_reached();
             }
             Ok(PreservedAnalyses::NONE)
@@ -408,6 +541,14 @@ fn scan_cfg_flags(func: &Function) -> CfgScanFlags {
                 }
             }
             _ => {}
+        }
+        if flags.has_switch
+            && flags.has_phi
+            && flags.has_ult_branch
+            && flags.has_non_const_branch
+            && flags.trap_count_ge_2
+        {
+            break;
         }
     }
     flags
@@ -2019,8 +2160,9 @@ fn is_safe_to_speculate(func: &Function, inst: &Inst) -> bool {
 fn fold_identical_diamond_arms(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
     dirty_bw: &mut FxHashSet<BlockId>,
+    dirty_vr: &mut FxHashSet<ValueId>,
 ) -> bool {
     let num_blocks = func.blocks.len();
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
@@ -2255,7 +2397,7 @@ fn fold_identical_diamond_arms(
                     continue;
                 }
                 // Verify no value defined in `t_body`/`f_body` escapes except via `m_bb` Phis.
-                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let uses = shared_val_uses.get_or_build(func);
                 let body_no_escape = |bb: BlockId, body: &[InstId]| -> bool {
                     body.iter().all(|&iid| {
                         let res = func.insts[iid.index()].result;
@@ -2281,7 +2423,7 @@ fn fold_identical_diamond_arms(
                 }
 
                 for &iid in t_body {
-                    hoist_inst_before(func, iid, a_last);
+                    hoist_inst_before(func, iid, a_last, dirty_vr);
                 }
                 rename_phi_pred(func, m_bb, t_bb, a);
                 remove_phi_incoming(func, m_bb, f_bb);
@@ -2306,7 +2448,7 @@ fn fold_identical_diamond_arms(
                 {
                     continue;
                 }
-                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let uses = shared_val_uses.get_or_build(func);
                 let body_local = |bb: BlockId, body: &[InstId]| -> bool {
                     body.iter().all(|&iid| {
                         let res = func.insts[iid.index()].result;
@@ -2320,7 +2462,7 @@ fn fold_identical_diamond_arms(
                 }
                 let ret_words: Vec<u32> = to.to_vec();
                 for &iid in t_body {
-                    hoist_inst_before(func, iid, a_last);
+                    hoist_inst_before(func, iid, a_last, dirty_vr);
                 }
                 let (ops_start, ops_len) = func.push_operands(&ret_words);
                 func.insts[a_last.index()] = Inst {
@@ -2350,6 +2492,7 @@ fn convert_tiny_diamonds_to_select(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     dirty_bw: &mut FxHashSet<BlockId>,
+    dirty_vr: &mut FxHashSet<ValueId>,
 ) -> bool {
     // Fast pre-check: requires a Branch whose two distinct arms both end in Jump to the same merge block.
     let num_blocks = func.blocks.len();
@@ -2478,7 +2621,7 @@ fn convert_tiny_diamonds_to_select(
 
         // Hoist pure arm instructions into `A` right before `a_last`.
         for &iid in t_body.iter().chain(f_body.iter()) {
-            hoist_inst_before(func, iid, a_last);
+            hoist_inst_before(func, iid, a_last, dirty_vr);
         }
 
         // Emit `Select` in `A` for each Phi in `M` and update `M`'s Phi incomings.
@@ -2550,9 +2693,14 @@ fn inspect_tiny_diamond_arm(
 }
 
 /// Moves an already-linked instruction `iid` out of its block and re-inserts it immediately
-/// before `before` in `before`'s block, stripping speculative wrap flags and path-sensitive
-/// `value_ranges`.
-fn hoist_inst_before(func: &mut Function, iid: InstId, before: InstId) {
+/// before `before` in `before`'s block, stripping speculative wrap flags and recording
+/// path-sensitive `value_ranges` for deferred O(R) scrubbing.
+fn hoist_inst_before(
+    func: &mut Function,
+    iid: InstId,
+    before: InstId,
+    dirty_vr: &mut FxHashSet<ValueId>,
+) {
     // Strip poison-producing wrap and fast-math flags when speculating instructions.
     let op = func.insts[iid.index()].op;
     if matches!(op, Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Neg) {
@@ -2572,8 +2720,8 @@ fn hoist_inst_before(func: &mut Function, iid: InstId, before: InstId) {
         func.insts[iid.index()].flags = InstFlags(raw);
     }
     let res = func.insts[iid.index()].result;
-    if res.is_valid() {
-        func.value_ranges.retain(|&(v, _)| v != res);
+    if res.is_valid() && !func.value_ranges.is_empty() {
+        dirty_vr.insert(res);
     }
 
     // Unlink `iid` from its old block without touching `insts`/`values`.
@@ -2647,7 +2795,7 @@ fn thread_correlated_branches(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) -> bool {
     let num_blocks = func.blocks.len();
@@ -2834,7 +2982,7 @@ fn thread_correlated_branches(
                             continue;
                         }
                     }
-                    let val_uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                    let val_uses = shared_val_uses.get_or_build(func);
                     let mut ext_dom_ok = true;
                     'fwd_ext: for &def_v in &m_def_list {
                         let Some(uses) = val_uses.get(def_v.index()) else {
@@ -3033,7 +3181,7 @@ fn thread_correlated_branches(
             let mut hoist_phi_set: FxHashSet<ValueId> = FxHashSet::default();
             let mut ext_dom_ok = true;
             if !m_defs.is_empty() {
-                let val_uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let val_uses = shared_val_uses.get_or_build(func);
                 'ext_check: for &def_v in &m_def_list {
                     let Some(uses) = val_uses.get(def_v.index()) else {
                         continue;
@@ -3212,7 +3360,7 @@ fn thread_correlated_branches(
                 let (ops_start, ops_len) = func.push_operands(&words);
                 func.insts[t_phi_id.index()].ops_start = ops_start;
                 func.insts[t_phi_id.index()].ops_len = ops_len;
-                if let Some(uses) = shared_val_uses.as_mut() {
+                if let Some(uses) = shared_val_uses.as_mut_if_valid() {
                     record_val_use(uses, val, target, t_phi_id);
                 }
             }
@@ -3235,7 +3383,7 @@ fn thread_correlated_branches(
                 );
                 func.values[new_phi.index()].def = new_iid.raw();
 
-                let val_uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let val_uses = shared_val_uses.get_or_build(func);
                 let candidate_uses: Vec<(BlockId, InstId)> = val_uses
                     .get(m_phi_val.index())
                     .cloned()
@@ -3723,8 +3871,9 @@ fn same_or_inverted_cond(func: &Function, c1: ValueId, c2: ValueId) -> Option<bo
 fn fold_same_cond_diamond_branches(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
     dirty_bw: &mut FxHashSet<BlockId>,
+    dirty_vr: &mut FxHashSet<ValueId>,
 ) -> bool {
     let num_blocks = func.blocks.len();
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
@@ -3809,7 +3958,7 @@ fn fold_same_cond_diamond_branches(
         if !phi_incomings_match(func, t1, b1, b2) || !phi_incomings_match(func, f1, b1, b2) {
             continue;
         }
-        let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+        let uses = shared_val_uses.get_or_build(func);
         if !is_pure_branch_only_block(func, b1, t1_id, uses)
             || !is_pure_branch_only_block(func, b2, t2_id, uses)
         {
@@ -3825,7 +3974,7 @@ fn fold_same_cond_diamond_branches(
             cur = func.inst_links[cur.index()].next;
         }
         for iid in to_move {
-            hoist_inst_before(func, iid, term_id);
+            hoist_inst_before(func, iid, term_id, dirty_vr);
         }
 
         let (b_start, b_len) = func.push_operands(&[c1.raw(), t1.raw(), f1.raw()]);
@@ -3857,7 +4006,7 @@ fn fold_same_cond_diamond_branches(
 fn fold_sequential_range_and_dup_branches(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) -> bool {
     let num_blocks = func.blocks.len();
@@ -3935,7 +4084,7 @@ fn fold_sequential_range_and_dup_branches(
                 && let Some((lo_bits, span)) = pair_to_inclusive_range(b1, b2)
                 && phi_incomings_match(func, other1, bb1, bb2)
             {
-                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let uses = shared_val_uses.get_or_build(func);
                 if !is_pure_branch_only_block(func, bb2, t2_id, uses) {
                     continue;
                 }
@@ -3999,7 +4148,7 @@ fn fold_sequential_range_and_dup_branches(
 
             // (B) Duplicate / inverted consecutive branch condition folding.
             if let Some(inverted) = same_or_inverted_cond(func, c1, c2) {
-                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let uses = shared_val_uses.get_or_build(func);
                 if !is_pure_branch_only_block(func, bb2, t2_id, uses) {
                     continue;
                 }
@@ -4064,7 +4213,7 @@ fn fold_sequential_range_and_dup_branches(
                 && phi_incomings_match(func, other1, bb1, bb2)
                 && let Some(common_p) = match_consensus_branch_pair(func, c1, c2, bb2_taken_on_true)
             {
-                let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+                let uses = shared_val_uses.get_or_build(func);
                 if is_pure_branch_only_block(func, bb2, t2_id, uses) {
                     let (new_t, new_f) = if bb2_taken_on_true {
                         (cont2, other1)
@@ -4340,7 +4489,7 @@ fn fold_dominated_branch_conds(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
 ) -> bool {
     let has_branch = (0..func.blocks.len()).any(|bi| {
         let last = func.blocks[bi].last_inst;
@@ -4396,10 +4545,10 @@ fn fold_dominated_branch_conds(
         return false;
     }
 
-    if shared_val_uses.is_none() && !has_duplicate_branch_cond_use(func, &facts) {
+    if !shared_val_uses.is_valid() && !has_duplicate_branch_cond_use(func, &facts) {
         return false;
     }
-    let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+    let uses = shared_val_uses.get_or_build(func);
     facts.retain(|&(_, _, cond, _, _)| {
         cond.is_valid()
             && uses
@@ -4565,7 +4714,7 @@ fn thread_full_phi_merge_branches(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
 ) -> bool {
     let num_blocks = func.blocks.len();
     // Cheap syntactic pre-check: collect non-entry blocks that start with a Phi,
@@ -4825,7 +4974,7 @@ fn thread_full_phi_merge_branches(
         }
 
         // Validate every external use via the sparse ValUses map before mutating.
-        let val_uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+        let val_uses = shared_val_uses.get_or_build(func);
         let mut all_uses_ok = true;
         'check_nonphi: for &v in &non_phi_defs {
             if let Some(uses) = val_uses.get(v.index()) {
@@ -5036,7 +5185,7 @@ fn thread_null_check_diamond(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
-    shared_val_uses: &mut Option<ValUses>,
+    shared_val_uses: &mut LazyValUses,
 ) -> bool {
     let num_blocks = func.blocks.len();
     // Cheap syntactic pre-check: skip CfgInfo/DomTree when no non-entry block starts with a
@@ -5252,7 +5401,7 @@ fn thread_null_check_diamond(
         // - each Phi must have all external uses dominated exclusively by `exit_nonnull`
         //   OR exclusively by `exit_null` (or zero external uses).
         let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
-        let val_uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
+        let val_uses = shared_val_uses.get_or_build(func);
         let phi_index: FxHashMap<ValueId, usize> = m_phis
             .iter()
             .enumerate()

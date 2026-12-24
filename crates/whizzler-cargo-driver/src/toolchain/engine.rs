@@ -24,7 +24,7 @@ use crate::voice::lines;
 const CACHE_AREA: &str = "cache";
 const MEMO_AREA: &str = "engine-memo";
 const MEMO_SUFFIX: &str = "memo";
-const MEMO_HEAD: &str = "wz-engine-memo 2";
+const MEMO_HEAD: &str = "wz-engine-memo 3";
 const MEMO_KEY_HEX_LEN: usize = 32;
 const BOOTSTRAP_REFUSED: &str = "-1";
 const READ_CHUNK_BYTES: usize = 1 << 20;
@@ -77,6 +77,8 @@ struct MemoState {
 pub(super) struct Recall {
     /// `blake3-<hex>` on x86-64 hosts, SHA-256 hex elsewhere.
     pub digest: String,
+    /// 64-character lowercase hex BLAKE3 digest of the plugin file.
+    pub blake3: String,
     /// The `rustc_driver-<hash>` the plugin links against.
     pub driver: Option<String>,
 }
@@ -302,29 +304,29 @@ fn fresh_recall(canonical: &Path, reference: SystemTime) -> Option<(Recall, File
     for _ in 0..TORN_READ_TRIES {
         let before_meta = std::fs::metadata(canonical).ok()?;
         let before = FileMark::of(&before_meta);
-        let (digest, driver) = file_digest_and_driver(canonical)?;
+        let (digest, blake3, driver) = file_digest_and_driver(canonical)?;
         let after_meta = std::fs::metadata(canonical).ok()?;
         if FileMark::of(&after_meta) == before {
             let settled = whizzler_depot::has_quiesced(&after_meta, reference);
-            return Some((Recall { digest, driver }, before, settled));
+            return Some((Recall { digest, blake3, driver }, before, settled));
         }
     }
     None
 }
 
-/// Computes the plugin file digest and linked `rustc_driver-<hash>` in one pass.
-/// Non-ELF binaries (Mach-O, PE) scan chunks on the fly—hitting Mach-O `LC_LOAD_DYLIB`
-/// in the opening header of chunk 0 and skipping scanning the rest of the file. ELF
-/// binaries resolve `DT_NEEDED` directly from the already-open file handle.
-fn file_digest_and_driver(path: &Path) -> Option<(String, Option<String>)> {
+/// Computes the plugin file digest, BLAKE3 hex digest, and linked `rustc_driver-<hash>`
+/// in one streaming pass. Non-ELF binaries (Mach-O, PE) scan chunks on the fly—hitting
+/// Mach-O `LC_LOAD_DYLIB` in the opening header of chunk 0 and skipping scanning the
+/// rest of the file. ELF binaries resolve `DT_NEEDED` directly from the already-open
+/// file handle.
+fn file_digest_and_driver(path: &Path) -> Option<(String, String, Option<String>)> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     let mut scanner = DriverTagScanner::new();
     let mut header = [0u8; 4];
     let mut header_len = 0usize;
     let mut is_elf: Option<bool> = None;
-    #[cfg(target_arch = "x86_64")]
-    let mut hasher = blake3::Hasher::new();
+    let mut b3 = wz_runtime::hash::Blake3Hasher::new();
     #[cfg(not(target_arch = "x86_64"))]
     let mut sha = Sha256::new();
 
@@ -334,8 +336,7 @@ fn file_digest_and_driver(path: &Path) -> Option<(String, Option<String>)> {
             break;
         }
         let bytes = &chunk[..n];
-        #[cfg(target_arch = "x86_64")]
-        hasher.update(bytes);
+        b3.update(bytes);
         #[cfg(not(target_arch = "x86_64"))]
         sha.update(bytes);
 
@@ -352,8 +353,9 @@ fn file_digest_and_driver(path: &Path) -> Option<(String, Option<String>)> {
         }
     }
 
+    let blake3 = b3.finalize_hex();
     #[cfg(target_arch = "x86_64")]
-    let digest = format!("blake3-{}", hasher.finalize().to_hex());
+    let digest = format!("blake3-{blake3}");
     #[cfg(not(target_arch = "x86_64"))]
     let digest = sha.hex();
 
@@ -368,12 +370,12 @@ fn file_digest_and_driver(path: &Path) -> Option<(String, Option<String>)> {
     } else {
         scanner.finish()
     };
-    Some((digest, driver))
+    Some((digest, blake3, driver))
 }
 
 #[cfg(test)]
 fn file_digest(path: &Path) -> Option<String> {
-    file_digest_and_driver(path).map(|(digest, _)| digest)
+    file_digest_and_driver(path).map(|(digest, _, _)| digest)
 }
 
 /// `<home>/cache/engine-memo/<first 32 hex of sha256(canonical path)>.memo`.
@@ -431,7 +433,7 @@ pub(super) fn memo_text(canonical: &Path, mark: &FileMark, known: &Recall) -> St
 
 pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, sysroot: Option<&SysrootMemo>) -> String {
     let mut out = format!(
-        "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\ndriver {}\n",
+        "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\nblake3 {}\ndriver {}\n",
         memo_escape(canonical),
         mark.dev,
         mark.ino,
@@ -439,6 +441,7 @@ pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, 
         mark.mod_ns,
         mark.chg_ns,
         known.digest,
+        known.blake3,
         known.driver.as_deref().unwrap_or("-"),
     );
     if let Some(sm) = sysroot {
@@ -489,12 +492,16 @@ pub(super) fn memo_lookup_full(text: &str, canonical: &Path, mark: &FileMark) ->
         return None;
     }
     let digest = value("digest")?.trim().to_string();
+    let blake3 = value("blake3")?.trim().to_string();
     let driver = value("driver")?.trim().to_string();
     let digest_shape = digest.strip_prefix("blake3-").unwrap_or(&digest);
     if digest_shape.len() != 64 || !digest_shape.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let recall = Recall { digest, driver: (driver != "-" && !driver.is_empty()).then_some(driver) };
+    if blake3.len() != 64 || !blake3.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let recall = Recall { digest, blake3, driver: (driver != "-" && !driver.is_empty()).then_some(driver) };
     let sysroot = match lines.next() {
         None => None,
         Some(sysroot_line) => {
@@ -692,7 +699,11 @@ mod tests {
     fn memo_lookup_reuses_only_an_identical_stat_identity() {
         let mark = FileMark { dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 };
         let path = Path::new("/p/lib%x\nplugin.so");
-        let known = Recall { digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)), driver: Some("rustc_driver-0011223344".into()) };
+        let known = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
+            blake3: "c".repeat(64),
+            driver: Some("rustc_driver-0011223344".into()),
+        };
         let text = memo_text(path, &mark, &known);
         assert!(text.contains("path /p/lib%25x%0Aplugin.so\n"));
         assert_eq!(memo_lookup(&text, path, &mark), Some(known));
@@ -729,7 +740,11 @@ mod tests {
         assert_eq!(super::super::engine_id_of(&plugin, &home), Some(format!("whizzler-v2:{}", first.digest)));
 
         let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
-        let planted = Recall { digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "b".repeat(64)), driver: None };
+        let planted = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "b".repeat(64)),
+            blake3: "d".repeat(64),
+            driver: None,
+        };
         whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
         assert_eq!(recall(&plugin, &home, Remember::No), Some(planted));
 
@@ -737,6 +752,7 @@ mod tests {
         let rehashed = recall(&plugin, &home, Remember::No).unwrap();
         assert_ne!(rehashed, first);
         assert_ne!(rehashed.digest, "b".repeat(64));
+        assert_eq!(rehashed.blake3, wz_runtime::hash::blake3_hex(b"other plugin bytes"));
     }
 
     #[test]
@@ -744,7 +760,9 @@ mod tests {
         let dir = scratch("digest");
         let file = dir.join("f");
         std::fs::write(&file, b"abc").unwrap();
-        let digest = file_digest(&file).unwrap();
+        let (digest, blake3, _) = file_digest_and_driver(&file).unwrap();
+        assert_eq!(blake3, wz_runtime::hash::blake3_hex(b"abc"));
+        assert_eq!(file_digest(&file).as_deref(), Some(digest.as_str()));
         if DIGEST_ALGO == "blake3" {
             assert!(digest.starts_with("blake3-"));
         } else {
@@ -761,10 +779,11 @@ mod tests {
         macho[1930..1930 + 35].copy_from_slice(b"rustc_driver-9eec348edaee32e8.dylib");
         let p_hdr = dir.join("header.dylib");
         std::fs::write(&p_hdr, &macho).unwrap();
-        let (digest, driver) = file_digest_and_driver(&p_hdr).unwrap();
+        let (digest, blake3, driver) = file_digest_and_driver(&p_hdr).unwrap();
         assert_eq!(driver.as_deref(), Some("rustc_driver-9eec348edaee32e8"));
         assert_eq!(driver, crate::toolfacts::plugin_file::driver_tag_of(&p_hdr));
         assert!(!digest.is_empty());
+        assert_eq!(blake3, wz_runtime::hash::blake3_hex(&macho));
 
         // Match spanning the 1 MB READ_CHUNK_BYTES boundary.
         let mut edge = vec![0u8; READ_CHUNK_BYTES - 15];
@@ -772,14 +791,14 @@ mod tests {
         edge.extend_from_slice(b"@rpath/librustc_driver-deadbeef0001.dylib\0");
         let p_edge = dir.join("edge.dylib");
         std::fs::write(&p_edge, &edge).unwrap();
-        let (_, driver_edge) = file_digest_and_driver(&p_edge).unwrap();
+        let (_, _, driver_edge) = file_digest_and_driver(&p_edge).unwrap();
         assert_eq!(driver_edge.as_deref(), Some("rustc_driver-deadbeef0001"));
         assert_eq!(driver_edge, crate::toolfacts::plugin_file::driver_tag_of(&p_edge));
 
         // No driver tag at all.
         let p_none = dir.join("none.dylib");
         std::fs::write(&p_none, b"\xcf\xfa\xed\xfe no driver here").unwrap();
-        let (_, driver_none) = file_digest_and_driver(&p_none).unwrap();
+        let (_, _, driver_none) = file_digest_and_driver(&p_none).unwrap();
         assert_eq!(driver_none, None);
     }
 
@@ -792,6 +811,7 @@ mod tests {
         let sysroot = Path::new("/tc/sysroot");
         let known = Recall {
             digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
+            blake3: "e".repeat(64),
             driver: Some("rustc_driver-0011223344".into()),
         };
         let sm = SysrootMemo {
@@ -801,7 +821,7 @@ mod tests {
             tags: vec!["rustc_driver-0011223344".into(), "rustc_driver-aabbccddeeff".into()],
         };
         let text = memo_text_full(plugin, &mark, &known, Some(&sm));
-        assert!(text.starts_with("wz-engine-memo 2\n"));
+        assert!(text.starts_with("wz-engine-memo 3\n"));
         let (got_recall, got_sm) = memo_lookup_full(&text, plugin, &mark).unwrap();
         assert_eq!(got_recall, known);
         assert_eq!(got_sm.as_ref(), Some(&sm));
@@ -811,8 +831,9 @@ mod tests {
         assert!(!got_sm.matches(sysroot, Some(FileMark { chg_ns: 999, ..lib_mark }), Some(bin_mark)));
         assert!(!got_sm.matches(sysroot, Some(lib_mark), Some(FileMark { mod_ns: 999, ..bin_mark })));
         assert!(!got_sm.matches(sysroot, Some(lib_mark), None));
-        // v1 header is rejected cleanly.
-        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 2", "wz-engine-memo 1", 1), plugin, &mark), None);
+        // Older v2 and v1 headers are rejected cleanly.
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 3", "wz-engine-memo 2", 1), plugin, &mark), None);
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 3", "wz-engine-memo 1", 1), plugin, &mark), None);
         // Invalid tag drops only the sysroot memo while preserving the plugin recall.
         let bad_tag_text = text.replace("sysroot_tags rustc_driver-0011223344", "sysroot_tags not_a_driver");
         let (got_r2, got_sm2) = memo_lookup_full(&bad_tag_text, plugin, &mark).unwrap();

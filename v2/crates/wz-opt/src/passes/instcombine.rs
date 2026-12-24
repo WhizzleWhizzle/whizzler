@@ -478,6 +478,179 @@ enum Action {
     },
 }
 
+#[derive(Default)]
+struct LazyUsers {
+    lists: Vec<Vec<InstId>>,
+    built: bool,
+}
+
+impl LazyUsers {
+    #[inline]
+    fn reset(&mut self) {
+        self.built = false;
+    }
+
+    fn get_or_build(&mut self, func: &Function) -> &mut Vec<Vec<InstId>> {
+        if !self.built {
+            for v in &mut self.lists {
+                v.clear();
+            }
+            let n = func.values.len();
+            if self.lists.len() < n {
+                self.lists.resize_with(n, Vec::new);
+            }
+            for bi in 0..func.blocks.len() {
+                let mut iid = func.blocks[bi].first_inst;
+                while iid.is_valid() {
+                    let next = func.inst_links[iid.index()].next;
+                    let inst = func.insts[iid.index()];
+                    for_each_inst_value_use(func, &inst, |v| {
+                        record_user(&mut self.lists, v, iid);
+                    });
+                    iid = next;
+                }
+            }
+            self.built = true;
+        }
+        &mut self.lists
+    }
+
+    fn trim(&mut self) {
+        for v in &mut self.lists {
+            v.clear();
+        }
+        self.built = false;
+        if self.lists.len() > 4096 {
+            self.lists.truncate(4096);
+            self.lists.shrink_to_fit();
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstCombineScratch {
+    kb_storage: KnownBits,
+    users: LazyUsers,
+    seen_stamp: Vec<u32>,
+    use_stamp: u32,
+    removed_vr: Vec<bool>,
+    cur_dirty: Vec<InstId>,
+    next_dirty: Vec<InstId>,
+    dirty_stamp: Vec<u32>,
+    cur_dirty_stamp: u32,
+    touched_buf: Vec<InstId>,
+    sibling_vals_buf: Vec<ValueId>,
+}
+
+impl InstCombineScratch {
+    fn reset_and_trim(&mut self) {
+        self.users.trim();
+        self.removed_vr.clear();
+        self.cur_dirty.clear();
+        self.next_dirty.clear();
+        self.touched_buf.clear();
+        self.sibling_vals_buf.clear();
+
+        const MAX_KEEP: usize = 8192;
+        if self.kb_storage.zero.capacity() > MAX_KEEP {
+            self.kb_storage.zero = Vec::new();
+            self.kb_storage.one = Vec::new();
+        }
+        if self.seen_stamp.capacity() > MAX_KEEP {
+            self.seen_stamp = Vec::new();
+            self.use_stamp = 0;
+        }
+        if self.dirty_stamp.capacity() > MAX_KEEP {
+            self.dirty_stamp = Vec::new();
+            self.cur_dirty_stamp = 0;
+        }
+        if self.removed_vr.capacity() > MAX_KEEP {
+            self.removed_vr = Vec::new();
+        }
+        if self.cur_dirty.capacity() > MAX_KEEP {
+            self.cur_dirty = Vec::new();
+        }
+        if self.next_dirty.capacity() > MAX_KEEP {
+            self.next_dirty = Vec::new();
+        }
+    }
+}
+
+std::thread_local! {
+    static INSTCOMBINE_SCRATCH_TLS: std::cell::RefCell<InstCombineScratch> =
+        std::cell::RefCell::new(InstCombineScratch::default());
+}
+
+struct InstCombineScratchGuard(Option<InstCombineScratch>);
+
+impl InstCombineScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let s = INSTCOMBINE_SCRATCH_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        Self(Some(s))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut InstCombineScratch {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for InstCombineScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            s.reset_and_trim();
+            INSTCOMBINE_SCRATCH_TLS.with(|cell| {
+                *cell.borrow_mut() = s;
+            });
+        }
+    }
+}
+
+#[inline]
+fn has_any_combinable_inst(func: &Function, has_module: bool) -> bool {
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = &func.insts[iid.index()];
+            let matched = match inst.op {
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::UDiv
+                | Opcode::URem
+                | Opcode::SDiv
+                | Opcode::SRem
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Not
+                | Opcode::Xor
+                | Opcode::Shl
+                | Opcode::LShr
+                | Opcode::AShr
+                | Opcode::ExtractResult
+                | Opcode::PtrToInt
+                | Opcode::IntToPtr
+                | Opcode::Bitcast
+                | Opcode::Trunc
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::ICmp
+                | Opcode::FCmp
+                | Opcode::Select => true,
+                Opcode::Memcpy | Opcode::Load => {
+                    has_module && !inst.flags.contains(InstFlags::VOLATILE)
+                }
+                Opcode::Call => has_module,
+                _ => false,
+            };
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl FunctionPass for InstCombinePass {
     fn name(&self) -> &'static str {
         "instcombine"
@@ -491,6 +664,13 @@ impl FunctionPass for InstCombinePass {
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if func.blocks.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        // Avoid computing `CfgInfo` on multi-block functions that have zero combinable opcodes.
+        if func.blocks.len() > 1
+            && !analyses.has_cfg()
+            && !has_any_combinable_inst(func, module.is_some())
+        {
             return Ok(PreservedAnalyses::ALL);
         }
         let ptr_int_ty = if cfg.target.target.pointer_bytes() == 4 {
@@ -510,34 +690,44 @@ impl FunctionPass for InstCombinePass {
             analyses.cfg(func).rpo()
         };
         let mut any_changed = false;
-        let mut kb_storage = KnownBits::default();
         let mut kb_computed = false;
-        let mut users: Option<Vec<Vec<InstId>>> = None;
-        let mut seen_stamp: Vec<u32> = Vec::new();
-        let mut use_stamp: u32 = 0;
+
+        let mut scratch_guard = InstCombineScratchGuard::take();
+        let scratch = scratch_guard.get_mut();
+        scratch.users.reset();
+        scratch.removed_vr.clear();
+        scratch.cur_dirty.clear();
+        scratch.next_dirty.clear();
+        scratch.touched_buf.clear();
+        scratch.sibling_vals_buf.clear();
+
+        let InstCombineScratch {
+            kb_storage,
+            users,
+            seen_stamp,
+            use_stamp,
+            removed_vr,
+            cur_dirty,
+            next_dirty,
+            dirty_stamp,
+            cur_dirty_stamp,
+            touched_buf,
+            sibling_vals_buf,
+        } = scratch;
 
         // Defer `func.value_ranges.retain(...)` across all unlinks/mutations in this pass
         // and scrub once at the end in O(R) instead of O(D * R).
         let has_value_ranges = !func.value_ranges.is_empty();
-        let mut removed_vr: Vec<bool> = Vec::new();
         let mut any_removed_vr = false;
-
-        // Dirty-instruction worklist for rounds 1..3 so follow-up rounds only revisit
-        // instructions affected by prior mutations instead of rescanning the whole function.
-        let mut cur_dirty: Vec<InstId> = Vec::new();
-        let mut next_dirty: Vec<InstId> = Vec::new();
-        let mut dirty_stamp: Vec<u32> = Vec::new();
-        let mut cur_dirty_stamp: u32 = 0;
-        let mut touched_buf: Vec<InstId> = Vec::new();
-        let mut sibling_vals_buf: Vec<ValueId> = Vec::new();
 
         for round in 0..4 {
             let mut round_changed = false;
-            cur_dirty_stamp = cur_dirty_stamp.wrapping_add(1);
-            if cur_dirty_stamp == 0 {
+            *cur_dirty_stamp = cur_dirty_stamp.wrapping_add(1);
+            if *cur_dirty_stamp == 0 {
                 dirty_stamp.fill(0);
-                cur_dirty_stamp = 1;
+                *cur_dirty_stamp = 1;
             }
+            let round_dirty_stamp = *cur_dirty_stamp;
             next_dirty.clear();
 
             // Helper closure to process a single candidate instruction `iid`.
@@ -545,7 +735,7 @@ impl FunctionPass for InstCombinePass {
                                     iid: InstId,
                                     kb_storage: &mut KnownBits,
                                     kb_computed: &mut bool,
-                                    users: &mut Option<Vec<Vec<InstId>>>,
+                                    users: &mut LazyUsers,
                                     seen_stamp: &mut Vec<u32>,
                                     use_stamp: &mut u32,
                                     removed_vr: &mut Vec<bool>,
@@ -607,8 +797,8 @@ impl FunctionPass for InstCombinePass {
                     if idx >= dirty_stamp.len() {
                         dirty_stamp.resize(idx + 1, 0);
                     }
-                    if dirty_stamp[idx] != cur_dirty_stamp {
-                        dirty_stamp[idx] = cur_dirty_stamp;
+                    if dirty_stamp[idx] != round_dirty_stamp {
+                        dirty_stamp[idx] = round_dirty_stamp;
                         next_dirty.push(target_iid);
                     }
                 };
@@ -626,16 +816,16 @@ impl FunctionPass for InstCombinePass {
                     }
                 };
 
-                let u = users.get_or_insert_with(|| build_user_lists(func));
+                let u = users.get_or_build(func);
                 touched_buf.clear();
 
                 match action {
                     Action::ReplaceWithValue(rep) => {
                         let old = inst.result;
-                        replace_all_uses_with_users(func, u, old, rep, &mut touched_buf);
+                        replace_all_uses_with_users(func, u, old, rep, touched_buf);
                         mark_removed_vr(old, removed_vr, any_removed_vr);
                         func.unlink_inst(iid);
-                        for &u_iid in &touched_buf {
+                        for &u_iid in touched_buf.iter() {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
@@ -650,10 +840,10 @@ impl FunctionPass for InstCombinePass {
                         if *kb_computed {
                             kb_storage.set_const(cval, bits, ty);
                         }
-                        replace_all_uses_with_users(func, u, old, cval, &mut touched_buf);
+                        replace_all_uses_with_users(func, u, old, cval, touched_buf);
                         mark_removed_vr(old, removed_vr, any_removed_vr);
                         func.unlink_inst(iid);
-                        for &u_iid in &touched_buf {
+                        for &u_iid in touched_buf.iter() {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
@@ -1286,13 +1476,13 @@ impl FunctionPass for InstCombinePass {
                                 None
                             },
                         );
-                        replace_all_uses_with_users(func, u, old, final_val, &mut touched_buf);
+                        replace_all_uses_with_users(func, u, old, final_val, touched_buf);
                         mark_removed_vr(old, removed_vr, any_removed_vr);
                         func.unlink_inst(iid);
                         for &c_iid in &created {
                             push_dirty(c_iid, next_dirty, dirty_stamp);
                         }
-                        for &u_iid in &touched_buf {
+                        for &u_iid in touched_buf.iter() {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed {
@@ -1476,7 +1666,7 @@ impl FunctionPass for InstCombinePass {
 
                 // Enqueue sibling users of use-count-sensitive operands, and re-enqueue
                 // defining `Call` instructions (e.g. `memcmp` whose users simplified to `== 0`).
-                for &sv in &sibling_vals_buf {
+                for &sv in sibling_vals_buf.iter() {
                     if sv.is_valid() && sv.index() < u.len() {
                         if let Some(meta) = func.value_meta(sv)
                             && !meta.flags.contains(ValueFlags::IS_PARAM)
@@ -1507,15 +1697,15 @@ impl FunctionPass for InstCombinePass {
                         if process_inst(
                             func,
                             iid,
-                            &mut kb_storage,
+                            kb_storage,
                             &mut kb_computed,
-                            &mut users,
-                            &mut seen_stamp,
-                            &mut use_stamp,
-                            &mut removed_vr,
+                            users,
+                            seen_stamp,
+                            use_stamp,
+                            removed_vr,
                             &mut any_removed_vr,
-                            &mut next_dirty,
-                            &mut dirty_stamp,
+                            next_dirty,
+                            dirty_stamp,
                         ) {
                             round_changed = true;
                             any_changed = true;
@@ -1523,19 +1713,19 @@ impl FunctionPass for InstCombinePass {
                     }
                 }
             } else {
-                for &iid in &cur_dirty {
+                for &iid in cur_dirty.iter() {
                     if process_inst(
                         func,
                         iid,
-                        &mut kb_storage,
+                        kb_storage,
                         &mut kb_computed,
-                        &mut users,
-                        &mut seen_stamp,
-                        &mut use_stamp,
-                        &mut removed_vr,
+                        users,
+                        seen_stamp,
+                        use_stamp,
+                        removed_vr,
                         &mut any_removed_vr,
-                        &mut next_dirty,
-                        &mut dirty_stamp,
+                        next_dirty,
+                        dirty_stamp,
                     ) {
                         round_changed = true;
                         any_changed = true;
@@ -1546,7 +1736,7 @@ impl FunctionPass for InstCombinePass {
             if !round_changed || next_dirty.is_empty() {
                 break;
             }
-            std::mem::swap(&mut cur_dirty, &mut next_dirty);
+            std::mem::swap(cur_dirty, next_dirty);
         }
 
         if any_removed_vr {
@@ -1570,7 +1760,7 @@ fn try_combine_inst(
     func: &Function,
     module: Option<&Module>,
     kb: &mut LazyKnownBits<'_>,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     seen_stamp: &mut Vec<u32>,
     use_stamp: &mut u32,
     ptr_int_ty: TypeId,
@@ -2624,7 +2814,7 @@ fn try_combine_inst(
             fn match_sub_operands(
                 func: &Function,
                 op_ty: TypeId,
-                users: &mut Option<Vec<Vec<InstId>>>,
+                users: &mut LazyUsers,
                 seen_stamp: &mut Vec<u32>,
                 use_stamp: &mut u32,
                 val: ValueId,
@@ -2643,7 +2833,7 @@ fn try_combine_inst(
                     return None;
                 }
                 // Preserve shared `Sub` results (e.g. countdown loop `subs x, x, #1; b.ne loop`).
-                let u = users.get_or_insert_with(|| build_user_lists(func));
+                let u = users.get_or_build(func);
                 if count_live_uses_with_users(func, u, seen_stamp, use_stamp, val) > 1 {
                     return None;
                 }
@@ -3707,7 +3897,7 @@ fn try_fold_vec_and_lshr(
 #[allow(clippy::too_many_arguments)]
 fn try_canonicalize_shifted_mask_icmp(
     func: &Function,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     seen_stamp: &mut Vec<u32>,
     use_stamp: &mut u32,
     pred: ICmpPred,
@@ -3811,7 +4001,7 @@ fn try_canonicalize_shifted_mask_icmp(
     // Rewrite when `And(x, mask_const)` has a single live use OR every live use is an
     // `ICmp(Eq|Ne, _, const)`. Skip stale entries in the append-only user list that no
     // longer reference `val`.
-    let u = users.get_or_insert_with(|| build_user_lists(func));
+    let u = users.get_or_build(func);
     let single_use = count_live_uses_with_users(func, u, seen_stamp, use_stamp, val) <= 1;
     let all_eq_ne_const = single_use
         || (val.is_valid()
@@ -3859,13 +4049,13 @@ fn try_canonicalize_shifted_mask_icmp(
 
 fn all_live_uses_are_eq_ne_zero(
     func: &Function,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     target: ValueId,
 ) -> bool {
     if target.is_invalid() {
         return false;
     }
-    let u = users.get_or_insert_with(|| build_user_lists(func));
+    let u = users.get_or_build(func);
     let mut visited: Vec<ValueId> = Vec::with_capacity(8);
     all_live_uses_are_eq_ne_zero_rec(func, u, target, 4, true, &mut visited)
 }
@@ -3962,7 +4152,7 @@ fn all_live_uses_are_eq_ne_zero_rec(
 fn try_lower_memcmp_call(
     func: &Function,
     module: Option<&Module>,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     inst: &Inst,
 ) -> Option<Action> {
     if inst.result.is_invalid() {
@@ -6132,7 +6322,7 @@ fn try_fold_masked_zero_cmp(
 /// trivial `select(icmp eq a, b, a, b) -> b`.
 fn try_canonicalize_minmax_select(
     func: &Function,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     seen_stamp: &mut Vec<u32>,
     use_stamp: &mut u32,
     cond: ValueId,
@@ -6177,7 +6367,7 @@ fn try_canonicalize_minmax_select(
     }
 
     // Only mutate the `icmp` in-place when `cond` currently has a single live use.
-    let u = users.get_or_insert_with(|| build_user_lists(func));
+    let u = users.get_or_build(func);
     if count_live_uses_with_users(func, u, seen_stamp, use_stamp, cond) != 1 {
         return None;
     }
@@ -6254,13 +6444,13 @@ fn extract_i1_or_const(func: &Function, v: ValueId) -> Option<BoolArg> {
 
 fn pair_only_extracts_lane0(
     func: &Function,
-    users: &mut Option<Vec<Vec<InstId>>>,
+    users: &mut LazyUsers,
     pair: ValueId,
 ) -> bool {
     if pair.is_invalid() {
         return false;
     }
-    let u = users.get_or_insert_with(|| build_user_lists(func));
+    let u = users.get_or_build(func);
     if pair.index() >= u.len() {
         return true;
     }
@@ -6327,22 +6517,6 @@ fn record_user(users: &mut Vec<Vec<InstId>>, v: ValueId, iid: InstId) {
     if list.last().copied() != Some(iid) {
         list.push(iid);
     }
-}
-
-fn build_user_lists(func: &Function) -> Vec<Vec<InstId>> {
-    let mut users: Vec<Vec<InstId>> = vec![Vec::new(); func.values.len()];
-    for bi in 0..func.blocks.len() {
-        let mut iid = func.blocks[bi].first_inst;
-        while iid.is_valid() {
-            let next = func.inst_links[iid.index()].next;
-            let inst = func.insts[iid.index()];
-            for_each_inst_value_use(func, &inst, |v| {
-                record_user(&mut users, v, iid);
-            });
-            iid = next;
-        }
-    }
-    users
 }
 
 fn count_live_uses_with_users(

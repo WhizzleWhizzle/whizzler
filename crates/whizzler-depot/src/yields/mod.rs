@@ -153,13 +153,74 @@ mod run {
         }
     }
 
+    /// Maximum bytes read from `<real>.wzid`.
+    const WZID_LIMIT_BYTES: u64 = 1024;
+    const WZID_HEAD: &str = "wzid 1";
+
+    /// Reuses `<real>.wzid`'s SHA-256 `HexKey` when `<real>` is a regular file and all
+    /// five stat fields `(dev, ino, len, mod_ns, chg_ns)` match exactly (never following
+    /// symlinks). Any mismatch—including an in-place same-size, same-mtime overwrite that
+    /// advances `ctime`—returns `None` so callers fall back to `digest_file(real)`.
+    #[cfg(unix)]
+    fn read_wzid_sha(real: &Path) -> Option<HexKey> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(real).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let len = meta.len();
+        let mod_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        let chg_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+
+        let mut direct = real.as_os_str().to_os_string();
+        direct.push(".wzid");
+        let mut file = open_unfollowed(&PathBuf::from(direct)).ok()?;
+        let wzid_meta = file.metadata().ok()?;
+        if !wzid_meta.is_file() || wzid_meta.len() > WZID_LIMIT_BYTES {
+            return None;
+        }
+        let bytes = read_capped(&mut file, WZID_LIMIT_BYTES).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != WZID_HEAD {
+            return None;
+        }
+        let sha = HexKey::parse(lines.next()?.strip_prefix("sha ")?)?;
+        let _unit = lines.next()?.strip_prefix("unit ")?;
+        let _complete = lines.next()?.strip_prefix("complete ")?;
+        let mut fields = lines.next()?.strip_prefix("stamp ")?.split(' ');
+        if lines.next().is_some() {
+            return None;
+        }
+        let rec_dev: u64 = fields.next()?.parse().ok()?;
+        let rec_ino: u64 = fields.next()?.parse().ok()?;
+        let rec_len: u64 = fields.next()?.parse().ok()?;
+        let rec_mod_ns: i128 = fields.next()?.parse().ok()?;
+        let rec_chg_ns: i128 = fields.next()?.parse().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        (rec_dev == dev && rec_ino == ino && rec_len == len && rec_mod_ns == mod_ns && rec_chg_ns == chg_ns)
+            .then_some(sha)
+    }
+
+    #[cfg(not(unix))]
+    fn read_wzid_sha(_real: &Path) -> Option<HexKey> {
+        None
+    }
+
     fn prepare(real: &Path, root: &Path) -> Option<Job> {
         if !cfg!(unix) || !cache_switched_on() || root_moved(root) || inspect_root(root) != RootState::Ready {
             return None;
         }
         let out_dir = std::env::var_os(ENV_OUT_DIR)?;
         let manifest_dir = std::env::var_os(ENV_CARGO_MANIFEST_DIR)?;
-        let (real_sha, _) = digest_file(real).ok()?;
+        let real_sha = match read_wzid_sha(real) {
+            Some(sha) => sha,
+            None => digest_file(real).ok()?.0,
+        };
         let target_envs = [std::env::var_os(ENV_CARGO_TARGET_DIR), std::env::var_os(ENV_CARGO_BUILD_TARGET_DIR)];
         let target_envs: Vec<Option<&OsStr>> = target_envs.iter().map(|v| v.as_deref()).collect();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&manifest_dir));
@@ -545,6 +606,76 @@ mod run {
             let card = YieldCard::decode(&std::fs::read(staged.join(CARD_LEAF)).unwrap()).unwrap();
             assert_eq!(card.package, "demo");
             assert!(std::fs::read_to_string(staged.join(PRINTOUT_LEAF)).unwrap().contains("G=@@wz.out-dir@@/g.rs"));
+        }
+
+        #[test]
+        fn yields_reuses_matching_wzid_and_rejects_same_size_same_mtime_overwrite() {
+            use std::os::unix::fs::MetadataExt;
+
+            let base = scratch_dir("yields-wzid");
+            let write_wzid_text = |wzid_path: &Path, sha: &HexKey, meta: &std::fs::Metadata| {
+                let mod_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+                let chg_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+                let body = format!(
+                    "wzid 1\nsha {sha}\nunit -\ncomplete 0\nstamp {} {} {} {} {}\n",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    mod_ns,
+                    chg_ns,
+                );
+                std::fs::write(wzid_path, body).unwrap();
+            };
+
+            // 1. Direct `<real>.wzid` matches exact 5-field stamp (sentinel SHA proves no re-hash).
+            let real = base.join("build_script_build-1.wz-inner");
+            std::fs::write(&real, b"#!/bin/sh\nexit 0\n").unwrap();
+            let orig_meta = std::fs::symlink_metadata(&real).unwrap();
+            let orig_mtime = orig_meta.modified().unwrap();
+            let sentinel = HexKey::parse(&"a".repeat(64)).unwrap();
+            let direct_wzid = base.join("build_script_build-1.wz-inner.wzid");
+            let sibling_wzid = base.join("build_script_build-1.wzid");
+            write_wzid_text(&direct_wzid, &sentinel, &orig_meta);
+            write_wzid_text(&sibling_wzid, &sentinel, &orig_meta);
+            assert_eq!(read_wzid_sha(&real), Some(sentinel));
+
+            // 2. In-place same-size, same-mtime overwrite (advancing only `ctime`) must miss
+            // even when both `<real>.wzid` and sibling `<base>.wzid` are present.
+            std::thread::sleep(Duration::from_millis(20));
+            {
+                let mut f = std::fs::OpenOptions::new().write(true).open(&real).unwrap();
+                f.write_all(b"#!/bin/sh\nexit 9\n").unwrap();
+                f.set_modified(orig_mtime).unwrap();
+            }
+            let after_meta = std::fs::symlink_metadata(&real).unwrap();
+            assert_eq!(after_meta.dev(), orig_meta.dev());
+            assert_eq!(after_meta.ino(), orig_meta.ino());
+            assert_eq!(after_meta.len(), orig_meta.len());
+            assert_eq!(after_meta.mtime(), orig_meta.mtime());
+            assert_eq!(after_meta.mtime_nsec(), orig_meta.mtime_nsec());
+            assert_ne!(
+                (after_meta.ctime(), after_meta.ctime_nsec()),
+                (orig_meta.ctime(), orig_meta.ctime_nsec()),
+                "in-place overwrite must advance ctime"
+            );
+            assert_eq!(
+                read_wzid_sha(&real),
+                None,
+                "same-size same-mtime overwrite advancing only ctime must invalidate .wzid"
+            );
+
+            // 3. Sibling `<base>.wzid` alone (without `<real>.wzid`) must never be trusted.
+            std::fs::remove_file(&direct_wzid).unwrap();
+            let fresh_meta = std::fs::symlink_metadata(&real).unwrap();
+            write_wzid_text(&sibling_wzid, &sentinel, &fresh_meta);
+            assert_eq!(read_wzid_sha(&real), None);
+
+            // 4. Symlink `real` must never reuse `.wzid`.
+            let link = base.join("link.wz-inner");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let target_meta = std::fs::metadata(&link).unwrap();
+            write_wzid_text(&base.join("link.wz-inner.wzid"), &sentinel, &target_meta);
+            assert_eq!(read_wzid_sha(&link), None);
         }
     }
 }

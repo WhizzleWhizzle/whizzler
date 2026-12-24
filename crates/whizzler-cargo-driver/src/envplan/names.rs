@@ -97,6 +97,10 @@ pub const TC_HOST: &str = "__WHIZZLER_TC_HOST";
 pub const TC_BOOTSTRAP: &str = "__WHIZZLER_TC_BOOTSTRAP";
 pub const GEN_DYLIB: &str = "__WHIZZLER_GEN_DYLIB";
 pub const GEN_ENGINE: &str = "__WHIZZLER_GEN_ENGINE";
+/// Cached 64-char lowercase hex BLAKE3 digest of the active backend plugin binary.
+pub const BACKEND_BLAKE3: &str = "__WHIZZLER_BACKEND_BLAKE3";
+/// Cached resolved macOS Xcode/CLT `clang` path to bypass `/usr/bin/cc` (`xcrun`) and cc-alias.
+pub const MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
 pub const GEN_EH: &str = "__WHIZZLER_GEN_EH";
 pub const GEN_EH_MSVC: &str = "__WHIZZLER_GEN_EH_MSVC";
 pub const GEN_FOREIGN: &str = "__WHIZZLER_GEN_FOREIGN";
@@ -262,6 +266,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(POOL_OFF, "off", "Turn off the whizzlerd pool; every unit spawns rustc"),
     knob(POOL_SIZE, "CPUs, 2-8", "Pool workers per lane, 1-32"),
     knob(POOL_EXE, "discovered", "The whizzlerd executable to use"),
+    knob(POOL_COLD, "off", "Route cold builds through the whizzlerd pool instead of direct rustc"),
     knob(HOTEDIT_OFF, "off", "Never skip Cargo for a fast edit"),
     knob(HOTEDIT_EXPLAIN, "off", "Explain fast-edit hits and misses"),
     knob(HOTEDIT_PRUNE_OFF, "off", "Compile whole bodies in fast-edit compiles"),
@@ -304,7 +309,7 @@ mod tests {
 
     #[test]
     fn names_internal_markers_keep_the_double_underscore() {
-        for name in [ROLE_WRAPPER, ROLE_RUSTDOC, ROLE_LINK, ROLE_CC, CACHE_ROOT, CACHE_BYPASS, CC_OBJDIR, SESSION] {
+        for name in [ROLE_WRAPPER, ROLE_RUSTDOC, ROLE_LINK, ROLE_CC, CACHE_ROOT, CACHE_BYPASS, CC_OBJDIR, SESSION, BACKEND_BLAKE3, MACOS_LINKER] {
             assert!(name.starts_with(HANDOFF_FAMILY), "{name}");
         }
     }

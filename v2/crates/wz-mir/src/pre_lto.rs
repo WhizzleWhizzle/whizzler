@@ -9,8 +9,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, DataId, EhAux, EhClause, FuncEntry, FuncId, Function,
     GlobalRef, InstFlags, Linkage, Module, Opcode, Signature, TypeId, Visibility, decode_module,
-    encode_module,
 };
+use wz_ir::codec::encode_module_into;
+#[cfg(test)]
+use wz_ir::encode_module;
 use wz_runtime::lto_envelope::{
     LtoEnvelopeRef, RecordKind, WZLT_HEADER_SIZE, WZLT_MAGIC, WZLT_RECORD_HEADER_SIZE,
     WZLT_VERSION_1,
@@ -1696,32 +1698,23 @@ fn write_wzlt_record(
 }
 
 /// Streams a complete deterministic BLAKE3-verified `WZLT` v1 envelope into a single
-/// pre-sized buffer with zero metadata cloning and zero intermediate record `Vec`s.
+/// buffer with zero metadata cloning and zero intermediate `WZIR` / record `Vec` copies.
 fn encode_wzlt_bundle_with_meta_ref(
     ir: &Module,
     meta: &WzModuleMetaRef<'_>,
     is_thin: bool,
 ) -> Result<Vec<u8>, String> {
-    let wzir_bytes = encode_module(ir);
-
     let mut flags = if is_thin { WZLT_FLAG_THIN_LTO } else { 0 };
     if meta.pre_lto_optimized {
         flags |= WZLT_FLAG_PRE_LTO_DONE;
     }
     let record_count: u32 = if is_thin { 4 } else { 3 };
-    let est_meta = 64 + meta.module_name.len() + meta.extern_data.len() * 4;
-    let est_cap = WZLT_HEADER_SIZE
-        + WZLT_RECORD_HEADER_SIZE * (record_count as usize)
-        + wzir_bytes.len()
-        + est_meta
-        + 1024;
-    let mut out = Vec::with_capacity(est_cap);
+    let mut out = Vec::with_capacity(WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE);
     out.resize(WZLT_HEADER_SIZE, 0);
 
     write_wzlt_record(&mut out, RecordKind::WzirBitcode, 0, |buf| {
-        buf.extend_from_slice(&wzir_bytes);
+        encode_module_into(ir, buf);
     });
-    drop(wzir_bytes);
 
     write_wzlt_record(&mut out, RecordKind::TargetMeta, 0, |buf| {
         encode_target_meta_binary(meta, is_thin, buf);
