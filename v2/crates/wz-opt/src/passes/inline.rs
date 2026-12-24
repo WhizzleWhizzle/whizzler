@@ -636,8 +636,9 @@ fn inline_into_caller(
                     && !summary.is_drop_glue
                     && !is_cold_heavy
                     && callee.meta.inline_hint
-                    && non_cold_insts <= 165
-                    && callee_inst_count <= 320;
+                    && caller_site_count <= 3
+                    && non_cold_insts <= 210
+                    && callee_inst_count <= 420;
                 // Caller total-size cap: `640` on general `Tier::Default` sites, `1600` on
                 // `Tier::Hot` (non-leaf), small (`<= 320` inst) single-caller internal helpers,
                 // and small `inline_hint` non-cold helpers inside recursive non-cold callers
@@ -702,12 +703,34 @@ fn inline_into_caller(
                     && summary.cold_panic_blocks >= 3
                     && callee_inst_count > 100;
                 let is_bloat_callee = is_large_switch_callee || is_panic_dense_callee;
+                let callee_is_nounwind = if invoke_targets.is_some()
+                    && !is_bloat_callee
+                    && !crate::optimize_for_size(cfg.level)
+                {
+                    let tainted = interposable_tainted
+                        .get_or_insert_with(|| compute_interposable_unwind_taint(module));
+                    if is_direct_leaf_nounwind(module, callee_id, tainted) {
+                        true
+                    } else {
+                        analyses.set_extern_nounwind(cfg.extern_nounwind.clone());
+                        if (any_inlined || changed) && analyses.effects_if_cached().is_none() {
+                            analyses.invalidate_module(
+                                PreservedAnalyses::EFFECTS
+                                    .union(PreservedAnalyses::FUNC_CACHES_MANAGED),
+                            );
+                        }
+                        let effects = analyses.effects(module);
+                        is_callee_guaranteed_nounwind(module, callee_id, Some(effects), tainted)
+                    }
+                } else {
+                    false
+                };
                 let allow_rec_hint_discount = cfg.level == OptLevel::Aggressive
                     && is_rec_hint_helper
-                    && invoke_targets.is_none();
+                    && (invoke_targets.is_none() || callee_is_nounwind);
                 let no_cold_discount = is_bloat_callee
                     || crate::optimize_for_size(cfg.level)
-                    || invoke_targets.is_some()
+                    || (invoke_targets.is_some() && !callee_is_nounwind)
                     || (!allow_rec_hint_discount
                         && ((callee_inst_count > 200 && call_site_tier != Tier::Hot)
                             || (caller_site_count >= 3
@@ -767,8 +790,8 @@ fn inline_into_caller(
                 } else if cfg.level == OptLevel::Aggressive && is_rec_hint_helper {
                     // Allow small non-cold-heavy `#[inline]` helpers (e.g. `Number::serialize`)
                     // into non-cold recursive callers (e.g. `Value::serialize`) even with
-                    // multiple monomorphized callers.
-                    threshold = threshold.max(480);
+                    // up to 3 monomorphized callers.
+                    threshold = threshold.max(560);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && !is_bloat_callee
@@ -778,7 +801,7 @@ fn inline_into_caller(
                         && caller_site_count <= 2
                         && ((call_site_tier == Tier::Hot && callee_inst_count <= 320)
                             || (call_site_tier == Tier::Default
-                                && non_cold_insts <= 170
+                                && non_cold_insts <= 175
                                 && callee_inst_count <= 240
                                 && callee.meta.linkage != Linkage::AvailableExternally)))
                         || (summary.has_calls
@@ -800,9 +823,9 @@ fn inline_into_caller(
                                         || const_int_of(caller, v).is_some()
                                 })))
                 {
-                    // Single-/dual-caller pure call-free leaf helper (`<= 320` Hot / `<= 160` Default,
+                    // Single-/dual-caller pure call-free leaf helper (`<= 320` Hot / `<= 175` Default,
                     // e.g. `zmij::to_decimal<f64>` taking `f64`) OR genuinely small cold-call-only helper
-                    // (`<= 80` non-cold insts, `<= 160` Default / `<= 450` Hot total insts) taking a
+                    // (`<= 80` non-cold insts, `<= 200` Default / `<= 450` Hot total insts) taking a
                     // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
@@ -817,9 +840,14 @@ fn inline_into_caller(
                     } else {
                         0
                     };
-                let apply_multi_caller_penalty = caller_site_count >= 3
+                let apply_multi_caller_penalty = (caller_site_count >= 3
                     && cost_insts > 80
-                    && (is_cold_heavy || cost_insts > 180);
+                    && (is_cold_heavy || cost_insts > 180))
+                    || (call_site_tier == Tier::Default
+                        && ((caller_site_count >= 5 && cost_insts > 55)
+                            || (!callee.meta.inline_hint
+                                && caller_site_count >= 4
+                                && cost_insts > 40)));
                 let bloat_penalty: u32 = if is_bloat_callee { 240 } else { 0 };
                 // Cap repetitive non-hot non-hint inlining bloat in very large callers
                 // (`User::visit_map`, `Vec<Price>::visit_seq`, `serialize_entry`).

@@ -15,6 +15,8 @@ use wz_ir::{
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
 
+use crate::Tier;
+
 use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with};
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
@@ -76,7 +78,12 @@ impl ModulePass for ConstSpecializePass {
                 continue;
             }
             for bi in 0..caller.blocks.len() {
-                for iid in caller.block_insts(BlockId::from_usize(bi)) {
+                if caller.blocks[bi].cold {
+                    continue;
+                }
+                let bb = BlockId::from_usize(bi);
+                let mut checked_cold_tier = false;
+                for iid in caller.block_insts(bb) {
                     let inst = caller.insts[iid.index()];
                     if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
                         continue;
@@ -120,6 +127,17 @@ impl ModulePass for ConstSpecializePass {
                         }
                     }
                     if types_match && !spec_args.is_empty() {
+                        if cfg.cold_tier_enabled && !checked_cold_tier {
+                            checked_cold_tier = true;
+                            if analyses
+                                .func_cache(caller_id)
+                                .cold_tiers(caller, Some(module))
+                                .tier(bb)
+                                == Tier::Cold
+                            {
+                                break;
+                            }
+                        }
                         candidates.push((caller_id, iid, callee_id, spec_args));
                     }
                 }

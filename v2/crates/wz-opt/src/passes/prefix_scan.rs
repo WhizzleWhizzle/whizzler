@@ -32,6 +32,54 @@ use crate::pipeline::{
     allow_loop_expansion,
 };
 
+fn has_select_icmp_candidate(func: &Function) -> bool {
+    func.blocks.len() >= 2
+        && (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = func.insts[iid.index()];
+                if inst.op != Opcode::Select {
+                    return false;
+                }
+                let ops = func.inst_raw_operands(&inst);
+                if ops.len() < 3 {
+                    return false;
+                }
+                let cond = ValueId::new(ops[0]);
+                let Some(meta) = func.value_meta(cond) else {
+                    return false;
+                };
+                !meta.flags.contains(ValueFlags::IS_PARAM)
+                    && func
+                        .insts
+                        .get(meta.def as usize)
+                        .is_some_and(|c| c.op == Opcode::ICmp)
+            })
+        })
+}
+
+fn has_prefix_scan_candidate_loop(func: &Function, loops: &[LoopInfo]) -> bool {
+    loops.iter().any(|lp| {
+        if !lp.children.is_empty() {
+            return false;
+        }
+        let mut has_sel = false;
+        let mut has_load_or_add = false;
+        for &bb in &lp.blocks {
+            for iid in func.block_insts(bb) {
+                match func.insts[iid.index()].op {
+                    Opcode::Select => has_sel = true,
+                    Opcode::Load | Opcode::Add => has_load_or_add = true,
+                    _ => {}
+                }
+                if has_sel && has_load_or_add {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
 /// Returns `true` if `func` contains at least one loop matching `PrefixScanPass`.
 pub(crate) fn can_vectorize_prefix_scan(
     func: &Function,
@@ -39,10 +87,10 @@ pub(crate) fn can_vectorize_prefix_scan(
     cfg: &OptPipelineConfig,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
-    if func.blocks.is_empty()
-        || analyses.loop_forest(func).loops.is_empty()
-        || func.aux_shuffles.len() + 32 >= u16::MAX as usize
-    {
+    if !has_select_icmp_candidate(func) || func.aux_shuffles.len() + 32 >= u16::MAX as usize {
+        return false;
+    }
+    if !has_prefix_scan_candidate_loop(func, &analyses.loop_forest(func).loops) {
         return false;
     }
     let cfg_info = analyses.cfg(func).clone();
@@ -75,17 +123,11 @@ impl FunctionPass for PrefixScanPass {
         if func.blocks.is_empty()
             || func.name.ends_with(".__wz_v3")
             || func.name.ends_with(".__wz_v2")
+            || !has_select_icmp_candidate(func)
         {
             return Ok(PreservedAnalyses::ALL);
         }
-        let has_select = (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi))
-                .any(|iid| func.insts[iid.index()].op == Opcode::Select)
-        });
-        if !has_select {
-            return Ok(PreservedAnalyses::ALL);
-        }
-        if analyses.loop_forest(func).loops.is_empty() {
+        if !has_prefix_scan_candidate_loop(func, &analyses.loop_forest(func).loops) {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -97,7 +139,7 @@ impl FunctionPass for PrefixScanPass {
             if func.aux_shuffles.len() + 32 >= u16::MAX as usize {
                 break;
             }
-            if analyses.loop_forest(func).loops.is_empty() {
+            if !has_prefix_scan_candidate_loop(func, &analyses.loop_forest(func).loops) {
                 break;
             }
             let cfg_info = analyses.cfg(func).clone();

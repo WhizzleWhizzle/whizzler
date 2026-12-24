@@ -1073,6 +1073,13 @@ fn is_externally_visible_linkage(linkage: Linkage) -> bool {
     )
 }
 
+fn has_inline_asm(func: &Function) -> bool {
+    (0..func.blocks.len()).any(|bi| {
+        func.block_insts(BlockId::from_usize(bi))
+            .any(|iid| func.insts[iid.index()].op == Opcode::InlineAsm)
+    })
+}
+
 fn live_inst_count_at_least(func: &Function, min_insts: usize) -> bool {
     let cfg = CfgInfo::compute(func);
     let mut inst_count = 0usize;
@@ -1203,6 +1210,12 @@ fn collect_actually_addr_taken_funcs(module: &Module) -> FxHashSet<FuncId> {
         addr_taken.insert(alias.target);
     }
     for data in &module.data_objects {
+        if data.name.starts_with("__wz_vtable_")
+            && data.section == DataSection::Rodata
+            && !data.writable
+        {
+            continue;
+        }
         for reloc in &data.relocs {
             if let GlobalRef::Func(fid) = reloc.target {
                 addr_taken.insert(fid);
@@ -1355,7 +1368,8 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
                 && (is_size_opt
                     || (is_speed_opt
                         && !dup_fn.meta.always_inline
-                        && live_inst_count_at_least(dup_fn, 12)))
+                        && live_inst_count_at_least(dup_fn, 5)
+                        && (!has_inline_asm(dup_fn) || live_inst_count_at_least(dup_fn, 12))))
             {
                 thunk_map.insert(dup_id, canon_id);
                 touched_canons.insert(canon_id);
@@ -2446,5 +2460,38 @@ mod tests {
                 "functions referencing identical Internal {p1}/{p2} rodata must fold"
             );
         }
+    }
+
+    #[test]
+    fn wz_vtable_reloc_does_not_pin_local_addr_sig_as_addr_taken() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let f1 = build_add_const_fn(&mut mb, "vt_a", 19, true, Linkage::Internal);
+        let f2 = build_add_const_fn(&mut mb, "vt_b", 19, true, Linkage::Internal);
+        let f3 = build_add_const_fn(&mut mb, "vt_c", 19, true, Linkage::Internal);
+        let f4 = build_add_const_fn(&mut mb, "vt_d", 19, true, Linkage::Internal);
+        let vt = mb.add_data("__wz_vtable_demo", 8, wz_ir::DataSection::Rodata, vec![0u8; 16]);
+        mb.add_data_reloc(vt, 0, GlobalRef::Func(f1), 0);
+        mb.add_data_reloc(vt, 8, GlobalRef::Func(f2), 0);
+        let other1 = mb.add_data("user_table_1", 8, wz_ir::DataSection::Rodata, vec![0u8; 8]);
+        mb.add_data_reloc(other1, 0, GlobalRef::Func(f3), 0);
+        let other2 = mb.add_data("user_table_2", 8, wz_ir::DataSection::Rodata, vec![0u8; 8]);
+        mb.add_data_reloc(other2, 0, GlobalRef::Func(f4), 0);
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_module_pass(BisimulationIcfPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        // `vt_a` and `vt_b` (only referenced by `__wz_vtable_*`) merge away directly;
+        // `vt_c` and `vt_d` (referenced by non-vtable user tables, < 5 insts) stay distinct.
+        assert_eq!(module.functions.len(), 2);
+        assert!(module.find_func_by_name("vt_a").is_none());
+        assert!(module.find_func_by_name("vt_b").is_none());
+        assert!(module.find_func_by_name("vt_c").is_some());
+        assert!(module.find_func_by_name("vt_d").is_some());
     }
 }

@@ -499,6 +499,19 @@ impl FunctionPass for SccpPass {
             continue;
         }
         let bb = BlockId::from_usize(bi);
+        let has_const_in_bb = func.block_insts(bb).any(|iid| {
+            let inst = func.insts[iid.index()];
+            inst.result.is_valid()
+                && inst.result.index() < num_vals
+                && !matches!(inst.op, Opcode::ConstInt | Opcode::ConstZero)
+                && !inst.op.is_terminator()
+                && !inst.op.is_eh_pad()
+                && matches!(lattice[inst.result.index()], Lattice::Const(..))
+                && func.value_type(inst.result).is_some_and(TypeId::is_int)
+        });
+        if !has_const_in_bb {
+            continue;
+        }
         let insts_in_bb: Vec<InstId> = func.block_insts(bb).collect();
         for iid in insts_in_bb {
             let inst = func.insts[iid.index()];
@@ -713,29 +726,27 @@ fn fold_correlated_eq_phis(
             let Some(width) = func.value_type(inst.result).and_then(|t| t.int_bits()) else {
                 continue;
             };
-            let incomings = func.phi_incomings(&inst);
-            if incomings.len() < 2 {
-                continue;
-            }
+            let mut inc_count = 0usize;
             let mut non_const_val: Option<ValueId> = None;
             let mut has_const = false;
             let mut ok = true;
-            for &(_, v) in &incomings {
-                if v == inst.result {
-                    continue;
+            func.for_each_phi_incoming(&inst, |_, v| {
+                inc_count += 1;
+                if !ok || v == inst.result {
+                    return;
                 }
                 if const_int_of(func, v).is_some() {
                     has_const = true;
                 } else if let Some(prev) = non_const_val {
                     if prev != v {
                         ok = false;
-                        break;
                     }
                 } else {
                     non_const_val = Some(v);
                 }
-            }
-            if ok
+            });
+            if inc_count >= 2
+                && ok
                 && has_const
                 && let Some(x) = non_const_val
             {
@@ -747,36 +758,34 @@ fn fold_correlated_eq_phis(
         return false;
     }
 
-    let cfg_info = analyses.cfg(func).clone();
-    let dom = analyses.dom_tree(func).clone();
     let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut dead_phis: Vec<InstId> = Vec::new();
-
-    for (bb, phi_iid, x, width) in candidate_phis {
-        let inst = func.insts[phi_iid.index()];
-        if !val_strictly_dominates_block(func, &dom, x, bb) {
-            continue;
-        }
-        let incomings = func.phi_incomings(&inst);
-        let mut all_proven = true;
-        for &(pred, v) in &incomings {
-            if v == x || v == inst.result {
+    {
+        let (cfg_info, dom) = analyses.cfg_and_dom(func);
+        for (bb, phi_iid, x, width) in candidate_phis {
+            let inst = func.insts[phi_iid.index()];
+            if !val_strictly_dominates_block(func, dom, x, bb) {
                 continue;
             }
-            let Some((c, c_width)) = const_int_of(func, v) else {
-                all_proven = false;
-                break;
-            };
-            if c_width != width
-                || !edge_proves_val_eq_const(func, &cfg_info, &dom, pred, bb, x, c, width)
-            {
-                all_proven = false;
-                break;
+            let mut all_proven = true;
+            func.for_each_phi_incoming(&inst, |pred, v| {
+                if !all_proven || v == x || v == inst.result {
+                    return;
+                }
+                let Some((c, c_width)) = const_int_of(func, v) else {
+                    all_proven = false;
+                    return;
+                };
+                if c_width != width
+                    || !edge_proves_val_eq_const(func, cfg_info, dom, pred, bb, x, c, width)
+                {
+                    all_proven = false;
+                }
+            });
+            if all_proven {
+                replacements.insert(inst.result, x);
+                dead_phis.push(phi_iid);
             }
-        }
-        if all_proven {
-            replacements.insert(inst.result, x);
-            dead_phis.push(phi_iid);
         }
     }
 

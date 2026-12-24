@@ -42,6 +42,14 @@ impl FunctionPass for LicmPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let has_jump_preheader = analyses.loop_forest(func).loops.iter().any(|lp| {
+            lp.preheader
+                .is_some_and(|ph| preheader_jump_terminator(func, ph, lp.header).is_some())
+        });
+        if !has_jump_preheader {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
         let cfg_info = analyses.cfg(func).clone();
         let dom = analyses.dom_tree(func).clone();
         let loops = analyses.loop_forest(func).clone();

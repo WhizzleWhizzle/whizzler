@@ -2891,106 +2891,83 @@ fn emit_rewind_4w_idx(
     vec_width_bytes: u32,
     iv_ty: TypeId,
 ) -> (BlockId, ValueId) {
-    if vec_width_bytes == 16 {
-        em.bb = cold_rewind_entry;
-        let k0 = em.vec_movemask(m0, TypeId::I16);
-        let k1 = em.vec_movemask(m1, TypeId::I16);
-        let k2 = em.vec_movemask(m2, TypeId::I16);
-        let k3 = em.vec_movemask(m3, TypeId::I16);
-        let k0_64 = em.cast(Opcode::ZExt, k0, TypeId::I64);
-        let k1_64 = em.cast(Opcode::ZExt, k1, TypeId::I64);
-        let k2_64 = em.cast(Opcode::ZExt, k2, TypeId::I64);
-        let k3_64 = em.cast(Opcode::ZExt, k3, TypeId::I64);
-        let sh16 = em.const_int(TypeId::I64, 16);
-        let sh32 = em.const_int(TypeId::I64, 32);
-        let sh48 = em.const_int(TypeId::I64, 48);
-        let s1 = em.binop(Opcode::Shl, InstFlags::NONE, k1_64, sh16);
-        let s2 = em.binop(Opcode::Shl, InstFlags::NONE, k2_64, sh32);
-        let s3 = em.binop(Opcode::Shl, InstFlags::NONE, k3_64, sh48);
-        let lo = em.binop(Opcode::Or, InstFlags::NONE, k0_64, s1);
-        let hi = em.binop(Opcode::Or, InstFlags::NONE, s2, s3);
-        let k64 = em.binop(Opcode::Or, InstFlags::NONE, lo, hi);
-        let tz64 = em.unop(Opcode::Ctz, InstFlags::NONE, k64);
-        let tz_iv = if iv_ty == TypeId::I64 {
-            tz64
-        } else {
-            em.cast(Opcode::Trunc, tz64, iv_ty)
-        };
-        let idx = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz_iv);
-        (cold_rewind_entry, idx)
+    let mask_ty = if vec_width_bytes == 16 {
+        TypeId::I16
     } else {
-        let hit0 = em.func.create_block();
-        let rewind_1 = em.func.create_block();
-        let hit1 = em.func.create_block();
-        let rewind_2 = em.func.create_block();
-        let hit2 = em.func.create_block();
-        let rewind_3 = em.func.create_block();
-        let cold_rewind_done = em.func.create_block();
-        for b in [
-            hit0,
-            rewind_1,
-            hit1,
-            rewind_2,
-            hit2,
-            rewind_3,
-            cold_rewind_done,
-        ] {
-            em.func.blocks[b.index()].cold = true;
-        }
-
-        em.bb = cold_rewind_entry;
-        let k0 = em.vec_movemask(m0, TypeId::I32);
-        let nz0 = em.icmp(ICmpPred::Ne, k0, zero_mask, TypeId::I1);
-        em.branch(nz0, hit0, rewind_1);
-
-        em.bb = hit0;
-        let tz0 = em.unop(Opcode::Ctz, InstFlags::NONE, k0);
-        let tz0_iv = widen_movemask_to_iv(em, tz0, TypeId::I32, iv_ty);
-        let idx0 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz0_iv);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_1;
-        let k1 = em.vec_movemask(m1, TypeId::I32);
-        let nz1 = em.icmp(ICmpPred::Ne, k1, zero_mask, TypeId::I1);
-        em.branch(nz1, hit1, rewind_2);
-
-        em.bb = hit1;
-        let tz1 = em.unop(Opcode::Ctz, InstFlags::NONE, k1);
-        let tz1_iv = widen_movemask_to_iv(em, tz1, TypeId::I32, iv_ty);
-        let c32 = em.const_int(iv_ty, 32);
-        let off1 = em.binop(Opcode::Add, InstFlags::NONE, tz1_iv, c32);
-        let idx1 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off1);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_2;
-        let k2 = em.vec_movemask(m2, TypeId::I32);
-        let nz2 = em.icmp(ICmpPred::Ne, k2, zero_mask, TypeId::I1);
-        em.branch(nz2, hit2, rewind_3);
-
-        em.bb = hit2;
-        let tz2 = em.unop(Opcode::Ctz, InstFlags::NONE, k2);
-        let tz2_iv = widen_movemask_to_iv(em, tz2, TypeId::I32, iv_ty);
-        let c64 = em.const_int(iv_ty, 64);
-        let off2 = em.binop(Opcode::Add, InstFlags::NONE, tz2_iv, c64);
-        let idx2 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off2);
-        em.jump(cold_rewind_done);
-
-        em.bb = rewind_3;
-        let k3 = em.vec_movemask(m3, TypeId::I32);
-        let tz3 = em.unop(Opcode::Ctz, InstFlags::NONE, k3);
-        let tz3_iv = widen_movemask_to_iv(em, tz3, TypeId::I32, iv_ty);
-        let c96 = em.const_int(iv_ty, 96);
-        let off3 = em.binop(Opcode::Add, InstFlags::NONE, tz3_iv, c96);
-        let idx3 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off3);
-        em.jump(cold_rewind_done);
-
-        em.bb = cold_rewind_done;
-        let (_, merged_idx) = em.phi(
-            iv_ty,
-            &[(hit0, idx0), (hit1, idx1), (hit2, idx2), (rewind_3, idx3)],
-        );
-        (cold_rewind_done, merged_idx)
+        TypeId::I32
+    };
+    let step = u128::from(vec_width_bytes);
+    let hit0 = em.func.create_block();
+    let rewind_1 = em.func.create_block();
+    let hit1 = em.func.create_block();
+    let rewind_2 = em.func.create_block();
+    let hit2 = em.func.create_block();
+    let rewind_3 = em.func.create_block();
+    let cold_rewind_done = em.func.create_block();
+    for b in [
+        hit0,
+        rewind_1,
+        hit1,
+        rewind_2,
+        hit2,
+        rewind_3,
+        cold_rewind_done,
+    ] {
+        em.func.blocks[b.index()].cold = true;
     }
+
+    em.bb = cold_rewind_entry;
+    let k0 = em.vec_movemask(m0, mask_ty);
+    let nz0 = em.icmp(ICmpPred::Ne, k0, zero_mask, TypeId::I1);
+    em.branch(nz0, hit0, rewind_1);
+
+    em.bb = hit0;
+    let tz0 = em.unop(Opcode::Ctz, InstFlags::NONE, k0);
+    let tz0_iv = widen_movemask_to_iv(em, tz0, mask_ty, iv_ty);
+    let idx0 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, tz0_iv);
+    em.jump(cold_rewind_done);
+
+    em.bb = rewind_1;
+    let k1 = em.vec_movemask(m1, mask_ty);
+    let nz1 = em.icmp(ICmpPred::Ne, k1, zero_mask, TypeId::I1);
+    em.branch(nz1, hit1, rewind_2);
+
+    em.bb = hit1;
+    let tz1 = em.unop(Opcode::Ctz, InstFlags::NONE, k1);
+    let tz1_iv = widen_movemask_to_iv(em, tz1, mask_ty, iv_ty);
+    let c1 = em.const_int(iv_ty, step);
+    let off1 = em.binop(Opcode::Add, InstFlags::NONE, tz1_iv, c1);
+    let idx1 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off1);
+    em.jump(cold_rewind_done);
+
+    em.bb = rewind_2;
+    let k2 = em.vec_movemask(m2, mask_ty);
+    let nz2 = em.icmp(ICmpPred::Ne, k2, zero_mask, TypeId::I1);
+    em.branch(nz2, hit2, rewind_3);
+
+    em.bb = hit2;
+    let tz2 = em.unop(Opcode::Ctz, InstFlags::NONE, k2);
+    let tz2_iv = widen_movemask_to_iv(em, tz2, mask_ty, iv_ty);
+    let c2 = em.const_int(iv_ty, step * 2);
+    let off2 = em.binop(Opcode::Add, InstFlags::NONE, tz2_iv, c2);
+    let idx2 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off2);
+    em.jump(cold_rewind_done);
+
+    em.bb = rewind_3;
+    let k3 = em.vec_movemask(m3, mask_ty);
+    let tz3 = em.unop(Opcode::Ctz, InstFlags::NONE, k3);
+    let tz3_iv = widen_movemask_to_iv(em, tz3, mask_ty, iv_ty);
+    let c3 = em.const_int(iv_ty, step * 3);
+    let off3 = em.binop(Opcode::Add, InstFlags::NONE, tz3_iv, c3);
+    let idx3 = em.binop(Opcode::Add, InstFlags::NONE, v4_idx, off3);
+    em.jump(cold_rewind_done);
+
+    em.bb = cold_rewind_done;
+    let (_, merged_idx) = em.phi(
+        iv_ty,
+        &[(hit0, idx0), (hit1, idx1), (hit2, idx2), (rewind_3, idx3)],
+    );
+    (cold_rewind_done, merged_idx)
 }
 
 fn emit_cold_byte_and_lut_reloads(
@@ -5523,5 +5500,97 @@ mod tests {
             &cfg,
             &mut cache,
         ));
+    }
+
+    #[test]
+    fn scan_unroll_handles_reversed_ne_loop_bound_and_16b_chunked_rewind() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut buf = vec![b'x'; 200];
+        buf[17] = b'\n';
+        buf[83] = b'\n';
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let data_id = mb.add_data("hay_ne_rev", 16, wz_ir::DataSection::Rodata, buf);
+        let kernel = mb.declare_function(
+            "find_ne_rev",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let ptr = fb.param(0);
+            let len = fb.param(1);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let found_bb = fb.create_block();
+            let not_found_bb = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let nl = fb.const_int(TypeId::I8, u128::from(b'\n'));
+            let neg_one = fb.const_int(TypeId::I64, (-1i64) as u64 as u128);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            // Reversed `len != i_phi` (exercises the fixed second `ICmpPred::Ne` match arm).
+            let cont = fb.icmp(ICmpPred::Ne, len, i_phi);
+            fb.branch(cont, body, not_found_bb);
+
+            fb.switch_to_block(body);
+            let p = fb.ptr_offset(ptr, i_phi);
+            let b = fb.load(p, TypeId::I8, 1);
+            let hit = fb.icmp(ICmpPred::Eq, b, nl);
+            fb.branch(hit, found_bb, latch);
+
+            fb.switch_to_block(latch);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one);
+            fb.add_phi_incoming(i_phi_id, latch, i_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(found_bb);
+            fb.ret(&[i_phi]);
+
+            fb.switch_to_block(not_found_bb);
+            fb.ret(&[neg_one]);
+            fb.finish();
+        }
+        let driver = mb.declare_function(
+            "driver_ne_rev",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let len = fb.param(0);
+            let base = fb.addr_of_data(data_id);
+            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        for len in [0i64, 16, 18, 84, 128, 200] {
+            let after = diff_check_pass(
+                &module,
+                &ScanUnrollPass,
+                driver,
+                &[InterpValue::i64(len)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .expect("reversed Ne scan_unroll must match scalar execution");
+            wz_ir::verify_function(&after, kernel).unwrap();
+            assert!(
+                has_vec_movemask(after.defined_func(kernel).unwrap()),
+                "expected reversed Ne loop to vectorize"
+            );
+        }
     }
 }

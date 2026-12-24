@@ -11,8 +11,8 @@ use wz_target::CallingConv;
 
 use crate::analysis::{CfgInfo, EscapeKind, compute_escape_map};
 use crate::passes::util::{
-    insert_const_int_before, inst_value_uses, mask_bits, remove_phi_incoming, rename_phi_pred,
-    unlink_inst_clean,
+    for_each_inst_value_use, insert_const_int_before, mask_bits, remove_phi_incoming,
+    rename_phi_pred, unlink_inst_clean,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -676,31 +676,21 @@ fn mark_tail_calls(
         return (false, false);
     }
 
-    let eh_pad_blocks: FxHashSet<BlockId> = if function_has_eh(func) {
-        (0..func.blocks.len())
-            .filter_map(|bi| {
-                let bb = BlockId::from_usize(bi);
-                func.block_insts(bb)
-                    .any(|iid| func.insts[iid.index()].op.is_eh_pad())
-                    .then_some(bb)
-            })
-            .collect()
-    } else {
-        FxHashSet::default()
-    };
+    struct TailCand {
+        bi: usize,
+        call_id: InstId,
+        term_id: InstId,
+        merge_bb: Option<BlockId>,
+        merge_ret_inst: Option<Inst>,
+        trailing_lifetime_ends: Vec<InstId>,
+    }
 
-    let escapes = compute_escape_map(func, None);
-    let any_escape = escapes.iter().any(|&e| e != EscapeKind::NoEscape);
-    let escaping_blocks: FxHashSet<BlockId> = if any_escape {
-        collect_slot_escaping_blocks(func, &escapes)
-    } else {
-        FxHashSet::default()
-    };
-    let mut cfg_cache: Option<CfgInfo> = None;
-
-    let use_counts = safe_value_use_counts(func);
-    let mut changed = false;
-    let mut cfg_changed = false;
+    let caller_sret_idx = func
+        .sig
+        .param_attrs
+        .iter()
+        .position(|a| a.kind == ParamKind::SRet);
+    let mut candidates: Vec<TailCand> = Vec::new();
 
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
@@ -723,12 +713,11 @@ fn mark_tail_calls(
                     || target == bb
                     || target.index() >= func.blocks.len()
                     || is_in_eh_region(func, func.blocks[target.index()].region)
-                    || eh_pad_blocks.contains(&target)
                 {
                     continue;
                 }
                 // `merge_bb` must contain ONLY leading `Phi`s, optional `LifetimeEnd`s,
-                // and a terminating `Return`.
+                // and a terminating `Return` (which also rejects any EH pad block).
                 let mut seen_non_phi = false;
                 let mut found_ret: Option<Inst> = None;
                 let mut merge_ok = true;
@@ -783,26 +772,6 @@ fn mark_tail_calls(
             continue;
         }
 
-        // Soundness: reject tail calls inside/reachable from EH pad blocks (even when
-        // lacking an enclosing `RegionKind::EhScope`), while allowing non-EH `Call; Return`
-        // sites in functions that merely contain unrelated cold `Invoke` landing pads.
-        if !eh_pad_blocks.is_empty() {
-            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
-            if any_block_reaches(cfg, &eh_pad_blocks, bb) {
-                continue;
-            }
-        }
-
-        // Soundness: if any local stack slot escapes anywhere in the function, only allow
-        // `TailCall` at `bi` when NO block containing an escaping use of any escaping slot
-        // can reach `bi` (e.g., cold panic/error blocks that never flow to `bi`).
-        if !escaping_blocks.is_empty() {
-            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
-            if any_block_reaches(cfg, &escaping_blocks, bb) {
-                continue;
-            }
-        }
-
         let Some(cd) = func.aux_calls.get(call_inst.aux as usize) else {
             continue;
         };
@@ -840,12 +809,7 @@ fn mark_tail_calls(
         // On x86_64 SysV64/Win64, an `sret` caller must return its `sret` pointer in RAX.
         // Only allow a tail call if the callee also takes `ParamKind::SRet` and receives the
         // caller's exact `sret` parameter value.
-        if let Some(caller_sret_idx) = func
-            .sig
-            .param_attrs
-            .iter()
-            .position(|a| a.kind == ParamKind::SRet)
-        {
+        if let Some(caller_sret_idx) = caller_sret_idx {
             let Some(callee_sret_idx) = csig
                 .param_attrs
                 .iter()
@@ -856,6 +820,78 @@ fn mark_tail_calls(
             if func.inst_raw_operands(&call_inst).get(callee_sret_idx).copied()
                 != func.params.get(caller_sret_idx).map(|v| v.raw())
             {
+                continue;
+            }
+        }
+
+        candidates.push(TailCand {
+            bi,
+            call_id,
+            term_id,
+            merge_bb,
+            merge_ret_inst,
+            trailing_lifetime_ends,
+        });
+    }
+
+    if candidates.is_empty() {
+        return (false, false);
+    }
+
+    let eh_pad_blocks: FxHashSet<BlockId> = if function_has_eh(func) {
+        (0..func.blocks.len())
+            .filter_map(|bi| {
+                let bb = BlockId::from_usize(bi);
+                func.block_insts(bb)
+                    .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+                    .then_some(bb)
+            })
+            .collect()
+    } else {
+        FxHashSet::default()
+    };
+
+    let escapes = compute_escape_map(func, None);
+    let any_escape = escapes.iter().any(|&e| e != EscapeKind::NoEscape);
+    let escaping_blocks: FxHashSet<BlockId> = if any_escape {
+        collect_slot_escaping_blocks(func, &escapes)
+    } else {
+        FxHashSet::default()
+    };
+    let mut cfg_cache: Option<CfgInfo> = None;
+
+    let use_counts = safe_value_use_counts(func);
+    let mut changed = false;
+    let mut cfg_changed = false;
+
+    for cand in candidates {
+        let bb = BlockId::from_usize(cand.bi);
+        let call_id = cand.call_id;
+        let term_id = cand.term_id;
+        let merge_bb = cand.merge_bb;
+        let merge_ret_inst = cand.merge_ret_inst;
+        let call_inst = func.insts[call_id.index()];
+        if call_inst.op != Opcode::Call {
+            continue;
+        }
+        let term_inst = func.insts[term_id.index()];
+
+        // Soundness: reject tail calls inside/reachable from EH pad blocks (even when
+        // lacking an enclosing `RegionKind::EhScope`), while allowing non-EH `Call; Return`
+        // sites in functions that merely contain unrelated cold `Invoke` landing pads.
+        if !eh_pad_blocks.is_empty() {
+            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+            if any_block_reaches(cfg, &eh_pad_blocks, bb) {
+                continue;
+            }
+        }
+
+        // Soundness: if any local stack slot escapes anywhere in the function, only allow
+        // `TailCall` at `bi` when NO block containing an escaping use of any escaping slot
+        // can reach `bi` (e.g., cold panic/error blocks that never flow to `bi`).
+        if !escaping_blocks.is_empty() {
+            let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+            if any_block_reaches(cfg, &escaping_blocks, bb) {
                 continue;
             }
         }
@@ -911,7 +947,7 @@ fn mark_tail_calls(
         if old_res.is_valid() {
             func.value_ranges.retain(|&(v, _)| v != old_res);
         }
-        for lt_id in trailing_lifetime_ends {
+        for lt_id in cand.trailing_lifetime_ends {
             unlink_inst_clean(func, lt_id);
         }
         unlink_inst_clean(func, term_id);
@@ -1043,7 +1079,13 @@ fn collect_slot_escaping_blocks(func: &Function, escapes: &[EscapeKind]) -> FxHa
 }
 
 fn inst_uses_any(func: &Function, inst: &Inst, set: &FxHashSet<ValueId>) -> bool {
-    inst_value_uses(func, inst).iter().any(|v| set.contains(v))
+    let mut found = false;
+    for_each_inst_value_use(func, inst, |v| {
+        if !found && set.contains(&v) {
+            found = true;
+        }
+    });
+    found
 }
 
 /// Returns `true` iff any block in `sources` can reach `target` in `cfg` (including `target` itself).
@@ -1240,9 +1282,7 @@ fn safe_value_use_counts(func: &Function) -> Vec<u32> {
                 | Opcode::Trap
                 | Opcode::LandingPad => {}
                 Opcode::Phi => {
-                    for (_, v) in func.phi_incomings(&inst) {
-                        bump(v);
-                    }
+                    func.for_each_phi_incoming(&inst, |_, v| bump(v));
                 }
                 Opcode::Branch
                 | Opcode::Switch
@@ -2124,6 +2164,56 @@ mod tests {
         let mut fcache = FunctionAnalysisCache::new();
         let preserved = TailRecPass
             .run(module.defined_func_mut(caller).unwrap(), Some(&snap), &cfg, &mut fcache)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::ALL);
+    }
+
+    #[test]
+    fn mark_tail_calls_fast_skips_mismatched_return_sig() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let helper = mb.declare_function(
+            "ret_i32",
+            vec![TypeId::I64],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let _x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let z = fb.const_int(TypeId::I32, 0);
+            fb.ret(&[z]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "ret_i64_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb.call(helper, &[x], TypeId::I32, None, None).unwrap();
+            let w = fb.cast(Opcode::ZExt, r, TypeId::I64);
+            fb.ret(&[w]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let snap = module.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut fcache = FunctionAnalysisCache::new();
+        let preserved = TailRecPass
+            .run(
+                module.defined_func_mut(caller).unwrap(),
+                Some(&snap),
+                &cfg,
+                &mut fcache,
+            )
             .unwrap();
         assert_eq!(preserved, PreservedAnalyses::ALL);
     }

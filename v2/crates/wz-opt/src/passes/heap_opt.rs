@@ -379,7 +379,11 @@ impl FunctionPass for HeapOptPass {
                 }
             }
         }
-        let has_sub_one_and_ult = if func.blocks.len() >= 3 {
+        let has_sub_one_and_ult = if func.blocks.len() >= 3
+            && (0..func.blocks.len()).any(|bi| {
+                func.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| func.insts[iid.index()].op == Opcode::Sub)
+            }) {
             let mut found_rev_cmp = false;
             'scan: for bi in 0..func.blocks.len() {
                 for iid in func.block_insts(BlockId::from_usize(bi)) {
@@ -563,6 +567,28 @@ impl FunctionPass for ColdSlotPromotePass {
         }
         let summary = analyses.heap_opt_summary_arc();
         let summary_ref = summary.as_deref();
+        let has_cold_bb = func.blocks.iter().any(|b| b.cold);
+        let has_cold_callee = !has_cold_bb
+            && func.aux_calls.iter().any(|cd| {
+                let CallTarget::Direct(callee) = cd.target else {
+                    return false;
+                };
+                if let Some(s) = summary_ref {
+                    s.cold_or_no_inline.contains(&callee)
+                        || s.buffer_only_drop_glue.contains(&callee)
+                } else {
+                    module.defined_func(callee).is_some_and(|c| {
+                        c.meta.cold
+                            || c.meta.no_inline
+                            || (c.sig.params.as_slice() == [TypeId::PTR]
+                                && c.sig.returns.is_empty()
+                                && matches!(c.meta.linkage, Linkage::Internal | Linkage::Private))
+                    })
+                }
+            });
+        if !has_cold_bb && !has_cold_callee {
+            return Ok(PreservedAnalyses::ALL);
+        }
         if promote_cold_call_slots(func, module, summary_ref, false) {
             func.recompute_cfg();
             prune_dead_blocks_and_eh_pads(func);
@@ -8471,5 +8497,60 @@ mod tests {
             })
         });
         assert!(has_i32_load, "narrowed clone must contain narrowed I32 Load");
+    }
+
+    #[test]
+    fn cold_slot_promote_fast_skips_without_cold_block_or_cold_callee() {
+        use super::{
+            ColdSlotPromotePass, FunctionAnalysisCache, FunctionPass, HeapOptSummary,
+            PreservedAnalyses,
+        };
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let warm_callee = mb.declare_function(
+            "warm_helper",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(warm_callee);
+            let p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let v = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "warm_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let s = fb.create_slot(24, 8);
+            let p = fb.addr_of_slot(s);
+            fb.store(p, x, 8);
+            let r = fb.call(warm_callee, &[p], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+
+        let summary = std::sync::Arc::new(HeapOptSummary::compute(&module));
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_heap_opt_summary(Some(summary));
+        let mut f = module.defined_func(caller).unwrap().clone();
+        let preserved = ColdSlotPromotePass
+            .run(&mut f, Some(&module), &cfg, &mut fc)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::ALL);
     }
 }

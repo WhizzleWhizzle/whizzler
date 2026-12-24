@@ -39,7 +39,7 @@ impl FunctionPass for FillMemsetPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
+        if func.blocks.len() < 2 {
             return Ok(PreservedAnalyses::ALL);
         }
         let has_store = (0..func.blocks.len()).any(|bi| {
@@ -47,6 +47,15 @@ impl FunctionPass for FillMemsetPass {
                 .any(|iid| func.insts[iid.index()].op == Opcode::Store)
         });
         if !has_store {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let has_candidate_loop = analyses.loop_forest(func).loops.iter().any(|lp| {
+            lp.children.is_empty()
+                && lp.latches.len() == 1
+                && lp.blocks.len() == 2
+                && lp.preheader.is_some()
+        });
+        if !has_candidate_loop {
             return Ok(PreservedAnalyses::ALL);
         }
 

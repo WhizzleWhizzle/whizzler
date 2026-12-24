@@ -230,8 +230,39 @@ impl FunctionPass for GvnPass {
         };
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
-        let escapes = compute_escape_map(func, effects);
-        let param_safe = compute_noalias_param_safe(func, effects);
+        let skip_mem_analyses = func.blocks.len() == 1
+            && !func.block_insts(BlockId::new(0)).any(|iid| {
+                matches!(
+                    func.insts[iid.index()].op,
+                    Opcode::Load
+                        | Opcode::Store
+                        | Opcode::Call
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::Invoke
+                        | Opcode::Memcpy
+                        | Opcode::Memset
+                        | Opcode::Memmove
+                        | Opcode::AtomicLoad
+                        | Opcode::AtomicStore
+                        | Opcode::AtomicRmw
+                        | Opcode::AtomicCmpXchg
+                        | Opcode::VecMaskedLoad
+                        | Opcode::VecMaskedStore
+                        | Opcode::Fence
+                        | Opcode::InlineAsm
+                )
+            });
+        let escapes = if skip_mem_analyses {
+            Vec::new()
+        } else {
+            compute_escape_map(func, effects)
+        };
+        let param_safe = if skip_mem_analyses {
+            Vec::new()
+        } else {
+            compute_noalias_param_safe(func, effects)
+        };
         let heap_escapes = if has_alloc_call {
             compute_heap_alloc_escapes(func, module, effects)
         } else {

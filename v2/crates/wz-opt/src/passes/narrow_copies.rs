@@ -59,35 +59,67 @@ impl FunctionPass for NarrowCopiesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: narrow-copies only targets non-volatile Memcpy or wide Load+Store pairs.
+        // Fast pre-scan: narrow-copies only targets non-volatile Memcpy (const len 1..=65536)
+        // or non-volatile Store of a same-block non-volatile Load (>= 2 B) when there are local
+        // slots or a subsequent Store/Memcpy/Memset in that block.
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let has_slots = !func.slots.is_empty();
         let has_candidate = (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+            let bb = BlockId::from_usize(bi);
+            let mut seen_copy_store_load = false;
+            for iid in func.block_insts(bb) {
                 let inst = func.insts[iid.index()];
                 if inst.flags.contains(InstFlags::VOLATILE) {
-                    return false;
+                    continue;
                 }
                 match inst.op {
-                    Opcode::Memcpy => true,
+                    Opcode::Memcpy => {
+                        let ops = func.inst_raw_operands(&inst);
+                        if ops.len() >= 4
+                            && const_int_of(func, ValueId::new(ops[2]))
+                                .is_some_and(|(l, _)| (1..=u128::from(MAX_COPY_LEN)).contains(&l))
+                        {
+                            return true;
+                        }
+                        if seen_copy_store_load {
+                            return true;
+                        }
+                    }
+                    Opcode::Memset if seen_copy_store_load => {
+                        return true;
+                    }
                     Opcode::Store => {
+                        if seen_copy_store_load {
+                            return true;
+                        }
                         let ops = func.inst_raw_operands(&inst);
                         if ops.len() < 3 {
-                            return false;
+                            continue;
                         }
                         let val = ValueId::new(ops[1]);
                         let Some(meta) = func.value_meta(val) else {
-                            return false;
+                            continue;
                         };
-                        !meta.flags.contains(wz_ir::ValueFlags::IS_PARAM)
-                            && func
-                                .insts
-                                .get(meta.def as usize)
-                                .is_some_and(|def| def.op == Opcode::Load)
-                            && meta.ty.byte_size(ptr_bytes).is_some_and(|sz| sz >= 4)
+                        if meta.flags.contains(ValueFlags::IS_PARAM) {
+                            continue;
+                        }
+                        let def_iid = meta.def as usize;
+                        if func.inst_links.get(def_iid).is_some_and(|l| l.block == bb)
+                            && func.insts.get(def_iid).is_some_and(|def| {
+                                def.op == Opcode::Load && !def.flags.contains(InstFlags::VOLATILE)
+                            })
+                            && meta.ty.byte_size(ptr_bytes).is_some_and(|sz| sz >= 2)
+                        {
+                            if has_slots {
+                                return true;
+                            }
+                            seen_copy_store_load = true;
+                        }
                     }
-                    _ => false,
+                    _ => {}
                 }
-            })
+            }
+            false
         });
         if !has_candidate {
             return Ok(PreservedAnalyses::ALL);
@@ -663,10 +695,17 @@ fn propagate_slots(val_slots: &mut [Vec<SlotId>], src: ValueId, dst: usize) -> b
     if src.is_invalid() || src.index() >= val_slots.len() || src.index() == dst {
         return false;
     }
-    let src_copy = val_slots[src.index()].clone();
+    let src_idx = src.index();
+    let (src_slice, dst_vec) = if src_idx < dst {
+        let (lo, hi) = val_slots.split_at_mut(dst);
+        (lo[src_idx].as_slice(), &mut hi[0])
+    } else {
+        let (lo, hi) = val_slots.split_at_mut(src_idx);
+        (hi[0].as_slice(), &mut lo[dst])
+    };
     let mut changed = false;
-    for s in src_copy {
-        changed |= push_unique_slot(&mut val_slots[dst], s);
+    for &s in src_slice {
+        changed |= push_unique_slot(dst_vec, s);
     }
     changed
 }
@@ -693,7 +732,7 @@ fn run_narrow_copies(
     ptr_bytes: u32,
 ) -> bool {
     let escapes = compute_escape_map(func, None);
-    let slot_reads = compute_slot_read_intervals(func, &escapes, ptr_bytes);
+    let mut slot_reads: Option<Vec<ByteIntervalSet>> = None;
     let use_counts = value_use_counts(func);
 
     let mut changed = false;
@@ -725,7 +764,7 @@ fn run_narrow_copies(
                 cand.dst,
                 cand.len,
                 &escapes,
-                &slot_reads,
+                &mut slot_reads,
                 ptr_bytes,
             );
 
@@ -951,7 +990,7 @@ fn compute_live_copy_intervals(
     dst: ValueId,
     copy_len: u64,
     escapes: &[EscapeKind],
-    slot_reads: &[ByteIntervalSet],
+    slot_reads: &mut Option<Vec<ByteIntervalSet>>,
     ptr_bytes: u32,
 ) -> ByteIntervalSet {
     let dst_aff = decompose_affine_ptr(func, dst);
@@ -972,10 +1011,12 @@ fn compute_live_copy_intervals(
     let mut known_read = ByteIntervalSet::new();
     let mut overwritten = ByteIntervalSet::new();
 
-    let finalize_remaining = |known_read: &ByteIntervalSet, overwritten: &ByteIntervalSet| {
+    let mut finalize_remaining = |known_read: &ByteIntervalSet, overwritten: &ByteIntervalSet| {
         let mut live = known_read.clone();
         if let Some((sid, dst_off)) = dst_slot_info {
-            let func_reads_rel = slot_reads[sid.index()].shift_and_clip(dst_off, copy_len);
+            let reads = slot_reads
+                .get_or_insert_with(|| compute_slot_read_intervals(func, escapes, ptr_bytes));
+            let func_reads_rel = reads[sid.index()].shift_and_clip(dst_off, copy_len);
             let rem = func_reads_rel.difference(overwritten);
             live.union_with(&rem);
         } else {
@@ -1757,5 +1798,67 @@ mod tests {
             vec![(8, 8)],
             "stack-slot memcpy with Some(&module) must still emit narrowed 8B memcpy"
         );
+    }
+
+    #[test]
+    fn fast_skips_dynamic_len_memcpy_and_slotless_lone_load_store() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let dyn_mc = mb.declare_function(
+            "dyn_mc",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(dyn_mc);
+            let dst = fb.param(0);
+            let src = fb.param(1);
+            let len = fb.param(2);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.memcpy(dst, src, len, 8, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let lone_ls = mb.declare_function(
+            "lone_ls",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(lone_ls);
+            let dst = fb.param(0);
+            let src = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let v = fb.load(src, TypeId::I64, 8);
+            fb.store(dst, v, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = default_cfg();
+        for fid in [dyn_mc, lone_ls] {
+            let mut fcache = FunctionAnalysisCache::new();
+            let preserved = NarrowCopiesPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut fcache)
+                .unwrap();
+            assert_eq!(preserved, PreservedAnalyses::ALL);
+        }
+    }
+
+    #[test]
+    fn propagate_slots_split_borrow_merges_both_directions() {
+        let mut val_slots = vec![
+            vec![SlotId::new(1), SlotId::new(3)],
+            vec![SlotId::new(2), SlotId::new(3)],
+        ];
+        assert!(propagate_slots(&mut val_slots, ValueId::new(0), 1));
+        assert_eq!(val_slots[1], vec![SlotId::new(2), SlotId::new(3), SlotId::new(1)]);
+        assert!(!propagate_slots(&mut val_slots, ValueId::new(0), 1));
+        assert!(propagate_slots(&mut val_slots, ValueId::new(1), 0));
+        assert_eq!(val_slots[0], vec![SlotId::new(1), SlotId::new(3), SlotId::new(2)]);
     }
 }

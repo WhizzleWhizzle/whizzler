@@ -100,16 +100,12 @@ impl FunctionPass for CfgSimplifyPass {
         let (mut shared_cfg, mut shared_dom) = analyses.take_cfg_and_dom();
         let mut shared_val_uses: Option<ValUses> = None;
         let mut dirty_bw: FxHashSet<BlockId> = FxHashSet::default();
-        let mut may_have_switch = (0..func.blocks.len()).any(|bi| {
-            let last = func.blocks[bi].last_inst;
-            last.is_valid() && func.insts[last.index()].op == Opcode::Switch
-        });
 
         for round in 0..16 {
             let mut round_changed = false;
-            let mut recheck_switch = false;
+            let mut flags = scan_cfg_flags(func);
 
-            if may_have_switch
+            if flags.has_switch
                 && lower_switches_to_bit_tests(
                     func,
                     true,
@@ -120,7 +116,8 @@ impl FunctionPass for CfgSimplifyPass {
             {
                 flush_dirty_branch_weights(func, &mut dirty_bw);
                 shared_val_uses = None;
-                recheck_switch = true;
+                flags.has_non_const_branch = true;
+                flags.has_ult_branch = true;
                 round_changed = true;
             }
 
@@ -131,7 +128,6 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_val_uses = None;
                 cfg_dirty = true;
                 cfg_shape_changed = true;
-                recheck_switch = true;
                 round_changed = true;
             }
 
@@ -145,12 +141,11 @@ impl FunctionPass for CfgSimplifyPass {
                 cfg_dirty = false;
                 cfg_shape_changed = true;
                 pruned_any = true;
-                recheck_switch = true;
                 round_changed = true;
             }
 
             if func.blocks.len() > 1 {
-                if simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom) {
+                if flags.has_phi && simplify_trivial_phis(func, &mut shared_cfg, &mut shared_dom) {
                     shared_val_uses = None;
                     round_changed = true;
                 }
@@ -167,6 +162,7 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if func.blocks.len() > 2
+                && flags.has_non_const_branch
                 && (fold_sequential_range_and_dup_branches(
                     func,
                     &mut shared_cfg,
@@ -199,7 +195,9 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if func.blocks.len() > 2 {
-                if convert_tiny_diamonds_to_select(func, &mut shared_cfg, &mut dirty_bw) {
+                if flags.has_non_const_branch
+                    && convert_tiny_diamonds_to_select(func, &mut shared_cfg, &mut dirty_bw)
+                {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses = None;
@@ -208,12 +206,15 @@ impl FunctionPass for CfgSimplifyPass {
                     round_changed = true;
                 }
 
-                if thread_full_phi_merge_branches(
-                    func,
-                    &mut shared_cfg,
-                    &mut shared_dom,
-                    &mut shared_val_uses,
-                ) {
+                if flags.has_phi
+                    && flags.has_non_const_branch
+                    && thread_full_phi_merge_branches(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses = None;
@@ -223,6 +224,7 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if func.blocks.len() > 2
+                    && flags.has_non_const_branch
                     && thread_correlated_branches(
                         func,
                         &mut shared_cfg,
@@ -240,6 +242,8 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if func.blocks.len() > 2
+                    && flags.has_phi
+                    && flags.has_non_const_branch
                     && thread_null_check_diamond(
                         func,
                         &mut shared_cfg,
@@ -256,6 +260,7 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if func.blocks.len() > 2
+                    && flags.has_ult_branch
                     && fold_dominated_ult_bounds_checks(func, &mut shared_cfg, &mut shared_dom)
                 {
                     shared_val_uses = None;
@@ -263,6 +268,7 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if func.blocks.len() > 2
+                    && flags.has_non_const_branch
                     && fold_dominated_branch_conds(
                         func,
                         &mut shared_cfg,
@@ -277,6 +283,7 @@ impl FunctionPass for CfgSimplifyPass {
 
             if cfg.level != OptLevel::None
                 && func.blocks.len() > 2
+                && flags.trap_count_ge_2
                 && merge_identical_cold_trap_blocks(func, &mut shared_cfg)
             {
                 shared_cfg = None;
@@ -292,12 +299,6 @@ impl FunctionPass for CfgSimplifyPass {
             last_round_changed = round_changed;
             if round_changed {
                 any_changed = true;
-                if may_have_switch && recheck_switch {
-                    may_have_switch = (0..func.blocks.len()).any(|bi| {
-                        let last = func.blocks[bi].last_inst;
-                        last.is_valid() && func.insts[last.index()].op == Opcode::Switch
-                    });
-                }
             } else {
                 break;
             }
@@ -339,9 +340,103 @@ impl FunctionPass for CfgSimplifyPass {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Fold trivial branches and switches
-// ---------------------------------------------------------------------------
+#[derive(Copy, Clone, Default)]
+struct CfgScanFlags {
+    has_switch: bool,
+    has_phi: bool,
+    has_ult_branch: bool,
+    has_non_const_branch: bool,
+    trap_count_ge_2: bool,
+}
+
+fn scan_cfg_flags(func: &Function) -> CfgScanFlags {
+    let mut flags = CfgScanFlags::default();
+    let mut trap_count = 0usize;
+    for bi in 0..func.blocks.len() {
+        let blk = &func.blocks[bi];
+        if bi > 0 && !flags.has_phi && blk.first_inst.is_valid() {
+            flags.has_phi = func.insts[blk.first_inst.index()].op == Opcode::Phi;
+        }
+        let last = blk.last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let term = func.insts[last.index()];
+        match term.op {
+            Opcode::Switch => flags.has_switch = true,
+            Opcode::Unreachable | Opcode::Trap if bi > 0 => {
+                trap_count += 1;
+                if trap_count >= 2 {
+                    flags.trap_count_ge_2 = true;
+                }
+            }
+            Opcode::Branch => {
+                let ops = func.inst_raw_operands(&term);
+                if ops.len() >= 3 && ops[1] != ops[2] {
+                    let cond = ValueId::new(ops[0]);
+                    if const_int_of(func, cond).is_none()
+                        && func.value_type(cond) == Some(TypeId::I1)
+                    {
+                        flags.has_non_const_branch = true;
+                        if !flags.has_ult_branch
+                            && let Some(cmeta) = func.value_meta(cond)
+                            && !cmeta.flags.contains(ValueFlags::IS_PARAM)
+                            && let Some(cinst) = func.insts.get(cmeta.def as usize)
+                            && cinst.op == Opcode::ICmp
+                            && matches!(
+                                ICmpPred::from_u16(cinst.aux),
+                                Some(
+                                    ICmpPred::Ult | ICmpPred::Ugt | ICmpPred::Ule | ICmpPred::Uge
+                                )
+                            )
+                        {
+                            flags.has_ult_branch = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flags
+}
+
+fn has_duplicate_branch_cond_use(func: &Function, facts: &[(BlockId, InstId, ValueId, BlockId, bool)]) -> bool {
+    let mut conds: Vec<ValueId> = facts.iter().map(|&(_, _, c, _, _)| c).collect();
+    conds.sort_unstable();
+    conds.dedup();
+    if conds.is_empty() {
+        return false;
+    }
+    let mut counts = vec![0u8; conds.len()];
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            let mut found = false;
+            let mut last_idx: Option<usize> = None;
+            for_each_inst_value_use(func, &inst, |v| {
+                if found {
+                    return;
+                }
+                if let Ok(idx) = conds.binary_search(&v) {
+                    if last_idx == Some(idx) {
+                        return;
+                    }
+                    last_idx = Some(idx);
+                    counts[idx] = counts[idx].saturating_add(1);
+                    if counts[idx] >= 2 {
+                        found = true;
+                    }
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn fold_trivial_terminators(func: &mut Function, dirty_bw: &mut FxHashSet<BlockId>) -> bool {
     let mut changed = false;
@@ -3809,6 +3904,9 @@ fn fold_dominated_branch_conds(
         return false;
     }
 
+    if shared_val_uses.is_none() && !has_duplicate_branch_cond_use(func, &facts) {
+        return false;
+    }
     let uses = shared_val_uses.get_or_insert_with(|| build_val_uses(func));
     facts.retain(|&(_, _, cond, _, _)| {
         cond.is_valid()
@@ -5483,8 +5581,9 @@ fn extract_cold_setup_sig(func: &Function, inst: &Inst) -> Option<ColdSetupSig> 
 fn classify_cold_trap_block(
     func: &Function,
     bb: BlockId,
-    use_counts: &[u32],
+    use_counts: Option<&[u32]>,
     funclet_color: Option<ValueId>,
+    ignore_region: bool,
 ) -> Option<ColdTrapKey> {
     let blk = func.blocks.get(bb.index())?;
     let last = blk.last_inst;
@@ -5496,7 +5595,11 @@ fn classify_cold_trap_block(
         return None;
     }
 
-    let funclet_region = enclosing_funclet_region(func, blk.region);
+    let funclet_region = if ignore_region {
+        wz_ir::RegionId::INVALID
+    } else {
+        enclosing_funclet_region(func, blk.region)
+    };
     let mut lp_personality: Option<wz_ir::FuncId> = None;
     let mut local_setups: FxHashMap<ValueId, (ColdSetupSig, u32)> = FxHashMap::default();
     let mut call_sig: Option<ColdCallSig> = None;
@@ -5515,8 +5618,9 @@ fn classify_cold_trap_block(
             if funclet_region.is_valid() || funclet_color.is_some() {
                 return None;
             }
-            if inst.result.is_valid()
-                && use_counts.get(inst.result.index()).copied().unwrap_or(0) != 0
+            if let Some(uc) = use_counts
+                && inst.result.is_valid()
+                && uc.get(inst.result.index()).copied().unwrap_or(0) != 0
             {
                 return None;
             }
@@ -5540,8 +5644,9 @@ fn classify_cold_trap_block(
             return None;
         }
         if inst.op == Opcode::Call {
-            if inst.result.is_valid()
-                && use_counts.get(inst.result.index()).copied().unwrap_or(0) != 0
+            if let Some(uc) = use_counts
+                && inst.result.is_valid()
+                && uc.get(inst.result.index()).copied().unwrap_or(0) != 0
             {
                 return None;
             }
@@ -5576,10 +5681,12 @@ fn classify_cold_trap_block(
                 }
             }
             // Every local setup instruction must be consumed exclusively by this Call.
-            for (val, (_, local_uses)) in &local_setups {
-                let total = use_counts.get(val.index()).copied().unwrap_or(0);
-                if *local_uses == 0 || *local_uses != total {
-                    return None;
+            if let Some(uc) = use_counts {
+                for (val, (_, local_uses)) in &local_setups {
+                    let total = uc.get(val.index()).copied().unwrap_or(0);
+                    if *local_uses == 0 || *local_uses != total {
+                        return None;
+                    }
                 }
             }
             call_sig = Some(ColdCallSig {
@@ -5654,6 +5761,26 @@ fn merge_identical_cold_trap_blocks(
     }
 
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    // Defer `compute_seh_funclet_colors` and `value_use_counts` until at least two reachable
+    // candidate blocks actually share a matching syntactic setup signature.
+    let mut pre_seen: FxHashSet<ColdTrapKey> = FxHashSet::default();
+    let mut has_sig_pair = false;
+    for bi in 1..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if !cfg.is_reachable(bb) {
+            continue;
+        }
+        if let Some(pre_key) = classify_cold_trap_block(func, bb, None, None, true)
+            && !pre_seen.insert(pre_key)
+        {
+            has_sig_pair = true;
+            break;
+        }
+    }
+    if !has_sig_pair {
+        return false;
+    }
+
     let seh_colors = compute_seh_funclet_colors(func, cfg);
     let use_counts = value_use_counts(func);
 
@@ -5674,7 +5801,8 @@ fn merge_identical_cold_trap_blocks(
         } else {
             None
         };
-        let Some(key) = classify_cold_trap_block(func, bb, &use_counts, funclet_color) else {
+        let Some(key) = classify_cold_trap_block(func, bb, Some(&use_counts), funclet_color, false)
+        else {
             continue;
         };
         let is_unwind = matches!(key, ColdTrapKey::CleanupLandingPadTrap { .. });

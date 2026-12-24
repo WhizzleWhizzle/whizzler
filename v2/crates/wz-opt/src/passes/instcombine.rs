@@ -2381,7 +2381,14 @@ fn try_combine_inst(
                         op_ty: lhs_ty,
                     });
                 }
-                if let Some(act) = try_fold_non_zero_select_cmp(func, module, pred, a, b) {
+                if let Some(act) = try_fold_non_zero_select_cmp(
+                    func,
+                    module,
+                    pred,
+                    a,
+                    b,
+                    ptr_int_ty.int_bits().unwrap_or(64),
+                ) {
                     return Some(act);
                 }
                 return None;
@@ -2538,10 +2545,19 @@ fn try_combine_inst(
                     // Slice-iterator `Option` branch fold:
                     // `ICmp(Eq|Ne, Select(cond, C_t, C_f), C_k)` -> `cond` / `Not(cond)` / const,
                     // and `ICmp(Eq|Ne, ZExt(cond_i1, T), 0|1)` -> `cond` / `Not(cond)`.
-                    if let Some(act) = try_fold_eq_select_or_zext_bool(func, pred, a, b) {
+                    if let Some(act) =
+                        try_fold_eq_select_or_zext_bool(func, kb, pred, a, b)
+                    {
                         return Some(act);
                     }
-                    if let Some(act) = try_fold_non_zero_select_cmp(func, module, pred, a, b) {
+                    if let Some(act) = try_fold_non_zero_select_cmp(
+                        func,
+                        module,
+                        pred,
+                        a,
+                        b,
+                        ptr_int_ty.int_bits().unwrap_or(64),
+                    ) {
                         return Some(act);
                     }
                     // `(x >>u (bits - 1)) != 0` -> `Trunc(x >>u (bits - 1), i1)`.
@@ -5001,6 +5017,7 @@ fn try_fold_three_way_cmp_zero(
 
 fn try_fold_eq_select_or_zext_bool(
     func: &Function,
+    kb: &mut LazyKnownBits<'_>,
     pred: ICmpPred,
     a: ValueId,
     b: ValueId,
@@ -5018,10 +5035,24 @@ fn try_fold_eq_select_or_zext_bool(
     match def.op {
         Opcode::Select if ops.len() >= 3 => {
             let cond = ValueId::new(ops[0]);
-            let (ct, _) = const_int_of(func, ValueId::new(ops[1]))?;
-            let (cf, _) = const_int_of(func, ValueId::new(ops[2]))?;
-            let t_res = if is_eq { ct == ck } else { ct != ck };
-            let f_res = if is_eq { cf == ck } else { cf != ck };
+            let tv = ValueId::new(ops[1]);
+            let fv = ValueId::new(ops[2]);
+            let bits = func.value_type(val)?.int_bits()?;
+            let mask = mask_bits(u128::MAX, bits);
+            let ck_m = ck & mask;
+            let mut known_cmp = |v: ValueId| -> Option<bool> {
+                if let Some((cv, _)) = const_int_of(func, v) {
+                    let eq = (cv & mask) == ck_m;
+                    return Some(if is_eq { eq } else { !eq });
+                }
+                let (vz, vo) = kb.get(func, v, mask);
+                if (ck_m & vz) != 0 || ((!ck_m & mask) & vo) != 0 {
+                    return Some(!is_eq);
+                }
+                None
+            };
+            let t_res = known_cmp(tv)?;
+            let f_res = known_cmp(fv)?;
             match (t_res, f_res) {
                 (true, true) => Some(Action::ReplaceWithConst(TypeId::I1, 1)),
                 (false, false) => Some(Action::ReplaceWithConst(TypeId::I1, 0)),
@@ -5076,6 +5107,7 @@ fn is_definitely_non_zero(
     func: &Function,
     module: Option<&Module>,
     v: ValueId,
+    ptr_bits: u8,
     depth: u8,
 ) -> bool {
     if depth == 0 {
@@ -5096,6 +5128,41 @@ fn is_definitely_non_zero(
     match def.op {
         Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c != 0),
         Opcode::AddrOfSlot => true,
+        Opcode::PtrToInt => {
+            if !meta.ty.int_bits().is_some_and(|w| w >= ptr_bits) {
+                return false;
+            }
+            let ops = func.inst_raw_operands(&def);
+            ops.first().is_some_and(|&p| {
+                is_definitely_non_zero(func, module, ValueId::new(p), ptr_bits, depth - 1)
+            })
+        }
+        Opcode::PtrOffset => {
+            // Only prove non-null when rooted at a local stack slot with a constant byte
+            // offset strictly within `[0, slot.size)` (never assume an arbitrary
+            // `PtrOffset(nonnull_param, off)` without `ValueFlags::NON_NULL` cannot wrap).
+            let ops = func.inst_raw_operands(&def);
+            if ops.len() < 2 {
+                return false;
+            }
+            let Some(base_def) = defining_inst(func, ValueId::new(ops[0])) else {
+                return false;
+            };
+            if base_def.op != Opcode::AddrOfSlot {
+                return false;
+            }
+            let Some(&slot_raw) = func.inst_raw_operands(&base_def).first() else {
+                return false;
+            };
+            let Some(slot) = func.slots.get(slot_raw as usize) else {
+                return false;
+            };
+            let Some((off_bits, off_w)) = const_int_of(func, ValueId::new(ops[1])) else {
+                return false;
+            };
+            let off_s = sign_extend_bits(off_bits, off_w);
+            off_s >= 0 && off_s < i128::from(slot.size)
+        }
         Opcode::AddrOfGlobal => {
             // Weak external symbols (`extern_weak` / `Linkage::Weak*` / `LinkOnce*`) can resolve
             // to NULL at link/load time, so only treat defined symbols or strong non-weak externs
@@ -5134,7 +5201,7 @@ fn is_definitely_non_zero(
                     return;
                 }
                 saw_non_self = true;
-                if !is_definitely_non_zero(func, module, inc_v, depth - 1) {
+                if !is_definitely_non_zero(func, module, inc_v, ptr_bits, depth - 1) {
                     all_nz = false;
                 }
             });
@@ -5303,6 +5370,7 @@ fn try_fold_non_zero_select_cmp(
     pred: ICmpPred,
     a: ValueId,
     b: ValueId,
+    ptr_bits: u8,
 ) -> Option<Action> {
     if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
         return None;
@@ -5350,13 +5418,15 @@ fn try_fold_non_zero_select_cmp(
         }
     };
 
-    if is_int_or_ptr_zero(func, t_val) && is_definitely_non_zero(func, module, f_val, 4) {
+    if is_int_or_ptr_zero(func, t_val) && is_definitely_non_zero(func, module, f_val, ptr_bits, 4) {
         Some(if is_eq {
             Action::ReplaceWithValue(cond)
         } else {
             invert(cond)
         })
-    } else if is_int_or_ptr_zero(func, f_val) && is_definitely_non_zero(func, module, t_val, 4) {
+    } else if is_int_or_ptr_zero(func, f_val)
+        && is_definitely_non_zero(func, module, t_val, ptr_bits, 4)
+    {
         Some(if is_eq {
             invert(cond)
         } else {
@@ -8901,6 +8971,184 @@ mod tests {
                     "aligned pow2 ICmp must compare against 0"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_icmp_select_with_known_distinct_arm() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // Positive 1: ICmp(Eq, Select(cond, 0, x | 1), 0) -> cond (KnownBits proves arm != 0).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "icmp_sel_kb_eq",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let x = fb.param(1);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let odd = fb.binop(Opcode::Or, InstFlags::NONE, x, one);
+                let sel = fb.select(cond, zero, odd);
+                let res = fb.icmp(ICmpPred::Eq, sel, zero);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            for (c, x) in [(true, 0i64), (false, 4i64), (true, 99i64), (false, -2i64)] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::i64(x)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Select | Opcode::ICmp)),
+                    "ICmp(Eq, Select(cond, 0, x | 1), 0) must fold directly to cond"
+                );
+            }
+        }
+
+        // Positive 2: ICmp(Ne, Select(cond, 5, x & !1), 5) -> Not(cond) (KnownBits proves even != 5).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "icmp_sel_kb_ne_nz",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let x = fb.param(1);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let five = fb.const_int(TypeId::I64, 5);
+                let even_mask = fb.const_int(TypeId::I64, (!1u64) as u128);
+                let even = fb.binop(Opcode::And, InstFlags::NONE, x, even_mask);
+                let sel = fb.select(cond, five, even);
+                let res = fb.icmp(ICmpPred::Ne, sel, five);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            for (c, x) in [(true, 0i64), (false, 5i64), (true, 8i64)] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c), InterpValue::i64(x)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Select | Opcode::ICmp)),
+                    "ICmp(Ne, Select(cond, 5, even), 5) must fold directly to Not(cond)"
+                );
+            }
+        }
+
+        // Positive 3: ICmp(Eq, Select(cond, null, PtrOffset(AddrOfSlot(16B), 8)), null) -> cond.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "icmp_sel_slot_off",
+                vec![TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let slot = fb.create_slot(16, 8);
+                let base = fb.addr_of_slot(slot);
+                let off8 = fb.const_int(TypeId::I64, 8);
+                let field = fb.ptr_offset(base, off8);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let sel = fb.select(cond, null_p, field);
+                let res = fb.icmp(ICmpPred::Eq, sel, null_p);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            for c in [true, false] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::bool_val(c)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Select | Opcode::ICmp)),
+                    "ICmp(Eq, Select(cond, null, slot+8), null) must fold to cond"
+                );
+            }
+        }
+
+        // Negative: narrowing PtrToInt(AddrOfSlot) -> I8 MUST NOT be assumed non-zero.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "icmp_sel_trunc_ptr_to_i8",
+                vec![TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let slot = fb.create_slot(16, 8);
+                let base = fb.addr_of_slot(slot);
+                let low8 = fb.cast(Opcode::PtrToInt, base, TypeId::I8);
+                let z8 = fb.const_zero(TypeId::I8);
+                let sel = fb.select(cond, z8, low8);
+                let res = fb.icmp(ICmpPred::Eq, sel, z8);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut module, None).unwrap();
+            wz_ir::verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "narrowing PtrToInt(AddrOfSlot) -> I8 MUST NOT be assumed non-zero"
+            );
         }
     }
 }

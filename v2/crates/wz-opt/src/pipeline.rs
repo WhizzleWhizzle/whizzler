@@ -480,6 +480,7 @@ pub struct AnalysisCache {
     funcs: FxHashMap<FuncId, FunctionAnalysisCache>,
     call_graph: Option<CallGraph>,
     effects: Option<Arc<FxHashMap<FuncId, FnEffectSummary>>>,
+    heap_opt_summary: Option<Arc<HeapOptSummary>>,
     extern_nounwind: Option<Arc<FxHashSet<String>>>,
 }
 
@@ -511,6 +512,7 @@ impl AnalysisCache {
         }
         if !preserved.contains(PreservedAnalyses::CALL_GRAPH) {
             self.call_graph = None;
+            self.heap_opt_summary = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
@@ -531,6 +533,7 @@ impl AnalysisCache {
         }
         if !preserved.contains(PreservedAnalyses::CALL_GRAPH) {
             self.call_graph = None;
+            self.heap_opt_summary = None;
         }
         if !preserved.contains(PreservedAnalyses::EFFECTS) {
             self.effects = None;
@@ -625,6 +628,13 @@ impl AnalysisCache {
 
     pub(crate) fn effects_if_cached(&self) -> Option<&FxHashMap<FuncId, FnEffectSummary>> {
         self.effects.as_deref()
+    }
+
+    pub(crate) fn heap_opt_summary_arc(&mut self, module: &Module) -> Arc<HeapOptSummary> {
+        Arc::clone(
+            self.heap_opt_summary
+                .get_or_insert_with(|| Arc::new(HeapOptSummary::compute(module))),
+        )
     }
 }
 
@@ -1462,7 +1472,11 @@ fn pass_needs_module_effects(name: &str) -> bool {
 fn pass_needs_cold_or_noreturn(name: &str) -> bool {
     matches!(
         name,
-        "byte-reductions" | "prefix-scan" | "scan-unroll" | "materialize-cold-blocks"
+        "byte-reductions"
+            | "prefix-scan"
+            | "scan-unroll"
+            | "loop-rotate"
+            | "materialize-cold-blocks"
     )
 }
 
@@ -1763,8 +1777,25 @@ fn run_single_function_pass_seq(
         timer.record("analysis:effects", t_eff.elapsed(), effects_was_cached);
     }
 
+    let shared_cold = if pass_needs_cold_or_noreturn(pass.name()) {
+        Some(Arc::new(
+            crate::analysis::callgraph::compute_cold_or_noreturn_funcs(module),
+        ))
+    } else {
+        None
+    };
+    let shared_sigs = if pass_needs_func_sigs(pass.name()) {
+        Some(Arc::new(compute_defined_func_sigs(module)))
+    } else {
+        None
+    };
+    let shared_ro = if pass_needs_readonly_funcs(pass.name()) {
+        Some(Arc::new(crate::passes::licm::compute_readonly_funcs(module)))
+    } else {
+        None
+    };
     let shared_heap_opt = if pass_needs_heap_opt_summary(pass.name()) {
-        Some(Arc::new(HeapOptSummary::compute(module)))
+        Some(cache.heap_opt_summary_arc(module))
     } else {
         None
     };
@@ -1777,10 +1808,16 @@ fn run_single_function_pass_seq(
         std::mem::swap(&mut module.functions[fi], placeholder);
         let fcache = cache.func_cache(fid);
         fcache.set_module_effects(shared_effects.clone());
+        fcache.set_cold_or_noreturn(shared_cold.clone());
+        fcache.set_func_sigs(shared_sigs.clone());
+        fcache.set_readonly_funcs(shared_ro.clone());
         fcache.set_heap_opt_summary(shared_heap_opt.clone());
         let t0 = timer.start();
         let res = pass.run(placeholder, Some(module), config, fcache);
         let dt = t0.map(|t| t.elapsed());
+        fcache.set_cold_or_noreturn(None);
+        fcache.set_func_sigs(None);
+        fcache.set_readonly_funcs(None);
         fcache.set_heap_opt_summary(None);
         std::mem::swap(&mut module.functions[fi], placeholder);
         let preserved = res.map_err(|details| OptError::PassFailed {
@@ -1845,7 +1882,7 @@ fn run_function_passes_parallel(
             shared_ro = Some(Arc::new(crate::passes::licm::compute_readonly_funcs(module)));
         }
         if pass_needs_heap_opt_summary(name) && shared_heap_opt.is_none() {
-            shared_heap_opt = Some(Arc::new(HeapOptSummary::compute(module)));
+            shared_heap_opt = Some(cache.heap_opt_summary_arc(module));
         }
     }
 
@@ -2067,6 +2104,7 @@ fn run_function_passes_parallel(
         .collect();
     if any_invalidated_cg {
         cache.call_graph = None;
+        cache.heap_opt_summary = None;
     }
 
     if let Some((_, _, err)) = best_err {

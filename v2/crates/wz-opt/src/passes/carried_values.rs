@@ -48,12 +48,38 @@ impl FunctionPass for CarriedValuesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: both phases target Select-based min/max idioms.
-        let has_select = (0..func.blocks.len()).any(|bi| {
-            func.block_insts(BlockId::from_usize(bi))
-                .any(|iid| func.insts[iid.index()].op == Opcode::Select)
+        // Fast pre-scan: both phases target relational min/max Select(ICmp(...)) idioms.
+        let has_minmax_select = (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = func.insts[iid.index()];
+                if inst.op != Opcode::Select || inst.result.is_invalid() {
+                    return false;
+                }
+                let ops = func.inst_raw_operands(&inst);
+                if ops.len() < 3 {
+                    return false;
+                }
+                let Some(cmp_id) = defining_inst_id(func, ValueId::new(ops[0])) else {
+                    return false;
+                };
+                let cmp = func.insts[cmp_id.index()];
+                cmp.op == Opcode::ICmp
+                    && matches!(
+                        ICmpPred::from_u16(cmp.aux),
+                        Some(
+                            ICmpPred::Slt
+                                | ICmpPred::Sle
+                                | ICmpPred::Sgt
+                                | ICmpPred::Sge
+                                | ICmpPred::Ult
+                                | ICmpPred::Ule
+                                | ICmpPred::Uge
+                                | ICmpPred::Ugt
+                        )
+                    )
+            })
         });
-        if !has_select {
+        if !has_minmax_select {
             return Ok(PreservedAnalyses::ALL);
         }
 

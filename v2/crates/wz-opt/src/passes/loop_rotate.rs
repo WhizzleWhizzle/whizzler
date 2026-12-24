@@ -15,6 +15,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, ValueFlags, ValueId};
 use wz_target::OptLevel;
 
+use crate::Tier;
+
 use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{for_each_inst_value_use, replace_use_in_inst, unlink_inst_clean};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
@@ -34,7 +36,7 @@ impl FunctionPass for LoopRotatePass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg_opt: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -59,12 +61,42 @@ impl FunctionPass for LoopRotatePass {
             if analyses.loop_forest(func).loops.is_empty() {
                 break;
             }
-            let cfg = analyses.cfg(func).clone();
-            let dom = analyses.dom_tree(func).clone();
-            let loops = analyses.loop_forest(func).clone();
+            let (cfg, dom, loops, cold_tiers) = if cfg_opt.cold_tier_enabled {
+                let (cfg_ref, dom_ref, loops_ref, cold_ref) =
+                    analyses.cfg_dom_loops_cold_tiers(func, module);
+                let has_non_cold_loop = loops_ref.loops.iter().any(|lp| {
+                    !func.blocks[lp.header.index()].cold && cold_ref.tier(lp.header) != Tier::Cold
+                });
+                if !has_non_cold_loop {
+                    break;
+                }
+                (
+                    cfg_ref.clone(),
+                    dom_ref.clone(),
+                    loops_ref.clone(),
+                    Some(cold_ref.clone()),
+                )
+            } else {
+                let (cfg_ref, dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
+                let has_non_cold_loop = loops_ref
+                    .loops
+                    .iter()
+                    .any(|lp| !func.blocks[lp.header.index()].cold);
+                if !has_non_cold_loop {
+                    break;
+                }
+                (cfg_ref.clone(), dom_ref.clone(), loops_ref.clone(), None)
+            };
 
             let mut rotated_one = false;
             for lp in &loops.loops {
+                if func.blocks[lp.header.index()].cold
+                    || cold_tiers
+                        .as_ref()
+                        .is_some_and(|ct| ct.tier(lp.header) == Tier::Cold)
+                {
+                    continue;
+                }
                 if try_rotate_loop(func, &cfg, &dom, &lp.blocks, lp.header) {
                     rotated_one = true;
                     any_changed = true;

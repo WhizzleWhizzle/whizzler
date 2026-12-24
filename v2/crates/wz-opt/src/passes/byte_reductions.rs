@@ -32,6 +32,17 @@ use crate::pipeline::{
     allow_loop_expansion,
 };
 
+fn has_byte_reduction_candidate(func: &Function) -> bool {
+    func.blocks.len() > 1
+        && (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = func.insts[iid.index()];
+                inst.op == Opcode::Popcnt
+                    || (inst.op == Opcode::Load && func.value_type(inst.result) == Some(TypeId::I8))
+            })
+        })
+}
+
 /// Returns `true` if `func` contains at least one loop matching `ByteReductionsPass`.
 pub(crate) fn can_vectorize_byte_reduction(
     func: &Function,
@@ -39,7 +50,7 @@ pub(crate) fn can_vectorize_byte_reduction(
     cfg: &OptPipelineConfig,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
-    if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
+    if !has_byte_reduction_candidate(func) || analyses.loop_forest(func).loops.is_empty() {
         return false;
     }
     let (cfg_info, _dom, loops, cold_tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
@@ -65,7 +76,10 @@ impl FunctionPass for ByteReductionsPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty() || func.name.ends_with(".__wz_v3") {
+        if func.blocks.is_empty()
+            || func.name.ends_with(".__wz_v3")
+            || !has_byte_reduction_candidate(func)
+        {
             return Ok(PreservedAnalyses::ALL);
         }
 
