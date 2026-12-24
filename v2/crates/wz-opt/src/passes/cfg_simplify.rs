@@ -486,19 +486,22 @@ fn lower_switches_to_bit_tests(func: &mut Function, skip_loop_byte_switches: boo
         }
         let min_v = vals[0];
         let max_v = vals[vals.len() - 1];
-        let range = max_v - min_v;
-        if range >= 64 {
+        if max_v - min_v >= 64 {
             continue;
         }
-        let span = range + 1;
+        // When every non-default case key fits in `0..64` (unsigned after masking to
+        // `bits`), shift directly from 0 so no `Sub(x64, min_v)` instruction is emitted.
+        // Negative signed keys become `>= 64` after masking to `bits` and keep `min_v`.
+        let shift_base = if max_v < 64 { 0 } else { min_v };
+        let span = max_v - shift_base + 1;
         let mut bitmask = 0u64;
         for &v in &vals {
-            bitmask |= 1u64 << (v - min_v);
+            bitmask |= 1u64 << (v - shift_base);
         }
 
         // Emit poison-free bitmask test before `last`:
         //   x64     = zext scrut to i64 (if bits < 64)
-        //   shifted = x64 - min_v       (if min_v != 0)
+        //   shifted = x64 - shift_base  (if shift_base != 0)
         //   in_rng  = ult shifted, span
         //   safe_sh = select in_rng, shifted, 0
         //   shr     = lshr bitmask, safe_sh
@@ -526,10 +529,11 @@ fn lower_switches_to_bit_tests(func: &mut Function, skip_loop_byte_switches: boo
             scrut
         };
 
-        let shifted = if min_v == 0 {
+        let shifted = if shift_base == 0 {
             x64
         } else {
-            let k_min = insert_const_int_before(func, last, wz_ir::TypeId::I64, u128::from(min_v));
+            let k_min =
+                insert_const_int_before(func, last, wz_ir::TypeId::I64, u128::from(shift_base));
             let next_id = func.insts.len() as u32;
             let v = func.alloc_value(next_id, wz_ir::TypeId::I64, ValueFlags::NONE);
             let (ops_start, ops_len) = func.push_operands(&[x64.raw(), k_min.raw()]);
@@ -5305,6 +5309,100 @@ mod tests {
             .block_insts(BlockId::new(0))
             .any(|iid| f.insts[iid.index()].op == Opcode::LShr);
         assert!(has_lshr, "bit-test lowering must emit LShr on 64-bit mask");
+    }
+
+    #[test]
+    fn cfg_simplify_bit_test_skips_sub_when_max_under_64_and_keeps_sub_otherwise() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = crate::pipeline::OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        let check_case = |name: &str,
+                          ty: TypeId,
+                          keys: &[u128],
+                          expect_sub: bool,
+                          inputs: &[u128]| {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(name, vec![ty], vec![TypeId::I64], CallingConv::C);
+            {
+                let mut fb = mb.build_function(fid);
+                let ch = fb.param(0);
+                let entry = fb.create_block();
+                let hit_bb = fb.create_block();
+                let miss_bb = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let cases = keys.iter().map(|&k| (k, hit_bb)).collect();
+                fb.switch(ch, miss_bb, cases);
+
+                fb.switch_to_block(hit_bb);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[c1]);
+
+                fb.switch_to_block(miss_bb);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[c0]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            wz_ir::verify_module(&before).unwrap();
+
+            let mut after = before.clone();
+            let mut analyses = FunctionAnalysisCache::default();
+            SwitchBitTestPass
+                .run(after.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .expect("SwitchBitTestPass must succeed");
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            let term = f.insts[f.blocks[0].last_inst.index()];
+            assert_eq!(term.op, Opcode::Branch, "{name}: must lower to Branch");
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::LShr),
+                "{name}: must emit LShr"
+            );
+            let has_sub = f
+                .block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Sub);
+            assert_eq!(
+                has_sub, expect_sub,
+                "{name}: unexpected Sub presence (got {has_sub}, expected {expect_sub})"
+            );
+
+            let bits = ty.int_bits().unwrap();
+            let mut interp_before = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let mut interp_after = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            for &x in inputs {
+                let arg = InterpValue::int(x, bits);
+                let out_b = interp_before.run(fid, std::slice::from_ref(&arg)).unwrap();
+                let out_a = interp_after.run(fid, &[arg]).unwrap();
+                assert_eq!(out_b.status, out_a.status, "{name}: mismatch for x={x}");
+            }
+        };
+
+        let all_u8: Vec<u128> = (0u128..=255).collect();
+        // `wz_delimiters`: {0x0a, 0x2c, 0x3a} -> max_v = 58 < 64, must skip Sub.
+        check_case("delims_u8", TypeId::I8, &[10, 44, 58], false, &all_u8);
+        // Boundary `max_v == 63`: span == 64, still skips Sub and stays poison-free.
+        check_case("max63_u8", TypeId::I8, &[0, 1, 63], false, &all_u8);
+        // Boundary `max_v == 64`: must keep Sub(x64, min_v).
+        check_case("max64_u8", TypeId::I8, &[10, 44, 64], true, &all_u8);
+        // Negative signed i8 keys {-3, -2, -1} (masked: 253..=255): must keep Sub(x64, 253).
+        check_case(
+            "neg_i8",
+            TypeId::I8,
+            &[(-3i8 as u8) as u128, (-2i8 as u8) as u128, (-1i8 as u8) as u128],
+            true,
+            &all_u8,
+        );
+        // i64 switch on {10, 44, 58}: skips Sub and still rejects -1i64 (u64::MAX).
+        check_case(
+            "delims_i64",
+            TypeId::I64,
+            &[10, 44, 58],
+            false,
+            &[0, 9, 10, 43, 44, 57, 58, 59, 63, 64, 255, u128::from(u64::MAX)],
+        );
     }
 
     #[test]

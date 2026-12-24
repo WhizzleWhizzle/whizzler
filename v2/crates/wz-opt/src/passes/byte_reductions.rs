@@ -134,6 +134,61 @@ impl FunctionPass for ByteReductionsPass {
 enum LoopShape {
     SingleBlock,
     TwoBlock { body: BlockId },
+    /// 3-block diamond: `hdr -> body -> {hdr, inc_bb}`, `inc_bb -> hdr`.
+    DiamondToHeader { body: BlockId, inc_bb: BlockId },
+    /// 4-block diamond: `hdr -> body -> {latch, inc_bb}`, `inc_bb -> latch`, `latch -> hdr`.
+    DiamondWithLatch {
+        body: BlockId,
+        inc_bb: BlockId,
+        latch: BlockId,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum ReductionIvKind {
+    IntIndex {
+        iv_phi_id: InstId,
+        iv_phi: ValueId,
+        iv_start: ValueId,
+        end_val: ValueId,
+        iv_next: ValueId,
+        iv_signed: bool,
+    },
+    /// Pointer-stepping reduction `ptr_phi: ptr` stepping `PtrOffset(ptr_phi, 1)` from
+    /// `ptr_start` until reaching `ptr_end` (unsigned `Ne` / `Ult` / `Ugt`).
+    PtrStep {
+        ptr_phi_id: InstId,
+        ptr_phi: ValueId,
+        ptr_start: ValueId,
+        ptr_end: ValueId,
+        ptr_next: ValueId,
+    },
+}
+
+impl ReductionIvKind {
+    #[inline]
+    fn iv_phi_id(&self) -> InstId {
+        match *self {
+            Self::IntIndex { iv_phi_id, .. } => iv_phi_id,
+            Self::PtrStep { ptr_phi_id, .. } => ptr_phi_id,
+        }
+    }
+
+    #[inline]
+    fn iv_phi(&self) -> ValueId {
+        match *self {
+            Self::IntIndex { iv_phi, .. } => iv_phi,
+            Self::PtrStep { ptr_phi, .. } => ptr_phi,
+        }
+    }
+
+    #[inline]
+    fn iv_next_val(&self) -> ValueId {
+        match *self {
+            Self::IntIndex { iv_next, .. } => iv_next,
+            Self::PtrStep { ptr_next, .. } => ptr_next,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -225,12 +280,8 @@ struct ByteReductionPlan {
     ph: BlockId,
     hdr: BlockId,
     exit_bb: BlockId,
-    iv_phi_id: InstId,
+    iv_kind: ReductionIvKind,
     iv_ty: TypeId,
-    iv_start: ValueId,
-    end_val: ValueId,
-    iv_next: ValueId,
-    iv_signed: bool,
     acc_phi_id: InstId,
     acc_ty: TypeId,
     acc_init: ValueId,
@@ -265,6 +316,149 @@ fn is_loop_invariant(func: &Function, v: ValueId, loop_blocks: &FxHashSet<BlockI
     id.index() < func.inst_links.len() && !loop_blocks.contains(&func.inst_links[id.index()].block)
 }
 
+fn detect_loop_shape(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    lp: &LoopInfo,
+    loop_blocks: &FxHashSet<BlockId>,
+) -> Option<(LoopShape, BlockId)> {
+    let hdr = lp.header;
+    let exit_bb = lp.exit_blocks[0];
+    if lp.exiting_blocks[0] != hdr {
+        return None;
+    }
+    if lp.blocks.len() == 1 && lp.latches.len() == 1 && lp.latches[0] == hdr {
+        return Some((LoopShape::SingleBlock, hdr));
+    }
+    if lp.blocks.len() == 2
+        && lp.latches.len() == 1
+        && lp.latches[0] != hdr
+        && block_jumps_to(func, lp.latches[0], hdr)
+    {
+        return Some((LoopShape::TwoBlock { body: lp.latches[0] }, lp.latches[0]));
+    }
+
+    let hdr_last = func.blocks[hdr.index()].last_inst;
+    if hdr_last.is_invalid() {
+        return None;
+    }
+    let hdr_term = func.insts[hdr_last.index()];
+    if hdr_term.op != Opcode::Branch {
+        return None;
+    }
+    let htops = func.inst_raw_operands(&hdr_term);
+    if htops.len() < 3 {
+        return None;
+    }
+    let hthen = BlockId::new(htops[1]);
+    let helse = BlockId::new(htops[2]);
+    let body = if loop_blocks.contains(&hthen) && helse == exit_bb {
+        hthen
+    } else if loop_blocks.contains(&helse) && hthen == exit_bb {
+        helse
+    } else {
+        return None;
+    };
+    if body == hdr || cfg_info.preds(body) != [hdr] {
+        return None;
+    }
+    let has_phi = |bb: BlockId| {
+        func.block_insts(bb)
+            .any(|iid| func.insts[iid.index()].op == Opcode::Phi)
+    };
+
+    if lp.blocks.len() == 3 && lp.latches.len() == 2 && !lp.latches.contains(&hdr) {
+        let inc_bb = if lp.latches[0] == body {
+            lp.latches[1]
+        } else if lp.latches[1] == body {
+            lp.latches[0]
+        } else {
+            return None;
+        };
+        if cfg_info.preds(inc_bb) != [body]
+            || !block_jumps_to(func, inc_bb, hdr)
+            || has_phi(body)
+            || has_phi(inc_bb)
+        {
+            return None;
+        }
+        return Some((LoopShape::DiamondToHeader { body, inc_bb }, body));
+    }
+
+    if lp.blocks.len() == 4 && lp.latches.len() == 1 && lp.latches[0] != hdr {
+        let latch = lp.latches[0];
+        if latch == body || !block_jumps_to(func, latch, hdr) {
+            return None;
+        }
+        let inc_bb = lp
+            .blocks
+            .iter()
+            .copied()
+            .find(|&b| b != hdr && b != body && b != latch)?;
+        let latch_preds = cfg_info.preds(latch);
+        if cfg_info.preds(inc_bb) != [body]
+            || !block_jumps_to(func, inc_bb, latch)
+            || latch_preds.len() != 2
+            || !latch_preds.contains(&body)
+            || !latch_preds.contains(&inc_bb)
+            || has_phi(body)
+            || has_phi(inc_bb)
+        {
+            return None;
+        }
+        return Some((LoopShape::DiamondWithLatch { body, inc_bb, latch }, body));
+    }
+
+    None
+}
+
+fn phi_incomings_for_shape(
+    func: &Function,
+    phi_inst: &Inst,
+    shape: LoopShape,
+    ph: BlockId,
+    latch_opt: Option<BlockId>,
+) -> Option<(ValueId, Vec<ValueId>)> {
+    let incs = func.phi_incomings(phi_inst);
+    match shape {
+        LoopShape::DiamondToHeader { body, inc_bb } => {
+            if incs.len() != 3 {
+                return None;
+            }
+            let (mut init_v, mut v_body, mut v_inc) = (None, None, None);
+            for (pred, v) in incs {
+                if pred == ph {
+                    init_v = Some(v);
+                } else if pred == body {
+                    v_body = Some(v);
+                } else if pred == inc_bb {
+                    v_inc = Some(v);
+                } else {
+                    return None;
+                }
+            }
+            Some((init_v?, vec![v_body?, v_inc?]))
+        }
+        LoopShape::SingleBlock | LoopShape::TwoBlock { .. } | LoopShape::DiamondWithLatch { .. } => {
+            let latch = latch_opt?;
+            if incs.len() != 2 {
+                return None;
+            }
+            let (mut init_v, mut next_v) = (None, None);
+            for (pred, v) in incs {
+                if pred == ph {
+                    init_v = Some(v);
+                } else if pred == latch {
+                    next_v = Some(v);
+                } else {
+                    return None;
+                }
+            }
+            Some((init_v?, vec![next_v?]))
+        }
+    }
+}
+
 fn analyze_byte_reduction_loop(
     func: &Function,
     cfg_info: &CfgInfo,
@@ -272,30 +466,23 @@ fn analyze_byte_reduction_loop(
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
 ) -> Option<ByteReductionPlan> {
-    if lp.latches.len() != 1 || lp.exiting_blocks.len() != 1 || lp.exit_blocks.len() != 1 {
+    if lp.exiting_blocks.len() != 1 || lp.exit_blocks.len() != 1 {
         return None;
     }
     let ph = lp.preheader?;
     let hdr = lp.header;
-    let latch = lp.latches[0];
     let exit_bb = lp.exit_blocks[0];
     if !block_jumps_to(func, ph, hdr) {
         return None;
     }
 
-    let (shape, body_bb) = if lp.blocks.len() == 1 && latch == hdr && lp.exiting_blocks[0] == hdr {
-        (LoopShape::SingleBlock, hdr)
-    } else if lp.blocks.len() == 2
-        && latch != hdr
-        && lp.exiting_blocks[0] == hdr
-        && block_jumps_to(func, latch, hdr)
-    {
-        (LoopShape::TwoBlock { body: latch }, latch)
-    } else {
-        return None;
-    };
-
     let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+    let (shape, body_bb) = detect_loop_shape(func, cfg_info, lp, &loop_blocks)?;
+    let latch_opt = if lp.latches.len() == 1 {
+        Some(lp.latches[0])
+    } else {
+        None
+    };
 
     // Header must contain exactly 2 Phis: `iv_phi` and `acc_phi`.
     let header_phis: Vec<InstId> = func
@@ -306,8 +493,18 @@ fn analyze_byte_reduction_loop(
         return None;
     }
 
-    let (iv_phi_id, iv_phi, iv_ty, iv_start, iv_next, end_val, iv_signed) =
-        match_counted_iv(func, shape, ph, hdr, latch, exit_bb, &loop_blocks)?;
+    let (iv_kind, iv_ty) = match_counted_iv(
+        func,
+        shape,
+        ph,
+        hdr,
+        latch_opt,
+        exit_bb,
+        &loop_blocks,
+    )?;
+    let iv_phi_id = iv_kind.iv_phi_id();
+    let iv_phi = iv_kind.iv_phi();
+    let iv_next_val = iv_kind.iv_next_val();
 
     let acc_phi_id = if header_phis[0] == iv_phi_id {
         header_phis[1]
@@ -322,22 +519,9 @@ fn analyze_byte_reduction_loop(
     if !matches!(acc_ty, TypeId::I32 | TypeId::I64 | TypeId::I128) {
         return None;
     }
-    let acc_incs = func.phi_incomings(&acc_phi_inst);
-    if acc_incs.len() != 2 {
-        return None;
-    }
-    let mut acc_init = None;
-    let mut acc_next = None;
-    for (pred, v) in acc_incs {
-        if pred == ph {
-            acc_init = Some(v);
-        } else if pred == latch {
-            acc_next = Some(v);
-        } else {
-            return None;
-        }
-    }
-    let (acc_init, acc_next) = (acc_init?, acc_next?);
+    let (acc_init, acc_latch_vals) =
+        phi_incomings_for_shape(func, &acc_phi_inst, shape, ph, latch_opt)?;
+    let acc_next = acc_latch_vals[0];
 
     // Inspect all instructions in the loop: require pure ops + exactly one non-volatile I8 load.
     let mut load_id: Option<InstId> = None;
@@ -369,24 +553,87 @@ fn analyze_byte_reduction_loop(
         return None;
     }
     let load_ptr = ValueId::new(lops[0]);
-    let (ptr_base, const_byte_off, addr_ext) =
-        match_byte_addr(func, load_ptr, iv_phi, &loop_blocks)?;
+    let (ptr_base, const_byte_off, addr_ext) = match iv_kind {
+        ReductionIvKind::IntIndex { .. } => {
+            match_byte_addr(func, load_ptr, iv_phi, &loop_blocks)?
+        }
+        ReductionIvKind::PtrStep { ptr_start, .. } => {
+            let off = match_ptr_const_delta(func, load_ptr, iv_phi)?;
+            (ptr_start, off, AddrIndexExt::None)
+        }
+    };
 
     // Check centralized SizeBudget gate (`06-wz-opt.md` §4.3).
     let tier = cold_tiers.tier(hdr);
     let orig_est_bytes = orig_insts.saturating_mul(cfg.target.avg_inst_bytes);
-    let new_est_bytes = orig_est_bytes.saturating_add(48u32.saturating_mul(cfg.target.avg_inst_bytes));
+    let new_est_bytes =
+        orig_est_bytes.saturating_add(48u32.saturating_mul(cfg.target.avg_inst_bytes));
     if !allow_loop_expansion(cfg.level, tier, orig_est_bytes, new_est_bytes) {
         return None;
     }
 
-    // Match the reduction update on `acc_next`.
-    let kind = match_reduction_kind(func, acc_next, acc_phi, loaded_byte, body_bb, &loop_blocks)?;
+    // Match the reduction update on `acc_next` (or diamond `Branch`/`Switch` arms).
+    let kind = match shape {
+        LoopShape::SingleBlock | LoopShape::TwoBlock { .. } => {
+            match_reduction_kind(func, acc_next, acc_phi, loaded_byte, body_bb, &loop_blocks)?
+        }
+        LoopShape::DiamondToHeader { body, inc_bb } => {
+            let inc_on_inc_bb = match_diamond_acc_pair(
+                func,
+                acc_latch_vals[0],
+                acc_latch_vals[1],
+                acc_phi,
+                &loop_blocks,
+            )?;
+            let pred =
+                match_diamond_pred(func, body, loaded_byte, &loop_blocks, hdr, inc_bb, inc_on_inc_bb)?;
+            ReductionKind::Predicate(pred)
+        }
+        LoopShape::DiamondWithLatch {
+            body,
+            inc_bb,
+            latch,
+        } => {
+            let acc_phi_latch_id = defining_inst_id(func, acc_next)?;
+            if func.inst_links[acc_phi_latch_id.index()].block != latch {
+                return None;
+            }
+            let acc_latch_inst = func.insts[acc_phi_latch_id.index()];
+            if acc_latch_inst.op != Opcode::Phi {
+                return None;
+            }
+            // Reject any extra latch Phis beyond `acc_next` (and optional `iv_next`).
+            let iv_next_def = defining_inst_id(func, iv_next_val);
+            let latch_phis_ok = func
+                .block_insts(latch)
+                .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+                .all(|iid| iid == acc_phi_latch_id || Some(iid) == iv_next_def);
+            if !latch_phis_ok {
+                return None;
+            }
+            let (v_body, v_inc) =
+                phi_two_arm_incomings(func, &acc_latch_inst, body, inc_bb)?;
+            let inc_on_inc_bb =
+                match_diamond_acc_pair(func, v_body, v_inc, acc_phi, &loop_blocks)?;
+            let pred = match_diamond_pred(
+                func,
+                body,
+                loaded_byte,
+                &loop_blocks,
+                latch,
+                inc_bb,
+                inc_on_inc_bb,
+            )?;
+            ReductionKind::Predicate(pred)
+        }
+    };
 
     // Verify all external uses of loop-defined values are supported.
     let allowed_external: FxHashSet<ValueId> = match shape {
-        LoopShape::SingleBlock => [acc_next, iv_next].into_iter().collect(),
-        LoopShape::TwoBlock { .. } => [acc_phi, iv_phi].into_iter().collect(),
+        LoopShape::SingleBlock => [acc_next, iv_next_val].into_iter().collect(),
+        LoopShape::TwoBlock { .. }
+        | LoopShape::DiamondToHeader { .. }
+        | LoopShape::DiamondWithLatch { .. } => [acc_phi, iv_phi].into_iter().collect(),
     };
     for bb_idx in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bb_idx);
@@ -412,14 +659,14 @@ fn analyze_byte_reduction_loop(
                 let inst = func.insts[iid.index()];
                 if inst.op == Opcode::Phi {
                     let bad_phi = func.phi_incomings(&inst).into_iter().any(|(pred, v)| {
-                        (v == acc_next || v == iv_next) && (bb != exit_bb || pred != hdr)
+                        (v == acc_next || v == iv_next_val) && (bb != exit_bb || pred != hdr)
                     });
                     if bad_phi {
                         return None;
                     }
                 } else if inst_value_uses(func, &inst)
                     .iter()
-                    .any(|u| *u == acc_next || *u == iv_next)
+                    .any(|u| *u == acc_next || *u == iv_next_val)
                 {
                     return None;
                 }
@@ -432,12 +679,8 @@ fn analyze_byte_reduction_loop(
         ph,
         hdr,
         exit_bb,
-        iv_phi_id,
+        iv_kind,
         iv_ty,
-        iv_start,
-        end_val,
-        iv_next,
-        iv_signed,
         acc_phi_id,
         acc_ty,
         acc_init,
@@ -447,6 +690,171 @@ fn analyze_byte_reduction_loop(
         addr_ext,
         kind,
     })
+}
+
+fn phi_two_arm_incomings(
+    func: &Function,
+    phi_inst: &Inst,
+    b0: BlockId,
+    b1: BlockId,
+) -> Option<(ValueId, ValueId)> {
+    let incs = func.phi_incomings(phi_inst);
+    if incs.len() != 2 {
+        return None;
+    }
+    let (mut v0, mut v1) = (None, None);
+    for (pred, v) in incs {
+        if pred == b0 {
+            v0 = Some(v);
+        } else if pred == b1 {
+            v1 = Some(v);
+        } else {
+            return None;
+        }
+    }
+    Some((v0?, v1?))
+}
+
+fn match_diamond_acc_pair(
+    func: &Function,
+    v_body: ValueId,
+    v_inc: ValueId,
+    acc_phi: ValueId,
+    loop_blocks: &FxHashSet<BlockId>,
+) -> Option<bool> {
+    let is_loop_inc = |v: ValueId| -> bool {
+        let Some(id) = defining_inst_id(func, v) else {
+            return false;
+        };
+        let bb = func.inst_links[id.index()].block;
+        loop_blocks.contains(&bb) && is_add_const_one(func, v, acc_phi)
+    };
+    if v_body == acc_phi && is_loop_inc(v_inc) {
+        Some(true)
+    } else if v_inc == acc_phi && is_loop_inc(v_body) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+const MAX_SWITCH_PRED_BYTES: usize = 6;
+
+fn match_diamond_pred(
+    func: &Function,
+    body: BlockId,
+    loaded_byte: ValueId,
+    loop_blocks: &FxHashSet<BlockId>,
+    stay_bb: BlockId,
+    inc_bb: BlockId,
+    inc_on_inc_bb: bool,
+) -> Option<BytePred> {
+    let term_id = func.blocks[body.index()].last_inst;
+    if term_id.is_invalid() {
+        return None;
+    }
+    let term = func.insts[term_id.index()];
+    let ops = func.inst_raw_operands(&term);
+    let (raw_pred, raw_goes_to_inc) = match term.op {
+        Opcode::Branch if ops.len() >= 3 => {
+            let cond = ValueId::new(ops[0]);
+            let t_bb = BlockId::new(ops[1]);
+            let f_bb = BlockId::new(ops[2]);
+            let goes_to_inc = if t_bb == inc_bb && f_bb == stay_bb {
+                true
+            } else if t_bb == stay_bb && f_bb == inc_bb {
+                false
+            } else {
+                return None;
+            };
+            let pred = match_byte_pred(func, cond, loaded_byte, body, loop_blocks, 0)?;
+            (pred, goes_to_inc)
+        }
+        Opcode::Switch if ops.len() >= 2 => {
+            let scrut = ValueId::new(ops[0]);
+            let default_bb = BlockId::new(ops[1]);
+            let (pred, target_bb) =
+                match_byte_switch_pred(func, &term, scrut, default_bb, loaded_byte)?;
+            let goes_to_inc = if target_bb == inc_bb && default_bb == stay_bb {
+                true
+            } else if target_bb == stay_bb && default_bb == inc_bb {
+                false
+            } else {
+                return None;
+            };
+            (pred, goes_to_inc)
+        }
+        _ => return None,
+    };
+    Some(if raw_goes_to_inc == inc_on_inc_bb {
+        raw_pred
+    } else {
+        BytePred::Not(Box::new(raw_pred))
+    })
+}
+
+fn match_byte_switch_pred(
+    func: &Function,
+    term: &Inst,
+    scrut: ValueId,
+    default_bb: BlockId,
+    loaded_byte: ValueId,
+) -> Option<(BytePred, BlockId)> {
+    // Accept either raw loaded `i8` or `ZExt(loaded_byte)`.
+    let scrut_bits = if scrut == loaded_byte {
+        8u8
+    } else {
+        let sid = defining_inst_id(func, scrut)?;
+        let sinst = func.insts[sid.index()];
+        if sinst.op != Opcode::ZExt
+            || func.inst_raw_operands(&sinst).first().copied() != Some(loaded_byte.raw())
+        {
+            return None;
+        }
+        func.value_type(scrut)?.int_bits()?
+    };
+    let sw = func.aux_switches.get(term.aux as usize)?;
+    let mut target_bb: Option<BlockId> = None;
+    let mut vals: Vec<u8> = Vec::with_capacity(sw.cases.len());
+    for &(k, dest) in &sw.cases {
+        if dest == default_bb {
+            continue;
+        }
+        let km = mask_bits(k, scrut_bits);
+        if km > u128::from(u8::MAX) {
+            continue;
+        }
+        match target_bb {
+            None => target_bb = Some(dest),
+            Some(t) if t == dest => {}
+            Some(_) => return None,
+        }
+        vals.push(km as u8);
+    }
+    let target_bb = target_bb?;
+    vals.sort_unstable();
+    vals.dedup();
+    if vals.is_empty() || vals.len() > MAX_SWITCH_PRED_BYTES {
+        return None;
+    }
+    Some((build_byte_eq_or_tree(&vals), target_bb))
+}
+
+fn build_byte_eq_or_tree(vals: &[u8]) -> BytePred {
+    debug_assert!(!vals.is_empty());
+    if vals.len() == 1 {
+        return BytePred::Cmp {
+            pred: ICmpPred::Eq,
+            lhs: ByteExpr::LoadedByte,
+            rhs: ByteExpr::ConstByte(vals[0]),
+        };
+    }
+    let mid = vals.len() / 2;
+    BytePred::BinOp {
+        op: Opcode::Or,
+        lhs: Box::new(build_byte_eq_or_tree(&vals[..mid])),
+        rhs: Box::new(build_byte_eq_or_tree(&vals[mid..])),
+    }
 }
 
 fn match_reduction_kind(
@@ -641,10 +1049,18 @@ fn match_byte_pred(
             Some(BytePred::Not(Box::new(inner)))
         }
         Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
-            let lhs =
-                match_byte_pred(func, ValueId::new(ops[0]), loaded_byte, body_bb, loop_blocks, depth + 1)?;
-            let rhs =
-                match_byte_pred(func, ValueId::new(ops[1]), loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if inst.op == Opcode::And
+                && let Some(bitset_pred) =
+                    match_bitset_byte_pred(func, a, b, loaded_byte, body_bb, loop_blocks).or_else(
+                        || match_bitset_byte_pred(func, b, a, loaded_byte, body_bb, loop_blocks),
+                    )
+            {
+                return Some(bitset_pred);
+            }
+            let lhs = match_byte_pred(func, a, loaded_byte, body_bb, loop_blocks, depth + 1)?;
+            let rhs = match_byte_pred(func, b, loaded_byte, body_bb, loop_blocks, depth + 1)?;
             Some(BytePred::BinOp {
                 op: inst.op,
                 lhs: Box::new(lhs),
@@ -653,6 +1069,201 @@ fn match_byte_pred(
         }
         _ => None,
     }
+}
+
+/// Decodes a 64-bit constant bitset byte-membership predicate of the shape produced by
+/// `SwitchBitTestPass` (including when lowered inside a closure prior to inlining into a loop):
+/// `in_rng = ICmp(Ult|Ule, shifted, span)` AND `((const_mask >> safe_sh) & 1) != 0`,
+/// where `shifted` is `ZExt(loaded_byte)` or `Sub(ZExt(loaded_byte), base)` (`base <= 255`),
+/// `safe_sh` is `shifted` or `Select(in_rng, shifted, _)`, and `1..=6` matching byte values exist.
+fn match_bitset_byte_pred(
+    func: &Function,
+    in_rng_val: ValueId,
+    bit_set_val: ValueId,
+    loaded_byte: ValueId,
+    body_bb: BlockId,
+    loop_blocks: &FxHashSet<BlockId>,
+) -> Option<BytePred> {
+    let rng_id = defining_inst_id(func, in_rng_val)?;
+    if func.inst_links[rng_id.index()].block != body_bb {
+        return None;
+    }
+    let rng_inst = func.insts[rng_id.index()];
+    if rng_inst.op != Opcode::ICmp {
+        return None;
+    }
+    let rng_ops = func.inst_raw_operands(&rng_inst);
+    if rng_ops.len() < 2 {
+        return None;
+    }
+    let rng_pred = ICmpPred::from_u16(rng_inst.aux)?;
+    let (shifted, span) = match rng_pred {
+        ICmpPred::Ult => {
+            let s = ValueId::new(rng_ops[0]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[1]))?;
+            (s, c)
+        }
+        ICmpPred::Ule => {
+            let s = ValueId::new(rng_ops[0]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[1]))?;
+            (s, c.checked_add(1)?)
+        }
+        ICmpPred::Ugt => {
+            let s = ValueId::new(rng_ops[1]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[0]))?;
+            (s, c)
+        }
+        ICmpPred::Uge => {
+            let s = ValueId::new(rng_ops[1]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[0]))?;
+            (s, c.checked_add(1)?)
+        }
+        _ => return None,
+    };
+    if span == 0 || span > 64 || func.value_type(shifted) != Some(TypeId::I64) {
+        return None;
+    }
+
+    let shift_base: u64 = if matches!(
+        match_zext_byte_expr(func, shifted, loaded_byte, body_bb, loop_blocks),
+        Some(ByteExpr::LoadedByte)
+    ) {
+        0
+    } else {
+        let sh_id = defining_inst_id(func, shifted)?;
+        if func.inst_links[sh_id.index()].block != body_bb {
+            return None;
+        }
+        let sh_inst = func.insts[sh_id.index()];
+        if sh_inst.op != Opcode::Sub {
+            return None;
+        }
+        let sh_ops = func.inst_raw_operands(&sh_inst);
+        if sh_ops.len() < 2 {
+            return None;
+        }
+        if !matches!(
+            match_zext_byte_expr(
+                func,
+                ValueId::new(sh_ops[0]),
+                loaded_byte,
+                body_bb,
+                loop_blocks,
+            ),
+            Some(ByteExpr::LoadedByte)
+        ) {
+            return None;
+        }
+        let (base_c, _) = const_int_of(func, ValueId::new(sh_ops[1]))?;
+        if base_c > 255 {
+            return None;
+        }
+        base_c as u64
+    };
+
+    let bs_id = defining_inst_id(func, bit_set_val)?;
+    if func.inst_links[bs_id.index()].block != body_bb {
+        return None;
+    }
+    let bs_inst = func.insts[bs_id.index()];
+    let bs_ops = func.inst_raw_operands(&bs_inst);
+    let (shr_cand, needs_and_one) = match bs_inst.op {
+        Opcode::ICmp if bs_ops.len() >= 2 => {
+            let p = ICmpPred::from_u16(bs_inst.aux)?;
+            let a = ValueId::new(bs_ops[0]);
+            let b = ValueId::new(bs_ops[1]);
+            match p {
+                ICmpPred::Ne if const_int_of(func, b).is_some_and(|(c, _)| c == 0) => (a, true),
+                ICmpPred::Ne if const_int_of(func, a).is_some_and(|(c, _)| c == 0) => (b, true),
+                ICmpPred::Eq if const_int_of(func, b).is_some_and(|(c, _)| c == 1) => (a, true),
+                ICmpPred::Eq if const_int_of(func, a).is_some_and(|(c, _)| c == 1) => (b, true),
+                _ => return None,
+            }
+        }
+        Opcode::Trunc if bs_ops.len() == 1 && func.value_type(bit_set_val) == Some(TypeId::I1) => {
+            (ValueId::new(bs_ops[0]), false)
+        }
+        _ => return None,
+    };
+
+    let shr_val = {
+        let cid = defining_inst_id(func, shr_cand)?;
+        if func.inst_links[cid.index()].block != body_bb {
+            return None;
+        }
+        let cinst = func.insts[cid.index()];
+        if cinst.op == Opcode::And {
+            let cops = func.inst_raw_operands(&cinst);
+            if cops.len() < 2 {
+                return None;
+            }
+            let a = ValueId::new(cops[0]);
+            let b = ValueId::new(cops[1]);
+            if const_int_of(func, b).is_some_and(|(c, _)| c == 1) {
+                a
+            } else if const_int_of(func, a).is_some_and(|(c, _)| c == 1) {
+                b
+            } else {
+                return None;
+            }
+        } else if !needs_and_one {
+            shr_cand
+        } else {
+            return None;
+        }
+    };
+
+    let shr_id = defining_inst_id(func, shr_val)?;
+    if func.inst_links[shr_id.index()].block != body_bb {
+        return None;
+    }
+    let shr_inst = func.insts[shr_id.index()];
+    if shr_inst.op != Opcode::LShr {
+        return None;
+    }
+    let shr_ops = func.inst_raw_operands(&shr_inst);
+    if shr_ops.len() < 2 || func.value_type(shr_val) != Some(TypeId::I64) {
+        return None;
+    }
+    let (mask_raw, _) = const_int_of(func, ValueId::new(shr_ops[0]))?;
+    let mask = mask_raw as u64;
+    let sh_amt = ValueId::new(shr_ops[1]);
+    let sh_ok = if sh_amt == shifted {
+        true
+    } else if let Some(sel_id) = defining_inst_id(func, sh_amt) {
+        if func.inst_links[sel_id.index()].block != body_bb {
+            false
+        } else {
+            let sel = func.insts[sel_id.index()];
+            let sops = func.inst_raw_operands(&sel);
+            sel.op == Opcode::Select
+                && sops.len() >= 3
+                && ValueId::new(sops[0]) == in_rng_val
+                && ValueId::new(sops[1]) == shifted
+        }
+    } else {
+        false
+    };
+    if !sh_ok {
+        return None;
+    }
+
+    let mut vals: Vec<u8> = Vec::with_capacity(6);
+    for k in 0..(span as u64) {
+        if ((mask >> k) & 1) != 0 {
+            let bv = shift_base + k;
+            if bv <= 255 {
+                if vals.len() >= 6 {
+                    return None;
+                }
+                vals.push(bv as u8);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    Some(build_byte_eq_or_tree(&vals))
 }
 
 fn match_zext_byte_expr(
@@ -873,15 +1484,67 @@ fn match_iv_plus_const_inner(
     }
 }
 
+fn is_iv_step_one(func: &Function, val: ValueId, base: ValueId, is_ptr: bool) -> bool {
+    if is_ptr {
+        is_ptr_offset_const(func, val, base, 1)
+    } else {
+        is_add_const_one(func, val, base)
+    }
+}
+
+fn extract_iv_next(
+    func: &Function,
+    shape: LoopShape,
+    latch_vals: &[ValueId],
+    iv_phi: ValueId,
+    is_ptr: bool,
+) -> Option<ValueId> {
+    match shape {
+        LoopShape::SingleBlock | LoopShape::TwoBlock { .. } => {
+            let &v = latch_vals.first()?;
+            is_iv_step_one(func, v, iv_phi, is_ptr).then_some(v)
+        }
+        LoopShape::DiamondToHeader { .. } => {
+            if latch_vals.len() != 2 {
+                return None;
+            }
+            let (vb, vi) = (latch_vals[0], latch_vals[1]);
+            (is_iv_step_one(func, vb, iv_phi, is_ptr) && is_iv_step_one(func, vi, iv_phi, is_ptr))
+                .then_some(vb)
+        }
+        LoopShape::DiamondWithLatch {
+            body,
+            inc_bb,
+            latch,
+        } => {
+            let &v = latch_vals.first()?;
+            if is_iv_step_one(func, v, iv_phi, is_ptr) {
+                return Some(v);
+            }
+            let vid = defining_inst_id(func, v)?;
+            if func.inst_links[vid.index()].block != latch {
+                return None;
+            }
+            let vinst = func.insts[vid.index()];
+            if vinst.op != Opcode::Phi {
+                return None;
+            }
+            let (vb, vi) = phi_two_arm_incomings(func, &vinst, body, inc_bb)?;
+            (is_iv_step_one(func, vb, iv_phi, is_ptr) && is_iv_step_one(func, vi, iv_phi, is_ptr))
+                .then_some(v)
+        }
+    }
+}
+
 fn match_counted_iv(
     func: &Function,
     shape: LoopShape,
     ph: BlockId,
     hdr: BlockId,
-    latch: BlockId,
+    latch_opt: Option<BlockId>,
     exit_bb: BlockId,
     loop_blocks: &FxHashSet<BlockId>,
-) -> Option<(InstId, ValueId, TypeId, ValueId, ValueId, ValueId, bool)> {
+) -> Option<(ReductionIvKind, TypeId)> {
     let term_id = func.blocks[hdr.index()].last_inst;
     if term_id.is_invalid() {
         return None;
@@ -899,7 +1562,9 @@ fn match_counted_iv(
     let else_bb = BlockId::new(tops[2]);
     let cont_bb = match shape {
         LoopShape::SingleBlock => hdr,
-        LoopShape::TwoBlock { body } => body,
+        LoopShape::TwoBlock { body }
+        | LoopShape::DiamondToHeader { body, .. }
+        | LoopShape::DiamondWithLatch { body, .. } => body,
     };
     let cont_on_true = if then_bb == cont_bb && else_bb == exit_bb {
         true
@@ -926,7 +1591,7 @@ fn match_counted_iv(
     }
     let lhs = ValueId::new(cops[0]);
     let rhs = ValueId::new(cops[1]);
-    let candidates: [(ValueId, ValueId, bool); 2] = match pred {
+    let int_candidates: [(ValueId, ValueId, bool); 2] = match pred {
         ICmpPred::Ult => [(lhs, rhs, false), (ValueId::INVALID, ValueId::INVALID, false)],
         ICmpPred::Slt => [(lhs, rhs, true), (ValueId::INVALID, ValueId::INVALID, false)],
         ICmpPred::Ugt => [(rhs, lhs, false), (ValueId::INVALID, ValueId::INVALID, false)],
@@ -936,6 +1601,12 @@ fn match_counted_iv(
         ICmpPred::Ne => [(lhs, rhs, false), (rhs, lhs, false)],
         _ => return None,
     };
+    let ptr_candidates: [(ValueId, ValueId); 2] = match pred {
+        ICmpPred::Ult => [(lhs, rhs), (ValueId::INVALID, ValueId::INVALID)],
+        ICmpPred::Ugt => [(rhs, lhs), (ValueId::INVALID, ValueId::INVALID)],
+        ICmpPred::Ne => [(lhs, rhs), (rhs, lhs)],
+        _ => [(ValueId::INVALID, ValueId::INVALID); 2],
+    };
 
     for pid in func
         .block_insts(hdr)
@@ -943,38 +1614,75 @@ fn match_counted_iv(
     {
         let pinst = func.insts[pid.index()];
         let ty = func.value_type(pinst.result)?;
+        if ty == TypeId::PTR {
+            let Some((ptr_start, latch_vals)) =
+                phi_incomings_for_shape(func, &pinst, shape, ph, latch_opt)
+            else {
+                continue;
+            };
+            let Some(ptr_next) = extract_iv_next(func, shape, &latch_vals, pinst.result, true)
+            else {
+                continue;
+            };
+            let expected_tested = match shape {
+                LoopShape::SingleBlock => ptr_next,
+                LoopShape::TwoBlock { .. }
+                | LoopShape::DiamondToHeader { .. }
+                | LoopShape::DiamondWithLatch { .. } => pinst.result,
+            };
+            for (tested_val, ptr_end) in ptr_candidates {
+                if tested_val.is_valid()
+                    && tested_val == expected_tested
+                    && func.value_type(ptr_end) == Some(TypeId::PTR)
+                    && is_loop_invariant(func, ptr_end, loop_blocks)
+                {
+                    return Some((
+                        ReductionIvKind::PtrStep {
+                            ptr_phi_id: pid,
+                            ptr_phi: pinst.result,
+                            ptr_start,
+                            ptr_end,
+                            ptr_next,
+                        },
+                        TypeId::I64,
+                    ));
+                }
+            }
+            continue;
+        }
         if !matches!(ty, TypeId::I32 | TypeId::I64) {
             continue;
         }
-        let incs = func.phi_incomings(&pinst);
-        if incs.len() != 2 {
-            continue;
-        }
-        let mut init_v = None;
-        let mut next_v = None;
-        for (pred_bb, v) in incs {
-            if pred_bb == ph {
-                init_v = Some(v);
-            } else if pred_bb == latch {
-                next_v = Some(v);
-            }
-        }
-        let (Some(iv_start), Some(iv_next)) = (init_v, next_v) else {
+        let Some((iv_start, latch_vals)) =
+            phi_incomings_for_shape(func, &pinst, shape, ph, latch_opt)
+        else {
             continue;
         };
-        if !is_add_const_one(func, iv_next, pinst.result) {
+        let Some(iv_next) = extract_iv_next(func, shape, &latch_vals, pinst.result, false) else {
             continue;
-        }
+        };
         let expected_tested = match shape {
             LoopShape::SingleBlock => iv_next,
-            LoopShape::TwoBlock { .. } => pinst.result,
+            LoopShape::TwoBlock { .. }
+            | LoopShape::DiamondToHeader { .. }
+            | LoopShape::DiamondWithLatch { .. } => pinst.result,
         };
-        for (tested_val, end_val, iv_signed) in candidates {
+        for (tested_val, end_val, iv_signed) in int_candidates {
             if tested_val.is_valid()
                 && tested_val == expected_tested
                 && is_loop_invariant(func, end_val, loop_blocks)
             {
-                return Some((pid, pinst.result, ty, iv_start, iv_next, end_val, iv_signed));
+                return Some((
+                    ReductionIvKind::IntIndex {
+                        iv_phi_id: pid,
+                        iv_phi: pinst.result,
+                        iv_start,
+                        end_val,
+                        iv_next,
+                        iv_signed,
+                    },
+                    ty,
+                ));
             }
         }
     }
@@ -1853,6 +2561,72 @@ fn emit_word_popcnt_vectorized(
     add_phi_incoming(em.func, plan.acc_phi_id, scalar_handoff, s_acc);
 }
 
+fn emit_ph_iv_guard(
+    func: &mut Function,
+    plan: &ByteReductionPlan,
+    vec_dispatch: BlockId,
+) -> (ValueId, ValueId) {
+    let ph_term = func.blocks[plan.ph.index()].last_inst;
+    let (guard_start, guard_end, cmp_pred) = match plan.iv_kind {
+        ReductionIvKind::IntIndex {
+            iv_start,
+            end_val,
+            iv_signed,
+            ..
+        } => (
+            iv_start,
+            end_val,
+            if iv_signed {
+                ICmpPred::Slt
+            } else {
+                ICmpPred::Ult
+            },
+        ),
+        ReductionIvKind::PtrStep {
+            ptr_start, ptr_end, ..
+        } => {
+            let s_int = insert_val_before(
+                func,
+                ph_term,
+                Opcode::PtrToInt,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[ptr_start.raw()],
+                0,
+            );
+            let e_int = insert_val_before(
+                func,
+                ph_term,
+                Opcode::PtrToInt,
+                InstFlags::NONE,
+                TypeId::I64,
+                &[ptr_end.raw()],
+                0,
+            );
+            (s_int, e_int, ICmpPred::Ult)
+        }
+    };
+    let has_elems = insert_val_before(
+        func,
+        ph_term,
+        Opcode::ICmp,
+        InstFlags::NONE,
+        TypeId::I1,
+        &[guard_start.raw(), guard_end.raw()],
+        cmp_pred as u16,
+    );
+    func.unlink_inst(ph_term);
+    append_void(
+        func,
+        plan.ph,
+        Opcode::Branch,
+        InstFlags::NONE,
+        &[has_elems.raw(), vec_dispatch.raw(), plan.hdr.raw()],
+        0,
+    );
+    (guard_start, guard_end)
+}
+
 fn emit_byte_reduction_vectorized(
     func: &mut Function,
     cfg_info: &CfgInfo,
@@ -1887,36 +2661,17 @@ fn emit_byte_reduction_vectorized(
         let cleanup_drain = func.create_block();
         let scalar_handoff = func.create_block();
 
-        let ph_term = func.blocks[plan.ph.index()].last_inst;
-        let cmp_pred = if plan.iv_signed {
-            ICmpPred::Slt
-        } else {
-            ICmpPred::Ult
-        };
-        let has_elems = insert_val_before(
-            func,
-            ph_term,
-            Opcode::ICmp,
-            InstFlags::NONE,
-            TypeId::I1,
-            &[plan.iv_start.raw(), plan.end_val.raw()],
-            cmp_pred as u16,
-        );
-        func.unlink_inst(ph_term);
-        append_void(
-            func,
-            plan.ph,
-            Opcode::Branch,
-            InstFlags::NONE,
-            &[has_elems.raw(), vec_dispatch.raw(), plan.hdr.raw()],
-            0,
-        );
+        let (guard_start, guard_end) = emit_ph_iv_guard(func, plan, vec_dispatch);
 
         let mut em = BlockEmitter {
             func,
             bb: vec_dispatch,
         };
-        let total_len = em.binop(Opcode::Sub, InstFlags::NONE, plan.end_val, plan.iv_start);
+        let total_len = em.binop(Opcode::Sub, InstFlags::NONE, guard_end, guard_start);
+        let vec_iv_start = match plan.iv_kind {
+            ReductionIvKind::IntIndex { iv_start, .. } => iv_start,
+            ReductionIvKind::PtrStep { .. } => em.const_int(TypeId::I64, 0),
+        };
         let base_ptr = if plan.const_byte_off == 0 {
             plan.ptr_base
         } else {
@@ -1936,7 +2691,7 @@ fn emit_byte_reduction_vectorized(
         em.bb = main_loop;
         let (in_idx_phi, in_idx) = em.phi(
             plan.iv_ty,
-            &[(vec_dispatch, plan.iv_start), (main_loop, plan.iv_start)],
+            &[(vec_dispatch, vec_iv_start), (main_loop, vec_iv_start)],
         );
         let (in_rem_phi, in_rem) = em.phi(
             plan.iv_ty,
@@ -1995,7 +2750,7 @@ fn emit_byte_reduction_vectorized(
         em.bb = cleanup_check;
         let (_, c_idx) = em.phi(
             plan.iv_ty,
-            &[(vec_dispatch, plan.iv_start), (main_drain, in_idx_next)],
+            &[(vec_dispatch, vec_iv_start), (main_drain, in_idx_next)],
         );
         let (_, c_rem) = em.phi(
             plan.iv_ty,
@@ -2060,38 +2815,19 @@ fn emit_byte_reduction_vectorized(
     let cleanup16_drain = func.create_block();
     let scalar_handoff = func.create_block();
 
-    // 1. Replace `ph`'s `Jump(hdr)` with `has_elems = iv_start < end_val; br has_elems, vec_dispatch, hdr`.
-    let ph_term = func.blocks[plan.ph.index()].last_inst;
-    let cmp_pred = if plan.iv_signed {
-        ICmpPred::Slt
-    } else {
-        ICmpPred::Ult
-    };
-    let has_elems = insert_val_before(
-        func,
-        ph_term,
-        Opcode::ICmp,
-        InstFlags::NONE,
-        TypeId::I1,
-        &[plan.iv_start.raw(), plan.end_val.raw()],
-        cmp_pred as u16,
-    );
-    func.unlink_inst(ph_term);
-    append_void(
-        func,
-        plan.ph,
-        Opcode::Branch,
-        InstFlags::NONE,
-        &[has_elems.raw(), vec_dispatch.raw(), plan.hdr.raw()],
-        0,
-    );
+    // 1. Replace `ph`'s `Jump(hdr)` with `has_elems` guard -> `vec_dispatch` else `hdr`.
+    let (guard_start, guard_end) = emit_ph_iv_guard(func, plan, vec_dispatch);
 
     // 2. `vec_dispatch`: compute exact unsigned `total_len >= 1`, hoist vector constants & base ptr.
     let mut em = BlockEmitter {
         func,
         bb: vec_dispatch,
     };
-    let total_len = em.binop(Opcode::Sub, InstFlags::NONE, plan.end_val, plan.iv_start);
+    let total_len = em.binop(Opcode::Sub, InstFlags::NONE, guard_end, guard_start);
+    let vec_iv_start = match plan.iv_kind {
+        ReductionIvKind::IntIndex { iv_start, .. } => iv_start,
+        ReductionIvKind::PtrStep { .. } => em.const_int(TypeId::I64, 0),
+    };
     let base_ptr = if plan.const_byte_off == 0 {
         plan.ptr_base
     } else {
@@ -2135,7 +2871,7 @@ fn emit_byte_reduction_vectorized(
     em.bb = outer_chunk_hdr;
     let (o_idx_phi, o_idx) = em.phi(
         plan.iv_ty,
-        &[(vec_dispatch, plan.iv_start), (outer_chunk_drain, plan.iv_start)],
+        &[(vec_dispatch, vec_iv_start), (outer_chunk_drain, vec_iv_start)],
     );
     let (o_rem_phi, o_rem) = em.phi(
         plan.iv_ty,
@@ -2205,15 +2941,11 @@ fn emit_byte_reduction_vectorized(
             )
         }
     } else {
-        let d0 = emit_lane_inc(&mut em, v0, &plan.kind, &env);
-        let d1 = emit_lane_inc(&mut em, v1, &plan.kind, &env);
-        let d2 = emit_lane_inc(&mut em, v2, &plan.kind, &env);
-        let d3 = emit_lane_inc(&mut em, v3, &plan.kind, &env);
         (
-            em.binop(Opcode::Add, InstFlags::NONE, acc0, d0),
-            em.binop(Opcode::Add, InstFlags::NONE, acc1, d1),
-            em.binop(Opcode::Add, InstFlags::NONE, acc2, d2),
-            em.binop(Opcode::Add, InstFlags::NONE, acc3, d3),
+            emit_lane_accum(&mut em, acc0, v0, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc1, v1, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc2, v2, &plan.kind, &env),
+            emit_lane_accum(&mut em, acc3, v3, &plan.kind, &env),
         )
     };
 
@@ -2273,7 +3005,7 @@ fn emit_byte_reduction_vectorized(
     em.bb = cleanup16_check;
     let (_, c_idx) = em.phi(
         plan.iv_ty,
-        &[(vec_dispatch, plan.iv_start), (outer_chunk_drain, in_idx_next)],
+        &[(vec_dispatch, vec_iv_start), (outer_chunk_drain, in_idx_next)],
     );
     let (_, c_rem) = em.phi(
         plan.iv_ty,
@@ -2309,8 +3041,7 @@ fn emit_byte_reduction_vectorized(
             em.vec_udot(Some(l16_vec), v16, env.ones_vec)
         }
     } else {
-        let d16 = emit_lane_inc(&mut em, v16, &plan.kind, &env);
-        em.binop(Opcode::Add, InstFlags::NONE, l16_vec, d16)
+        emit_lane_accum(&mut em, l16_vec, v16, &plan.kind, &env)
     };
     let l16_idx_next = em.binop(Opcode::Add, InstFlags::NONE, l16_idx, c16);
     let l16_rem_next = em.binop(Opcode::Sub, InstFlags::NONE, l16_rem, c16);
@@ -2372,16 +3103,23 @@ fn finish_byte_reduction_handoff(
     s_acc: ValueId,
     c0_iv: ValueId,
 ) {
+    let s_iv = match plan.iv_kind {
+        ReductionIvKind::IntIndex { .. } => s_idx,
+        ReductionIvKind::PtrStep { ptr_start, .. } => em.ptr_offset(ptr_start, s_idx),
+    };
     match plan.shape {
-        LoopShape::TwoBlock { .. } => {
+        LoopShape::TwoBlock { .. }
+        | LoopShape::DiamondToHeader { .. }
+        | LoopShape::DiamondWithLatch { .. } => {
             em.jump(plan.hdr);
-            add_phi_incoming(em.func, plan.iv_phi_id, scalar_handoff, s_idx);
+            add_phi_incoming(em.func, plan.iv_kind.iv_phi_id(), scalar_handoff, s_iv);
             add_phi_incoming(em.func, plan.acc_phi_id, scalar_handoff, s_acc);
         }
         LoopShape::SingleBlock => {
             let has_rem = em.icmp(ICmpPred::Ne, s_rem, c0_iv, TypeId::I1);
-            add_phi_incoming(em.func, plan.iv_phi_id, scalar_handoff, s_idx);
+            add_phi_incoming(em.func, plan.iv_kind.iv_phi_id(), scalar_handoff, s_iv);
             add_phi_incoming(em.func, plan.acc_phi_id, scalar_handoff, s_acc);
+            let iv_next_val = plan.iv_kind.iv_next_val();
 
             let exit_only_from_hdr = cfg_info.preds(plan.exit_bb) == [plan.hdr];
             if exit_only_from_hdr {
@@ -2394,13 +3132,14 @@ fn finish_byte_reduction_handoff(
                     plan.exit_bb,
                     plan.acc_next,
                     s_acc,
-                    plan.iv_next,
-                    s_idx,
+                    iv_next_val,
+                    s_iv,
                 );
             } else {
                 let exit_merge = em.func.create_block();
                 em.branch(has_rem, plan.hdr, exit_merge);
                 replace_terminator_target(em.func, plan.hdr, plan.exit_bb, exit_merge);
+                let orig_iv_ty = em.func.value_type(iv_next_val).unwrap();
                 wire_single_block_exit_via_merge(
                     em.func,
                     plan.hdr,
@@ -2409,10 +3148,10 @@ fn finish_byte_reduction_handoff(
                     plan.exit_bb,
                     plan.acc_next,
                     s_acc,
-                    plan.iv_next,
-                    s_idx,
+                    iv_next_val,
+                    s_iv,
                     plan.acc_ty,
-                    plan.iv_ty,
+                    orig_iv_ty,
                 );
             }
         }
@@ -2553,18 +3292,24 @@ fn hoist_byte_expr_splats(em: &mut BlockEmitter<'_>, expr: &ByteExpr, env: &mut 
     }
 }
 
-fn emit_lane_inc(
+fn emit_lane_accum(
     em: &mut BlockEmitter<'_>,
+    acc: ValueId,
     vec_bytes: ValueId,
     kind: &ReductionKind,
     env: &PredSplatEnv,
 ) -> ValueId {
     match kind {
         ReductionKind::Predicate(pred) => {
+            // Predicate masks hold `0xFF` (`-1` mod 256) for true lanes and `0x00`
+            // for false lanes, so `acc - mask` adds `+1` per matching lane in one op.
             let mask = emit_pred_vec(em, pred, vec_bytes, env);
-            em.binop(Opcode::And, InstFlags::NONE, mask, env.ones_vec)
+            em.binop(Opcode::Sub, InstFlags::NONE, acc, mask)
         }
-        ReductionKind::Popcnt => em.unop(Opcode::VecPopcnt, InstFlags::NONE, vec_bytes),
+        ReductionKind::Popcnt => {
+            let d = em.unop(Opcode::VecPopcnt, InstFlags::NONE, vec_bytes);
+            em.binop(Opcode::Add, InstFlags::NONE, acc, d)
+        }
         ReductionKind::ByteSum => unreachable!("ByteSum accumulates directly via VecUDot"),
     }
 }
@@ -3880,5 +4625,597 @@ mod tests {
             }),
         };
         assert_eq!(match_u8_const_range(&full_span), None);
+    }
+
+    fn build_ptr_step_switch_diamond_to_header_module(
+        target: TargetSpec,
+        buf: Vec<u8>,
+        cases: &[(u8, bool)], // (byte, to_third_bb)
+        inc_step: u128,
+        ptr_step: u128,
+        cmp_pred: ICmpPred,
+        exit_on_true: bool,
+    ) -> (Module, wz_ir::FuncId) {
+        let mut mb = ModuleBuilder::new(target);
+        let data_id = mb.add_data("delim_buf", 1, DataSection::Rodata, buf);
+        let kernel = mb.declare_function(
+            "wz_delimiters_ir",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let ptr_start = fb.param(0);
+            let len = fb.param(1);
+
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let inc_bb = fb.create_block();
+            let exit_bb = fb.create_block();
+            let has_third = cases.iter().any(|&(_, third)| third);
+            let third_bb = has_third.then(|| fb.create_block());
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let step_p = fb.const_int(TypeId::I64, ptr_step);
+            let step_a = fb.const_int(TypeId::I64, inc_step);
+            let step_a2 = has_third.then(|| fb.const_int(TypeId::I64, 2));
+            let ptr_end = fb.ptr_offset(ptr_start, len);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (ptr_phi_id, ptr_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
+            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let cond = fb.icmp(cmp_pred, ptr_phi, ptr_end);
+            if exit_on_true {
+                fb.branch(cond, exit_bb, body);
+            } else {
+                fb.branch(cond, body, exit_bb);
+            }
+
+            fb.switch_to_block(body);
+            let ptr_next = fb.ptr_offset(ptr_phi, step_p);
+            let b = fb.load(ptr_phi, TypeId::I8, 1);
+            let sw_cases = cases
+                .iter()
+                .map(|&(ch, third)| {
+                    let dest = if third {
+                        third_bb.unwrap()
+                    } else {
+                        inc_bb
+                    };
+                    (u128::from(ch), dest)
+                })
+                .collect();
+            fb.switch(b, hdr, sw_cases);
+            fb.add_phi_incoming(ptr_phi_id, body, ptr_next);
+            fb.add_phi_incoming(acc_phi_id, body, acc_phi);
+
+            fb.switch_to_block(inc_bb);
+            let acc_inc = fb.add(acc_phi, step_a);
+            fb.add_phi_incoming(ptr_phi_id, inc_bb, ptr_next);
+            fb.add_phi_incoming(acc_phi_id, inc_bb, acc_inc);
+            fb.jump(hdr);
+
+            if let Some(tbb) = third_bb {
+                fb.switch_to_block(tbb);
+                let acc_t = fb.add(acc_phi, step_a2.unwrap());
+                fb.add_phi_incoming(ptr_phi_id, tbb, ptr_next);
+                fb.add_phi_incoming(acc_phi_id, tbb, acc_t);
+                fb.jump(hdr);
+            }
+
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[acc_phi]);
+            fb.finish();
+        }
+
+        let driver = mb.declare_function(
+            "driver_delims",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let len = fb.param(0);
+            let base = fb.addr_of_data(data_id);
+            let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        (mb.finish(), driver)
+    }
+
+    fn has_vec_i8_op(func: &Function, op: Opcode) -> bool {
+        (0..func.blocks.len()).any(|bi| {
+            func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = func.insts[iid.index()];
+                inst.op == op && func.value_type(inst.result) == Some(TypeId::V128_I8)
+            })
+        })
+    }
+
+    #[test]
+    fn byte_reductions_ptr_step_delimiter_switch_diamond_to_header() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let buf: Vec<u8> = (0usize..1024)
+            .map(|i| match i % 7 {
+                0 => b',',
+                2 => b':',
+                5 => b'\n',
+                _ => b'a' + (i % 26) as u8,
+            })
+            .collect();
+        let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
+            target,
+            buf,
+            &[(b',', false), (b':', false), (b'\n', false)],
+            1,
+            1,
+            ICmpPred::Eq,
+            true,
+        );
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let interp_cfg = InterpConfig {
+            step_fuel: 500_000,
+            max_call_depth: 64,
+        };
+
+        let mut last_after = None;
+        for len in [0i64, 1, 15, 16, 63, 64, 65, 255, 256, 300, 1024] {
+            let after = diff_check_pass(
+                &module,
+                &ByteReductionsPass,
+                driver,
+                &[InterpValue::i64(len)],
+                cfg.clone(),
+                interp_cfg,
+            )
+            .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            last_after = Some(after);
+        }
+        let after = last_after.unwrap();
+        let kfn = after
+            .functions
+            .iter()
+            .find(|f| f.name == "wz_delimiters_ir")
+            .unwrap();
+        assert!(has_vec_udot(kfn), "expected VecUDot drain in wz_delimiters_ir");
+        assert!(
+            has_vec_i8_op(kfn, Opcode::Sub),
+            "predicate accumulation must use V128_I8 Sub(acc, mask)"
+        );
+        assert!(
+            !has_vec_i8_op(kfn, Opcode::And),
+            "predicate accumulation must not emit V128_I8 And(mask, ones_vec)"
+        );
+    }
+
+    #[test]
+    fn byte_reductions_vec_sub_multi_chunk_exact_on_aarch64() {
+        // Exercises > 255 iterations (20,500 matching bytes) on ARM64 NEON `Sub(acc, mask)` + `VecUDot`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let buf = vec![b','; 20_500];
+        let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
+            target,
+            buf,
+            &[(b',', false), (b':', false), (b'\n', false)],
+            1,
+            1,
+            ICmpPred::Ne,
+            false,
+        );
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let interp_cfg = InterpConfig {
+            step_fuel: 2_000_000,
+            max_call_depth: 64,
+        };
+        let after = diff_check_pass(
+            &module,
+            &ByteReductionsPass,
+            driver,
+            &[InterpValue::i64(20_500)],
+            cfg,
+            interp_cfg,
+        )
+        .unwrap();
+        wz_ir::verify_module(&after).unwrap();
+        let kfn = after
+            .functions
+            .iter()
+            .find(|f| f.name == "wz_delimiters_ir")
+            .unwrap();
+        assert!(has_vec_udot(kfn));
+        assert!(has_vec_i8_op(kfn, Opcode::Sub));
+        assert!(!has_vec_i8_op(kfn, Opcode::And));
+    }
+
+    #[test]
+    fn byte_reductions_ptr_step_diamond_with_latch_and_single_block() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let buf: Vec<u8> = (0usize..150)
+            .map(|i| match i % 5 {
+                0 => b',',
+                3 => b':',
+                _ => b'x',
+            })
+            .collect();
+
+        // 1. 4-block `DiamondWithLatch` with `PtrStep` + `ICmp::Ult` + `Branch(Or-chain)`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let data_id = mb.add_data("d4_buf", 1, DataSection::Rodata, buf.clone());
+            let kernel = mb.declare_function(
+                "d4_ptr_step",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(kernel);
+                let ptr_start = fb.param(0);
+                let len = fb.param(1);
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                let body = fb.create_block();
+                let inc_bb = fb.create_block();
+                let latch = fb.create_block();
+                let exit_bb = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let c_comma = fb.const_int(TypeId::I8, u128::from(b','));
+                let c_colon = fb.const_int(TypeId::I8, u128::from(b':'));
+                let ptr_end = fb.ptr_offset(ptr_start, len);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (p_id, p_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
+                let (a_id, a_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let cont = fb.icmp(ICmpPred::Ult, p_phi, ptr_end);
+                fb.branch(cont, body, exit_bb);
+
+                fb.switch_to_block(body);
+                let b = fb.load(p_phi, TypeId::I8, 1);
+                let e1 = fb.icmp(ICmpPred::Eq, b, c_comma);
+                let e2 = fb.icmp(ICmpPred::Eq, b, c_colon);
+                let hit = fb.binop(Opcode::Or, InstFlags::NONE, e1, e2);
+                fb.branch(hit, inc_bb, latch);
+
+                fb.switch_to_block(inc_bb);
+                let a_inc = fb.add(a_phi, one);
+                fb.jump(latch);
+
+                fb.switch_to_block(latch);
+                let (_, a_next) = fb.phi(TypeId::I64, &[(body, a_phi), (inc_bb, a_inc)]);
+                let p_next = fb.ptr_offset(p_phi, one);
+                fb.add_phi_incoming(p_id, latch, p_next);
+                fb.add_phi_incoming(a_id, latch, a_next);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit_bb);
+                fb.ret(&[a_phi]);
+                fb.finish();
+            }
+            let driver = mb.declare_function(
+                "driver_d4",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(driver);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let len = fb.param(0);
+                let base = fb.addr_of_data(data_id);
+                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut last = None;
+            for len in [0i64, 1, 15, 16, 63, 64, 65, 150] {
+                let after = diff_check_pass(
+                    &module,
+                    &ByteReductionsPass,
+                    driver,
+                    &[InterpValue::i64(len)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                wz_ir::verify_module(&after).unwrap();
+                last = Some(after);
+            }
+            let last_after = last.unwrap();
+            let kfn = last_after.defined_func(kernel).unwrap();
+            assert!(has_vec_udot(kfn), "DiamondWithLatch PtrStep must vectorize");
+        }
+
+        // 2. `SingleBlock` with `PtrStep` testing `ptr_next` via inverted `Uge` exit.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let data_id = mb.add_data("sb_ptr_buf", 1, DataSection::Rodata, buf);
+            let kernel = mb.declare_function(
+                "sb_ptr_step",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(kernel);
+                let ptr_start = fb.param(0);
+                let len = fb.param(1);
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                let exit_bb = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let c_comma = fb.const_int(TypeId::I8, u128::from(b','));
+                let ptr_end = fb.ptr_offset(ptr_start, len);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (p_id, p_phi) = fb.phi(TypeId::PTR, &[(ph, ptr_start)]);
+                let (a_id, a_phi) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let b = fb.load(p_phi, TypeId::I8, 1);
+                let eq = fb.icmp(ICmpPred::Eq, b, c_comma);
+                let inc = fb.cast(Opcode::ZExt, eq, TypeId::I64);
+                let a_next = fb.add(a_phi, inc);
+                let p_next = fb.ptr_offset(p_phi, one);
+                let done = fb.icmp(ICmpPred::Uge, p_next, ptr_end);
+                fb.add_phi_incoming(p_id, hdr, p_next);
+                fb.add_phi_incoming(a_id, hdr, a_next);
+                fb.branch(done, exit_bb, hdr);
+
+                fb.switch_to_block(exit_bb);
+                fb.ret(&[a_next]);
+                fb.finish();
+            }
+            let driver = mb.declare_function(
+                "driver_sb_ptr",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(driver);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let len = fb.param(0);
+                let base = fb.addr_of_data(data_id);
+                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut last = None;
+            for len in [1i64, 15, 16, 63, 64, 65, 150] {
+                let after = diff_check_pass(
+                    &module,
+                    &ByteReductionsPass,
+                    driver,
+                    &[InterpValue::i64(len)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .unwrap();
+                wz_ir::verify_module(&after).unwrap();
+                last = Some(after);
+            }
+            let last_after = last.unwrap();
+            let kfn = last_after.defined_func(kernel).unwrap();
+            assert!(has_vec_udot(kfn), "SingleBlock PtrStep must vectorize");
+        }
+    }
+
+    #[test]
+    fn byte_reductions_rejects_invalid_switches_and_ptr_steps() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let buf: Vec<u8> = (0usize..128).map(|i| (i & 0x7F) as u8).collect();
+
+        // 1. > 6 distinct byte cases in Switch.
+        // 2. 3-outcome Switch.
+        // 3. acc incremented by 2 instead of 1.
+        // 4. ptr stepped by 2 instead of 1.
+        // 5. signed pointer compare (Slt).
+        type RejectCase<'a> = (&'a str, &'a [(u8, bool)], u128, u128, ICmpPred, bool);
+        let rejects: &[RejectCase<'_>] = &[
+            (
+                "seven_cases",
+                &[
+                    (1, false),
+                    (2, false),
+                    (3, false),
+                    (4, false),
+                    (5, false),
+                    (6, false),
+                    (7, false),
+                ],
+                1,
+                1,
+                ICmpPred::Ne,
+                false,
+            ),
+            (
+                "three_targets",
+                &[(b',', false), (b':', true)],
+                1,
+                1,
+                ICmpPred::Ne,
+                false,
+            ),
+            (
+                "inc_by_two",
+                &[(b',', false), (b':', false)],
+                2,
+                1,
+                ICmpPred::Ne,
+                false,
+            ),
+            (
+                "ptr_step_two",
+                &[(b',', false), (b':', false)],
+                1,
+                2,
+                ICmpPred::Ult,
+                false,
+            ),
+            (
+                "signed_ptr_cmp",
+                &[(b',', false), (b':', false)],
+                1,
+                1,
+                ICmpPred::Slt,
+                false,
+            ),
+        ];
+
+        for &(label, cases, inc_step, ptr_step, pred, exit_on_true) in rejects {
+            let (module, driver) = build_ptr_step_switch_diamond_to_header_module(
+                target,
+                buf.clone(),
+                cases,
+                inc_step,
+                ptr_step,
+                pred,
+                exit_on_true,
+            );
+            let after = diff_check_pass(
+                &module,
+                &ByteReductionsPass,
+                driver,
+                &[InterpValue::i64(128)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            let kfn = after
+                .functions
+                .iter()
+                .find(|f| f.name == "wz_delimiters_ir")
+                .unwrap();
+            assert!(!has_vec_udot(kfn), "{label} must NOT vectorize");
+        }
+    }
+
+    #[test]
+    fn byte_reductions_vectorizes_prelowered_bitset_predicate_like_wz_delimiters() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut buf = vec![b'a'; 300];
+        for idx in [0usize, 1, 15, 16, 63, 64, 65, 128, 255, 256, 299] {
+            buf[idx] = match idx % 3 {
+                0 => b'\n',
+                1 => b',',
+                _ => b':',
+            };
+        }
+        // Boundary bytes to confirm zero false positives around `span = 59` and high bytes.
+        buf[5] = 0;
+        buf[6] = 59;
+        buf[7] = 64;
+        buf[8] = 255;
+
+        let mut mb = ModuleBuilder::new(target);
+        let data_id = mb.add_data("delim_buf", 1, DataSection::Rodata, buf);
+        let fid = mb.declare_function(
+            "wz_delimiters_bitset",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let ptr = fb.param(0);
+            let len = fb.param(1);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let span = fb.const_int(TypeId::I64, 59);
+            let mask = fb.const_int(
+                TypeId::I64,
+                u128::from((1u64 << 10) | (1u64 << 44) | (1u64 << 58)),
+            );
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let (acc_phi_id, acc_phi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i_phi, len);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            let p = fb.ptr_offset(ptr, i_phi);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let in_rng = fb.icmp(ICmpPred::Ult, b64, span);
+            let safe_sh = fb.select(in_rng, b64, zero);
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mask, safe_sh);
+            let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, one);
+            let bit_set = fb.icmp(ICmpPred::Ne, bit, zero);
+            let cond = fb.binop(Opcode::And, InstFlags::NONE, in_rng, bit_set);
+            let cond_u64 = fb.cast(Opcode::ZExt, cond, TypeId::I64);
+            let acc_next = fb.add(acc_phi, cond_u64);
+            let i_next = fb.add(i_phi, one);
+            fb.add_phi_incoming(i_phi_id, body, i_next);
+            fb.add_phi_incoming(acc_phi_id, body, acc_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_phi]);
+            fb.finish();
+        }
+        let driver = mb.declare_function("driver", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        {
+            let mut fb = mb.build_function(driver);
+            let n = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.addr_of_data(data_id);
+            let res = fb.call(fid, &[p, n], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        wz_ir::verify_module(&module).expect("input bitset loop must verify");
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        for &n in &[0i64, 1, 15, 16, 63, 64, 65, 255, 256, 300] {
+            let after = diff_check_pass(
+                &module,
+                &ByteReductionsPass,
+                driver,
+                &[InterpValue::i64(n)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            let kfn = after.defined_func(fid).unwrap();
+            assert!(
+                has_vec_udot(kfn),
+                "prelowered bitset delimiter loop must vectorize to NEON VecUDot"
+            );
+        }
     }
 }

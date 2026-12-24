@@ -380,7 +380,7 @@ impl Lower<'_> {
             return Ok(());
         }
         let ra = self.reg(a)?;
-        let (src, isz) = if signed && bits < 64 {
+        let (src, isz) = if signed && bits < 32 {
             (self.sext_from(ra, bits), Size::X)
         } else {
             (ra, if bits <= 32 { Size::W } else { Size::X })
@@ -508,5 +508,113 @@ impl Lower<'_> {
 
 fn isz_mask(s: Size) -> u64 {
     if s == Size::W { 0xffff_ffff } else { u64::MAX }
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{FunctionBuilder, FunctionMeta, Module, Opcode, Signature, TypeId, verify_module};
+    use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    use crate::ModuleCtx;
+    use crate::enc::{A64Inst, BitfieldOp, FpSize, Size, SymRef};
+    use crate::isel::{Lowered, ModuleInfo, lower_function_with_opt};
+    use crate::vcode::MKind;
+
+    fn lower_sitofp(src: TypeId, dst: TypeId) -> Lowered {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![src], vec![dst], CallingConv::Aapcs64);
+        let fid = m.define_function("sitofp_test", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let x = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            let out = fb.cast(Opcode::SIToFP, x, dst);
+            fb.ret(&[out]);
+        }
+        verify_module(&m).expect("test IR must verify");
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower")
+    }
+
+    fn has_sbfm(l: &Lowered) -> bool {
+        l.vcode.insts.iter().any(|vi| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::Bitfield {
+                    op: BitfieldOp::Sbfm,
+                    ..
+                })
+            )
+        })
+    }
+
+    #[test]
+    fn sitofp_i32_uses_scvtf_w_without_sxtw_and_narrow_ints_sign_extend() {
+        let l32_d = lower_sitofp(TypeId::I32, TypeId::F64);
+        assert!(
+            l32_d.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::IntToFp {
+                    signed: true,
+                    int_size: Size::W,
+                    size: FpSize::D,
+                    ..
+                })
+            )),
+            "expected scvtf d, w for signed i32 -> f64"
+        );
+        assert!(!has_sbfm(&l32_d), "signed i32 -> f64 must not emit sxtw");
+
+        let l32_s = lower_sitofp(TypeId::I32, TypeId::F32);
+        assert!(
+            l32_s.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::IntToFp {
+                    signed: true,
+                    int_size: Size::W,
+                    size: FpSize::S,
+                    ..
+                })
+            )),
+            "expected scvtf s, w for signed i32 -> f32"
+        );
+        assert!(!has_sbfm(&l32_s), "signed i32 -> f32 must not emit sxtw");
+
+        for narrow in [TypeId::I16, TypeId::I8] {
+            let l = lower_sitofp(narrow, TypeId::F64);
+            assert!(
+                has_sbfm(&l),
+                "signed {narrow} -> f64 must still sign-extend before scvtf"
+            );
+            assert!(
+                l.vcode.insts.iter().any(|vi| matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::IntToFp {
+                        signed: true,
+                        int_size: Size::X,
+                        size: FpSize::D,
+                        ..
+                    })
+                )),
+                "signed {narrow} -> f64 should convert from sign-extended X register"
+            );
+        }
+    }
 }
 

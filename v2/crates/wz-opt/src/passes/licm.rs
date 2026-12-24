@@ -1331,7 +1331,41 @@ fn check_field_promotable(
                                         })))
                         });
                     if !safe_call {
-                        if !bb_guaranteed && !in_inner_loop {
+                        // A `nounwind` + `willreturn` call that cannot write `ptr` — either
+                        // `readonly` or with bounded `param_write_end` disjointness on an
+                        // `ArgEscape` slot / safe `NO_ALIAS` param — may still read `ptr`.
+                        // Route it through `read_only_fallback` so `Load(ptr)` is promoted
+                        // while every `Store(val, ptr)` remains in place for the call to see.
+                        let read_only_call = callee_sum.is_some_and(|s| {
+                            s.nounwind
+                                && s.willreturn
+                                && (s.readonly
+                                    || ((is_argescape_slot || is_safe_noalias_param)
+                                        && ops.iter().enumerate().all(|(idx, &w)| {
+                                            let av = ValueId::new(w);
+                                            if func.value_type(av) != Some(TypeId::PTR) {
+                                                return true;
+                                            }
+                                            match s.param_write_end.get(idx).copied().flatten() {
+                                                Some(0) => true,
+                                                Some(w_end) => {
+                                                    alias_with_module_and_param_safe(
+                                                        func, module, escapes, param_safe, ptr,
+                                                        size, av, w_end,
+                                                    ) == AliasResult::NoAlias
+                                                }
+                                                None => {
+                                                    alias_with_module_and_param_safe(
+                                                        func, module, escapes, param_safe, ptr,
+                                                        size, av, 0,
+                                                    ) == AliasResult::NoAlias
+                                                }
+                                            }
+                                        })))
+                        });
+                        if read_only_call {
+                            has_aliasing_other_load = true;
+                        } else if !bb_guaranteed && !in_inner_loop {
                             barriers.insert(iid);
                         } else {
                             return None;
@@ -4940,6 +4974,358 @@ mod tests {
                 0,
                 "{label} must not hoist load into preheader"
             );
+        }
+    }
+
+    #[test]
+    fn licm_field_promote_readonly_and_param_write_end_parity() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive 1: read-only struct field hoisted out of a loop containing a `readonly` call.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let ro_read = mb.declare_function(
+                "ro_read_base",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(ro_read);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let v = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[v]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(ro_read)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "ro_field_with_ro_call",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (ph, body);
+            {
+                let mut fb = mb.build_function(fid);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                fb.add_value_flags(base, ValueFlags::NO_ALIAS);
+                ph = fb.create_block();
+                let hdr = fb.create_block();
+                body = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let field_p = fb.ptr_offset(base, c8);
+                let _pre = fb.load(field_p, TypeId::I64, 8);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let more = fb.icmp(ICmpPred::Ult, i, n);
+                fb.branch(more, body, exit);
+
+                fb.switch_to_block(body);
+                let fv = fb.load(field_p, TypeId::I64, 8);
+                let rv = fb
+                    .call(ro_read, &[base], TypeId::I64, None, None)
+                    .unwrap();
+                let s0 = fb.add(acc, fv);
+                let next_acc = fb.add(s0, rv);
+                let next_i = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, body, next_i);
+                fb.add_phi_incoming(acc_phi, body, next_acc);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut mod_cache = crate::pipeline::AnalysisCache::new();
+            let eff = mod_cache.effects_arc(&m);
+            let m_ro = m.clone();
+            let mut fc = FunctionAnalysisCache::new();
+            fc.set_module_effects(Some(eff));
+            LicmPass
+                .run(m.defined_func_mut(fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(body)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0,
+                "read-only field load must hoist out of loop containing readonly call"
+            );
+            assert_eq!(
+                f.block_insts(ph)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                2,
+                "preheader must receive the hoisted read-only field load"
+            );
+        }
+
+        // Positive 2: read-write field at `[base + 8]` promotes its `Load` via `read_only_fallback`
+        // across a `param_write_end` call that only writes `[base + 0, base + 8)`, keeping `Store`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let write_lo = mb.declare_function(
+                "write_lo_only",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(write_lo);
+                let p = fb.param(0);
+                let v = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                fb.store(p, v, 8);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let hi_p = fb.ptr_offset(p, c8);
+                let hi = fb.load(hi_p, TypeId::I64, 8);
+                fb.ret(&[hi]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(write_lo)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "rw_field_disjoint_param_write_end",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (ph, hdr, body);
+            {
+                let mut fb = mb.build_function(fid);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                fb.add_value_flags(base, ValueFlags::NO_ALIAS);
+                ph = fb.create_block();
+                hdr = fb.create_block();
+                body = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let hi_p = fb.ptr_offset(base, c8);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let cur = fb.load(hi_p, TypeId::I64, 8);
+                let more = fb.icmp(ICmpPred::Ult, i, n);
+                fb.branch(more, body, exit);
+
+                fb.switch_to_block(body);
+                let next_cur = fb.add(cur, one);
+                fb.store(hi_p, next_cur, 8);
+                let seen = fb
+                    .call(write_lo, &[base, i], TypeId::I64, None, None)
+                    .unwrap();
+                let next_acc = fb.add(acc, seen);
+                let next_i = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, body, next_i);
+                fb.add_phi_incoming(acc_phi, body, next_acc);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut after = before.clone();
+            let mut mod_cache = crate::pipeline::AnalysisCache::new();
+            let eff = mod_cache.effects_arc(&after);
+            let m_ro = after.clone();
+            let mut fc = FunctionAnalysisCache::new();
+            fc.set_module_effects(Some(eff));
+            LicmPass
+                .run(
+                    after.defined_func_mut(fid).unwrap(),
+                    Some(&m_ro),
+                    &cfg,
+                    &mut fc,
+                )
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(ph)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "disjoint param_write_end call must allow read-side field promotion"
+            );
+            assert_eq!(
+                f.block_insts(hdr)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0,
+                "header load must be promoted to a loop-carried phi"
+            );
+            assert_eq!(
+                f.block_insts(body)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+                    .count(),
+                1,
+                "store must stay in place so write_lo observes updated [base + 8]"
+            );
+
+            for m in [&before, &after] {
+                let mut interp = wz_ir::Interpreter::new(m, wz_ir::InterpConfig::default());
+                let mut init = [0u8; 16];
+                init[8..16].copy_from_slice(&10i64.to_le_bytes());
+                let bp = interp.memory_mut().alloc_external(&init, 8, true);
+                let res = interp
+                    .run(fid, &[wz_ir::InterpValue::Ptr(bp), wz_ir::InterpValue::i64(4)])
+                    .unwrap();
+                // Iterations see 11, 12, 13, 14 -> sum = 50.
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(50)])
+                );
+            }
+        }
+
+        // Negative (CRITICAL SOUNDNESS): read-write field (`has_store == true`) MUST NOT drop or
+        // defer its `Store` past a `readonly` call receiving the same base pointer.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let ro_read_hi = mb.declare_function(
+                "ro_read_hi",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(ro_read_hi);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let hi_p = fb.ptr_offset(p, c8);
+                let v = fb.load(hi_p, TypeId::I64, 8);
+                fb.ret(&[v]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(ro_read_hi)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "rw_field_with_ro_reader_same_base",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let body;
+            {
+                let mut fb = mb.build_function(fid);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                fb.add_value_flags(base, ValueFlags::NO_ALIAS);
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                body = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let hi_p = fb.ptr_offset(base, c8);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+                let cur = fb.load(hi_p, TypeId::I64, 8);
+                let more = fb.icmp(ICmpPred::Ult, i, n);
+                fb.branch(more, body, exit);
+
+                fb.switch_to_block(body);
+                let next_cur = fb.add(cur, one);
+                fb.store(hi_p, next_cur, 8);
+                let seen = fb
+                    .call(ro_read_hi, &[base], TypeId::I64, None, None)
+                    .unwrap();
+                let next_acc = fb.add(acc, seen);
+                let next_i = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, body, next_i);
+                fb.add_phi_incoming(acc_phi, body, next_acc);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut after = before.clone();
+            let mut mod_cache = crate::pipeline::AnalysisCache::new();
+            let eff = mod_cache.effects_arc(&after);
+            let m_ro = after.clone();
+            let mut fc = FunctionAnalysisCache::new();
+            fc.set_module_effects(Some(eff));
+            LicmPass
+                .run(
+                    after.defined_func_mut(fid).unwrap(),
+                    Some(&m_ro),
+                    &cfg,
+                    &mut fc,
+                )
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(body)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+                    .count(),
+                1,
+                "store must NOT be eliminated or deferred past readonly call reading same base"
+            );
+
+            for m in [&before, &after] {
+                let mut interp = wz_ir::Interpreter::new(m, wz_ir::InterpConfig::default());
+                let mut init = [0u8; 16];
+                init[8..16].copy_from_slice(&5i64.to_le_bytes());
+                let bp = interp.memory_mut().alloc_external(&init, 8, true);
+                let res = interp
+                    .run(fid, &[wz_ir::InterpValue::Ptr(bp), wz_ir::InterpValue::i64(4)])
+                    .unwrap();
+                // Iterations see 6, 7, 8, 9 -> sum = 30.
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(30)])
+                );
+            }
         }
     }
 }

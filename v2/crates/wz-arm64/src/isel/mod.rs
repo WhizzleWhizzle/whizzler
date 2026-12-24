@@ -30,7 +30,7 @@ use wz_target::{Arm64Features, CpuFeatures, ObjectFormat, Os};
 
 use crate::abi::{self, Part, type_parts};
 use crate::cfg::{self, MachCfg};
-use crate::enc::{A64Inst, FpSize, Gpr, LogicImmOp, Size, SymRef};
+use crate::enc::{A64Inst, AddSubOp, FpSize, Gpr, LogicImmOp, Size, SymRef};
 use crate::unwind::ItaniumLpDesc;
 use crate::vcode::{MBlock, MKind, OpList, VBlock, VCode, VInst, def_fixed};
 use crate::{CodegenError, ModuleCtx};
@@ -707,6 +707,14 @@ impl<'a> Lower<'a> {
                                     && crate::enc::encode_bitmask(c as u64, size).is_some();
                                 note_if_reg_const(v, ok, false);
                             }
+                        }
+                    }
+                    Opcode::Shl | Opcode::LShr | Opcode::AShr if ops.len() >= 2 => {
+                        note_if_reg_const(ValueId::new(ops[0]), false, false);
+                        let amt = ValueId::new(ops[1]);
+                        if let Some(c) = self.ir_const_int(amt) {
+                            let ok = c < 64;
+                            note_if_reg_const(amt, ok, false);
                         }
                     }
                     Opcode::Mul if ops.len() >= 2 => {
@@ -2322,9 +2330,12 @@ impl<'a> Lower<'a> {
                             && let Some(bits) = int_bits(self.ty(x))
                             && bits <= 64
                         {
-                            // Upgrade an immediately preceding multi-use `and` into `ands` + `b.eq`/`b.ne`
-                            // so Apple Silicon can macro-fuse the test and branch while preserving `x`.
-                            if self.try_upgrade_last_and_to_ands(bb, x, bits) {
+                            // Upgrade an immediately preceding multi-use `and` into `ands` (or
+                            // `add`/`sub` into `adds`/`subs`) + `b.eq`/`b.ne` so Apple Silicon
+                            // can macro-fuse the test and branch while preserving `x`.
+                            if self.try_upgrade_last_and_to_ands(bb, x, bits)
+                                || self.try_upgrade_last_addsub_to_flag_setting(bb, x, bits)
+                            {
                                 self.emit(
                                     MKind::BrFlags {
                                         cond: if pred == wz_ir::ICmpPred::Eq {
@@ -2937,6 +2948,70 @@ impl<'a> Lower<'a> {
                 ..
             }) if *size == expected_sz && !rd.is_sp() && !rd.is_zr() => {
                 *op = crate::enc::LogicOp::Ands;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// If `x` is a non-fused `i32`/`i64` `Add`/`Sub` whose `VInst` was just emitted in `bb`
+    /// as the immediately preceding instruction, upgrades it in place to `Adds`/`Subs`
+    /// (keeping `rd` live). Only sound for `ICmpPred::Eq | ICmpPred::Ne` zero comparisons
+    /// because `Z` depends solely on `rd == 0` regardless of signed/unsigned overflow.
+    pub(crate) fn try_upgrade_last_addsub_to_flag_setting(
+        &mut self,
+        bb: BlockId,
+        x: ValueId,
+        bits: u8,
+    ) -> bool {
+        if !matches!(bits, 32 | 64) || !self.in_block(x, bb) {
+            return false;
+        }
+        let Some(def) = self.def_inst(x) else {
+            return false;
+        };
+        if !matches!(def.op, Opcode::Add | Opcode::Sub) {
+            return false;
+        }
+        let Some(&ValState::Reg1(rx)) = self.vals.get(x.index()) else {
+            return false;
+        };
+        let def_id = self.f.values[x.index()].def;
+        let expected_sz = int::sz(bits);
+        let Some(last) = self.vc.insts.last_mut() else {
+            return false;
+        };
+        if last.ir_inst != Some(def_id) || last.ops_len == 0 {
+            return false;
+        }
+        if self.vc.ops.get(last.ops_start as usize) != Some(&Operand::Def(rx, Constraint::AnyReg)) {
+            return false;
+        }
+        match &mut last.kind {
+            MKind::Real(A64Inst::AddSubImm {
+                op: op @ (AddSubOp::Add | AddSubOp::Sub),
+                size,
+                rd,
+                ..
+            }) if *size == expected_sz && !rd.is_sp() && !rd.is_zr() => {
+                *op = if *op == AddSubOp::Add {
+                    AddSubOp::Adds
+                } else {
+                    AddSubOp::Subs
+                };
+                true
+            }
+            MKind::Real(A64Inst::AddSubShifted {
+                op: op @ (AddSubOp::Add | AddSubOp::Sub),
+                size,
+                rd,
+                ..
+            }) if *size == expected_sz && !rd.is_sp() && !rd.is_zr() => {
+                *op = if *op == AddSubOp::Add {
+                    AddSubOp::Adds
+                } else {
+                    AddSubOp::Subs
+                };
                 true
             }
             _ => false,
@@ -5576,6 +5651,219 @@ mod tests {
         assert!(
             !hoisted_with_call,
             "must NOT hoist 1-inst constant #10 when the loop contains a call"
+        );
+    }
+
+    #[test]
+    fn loop_hoists_shift_multi_inst_constant_and_skips_small_shift_amt() {
+        const MASK: u64 = 0x0001_0004_0000_0001;
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("hoist_shift_mask", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let [entry, loop_bb, exit_bb] = [f.create_block(), f.create_block(), f.create_block()];
+            let (n, sh_base) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let mask = fb.const_int(TypeId::I64, u128::from(MASK));
+            fb.jump(loop_bb);
+
+            fb.switch_to_block(loop_bb);
+            let (i_phi, i_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (acc_phi, acc_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let sh = fb.binop(Opcode::Add, InstFlags::NONE, sh_base, i_val);
+            let bit = fb.binop(Opcode::LShr, InstFlags::NONE, mask, sh);
+            let shifted_acc = fb.binop(Opcode::LShr, InstFlags::NONE, acc_val, one);
+            let acc_next = fb.binop(Opcode::Or, InstFlags::NONE, shifted_acc, bit);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, one);
+            fb.add_phi_incoming(i_phi, loop_bb, i_next);
+            fb.add_phi_incoming(acc_phi, loop_bb, acc_next);
+            let cond = fb.icmp(ICmpPred::Slt, i_next, n);
+            fb.branch(cond, loop_bb, exit_bb);
+
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[acc_next]);
+        }
+
+        let (lowered, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+        let pre_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+            blk.loop_depth == 0
+                && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == MASK))
+        });
+        let loop_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+            blk.loop_depth > 0
+                && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == MASK))
+        });
+        assert!(pre_has_mask, "expected shift LHS mask {MASK:#x} hoisted to preheader");
+        assert!(!loop_has_mask, "shift LHS mask {MASK:#x} must not remain inside loop body");
+
+        let pre_has_one = lowered.vcode.blocks.iter().any(|blk| {
+            blk.loop_depth == 0
+                && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                    .iter()
+                    .any(|vi| matches!(vi.kind, MKind::Const { bits: 1 }))
+        });
+        assert!(!pre_has_one, "small immediate shift count #1 must not be hoisted");
+    }
+
+    #[test]
+    fn addsub_zero_cmp_upgrades_to_adds_subs_for_eq_ne_only() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let lower_branch_case = |name: &str, ty: TypeId, op: Opcode, pred: ICmpPred| {
+            let mut m = Module::new(target);
+            let sig = Signature::new(vec![ty, ty], vec![ty], CallingConv::Aapcs64);
+            let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let [entry, t_bb, f_bb] = [f.create_block(), f.create_block(), f.create_block()];
+                let (a, b) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let v = fb.binop(op, InstFlags::NONE, a, b);
+                let z = fb.const_int(ty, 0);
+                let c = fb.icmp(pred, v, z);
+                fb.branch(c, t_bb, f_bb);
+                fb.switch_to_block(t_bb);
+                fb.ret(&[v]);
+                fb.switch_to_block(f_bb);
+                fb.ret(&[z]);
+            }
+            compile_and_lower(&m).0
+        };
+
+        // Positive: i64 sub + icmp.eq 0 + branch -> subs + b.eq (no cbz).
+        let l_sub_eq = lower_branch_case("sub64_eq_z", TypeId::I64, Opcode::Sub, ICmpPred::Eq);
+        assert!(
+            l_sub_eq.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::AddSubShifted {
+                    op: AddSubOp::Subs,
+                    size: Size::X,
+                    rd,
+                    ..
+                }) if !rd.is_zr()
+            )),
+            "expected i64 sub before eq 0 branch to upgrade to subs"
+        );
+        assert!(
+            l_sub_eq.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::BrFlags { cond: Cond::Eq, .. }
+            )),
+            "expected BrFlags(Eq) after upgraded subs"
+        );
+        assert!(
+            !l_sub_eq
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::BrZero { .. })),
+            "upgraded subs branch must not emit BrZero"
+        );
+
+        // Positive: i32 add + icmp.ne 0 + branch -> adds + b.ne.
+        let l_add_ne = lower_branch_case("add32_ne_z", TypeId::I32, Opcode::Add, ICmpPred::Ne);
+        assert!(
+            l_add_ne.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::AddSubShifted {
+                    op: AddSubOp::Adds,
+                    size: Size::W,
+                    rd,
+                    ..
+                }) if !rd.is_zr()
+            )),
+            "expected i32 add before ne 0 branch to upgrade to adds"
+        );
+        assert!(
+            l_add_ne.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::BrFlags { cond: Cond::Ne, .. }
+            )),
+            "expected BrFlags(Ne) after upgraded adds"
+        );
+
+        // Positive: non-branch icmp_flags path (`sub; icmp.eq 0; ret i1`).
+        let (l_icmp, _) = lower_single_block(
+            "sub64_eq_z_cset",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            |fb, ps| {
+                let v = fb.binop(Opcode::Sub, InstFlags::NONE, ps[0], ps[1]);
+                let z = fb.const_int(TypeId::I64, 0);
+                let c = fb.icmp(ICmpPred::Eq, v, z);
+                fb.ret(&[c]);
+            },
+        );
+        assert!(
+            l_icmp.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::AddSubShifted {
+                    op: AddSubOp::Subs,
+                    size: Size::X,
+                    rd,
+                    ..
+                }) if !rd.is_zr()
+            )),
+            "expected icmp_flags eq 0 to upgrade preceding sub to subs"
+        );
+        assert!(
+            !l_icmp.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::AddSubImm {
+                    op: AddSubOp::Subs,
+                    rd,
+                    imm12: 0,
+                    ..
+                }) if rd.is_zr()
+            )),
+            "upgraded subs must eliminate redundant cmp #0"
+        );
+
+        // Negative: Slt must NOT upgrade sub to subs (N^V differs from (a - b) <s 0 on overflow).
+        let l_sub_slt = lower_branch_case("sub64_slt_z", TypeId::I64, Opcode::Sub, ICmpPred::Slt);
+        assert!(
+            !l_sub_slt.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::AddSubShifted {
+                    op: AddSubOp::Subs | AddSubOp::Adds,
+                    rd,
+                    ..
+                }) if !rd.is_zr()
+            )),
+            "sub before icmp.slt 0 must NOT upgrade to subs"
+        );
+
+        // Negative: narrow i8 must NOT upgrade (upper bits of W register may be dirty).
+        let l_i8_eq = lower_branch_case("sub8_eq_z", TypeId::I8, Opcode::Sub, ICmpPred::Eq);
+        assert!(
+            !l_i8_eq.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(
+                    A64Inst::AddSubShifted {
+                        op: AddSubOp::Subs | AddSubOp::Adds,
+                        rd,
+                        ..
+                    } | A64Inst::AddSubImm {
+                        op: AddSubOp::Subs | AddSubOp::Adds,
+                        rd,
+                        ..
+                    }
+                ) if !rd.is_zr()
+            )),
+            "narrow i8 sub before eq 0 must NOT upgrade to subs"
         );
     }
 }

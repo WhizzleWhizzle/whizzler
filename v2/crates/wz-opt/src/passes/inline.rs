@@ -100,12 +100,15 @@ impl ModulePass for InlinePass {
 struct CalleeSummary {
     basic_ok: bool,
     has_calls: bool,
+    has_non_cold_calls: bool,
     has_may_unwind_asm: bool,
     has_invalid_resume: bool,
     has_itanium_eh: bool,
     has_resume: bool,
     has_seh: bool,
     live_insts: usize,
+    /// Lazily populated non-cold substantive instruction count (`ColdTierMap`-aware).
+    non_cold_insts: usize,
     /// Lazily populated cost instruction count (incorporates `ColdTierMap` under -O2/-O3).
     cost_insts: Option<usize>,
 }
@@ -114,12 +117,14 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
     let fail = CalleeSummary {
         basic_ok: false,
         has_calls: false,
+        has_non_cold_calls: false,
         has_may_unwind_asm: false,
         has_invalid_resume: false,
         has_itanium_eh: false,
         has_resume: false,
         has_seh: false,
         live_insts: 0,
+        non_cold_insts: 0,
         cost_insts: None,
     };
     if callee.blocks.is_empty()
@@ -207,12 +212,14 @@ fn summarize_callee(callee: &Function) -> CalleeSummary {
     CalleeSummary {
         basic_ok: true,
         has_calls,
+        has_non_cold_calls: has_calls,
         has_may_unwind_asm,
         has_invalid_resume: false,
         has_itanium_eh,
         has_resume,
         has_seh,
         live_insts,
+        non_cold_insts: live_insts,
         cost_insts: None,
     }
 }
@@ -393,6 +400,39 @@ fn inline_into_caller(
                 if threshold == 0 {
                     continue;
                 }
+                let (cost_insts, non_cold_insts, has_non_cold_calls) =
+                    if let Some(cached) = summary.cost_insts {
+                        (
+                            cached as u32,
+                            summary.non_cold_insts,
+                            summary.has_non_cold_calls,
+                        )
+                    } else {
+                        let (c, hot, non_cold_calls) = if crate::optimize_for_size(cfg.level) {
+                            (callee_inst_count, callee_inst_count, summary.has_calls)
+                        } else {
+                            let discount_cold =
+                                matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+                            let callee_tiers = if discount_cold {
+                                Some(
+                                    analyses
+                                        .func_cache(callee_id)
+                                        .cold_tiers(callee, Some(module))
+                                        .tiers
+                                        .as_slice(),
+                                )
+                            } else {
+                                None
+                            };
+                            count_cost_insts(callee, discount_cold, callee_tiers)
+                        };
+                        if let Some(entry) = callee_summaries.get_mut(&callee_id) {
+                            entry.cost_insts = Some(c);
+                            entry.non_cold_insts = hot;
+                            entry.has_non_cold_calls = non_cold_calls;
+                        }
+                        (c as u32, hot, non_cold_calls)
+                    };
                 if cfg.level == OptLevel::Aggressive
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
@@ -417,9 +457,14 @@ fn inline_into_caller(
                     }
                 } else if cfg.level == OptLevel::Aggressive
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
-                    && !summary.has_calls
-                    && caller_site_count <= 2
-                    && callee_inst_count <= 450
+                    && ((!summary.has_calls
+                        && caller_site_count <= 2
+                        && callee_inst_count <= 450)
+                        || (!has_non_cold_calls
+                            && non_cold_insts <= 80
+                            && callee_inst_count <= 450
+                            && (caller_site_count <= 2
+                                || (call_site_tier == Tier::Hot && caller_site_count <= 4))))
                     && call_arg_operands(caller, &call_inst)
                         .iter()
                         .any(|&raw_arg| {
@@ -428,38 +473,13 @@ fn inline_into_caller(
                                 || const_int_of(caller, v).is_some()
                         })
                 {
-                    // Single-/dual-caller leaf helper taking a local StackSlot (`sret` or
-                    // out-param) or constant arg (e.g. `zmij::to_decimal`): inlining drops
-                    // call + stack-slot roundtrip overhead and folds constant mode flags
-                    // without inflating call-heavy recursive functions.
+                    // Single-/dual-caller true leaf helper (`<= 450` insts, e.g. `zmij::to_decimal`)
+                    // OR genuinely small cold-call-only helper (`<= 80` non-cold insts, `<= 2` sites
+                    // or `<= 4` Hot sites) taking a local StackSlot (`sret` or out-param) or constant
+                    // arg: avoids over-inlining large cold-error parsers into hot loops while still
+                    // unlocking hot helpers with cold `panic`/`grow` paths.
                     threshold = threshold.max(1400);
                 }
-                let cost_insts = if let Some(cached) = summary.cost_insts {
-                    cached as u32
-                } else {
-                    let c = if crate::optimize_for_size(cfg.level) {
-                        callee_inst_count
-                    } else {
-                        let discount_cold =
-                            matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
-                        let callee_tiers = if discount_cold {
-                            Some(
-                                analyses
-                                    .func_cache(callee_id)
-                                    .cold_tiers(callee, Some(module))
-                                    .tiers
-                                    .as_slice(),
-                            )
-                        } else {
-                            None
-                        };
-                        count_cost_insts(callee, discount_cold, callee_tiers)
-                    };
-                    if let Some(entry) = callee_summaries.get_mut(&callee_id) {
-                        entry.cost_insts = Some(c);
-                    }
-                    c as u32
-                };
                 let cost = compute_inline_cost(
                     caller,
                     callee,
@@ -846,15 +866,30 @@ fn is_callee_inlinable_with_summary(
 /// Counts substantive IR instructions for the inline cost model, excluding
 /// zero-cost constants, lifetime markers, trivial jumps/returns, and slot/global
 /// address definitions that fold into addressing modes or disappear after inlining.
-fn count_cost_insts(func: &Function, discount_cold: bool, cold_tiers: Option<&[Tier]>) -> usize {
+/// Returns `(weighted_cost_insts, non_cold_insts, has_non_cold_calls)`.
+fn count_cost_insts(
+    func: &Function,
+    discount_cold: bool,
+    cold_tiers: Option<&[Tier]>,
+) -> (usize, usize, bool) {
     let mut hot = 0usize;
     let mut cold = 0usize;
+    let mut has_non_cold_calls = false;
     for bi in 0..func.blocks.len() {
         let is_cold = discount_cold
             && (func.blocks[bi].cold
                 || cold_tiers.is_some_and(|tiers| tiers.get(bi).copied() == Some(Tier::Cold)));
         for iid in func.block_insts(BlockId::from_usize(bi)) {
-            match func.insts[iid.index()].op {
+            let op = func.insts[iid.index()].op;
+            if !is_cold
+                && matches!(
+                    op,
+                    Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall
+                )
+            {
+                has_non_cold_calls = true;
+            }
+            match op {
                 Opcode::ConstInt
                 | Opcode::ConstFloat
                 | Opcode::ConstZero
@@ -878,7 +913,7 @@ fn count_cost_insts(func: &Function, discount_cold: bool, cold_tiers: Option<&[T
             }
         }
     }
-    hot + (cold / 4)
+    (hot + (cold / 4), hot, has_non_cold_calls)
 }
 
 fn compute_inline_cost(
@@ -3616,6 +3651,263 @@ mod tests {
         assert_eq!(
             non_leaf_calls, 2,
             "dual-caller non-leaf helper of same size must NOT receive leaf bonus"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_cold_call_only_helper_gets_leaf_bonus_and_hot_call_does_not() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let helper_ext = mb.declare_extern(
+            "opaque_slow_path",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+
+        let build_helper = |mb: &mut ModuleBuilder, name: &str, cold_slow_block: bool| {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+                vec![],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let take_slow = fb.param(2);
+            let entry = fb.create_block();
+            let slow = fb.create_block();
+            let fast = fb.create_block();
+            if cold_slow_block {
+                fb.set_block_cold(slow, true);
+            }
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            // 70 hot adds (<= 80 non-cold insts) + 120 cold adds => cost ~400 > 320 Default threshold.
+            for _ in 0..70 {
+                acc = fb.add(acc, c1);
+            }
+            fb.branch(take_slow, slow, fast);
+
+            fb.switch_to_block(slow);
+            let mut s_acc = acc;
+            for _ in 0..120 {
+                s_acc = fb.add(s_acc, c1);
+            }
+            let r = fb.call(helper_ext, &[s_acc], TypeId::I64, None, None).unwrap();
+            fb.store(out_ptr, r, 8);
+            fb.ret(&[]);
+
+            fb.switch_to_block(fast);
+            fb.store(out_ptr, acc, 8);
+            fb.ret(&[]);
+            fb.finish();
+            fid
+        };
+
+        let cold_only = build_helper(&mut mb, "cold_call_only_helper", true);
+        let non_cold = build_helper(&mut mb, "non_cold_call_helper", false);
+
+        let caller = mb.declare_function(
+            "caller_cold_vs_hot_call",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let s1 = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+            let t = fb.const_int(TypeId::I1, 1);
+            let f = fb.const_int(TypeId::I1, 0);
+            fb.call(cold_only, &[p0, x, f], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.call(cold_only, &[p0, a, t], TypeId::VOID, None, None);
+            let b = fb.load(p0, TypeId::I64, 8);
+            fb.call(non_cold, &[p1, x, f], TypeId::VOID, None, None);
+            let c = fb.load(p1, TypeId::I64, 8);
+            fb.call(non_cold, &[p1, c, t], TypeId::VOID, None, None);
+            let d = fb.load(p1, TypeId::I64, 8);
+            let sum = fb.add(b, d);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline module must verify");
+
+        let cf = module.defined_func(caller).unwrap();
+        let mut cold_only_calls = 0usize;
+        let mut non_cold_calls = 0usize;
+        for bi in 0..cf.blocks.len() {
+            for iid in cf.block_insts(BlockId::from_usize(bi)) {
+                let inst = cf.insts[iid.index()];
+                if inst.op == Opcode::Call
+                    && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                {
+                    if cid == cold_only {
+                        cold_only_calls += 1;
+                    } else if cid == non_cold {
+                        non_cold_calls += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            cold_only_calls, 0,
+            "helper whose only Call is inside a cold block must get leaf-helper bonus under -O3"
+        );
+        assert_eq!(
+            non_cold_calls, 2,
+            "identical helper with a non-cold Call must NOT get leaf-helper bonus"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_small_hot_cold_call_helper_inlines_at_three_hot_sites() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let helper_ext = mb.declare_extern(
+            "opaque_cold_fail",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+
+        let build_helper = |mb: &mut ModuleBuilder, name: &str, hot_adds: usize, cold_adds: usize| {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+                vec![],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let take_slow = fb.param(2);
+            let entry = fb.create_block();
+            let slow = fb.create_block();
+            let fast = fb.create_block();
+            fb.set_block_cold(slow, true);
+
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..hot_adds {
+                acc = fb.add(acc, c1);
+            }
+            fb.branch(take_slow, slow, fast);
+
+            fb.switch_to_block(slow);
+            let mut s_acc = acc;
+            for _ in 0..cold_adds {
+                s_acc = fb.add(s_acc, c1);
+            }
+            let r = fb.call(helper_ext, &[s_acc], TypeId::I64, None, None).unwrap();
+            fb.store(out_ptr, r, 8);
+            fb.ret(&[]);
+
+            fb.switch_to_block(fast);
+            fb.store(out_ptr, acc, 8);
+            fb.ret(&[]);
+            fb.finish();
+            fid
+        };
+
+        // ~70 non-cold insts (<= 80) + ~340 cold insts => total ~415 (<= 450), cost ~608 > 550.
+        let small_hot = build_helper(&mut mb, "small_hot_cold_call", 65, 340);
+        // ~160 non-cold insts (> 80) + cold call => total ~170 (<= 450), cost ~624 > 550.
+        let big_hot = build_helper(&mut mb, "big_hot_cold_call", 155, 2);
+
+        let caller = mb.declare_function(
+            "caller_hot_loop_three_sites",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let n = fb.param(0);
+            let flag = fb.param(1);
+            let s0 = fb.create_slot(8, 8);
+            let s1 = fb.create_slot(8, 8);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            let mut v0 = acc;
+            for _ in 0..3 {
+                fb.call(small_hot, &[p0, v0, flag], TypeId::VOID, None, None);
+                v0 = fb.load(p0, TypeId::I64, 8);
+            }
+            let mut v1 = v0;
+            for _ in 0..3 {
+                fb.call(big_hot, &[p1, v1, flag], TypeId::VOID, None, None);
+                v1 = fb.load(p1, TypeId::I64, 8);
+            }
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, v1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline module must verify");
+
+        let cf = module.defined_func(caller).unwrap();
+        let mut small_calls = 0usize;
+        let mut big_calls = 0usize;
+        for bi in 0..cf.blocks.len() {
+            for iid in cf.block_insts(BlockId::from_usize(bi)) {
+                let inst = cf.insts[iid.index()];
+                if inst.op == Opcode::Call
+                    && let CallTarget::Direct(cid) = cf.aux_calls[inst.aux as usize].target
+                {
+                    if cid == small_hot {
+                        small_calls += 1;
+                    } else if cid == big_hot {
+                        big_calls += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            small_calls, 0,
+            "small hot helper (<= 80 non-cold insts, 3 Hot call sites) must inline under -O3"
+        );
+        assert_eq!(
+            big_calls, 3,
+            "larger helper (> 80 non-cold insts, 3 Hot call sites) must NOT inline under -O3"
         );
     }
 }
