@@ -48,6 +48,7 @@
 #![feature(rustc_private)]
 #![allow(internal_features)]
 
+extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_interface;
 extern crate rustc_middle;
@@ -62,6 +63,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustc_data_structures::base_n::{CASE_INSENSITIVE, ToBaseN};
 use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
@@ -484,6 +486,7 @@ fn release_malloc_pages() {
 /// (no optimization level flag, or the last `-C opt-level=` is `0`). Fails closed (`false`)
 /// on `@argfile` response files or explicit non-aarch64 `--target` flags, and stops flag
 /// scanning at `--`.
+#[cfg(test)]
 fn args_are_o0(args: &[String]) -> bool {
     let mut opt_level: Option<&str> = None;
     let mut i = 0;
@@ -1237,6 +1240,9 @@ struct DaemonCallbacks<'a> {
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
     delta_hit: bool,
+    /// Pending `(working_dir, finalized_dir)` Cargo incremental session to finalize once
+    /// `compiler_entrypoint` finishes `tcx.finish()` after a `delta_hit` stops before codegen.
+    pending_incr_finalize: Option<(PathBuf, PathBuf)>,
     /// Why the attempted delta fell back (reported as `delta_fallback`).
     delta_fallback: Option<DeltaFallbackReason>,
     delta_error: Option<String>,
@@ -1543,6 +1549,25 @@ impl Callbacks for DaemonCallbacks<'_> {
         match self.attempt_delta(tcx) {
             Ok(()) => {
                 self.delta_hit = true;
+                if !self.speculative_pruning
+                    && tcx.sess.opts.incremental.is_some()
+                    && tcx.sess.dcx().has_errors_or_delayed_bugs().is_none()
+                    && let Some(incr_sess) = tcx.incr_comp_session
+                {
+                    let working_dir = incr_sess.new_session_directory.to_path_buf();
+                    if let Some(name) = working_dir.file_name().and_then(|n| n.to_str())
+                        && let Some(prefix) = name.strip_suffix("working")
+                        && prefix.ends_with('-')
+                        && let Some(parent) = working_dir.parent()
+                    {
+                        let stable_id = tcx.stable_crate_id(LOCAL_CRATE);
+                        let finalized_dir = parent.join(format!(
+                            "{prefix}{}",
+                            stable_id.as_u64().to_base_fixed_len(CASE_INSENSITIVE)
+                        ));
+                        self.pending_incr_finalize = Some((working_dir, finalized_dir));
+                    }
+                }
                 Compilation::Stop
             }
             Err(reason) => {
@@ -2163,14 +2188,11 @@ fn execute_compile_request(
     if let Ok(backend_env) = WzBackendEnv::from_process_env() {
         scope_rustc_incremental_args(&mut rustc_args, &backend_env);
     }
-    let skip_arm64_o0_mono_cache = cfg!(target_arch = "aarch64") && args_are_o0(&rustc_args);
-    if !skip_arm64_o0_mono_cache {
-        let cache_dir = std::env::var("WHIZZLER_CACHE_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        sync_content_cache_dir(cache_dir.as_deref());
-    }
+    let cache_dir = std::env::var("WHIZZLER_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    sync_content_cache_dir(cache_dir.as_deref());
 
     let prune_off = wz_runtime::conductor::env_registry::flag_is_on(
         std::env::var_os("WHIZZLER_HOTEDIT_PRUNE_OFF").as_deref(),
@@ -2221,6 +2243,7 @@ fn execute_compile_request(
             hotpatch_base: req.hotpatch_base.clone(),
             hotpatch_out: req.hotpatch_out.clone(),
             delta_hit: false,
+            pending_incr_finalize: None,
             delta_fallback: None,
             delta_error: None,
             captured_baselines: Arc::new(Mutex::new(CapturedBaselines::default())),
@@ -2334,6 +2357,17 @@ fn execute_compile_request(
     if !ok && callbacks.delta_hit {
         clear_speculative_delta_outputs(&req, delta_dir.as_deref());
         callbacks.delta_hit = false;
+    }
+    if ok
+        && callbacks.delta_hit
+        && let Some((working_dir, finalized_dir)) = callbacks.pending_incr_finalize.take()
+        && working_dir.join("dep-graph.bin").is_file()
+        && working_dir.join("query-cache.bin").is_file()
+        && fs::rename(&working_dir, &finalized_dir).is_ok()
+    {
+        let mut lock_name = working_dir.into_os_string();
+        lock_name.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock_name));
     }
     // A refused or errored request never reports a zero exit code, even when rustc
     // itself stopped cleanly (e.g. a full compile refused before codegen).
@@ -4401,9 +4435,12 @@ mod tests {
             shared_bg.responses_in_flight.fetch_sub(1, Ordering::SeqCst);
         });
         let t0 = Instant::now();
-        run_accept_loop::<Cursor<Vec<u8>>>(&shared, Duration::from_secs(60), || {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        });
+        run_accept_loop::<Cursor<Vec<u8>>>(
+            &shared,
+            Duration::from_secs(60),
+            || Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            || {},
+        );
         releaser.join().unwrap();
         assert!(shared.shutdown.load(Ordering::SeqCst));
         assert_eq!(shared.responses_in_flight.load(Ordering::SeqCst), 0);

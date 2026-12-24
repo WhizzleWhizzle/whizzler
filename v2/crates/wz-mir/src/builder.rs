@@ -1411,6 +1411,13 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
 
         // 3. Emit `TailCall`, `Invoke`, `Call`, or `IndirectCall`.
+        // Mark the synthetic sret scratch slot live right before the call/invoke (after
+        // any early `llvm.*` intrinsic interception) so `StackColoringPass` can pack it.
+        if !is_tail
+            && let Some((WzValue::SlotAddr { slot, .. }, _)) = synthetic_sret_buf
+        {
+            self.emit_void(Opcode::LifetimeStart, InstFlags::NONE, &[slot.raw()], 0);
+        }
         // Propagate `#[cold]` from rustc's `CodegenFnAttrFlags::COLD` to the callee's
         // `FunctionMeta::cold` (when defined in this module) and mark non-entry blocks
         // calling cold/noreturn/panic functions (and invoke unwind targets) as `cold`
@@ -1580,16 +1587,22 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         // 4. Reload synthetic sret result if >2-unit CastTarget return.
         if let Some((buf, al)) = synthetic_sret_buf {
             // Note: for `invoke`, `rustc_codegen_ssa` switches to `then_bb` immediately after `invoke`,
-            // so only reload in-place for normal `call`; for `invoke`, switch to `then_bb` briefly?
-            // Wait: `rustc_codegen_ssa` calls `store_return` AFTER switching to `then_bb`!
+            // so reload in `then_bb` and end the scratch slot lifetime immediately after reloading.
             if let Some((then_bb, _)) = invoke_targets {
                 let saved = self.block;
                 self.block = then_bb.block;
                 let loaded = self.load(sig_def.logical_ret_ty, buf, al);
+                if let WzValue::SlotAddr { slot, .. } = buf {
+                    self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
+                }
                 self.block = saved;
                 return loaded;
             }
-            return self.load(sig_def.logical_ret_ty, buf, al);
+            let loaded = self.load(sig_def.logical_ret_ty, buf, al);
+            if let WzValue::SlotAddr { slot, .. } = buf {
+                self.emit_void(Opcode::LifetimeEnd, InstFlags::NONE, &[slot.raw()], 0);
+            }
+            return loaded;
         }
 
         // 5. Wrap direct/pair return value matching `sig_def.logical_ret_ty`.
@@ -1941,7 +1954,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         &mut self,
         llty: Self::FunctionSignature,
         _fn_attrs: Option<&CodegenFnAttrs>,
-        _fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
+        fn_abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         llfn: Self::Value,
         return_slot: ReturnSlot<Self::Value>,
         args: &[Self::Value],
@@ -1950,6 +1963,31 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         funclet: Option<&Self::Funclet>,
         instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
+        // `rustc_codegen_ssa` passes `caller_attrs` in `_fn_attrs`, never callee attrs;
+        // inspect `fn_abi.can_unwind` and the callee `instance`'s `NEVER_UNWIND` flag instead.
+        let cannot_unwind = fn_abi.is_some_and(|abi| !abi.can_unwind)
+            || instance.is_some_and(|inst| {
+                self.tcx().def_kind(inst.def_id()).has_codegen_attrs()
+                    && self
+                        .tcx()
+                        .codegen_instance_attrs(inst.def)
+                        .flags
+                        .contains(CodegenFnAttrFlags::NEVER_UNWIND)
+            });
+        if cannot_unwind {
+            let ret = self.emit_call_or_invoke(
+                llty,
+                llfn,
+                return_slot,
+                args,
+                None,
+                false,
+                funclet,
+                instance,
+            );
+            self.br(then);
+            return ret;
+        }
         self.emit_call_or_invoke(
             llty,
             llfn,

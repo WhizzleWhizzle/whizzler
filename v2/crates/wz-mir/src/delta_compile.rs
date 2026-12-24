@@ -22,18 +22,25 @@ use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{Body, StatementKind, TerminatorKind};
 use rustc_middle::mono::Visibility as RustcVisibility;
+use rustc_middle::ty::layout::FnAbiOf;
 use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
 use rustc_span::{BytePos, FileName};
 
-use wz_ir::{DataId, FuncEntry, Linkage, Module, verify_module};
+use wz_ir::{
+    DataId, FuncEntry, Function, FunctionMeta, Linkage, Module, TypeId, ValueFlags, Visibility,
+    verify_module,
+};
 use wz_patcher::{BaseBinarySymbols, SymbolVerifyReport, verify_patchable_symbols};
 use wz_runtime::driver_contract::delta_dir_for;
 use wz_runtime::hash::hex_of;
-use wz_target::Arch;
+use wz_target::{Arch, CallingConv};
 
+use crate::abi::{compute_param_deref, lower_fn_abi};
 use crate::builder::WzBuilder;
 use crate::cx::{WzCodegenCx, WzModule};
 use crate::driver::{EmitOptions, WzCodegenBackend, WzTargetMachine};
+use crate::repr::ParamAbi;
+use crate::rustc_compat::{effective_fn_features, opt_level_from_rustc};
 
 /// Filename of the persisted baseline ABI/signature/layout sidecar inside a delta directory.
 pub const DELTA_ABI_SIDECAR_FILENAME: &str = ".wz-delta-abi.json";
@@ -2694,7 +2701,9 @@ fn lower_instances_to_delta_module<'tcx>(
         codegen_mir::<WzBuilder<'_, 'tcx>>(&cx, inst);
     }
     let wz_mod = cx.finalize();
-    if let Err(errs) = verify_module(&wz_mod.ir) {
+    if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
+        && let Err(errs) = verify_module(&wz_mod.ir)
+    {
         let msg = errs
             .iter()
             .take(5)
@@ -3424,6 +3433,143 @@ fn should_bundle_in_driver_delta<'tcx>(
 ///
 /// Optimizes the common zero-helper case to a single lowering pass, falling back to the
 /// two-pass predefine only when a transitive helper was not already predefined.
+/// Predefines `inst` as `Internal` in `cx`, or promotes an existing `FuncEntry::Extern`
+/// slot to `FuncEntry::Defined` in place while preserving its `FuncId` so already-lowered
+/// callers and relocations resolve cleanly without rebuilding the module.
+///
+/// Returns `false` if the instance requires EII alias stubs or has a mismatched extern
+/// signature, signaling the caller to fall back to a two-pass rebuild.
+fn promote_or_predefine_internal_fn<'tcx>(
+    cx: &mut WzCodegenCx<'tcx>,
+    inst: Instance<'tcx>,
+    raw_sym: &str,
+) -> bool {
+    let symbol_name = cx.normalize_symbol_name(raw_sym);
+    let existing_fid = cx.state.borrow().func_by_name.get(symbol_name).copied();
+    let Some(fid) = existing_fid else {
+        cx.predefine_fn(inst, RustcLinkage::Internal, RustcVisibility::Default, raw_sym);
+        return true;
+    };
+    let entry = cx.state.borrow().module.func_index.get(fid.index()).copied();
+    let Some(FuncEntry::Extern(ei)) = entry else {
+        return true;
+    };
+
+    let attrs = if cx.tcx.def_kind(inst.def_id()).has_codegen_attrs() {
+        Some(cx.tcx.codegen_instance_attrs(inst.def))
+    } else {
+        None
+    };
+    let attrs_ref = attrs.as_deref();
+    if attrs_ref.is_some_and(|a| !a.foreign_item_symbol_aliases.is_empty()) {
+        return false;
+    }
+
+    let fn_abi = cx.fn_abi_of_instance(inst, ty::List::empty());
+    let sig_def = lower_fn_abi(cx, fn_abi);
+    let param_deref = compute_param_deref(cx, fn_abi, &sig_def);
+    let ir_sig = sig_def.ir_sig.clone();
+
+    let target_features = effective_fn_features(&cx.target, cx.tcx.sess, attrs_ref);
+    let mut meta = FunctionMeta::new(target_features);
+    meta.opt_level = opt_level_from_rustc(cx.tcx.sess.opts.optimize);
+    meta.calling_conv = ir_sig.calling_conv;
+    meta.linkage = Linkage::Internal;
+    meta.visibility = Visibility::Default;
+
+    if let Some(a) = attrs_ref {
+        meta.cold = a.flags.contains(CodegenFnAttrFlags::COLD);
+        match a.inline {
+            InlineAttr::Hint => meta.inline_hint = true,
+            InlineAttr::Always | InlineAttr::Force { .. } => meta.always_inline = true,
+            InlineAttr::Never => meta.no_inline = true,
+            InlineAttr::None => {}
+        }
+        if a.flags.contains(CodegenFnAttrFlags::NAKED) {
+            meta.calling_conv = CallingConv::Naked;
+        }
+    }
+
+    let mut st = cx.state.borrow_mut();
+    if st.module.extern_funcs[ei as usize].sig != ir_sig {
+        return false;
+    }
+    let sig_id = st.intern_fn_sig(sig_def);
+    let param_abis = st.fn_sigs[sig_id.0 as usize].param_abis.clone();
+    let mut f = Function::new(fid, symbol_name.to_owned(), ir_sig, meta);
+    let mut ir_idx = 0usize;
+    for pabi in &param_abis {
+        match pabi {
+            ParamAbi::SRet { .. } => {
+                if let Some(&vid) = f.params.get(ir_idx) {
+                    let flags = &mut f.values[vid.index()].flags;
+                    *flags = flags.union(ValueFlags::NO_ALIAS).union(ValueFlags::NON_NULL);
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::Direct {
+                ir_ty,
+                nonnull,
+                noalias,
+                readonly,
+                ..
+            } => {
+                if *ir_ty == TypeId::PTR
+                    && let Some(&vid) = f.params.get(ir_idx)
+                {
+                    let flags = &mut f.values[vid.index()].flags;
+                    if *noalias {
+                        *flags = flags.union(ValueFlags::NO_ALIAS);
+                    }
+                    if *nonnull {
+                        *flags = flags.union(ValueFlags::NON_NULL);
+                    }
+                    if *readonly {
+                        *flags = flags.union(ValueFlags::READ_ONLY);
+                    }
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::ByVal { .. } => {
+                if let Some(&vid) = f.params.get(ir_idx) {
+                    let flags = &mut f.values[vid.index()].flags;
+                    *flags = flags.union(ValueFlags::NON_NULL);
+                }
+                ir_idx += 1;
+            }
+            ParamAbi::Cast { units, .. } => {
+                ir_idx += units.len();
+            }
+        }
+    }
+    for &(param_idx, bytes, align) in &param_deref {
+        f.set_param_deref(param_idx, bytes, align);
+    }
+
+    let new_fi = st.module.functions.len() as u32;
+    st.module.functions.push(f);
+    st.module.func_index[fid.index()] = FuncEntry::Defined(new_fi);
+    st.module.extern_funcs.swap_remove(ei as usize);
+    if (ei as usize) < st.module.extern_funcs.len() {
+        let moved_id = st.module.extern_funcs[ei as usize].id;
+        st.module.func_index[moved_id.index()] = FuncEntry::Extern(ei);
+    }
+
+    if let Some(a) = attrs_ref {
+        if let Some(sec) = a.link_section {
+            st.fn_link_sections.insert(fid, sec.as_str().to_owned());
+        }
+        if let Some(align) = a.alignment {
+            st.fn_aligns.insert(fid, align.bytes() as u32);
+        }
+        if a.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
+            st.used_symbols.push(symbol_name.to_owned());
+        }
+    }
+    st.func_sig_map.insert(fid, sig_id);
+    true
+}
+
 fn lower_driver_delta_module<'tcx>(
     tcx: TyCtxt<'tcx>,
     module_name: &str,
@@ -3478,34 +3624,19 @@ fn lower_driver_delta_module<'tcx>(
         }
     }
 
-    if helper_instances.is_empty() {
-        let wz_mod = first_cx.finalize();
-        if let Err(errs) = verify_module(&wz_mod.ir) {
-            let msg = errs
-                .iter()
-                .take(5)
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(DeltaFallbackReason::IrVerificationFailed(msg));
-        }
-        return Ok(wz_mod);
-    }
-    drop(first_cx);
-
-    // Transitive discovery for newly uncovered helpers so every call/vtable reference
-    // resolves to a predefined local `FuncId` with zero stale externs.
+    // Transitive discovery and lowering in-place inside `first_cx` so every root and
+    // helper is lowered exactly once (falling back to a single `probe_cx` + rebuild only
+    // when an EII alias or extern signature mismatch prevents in-place promotion).
+    let mut need_fallback = false;
     while let Some(inst) = worklist.pop() {
-        let mut probe_cx = WzCodegenCx::new(tcx, format!("{module_name}_probe"));
-        probe_cx.enable_fn_instance_recording();
-        probe_cx.predefine_fn(
-            inst,
-            RustcLinkage::Internal,
-            RustcVisibility::Default,
-            tcx.symbol_name(inst).name,
-        );
-        codegen_mir::<WzBuilder<'_, 'tcx>>(&probe_cx, inst);
-        for dep in probe_cx.drain_recorded_fn_instances() {
+        let sym = tcx.symbol_name(inst).name;
+        if !promote_or_predefine_internal_fn(&mut first_cx, inst, sym) {
+            worklist.push(inst);
+            need_fallback = true;
+            break;
+        }
+        codegen_mir::<WzBuilder<'_, 'tcx>>(&first_cx, inst);
+        for dep in first_cx.drain_recorded_fn_instances() {
             if !should_bundle_in_driver_delta(tcx, dep, new_local_defs) {
                 continue;
             }
@@ -3528,6 +3659,62 @@ fn lower_driver_delta_module<'tcx>(
         }
     }
 
+    if !need_fallback {
+        let wz_mod = first_cx.finalize();
+        if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
+            && let Err(errs) = verify_module(&wz_mod.ir)
+        {
+            let msg = errs
+                .iter()
+                .take(5)
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(DeltaFallbackReason::IrVerificationFailed(msg));
+        }
+        return Ok(wz_mod);
+    }
+    drop(first_cx);
+
+    let mut probe_cx = WzCodegenCx::new(tcx, format!("{module_name}_probe"));
+    probe_cx.enable_fn_instance_recording();
+    while let Some(inst) = worklist.pop() {
+        let sym = tcx.symbol_name(inst).name;
+        let can_reuse = promote_or_predefine_internal_fn(&mut probe_cx, inst, sym);
+        let deps = if can_reuse {
+            codegen_mir::<WzBuilder<'_, 'tcx>>(&probe_cx, inst);
+            probe_cx.drain_recorded_fn_instances()
+        } else {
+            let mut single_cx = WzCodegenCx::new(tcx, format!("{module_name}_probe_eii"));
+            single_cx.enable_fn_instance_recording();
+            single_cx.predefine_fn(inst, RustcLinkage::Internal, RustcVisibility::Default, sym);
+            codegen_mir::<WzBuilder<'_, 'tcx>>(&single_cx, inst);
+            single_cx.drain_recorded_fn_instances()
+        };
+        for dep in deps {
+            if !should_bundle_in_driver_delta(tcx, dep, new_local_defs) {
+                continue;
+            }
+            if def_is_in_pruned_files(&mut sf_cache, dep.def_id(), pruned_files) {
+                return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
+                    "transitive helper `{}` lives in a speculatively pruned file",
+                    tcx.symbol_name(dep).name
+                )));
+            }
+            let dep_sym = tcx.symbol_name(dep).name.to_string();
+            if seen_syms.insert(dep_sym) {
+                if helper_instances.len() >= MAX_TRANSITIVE_HELPERS {
+                    return Err(DeltaFallbackReason::EmitFailed(format!(
+                        "delta transitive helper limit ({MAX_TRANSITIVE_HELPERS}) exceeded"
+                    )));
+                }
+                helper_instances.push(dep);
+                worklist.push(dep);
+            }
+        }
+    }
+    drop(probe_cx);
+
     let mut cx = WzCodegenCx::new(tcx, module_name.to_string());
     for &inst in root_instances {
         cx.predefine_fn(
@@ -3549,7 +3736,9 @@ fn lower_driver_delta_module<'tcx>(
         codegen_mir::<WzBuilder<'_, 'tcx>>(&cx, inst);
     }
     let wz_mod = cx.finalize();
-    if let Err(errs) = verify_module(&wz_mod.ir) {
+    if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
+        && let Err(errs) = verify_module(&wz_mod.ir)
+    {
         let msg = errs
             .iter()
             .take(5)

@@ -1977,10 +1977,7 @@ impl Arm64Emitter {
 
         let module = demote_available_externally(module);
         let module: &IrModule = &module;
-        let mono_cache_handle = if mono_info.is_some()
-            && is_mono_cache_enabled()
-            && (target.arch != Arch::AArch64 || opts.opt_level != OptLevel::None)
-        {
+        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled() {
             active_content_cache()
         } else {
             None
@@ -3464,10 +3461,7 @@ impl X86_64Emitter {
         let module: &IrModule = &module;
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
-        let mono_cache_handle = if mono_info.is_some()
-            && is_mono_cache_enabled()
-            && (target.arch != Arch::AArch64 || opts.opt_level != OptLevel::None)
-        {
+        let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled() {
             active_content_cache()
         } else {
             None
@@ -5531,10 +5525,7 @@ impl CodegenBackend for WzCodegenBackend {
         let env = WzBackendEnv::from_process_env()
             .unwrap_or_else(|e| sess.dcx().fatal(format!("wz-mir: {e}")));
         let target = target_spec_from_rustc(&sess.target);
-        if is_mono_cache_enabled()
-            && (target.arch != Arch::AArch64
-                || opt_level_from_rustc(sess.opts.optimize) != OptLevel::None)
-        {
+        if is_mono_cache_enabled() {
             sync_content_cache_dir(env.cache_dir.as_deref());
         }
         if env.ir_only_emitter {
@@ -5632,9 +5623,7 @@ impl CodegenBackend for WzCodegenBackend {
             "regular",
             crate::pruning_loader::snapshot_vault_stats(),
         );
-        if target_spec_from_sess(sess).arch != Arch::AArch64
-            || opt_level_from_rustc(sess.opts.optimize) != OptLevel::None
-        {
+        if is_mono_cache_enabled() {
             publish_mono_cache();
         }
         result
@@ -6109,8 +6098,7 @@ fn emit_module_artifacts(
         let obj_cache = active_object_cache();
         let need_mono = artifact_kind != ObjectArtifactKind::LazyStubWithWzir
             && is_mono_cache_enabled()
-            && active_content_cache().is_some()
-            && (module.ir.target.arch != Arch::AArch64 || tm.opt_level != OptLevel::None);
+            && active_content_cache().is_some();
         let build_id = if obj_cache.is_some() || need_mono {
             compiler_build_id(tm.settings.rustc_version)
         } else {
@@ -7311,15 +7299,7 @@ fn write_native_object_cached(
 ) -> Result<(), String> {
     let emitter = tm.emitter.as_ref();
     let obj_cache = active_object_cache();
-    let explicit_mono = std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
-        .ok()
-        .as_deref()
-        .is_some_and(wz_runtime::keyword_flag_is_on);
-    let need_mono = is_mono_cache_enabled()
-        && active_content_cache().is_some()
-        && (wz_mod.ir.target.arch != Arch::AArch64
-            || opts.opt_level != OptLevel::None
-            || explicit_mono);
+    let need_mono = is_mono_cache_enabled() && active_content_cache().is_some();
     let build_id = if obj_cache.is_some() || need_mono {
         compiler_build_id(tm.settings.rustc_version)
     } else {
@@ -7859,21 +7839,81 @@ fn emit_partitions_parallel(
                     }
                 }
             }
-            let export_pool: Vec<Option<(IrModule, FxHashSet<DataId>)>> = partitions
-                .iter()
-                .enumerate()
-                .map(|(src_idx, (sir, sm))| {
-                    if needed_by_src[src_idx].is_empty() {
-                        None
-                    } else {
-                        Some(build_thin_export_snapshot(
-                            sir,
-                            &sm.extern_data,
-                            &needed_by_src[src_idx],
-                        ))
-                    }
-                })
+            type ThinExportSnap = (IrModule, FxHashSet<DataId>);
+            let mut export_pool: Vec<Option<ThinExportSnap>> = (0..n).map(|_| None).collect();
+            let active_srcs: Vec<usize> = (0..n)
+                .filter(|&src_idx| !needed_by_src[src_idx].is_empty())
                 .collect();
+            if active_srcs.len() <= 1 || worker_count <= 1 {
+                for src_idx in active_srcs {
+                    let (sir, sm) = &partitions[src_idx];
+                    export_pool[src_idx] = Some(build_thin_export_snapshot(
+                        sir,
+                        &sm.extern_data,
+                        &needed_by_src[src_idx],
+                    ));
+                }
+            } else {
+                let snap_workers = worker_count.min(active_srcs.len());
+                let next_pos = std::sync::atomic::AtomicUsize::new(0);
+                let active_ref = active_srcs.as_slice();
+                let parts_ref = partitions.as_slice();
+                let needed_ref = needed_by_src.as_slice();
+                let batches: Vec<Vec<(usize, ThinExportSnap)>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(snap_workers.saturating_sub(1));
+                        for _ in 0..snap_workers.saturating_sub(1) {
+                            handles.push(scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let pos = next_pos.fetch_add(1, AtomicOrdering::Relaxed);
+                                    if pos >= active_ref.len() {
+                                        break;
+                                    }
+                                    let src_idx = active_ref[pos];
+                                    let (sir, sm) = &parts_ref[src_idx];
+                                    local.push((
+                                        src_idx,
+                                        build_thin_export_snapshot(
+                                            sir,
+                                            &sm.extern_data,
+                                            &needed_ref[src_idx],
+                                        ),
+                                    ));
+                                }
+                                local
+                            }));
+                        }
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next_pos.fetch_add(1, AtomicOrdering::Relaxed);
+                            if pos >= active_ref.len() {
+                                break;
+                            }
+                            let src_idx = active_ref[pos];
+                            let (sir, sm) = &parts_ref[src_idx];
+                            local.push((
+                                src_idx,
+                                build_thin_export_snapshot(
+                                    sir,
+                                    &sm.extern_data,
+                                    &needed_ref[src_idx],
+                                ),
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(snap_workers);
+                        out.push(local);
+                        for h in handles {
+                            out.push(h.join().expect("thin export snapshot worker panicked"));
+                        }
+                        out
+                    });
+                for batch in batches {
+                    for (src_idx, snap) in batch {
+                        export_pool[src_idx] = Some(snap);
+                    }
+                }
+            }
             let import_workers = worker_count.min(active_dsts.len());
             let targets: Mutex<VecDeque<(usize, &mut (IrModule, WzModuleMeta))>> = Mutex::new(
                 partitions
@@ -9891,6 +9931,118 @@ mod tests {
         assert_eq!(hook.local_misses.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(hook.local_stores.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(mono_cache_min_insts(OptLevel::Default), 0);
+    }
+
+    #[test]
+    fn mono_cache_hook_is_bit_exact_for_arm64_o0_const_pools_calls_and_debug_offsets() {
+        use wz_ir::{CallingConv, DataSection, ModuleBuilder, Opcode, Signature, TypeId};
+
+        let arm_target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let build_arm64_module = |fn_name: &str, ro_bytes: Vec<u8>, extra_dead_bb: bool| {
+            let mut mb = ModuleBuilder::new(arm_target);
+            let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+            let ext_callee = mb.declare_extern("ext_callee", ext_sig);
+            let ro = mb.add_data("msg", 8, DataSection::Rodata, ro_bytes);
+            let fid = mb.declare_function(
+                fn_name,
+                vec![TypeId::I64, TypeId::F64],
+                vec![TypeId::F64],
+                CallingConv::C,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let entry = fb.create_block();
+                let dead = extra_dead_bb.then(|| fb.create_block());
+                let x = fb.param(0);
+                let f = fb.param(1);
+
+                if let Some(dead_bb) = dead {
+                    fb.switch_to_block(dead_bb);
+                    let z = fb.const_f64(0.0);
+                    fb.ret(&[z]);
+                }
+
+                fb.switch_to_block(entry);
+                let _p = fb.addr_of_data(ro);
+                let r = fb.call(ext_callee, &[x], TypeId::I64, None, None).unwrap();
+                let rf = fb.cast(Opcode::SIToFP, r, TypeId::F64);
+                let k = fb.const_f64(3.141592653589793);
+                let sum = fb.binop(Opcode::FAdd, wz_ir::InstFlags::NONE, f, k);
+                let out = fb.binop(Opcode::FAdd, wz_ir::InstFlags::NONE, sum, rf);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            mb.finish()
+        };
+
+        let mod_a = build_arm64_module("crate_a_arm64_fn", b"short".to_vec(), false);
+        let mod_b = build_arm64_module("crate_b_arm64_fn", b"much-longer-rodata-msg".to_vec(), true);
+
+        let cache = ContentCache::in_memory(4 * 1024 * 1024);
+        let info = MonoEmitInfo {
+            build_id: [0x64; 32],
+            cpu_tune: "apple-m1".to_owned(),
+            reloc_model: "pic".to_owned(),
+            unwind_model: "macho_compact".to_owned(),
+        };
+        let hook = WzMonoBodyHook {
+            cache: &cache,
+            info: &info,
+            target: arm_target,
+            opt_level: OptLevel::None,
+            min_insts: 0,
+            local_hits: AtomicU64::new(0),
+            local_misses: AtomicU64::new(0),
+            local_stores: AtomicU64::new(0),
+            local_skips: AtomicU64::new(0),
+        };
+        let compile_mod = |m: &IrModule, use_hook: bool| {
+            let func_syms: Vec<wz_arm64::enc::SymRef> = (0..m.func_index.len())
+                .map(|i| wz_arm64::enc::SymRef(1 + i as u32))
+                .collect();
+            let data_syms: Vec<wz_arm64::enc::SymRef> = (0..m.data_objects.len())
+                .map(|i| wz_arm64::enc::SymRef(100 + i as u32))
+                .collect();
+            let extern_data = vec![false; m.data_objects.len()];
+            let ctx = wz_arm64::ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &data_syms,
+                extern_data: &extern_data,
+                first_free_sym: 200,
+                pic: true,
+                emit_debug: true,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 4,
+                outline_size_opt: false,
+            };
+            wz_arm64::compile_module_with_opt_mono_cache_and_threads(
+                m,
+                &ctx,
+                OptLevel::None,
+                use_hook.then_some(&hook as &dyn wz_arm64::MonoBodyHook),
+                1,
+            )
+            .unwrap()
+        };
+
+        let fresh_b = compile_mod(&mod_b, false);
+        let _compiled_a = compile_mod(&mod_a, true);
+        assert_eq!(hook.local_misses.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(hook.local_stores.load(AtomicOrdering::Relaxed), 1);
+
+        let cached_b = compile_mod(&mod_b, true);
+        assert_eq!(hook.local_hits.load(AtomicOrdering::Relaxed), 1);
+
+        assert_eq!(cached_b.functions.len(), fresh_b.functions.len());
+        let cf_c = &cached_b.functions[0];
+        let cf_f = &fresh_b.functions[0];
+        assert_eq!(cf_c.bytes, cf_f.bytes);
+        assert_eq!(cf_c.align, cf_f.align);
+        assert_eq!(cf_c.relocs, cf_f.relocs);
+        assert_eq!(cf_c.unwind, cf_f.unwind);
+        assert!(!cf_c.inst_offsets.is_empty());
+        assert_eq!(cf_c.inst_offsets, cf_f.inst_offsets);
     }
 
     #[test]
