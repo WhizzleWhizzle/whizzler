@@ -1,9 +1,14 @@
+> [!NOTE]
+> **[We’re still in Beta]**
+> LLVM intrinsic porting in progress. While our native backend compiles Rust workspaces end-to-end without LLVM across major crates and the standard library, we are still actively porting remaining LLVM and target-specific intrinsics (SIMD, vendor, and niche platform intrinsics) to eliminate fallbacks completely. Version 1.1 will target this.
+
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.4: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
+  <img src="https://img.shields.io/badge/status-beta-e07a24.svg?style=flat-square" alt="Status: Beta" />
   <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-446da0.svg?style=flat-square" alt="Platforms" />
   <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/release-v1.0.4-303743.svg?style=flat-square" alt="Release v1.0.4" /></a>
