@@ -511,6 +511,8 @@ impl FunctionPass for GvnPass {
                             if ops.len() >= 3 {
                                 let c = resolve_val(&replacements, ValueId::new(ops[0]));
                                 if let Some(truth) = lookup_known_bool(
+                                    func,
+                                    &replacements,
                                     c,
                                     &known_bools,
                                     &val_to_cmp_key,
@@ -533,6 +535,8 @@ impl FunctionPass for GvnPass {
                                 let then_bb = BlockId::new(ops[1]);
                                 let else_bb = BlockId::new(ops[2]);
                                 if let Some(truth) = lookup_known_bool(
+                                    func,
+                                    &replacements,
                                     c,
                                     &known_bools,
                                     &val_to_cmp_key,
@@ -2162,6 +2166,8 @@ fn unique_switch_case_val(
 }
 
 fn lookup_known_bool(
+    func: &Function,
+    replacements: &[Option<ValueId>],
     cond: ValueId,
     known_bools: &FxHashMap<ValueId, bool>,
     val_to_cmp_key: &FxHashMap<ValueId, ExprKey>,
@@ -2170,9 +2176,104 @@ fn lookup_known_bool(
     if let Some(&b) = known_bools.get(&cond) {
         return Some(b);
     }
-    val_to_cmp_key
-        .get(&cond)
-        .and_then(|k| known_cmps.get(k).copied())
+    let key = val_to_cmp_key.get(&cond)?;
+    if let Some(&b) = known_cmps.get(key) {
+        return Some(b);
+    }
+    let ExprKey::PureOp {
+        op: Opcode::ICmp,
+        ty,
+        flags,
+        aux,
+        ops: KeyOps::Inline(arr, 2),
+        shuffle: None,
+    } = key
+    else {
+        return None;
+    };
+    let pred = ICmpPred::from_u16(*aux)?;
+    let (lhs, rhs) = (arr[0], arr[1]);
+
+    // Strict ordering facts (`a <u b`, `b <u a`, `a <s b`, `b <s a`) imply `a != b` / `!(a == b)`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne) && !known_cmps.is_empty() {
+        for strict_pred in [ICmpPred::Ult, ICmpPred::Slt] {
+            for ops in [
+                KeyOps::Inline([lhs, rhs, ValueId::INVALID], 2),
+                KeyOps::Inline([rhs, lhs, ValueId::INVALID], 2),
+            ] {
+                let probe = ExprKey::PureOp {
+                    op: Opcode::ICmp,
+                    ty: *ty,
+                    flags: *flags,
+                    aux: strict_pred as u16,
+                    ops,
+                    shuffle: None,
+                };
+                if known_cmps.get(&probe) == Some(&true) {
+                    return Some(pred == ICmpPred::Ne);
+                }
+            }
+        }
+    }
+
+    // Unsigned range bounds on zero-extended narrow scalars (e.g. `ZExt(u8) <u 256` -> true,
+    // `ZExt(u8) <=u 255` -> true, `ZExt(u8) >=u 256` -> false, `ZExt(u8) >u 255` -> false).
+    if matches!(
+        pred,
+        ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge
+    ) {
+        let lhs_r = resolve_val(replacements, lhs);
+        let rhs_r = resolve_val(replacements, rhs);
+        let zext_max = |v: ValueId| -> Option<(u128, u8)> {
+            let dst_ty = func.value_type(v)?;
+            let dst_bits = dst_ty.int_bits()?;
+            let meta = func.value_meta(v)?;
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let def = func.insts.get(meta.def as usize)?;
+            if def.op != Opcode::ZExt {
+                return None;
+            }
+            let src = ValueId::new(*func.inst_raw_operands(def).first()?);
+            let src_bits = func.value_type(src)?.int_bits()?;
+            if src_bits >= dst_bits {
+                return None;
+            }
+            Some((mask_bits(u128::MAX, src_bits), dst_bits))
+        };
+        let const_masked = |v: ValueId, dst_bits: u8| -> Option<u128> {
+            let (c, c_bits) = const_int_of(func, v)?;
+            if c_bits != dst_bits {
+                return None;
+            }
+            Some(mask_bits(c, dst_bits))
+        };
+        if let Some((max_src, dst_bits)) = zext_max(lhs_r)
+            && let Some(c) = const_masked(rhs_r, dst_bits)
+        {
+            match pred {
+                ICmpPred::Ult if c > max_src => return Some(true),
+                ICmpPred::Ule if c >= max_src => return Some(true),
+                ICmpPred::Uge if c > max_src => return Some(false),
+                ICmpPred::Ugt if c >= max_src => return Some(false),
+                _ => {}
+            }
+        }
+        if let Some((max_src, dst_bits)) = zext_max(rhs_r)
+            && let Some(c) = const_masked(lhs_r, dst_bits)
+        {
+            match pred {
+                ICmpPred::Ugt if c > max_src => return Some(true),
+                ICmpPred::Uge if c >= max_src => return Some(true),
+                ICmpPred::Ule if c > max_src => return Some(false),
+                ICmpPred::Ult if c >= max_src => return Some(false),
+                _ => {}
+            }
+        }
+    }
+
+    None
 }
 
 fn invert_icmp_key(key: &ExprKey) -> Option<ExprKey> {
@@ -4196,6 +4297,128 @@ mod tests {
                 1,
                 "Invoke unwinding through nested Call->Unreachable global store must reload GLOBAL in unwind pad"
             );
+        }
+    }
+
+    #[test]
+    fn gvn_folds_strict_icmp_implies_ne_and_zext_bounds() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // Part 1: Dominating `Ult(a, b)` folds `Ne(a, b)` -> true and `Eq(a, b)` -> false.
+        for &(strict_pred, query_pred, expected) in &[
+            (ICmpPred::Ult, ICmpPred::Ne, 10i64),
+            (ICmpPred::Ult, ICmpPred::Eq, 20i64),
+            (ICmpPred::Ugt, ICmpPred::Ne, 10i64),
+            (ICmpPred::Slt, ICmpPred::Ne, 10i64),
+            (ICmpPred::Sgt, ICmpPred::Eq, 20i64),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "strict_implies_ne",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_then;
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let bb0 = fb.create_block();
+                bb_then = fb.create_block();
+                let bb_else = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sc = fb.icmp(strict_pred, a, b);
+                fb.branch(sc, bb_then, bb_else);
+
+                fb.switch_to_block(bb_then);
+                let qc = fb.icmp(query_pred, a, b);
+                let c10 = fb.const_int(TypeId::I64, 10);
+                let c20 = fb.const_int(TypeId::I64, 20);
+                let sel = fb.select(qc, c10, c20);
+                fb.ret(&[sel]);
+
+                fb.switch_to_block(bb_else);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[c0]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(bb_then)
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+                "GVN must fold Select on {query_pred:?} dominated by {strict_pred:?}"
+            );
+            let mut interp = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default());
+            let (av, bv) = match strict_pred {
+                ICmpPred::Ult | ICmpPred::Slt => (3i64, 9i64),
+                _ => (9i64, 3i64),
+            };
+            let out = interp
+                .run(fid, &[wz_ir::InterpValue::i64(av), wz_ir::InterpValue::i64(bv)])
+                .unwrap();
+            assert_eq!(
+                out.status,
+                wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(expected)])
+            );
+        }
+
+        // Part 2: `ZExt(u8 -> u64)` bounds checks against `256` / `255`.
+        for &(pred, k, should_fold, expected) in &[
+            (ICmpPred::Ult, 256u128, true, 10i64),
+            (ICmpPred::Ule, 255u128, true, 10i64),
+            (ICmpPred::Uge, 256u128, true, 20i64),
+            (ICmpPred::Ugt, 255u128, true, 20i64),
+            (ICmpPred::Ult, 255u128, false, 0i64),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "zext_bound",
+                vec![TypeId::I8],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let z = fb.cast(Opcode::ZExt, x, TypeId::I64);
+                let ck = fb.const_int(TypeId::I64, k);
+                let cmp = fb.icmp(pred, z, ck);
+                let c10 = fb.const_int(TypeId::I64, 10);
+                let c20 = fb.const_int(TypeId::I64, 20);
+                let sel = fb.select(cmp, c10, c20);
+                fb.ret(&[sel]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let has_select = f
+                .block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Select);
+            assert_eq!(
+                !has_select, should_fold,
+                "ZExt(u8) {pred:?} {k} fold={should_fold}"
+            );
+            if should_fold {
+                let mut interp = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default());
+                let out = interp.run(fid, &[wz_ir::InterpValue::int(255, 8)]).unwrap();
+                assert_eq!(
+                    out.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(expected)])
+                );
+            }
         }
     }
 }

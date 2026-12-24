@@ -768,7 +768,7 @@ fn inline_into_caller(
                     // Allow small non-cold-heavy `#[inline]` helpers (e.g. `Number::serialize`)
                     // into non-cold recursive callers (e.g. `Value::serialize`) even with
                     // multiple monomorphized callers.
-                    threshold = threshold.max(380);
+                    threshold = threshold.max(480);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && !is_bloat_callee

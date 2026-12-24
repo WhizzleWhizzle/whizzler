@@ -132,55 +132,74 @@ impl FunctionPass for SccpPass {
         if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
-        if func.blocks.len() == 1 && func.value_ranges.is_empty() {
-            let mut has_const = false;
-            let mut has_foldable_op = false;
-            for iid in func.block_insts(BlockId::new(0)) {
-                let op = func.insts[iid.index()].op;
-                match op {
-                    Opcode::ConstInt
-                    | Opcode::ConstFloat
-                    | Opcode::ConstZero
-                    | Opcode::ConstUndef
-                    | Opcode::ConstPoison
-                    | Opcode::ConstVec => has_const = true,
-                    Opcode::Add
-                    | Opcode::Sub
-                    | Opcode::Mul
-                    | Opcode::SDiv
-                    | Opcode::UDiv
-                    | Opcode::SRem
-                    | Opcode::URem
-                    | Opcode::And
-                    | Opcode::Or
-                    | Opcode::Xor
-                    | Opcode::Shl
-                    | Opcode::LShr
-                    | Opcode::AShr
-                    | Opcode::Rotl
-                    | Opcode::Rotr
-                    | Opcode::Neg
-                    | Opcode::Not
-                    | Opcode::Clz
-                    | Opcode::Ctz
-                    | Opcode::Popcnt
-                    | Opcode::Bswap
-                    | Opcode::BitRev
-                    | Opcode::ICmp
-                    | Opcode::FCmp
-                    | Opcode::Select
-                    | Opcode::Trunc
-                    | Opcode::ZExt
-                    | Opcode::SExt
-                    | Opcode::Bitcast => has_foldable_op = true,
-                    _ => {}
+        if func.value_ranges.is_empty() {
+            if func.blocks.len() == 1 {
+                let mut has_const = false;
+                let mut has_foldable_op = false;
+                for iid in func.block_insts(BlockId::new(0)) {
+                    let op = func.insts[iid.index()].op;
+                    match op {
+                        Opcode::ConstInt
+                        | Opcode::ConstFloat
+                        | Opcode::ConstZero
+                        | Opcode::ConstUndef
+                        | Opcode::ConstPoison
+                        | Opcode::ConstVec => has_const = true,
+                        Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::SDiv
+                        | Opcode::UDiv
+                        | Opcode::SRem
+                        | Opcode::URem
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Shl
+                        | Opcode::LShr
+                        | Opcode::AShr
+                        | Opcode::Rotl
+                        | Opcode::Rotr
+                        | Opcode::Neg
+                        | Opcode::Not
+                        | Opcode::Clz
+                        | Opcode::Ctz
+                        | Opcode::Popcnt
+                        | Opcode::Bswap
+                        | Opcode::BitRev
+                        | Opcode::ICmp
+                        | Opcode::FCmp
+                        | Opcode::Select
+                        | Opcode::Trunc
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Bitcast => has_foldable_op = true,
+                        _ => {}
+                    }
+                    if has_const && has_foldable_op {
+                        break;
+                    }
                 }
-                if has_const && has_foldable_op {
-                    break;
+                if !(has_const && has_foldable_op) {
+                    return Ok(PreservedAnalyses::ALL);
                 }
-            }
-            if !(has_const && has_foldable_op) {
-                return Ok(PreservedAnalyses::ALL);
+            } else {
+                let has_const = (0..func.blocks.len()).any(|bi| {
+                    func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                        matches!(
+                            func.insts[iid.index()].op,
+                            Opcode::ConstInt
+                                | Opcode::ConstFloat
+                                | Opcode::ConstZero
+                                | Opcode::ConstUndef
+                                | Opcode::ConstPoison
+                                | Opcode::ConstVec
+                        )
+                    })
+                });
+                if !has_const {
+                    return Ok(PreservedAnalyses::ALL);
+                }
             }
         }
 

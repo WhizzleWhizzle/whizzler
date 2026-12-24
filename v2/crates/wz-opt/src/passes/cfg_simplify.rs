@@ -107,23 +107,21 @@ impl FunctionPass for CfgSimplifyPass {
 
         for round in 0..16 {
             let mut round_changed = false;
+            let mut recheck_switch = false;
 
-            if may_have_switch {
-                if lower_switches_to_bit_tests(
+            if may_have_switch
+                && lower_switches_to_bit_tests(
                     func,
                     true,
                     &mut shared_cfg,
                     &mut shared_dom,
                     &mut dirty_bw,
-                ) {
-                    flush_dirty_branch_weights(func, &mut dirty_bw);
-                    shared_val_uses = None;
-                    round_changed = true;
-                }
-                may_have_switch = (0..func.blocks.len()).any(|bi| {
-                    let last = func.blocks[bi].last_inst;
-                    last.is_valid() && func.insts[last.index()].op == Opcode::Switch
-                });
+                )
+            {
+                flush_dirty_branch_weights(func, &mut dirty_bw);
+                shared_val_uses = None;
+                recheck_switch = true;
+                round_changed = true;
             }
 
             if fold_trivial_terminators(func, &mut dirty_bw) {
@@ -133,6 +131,7 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_val_uses = None;
                 cfg_dirty = true;
                 cfg_shape_changed = true;
+                recheck_switch = true;
                 round_changed = true;
             }
 
@@ -146,6 +145,7 @@ impl FunctionPass for CfgSimplifyPass {
                 cfg_dirty = false;
                 cfg_shape_changed = true;
                 pruned_any = true;
+                recheck_switch = true;
                 round_changed = true;
             }
 
@@ -292,6 +292,12 @@ impl FunctionPass for CfgSimplifyPass {
             last_round_changed = round_changed;
             if round_changed {
                 any_changed = true;
+                if may_have_switch && recheck_switch {
+                    may_have_switch = (0..func.blocks.len()).any(|bi| {
+                        let last = func.blocks[bi].last_inst;
+                        last.is_valid() && func.insts[last.index()].op == Opcode::Switch
+                    });
+                }
             } else {
                 break;
             }

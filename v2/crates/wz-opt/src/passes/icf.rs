@@ -435,6 +435,8 @@ fn is_unnamed_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_typeid_")
         || name.starts_with("__wz_vtable_")
         || name.starts_with("__wz_thin_ro_")
+        || name.starts_with("__wz_sro_")
+        || name.starts_with("__wz_shrod_")
         || name.starts_with("anon.")
         || name.starts_with(".L")
 }
@@ -1353,7 +1355,7 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
                 && (is_size_opt
                     || (is_speed_opt
                         && !dup_fn.meta.always_inline
-                        && live_inst_count_at_least(dup_fn, 24)))
+                        && live_inst_count_at_least(dup_fn, 12)))
             {
                 thunk_map.insert(dup_id, canon_id);
                 touched_canons.insert(canon_id);
@@ -2394,6 +2396,54 @@ mod tests {
             assert_eq!(
                 out.status,
                 InterpStatus::Returned(vec![InterpValue::int(10 + 26 * 3 + 1, 64)])
+            );
+        }
+    }
+
+    #[test]
+    fn sro_and_shrod_unnamed_rodata_prefixes_fold() {
+        for (p1, p2) in [
+            ("__wz_sro_a", "__wz_sro_b"),
+            ("__wz_shrod_a", "__wz_shrod_b"),
+        ] {
+            let mut mb = ModuleBuilder::new(test_target());
+            let d1 = mb.add_data(p1, 8, wz_ir::DataSection::Rodata, b"constant".to_vec());
+            let d2 = mb.add_data(p2, 8, wz_ir::DataSection::Rodata, b"constant".to_vec());
+            let build_ret_data = |mb: &mut ModuleBuilder, name: &str, did: DataId| {
+                let mut meta = FunctionMeta::new(test_target().features);
+                meta.linkage = Linkage::Internal;
+                meta.address_significant = false;
+                let fid = mb.declare_function_with_meta(
+                    name,
+                    Signature::new(vec![], vec![TypeId::PTR], CallingConv::Rust),
+                    meta,
+                );
+                let mut fb = mb.build_function(fid);
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let p = fb.addr_of_data(did);
+                fb.ret(&[p]);
+                fb.finish();
+                fid
+            };
+            let _f1 = build_ret_data(&mut mb, "fn_ro_a", d1);
+            let _f2 = build_ret_data(&mut mb, "fn_ro_b", d2);
+            let mut module = mb.finish();
+            for did in [d1, d2] {
+                module.data_objects[did.index()].linkage = Linkage::Internal;
+            }
+            verify_module(&module).unwrap();
+
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, test_target());
+            let mut pipe = OptPipeline::empty(cfg);
+            pipe.add_module_pass(BisimulationIcfPass);
+            pipe.run_module(&mut module, None).unwrap();
+            verify_module(&module).unwrap();
+
+            assert_eq!(
+                module.functions.len(),
+                1,
+                "functions referencing identical Internal {p1}/{p2} rodata must fold"
             );
         }
     }

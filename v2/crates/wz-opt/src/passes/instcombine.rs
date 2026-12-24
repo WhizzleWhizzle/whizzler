@@ -563,6 +563,7 @@ impl FunctionPass for InstCombinePass {
                         && matches!(
                             def.op,
                             Opcode::ICmp
+                                | Opcode::Sub
                                 | Opcode::Call
                                 | Opcode::AddOverflow
                                 | Opcode::SubOverflow
@@ -1556,6 +1557,34 @@ fn try_combine_inst(
                     src: b,
                 });
             }
+            // `x - (x & C) -> x & (!C)` (exact bitwise identity with zero borrow, e.g.
+            // `x - (x & 7) -> x & !7`).
+            if bits <= 64
+                && let Some(b_inst) = defining_inst(func, b)
+                && b_inst.op == Opcode::And
+            {
+                let b_ops = func.inst_raw_operands(&b_inst);
+                if b_ops.len() == 2 {
+                    let b0 = ValueId::new(b_ops[0]);
+                    let b1 = ValueId::new(b_ops[1]);
+                    let and_mask = if b0 == a {
+                        const_int_of(func, b1).map(|(c, _)| c)
+                    } else if b1 == a {
+                        const_int_of(func, b0).map(|(c, _)| c)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = and_mask {
+                        return Some(Action::RewriteBinary {
+                            op: Opcode::And,
+                            flags: InstFlags::NONE,
+                            lhs: a,
+                            rhs_const: (!c) & mask,
+                            ty: res_ty,
+                        });
+                    }
+                }
+            }
             // `(x + y) - x -> y` and `(x + y) - y -> x` (exact in two's complement).
             if let Some(meta) = func.value_meta(a)
                 && !meta.flags.contains(ValueFlags::IS_PARAM)
@@ -2378,7 +2407,7 @@ fn try_combine_inst(
                 return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
             }
 
-            let match_sub_operands = |val: ValueId| -> Option<(ValueId, ValueId)> {
+            let mut match_sub_operands = |val: ValueId| -> Option<(ValueId, ValueId)> {
                 let sdef = defining_inst(func, val)?;
                 if sdef.op != Opcode::Sub {
                     return None;
@@ -2389,8 +2418,15 @@ fn try_combine_inst(
                 }
                 let sl = ValueId::new(sops[0]);
                 let sr = ValueId::new(sops[1]);
-                (func.value_type(sl) == Some(op_ty) && func.value_type(sr) == Some(op_ty))
-                    .then_some((sl, sr))
+                if func.value_type(sl) != Some(op_ty) || func.value_type(sr) != Some(op_ty) {
+                    return None;
+                }
+                // Preserve shared `Sub` results (e.g. countdown loop `subs x, x, #1; b.ne loop`).
+                let u = users.get_or_insert_with(|| build_user_lists(func));
+                if count_live_uses_with_users(func, u, seen_stamp, use_stamp, val) > 1 {
+                    return None;
+                }
+                Some((sl, sr))
             };
 
             match pred {
@@ -2603,6 +2639,51 @@ fn try_combine_inst(
                     lhs: sl,
                     rhs: sr,
                 });
+            }
+            // Known-zero trailing-bits comparison: when `x` is provably a multiple of
+            // power-of-two `k` (via `And(_, C)` with `(C & (k - 1)) == 0` or `Shl(_, s)` with
+            // `2^s >= k`), `x >=u k` / `k <=u x` <=> `x != 0` and `x <u k` / `k >u x` <=> `x == 0`.
+            let aligned_pow2_match = match pred {
+                ICmpPred::Uge => const_int_of(func, b).map(|(c, _)| (a, c & mask, ICmpPred::Ne)),
+                ICmpPred::Ule => const_int_of(func, a).map(|(c, _)| (b, c & mask, ICmpPred::Ne)),
+                ICmpPred::Ult => const_int_of(func, b).map(|(c, _)| (a, c & mask, ICmpPred::Eq)),
+                ICmpPred::Ugt => const_int_of(func, a).map(|(c, _)| (b, c & mask, ICmpPred::Eq)),
+                _ => None,
+            };
+            if let Some((x, k, out_pred)) = aligned_pow2_match
+                && k > 0
+                && k.is_power_of_two()
+                && let Some(xdef) = defining_inst(func, x)
+            {
+                let align_mask = k - 1;
+                let xops = func.inst_raw_operands(&xdef);
+                let is_aligned = if xops.len() == 2 {
+                    match xdef.op {
+                        Opcode::And => {
+                            let c0 = const_int_of(func, ValueId::new(xops[0])).map(|(c, _)| c);
+                            let c1 = const_int_of(func, ValueId::new(xops[1])).map(|(c, _)| c);
+                            c1.or(c0)
+                                .is_some_and(|c| (c & mask & align_mask) == 0)
+                        }
+                        Opcode::Shl => const_int_of(func, ValueId::new(xops[1])).is_some_and(
+                            |(shift_const, _)| {
+                                shift_const < u128::from(bits)
+                                    && (1u128 << (shift_const as u32)) >= k
+                            },
+                        ),
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if is_aligned {
+                    return Some(Action::RewriteICmpConst {
+                        pred: out_pred,
+                        lhs: x,
+                        rhs_const: 0,
+                        op_ty,
+                    });
+                }
             }
             // Canonicalize remaining unsigned zero-boundary comparisons into `== 0` / `!= 0`.
             match pred {
@@ -8585,6 +8666,241 @@ mod tests {
                 ib.run(fid_f32, &[InterpValue::f32(v)]).unwrap().status,
                 ia.run(fid_f32, &[InterpValue::f32(v)]).unwrap().status
             );
+        }
+    }
+
+    #[test]
+    fn instcombine_preserves_multi_use_sub_in_icmp_zero_and_one() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        for &(pred, swap_const, rhs_val) in &[
+            (ICmpPred::Eq, false, 0u64),
+            (ICmpPred::Ne, false, 0u64),
+            (ICmpPred::Ult, false, 1u64),
+            (ICmpPred::Uge, false, 1u64),
+            (ICmpPred::Ugt, true, 1u64),
+            (ICmpPred::Ule, true, 1u64),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "multi_use_sub_cmp",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64, TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let diff = fb.binop(Opcode::Sub, InstFlags::NONE, a, b);
+                let c = fb.const_int(TypeId::I64, u128::from(rhs_val));
+                let cmp = if swap_const {
+                    fb.icmp(pred, c, diff)
+                } else {
+                    fb.icmp(pred, diff, c)
+                };
+                fb.ret(&[diff, cmp]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                fid,
+                &[InterpValue::i64(7), InterpValue::i64(7)],
+                InterpConfig::default(),
+            )
+            .expect("multi-use Sub ICmp must preserve semantics");
+            wz_ir::verify_module(&after).unwrap();
+            let f = after.defined_func(fid).unwrap();
+            let cmp_inst = f
+                .block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()])
+                .find(|inst| inst.op == Opcode::ICmp)
+                .expect("ICmp must remain");
+            assert_eq!(
+                ICmpPred::from_u16(cmp_inst.aux),
+                Some(pred),
+                "multi-use Sub must NOT be rewritten out of ICmp({pred:?}, rhs={rhs_val})"
+            );
+            let sub_res = f
+                .block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()])
+                .find(|inst| inst.op == Opcode::Sub)
+                .expect("Sub must remain")
+                .result;
+            let cops = f.inst_raw_operands(&cmp_inst);
+            assert!(
+                ValueId::new(cops[0]) == sub_res || ValueId::new(cops[1]) == sub_res,
+                "ICmp must keep comparing the shared Sub result"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_sub_and_mask_to_and_not_mask() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let samples: &[u64] = &[0, 1, 7, 8, 15, 16, 127, 128, u64::MAX - 7, u64::MAX];
+
+        for &swap_and in &[false, true] {
+            for &keep_and_alive in &[false, true] {
+                let mut mb = ModuleBuilder::new(target);
+                let ret_tys = if keep_and_alive {
+                    vec![TypeId::I64, TypeId::I64]
+                } else {
+                    vec![TypeId::I64]
+                };
+                let fid = mb.declare_function(
+                    "sub_and_mask",
+                    vec![TypeId::I64],
+                    ret_tys,
+                    CallingConv::Rust,
+                );
+                {
+                    let mut fb = mb.build_function(fid);
+                    let x = fb.param(0);
+                    let b0 = fb.create_block();
+                    fb.switch_to_block(b0);
+                    let m = fb.const_int(TypeId::I64, 7);
+                    let masked = if swap_and {
+                        fb.binop(Opcode::And, InstFlags::NONE, m, x)
+                    } else {
+                        fb.binop(Opcode::And, InstFlags::NONE, x, m)
+                    };
+                    let res = fb.binop(Opcode::Sub, InstFlags::NUW, x, masked);
+                    if keep_and_alive {
+                        fb.ret(&[res, masked]);
+                    } else {
+                        fb.ret(&[res]);
+                    }
+                    fb.finish();
+                }
+                let module = mb.finish();
+                let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+                pipe.add_function_pass(InstCombinePass);
+                pipe.add_function_pass(crate::passes::DseAdcePass);
+                for &xv in samples {
+                    let after = crate::fuzz::diff_check_pipeline(
+                        &module,
+                        &pipe,
+                        fid,
+                        &[InterpValue::i64(xv as i64)],
+                        InterpConfig::default(),
+                    )
+                    .expect("Sub(x, And(x, 7)) fold must preserve semantics");
+                    wz_ir::verify_module(&after).unwrap();
+                    let f = after.defined_func(fid).unwrap();
+                    assert!(
+                        !f.block_insts(BlockId::new(0))
+                            .any(|iid| f.insts[iid.index()].op == Opcode::Sub),
+                        "Sub(x, And(x, 7)) must fold to And(x, !7)"
+                    );
+                    let and_consts: Vec<u128> = f
+                        .block_insts(BlockId::new(0))
+                        .filter_map(|iid| {
+                            let inst = f.insts[iid.index()];
+                            if inst.op != Opcode::And {
+                                return None;
+                            }
+                            let ops = f.inst_raw_operands(&inst);
+                            const_int_of(f, ValueId::new(ops[1]))
+                                .or_else(|| const_int_of(f, ValueId::new(ops[0])))
+                                .map(|(c, _)| c)
+                        })
+                        .collect();
+                    assert!(
+                        and_consts.contains(&((!7u64) as u128)),
+                        "expected And(x, !7) in {and_consts:?}"
+                    );
+                    if keep_and_alive {
+                        assert_eq!(
+                            and_consts.len(),
+                            2,
+                            "original And must be preserved when used elsewhere"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_aligned_pow2_unsigned_icmp_to_zero() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let samples: &[u64] = &[0, 1, 7, 8, 9, 15, 16, u64::MAX - 7, u64::MAX];
+
+        for &(use_shl, pred, swap_const, expected_pred) in &[
+            (false, ICmpPred::Uge, false, ICmpPred::Ne),
+            (false, ICmpPred::Ule, true, ICmpPred::Ne),
+            (false, ICmpPred::Ult, false, ICmpPred::Eq),
+            (false, ICmpPred::Ugt, true, ICmpPred::Eq),
+            (true, ICmpPred::Uge, false, ICmpPred::Ne),
+            (true, ICmpPred::Ult, false, ICmpPred::Eq),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "aligned_cmp",
+                vec![TypeId::I64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let aligned = if use_shl {
+                    let sh = fb.const_int(TypeId::I64, 3);
+                    fb.binop(Opcode::Shl, InstFlags::NONE, x, sh)
+                } else {
+                    let mask = fb.const_int(TypeId::I64, (!7u64) as u128);
+                    fb.binop(Opcode::And, InstFlags::NONE, x, mask)
+                };
+                let k = fb.const_int(TypeId::I64, 8);
+                let cmp = if swap_const {
+                    fb.icmp(pred, k, aligned)
+                } else {
+                    fb.icmp(pred, aligned, k)
+                };
+                fb.ret(&[cmp]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            for &xv in samples {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::i64(xv as i64)],
+                    InterpConfig::default(),
+                )
+                .expect("aligned pow2 ICmp fold must preserve semantics");
+                wz_ir::verify_module(&after).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                let cmp_inst = f
+                    .block_insts(BlockId::new(0))
+                    .map(|iid| f.insts[iid.index()])
+                    .find(|inst| inst.op == Opcode::ICmp)
+                    .expect("folded ICmp must remain");
+                assert_eq!(ICmpPred::from_u16(cmp_inst.aux), Some(expected_pred));
+                let cops = f.inst_raw_operands(&cmp_inst);
+                assert_eq!(
+                    const_int_of(f, ValueId::new(cops[1])).map(|(c, _)| c),
+                    Some(0),
+                    "aligned pow2 ICmp must compare against 0"
+                );
+            }
         }
     }
 }

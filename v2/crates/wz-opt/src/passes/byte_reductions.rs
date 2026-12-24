@@ -42,13 +42,11 @@ pub(crate) fn can_vectorize_byte_reduction(
     if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
         return false;
     }
-    let cfg_info = analyses.cfg(func).clone();
-    let loops = analyses.loop_forest(func).clone();
-    let cold_tiers = analyses.cold_tiers(func, module).clone();
+    let (cfg_info, _dom, loops, cold_tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
     loops.loops.iter().rev().any(|lp| {
         lp.children.is_empty()
-            && (analyze_byte_reduction_loop(func, &cfg_info, lp, &cold_tiers, cfg).is_some()
-                || analyze_word_popcnt_loop(func, lp, &cold_tiers, cfg).is_some())
+            && (analyze_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg).is_some()
+                || analyze_word_popcnt_loop(func, lp, cold_tiers, cfg).is_some())
     })
 }
 
@@ -79,30 +77,30 @@ impl FunctionPass for ByteReductionsPass {
             if analyses.loop_forest(func).loops.is_empty() {
                 break;
             }
-            let cfg_info = analyses.cfg(func).clone();
-            let dom = analyses.dom_tree(func).clone();
-            let loops = analyses.loop_forest(func).clone();
-            let cold_tiers = analyses.cold_tiers(func, module).clone();
-
-            let mut next_plan: Option<ReductionPlan> = None;
-            for lp in loops.loops.iter().rev() {
-                if !lp.children.is_empty()
-                    || lp.header.index() >= orig_blocks
-                    || claimed.contains(&lp.header)
-                {
-                    continue;
+            let next_plan: Option<ReductionPlan> = {
+                let (cfg_info, _dom, loops, cold_tiers) =
+                    analyses.cfg_dom_loops_cold_tiers(func, module);
+                let mut found: Option<ReductionPlan> = None;
+                for lp in loops.loops.iter().rev() {
+                    if !lp.children.is_empty()
+                        || lp.header.index() >= orig_blocks
+                        || claimed.contains(&lp.header)
+                    {
+                        continue;
+                    }
+                    if let Some(plan) =
+                        analyze_byte_reduction_loop(func, cfg_info, lp, cold_tiers, cfg)
+                    {
+                        found = Some(ReductionPlan::Byte(plan));
+                        break;
+                    }
+                    if let Some(plan) = analyze_word_popcnt_loop(func, lp, cold_tiers, cfg) {
+                        found = Some(ReductionPlan::WordPopcnt(plan));
+                        break;
+                    }
                 }
-                if let Some(plan) =
-                    analyze_byte_reduction_loop(func, &cfg_info, lp, &cold_tiers, cfg)
-                {
-                    next_plan = Some(ReductionPlan::Byte(plan));
-                    break;
-                }
-                if let Some(plan) = analyze_word_popcnt_loop(func, lp, &cold_tiers, cfg) {
-                    next_plan = Some(ReductionPlan::WordPopcnt(plan));
-                    break;
-                }
-            }
+                found
+            };
 
             let Some(plan) = next_plan else {
                 break;
@@ -110,7 +108,14 @@ impl FunctionPass for ByteReductionsPass {
             match plan {
                 ReductionPlan::Byte(p) => {
                     claimed.insert(p.hdr);
-                    emit_byte_reduction_vectorized(func, &cfg_info, &dom, &p, cfg);
+                    let (cfg_info, dom) = analyses.take_cfg_and_dom();
+                    emit_byte_reduction_vectorized(
+                        func,
+                        cfg_info.as_ref().unwrap(),
+                        dom.as_ref().unwrap(),
+                        &p,
+                        cfg,
+                    );
                 }
                 ReductionPlan::WordPopcnt(p) => {
                     claimed.insert(p.hdr);
