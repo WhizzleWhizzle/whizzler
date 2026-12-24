@@ -17,7 +17,8 @@ use wz_target::OptLevel;
 
 use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{
-    const_int_of, insert_const_int_before, inst_value_uses, mask_bits, unlink_inst_clean,
+    const_int_of, for_each_inst_value_use, insert_const_int_before, inst_value_uses, mask_bits,
+    unlink_inst_clean,
 };
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
@@ -252,6 +253,57 @@ fn is_valid_key_type(ty: TypeId) -> bool {
     )
 }
 
+/// Cheap `O(B)` pre-check avoiding `CfgInfo::compute` on functions that contain
+/// neither an unvisited qualifying `Switch` nor enough `Branch` blocks for an equality chain.
+fn func_may_have_lut_candidate(func: &Function, visited: &FxHashSet<BlockId>) -> bool {
+    let mut branch_blocks = 0usize;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        let last = blk.last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let term = &func.insts[last.index()];
+        match term.op {
+            Opcode::Switch => {
+                let bb = BlockId::from_usize(bi);
+                if !visited.contains(&bb)
+                    && func
+                        .aux_switches
+                        .get(term.aux as usize)
+                        .is_some_and(|sw| sw.cases.len() >= MIN_LUT_CASES)
+                {
+                    return true;
+                }
+            }
+            Opcode::Branch => {
+                branch_blocks += 1;
+                if branch_blocks >= MIN_LUT_CASES {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
+fn value_def_block(func: &Function, v: ValueId) -> Option<BlockId> {
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def_inst = InstId::new(meta.def);
+    if def_inst.is_invalid() || def_inst.index() >= func.inst_links.len() {
+        return None;
+    }
+    let def_bb = func.inst_links[def_inst.index()].block;
+    if def_bb.is_invalid() || def_bb.index() >= func.blocks.len() {
+        return None;
+    }
+    Some(def_bb)
+}
+
 fn find_next_candidate(
     func: &Function,
     cfg_opt: &OptPipelineConfig,
@@ -260,7 +312,9 @@ fn find_next_candidate(
     dom_cache: &mut Option<DomTree>,
     val_uses_cache: &mut Option<Vec<Vec<(BlockId, InstId)>>>,
 ) -> Option<LutCandidate> {
-    if func.blocks.is_empty() {
+    if func.blocks.is_empty()
+        || (cfg_cache.is_none() && !func_may_have_lut_candidate(func, visited))
+    {
         return None;
     }
     let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
@@ -1130,57 +1184,81 @@ fn kill_block_to_unreachable(func: &mut Function, bb: BlockId) {
     append_void_inst(func, bb, Opcode::Unreachable, InstFlags::NONE, 0, &[]);
 }
 
-/// Returns `true` if `target` is referenced as a terminator successor by any block in `func`.
-fn is_block_targeted(func: &Function, target: BlockId) -> bool {
+/// Disconnects all dedicated case/default blocks in `candidate_dead_blocks` that have
+/// zero incoming CFG edges and no values escaping outside the block (ignoring `merge_bb`'s
+/// Phi incoming edge from the block itself), using a single `O(I)` zero-alloc scan.
+fn kill_dead_candidate_blocks(
+    func: &mut Function,
+    entry_bb: BlockId,
+    merge_bb: Option<BlockId>,
+    candidate_dead_blocks: &[BlockId],
+) {
+    if candidate_dead_blocks.is_empty() {
+        return;
+    }
+    let num_blocks = func.blocks.len();
+    let mut targeted = vec![false; num_blocks];
     for blk in &func.blocks {
         let last = blk.last_inst;
         if last.is_invalid() {
             continue;
         }
         let inst = &func.insts[last.index()];
-        if func.terminator_succs(inst).contains(&target) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` if any value defined in `dead_bb` is used outside `dead_bb`
-/// (ignoring `merge_bb`'s Phi incoming edge from `dead_bb`).
-fn block_defs_escape(func: &Function, dead_bb: BlockId, merge_bb: Option<BlockId>) -> bool {
-    let mut defs: FxHashSet<ValueId> = FxHashSet::default();
-    for iid in func.block_insts(dead_bb) {
-        let r = func.insts[iid.index()].result;
-        if r.is_valid() {
-            defs.insert(r);
-        }
-    }
-    if defs.is_empty() {
-        return false;
-    }
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        if bb == dead_bb {
-            continue;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            if inst.op == Opcode::Phi && merge_bb == Some(bb) {
-                for (p, v) in func.phi_incomings(&inst) {
-                    if p != dead_bb && defs.contains(&v) {
-                        return true;
-                    }
-                }
-            } else {
-                for v in inst_value_uses(func, &inst) {
-                    if defs.contains(&v) {
-                        return true;
-                    }
-                }
+        for succ in func.terminator_succs(inst) {
+            if succ.index() < num_blocks {
+                targeted[succ.index()] = true;
             }
         }
     }
-    false
+
+    let mut is_eligible = vec![false; num_blocks];
+    let mut eligible: Vec<BlockId> = Vec::new();
+    for &db in candidate_dead_blocks {
+        if db == entry_bb || db == BlockId::new(0) || Some(db) == merge_bb {
+            continue;
+        }
+        if db.index() < num_blocks && !targeted[db.index()] && !is_eligible[db.index()] {
+            is_eligible[db.index()] = true;
+            eligible.push(db);
+        }
+    }
+    if eligible.is_empty() {
+        return;
+    }
+
+    let mut escapes = vec![false; num_blocks];
+    for bi in 0..num_blocks {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi && merge_bb == Some(bb) {
+                func.for_each_phi_incoming(inst, |p, v| {
+                    if let Some(def_bb) = value_def_block(func, v)
+                        && is_eligible[def_bb.index()]
+                        && def_bb != bb
+                        && p != def_bb
+                    {
+                        escapes[def_bb.index()] = true;
+                    }
+                });
+            } else {
+                for_each_inst_value_use(func, inst, |v| {
+                    if let Some(def_bb) = value_def_block(func, v)
+                        && is_eligible[def_bb.index()]
+                        && def_bb != bb
+                    {
+                        escapes[def_bb.index()] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    for db in eligible {
+        if !escapes[db.index()] {
+            kill_block_to_unreachable(func, db);
+        }
+    }
 }
 
 fn value_dominates_block(func: &Function, dom: &DomTree, v: ValueId, target_bb: BlockId) -> bool {
@@ -1584,14 +1662,7 @@ fn apply_lowering(
 
     // Disconnect dedicated case/default blocks that now have zero incoming CFG edges.
     let merge_bb_opt = old_merge_phis.as_ref().map(|s| s.merge_bb);
-    for &db in &cand.candidate_dead_blocks {
-        if db == entry_bb || db == BlockId::new(0) || Some(db) == merge_bb_opt {
-            continue;
-        }
-        if !is_block_targeted(func, db) && !block_defs_escape(func, db, merge_bb_opt) {
-            kill_block_to_unreachable(func, db);
-        }
-    }
+    kill_dead_candidate_blocks(func, entry_bb, merge_bb_opt, &cand.candidate_dead_blocks);
 
     // Recompute CFG so `block_preds(merge_bb)` is exact, then rewrite `merge_bb` Phis.
     func.recompute_cfg();

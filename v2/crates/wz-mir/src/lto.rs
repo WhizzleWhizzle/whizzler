@@ -5389,8 +5389,13 @@ pub fn compute_cross_partition_refs(partitions: &[(Module, WzModuleMeta)]) -> Ha
 
 #[inline]
 fn fn_inst_weight(inst_count: usize) -> usize {
+    // Include per-function pass/codegen overhead (~48 inst-equivalents) plus bounded
+    // superlinear scaling (at most ~2x linear for very large functions) so a single
+    // giant function does not outweigh thousands of small functions during LTO packing.
     let n = inst_count.max(1);
-    n.saturating_add(n.saturating_mul(n) / 512)
+    let capped = n.min(4096);
+    n.saturating_add(48)
+        .saturating_add(capped.saturating_mul(n) / 4096)
 }
 
 pub(crate) fn module_inst_weight(ir: &Module) -> usize {
@@ -6043,7 +6048,7 @@ fn partition_modules_balanced_inner(
     let total_funcs: usize = modules.iter().map(|m| m.ir.functions.len()).sum();
     let total_insts: usize = modules.iter().map(|m| module_inst_weight(&m.ir)).sum();
     let split_max_funcs = (total_funcs / (part_count * 2)).clamp(200, 1000);
-    let split_max_insts = (total_insts / (part_count * 2)).clamp(6000, 32000);
+    let split_max_insts = (total_insts / (part_count * 2)).clamp(8000, 64000);
     let mut modules = if part_count > 1 {
         split_oversized_modules(modules, split_max_funcs, split_max_insts)
     } else {
@@ -6060,27 +6065,32 @@ fn partition_modules_balanced_inner(
     });
 
     // Group contiguous same-crate modules into crate buckets capped at ~0.5 partition share
-    // so oversized-split chunks distribute evenly instead of re-clumping into one straggler.
+    // in BOTH weight and function count so oversized-split chunks and many small CGUs
+    // distribute evenly instead of re-clumping into one straggler partition.
     let bucket_inst_cap = (total_insts / (part_count * 2)).max(4000);
-    let mut buckets: Vec<(usize, Vec<LtoInputModule>)> = Vec::new();
+    let bucket_func_cap = (total_funcs / (part_count * 2)).max(250);
+    let mut buckets: Vec<(usize, usize, Vec<LtoInputModule>)> = Vec::new();
     for m in modules {
         let weight = module_inst_weight(&m.ir);
-        if let Some((b_weight, b_vec)) = buckets.last_mut()
+        let funcs = m.ir.functions.len();
+        if let Some((b_weight, b_funcs, b_vec)) = buckets.last_mut()
             && b_vec[0].crate_name == m.crate_name
             && *b_weight + weight <= bucket_inst_cap
+            && *b_funcs + funcs <= bucket_func_cap
         {
             *b_weight += weight;
+            *b_funcs += funcs;
             b_vec.push(m);
         } else {
-            buckets.push((weight, vec![m]));
+            buckets.push((weight, funcs, vec![m]));
         }
     }
-    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    buckets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let actual_parts = part_count.min(buckets.len());
     let mut bins: Vec<(usize, Vec<LtoInputModule>)> =
         (0..actual_parts).map(|_| (0usize, Vec::new())).collect();
-    for (w, b_mods) in buckets {
+    for (w, _, b_mods) in buckets {
         let lightest = bins
             .iter()
             .enumerate()
@@ -8427,5 +8437,71 @@ mod tests {
         assert!(partitions[1].1.extern_data.contains(&p1_ro));
         verify_module(&partitions[0].0).expect("partition 0 must verify");
         verify_module(&partitions[1].0).expect("partition 1 must verify");
+    }
+
+    #[test]
+    fn partition_modules_balanced_does_not_clump_small_functions_with_giant_fn() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], target.default_c_call_conv());
+
+        // One giant function (~4000 insts) in crate A.
+        let mut inputs: Vec<LtoInputModule> = Vec::new();
+        {
+            let mut ir = Module::new(target);
+            let fid = ir.define_function("giant_fn", sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let mut acc = b.const_int(TypeId::I64, 1);
+            let one = b.const_int(TypeId::I64, 1);
+            for _ in 0..4000 {
+                acc = b.add(acc, one);
+            }
+            b.ret(&[acc]);
+            b.finish();
+            inputs.push(LtoInputModule {
+                crate_name: "giant_crate".to_owned(),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta {
+                    module_name: "giant_crate.cgu0".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            });
+        }
+
+        // 1600 small functions across 16 same-crate CGUs (100 fns each) in crate B.
+        for cgu in 0..16 {
+            let mut ir = Module::new(target);
+            for i in 0..100 {
+                let fid = ir.define_function(format!("small_{cgu}_{i}"), sig.clone(), None);
+                let f = ir.defined_func_mut(fid).unwrap();
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let c = b.const_int(TypeId::I64, (cgu * 100 + i) as u128);
+                b.ret(&[c]);
+                b.finish();
+            }
+            inputs.push(LtoInputModule {
+                crate_name: "small_crate".to_owned(),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta {
+                    module_name: format!("small_crate.cgu{cgu}"),
+                    ..WzModuleMeta::default()
+                },
+            });
+        }
+
+        let parts = partition_modules_balanced(inputs, 8).unwrap();
+        assert_eq!(parts.len(), 8);
+        let max_fns = parts.iter().map(|(ir, _)| ir.functions.len()).max().unwrap();
+        assert!(
+            max_fns <= 500,
+            "expected balanced function counts across partitions, got max_fns={max_fns} (counts={:?})",
+            parts.iter().map(|(ir, _)| ir.functions.len()).collect::<Vec<_>>()
+        );
     }
 }
