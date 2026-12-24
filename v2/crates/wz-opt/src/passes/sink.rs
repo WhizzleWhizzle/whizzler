@@ -53,7 +53,14 @@ impl FunctionPass for SinkColdDefsPass {
                         has_addr_candidate = true;
                         has_exit_candidate = true;
                     }
-                    Opcode::Add | Opcode::Sub | Opcode::ICmp => {
+                    Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::ICmp
+                    | Opcode::Select
+                    | Opcode::ZExt
+                    | Opcode::SExt
+                    | Opcode::Trunc
+                    | Opcode::Bitcast => {
                         has_exit_candidate = true;
                     }
                     _ => {}
@@ -397,9 +404,9 @@ fn sink_one_round(
     moved_any
 }
 
-/// Sinks loop-exit-only pure instructions (`PtrOffset`, `Add`, `Sub`, `ICmp`) whose
-/// live uses are all outside the loop and dominated by a single-predecessor exit block
-/// (`cfg.preds(exit_bb) == [exiting_bb]`).
+/// Sinks loop-exit-only pure instructions (`PtrOffset`, `Add`, `Sub`, `ICmp`, `Select`,
+/// `ZExt`, `SExt`, `Trunc`, `Bitcast`) whose live uses are all outside the loop and
+/// dominated by a single-predecessor exit block (`cfg.preds(exit_bb) == [exiting_bb]`).
 fn sink_loop_exit_only_defs(
     func: &mut Function,
     cfg: &CfgInfo,
@@ -462,7 +469,15 @@ fn sink_loop_exit_only_defs(
                 if inst.result.is_valid()
                     && matches!(
                         inst.op,
-                        Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::ICmp
+                        Opcode::PtrOffset
+                            | Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::ICmp
+                            | Opcode::Select
+                            | Opcode::ZExt
+                            | Opcode::SExt
+                            | Opcode::Trunc
+                            | Opcode::Bitcast
                     )
                 {
                     candidates.push(iid);

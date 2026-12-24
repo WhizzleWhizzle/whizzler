@@ -32,6 +32,43 @@ use crate::pipeline::{
     allow_loop_expansion,
 };
 
+/// Zero-allocation pre-scan: both `analyze_scan_loop` and `analyze_fast_skip_subloop`
+/// require at least 3 blocks, a byte (`I8`/`I1`) `Load`, and a `Branch`/`Switch` terminator.
+fn has_scan_unroll_candidate(func: &Function) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+    let mut has_byte_load = false;
+    let mut has_branch = false;
+    for bi in 0..func.blocks.len() {
+        let blk = &func.blocks[bi];
+        if !has_branch
+            && blk.last_inst.is_valid()
+            && matches!(
+                func.insts[blk.last_inst.index()].op,
+                Opcode::Branch | Opcode::Switch
+            )
+        {
+            has_branch = true;
+        }
+        if !has_byte_load {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = &func.insts[iid.index()];
+                if inst.op == Opcode::Load
+                    && matches!(func.value_type(inst.result), Some(TypeId::I8 | TypeId::I1))
+                {
+                    has_byte_load = true;
+                    break;
+                }
+            }
+        }
+        if has_byte_load && has_branch {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if `func` contains at least one loop matching `ScanUnrollPass`.
 pub(crate) fn can_vectorize_scan_unroll(
     func: &Function,
@@ -39,7 +76,7 @@ pub(crate) fn can_vectorize_scan_unroll(
     cfg: &OptPipelineConfig,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
-    if func.blocks.len() < 3 || analyses.loop_forest(func).loops.is_empty() {
+    if !has_scan_unroll_candidate(func) || analyses.loop_forest(func).loops.is_empty() {
         return false;
     }
     let (cfg_info, dom, loops, cold_tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
@@ -70,7 +107,7 @@ impl FunctionPass for ScanUnrollPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 3 || func.name.ends_with(".__wz_v3") {
+        if func.name.ends_with(".__wz_v3") || !has_scan_unroll_candidate(func) {
             return Ok(PreservedAnalyses::ALL);
         }
 

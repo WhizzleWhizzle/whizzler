@@ -144,6 +144,81 @@ impl FunctionPass for GvnPass {
             })
         });
 
+        // Fast-skip tiny single-block functions without div/rem, alloc calls, stores,
+        // duplicate opcodes/constants, or algebraic 0/1 identities before allocating tables.
+        if func.blocks.len() == 1 && !has_div_rem && !has_alloc_call {
+            let mut non_trivial = 0usize;
+            let mut const_count = 0usize;
+            let mut has_zero_or_one_const = false;
+            let mut has_alg_id_op = false;
+            let mut seen_ops: [Option<Opcode>; 3] = [None; 3];
+            let mut has_dup_or_store = false;
+            for iid in func.block_insts(BlockId::new(0)) {
+                let inst = &func.insts[iid.index()];
+                let op = inst.op;
+                if op.is_terminator()
+                    || matches!(op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+                {
+                    continue;
+                }
+                if matches!(
+                    op,
+                    Opcode::ConstInt
+                        | Opcode::ConstFloat
+                        | Opcode::ConstZero
+                        | Opcode::ConstUndef
+                        | Opcode::ConstPoison
+                        | Opcode::ConstVec
+                ) {
+                    const_count += 1;
+                    if const_count >= 2 {
+                        has_dup_or_store = true;
+                        break;
+                    }
+                    if op == Opcode::ConstZero
+                        || (op == Opcode::ConstInt
+                            && func
+                                .aux_consts
+                                .get(inst.aux as usize)
+                                .is_some_and(|v| matches!(v, wz_ir::ConstData::Int(0 | 1))))
+                    {
+                        has_zero_or_one_const = true;
+                    }
+                    continue;
+                }
+                if op == Opcode::Store {
+                    has_dup_or_store = true;
+                    break;
+                }
+                if matches!(
+                    op,
+                    Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Shl
+                        | Opcode::LShr
+                        | Opcode::AShr
+                ) {
+                    has_alg_id_op = true;
+                }
+                if seen_ops[..non_trivial].contains(&Some(op)) {
+                    has_dup_or_store = true;
+                    break;
+                }
+                if non_trivial >= 3 {
+                    non_trivial = 4;
+                    break;
+                }
+                seen_ops[non_trivial] = Some(op);
+                non_trivial += 1;
+            }
+            if non_trivial < 4 && !has_dup_or_store && !(has_zero_or_one_const && has_alg_id_op) {
+                return Ok(PreservedAnalyses::ALL);
+            }
+        }
+
         // Pre-pass: if `URem(x, C)` / `SRem(x, C)` precedes `UDiv(x, C)` / `SDiv(x, C)`
         // in the same basic block with a safe non-zero non-pow2 constant divisor, move
         // the pure division before the remainder so dominator-scoped GVN rewrites the

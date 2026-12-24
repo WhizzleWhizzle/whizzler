@@ -11,7 +11,8 @@ use wz_target::CallingConv;
 
 use crate::analysis::{CfgInfo, EscapeKind, compute_escape_map};
 use crate::passes::util::{
-    insert_const_int_before, inst_value_uses, mask_bits, rename_phi_pred, unlink_inst_clean,
+    insert_const_int_before, inst_value_uses, mask_bits, remove_phi_incoming, rename_phi_pred,
+    unlink_inst_clean,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -98,11 +99,28 @@ impl FunctionPass for TailRecPass {
             .iter()
             .any(|cd| cd.funclet.is_none() && cd.target == CallTarget::Direct(func.id));
         let has_tail_call_candidate = (0..func.blocks.len()).any(|bi| {
-            let ret_id = func.blocks[bi].last_inst;
-            if ret_id.is_invalid() || func.insts[ret_id.index()].op != Opcode::Return {
+            let term_id = func.blocks[bi].last_inst;
+            if term_id.is_invalid() {
                 return false;
             }
-            let mut cur = func.inst_links[ret_id.index()].prev;
+            let term_inst = &func.insts[term_id.index()];
+            let is_candidate_term = match term_inst.op {
+                Opcode::Return => true,
+                Opcode::Jump => func
+                    .inst_raw_operands(term_inst)
+                    .first()
+                    .is_some_and(|&raw| {
+                        let target = BlockId::new(raw);
+                        target.is_valid()
+                            && target.index() < func.blocks.len()
+                            && target != BlockId::from_usize(bi)
+                    }),
+                _ => false,
+            };
+            if !is_candidate_term {
+                return false;
+            }
+            let mut cur = func.inst_links[term_id.index()].prev;
             while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
                 cur = func.inst_links[cur.index()].prev;
             }
@@ -113,10 +131,13 @@ impl FunctionPass for TailRecPass {
         }
 
         let cfg_changed = has_self_call && convert_self_recursion_to_loop(func);
-        let marked_tail =
-            has_tail_call_candidate && mark_tail_calls(func, module, analyses.func_sigs());
+        let (marked_tail, tail_cfg_changed) = if has_tail_call_candidate {
+            mark_tail_calls(func, module, analyses.func_sigs())
+        } else {
+            (false, false)
+        };
 
-        if cfg_changed {
+        if cfg_changed || tail_cfg_changed {
             Ok(PreservedAnalyses::NONE)
         } else if marked_tail {
             Ok(PreservedAnalyses::CFG_ONLY)
@@ -650,9 +671,9 @@ fn mark_tail_calls(
     func: &mut Function,
     module: Option<&Module>,
     func_sigs: Option<&FxHashMap<FuncId, Signature>>,
-) -> bool {
+) -> (bool, bool) {
     if func.sig.calling_conv == CallingConv::Naked || func.sig.variadic {
-        return false;
+        return (false, false);
     }
 
     let eh_pad_blocks: FxHashSet<BlockId> = if function_has_eh(func) {
@@ -679,24 +700,75 @@ fn mark_tail_calls(
 
     let use_counts = safe_value_use_counts(func);
     let mut changed = false;
+    let mut cfg_changed = false;
 
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
         if is_in_eh_region(func, func.blocks[bi].region) {
             continue;
         }
-        let ret_id = func.blocks[bi].last_inst;
-        if ret_id.is_invalid() {
+        let term_id = func.blocks[bi].last_inst;
+        if term_id.is_invalid() {
             continue;
         }
-        let ret_inst = func.insts[ret_id.index()];
-        if ret_inst.op != Opcode::Return {
-            continue;
-        }
+        let term_inst = func.insts[term_id.index()];
+        let (merge_bb, merge_ret_inst) = match term_inst.op {
+            Opcode::Return => (None, None),
+            Opcode::Jump => {
+                let Some(&raw_target) = func.inst_raw_operands(&term_inst).first() else {
+                    continue;
+                };
+                let target = BlockId::new(raw_target);
+                if target.is_invalid()
+                    || target == bb
+                    || target.index() >= func.blocks.len()
+                    || is_in_eh_region(func, func.blocks[target.index()].region)
+                    || eh_pad_blocks.contains(&target)
+                {
+                    continue;
+                }
+                // `merge_bb` must contain ONLY leading `Phi`s, optional `LifetimeEnd`s,
+                // and a terminating `Return`.
+                let mut seen_non_phi = false;
+                let mut found_ret: Option<Inst> = None;
+                let mut merge_ok = true;
+                for m_iid in func.block_insts(target) {
+                    if found_ret.is_some() {
+                        merge_ok = false;
+                        break;
+                    }
+                    let m_inst = func.insts[m_iid.index()];
+                    match m_inst.op {
+                        Opcode::Phi => {
+                            if seen_non_phi {
+                                merge_ok = false;
+                                break;
+                            }
+                        }
+                        Opcode::LifetimeEnd => {
+                            seen_non_phi = true;
+                        }
+                        Opcode::Return => {
+                            seen_non_phi = true;
+                            found_ret = Some(m_inst);
+                        }
+                        _ => {
+                            merge_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let Some(m_ret) = (merge_ok.then_some(found_ret)).flatten() else {
+                    continue;
+                };
+                (Some(target), Some(m_ret))
+            }
+            _ => continue,
+        };
         // Walk backward past trailing `LifetimeEnd` instructions: caller stack slots are
         // torn down before branching to the callee, and `TailCall` is a terminator so any
         // skipped `LifetimeEnd`s are unlinked when converting.
-        let mut cur = func.inst_links[ret_id.index()].prev;
+        let mut cur = func.inst_links[term_id.index()].prev;
         let mut trailing_lifetime_ends: Vec<InstId> = Vec::new();
         while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
             trailing_lifetime_ends.push(cur);
@@ -765,23 +837,76 @@ fn mark_tail_calls(
         {
             continue;
         }
-
-        // Verify Return returns the exact Call result (or both are void).
-        let ret_ops = func.inst_raw_operands(&ret_inst);
-        let exact_match = match ret_ops {
-            [] => call_inst.result.is_invalid() && func.sig.returns.is_empty(),
-            [r] => {
-                call_inst.result.is_valid()
-                    && ValueId::new(*r) == call_inst.result
-                    && use_counts[call_inst.result.index()] == 1
+        // On x86_64 SysV64/Win64, an `sret` caller must return its `sret` pointer in RAX.
+        // Only allow a tail call if the callee also takes `ParamKind::SRet` and receives the
+        // caller's exact `sret` parameter value.
+        if let Some(caller_sret_idx) = func
+            .sig
+            .param_attrs
+            .iter()
+            .position(|a| a.kind == ParamKind::SRet)
+        {
+            let Some(callee_sret_idx) = csig
+                .param_attrs
+                .iter()
+                .position(|a| a.kind == ParamKind::SRet)
+            else {
+                continue;
+            };
+            if func.inst_raw_operands(&call_inst).get(callee_sret_idx).copied()
+                != func.params.get(caller_sret_idx).map(|v| v.raw())
+            {
+                continue;
             }
-            _ => false,
+        }
+
+        // Verify Return returns the exact Call result (directly, via a merge-block Phi, or void).
+        let ret_inst = merge_ret_inst.unwrap_or(term_inst);
+        let (ret_op_len, ret_val_opt) = {
+            let ret_ops = func.inst_raw_operands(&ret_inst);
+            (ret_ops.len(), ret_ops.first().copied().map(ValueId::new))
+        };
+        let exact_match = if ret_op_len == 0 {
+            func.sig.returns.is_empty()
+                && (call_inst.result.is_invalid() || use_counts[call_inst.result.index()] == 0)
+        } else if ret_op_len == 1 {
+            let ret_val = ret_val_opt.unwrap();
+            if !call_inst.result.is_valid() || use_counts[call_inst.result.index()] != 1 {
+                false
+            } else if let Some(m_bb) = merge_bb {
+                if ret_val == call_inst.result {
+                    let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+                    cfg.preds(m_bb) == [bb]
+                } else {
+                    let mut found_ret_phi_edge = false;
+                    let mut phi_uses_of_call_res = 0usize;
+                    for m_iid in func.block_insts(m_bb) {
+                        let p_inst = func.insts[m_iid.index()];
+                        if p_inst.op != Opcode::Phi {
+                            break;
+                        }
+                        func.for_each_phi_incoming(&p_inst, |pred, val| {
+                            if val == call_inst.result {
+                                phi_uses_of_call_res += 1;
+                                if p_inst.result == ret_val && pred == bb {
+                                    found_ret_phi_edge = true;
+                                }
+                            }
+                        });
+                    }
+                    found_ret_phi_edge && phi_uses_of_call_res == 1
+                }
+            } else {
+                ret_val == call_inst.result
+            }
+        } else {
+            false
         };
         if !exact_match {
             continue;
         }
 
-        // Convert `Call` (+ trailing `LifetimeEnd`s) + `Return` into `TailCall` cleanly.
+        // Convert `Call` (+ trailing `LifetimeEnd`s) + `Return`/`Jump(merge_bb)` into `TailCall`.
         let old_res = call_inst.result;
         if old_res.is_valid() {
             func.value_ranges.retain(|&(v, _)| v != old_res);
@@ -789,14 +914,37 @@ fn mark_tail_calls(
         for lt_id in trailing_lifetime_ends {
             unlink_inst_clean(func, lt_id);
         }
-        unlink_inst_clean(func, ret_id);
+        unlink_inst_clean(func, term_id);
+        if let Some(m_bb) = merge_bb {
+            remove_phi_incoming(func, m_bb, bb);
+            // If `m_bb` returned `old_res` directly without a `Phi`, its sole predecessor `bb`
+            // is now disconnected; rewrite its `Return(old_res)` to `Unreachable` so zero
+            // dangling references to `old_res` remain before CFG cleanup (e.g. for `InlinePass`).
+            if old_res.is_valid() && ret_op_len == 1 && ret_val_opt == Some(old_res) {
+                let m_ret_id = func.blocks[m_bb.index()].last_inst;
+                if m_ret_id.is_valid() && func.insts[m_ret_id.index()].op == Opcode::Return {
+                    let rslot = &mut func.insts[m_ret_id.index()];
+                    rslot.op = Opcode::Unreachable;
+                    rslot.flags = InstFlags::NONE;
+                    rslot.result = ValueId::INVALID;
+                    rslot.ops_start = 0;
+                    rslot.ops_len = 0;
+                    rslot.aux = 0;
+                }
+            }
+            cfg_cache = None;
+            cfg_changed = true;
+        }
         let slot = &mut func.insts[call_id.index()];
         slot.op = Opcode::TailCall;
         slot.result = ValueId::INVALID;
         changed = true;
     }
 
-    changed
+    if cfg_changed {
+        func.recompute_cfg();
+    }
+    (changed, cfg_changed)
 }
 
 /// Collects every block that executes an instruction capable of escaping the address of a
@@ -1746,6 +1894,193 @@ mod tests {
             Opcode::Return,
             "escaping local slot reaching tail call must block TailCall even without EH"
         );
+    }
+
+    #[test]
+    fn marks_sibling_tail_call_through_phi_merge_return_block() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let callee_a = mb.declare_function(
+            "callee_a",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee_a);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let r = fb.add(x, c10);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let callee_b = mb.declare_function(
+            "callee_b",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee_b);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c20 = fb.const_int(TypeId::I64, 20);
+            let r = fb.add(x, c20);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "dispatch_merge",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (arm_a, arm_b, merge_bb);
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            arm_a = fb.create_block();
+            arm_b = fb.create_block();
+            merge_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(ICmpPred::Eq, x, zero);
+            fb.branch(cond, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            let ra = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
+            fb.jump(merge_bb);
+
+            fb.switch_to_block(arm_b);
+            let rb = fb.call(callee_b, &[x], TypeId::I64, None, None).unwrap();
+            fb.jump(merge_bb);
+
+            fb.switch_to_block(merge_bb);
+            let (_, rv) = fb.phi(TypeId::I64, &[(arm_a, ra), (arm_b, rb)]);
+            fb.ret(&[rv]);
+            fb.finish();
+        }
+
+        // Mixed case: one arm calls, the other computes a value directly; Phi retains 1 edge.
+        let mixed = mb.declare_function(
+            "dispatch_mixed",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (mixed_call, mixed_val, mixed_merge);
+        {
+            let mut fb = mb.build_function(mixed);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            mixed_call = fb.create_block();
+            mixed_val = fb.create_block();
+            mixed_merge = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(ICmpPred::Eq, x, zero);
+            fb.branch(cond, mixed_call, mixed_val);
+
+            fb.switch_to_block(mixed_call);
+            let rc = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
+            fb.jump(mixed_merge);
+
+            fb.switch_to_block(mixed_val);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let rv_local = fb.add(x, c3);
+            fb.jump(mixed_merge);
+
+            fb.switch_to_block(mixed_merge);
+            let (_, rv) = fb.phi(TypeId::I64, &[(mixed_call, rc), (mixed_val, rv_local)]);
+            fb.ret(&[rv]);
+            fb.finish();
+        }
+
+        // Negative case: call result also feeds a second Phi in merge_bb (must NOT convert).
+        let neg = mb.declare_function(
+            "dispatch_multi_phi_use",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (neg_call, neg_merge);
+        {
+            let mut fb = mb.build_function(neg);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            neg_call = fb.create_block();
+            let neg_other = fb.create_block();
+            neg_merge = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(ICmpPred::Eq, x, zero);
+            fb.branch(cond, neg_call, neg_other);
+
+            fb.switch_to_block(neg_call);
+            let rc = fb.call(callee_a, &[x], TypeId::I64, None, None).unwrap();
+            fb.jump(neg_merge);
+
+            fb.switch_to_block(neg_other);
+            fb.jump(neg_merge);
+
+            fb.switch_to_block(neg_merge);
+            let (_, rv1) = fb.phi(TypeId::I64, &[(neg_call, rc), (neg_other, x)]);
+            let (_, _rv2) = fb.phi(TypeId::I64, &[(neg_call, rc), (neg_other, zero)]);
+            fb.ret(&[rv1]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(TailRecPass);
+
+        for fid in [caller, mixed, neg] {
+            for input in [0i64, 7i64] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::i64(input)],
+                    InterpConfig::default(),
+                )
+                .expect("tail call through Phi merge must preserve semantics");
+                verify_module(&after).unwrap();
+
+                let f = after.defined_func(fid).unwrap();
+                if fid == caller {
+                    assert_eq!(f.insts[f.blocks[arm_a.index()].last_inst.index()].op, Opcode::TailCall);
+                    assert_eq!(f.insts[f.blocks[arm_b.index()].last_inst.index()].op, Opcode::TailCall);
+                    let phi = f.insts[f.blocks[merge_bb.index()].first_inst.index()];
+                    assert_eq!(phi.op, Opcode::Phi);
+                    assert_eq!(f.inst_raw_operands(&phi).len(), 0);
+                } else if fid == mixed {
+                    assert_eq!(
+                        f.insts[f.blocks[mixed_call.index()].last_inst.index()].op,
+                        Opcode::TailCall
+                    );
+                    let phi = f.insts[f.blocks[mixed_merge.index()].first_inst.index()];
+                    assert_eq!(phi.op, Opcode::Phi);
+                    assert_eq!(f.inst_raw_operands(&phi).len(), 2);
+                } else {
+                    assert_eq!(
+                        f.insts[f.blocks[neg_call.index()].last_inst.index()].op,
+                        Opcode::Jump
+                    );
+                    let phi = f.insts[f.blocks[neg_merge.index()].first_inst.index()];
+                    assert_eq!(phi.op, Opcode::Phi);
+                    assert_eq!(f.inst_raw_operands(&phi).len(), 4);
+                }
+            }
+        }
     }
 
     #[test]

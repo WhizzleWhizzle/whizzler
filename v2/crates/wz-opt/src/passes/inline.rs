@@ -325,11 +325,11 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
                         }
                         if !has_invoke_or_dealloc
                             && let CallTarget::Direct(target_cid) = cd.target
-                            && module
-                                .func_name(target_cid)
-                                .is_some_and(|n| {
-                                    classify_allocator_symbol(n) == Some(AllocatorKind::Dealloc)
-                                })
+                            && module.func_name(target_cid).is_some_and(|n| {
+                                classify_allocator_symbol(n) == Some(AllocatorKind::Dealloc)
+                                    || is_drop_glue_name(n)
+                                    || n.contains("deallocate")
+                            })
                         {
                             has_invoke_or_dealloc = true;
                         }
@@ -563,6 +563,7 @@ fn inline_into_caller(
             let is_hot_small_drop_glue = call_site_tier == Tier::Hot
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 && summary.is_drop_glue
+                && summary.has_invoke_or_dealloc
                 && callee_inst_count <= 50;
             if added_insts + callee_inst_count > max_caller_inlined
                 && !(is_hot_small_drop_glue
@@ -663,10 +664,12 @@ fn inline_into_caller(
                 // Never inline non-tiny call- or dealloc-containing `drop_glue` / `Drop::drop`
                 // into non-tiny callers (unless `always_inline` on a non-cold site, handled above).
                 // On `Tier::Hot` loop sites under `-O2`/`-O3`, allow small (`<= 50`-inst) drop
-                // glue so `HeapOptPass` can observe `__rust_dealloc` and promote/hoist temporary
-                // loop-local `Vec`/`VecDeque` allocations out of the loop. Elsewhere keep
-                // call/dealloc-containing `drop_glue` capped at `<= 16` insts.
+                // glue ONLY when `has_invoke_or_dealloc` is true so `HeapOptPass` can observe
+                // `__rust_dealloc` and promote/hoist temporary loop-local `Vec`/`VecDeque`
+                // allocations out of the loop without bloating non-dealloc `Drop::drop` wrappers.
+                // Elsewhere keep call/dealloc-containing `drop_glue` capped at `<= 16` insts.
                 let drop_glue_inst_limit = if call_site_tier == Tier::Hot
+                    && summary.has_invoke_or_dealloc
                     && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 {
                     50
@@ -727,12 +730,18 @@ fn inline_into_caller(
                             && !summary.is_drop_glue
                             && non_cold_insts <= 160
                             && callee_inst_count <= 320));
+                let single_caller_internal_ok = if call_site_tier == Tier::Hot {
+                    non_cold_insts <= 750 && callee_inst_count <= 1100
+                } else {
+                    call_site_tier == Tier::Default
+                        && non_cold_insts <= 400
+                        && callee_inst_count <= 500
+                        && caller_live_insts <= 900
+                };
                 if cfg.level == OptLevel::Aggressive
                     && allow_single_caller_internal_bonus
-                    && matches!(call_site_tier, Tier::Hot | Tier::Default)
+                    && single_caller_internal_ok
                     && caller_site_count == 1
-                    && non_cold_insts <= 750
-                    && callee_inst_count <= 1100
                     && !block_drop_glue_calls
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 {
@@ -743,16 +752,17 @@ fn inline_into_caller(
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && caller_site_count == 1
-                    && callee_inst_count <= 350
                     && matches!(
                         callee.meta.linkage,
                         Linkage::LinkOnceOdr | Linkage::WeakOdr
                     )
+                    && ((call_site_tier == Tier::Hot && callee_inst_count <= 350)
+                        || (call_site_tier == Tier::Default && callee_inst_count <= 220))
                 {
                     if call_site_tier == Tier::Hot {
                         threshold = threshold.max(1000);
-                    } else if call_site_tier == Tier::Default {
-                        threshold = threshold.max(800);
+                    } else {
+                        threshold = threshold.max(450);
                     }
                 } else if cfg.level == OptLevel::Aggressive && is_rec_hint_helper {
                     // Allow small non-cold-heavy `#[inline]` helpers (e.g. `Number::serialize`)
@@ -766,9 +776,11 @@ fn inline_into_caller(
                     && ((!summary.has_calls
                         && !summary.is_drop_glue
                         && caller_site_count <= 2
-                        && callee_inst_count <= 320
-                        && (call_site_tier == Tier::Hot
-                            || callee.meta.linkage != Linkage::AvailableExternally))
+                        && ((call_site_tier == Tier::Hot && callee_inst_count <= 320)
+                            || (call_site_tier == Tier::Default
+                                && non_cold_insts <= 170
+                                && callee_inst_count <= 240
+                                && callee.meta.linkage != Linkage::AvailableExternally)))
                         || (summary.has_calls
                             && !has_non_cold_calls
                             && !summary.is_drop_glue
@@ -788,9 +800,9 @@ fn inline_into_caller(
                                         || const_int_of(caller, v).is_some()
                                 })))
                 {
-                    // Single-/dual-caller pure call-free leaf helper (`<= 320` insts, e.g.
-                    // `zmij::to_decimal<f64>` taking `f64`) OR genuinely small cold-call-only helper
-                    // (`<= 80` non-cold insts, `<= 200` Default / `<= 450` Hot total insts) taking a
+                    // Single-/dual-caller pure call-free leaf helper (`<= 320` Hot / `<= 160` Default,
+                    // e.g. `zmij::to_decimal<f64>` taking `f64`) OR genuinely small cold-call-only helper
+                    // (`<= 80` non-cold insts, `<= 160` Default / `<= 450` Hot total insts) taking a
                     // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
@@ -833,6 +845,7 @@ fn inline_into_caller(
                     cost_insts,
                     caller_site_count,
                     cfg.level,
+                    call_site_tier,
                     allow_hint_bonus,
                     extra_hint_bonus,
                     apply_multi_caller_penalty,
@@ -1359,6 +1372,7 @@ fn compute_inline_cost(
     callee_inst_count: u32,
     caller_site_count: usize,
     level: OptLevel,
+    call_site_tier: Tier,
     allow_hint_bonus: bool,
     extra_hint_bonus: u32,
     apply_multi_caller_penalty: bool,
@@ -1401,7 +1415,15 @@ fn compute_inline_cost(
     };
 
     let hint_bonus: u32 = if callee.meta.inline_hint && allow_hint_bonus {
-        let base_hint: u32 = if level == OptLevel::Aggressive { 120 } else { 40 };
+        let base_hint: u32 = if level == OptLevel::Aggressive {
+            if call_site_tier == Tier::Hot {
+                120
+            } else {
+                70
+            }
+        } else {
+            40
+        };
         base_hint.saturating_add(extra_hint_bonus)
     } else {
         0
@@ -5621,9 +5643,9 @@ mod tests {
             fid
         };
 
-        // 82 non-cold adds, 0 cold: `cost = 82*4 - 120 = 208 <= 210` (no cold-heavy penalty
-        // and hint bonus preserved across 4 Default call sites).
-        let hot_hint_82 = build_hint(&mut mb, "memchr_like_hot_hint_82", 82);
+        // 50 non-cold adds, 0 cold: `cost = 50*4 - 70 = 130 <= 150` (hint bonus preserved across
+        // 4 Default call sites without multi-caller penalty; without hint `200 > 150`).
+        let hot_hint_50 = build_hint(&mut mb, "memchr_like_hot_hint_50", 50);
         // 190 non-cold adds (> 180): keeps multi-caller penalty across 4 Hot call sites ->
         // `cost = 190*4 + 120 - 120 = 760 > 550` stays outlined.
         let big_hint_190 = build_hint(&mut mb, "bloated_hint_190", 190);
@@ -5641,7 +5663,7 @@ mod tests {
             fb.switch_to_block(bb);
             let mut acc = x;
             for _ in 0..4 {
-                acc = fb.call(hot_hint_82, &[acc], TypeId::I64, None, None).unwrap();
+                acc = fb.call(hot_hint_50, &[acc], TypeId::I64, None, None).unwrap();
             }
             fb.ret(&[acc]);
             fb.finish();
@@ -5704,9 +5726,9 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            count_calls(default_caller, hot_hint_82),
+            count_calls(default_caller, hot_hint_50),
             0,
-            "non-cold 82-inst inline_hint helper must keep hint bonus and avoid multi-caller penalty"
+            "non-cold 50-inst inline_hint helper must keep hint bonus and avoid multi-caller penalty"
         );
         assert_eq!(
             count_calls(hot_caller, big_hint_190),

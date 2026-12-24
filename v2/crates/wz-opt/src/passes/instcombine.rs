@@ -2378,6 +2378,21 @@ fn try_combine_inst(
                 return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
             }
 
+            let match_sub_operands = |val: ValueId| -> Option<(ValueId, ValueId)> {
+                let sdef = defining_inst(func, val)?;
+                if sdef.op != Opcode::Sub {
+                    return None;
+                }
+                let sops = func.inst_raw_operands(&sdef);
+                if sops.len() != 2 {
+                    return None;
+                }
+                let sl = ValueId::new(sops[0]);
+                let sr = ValueId::new(sops[1]);
+                (func.value_type(sl) == Some(op_ty) && func.value_type(sr) == Some(op_ty))
+                    .then_some((sl, sr))
+            };
+
             match pred {
                 ICmpPred::Eq | ICmpPred::Ne => {
                     if (ao & bz) != 0 || (az & bo) != 0 {
@@ -2389,15 +2404,17 @@ fn try_combine_inst(
                         return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
                     }
                     // `(x ^ y) == 0` <=> `x == y` and `(x ^ y) != 0` <=> `x != y`
-                    // (collapses inlined memcmp `xor + icmp ne 0` directly to `icmp ne`).
-                    let xor_side = if const_int_of(func, b).is_some_and(|(c, _)| (c & mask) == 0) {
-                        Some(a)
-                    } else if const_int_of(func, a).is_some_and(|(c, _)| (c & mask) == 0) {
-                        Some(b)
-                    } else {
-                        None
-                    };
-                    if let Some(xv) = xor_side
+                    // (collapses inlined memcmp `xor + icmp ne 0` directly to `icmp ne`),
+                    // and unconditionally `(x - y) == 0` <=> `x == y` / `(x - y) != 0` <=> `x != y`.
+                    let zero_cmp_side =
+                        if const_int_of(func, b).is_some_and(|(c, _)| (c & mask) == 0) {
+                            Some(a)
+                        } else if const_int_of(func, a).is_some_and(|(c, _)| (c & mask) == 0) {
+                            Some(b)
+                        } else {
+                            None
+                        };
+                    if let Some(xv) = zero_cmp_side
                         && let Some(xdef) = defining_inst(func, xv)
                         && xdef.op == Opcode::Xor
                     {
@@ -2415,6 +2432,15 @@ fn try_combine_inst(
                                 });
                             }
                         }
+                    }
+                    if let Some(sv) = zero_cmp_side
+                        && let Some((sl, sr)) = match_sub_operands(sv)
+                    {
+                        return Some(Action::RewriteICmp {
+                            pred,
+                            lhs: sl,
+                            rhs: sr,
+                        });
                     }
                     // `Add_nuw(x, c != 0) == 0` is always false (`!= 0` always true).
                     let check_nuw_add_nz = |val: ValueId, zero_side: ValueId| -> bool {
@@ -2550,6 +2576,33 @@ fn try_combine_inst(
                     }
                 }
                 _ => {}
+            }
+            // Unconditional mod-2^N identity (`Vec::push` / `reserve(1)` capacity checks):
+            // `(a - b) <u 1` <=> `(a - b) == 0` <=> `a == b`, and
+            // `(a - b) >=u 1` <=> `(a - b) != 0` <=> `a != b` (plus commuted `1 >u` / `1 <=u`).
+            let sub_one_match = match pred {
+                ICmpPred::Ult if const_int_of(func, b).is_some_and(|(c, _)| (c & mask) == 1) => {
+                    Some((a, ICmpPred::Eq))
+                }
+                ICmpPred::Ugt if const_int_of(func, a).is_some_and(|(c, _)| (c & mask) == 1) => {
+                    Some((b, ICmpPred::Eq))
+                }
+                ICmpPred::Uge if const_int_of(func, b).is_some_and(|(c, _)| (c & mask) == 1) => {
+                    Some((a, ICmpPred::Ne))
+                }
+                ICmpPred::Ule if const_int_of(func, a).is_some_and(|(c, _)| (c & mask) == 1) => {
+                    Some((b, ICmpPred::Ne))
+                }
+                _ => None,
+            };
+            if let Some((sv, out_pred)) = sub_one_match
+                && let Some((sl, sr)) = match_sub_operands(sv)
+            {
+                return Some(Action::RewriteICmp {
+                    pred: out_pred,
+                    lhs: sl,
+                    rhs: sr,
+                });
             }
             // Canonicalize remaining unsigned zero-boundary comparisons into `== 0` / `!= 0`.
             match pred {
@@ -7426,6 +7479,83 @@ mod tests {
                                 .count();
                             assert_eq!(icmp_cnt, 1, "3-way cmp must collapse to a single ICmp");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_sub_cmp_zero_and_one_identities() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let test_vals: &[u64] = &[0, 1, 2, 5, 127, 128, 255, u64::MAX - 1, u64::MAX];
+
+        for &(pred, swap_const, rhs_val, expected_pred) in &[
+            (ICmpPred::Ult, false, 1u64, ICmpPred::Eq),
+            (ICmpPred::Ugt, true, 1u64, ICmpPred::Eq),
+            (ICmpPred::Uge, false, 1u64, ICmpPred::Ne),
+            (ICmpPred::Ule, true, 1u64, ICmpPred::Ne),
+            (ICmpPred::Eq, false, 0u64, ICmpPred::Eq),
+            (ICmpPred::Eq, true, 0u64, ICmpPred::Eq),
+            (ICmpPred::Ne, false, 0u64, ICmpPred::Ne),
+            (ICmpPred::Ne, true, 0u64, ICmpPred::Ne),
+        ] {
+            for &sub_flags in &[InstFlags::NONE, InstFlags::NUW] {
+                let mut mb = ModuleBuilder::new(target);
+                let fid = mb.declare_function(
+                    "sub_cmp",
+                    vec![TypeId::I64, TypeId::I64],
+                    vec![TypeId::I1],
+                    CallingConv::Rust,
+                );
+                {
+                    let mut fb = mb.build_function(fid);
+                    let a = fb.param(0);
+                    let b = fb.param(1);
+                    let b0 = fb.create_block();
+                    fb.switch_to_block(b0);
+                    let diff = fb.binop(Opcode::Sub, sub_flags, a, b);
+                    let c = fb.const_int(TypeId::I64, u128::from(rhs_val));
+                    let res = if swap_const {
+                        fb.icmp(pred, c, diff)
+                    } else {
+                        fb.icmp(pred, diff, c)
+                    };
+                    fb.ret(&[res]);
+                    fb.finish();
+                }
+                let module = mb.finish();
+                let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+                pipe.add_function_pass(InstCombinePass);
+                pipe.add_function_pass(crate::passes::DseAdcePass);
+                for &av in test_vals {
+                    for &bv in test_vals {
+                        // Skip poison inputs when `sub_flags` includes `NUW`.
+                        if sub_flags.contains(InstFlags::NUW) && av < bv {
+                            continue;
+                        }
+                        let after = crate::fuzz::diff_check_pipeline(
+                            &module,
+                            &pipe,
+                            fid,
+                            &[InterpValue::i64(av as i64), InterpValue::i64(bv as i64)],
+                            InterpConfig::default(),
+                        )
+                        .expect("Sub ICmp 0/1 fold must preserve semantics");
+                        wz_ir::verify_module(&after).unwrap();
+                        let f = after.defined_func(fid).unwrap();
+                        assert!(
+                            !f.block_insts(BlockId::new(0))
+                                .any(|iid| f.insts[iid.index()].op == Opcode::Sub),
+                            "Sub must be eliminated for {pred:?} swap={swap_const} rhs={rhs_val} flags={sub_flags:?}"
+                        );
+                        let cmp_inst = f
+                            .block_insts(BlockId::new(0))
+                            .map(|iid| f.insts[iid.index()])
+                            .find(|inst| inst.op == Opcode::ICmp)
+                            .expect("folded ICmp must remain");
+                        assert_eq!(ICmpPred::from_u16(cmp_inst.aux), Some(expected_pred));
                     }
                 }
             }
