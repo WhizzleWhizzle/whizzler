@@ -1034,8 +1034,10 @@ impl Assembler {
     ///   in reversed order, so the base register is never clobbered before the second load.
     /// - Enforces signed 7-bit scaled offset bounds (`[-256, 252]` for 32-bit, `[-512, 504]` for 64-bit,
     ///   `[-1024, 1008]` for 128-bit).
+    /// - Never fuses any instruction starting at byte offset `< min_byte_offset`.
+    /// - Zero heap allocations when no pair can be fused.
     /// - Remaps `debug_anchors` cleanly when two `Item::Word` entries collapse into one.
-    pub fn peephole_pair_ldst(&mut self) {
+    pub fn peephole_pair_ldst(&mut self, min_byte_offset: usize) {
         if self.items.len() < 2 {
             return;
         }
@@ -1116,13 +1118,111 @@ impl Assembler {
                 _ => None,
             }
         }
+        #[inline]
+        fn try_pair_ldst(w1: u32, w2: u32) -> Option<u32> {
+            let (k1, rt1, rn1, off1) = decode_ldst(w1)?;
+            let (k2, rt2, rn2, off2) = decode_ldst(w2)?;
+            if k1 != k2 || rn1 != rn2 {
+                return None;
+            }
+            let (step, min_off, max_off, is_load, is_fp) = match k1 {
+                LdStKind::LdrX => (8, -512, 504, true, false),
+                LdStKind::StrX => (8, -512, 504, false, false),
+                LdStKind::LdrW => (4, -256, 252, true, false),
+                LdStKind::StrW => (4, -256, 252, false, false),
+                LdStKind::LdrS => (4, -256, 252, true, true),
+                LdStKind::StrS => (4, -256, 252, false, true),
+                LdStKind::LdrD => (8, -512, 504, true, true),
+                LdStKind::StrD => (8, -512, 504, false, true),
+                LdStKind::LdrQ => (16, -1024, 1008, true, true),
+                LdStKind::StrQ => (16, -1024, 1008, false, true),
+            };
+            let pair = if off2 == off1 + step {
+                let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || rt1 != rn1));
+                safe.then_some((rt1, rt2, off1))
+            } else if off1 == off2 + step {
+                let safe =
+                    !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || (rt1 != rn1 && rt2 != rn1)));
+                safe.then_some((rt2, rt1, off2))
+            } else {
+                None
+            };
+            let (pa, pb, base_off) = pair?;
+            if base_off % step != 0 || base_off < min_off || base_off > max_off {
+                return None;
+            }
+            let gpr_rn = |r: u8| if r == 31 { Gpr::SP } else { Gpr::new(r) };
+            let inst = if is_fp {
+                let size = match k1 {
+                    LdStKind::LdrS | LdStKind::StrS => FpMemSize::S,
+                    LdStKind::LdrD | LdStKind::StrD => FpMemSize::D,
+                    LdStKind::LdrQ | LdStKind::StrQ => FpMemSize::Q,
+                    _ => unreachable!(),
+                };
+                A64Inst::LoadStorePairFp {
+                    load: is_load,
+                    size,
+                    rt: VReg::new(pa),
+                    rt2: VReg::new(pb),
+                    rn: gpr_rn(rn1),
+                    mode: crate::enc::inst::PairMode::Offset,
+                    offset: base_off as i16,
+                }
+            } else {
+                let pair_op = match k1 {
+                    LdStKind::LdrX => crate::enc::inst::PairOp::LdpX,
+                    LdStKind::StrX => crate::enc::inst::PairOp::StpX,
+                    LdStKind::LdrW => crate::enc::inst::PairOp::LdpW,
+                    LdStKind::StrW => crate::enc::inst::PairOp::StpW,
+                    _ => unreachable!(),
+                };
+                let gpr_rt = |r: u8| if r == 31 { Gpr::ZR } else { Gpr::new(r) };
+                A64Inst::LoadStorePair {
+                    op: pair_op,
+                    rt: gpr_rt(pa),
+                    rt2: gpr_rt(pb),
+                    rn: gpr_rn(rn1),
+                    mode: crate::enc::inst::PairMode::Offset,
+                    offset: base_off as i16,
+                }
+            };
+            Some(encode(&inst))
+        }
 
         let n = self.items.len();
-        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        // Zero-allocation fast pre-scan: return immediately if no eligible pair exists.
+        let mut byte_off = 0usize;
+        let mut first_fuse: Option<(usize, u32)> = None;
+        for i in 0..n {
+            if byte_off >= min_byte_offset
+                && i + 1 < n
+                && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
+                && let Some(fused) = try_pair_ldst(*w1, *w2)
+            {
+                first_fuse = Some((i, fused));
+                break;
+            }
+            byte_off += item_byte_len(byte_off, &self.items[i], &self.entries);
+        }
+        let Some((first_i, first_word)) = first_fuse else {
+            return;
+        };
+
+        let mut new_items: Vec<Item> = Vec::with_capacity(n - 1);
         let has_anchors = !self.debug_anchors.is_empty();
         let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
-        let mut i = 0usize;
-        let mut fused_any = false;
+        for k in 0..first_i {
+            if has_anchors {
+                idx_map[k] = k as u32;
+            }
+            new_items.push(self.items[k].clone());
+        }
+        if has_anchors {
+            idx_map[first_i] = new_items.len() as u32;
+            idx_map[first_i + 1] = new_items.len() as u32;
+        }
+        new_items.push(Item::Word(first_word));
+        let mut i = first_i + 2;
 
         while i < n {
             if has_anchors {
@@ -1130,87 +1230,17 @@ impl Assembler {
             }
             if i + 1 < n
                 && let (Item::Word(w1), Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
-                && let (Some((k1, rt1, rn1, off1)), Some((k2, rt2, rn2, off2))) =
-                    (decode_ldst(*w1), decode_ldst(*w2))
-                && k1 == k2
-                && rn1 == rn2
+                && let Some(fused) = try_pair_ldst(*w1, *w2)
             {
-                let (step, min_off, max_off, is_load, is_fp) = match k1 {
-                    LdStKind::LdrX => (8, -512, 504, true, false),
-                    LdStKind::StrX => (8, -512, 504, false, false),
-                    LdStKind::LdrW => (4, -256, 252, true, false),
-                    LdStKind::StrW => (4, -256, 252, false, false),
-                    LdStKind::LdrS => (4, -256, 252, true, true),
-                    LdStKind::StrS => (4, -256, 252, false, true),
-                    LdStKind::LdrD => (8, -512, 504, true, true),
-                    LdStKind::StrD => (8, -512, 504, false, true),
-                    LdStKind::LdrQ => (16, -1024, 1008, true, true),
-                    LdStKind::StrQ => (16, -1024, 1008, false, true),
-                };
-                let pair = if off2 == off1 + step {
-                    let safe = !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || rt1 != rn1));
-                    safe.then_some((rt1, rt2, off1))
-                } else if off1 == off2 + step {
-                    let safe =
-                        !is_load || (rt1 != rt2 && (is_fp || rn1 == 31 || (rt1 != rn1 && rt2 != rn1)));
-                    safe.then_some((rt2, rt1, off2))
-                } else {
-                    None
-                };
-                if let Some((pa, pb, base_off)) = pair
-                    && base_off % step == 0
-                    && base_off >= min_off
-                    && base_off <= max_off
-                {
-                    if has_anchors {
-                        idx_map[i + 1] = new_items.len() as u32;
-                    }
-                    let gpr_rn = |r: u8| if r == 31 { Gpr::SP } else { Gpr::new(r) };
-                    let inst = if is_fp {
-                        let size = match k1 {
-                            LdStKind::LdrS | LdStKind::StrS => FpMemSize::S,
-                            LdStKind::LdrD | LdStKind::StrD => FpMemSize::D,
-                            LdStKind::LdrQ | LdStKind::StrQ => FpMemSize::Q,
-                            _ => unreachable!(),
-                        };
-                        A64Inst::LoadStorePairFp {
-                            load: is_load,
-                            size,
-                            rt: VReg::new(pa),
-                            rt2: VReg::new(pb),
-                            rn: gpr_rn(rn1),
-                            mode: crate::enc::inst::PairMode::Offset,
-                            offset: base_off as i16,
-                        }
-                    } else {
-                        let pair_op = match k1 {
-                            LdStKind::LdrX => crate::enc::inst::PairOp::LdpX,
-                            LdStKind::StrX => crate::enc::inst::PairOp::StpX,
-                            LdStKind::LdrW => crate::enc::inst::PairOp::LdpW,
-                            LdStKind::StrW => crate::enc::inst::PairOp::StpW,
-                            _ => unreachable!(),
-                        };
-                        let gpr_rt = |r: u8| if r == 31 { Gpr::ZR } else { Gpr::new(r) };
-                        A64Inst::LoadStorePair {
-                            op: pair_op,
-                            rt: gpr_rt(pa),
-                            rt2: gpr_rt(pb),
-                            rn: gpr_rn(rn1),
-                            mode: crate::enc::inst::PairMode::Offset,
-                            offset: base_off as i16,
-                        }
-                    };
-                    new_items.push(Item::Word(encode(&inst)));
-                    fused_any = true;
-                    i += 2;
-                    continue;
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
                 }
+                new_items.push(Item::Word(fused));
+                i += 2;
+                continue;
             }
             new_items.push(self.items[i].clone());
             i += 1;
-        }
-        if !fused_any {
-            return;
         }
         if has_anchors {
             idx_map[n] = new_items.len() as u32;
@@ -1347,7 +1377,9 @@ impl Assembler {
     /// of `xR` are zero (any 32-bit GPR write such as `umov w`, `fmov w`, `ldrb`/`ldrh`/`ldr w`,
     /// `ldp w`, 32-bit ALU/bitfield/csel/data-proc, or 64-bit `clz`/`cls xR, xN`).
     /// Never crosses labels, branches, relocations, or `PinnedWord` items.
-    pub fn peephole_redundant_zext_w(&mut self) {
+    /// Never drops any instruction starting at byte offset `< min_byte_offset`.
+    /// Zero heap allocations when no instruction can be dropped.
+    pub fn peephole_redundant_zext_w(&mut self, min_byte_offset: usize) {
         if self.items.len() < 2 {
             return;
         }
@@ -1423,19 +1455,47 @@ impl Assembler {
         }
 
         let n = self.items.len();
+        // Zero-allocation fast pre-scan: return immediately if nothing can be dropped.
+        let mut byte_off = 0usize;
+        let mut prev_word: Option<u32> = None;
+        let mut first_drop: Option<(usize, Option<u32>)> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            if let Item::Word(w) = *item {
+                if byte_off >= min_byte_offset
+                    && (is_mov_x_self(w)
+                        || is_mov_w_self(w)
+                            .is_some_and(|t| prev_word.is_some_and(|p| writes_zero_ext_32(p, t))))
+                {
+                    first_drop = Some((i, prev_word));
+                    break;
+                }
+                prev_word = Some(w);
+            } else {
+                prev_word = None;
+            }
+            byte_off += item_byte_len(byte_off, item, &self.entries);
+        }
+        let Some((first_i, mut prev_word)) = first_drop else {
+            return;
+        };
+
         let has_anchors = !self.debug_anchors.is_empty();
         let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
-        let mut new_items: Vec<Item> = Vec::with_capacity(n);
-        let mut dropped_any = false;
-        let mut prev_word: Option<u32> = None;
+        let mut new_items: Vec<Item> = Vec::with_capacity(n - 1);
+        for k in 0..first_i {
+            if has_anchors {
+                idx_map[k] = k as u32;
+            }
+            new_items.push(self.items[k].clone());
+        }
 
-        for (i, item) in self.items.iter().enumerate() {
+        for i in first_i..n {
             if has_anchors {
                 idx_map[i] = new_items.len() as u32;
             }
+            let item = &self.items[i];
             if let Item::Word(w) = *item {
                 if is_mov_x_self(w) {
-                    dropped_any = true;
                     // Keep `prev_word` unchanged; a 64-bit self-move is a pure no-op.
                     continue;
                 }
@@ -1443,7 +1503,6 @@ impl Assembler {
                     && let Some(prev) = prev_word
                     && writes_zero_ext_32(prev, target)
                 {
-                    dropped_any = true;
                     // Keep `prev_word` unchanged so back-to-back redundant `mov wR, wR` also drop.
                     continue;
                 }
@@ -1454,8 +1513,192 @@ impl Assembler {
             new_items.push(item.clone());
         }
 
-        if !dropped_any {
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
+    /// Post-regalloc peephole for frameless, zero-local functions (no shrink-wrap, no invokes,
+    /// non-COFF): when a block ends with `mov x0, xN; b L_ret` and `L_ret` is bound immediately
+    /// before `ret` (`0xD65F_03C0`) which is immediately preceded by the identical `mov x0, xN`
+    /// `Item::Word`, retarget the branch to a label placed right before that shared `mov x0, xN`
+    /// (or drop both `mov x0, xN; b L_ret` on direct fallthrough), saving 4-8 bytes.
+    /// Runs in `O(N)` time with zero heap allocations when no candidate matches.
+    pub fn peephole_tail_merge_mov_ret(&mut self) {
+        const RET_WORD: u32 = 0xD65F_03C0;
+        #[inline]
+        fn is_mov_x0_from_gpr(w: u32) -> bool {
+            // `orr x0, xzr, xN` (shift=LSL, amount=0, rn=31, rd=0, rm!=31)
+            (w & 0xFFE0_FFFF) == 0xAA00_03E0 && ((w >> 16) & 0x1F) != 31
+        }
+        let n = self.items.len();
+        if n < 4 {
             return;
+        }
+        // Zero-allocation linear pre-scan.
+        let mut has_mov_ret = false;
+        let mut has_mov_b = false;
+        for i in 0..n {
+            if matches!(self.items[i], Item::Word(RET_WORD)) {
+                let mut bwd = i;
+                while bwd > 0 && matches!(self.items[bwd - 1], Item::Bind(_)) {
+                    bwd -= 1;
+                }
+                if bwd < i
+                    && bwd > 0
+                    && let Item::Word(mov_w) = self.items[bwd - 1]
+                    && is_mov_x0_from_gpr(mov_w)
+                {
+                    has_mov_ret = true;
+                }
+            } else if i + 1 < n
+                && let (
+                    Item::Word(mov_w),
+                    Item::Branch {
+                        kind: BranchKind::B,
+                        ..
+                    },
+                ) = (&self.items[i], &self.items[i + 1])
+                && is_mov_x0_from_gpr(*mov_w)
+            {
+                has_mov_b = true;
+            }
+            if has_mov_ret && has_mov_b {
+                break;
+            }
+        }
+        if !has_mov_ret || !has_mov_b {
+            return;
+        }
+        // Map every `Bind(lbl)` immediately before a `ret` preceded by `mov x0, xN` -> `(mov_idx, mov_w)`.
+        let mut ret_map: HashMap<Label, (usize, u32)> = HashMap::new();
+        for i in 0..n {
+            if !matches!(self.items[i], Item::Word(RET_WORD)) {
+                continue;
+            }
+            let mut bwd = i;
+            while bwd > 0 && matches!(self.items[bwd - 1], Item::Bind(_)) {
+                bwd -= 1;
+            }
+            if bwd == i || bwd == 0 {
+                continue;
+            }
+            if let Item::Word(mov_w) = self.items[bwd - 1]
+                && is_mov_x0_from_gpr(mov_w)
+            {
+                for item in &self.items[bwd..i] {
+                    if let Item::Bind(lbl) = *item {
+                        ret_map.insert(lbl, (bwd - 1, mov_w));
+                    }
+                }
+            }
+        }
+        if ret_map.is_empty() {
+            return;
+        }
+        // Check if any `mov x0, xN; b L_ret` actually matches a `ret_map` entry before allocating plans.
+        let mut any_redirect = false;
+        for j in 0..(n - 1) {
+            if let (
+                Item::Word(mov_w),
+                Item::Branch {
+                    kind: BranchKind::B,
+                    target,
+                },
+            ) = (&self.items[j], &self.items[j + 1])
+                && is_mov_x0_from_gpr(*mov_w)
+                && let Some(&(mov_idx, ret_mov_w)) = ret_map.get(target)
+                && ret_mov_w == *mov_w
+                && mov_idx != j
+            {
+                any_redirect = true;
+                break;
+            }
+        }
+        if !any_redirect {
+            return;
+        }
+        let mut bind_before: Vec<Option<Label>> = vec![None; n];
+        let mut redirects: Vec<Option<(Label, bool)>> = vec![None; n];
+        for j in 0..(n - 1) {
+            let Some((mov_w, target)) = (match (&self.items[j], &self.items[j + 1]) {
+                (
+                    Item::Word(w),
+                    Item::Branch {
+                        kind: BranchKind::B,
+                        target,
+                    },
+                ) if is_mov_x0_from_gpr(*w) => Some((*w, *target)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(&(mov_idx, ret_mov_w)) = ret_map.get(&target) else {
+                continue;
+            };
+            if ret_mov_w != mov_w || mov_idx == j {
+                continue;
+            }
+            let mut between = j + 2;
+            while between < mov_idx && matches!(self.items[between], Item::Bind(_)) {
+                between += 1;
+            }
+            let fallthrough = between == mov_idx;
+            let lbl = if fallthrough {
+                target
+            } else if mov_idx > 0
+                && let Item::Bind(existing) = self.items[mov_idx - 1]
+            {
+                existing
+            } else if let Some(lbl) = bind_before[mov_idx] {
+                lbl
+            } else {
+                let lbl = self.new_label();
+                self.bound[lbl.0 as usize] = true;
+                bind_before[mov_idx] = Some(lbl);
+                lbl
+            };
+            redirects[j] = Some((lbl, fallthrough));
+        }
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let mut k = 0usize;
+        while k < n {
+            if let Some(lbl) = bind_before[k] {
+                new_items.push(Item::Bind(lbl));
+            }
+            if has_anchors {
+                idx_map[k] = new_items.len() as u32;
+            }
+            if let Some((lbl, fallthrough)) = redirects[k] {
+                if has_anchors {
+                    idx_map[k + 1] = new_items.len() as u32;
+                }
+                if !fallthrough {
+                    new_items.push(Item::Branch {
+                        kind: BranchKind::B,
+                        target: lbl,
+                    });
+                }
+                k += 2;
+                continue;
+            }
+            new_items.push(self.items[k].clone());
+            k += 1;
         }
         if has_anchors {
             idx_map[n] = new_items.len() as u32;
@@ -1476,6 +1719,34 @@ impl Assembler {
     }
 }
 
+fn item_byte_len(off: usize, item: &Item, entries: &[PoolEntry]) -> usize {
+    match item {
+        Item::Word(_)
+        | Item::PinnedWord(_)
+        | Item::Branch { .. }
+        | Item::Adr { .. }
+        | Item::PoolLoad { .. }
+        | Item::Reloc { .. } => 4,
+        Item::Bind(_) => 0,
+        Item::Abs64 { .. } => 8,
+        Item::Bytes(b) => b.len(),
+        Item::Align { align } => {
+            let a = *align as usize;
+            if a == 0 { 0 } else { (a - off % a) % a }
+        }
+        Item::JumpTable { targets, .. } => 4 * targets.len(),
+        Item::Pool { entries: pe, align } => {
+            let a = *align as usize;
+            let pad = if a == 0 { 0 } else { (a - off % a) % a };
+            let mut len = pad;
+            for &e in pe {
+                len += usize::from(entries[e as usize].len);
+            }
+            len
+        }
+    }
+}
+
 #[cfg(test)]
 mod peephole_ldst_tests {
     use super::*;
@@ -1491,7 +1762,7 @@ mod peephole_ldst_tests {
         a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::new(2), AddrMode::Scaled(0)));
         a.emit(A64Inst::ldst(LdStOp::LdrW, Gpr::new(3), Gpr::new(4), AddrMode::Scaled(4)));
         a.emit(A64Inst::ldst(LdStOp::LdrW, Gpr::new(5), Gpr::new(4), AddrMode::Scaled(8)));
-        a.peephole_pair_ldst();
+        a.peephole_pair_ldst(0);
         let out = a.finish().expect("assemble");
         assert_eq!(out.code.len(), 12, "6 ldsts must fuse into 3 pairs (12 bytes)");
         let w0 = u32::from_le_bytes(out.code[0..4].try_into().unwrap());
@@ -1549,7 +1820,7 @@ mod peephole_ldst_tests {
         // Hazard 4: offset out of 7-bit scaled range (> 504)
         a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(3), Gpr::SP, AddrMode::Scaled(512)));
         a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(4), Gpr::SP, AddrMode::Scaled(520)));
-        a.peephole_pair_ldst();
+        a.peephole_pair_ldst(0);
         let out = a.finish().expect("assemble");
         assert_eq!(out.code.len(), 32, "none of the 8 hazardous ldsts may be fused");
     }
@@ -1565,7 +1836,7 @@ mod peephole_ldst_tests {
         // InlineAsm RawWord pair via `emit_pinned`:
         a.emit_pinned(A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::new(3), AddrMode::Scaled(0)));
         a.emit_pinned(A64Inst::ldst(LdStOp::StrX, Gpr::new(1), Gpr::new(3), AddrMode::Scaled(8)));
-        a.peephole_pair_ldst();
+        a.peephole_pair_ldst(0);
         let out = a.finish().expect("assemble");
         assert_eq!(
             out.code.len(),
@@ -1637,7 +1908,7 @@ mod peephole_ldst_tests {
             rn: Gpr::SP,
             mode: AddrMode::Scaled(16),
         });
-        a.peephole_pair_ldst();
+        a.peephole_pair_ldst(0);
         let out = a.finish().expect("assemble");
         // 3 fused pairs (12B) + 2 unfused loads (8B) = 20B
         assert_eq!(out.code.len(), 20);
@@ -1772,7 +2043,7 @@ mod debug_anchor_tests {
         a.bind(lbl);
         a.emit(A64Inst::mov(Size::W, r9, r9));
 
-        a.peephole_redundant_zext_w();
+        a.peephole_redundant_zext_w(0);
         let out = a.finish().expect("assemble");
         // Kept: 3 elided pairs (3 insts) + 3 kept pairs (6 insts) = 9 insts (36 bytes)
         assert_eq!(out.code.len(), 36, "expected exactly 3 redundant mov w9, w9 elided");
@@ -1863,9 +2134,88 @@ mod debug_anchor_tests {
         // 5. Real `mov x9, x10` -> preserved
         a.emit(A64Inst::mov(Size::X, x9, x10));
 
-        a.peephole_redundant_zext_w();
+        a.peephole_redundant_zext_w(0);
         let out = a.finish().expect("assemble");
         // Kept: pinned mov x9,x9 + add x9 + mov w9,w9 + mov x9,x10 = 4 insts (16 bytes)
         assert_eq!(out.code.len(), 16);
+    }
+
+    #[test]
+    fn peepholes_respect_min_byte_offset_4() {
+        // 1. `peephole_pair_ldst(4)` must leave `[0, 4)` untouched and still fuse at offset 4.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(8)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(2), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(3), Gpr::SP, AddrMode::Scaled(24)));
+        a.peephole_pair_ldst(4);
+        let out = a.finish().expect("assemble");
+        assert_eq!(out.code.len(), 12, "offset 0 kept, (4,8) fused, trailing kept");
+        let w0 = u32::from_le_bytes(out.code[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(out.code[4..8].try_into().unwrap());
+        assert_eq!(
+            w0,
+            encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(0)))
+        );
+        assert_eq!(
+            w1,
+            encode(&A64Inst::LoadStorePair {
+                op: crate::enc::inst::PairOp::StpX,
+                rt: Gpr::new(1),
+                rt2: Gpr::new(2),
+                rn: Gpr::SP,
+                mode: crate::enc::inst::PairMode::Offset,
+                offset: 8,
+            })
+        );
+
+        // 2. `peephole_redundant_zext_w(4)` keeps a self-move at offset 0 and drops one at offset 4+.
+        let mut b = Assembler::new();
+        let x9 = Gpr::new(9);
+        b.emit(A64Inst::mov(Size::X, x9, x9)); // offset 0 -> preserved
+        b.emit(A64Inst::add_imm(AddSubOp::Add, Size::W, x9, x9, 1)); // offset 4 -> zero-exts x9
+        b.emit(A64Inst::mov(Size::W, x9, x9)); // offset 8 -> dropped
+        b.peephole_redundant_zext_w(4);
+        let out_b = b.finish().expect("assemble");
+        assert_eq!(out_b.code.len(), 8);
+        assert_eq!(
+            u32::from_le_bytes(out_b.code[0..4].try_into().unwrap()),
+            encode(&A64Inst::mov(Size::X, x9, x9))
+        );
+    }
+
+    #[test]
+    fn peephole_tail_merge_mov_ret_merges_and_drops_fallthrough() {
+        let mut a = Assembler::new();
+        let l_ret = a.new_label();
+        let x0 = Gpr::new(0);
+        let x1 = Gpr::new(1);
+        let x2 = Gpr::new(2);
+        // Block 0: matching `mov x0, x1; b l_ret` -> redirects to shared `mov x0, x1; ret`
+        a.mark_debug_inst(1);
+        a.emit(A64Inst::mov(Size::X, x0, x1));
+        a.mark_debug_inst(2);
+        a.b(l_ret);
+        // Block 1: non-matching `mov x0, x2; b l_ret` -> untouched
+        a.emit(A64Inst::mov(Size::X, x0, x2));
+        a.b(l_ret);
+        // Block 2: fallthrough matching `mov x0, x1; b l_ret` -> dropped completely
+        a.emit(A64Inst::mov(Size::X, x0, x1));
+        a.b(l_ret);
+        // Block 3: shared `mov x0, x1; l_ret: ret`
+        a.mark_debug_inst(3);
+        a.emit(A64Inst::mov(Size::X, x0, x1));
+        a.bind(l_ret);
+        a.emit(A64Inst::ret());
+
+        a.peephole_tail_merge_mov_ret();
+        let out = a.finish().expect("assemble");
+        // Kept: `b l_mov_ret` (4) + `mov x0, x2; b l_ret` (8) + `mov x0, x1; ret` (8) = 20B (down from 32B)
+        assert_eq!(out.code.len(), 20);
+        assert!(
+            out.debug_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug offsets must remain strictly increasing: {:?}",
+            out.debug_offsets
+        );
     }
 }

@@ -330,7 +330,7 @@ fn inline_fill_dyn_matches_reference_across_all_edge_lengths() {
         meta.opt_level = OptLevel::Aggressive;
         meta
     };
-    // 1. Constant 0xFF dynamic-length memset
+    // 1. Constant 0xFF dynamic-length memset (inside a 1-iteration loop to exercise InlineFillDyn)
     let f_ff = m.define_function(
         "wz_fill_ff",
         Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Aapcs64),
@@ -338,15 +338,23 @@ fn inline_fill_dyn_matches_reference_across_all_edge_lengths() {
     );
     {
         let f = m.defined_func_mut(f_ff).unwrap();
-        let bb = f.create_block();
+        let entry = f.create_block();
+        let loop_bb = f.create_block();
+        let exit = f.create_block();
         let (p, n) = (f.params[0], f.params[1]);
         let mut b = FunctionBuilder::new(f);
-        b.switch_to_block(bb);
+        b.switch_to_block(entry);
         let c = b.const_int(TypeId::I8, 0xff);
+        let cont = b.const_int(TypeId::I1, 0);
+        b.jump(loop_bb);
+        b.switch_to_block(loop_bb);
         b.memset(p, c, n, 1, false);
+        b.branch(cont, loop_bb, exit);
+        b.switch_to_block(exit);
         b.ret(&[]);
+        b.finish();
     }
-    // 2. Constant 0x00 dynamic-length memset
+    // 2. Constant 0x00 dynamic-length memset (inside a 1-iteration loop)
     let f_zero = m.define_function(
         "wz_fill_zero",
         Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Aapcs64),
@@ -354,15 +362,23 @@ fn inline_fill_dyn_matches_reference_across_all_edge_lengths() {
     );
     {
         let f = m.defined_func_mut(f_zero).unwrap();
-        let bb = f.create_block();
+        let entry = f.create_block();
+        let loop_bb = f.create_block();
+        let exit = f.create_block();
         let (p, n) = (f.params[0], f.params[1]);
         let mut b = FunctionBuilder::new(f);
-        b.switch_to_block(bb);
+        b.switch_to_block(entry);
         let c = b.const_int(TypeId::I8, 0);
+        let cont = b.const_int(TypeId::I1, 0);
+        b.jump(loop_bb);
+        b.switch_to_block(loop_bb);
         b.memset(p, c, n, 1, false);
+        b.branch(cont, loop_bb, exit);
+        b.switch_to_block(exit);
         b.ret(&[]);
+        b.finish();
     }
-    // 3. Dynamic byte + dynamic length memset
+    // 3. Dynamic byte + dynamic length memset (inside a 1-iteration loop)
     let f_dyn = m.define_function(
         "wz_fill_dyn",
         Signature::new(
@@ -374,12 +390,20 @@ fn inline_fill_dyn_matches_reference_across_all_edge_lengths() {
     );
     {
         let f = m.defined_func_mut(f_dyn).unwrap();
-        let bb = f.create_block();
+        let entry = f.create_block();
+        let loop_bb = f.create_block();
+        let exit = f.create_block();
         let (p, byte, n) = (f.params[0], f.params[1], f.params[2]);
         let mut b = FunctionBuilder::new(f);
-        b.switch_to_block(bb);
+        b.switch_to_block(entry);
+        let cont = b.const_int(TypeId::I1, 0);
+        b.jump(loop_bb);
+        b.switch_to_block(loop_bb);
         b.memset(p, byte, n, 1, false);
+        b.branch(cont, loop_bb, exit);
+        b.switch_to_block(exit);
         b.ret(&[]);
+        b.finish();
     }
 
     wz_ir::verify_module(&m).unwrap();

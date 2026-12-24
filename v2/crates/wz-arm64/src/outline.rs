@@ -11,7 +11,8 @@
 //! function replaces its tail with a single 4-byte `b __wz_{epil,out}_N`
 //! (`RelocKind::Arm64Branch26` / `RelocKind::CoffArm64Branch26`).
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use wz_obj::{
     CfiOp, ObjSymbolId, RelocKind, Relocation, UNWIND_ARM64_MODE_FRAME,
@@ -27,7 +28,7 @@ const MIN_TAIL_INSTS: usize = 3;
 
 const RET_WORD: u32 = 0xD65F_03C0;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RelocKey {
     rel_offset: u32,
     symbol: u32,
@@ -35,7 +36,7 @@ struct RelocKey {
     addend: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct TailKey {
     is_epilogue: bool,
     framed_bl: bool,
@@ -43,7 +44,29 @@ struct TailKey {
     relocs: Vec<RelocKey>,
 }
 
-const MIN_FRAMED_BL_TAIL_INSTS: usize = 4;
+#[inline]
+fn candidate_net_saved(framed_bl: bool, words_len: usize, site_count: usize) -> usize {
+    let min_sites = if framed_bl && words_len < 4 { 6 } else { 2 };
+    if site_count < min_sites {
+        return 0;
+    }
+    let seq_bytes = words_len * 4;
+    let (call_site_bytes, stub_overhead_bytes) = if framed_bl {
+        (8usize, 8usize)
+    } else {
+        (4usize, 0usize)
+    };
+    if seq_bytes <= call_site_bytes {
+        return 0;
+    }
+    let gross_saved = site_count * (seq_bytes - call_site_bytes);
+    let stub_cost = seq_bytes + stub_overhead_bytes;
+    gross_saved.saturating_sub(stub_cost)
+}
+
+/// Minimum tail length for framed `bl __wz_out_N; brk #1` stubs (3-inst tails
+/// additionally require `>= 6` sites in the profitability loop).
+const MIN_FRAMED_BL_TAIL_INSTS: usize = 3;
 
 fn is_reserved_frame_gpr(r: u32) -> bool {
     matches!(r, 16 | 17 | 29 | 30)
@@ -596,61 +619,189 @@ fn outline_module_tails_impl(
     let mut out_counter = 0u32;
     let min_keep_bytes = patchable_min_prefix.next_multiple_of(4).max(4);
 
-    loop {
-        // Map each valid TailKey -> list of `(func_idx, cut_word_idx)`.
-        let mut candidates: BTreeMap<TailKey, Vec<(usize, usize)>> = BTreeMap::new();
+    // Single-pass candidate discovery over all functions: rewritten functions never
+    // re-enter the pool, so every outlineable tail is discovered once up front and
+    // selected greedily via a monotonic lazy max-heap (bit-identical tie-breaking).
+    let mut candidates: HashMap<TailKey, Vec<(usize, usize)>> = HashMap::new();
 
-        for (fi, cf) in functions.iter().enumerate() {
-            if rewritten[fi] {
+    for (fi, cf) in functions.iter().enumerate() {
+        let meta = metas[fi];
+        // Never rewrite functions with trailing literal pools, jump tables,
+        // shrink-wrapped CFI regions, unsafe LSDA EH tables, or non-instruction trailing data.
+        if meta.code_end as usize != cf.bytes.len()
+            || meta.has_jump_table
+            || meta.has_shrink_wrap
+            || meta.has_literal_pool
+        {
+            continue;
+        }
+        let Some(lsda_min_cut) = lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only)
+        else {
+            continue;
+        };
+        let Some(words) = words_of(&cf.bytes) else {
+            continue;
+        };
+        let n = words.len();
+        if n <= MIN_TAIL_INSTS {
+            continue;
+        }
+        let is_epilogue = !cold_tails_only && words[n - 1] == RET_WORD;
+        let ends_with_bl_trap = n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
+        let is_noreturn = !is_epilogue
+            && ends_with_bl_trap
+            && (!cold_tails_only
+                || (!meta.has_out_args
+                    && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)));
+        let is_trap_tail = cold_tails_only
+            && !is_noreturn
+            && !ends_with_bl_trap
+            && is_noreturn_trap(words[n - 1]);
+        let framed_bl = cold_tails_only && is_noreturn;
+        if !is_epilogue && !is_noreturn && !is_trap_tail {
+            continue;
+        }
+        let min_tail = if framed_bl {
+            MIN_FRAMED_BL_TAIL_INSTS
+        } else {
+            MIN_TAIL_INSTS
+        };
+        if n <= min_tail {
+            continue;
+        }
+        // On Windows COFF, keep epilogue `.xdata` scopes intact by only outlining
+        // noreturn tails unless the function has no epilog scopes.
+        if format == ObjectFormat::Coff
+            && is_epilogue
+            && let UnwindRecord::WinArm64Unwind {
+                packed_or_xdata:
+                    WinArm64UnwindData::Extended {
+                        ref epilog_scopes, ..
+                    },
+                ..
+            } = cf.unwind
+            && !epilog_scopes.is_empty()
+        {
+            continue;
+        }
+
+        let cfi_min_cut = unwind_cfi_max_pc(&cf.unwind) as usize;
+        let min_cut_bytes = (meta.prolog_end as usize)
+            .max(cfi_min_cut)
+            .max(lsda_min_cut);
+
+        // Determine earliest index `safe_start` where every instruction in `safe_start..n`
+        // is safe to outline.
+        let mut safe_start = n;
+        for idx in (1..n).rev() {
+            let w = words[idx];
+            let byte_off = (idx * 4) as u32;
+            let Ok(rel) = single_reloc_at(&cf.relocs, byte_off) else {
+                break;
+            };
+            let safe = if is_bl(w) {
+                // Only allow `bl` at `n - 2` in a noreturn tail (`...; bl sym; brk/udf`),
+                // never inside an epilogue (outlining a returning `bl` breaks unwinding).
+                is_noreturn
+                    && idx == n - 2
+                    && rel.is_some_and(|r| {
+                        matches!(
+                            r.kind,
+                            RelocKind::Arm64Call26 | RelocKind::CoffArm64Branch26
+                        )
+                    })
+            } else if idx < n - 1 && (is_ret(w) || is_noreturn_trap(w)) {
+                // Never outline across an earlier `ret`, `brk`, or `udf`.
+                false
+            } else if let Some(r) = rel {
+                if is_relocated_adrp(w, Some(r)) {
+                    !framed_bl || !is_reserved_frame_gpr(w & 0x1F)
+                } else if is_relocated_pageoff(w, Some(r)) {
+                    !framed_bl || !touches_reserved_frame_reg(w)
+                } else {
+                    false
+                }
+            } else {
+                !is_pc_rel_or_branch(w) && (!framed_bl || !touches_reserved_frame_reg(w))
+            };
+            if !safe {
+                break;
+            }
+            safe_start = idx;
+        }
+        let cut_lo = safe_start
+            .max(min_keep_bytes.div_ceil(4).saturating_sub(1))
+            .max(min_cut_bytes.div_ceil(4));
+        if cut_lo > n - min_tail {
+            continue;
+        }
+
+        // Collect all internal branch targets `(src_word, tgt_word)`.
+        let mut branches: Vec<(usize, usize)> = Vec::new();
+        for (idx, &w) in words.iter().enumerate() {
+            if cf.relocs.iter().any(|r| r.offset == (idx * 4) as u32) {
                 continue;
             }
-            let meta = metas[fi];
-            // Never rewrite functions with trailing literal pools, jump tables,
-            // shrink-wrapped CFI regions, unsafe LSDA EH tables, or non-instruction trailing data.
-            if meta.code_end as usize != cf.bytes.len()
-                || meta.has_jump_table
-                || meta.has_shrink_wrap
-                || meta.has_literal_pool
+            if let Some(tgt) = decode_internal_branch_target(w, idx)
+                && tgt >= 0
+                && (tgt as usize) < n
+            {
+                branches.push((idx, tgt as usize));
+            }
+        }
+
+        for cut in cut_lo..=(n - min_tail) {
+            // Reject if any branch before `cut` lands strictly inside `(cut..n)`.
+            if branches
+                .iter()
+                .any(|&(src, tgt)| src < cut && tgt > cut && tgt < n)
             {
                 continue;
             }
-            let Some(lsda_min_cut) =
-                lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only)
-            else {
-                continue;
-            };
-            let Some(words) = words_of(&cf.bytes) else {
-                continue;
-            };
-            let n = words.len();
-            if n <= MIN_TAIL_INSTS {
+            // Reject any `cut` that splits a `PageOff12*` relocation from its matching
+            // `Arm64Page21` (`adrp`) producer (same symbol, addend, and base register).
+            let mut page_reg: [Option<(u32, i64)>; 31] = [None; 31];
+            let mut bad_page_pair = false;
+            for (idx, &w) in words.iter().enumerate().skip(cut) {
+                let byte_off = (idx * 4) as u32;
+                let rel = single_reloc_at(&cf.relocs, byte_off).ok().flatten();
+                if let Some(r) = rel {
+                    if r.kind == RelocKind::Arm64Page21 {
+                        let rd = (w & 0x1F) as usize;
+                        if rd < 31 {
+                            page_reg[rd] = Some((r.symbol.0, r.addend));
+                        } else {
+                            bad_page_pair = true;
+                            break;
+                        }
+                        continue;
+                    } else if is_pageoff_reloc_kind(r.kind) {
+                        let rn = ((w >> 5) & 0x1F) as usize;
+                        if rn >= 31 || page_reg[rn] != Some((r.symbol.0, r.addend)) {
+                            bad_page_pair = true;
+                            break;
+                        }
+                    }
+                }
+                let mask = written_gpr_mask(w);
+                if mask == u32::MAX {
+                    page_reg = [None; 31];
+                } else {
+                    let mut m = mask;
+                    while m != 0 {
+                        let r = m.trailing_zeros() as usize;
+                        if r < 31 {
+                            page_reg[r] = None;
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+            if bad_page_pair {
                 continue;
             }
-            let is_epilogue = !cold_tails_only && words[n - 1] == RET_WORD;
-            let ends_with_bl_trap = n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
-            let is_noreturn = !is_epilogue
-                && ends_with_bl_trap
-                && (!cold_tails_only
-                    || (!meta.has_out_args
-                        && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)));
-            let is_trap_tail =
-                cold_tails_only && !is_noreturn && !ends_with_bl_trap && is_noreturn_trap(words[n - 1]);
-            let framed_bl = cold_tails_only && is_noreturn;
-            if !is_epilogue && !is_noreturn && !is_trap_tail {
-                continue;
-            }
-            let min_tail = if framed_bl {
-                MIN_FRAMED_BL_TAIL_INSTS
-            } else {
-                MIN_TAIL_INSTS
-            };
-            if n <= min_tail {
-                continue;
-            }
-            // On Windows COFF, keep epilogue `.xdata` scopes intact by only outlining
-            // noreturn tails unless the function has no epilog scopes.
+            let cut_byte = (cut * 4) as u32;
             if format == ObjectFormat::Coff
-                && is_epilogue
                 && let UnwindRecord::WinArm64Unwind {
                     packed_or_xdata:
                         WinArm64UnwindData::Extended {
@@ -658,226 +809,71 @@ fn outline_module_tails_impl(
                         },
                     ..
                 } = cf.unwind
-                && !epilog_scopes.is_empty()
+                && epilog_scopes.iter().any(|s| s.start_offset >= cut_byte)
             {
                 continue;
             }
-
-            let cfi_min_cut = unwind_cfi_max_pc(&cf.unwind) as usize;
-            let min_cut_bytes = (meta.prolog_end as usize)
-                .max(cfi_min_cut)
-                .max(lsda_min_cut);
-
-            // Determine earliest index `safe_start` where every instruction in `safe_start..n`
-            // is safe to outline.
-            let mut safe_start = n;
-            for idx in (1..n).rev() {
-                let w = words[idx];
-                let byte_off = (idx * 4) as u32;
-                let Ok(rel) = single_reloc_at(&cf.relocs, byte_off) else {
-                    break;
-                };
-                let safe = if is_bl(w) {
-                    // Only allow `bl` at `n - 2` in a noreturn tail (`...; bl sym; brk/udf`),
-                    // never inside an epilogue (outlining a returning `bl` breaks unwinding).
-                    is_noreturn
-                        && idx == n - 2
-                        && rel.is_some_and(|r| {
-                            matches!(
-                                r.kind,
-                                RelocKind::Arm64Call26 | RelocKind::CoffArm64Branch26
-                            )
-                        })
-                } else if idx < n - 1 && (is_ret(w) || is_noreturn_trap(w)) {
-                    // Never outline across an earlier `ret`, `brk`, or `udf`.
-                    false
-                } else if let Some(r) = rel {
-                    if is_relocated_adrp(w, Some(r)) {
-                        !framed_bl || !is_reserved_frame_gpr(w & 0x1F)
-                    } else if is_relocated_pageoff(w, Some(r)) {
-                        !framed_bl || !touches_reserved_frame_reg(w)
-                    } else {
-                        false
-                    }
-                } else {
-                    !is_pc_rel_or_branch(w) && (!framed_bl || !touches_reserved_frame_reg(w))
-                };
-                if !safe {
-                    break;
+            let mut relocs = Vec::new();
+            let mut bad_reloc = false;
+            for r in &cf.relocs {
+                if r.offset >= cut_byte {
+                    let Some(tag) = reloc_kind_tag(r.kind) else {
+                        bad_reloc = true;
+                        break;
+                    };
+                    relocs.push(RelocKey {
+                        rel_offset: r.offset - cut_byte,
+                        symbol: r.symbol.0,
+                        kind_tag: tag,
+                        addend: r.addend,
+                    });
                 }
-                safe_start = idx;
             }
-            if n.saturating_sub(safe_start) < min_tail {
+            if bad_reloc {
                 continue;
             }
-
-            // Collect all internal branch targets `(src_word, tgt_word)`.
-            let mut branches: Vec<(usize, usize)> = Vec::new();
-            for (idx, &w) in words.iter().enumerate() {
-                if cf.relocs.iter().any(|r| r.offset == (idx * 4) as u32) {
-                    continue;
-                }
-                if let Some(tgt) = decode_internal_branch_target(w, idx)
-                    && tgt >= 0
-                    && (tgt as usize) < n
-                {
-                    branches.push((idx, tgt as usize));
-                }
-            }
-
-            for cut in safe_start..=(n - min_tail) {
-                // Keep at least `min_keep_bytes` (the remaining prefix + 4B `b stub`).
-                if (cut + 1) * 4 < min_keep_bytes {
-                    continue;
-                }
-                // Never cut into a function's prologue, before any DWARF CFI PC advance,
-                // or before the LSDA trailing non-invoke, non-landing-pad gap.
-                if cut * 4 < min_cut_bytes {
-                    continue;
-                }
-                // Reject if any branch before `cut` lands strictly inside `(cut..n)`.
-                if branches
-                    .iter()
-                    .any(|&(src, tgt)| src < cut && tgt > cut && tgt < n)
-                {
-                    continue;
-                }
-                // Reject any `cut` that splits a `PageOff12*` relocation from its matching
-                // `Arm64Page21` (`adrp`) producer (same symbol, addend, and base register).
-                let mut page_reg: [Option<(u32, i64)>; 31] = [None; 31];
-                let mut bad_page_pair = false;
-                for (idx, &w) in words.iter().enumerate().skip(cut) {
-                    let byte_off = (idx * 4) as u32;
-                    let rel = single_reloc_at(&cf.relocs, byte_off).ok().flatten();
-                    if let Some(r) = rel {
-                        if r.kind == RelocKind::Arm64Page21 {
-                            let rd = (w & 0x1F) as usize;
-                            if rd < 31 {
-                                page_reg[rd] = Some((r.symbol.0, r.addend));
-                            } else {
-                                bad_page_pair = true;
-                                break;
-                            }
-                            continue;
-                        } else if is_pageoff_reloc_kind(r.kind) {
-                            let rn = ((w >> 5) & 0x1F) as usize;
-                            if rn >= 31 || page_reg[rn] != Some((r.symbol.0, r.addend)) {
-                                bad_page_pair = true;
-                                break;
-                            }
-                        }
-                    }
-                    let mask = written_gpr_mask(w);
-                    if mask == u32::MAX {
-                        page_reg = [None; 31];
-                    } else {
-                        let mut m = mask;
-                        while m != 0 {
-                            let r = m.trailing_zeros() as usize;
-                            if r < 31 {
-                                page_reg[r] = None;
-                            }
-                            m &= m - 1;
-                        }
-                    }
-                }
-                if bad_page_pair {
-                    continue;
-                }
-                let cut_byte = (cut * 4) as u32;
-                if format == ObjectFormat::Coff
-                    && let UnwindRecord::WinArm64Unwind {
-                        packed_or_xdata:
-                            WinArm64UnwindData::Extended {
-                                ref epilog_scopes, ..
-                            },
-                        ..
-                    } = cf.unwind
-                    && epilog_scopes.iter().any(|s| s.start_offset >= cut_byte)
-                {
-                    continue;
-                }
-                let mut relocs = Vec::new();
-                let mut bad_reloc = false;
-                for r in &cf.relocs {
-                    if r.offset >= cut_byte {
-                        let Some(tag) = reloc_kind_tag(r.kind) else {
-                            bad_reloc = true;
-                            break;
-                        };
-                        relocs.push(RelocKey {
-                            rel_offset: r.offset - cut_byte,
-                            symbol: r.symbol.0,
-                            kind_tag: tag,
-                            addend: r.addend,
-                        });
-                    }
-                }
-                if bad_reloc {
-                    continue;
-                }
-                relocs.sort();
-                let key = TailKey {
-                    is_epilogue,
-                    framed_bl,
-                    words: words[cut..n].to_vec(),
-                    relocs,
-                };
-                candidates.entry(key).or_default().push((fi, cut));
-            }
-        }
-
-        // Pick the candidate with strictly positive net byte savings:
-        // `count * (seq_bytes - 4) > seq_bytes`.
-        struct BestCandidate {
-            net_saved: usize,
-            key: TailKey,
-            sites: Vec<(usize, usize)>,
-        }
-        let mut best: Option<BestCandidate> = None;
-        for (key, sites) in candidates {
-            if sites.len() < 2 {
-                continue;
-            }
-            let seq_bytes = key.words.len() * 4;
-            let (call_site_bytes, stub_overhead_bytes) = if key.framed_bl {
-                (8usize, 8usize)
-            } else {
-                (4usize, 0usize)
+            relocs.sort();
+            let key = TailKey {
+                is_epilogue,
+                framed_bl,
+                words: words[cut..n].to_vec(),
+                relocs,
             };
-            if seq_bytes <= call_site_bytes {
-                continue;
-            }
-            let gross_saved = sites.len() * (seq_bytes - call_site_bytes);
-            let stub_cost = seq_bytes + stub_overhead_bytes;
-            if gross_saved <= stub_cost {
-                continue;
-            }
-            let net_saved = gross_saved - stub_cost;
-            let replace = match &best {
-                None => true,
-                Some(b) => {
-                    net_saved > b.net_saved
-                        || (net_saved == b.net_saved && key.words.len() > b.key.words.len())
-                }
-            };
-            if replace {
-                best = Some(BestCandidate {
-                    net_saved,
-                    key,
-                    sites,
-                });
-            }
+            candidates.entry(key).or_default().push((fi, cut));
         }
+    }
 
-        let Some(BestCandidate {
-            key: best_key,
-            sites,
-            ..
-        }) = best
-        else {
-            break;
+    // Drain only profitable candidates into a sorted pool so `cid` order is isomorphic to
+    // ascending `TailKey` order; tie-breaking on `(net_saved, words_len, Reverse(cid))`
+    // matches ascending `BTreeMap` iteration bit-for-bit without cloning keys in the heap.
+    let mut pool: Vec<(TailKey, Vec<(usize, usize)>)> = candidates
+        .into_iter()
+        .filter(|(key, sites)| candidate_net_saved(key.framed_bl, key.words.len(), sites.len()) > 0)
+        .collect();
+    pool.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut heap: BinaryHeap<(usize, usize, Reverse<usize>)> = BinaryHeap::with_capacity(pool.len());
+    for (cid, (key, sites)) in pool.iter().enumerate() {
+        let net = candidate_net_saved(key.framed_bl, key.words.len(), sites.len());
+        heap.push((net, key.words.len(), Reverse(cid)));
+    }
+
+    while let Some((cached_net, words_len, Reverse(cid))) = heap.pop() {
+        let actual_net = {
+            let (key, sites) = &mut pool[cid];
+            sites.retain(|&(fi, _)| !rewritten[fi]);
+            candidate_net_saved(key.framed_bl, words_len, sites.len())
         };
+        if actual_net == 0 {
+            pool[cid].1.clear();
+            continue;
+        }
+        if actual_net < cached_net {
+            heap.push((actual_net, words_len, Reverse(cid)));
+            continue;
+        }
+        let sites = std::mem::take(&mut pool[cid].1);
+        let best_key = &pool[cid].0;
 
         let sym = SymRef(*next_sym);
         *next_sym += 1;
@@ -1762,5 +1758,61 @@ mod tests {
             .is_empty(),
             "LSDA with landing_pad >= trailing gap start must not be outlined"
         );
+
+        // 8. 3-inst framed `bl; brk` tail requires >= 6 sites (5 skipped, 6 outlined).
+        let short_words = [nop, mov_x0_1, bl_word, brk_1];
+        let short_relocs = vec![Relocation {
+            offset: 8,
+            symbol: panic_sym,
+            kind: RelocKind::Arm64Call26,
+            addend: 0,
+        }];
+        let mut five_funcs: Vec<CompiledFunction> = (0..5)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &short_words,
+                    short_relocs.clone(),
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let five_metas: Vec<OutlineFuncMeta> = five_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        assert!(
+            outline_module_cold_tails(
+                &mut five_funcs,
+                &five_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+            )
+            .is_empty(),
+            "3-inst framed bl;brk tail with 5 sites must not be outlined"
+        );
+        let mut six_funcs: Vec<CompiledFunction> = (0..6)
+            .map(|id| {
+                mk_fn(
+                    id,
+                    &short_words,
+                    short_relocs.clone(),
+                    frameless_stub_unwind(ObjectFormat::MachO),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let six_metas: Vec<OutlineFuncMeta> = six_funcs.iter().map(|cf| meta_of(cf, 4)).collect();
+        let six_out = outline_module_cold_tails(
+            &mut six_funcs,
+            &six_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+        );
+        assert_eq!(six_out.len(), 1, "3-inst framed bl;brk tail with 6 sites must be outlined");
+        assert_eq!(six_out[0].bytes.len(), 20, "8B prologue + 12B tail = 20B stub");
+        for cf in &six_funcs {
+            assert_eq!(cf.bytes.len(), 12, "4B prefix + 8B bl;brk = 12B");
+        }
     }
 }

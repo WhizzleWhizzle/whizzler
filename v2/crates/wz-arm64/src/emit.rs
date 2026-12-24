@@ -220,8 +220,8 @@ pub fn emit_function_with_opt(
         pair_inst,
         copy_dyn_32_sym: mi.copy_dyn_32_sym,
         has_inline_asm: l.has_inline_asm,
-        dedup_traps: !skip_opts && !emit_debug,
-        opt_cache_enabled: !skip_opts && !emit_debug,
+        dedup_traps: !skip_opts,
+        opt_cache_enabled: !skip_opts,
         last_trap_imm: None,
         last_was_call: false,
         last_code_block: 0,
@@ -434,13 +434,20 @@ pub fn emit_function_with_opt(
         e.a.emit(A64Inst::Nop);
     }
 
-    if patchable_min_prefix == 0 {
-        e.a.peephole_redundant_zext_w();
-        if !skip_opts {
-            e.a.peephole_ushr_xtn_to_shrn();
+    e.a.peephole_redundant_zext_w(min_bytes as usize);
+    if !skip_opts && patchable_min_prefix == 0 {
+        e.a.peephole_ushr_xtn_to_shrn();
+        if format != ObjectFormat::Coff
+            && e.layout.frameless
+            && e.layout.locals_size == 0
+            && e.layout.shrink_wrap.is_none()
+            && e.invoke_sites.is_empty()
+            && !e.has_inline_asm
+        {
+            e.a.peephole_tail_merge_mov_ret();
         }
-        e.a.peephole_pair_ldst();
     }
+    e.a.peephole_pair_ldst(min_bytes as usize);
 
     let code_end_lbl = e.a.new_label();
     e.a.bind(code_end_lbl);
@@ -7017,5 +7024,180 @@ mod tests {
             emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 12, OptLevel::None)
                 .expect("patchable o0 emit");
         assert!(em_patch.asm.code.len() >= 12);
+    }
+
+    #[test]
+    fn emit_debug_keeps_opt_cache_and_dedup_traps_with_monotonic_offsets() {
+        let mut vc = VCode::default();
+        let x0 = vc.new_vreg(RegClass::Gpr64);
+        let x1 = vc.new_vreg(RegClass::Gpr64);
+        let x2 = vc.new_vreg(RegClass::Gpr64);
+        // b0: Const 0 -> x0, dup Const 0 -> x0 (elided), StrX x0 -> [x2] (xzr),
+        //     Call SymRef(5), Unreachable #1 (elided because b0 < last_code_block).
+        vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Const { bits: 0 },
+            ops_start: 0,
+            ops_len: 1,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(1),
+        });
+        vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Const { bits: 0 },
+            ops_start: 1,
+            ops_len: 1,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(2),
+        });
+        vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
+        vc.ops.push(Operand::Use(x2, Constraint::Fixed(px(2))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrX),
+                base: MBase::Reg,
+                off: 0,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 2,
+            ops_len: 2,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(3),
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Call {
+                tgt: CallTgt::Sym(SymRef(5)),
+            },
+            ops_start: 4,
+            ops_len: 0,
+            is_call: true,
+            is_move: None,
+            ir_inst: Some(4),
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Unreachable { imm: 1 },
+            ops_start: 4,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(5),
+        });
+        // b1: Multi-inst Const 0x1234_5678 -> x0, reuse -> x1 (mov x1, x0),
+        //     Trap #1, duplicate Trap #1 (elided).
+        vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Const { bits: 0x1234_5678 },
+            ops_start: 4,
+            ops_len: 1,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(6),
+        });
+        vc.ops.push(Operand::Def(x1, Constraint::Fixed(px(1))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Const { bits: 0x1234_5678 },
+            ops_start: 5,
+            ops_len: 1,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(7),
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Trap { imm: 1 },
+            ops_start: 6,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(8),
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Trap { imm: 1 },
+            ops_start: 6,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: Some(9),
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 5,
+            ..crate::vcode::VBlock::default()
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 5,
+            end: 9,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 1, 2, 4, 4, 4, 5, 6, 6, 6],
+            allocs: vec![px(0), px(0), px(0), px(2), px(0), px(1)],
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: true,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let layout = FrameLayout {
+            os: Os::MacOs,
+            ..FrameLayout::default()
+        };
+        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::Default)
+            .expect("debug opt emit");
+        let ws: Vec<u32> = em
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let str_xzr = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::new(2), AddrMode::Scaled(0)));
+        let mov_x1_x0 = encode(&A64Inst::mov(Size::X, Gpr::new(1), Gpr::new(0)));
+        let brk1 = encode(&A64Inst::Brk { imm: 1 });
+        assert!(ws.contains(&str_xzr), "emit_debug must keep xzr zero-store folding: {ws:#x?}");
+        assert!(ws.contains(&mov_x1_x0), "emit_debug must keep multi-inst imm caching: {ws:#x?}");
+        assert_eq!(
+            ws.iter().filter(|&&w| w == brk1).count(),
+            1,
+            "emit_debug must keep trap/unreachable deduplication: {ws:#x?}"
+        );
+        assert!(!em.inst_offsets.is_empty(), "emit_debug must preserve inst_offsets");
+        assert!(
+            em.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "inst_offsets must stay strictly monotonic: {:?}",
+            em.inst_offsets
+        );
+        assert!(
+            em.inst_offsets.iter().all(|&(_, off)| off <= em.code_end),
+            "inst_offsets must stay within code_end={}: {:?}",
+            em.code_end,
+            em.inst_offsets
+        );
     }
 }

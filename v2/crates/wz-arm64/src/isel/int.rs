@@ -2283,8 +2283,32 @@ impl Lower<'_> {
     }
 
     /// True when the upper 64 bits of an `i128` value are statically zero
-    /// (e.g. `ZExt` from `<= 64`-bit integer or small constant).
+    /// (e.g. `ZExt` from `<= 64`-bit integer, masked `And`, `LShr` by `>= 64`,
+    /// `Select`, shallow acyclic `Phi`, or small constant).
     fn i128_hi_is_zero(&self, v: ValueId) -> bool {
+        self.i128_hi_is_zero_depth(v, 0)
+    }
+
+    fn i128_const_hi_is_zero(&self, v: ValueId) -> bool {
+        let Some(def) = self.def_inst(v) else {
+            return false;
+        };
+        match def.op {
+            Opcode::ConstZero => true,
+            Opcode::ConstInt => {
+                matches!(
+                    self.f.aux_consts.get(def.ops_start as usize),
+                    Some(wz_ir::ConstData::Int(val)) if (*val >> 64) == 0
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn i128_hi_is_zero_depth(&self, v: ValueId, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
         let Some(def) = self.def_inst(v) else {
             return false;
         };
@@ -2301,6 +2325,47 @@ impl Lower<'_> {
                 ops.first()
                     .and_then(|&raw| int_bits(self.ty(ValueId::new(raw))))
                     .is_some_and(|bits| bits <= 64)
+            }
+            Opcode::And => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.len() == 2 && {
+                    let a = ValueId::new(ops[0]);
+                    let b = ValueId::new(ops[1]);
+                    self.i128_const_hi_is_zero(a)
+                        || self.i128_const_hi_is_zero(b)
+                        || (depth < 4
+                            && (self.i128_hi_is_zero_depth(a, depth + 1)
+                                || self.i128_hi_is_zero_depth(b, depth + 1)))
+                }
+            }
+            Opcode::LShr => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.len() == 2
+                    && self
+                        .ir_const_int(ValueId::new(ops[1]))
+                        .is_some_and(|sh| (64..128).contains(&sh))
+            }
+            Opcode::Select => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.len() == 3
+                    && depth < 4
+                    && self.i128_hi_is_zero_depth(ValueId::new(ops[1]), depth + 1)
+                    && self.i128_hi_is_zero_depth(ValueId::new(ops[2]), depth + 1)
+            }
+            Opcode::Phi if depth <= 1 => {
+                let ops = self.f.inst_raw_operands(def);
+                if ops.is_empty() || !ops.len().is_multiple_of(2) {
+                    return false;
+                }
+                let mut i = 0;
+                while i + 1 < ops.len() {
+                    let inc = ValueId::new(ops[i + 1]);
+                    if inc == v || !self.i128_hi_is_zero_depth(inc, depth + 1) {
+                        return false;
+                    }
+                    i += 2;
+                }
+                true
             }
             _ => false,
         }
@@ -3902,6 +3967,125 @@ mod bitfield_tests {
             fb.ret(&[cmp]);
         });
         assert_eq!(find_tst_imm(&l32_non2, Size::W), None);
+    }
+
+    fn count_madd(l: &Lowered) -> usize {
+        l.vcode
+            .insts
+            .iter()
+            .filter(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::DataProc3 {
+                        op: crate::enc::DataProc3Op::Madd,
+                        ra,
+                        ..
+                    }) if ra != crate::enc::Gpr::ZR
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn i128_hi_is_zero_elides_madd_for_and_lshr_select_and_phi() {
+        // 1. Both operands masked/shifted -> 0 `madd`s.
+        let l_and_lshr = lower_fn(
+            "mul128_and_lshr",
+            vec![TypeId::I128, TypeId::I128],
+            TypeId::I128,
+            |fb, ps| {
+                let mask = fb.const_int(TypeId::I128, 0xffff_ffff_ffff_ffff);
+                let sh64 = fb.const_int(TypeId::I128, 64);
+                let a = fb.binop(Opcode::And, InstFlags::NONE, ps[0], mask);
+                let b = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], sh64);
+                let prod = fb.binop(Opcode::Mul, InstFlags::NONE, a, b);
+                fb.ret(&[prod]);
+            },
+        );
+        assert_eq!(count_madd(&l_and_lshr), 0, "And(lo64) * LShr(>=64) must emit 0 madds");
+
+        // 2. Select of two hi-zero values * LShr(<64) -> 1 `madd` (only wide rhs needs madd).
+        let l_sel = lower_fn(
+            "mul128_select",
+            vec![TypeId::I1, TypeId::I128, TypeId::I128],
+            TypeId::I128,
+            |fb, ps| {
+                let mask = fb.const_int(TypeId::I128, 0xffff);
+                let sh63 = fb.const_int(TypeId::I128, 63);
+                let a1 = fb.binop(Opcode::And, InstFlags::NONE, ps[1], mask);
+                let sh80 = fb.const_int(TypeId::I128, 80);
+                let a2 = fb.binop(Opcode::LShr, InstFlags::NONE, ps[2], sh80);
+                let sel = fb.select(ps[0], a1, a2);
+                let wide = fb.binop(Opcode::LShr, InstFlags::NONE, ps[2], sh63);
+                let prod = fb.binop(Opcode::Mul, InstFlags::NONE, sel, wide);
+                fb.ret(&[prod]);
+            },
+        );
+        assert_eq!(count_madd(&l_sel), 1, "Select(hi0, hi0) * LShr(63) must emit 1 madd");
+
+        // 3. Select with one wide arm -> 2 `madd`s.
+        let l_sel_wide = lower_fn(
+            "mul128_select_wide",
+            vec![TypeId::I1, TypeId::I128, TypeId::I128],
+            TypeId::I128,
+            |fb, ps| {
+                let zero = fb.const_int(TypeId::I128, 0);
+                let sel = fb.select(ps[0], zero, ps[1]);
+                let prod = fb.binop(Opcode::Mul, InstFlags::NONE, sel, ps[2]);
+                fb.ret(&[prod]);
+            },
+        );
+        assert_eq!(count_madd(&l_sel_wide), 2, "Select(0, wide) * wide must emit 2 madds");
+
+        // 4. Shallow Phi of two hi-zero values -> 1 `madd`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I128, TypeId::I128],
+            vec![TypeId::I128],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("mul128_phi", sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let b1 = f.create_block();
+            let b2 = f.create_block();
+            let merge = f.create_block();
+            let ps = f.params.clone();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(ps[0], b1, b2);
+            fb.switch_to_block(b1);
+            let m64 = fb.const_int(TypeId::I128, 0xffff_ffff_ffff_ffff);
+            let v1 = fb.binop(Opcode::And, InstFlags::NONE, ps[1], m64);
+            fb.jump(merge);
+            fb.switch_to_block(b2);
+            let sh64 = fb.const_int(TypeId::I128, 64);
+            let v2 = fb.binop(Opcode::LShr, InstFlags::NONE, ps[2], sh64);
+            fb.jump(merge);
+            fb.switch_to_block(merge);
+            let (_, pval) = fb.phi(TypeId::I128, &[(b1, v1), (b2, v2)]);
+            let prod = fb.binop(Opcode::Mul, InstFlags::NONE, pval, ps[2]);
+            fb.ret(&[prod]);
+        }
+        verify_module(&m).expect("phi test IR must verify");
+        let func_syms: Vec<SymRef> = vec![SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let l_phi = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower");
+        assert_eq!(count_madd(&l_phi), 1, "Phi(hi0, hi0) * wide must emit 1 madd");
     }
 }
 

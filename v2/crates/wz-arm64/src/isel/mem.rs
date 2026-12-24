@@ -241,23 +241,80 @@ impl Lower<'_> {
                         super::ValState::Reg1(_) | super::ValState::Regs(_)
                     ))
         };
+        let is_clean_zext_subword = |v: ValueId| -> bool {
+            let ty = self.ty(v);
+            if !matches!(ty, TypeId::I8 | TypeId::I16) || self.is_low_bits_only(v) {
+                return false;
+            }
+            let Some(sdef) = self.def_inst(v) else {
+                return false;
+            };
+            match sdef.op {
+                Opcode::Load => true,
+                Opcode::And => {
+                    let sops = self.f.inst_raw_operands(sdef);
+                    let max_mask: u128 = if ty == TypeId::I8 { 0xff } else { 0xffff };
+                    sops.len() == 2
+                        && (self
+                            .ir_const_int(ValueId::new(sops[0]))
+                            .is_some_and(|c| c <= max_mask)
+                            || self
+                                .ir_const_int(ValueId::new(sops[1]))
+                                .is_some_and(|c| c <= max_mask))
+                }
+                _ => false,
+            }
+        };
+        let match_and_u32 = |v: ValueId| -> Option<ValueId> {
+            let def = self.def_inst(v)?;
+            if def.op != Opcode::And {
+                return None;
+            }
+            let ops = self.f.inst_raw_operands(def);
+            if ops.len() != 2 {
+                return None;
+            }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if self.ir_const_int(b) == Some(0xffff_ffff)
+                && int_bits(self.ty(a)).is_some_and(|bits| matches!(bits, 32 | 64))
+            {
+                Some(a)
+            } else if self.ir_const_int(a) == Some(0xffff_ffff)
+                && int_bits(self.ty(b)).is_some_and(|bits| matches!(bits, 32 | 64))
+            {
+                Some(b)
+            } else {
+                None
+            }
+        };
         let log2 = access_bytes.trailing_zeros();
         if let Some(odef) = self.def_inst(off_v) {
             let in_ptr_bb = self.in_block(off_v, ptr_bb);
             let oops = self.f.inst_raw_operands(odef);
-            // Helper: unwrap optional `ZExt`/`SExt` from 32-bit index.
+            // Helper: unwrap optional `ZExt`/`SExt` from 32-bit index, clean `ZExt(Load|And)`
+            // from `i8`/`i16`, or `And(x, 0xffff_ffff)`.
             let unwrap_ext32 = |v: ValueId| -> (ValueId, RegExtend) {
-                if let Some(edef) = self.def_inst(v)
-                    && matches!(edef.op, Opcode::ZExt | Opcode::SExt)
-                {
-                    let inner = ValueId::new(self.f.inst_raw_operands(edef)[0]);
-                    if int_bits(self.ty(inner)) == Some(32) && can_use_inner(inner) {
-                        let ext = if edef.op == Opcode::ZExt {
-                            RegExtend::Uxtw
-                        } else {
-                            RegExtend::Sxtw
-                        };
-                        return (inner, ext);
+                if let Some(edef) = self.def_inst(v) {
+                    if matches!(edef.op, Opcode::ZExt | Opcode::SExt) {
+                        let inner = ValueId::new(self.f.inst_raw_operands(edef)[0]);
+                        if int_bits(self.ty(inner)) == Some(32) && can_use_inner(inner) {
+                            let ext = if edef.op == Opcode::ZExt {
+                                RegExtend::Uxtw
+                            } else {
+                                RegExtend::Sxtw
+                            };
+                            return (inner, ext);
+                        }
+                        if edef.op == Opcode::ZExt
+                            && is_clean_zext_subword(inner)
+                            && can_use_inner(inner)
+                        {
+                            return (inner, RegExtend::Lsl);
+                        }
+                    } else if let Some(inner) = match_and_u32(v)
+                        && can_use_inner(inner)
+                    {
+                        return (inner, RegExtend::Uxtw);
                     }
                 }
                 (v, RegExtend::Lsl)
@@ -300,18 +357,30 @@ impl Lower<'_> {
                 }
                 Opcode::ZExt | Opcode::SExt => {
                     let inner = ValueId::new(oops[0]);
-                    if int_bits(self.ty(inner)) == Some(32)
-                        && ((in_ptr_bb && !self.is_fused(inner)
-                            && (same_block
-                                || !matches!(self.vals[inner.index()], super::ValState::Unset)))
-                            || can_use_inner(inner))
-                    {
+                    let inner_ok = (in_ptr_bb && !self.is_fused(inner)
+                        && (same_block
+                            || !matches!(self.vals[inner.index()], super::ValState::Unset)))
+                        || can_use_inner(inner);
+                    if int_bits(self.ty(inner)) == Some(32) && inner_ok {
                         let ext = if odef.op == Opcode::ZExt {
                             RegExtend::Uxtw
                         } else {
                             RegExtend::Sxtw
                         };
                         return Some((inner, ext, false));
+                    }
+                    if odef.op == Opcode::ZExt && is_clean_zext_subword(inner) && inner_ok {
+                        return Some((inner, RegExtend::Lsl, false));
+                    }
+                }
+                Opcode::And => {
+                    if let Some(inner) = match_and_u32(off_v)
+                        && ((in_ptr_bb && !self.is_fused(inner)
+                            && (same_block
+                                || !matches!(self.vals[inner.index()], super::ValState::Unset)))
+                            || can_use_inner(inner))
+                    {
+                        return Some((inner, RegExtend::Uxtw, false));
                     }
                 }
                 _ => {}
@@ -808,6 +877,9 @@ impl Lower<'_> {
         let sym = self.mi.helper(if overlap { HelperId::Memmove } else { HelperId::Memcpy });
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
+        let aggressive = self.opt_level == wz_target::OptLevel::Aggressive
+            && !self.f.meta.opt_level.optimize_for_size()
+            && self.f.meta.opt_level.is_optimized();
         if !overlap && !volatile && opt_speed && !is_cold && self.const_int(len).is_none() {
             let args = self.dedup_fixed(vec![(d, px(0)), (s, px(1)), (l, px(2))]);
             let mut o = OpList::default();
@@ -818,7 +890,7 @@ impl Lower<'_> {
             self.emit(
                 MKind::InlineCopyDyn {
                     sym,
-                    inline_fast: in_loop,
+                    inline_fast: in_loop || (aggressive && self.f.insts.len() <= 200),
                 },
                 o,
             );
@@ -858,13 +930,15 @@ impl Lower<'_> {
             return Ok(());
         }
         let is_cold = self.cfg.blocks[self.cur as usize].cold;
-        let loop_depth = self.cfg.blocks[self.cur as usize].loop_depth;
-        if matches!(
+        let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
+        let opt_speed = matches!(
+            self.opt_level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && matches!(
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
-        ) && !is_cold
-            && (loop_depth > 0 || self.f.insts.len() <= 100)
-        {
+        );
+        if opt_speed && !is_cold && in_loop {
             let d = self.reg(dst)?;
             let l = self.reg(len)?;
             let cur = self.new_g();
@@ -1343,7 +1417,7 @@ mod tests {
     fn inline_fill_dyn_gates_on_cold_loop_and_size() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
 
-        // 1. Small non-cold function (<= 100 insts) keeps InlineFillDyn.
+        // 1. Small non-loop function calls memset helper (InlineFillDyn restricted to loops).
         let mut mb_small = ModuleBuilder::new(target);
         let f_small = mb_small.declare_function(
             "small_fill",
@@ -1362,7 +1436,7 @@ mod tests {
         }
         let mut m_small = mb_small.finish();
         m_small.defined_func_mut(f_small).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
-        assert!(has_inline_fill_dyn(&m_small, OptLevel::Default));
+        assert!(!has_inline_fill_dyn(&m_small, OptLevel::Default));
 
         // 2. Large non-loop function (> 100 insts, loop_depth == 0) calls memset helper.
         let mut mb_large = ModuleBuilder::new(target);
@@ -1452,5 +1526,203 @@ mod tests {
         let mut m_cold = mb_cold.finish();
         m_cold.defined_func_mut(f_cold).unwrap().meta.opt_level = wz_ir::OptLevel::Default;
         assert!(!has_inline_fill_dyn(&m_cold, OptLevel::Default));
+    }
+
+    #[test]
+    fn match_reg_index_unwraps_and_u32_and_clean_zext_load_i8_only() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let lower_one = |m: &wz_ir::Module| -> crate::isel::Lowered {
+            let func_syms: Vec<SymRef> = (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+            let ctx = ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: func_syms.len() as u32,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: false,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            let mi = ModuleInfo::new(m, &ctx);
+            lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower")
+        };
+
+        // 1. `And(x, 0xffff_ffff)` unwraps to `RegExtend::Uxtw` with no `and` instruction.
+        let mut mb_and = ModuleBuilder::new(target);
+        let f_and = mb_and.declare_function(
+            "idx_and_u32",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I32],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_and.build_function(f_and);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (base, x) = (fb.param(0), fb.param(1));
+            let mask = fb.const_int(TypeId::I64, 0xffff_ffff);
+            let masked = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, x, mask);
+            let ptr = fb.ptr_offset(base, masked);
+            let v = fb.load(ptr, TypeId::I32, 4);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let lowered_and = lower_one(&mb_and.finish());
+        assert!(
+            lowered_and.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LoadStore {
+                    op: LdStOp::LdrW,
+                    mode: AddrMode::Reg {
+                        extend: RegExtend::Uxtw,
+                        shifted: false,
+                        ..
+                    },
+                    ..
+                })
+            )),
+            "expected And(x, 0xffff_ffff) to fold into ldr w, [base, w_x, uxtw]"
+        );
+
+        // 2. `ZExt(Load(I8) -> i64)` unwraps cleanly to `RegExtend::Lsl` (no `and #0xff`).
+        let mut mb_ld = ModuleBuilder::new(target);
+        let f_ld = mb_ld.declare_function(
+            "idx_zext_load_i8",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I32],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_ld.build_function(f_ld);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (tbl, byte_ptr) = (fb.param(0), fb.param(1));
+            let b = fb.load(byte_ptr, TypeId::I8, 1);
+            let idx = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let off = fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, idx, c2);
+            let ptr = fb.ptr_offset(tbl, off);
+            let v = fb.load(ptr, TypeId::I32, 4);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let lowered_ld = lower_one(&mb_ld.finish());
+        assert!(
+            lowered_ld.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LoadStore {
+                    op: LdStOp::LdrW,
+                    mode: AddrMode::Reg {
+                        extend: RegExtend::Lsl,
+                        shifted: true,
+                        ..
+                    },
+                    ..
+                })
+            )),
+            "expected Shl(ZExt(Load(I8)), 2) to fold into ldr w, [base, x_b, lsl #2]"
+        );
+        assert!(
+            !lowered_ld.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LogicalImm {
+                    op: crate::enc::LogicImmOp::And,
+                    ..
+                })
+            )),
+            "ZExt(Load(I8)) index must not emit a redundant and #0xff"
+        );
+
+        // 3. `ZExt(Add(i8, i8) -> i64)` must NOT skip zero-extension (keeps `and #0xff`).
+        let mut mb_add = ModuleBuilder::new(target);
+        let f_add = mb_add.declare_function(
+            "idx_zext_add_i8",
+            vec![TypeId::PTR, TypeId::I8, TypeId::I8],
+            vec![TypeId::I32],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_add.build_function(f_add);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (tbl, a, b) = (fb.param(0), fb.param(1), fb.param(2));
+            let sum = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, a, b);
+            let idx = fb.cast(Opcode::ZExt, sum, TypeId::I64);
+            let ptr = fb.ptr_offset(tbl, idx);
+            let v = fb.load(ptr, TypeId::I32, 4);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let lowered_add = lower_one(&mb_add.finish());
+        assert!(
+            lowered_add.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LogicalImm {
+                    op: crate::enc::LogicImmOp::And,
+                    ..
+                })
+            )),
+            "ZExt(Add(i8, i8)) must preserve zero-extension via and #0xff"
+        );
+    }
+
+    #[test]
+    fn inline_copy_dyn_sets_inline_fast_for_small_o3_non_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "small_o3_copy",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.memcpy(fb.param(0), fb.param(1), fb.param(2), 1, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let func_syms = vec![SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let l_o3 = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Aggressive).expect("o3");
+        assert!(
+            l_o3.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::InlineCopyDyn {
+                    inline_fast: true,
+                    ..
+                }
+            )),
+            "small non-cold -O3 memcpy should inline_fast"
+        );
+        let l_o2 = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("o2");
+        assert!(
+            l_o2.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::InlineCopyDyn {
+                    inline_fast: false,
+                    ..
+                }
+            )),
+            "non-loop -O2 memcpy should keep compact helper call"
+        );
     }
 }

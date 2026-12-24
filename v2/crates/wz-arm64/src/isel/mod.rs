@@ -2724,13 +2724,22 @@ impl<'a> Lower<'a> {
                     }
                     let core_len = core.len() as u128;
                     let dense = if opt_speed {
+                        let blk = &self.cfg.blocks[self.cur as usize];
+                        let hot_loop = blk.loop_depth > 0 && !blk.cold;
                         if core.len() < 8 {
                             span <= 8 && core_len * 4 >= span * 3
                         } else if span <= 256 {
-                            // Require >= 12.5% density for sparse mid-range tables (`span > 32`).
-                            core_len * 8 >= span
-                        } else {
+                            if hot_loop {
+                                // Require >= 12.5% density for sparse mid-range tables in hot loops.
+                                core_len * 8 >= span
+                            } else {
+                                // Outside loops or in cold blocks, require >= 40% density.
+                                core_len * 5 >= span * 2
+                            }
+                        } else if hot_loop {
                             core_len * 3 >= span
+                        } else {
+                            core_len * 5 >= span * 2
                         }
                     } else {
                         core_len * 100 >= span * 40 || span <= 3 * core_len + 8
@@ -4891,11 +4900,12 @@ mod tests {
 
         let (lowered_o2, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
         assert!(
-            lowered_o2.vcode.insts.iter().any(|vi| matches!(
-                &vi.kind,
-                MKind::JumpTable { targets, .. } if targets.len() == 117
-            )),
-            "byte dispatch [9..=125] with 16 cases must emit JumpTable at -O2"
+            lowered_o2
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+            "non-loop byte dispatch [9..=125] with 16 cases (13.7%) must emit SwitchChain at -O2"
         );
 
         let (lowered_o0, _, _) = compile_and_lower_with_opt(&m, OptLevel::None);
@@ -4906,6 +4916,60 @@ mod tests {
                 .iter()
                 .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
             "-O0 must retain the tighter jump-table threshold and emit SwitchChain"
+        );
+
+        // Inside a hot loop, the same 16-case byte dispatch uses the 12.5% JumpTable threshold.
+        let mut m_loop = Module::new(target);
+        let loop_sig = Signature::new(
+            vec![TypeId::I8, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let loop_fid = m_loop.define_function(
+            "json_tok_dispatch_loop",
+            loop_sig,
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_loop.defined_func_mut(loop_fid).unwrap();
+            let entry = f.create_block();
+            let hdr = f.create_block();
+            let def_bb = f.create_block();
+            let exit_bb = f.create_block();
+            let keys: [u128; 16] = [
+                9, 10, 13, 32, 34, 44, 45, 48, 58, 91, 93, 102, 110, 116, 123, 125,
+            ];
+            let arms: Vec<BlockId> = keys.iter().map(|_| f.create_block()).collect();
+            let (scrut, init) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (phi, acc) = fb.phi(TypeId::I64, &[(entry, init)]);
+            let cases: Vec<(u128, BlockId)> =
+                keys.iter().copied().zip(arms.iter().copied()).collect();
+            fb.switch(scrut, def_bb, cases);
+            for (idx, &arm) in arms.iter().enumerate() {
+                fb.switch_to_block(arm);
+                let step = fb.const_int(TypeId::I64, (idx + 1) as u128);
+                let next = fb.binop(Opcode::Sub, wz_ir::InstFlags::NONE, acc, step);
+                fb.add_phi_incoming(phi, arm, next);
+                let z = fb.const_int(TypeId::I64, 0);
+                let cond = fb.icmp(wz_ir::ICmpPred::Ne, next, z);
+                fb.branch(cond, hdr, exit_bb);
+            }
+            fb.switch_to_block(def_bb);
+            fb.jump(exit_bb);
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[acc]);
+        }
+        let (lowered_loop, _, _) = compile_and_lower_with_opt(&m_loop, OptLevel::Default);
+        assert!(
+            lowered_loop.vcode.insts.iter().any(|vi| matches!(
+                &vi.kind,
+                MKind::JumpTable { targets, .. } if targets.len() == 117
+            )),
+            "hot-loop byte dispatch [9..=125] with 16 cases must emit JumpTable at -O2"
         );
     }
 

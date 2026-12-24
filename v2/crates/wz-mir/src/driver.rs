@@ -98,7 +98,7 @@ use crate::lto::{
     import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
     internalize_thin_module_with_keep, is_object_member_name,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
-    merge_lto_modules, module_inst_weight, parse_ar_members,
+    merge_and_icf_post_late_partitions, merge_lto_modules, module_inst_weight, parse_ar_members,
     partition_modules_balanced_disambiguated, recompute_partitions_extern_nounwind,
     select_reachable_modules, select_reachable_modules_with_dedup,
 };
@@ -1157,6 +1157,8 @@ fn is_safe_anon_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_thin_ro_")
         || name.starts_with("__wz_sro_")
         || name.starts_with("__wz_shrod_")
+        || name.starts_with("anon.")
+        || name.starts_with(".L")
 }
 
 fn build_object_module_with_meta(
@@ -7786,7 +7788,7 @@ fn materialize_cross_crate_lto(
         // upstream code in balanced parallel partitions without optimization.
         let target_parts = (total_live_funcs / 250).clamp(1, num_cpus.clamp(1, 16));
         let parts = partition_modules_balanced_disambiguated(reachable, target_parts)?;
-        emit_partitions_parallel(&krate, "wz_lazy_p", tm, &opts, outputs, parts, None, None)?
+        emit_partitions_parallel(&krate, "wz_lazy_p", tm, &opts, outputs, parts, None, None, false)?
     } else if (mode == WzLtoMode::Fat && total_live_funcs <= 6000)
         || (mode == WzLtoMode::Auto && total_live_funcs <= 4000)
     {
@@ -7839,14 +7841,19 @@ fn materialize_cross_crate_lto(
         }]
     } else {
         // Large reachable graph under Fat (codegen-units=1), Auto, or Thin: cross-crate
-        // partitioned ThinLTO in parallel! Explicit `Fat` + `codegen-units = 1` keeps 2..=6
-        // coarse fat partitions for stronger internalization, outlining, ICF, and rodata
-        // sharing; Auto/Thin over-partitions (~2x cores) with largest-first work-stealing.
+        // partitioned ThinLTO in parallel! Explicit `Fat` + `codegen-units = 1` scales
+        // coarse fat partitions up to `num_cpus.clamp(4, 12)` to saturate all cores,
+        // then merges post-late partitions on Mach-O/ELF for whole-program ICF/outlining/
+        // codegen; Auto/Thin over-partitions (~2x cores) with largest-first work-stealing.
         let target_parts = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
-            (total_live_funcs / 2500).clamp(2, 6)
+            (total_live_funcs / 1200).clamp(2, num_cpus.clamp(4, 12))
         } else {
             (total_live_funcs / 250).clamp(2, (num_cpus * 2).clamp(4, 24))
         };
+        let merge_post_late = mode == WzLtoMode::Fat
+            && tm.codegen_units == 1
+            && !matches!(tm.target.os, Os::Windows)
+            && total_live_funcs <= 40_000;
         let t_part = std::time::Instant::now();
         let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();
@@ -7905,7 +7912,7 @@ fn materialize_cross_crate_lto(
             tm.opt_level,
         );
         log_lto(format!(
-            "[wz-lto] krate={krate} branch=thin-part parts={} part_ms={part_ms}",
+            "[wz-lto] krate={krate} branch=thin-part parts={} merge_post_late={merge_post_late} part_ms={part_ms}",
             partitions.len(),
         ));
         emit_partitions_parallel(
@@ -7917,6 +7924,7 @@ fn materialize_cross_crate_lto(
             partitions,
             Some((&thin_data, &external_roots, &cross_refs)),
             None,
+            merge_post_late,
         )?
     };
     log_lto(format!(
@@ -8445,6 +8453,18 @@ fn build_thin_export_snapshot(
     (snap, snap_ext_data)
 }
 
+/// Distributes `total_budget` threads evenly across `active` concurrent partitions,
+/// giving the first `total_budget % active` (largest-first) partitions `base + 1`
+/// threads instead of stranding remainder cores.
+#[inline]
+fn balanced_intra_threads(total_budget: usize, active: usize, slot: usize) -> usize {
+    let active = active.max(1);
+    let base = total_budget / active;
+    let rem = total_budget % active;
+    let extra = usize::from((slot % active) < rem);
+    base.saturating_add(extra).clamp(1, 8)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_partitions_parallel(
     krate: &str,
@@ -8455,6 +8475,7 @@ fn emit_partitions_parallel(
     mut partitions: Vec<(IrModule, WzModuleMeta)>,
     thin_ctx: Option<(&WzThinData, &HashSet<String>, &HashSet<String>)>,
     exact_roots_post_dce: Option<&HashSet<String>>,
+    merge_post_late: bool,
 ) -> Result<Vec<CompiledModule>, String> {
     let n = partitions.len();
     if n == 0 {
@@ -8678,6 +8699,7 @@ fn emit_partitions_parallel(
                     .collect::<VecDeque<_>>(),
             );
             let active_workers = AtomicUsize::new(worker_count);
+            let dispatch_early = AtomicUsize::new(0);
             let early_done: Mutex<Vec<(usize, Result<(IrModule, WzModuleMeta), String>)>> =
                 Mutex::new(Vec::with_capacity(n));
             std::thread::scope(|scope| {
@@ -8685,15 +8707,22 @@ fn emit_partitions_parallel(
                     scope.spawn(|| {
                         let _guard = ActiveWorkerGuard(&active_workers);
                         loop {
-                            let next_item = pending_early
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .pop_front();
-                            let Some((orig_idx, mut ir, meta)) = next_item else {
+                            let next_item = {
+                                let mut q = pending_early
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                q.pop_front().map(|item| {
+                                    let slot =
+                                        dispatch_early.fetch_add(1, AtomicOrdering::Relaxed);
+                                    (slot, item)
+                                })
+                            };
+                            let Some((slot, (orig_idx, mut ir, meta))) = next_item else {
                                 break;
                             };
                             let active = active_workers.load(AtomicOrdering::Acquire).max(1);
-                            let intra_threads = (total_budget / active).clamp(1, 8);
+                            let intra_threads =
+                                balanced_intra_threads(total_budget, active, slot);
                             let part_name = format!("{krate}.{prefix}{orig_idx}");
                             let res = (|| -> Result<(IrModule, WzModuleMeta), String> {
                                 if let Some((thin_data, roots, cross_refs)) = thin_ctx {
@@ -8754,7 +8783,9 @@ fn emit_partitions_parallel(
                 && n >= 2
             {
                 let _dedup_f = dedup_identical_partition_functions(&mut post_early);
-                let _dedup_d = dedup_cross_partition_rodata(&mut post_early);
+                // Defer `dedup_cross_partition_rodata` to B2.5 (post-late) so late passes
+                // keep direct access to immutable `.rodata` bytes for constant folding and
+                // cross-partition BLAKE3 dedup runs once instead of twice.
                 let (_gc_dropped, _gc_reint) =
                     gc_and_reinternalize_partitions(&mut post_early, ext_roots_fx);
                 if let Some(ref mut roots_set) = post_early_roots_owned {
@@ -8815,6 +8846,7 @@ fn emit_partitions_parallel(
                 .collect::<VecDeque<_>>(),
         );
         let active_late = AtomicUsize::new(worker_count);
+        let dispatch_late = AtomicUsize::new(0);
         let late_done: Mutex<Vec<(usize, Result<(IrModule, WzModuleMeta), String>)>> =
             Mutex::new(Vec::with_capacity(n));
         std::thread::scope(|scope| {
@@ -8822,15 +8854,20 @@ fn emit_partitions_parallel(
                 scope.spawn(|| {
                     let _guard = ActiveWorkerGuard(&active_late);
                     loop {
-                        let next_item = pending_late
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let Some((orig_idx, ir, meta)) = next_item else {
+                        let next_item = {
+                            let mut q = pending_late
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            q.pop_front().map(|item| {
+                                let slot = dispatch_late.fetch_add(1, AtomicOrdering::Relaxed);
+                                (slot, item)
+                            })
+                        };
+                        let Some((slot, (orig_idx, ir, meta))) = next_item else {
                             break;
                         };
                         let active = active_late.load(AtomicOrdering::Acquire).max(1);
-                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let intra_threads = balanced_intra_threads(total_budget, active, slot);
                         let part_name = format!("{krate}.{prefix}{orig_idx}");
                         let res = (|| -> Result<(IrModule, WzModuleMeta), String> {
                             let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
@@ -8880,6 +8917,51 @@ fn emit_partitions_parallel(
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
 
+        // Unified post-late FatLTO merge (Mach-O/ELF, `Fat` + `cgu=1`, `<= 40_000` funcs):
+        // collapse all parallel post-late partitions into one whole-program module so one
+        // global `BisimulationIcfPass`, cold-tail outliner, and `wz-obj` rodata/ICF pass
+        // cover the entire binary while saturating all leased threads.
+        if merge_post_late {
+            let all_empty = post_late.iter().all(|(ir, meta)| {
+                ir.functions.is_empty()
+                    && ir.aliases.is_empty()
+                    && ir.data_objects.is_empty()
+                    && ir.global_asm.is_empty()
+                    && meta.used_symbols.is_empty()
+            });
+            if all_empty {
+                drop(lease);
+                return Ok(Vec::new());
+            }
+            let ext_roots_set: HashSet<String> = ext_roots_fx.iter().cloned().collect();
+            let merged_name = format!("{krate}.{prefix}0");
+            let (merged_ir, merged_meta) = merge_and_icf_post_late_partitions(
+                post_late,
+                &ext_roots_set,
+                ext_roots_fx,
+                tm.opt_level,
+                total_budget,
+            )?;
+            let mut wz_mod = WzModule::from_ir(merged_name.clone(), merged_ir);
+            merged_meta.apply_to(&mut wz_mod);
+            demote_available_externally_in_place(&mut wz_mod.ir);
+            let out_path = outputs.temp_path_for_cgu(OutputType::Object, &merged_name);
+            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path)
+                .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
+            drop(wz_mod);
+            drop(lease);
+            return Ok(vec![CompiledModule {
+                name: merged_name,
+                kind: ModuleKind::Regular,
+                object: Some(out_path),
+                dwarf_object: None,
+                bytecode: None,
+                assembly: None,
+                llvm_ir: None,
+                global_asm_object: None,
+            }]);
+        }
+
         // B2b: schedule post-dedup partitions largest-first for final demotion and emission.
         let mut emit_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_late
             .into_iter()
@@ -8897,20 +8979,26 @@ fn emit_partitions_parallel(
                 .collect::<VecDeque<_>>(),
         );
         let active_emit = AtomicUsize::new(worker_count);
+        let dispatch_emit = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {
                     let _guard = ActiveWorkerGuard(&active_emit);
                     loop {
-                        let next_item = pending_emit
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let Some((orig_idx, ir, meta)) = next_item else {
+                        let next_item = {
+                            let mut q = pending_emit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            q.pop_front().map(|item| {
+                                let slot = dispatch_emit.fetch_add(1, AtomicOrdering::Relaxed);
+                                (slot, item)
+                            })
+                        };
+                        let Some((slot, (orig_idx, ir, meta))) = next_item else {
                             break;
                         };
                         let active = active_emit.load(AtomicOrdering::Acquire).max(1);
-                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let intra_threads = balanced_intra_threads(total_budget, active, slot);
                         let part_name = format!("{krate}.{prefix}{orig_idx}");
                         let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
                         let res = (|| -> Result<CompiledModule, String> {
@@ -8949,21 +9037,25 @@ fn emit_partitions_parallel(
                 .collect::<VecDeque<_>>(),
         );
         let active_workers = AtomicUsize::new(worker_count);
+        let dispatch_else = AtomicUsize::new(0);
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| {
                     let _guard = ActiveWorkerGuard(&active_workers);
                     loop {
-                        let next_item = pending
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let Some((orig_idx, ir, meta)) = next_item else {
+                        let next_item = {
+                            let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+                            q.pop_front().map(|item| {
+                                let slot = dispatch_else.fetch_add(1, AtomicOrdering::Relaxed);
+                                (slot, item)
+                            })
+                        };
+                        let Some((slot, (orig_idx, ir, meta))) = next_item else {
                             break;
                         };
                         let active = active_workers.load(AtomicOrdering::Acquire).max(1);
-                        let intra_threads = (total_budget / active).clamp(1, 8);
+                        let intra_threads = balanced_intra_threads(total_budget, active, slot);
                         let part_name = format!("{krate}.{prefix}{orig_idx}");
                         let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
                         let res = (|| -> Result<CompiledModule, String> {
@@ -11527,5 +11619,26 @@ mod tests {
         {
             assert!(find(sig_name).address_significant, "{sig_name}");
         }
+    }
+
+    #[test]
+    fn balanced_intra_threads_distributes_remainder_cores() {
+        let dist: Vec<usize> = (0..6)
+            .map(|slot| balanced_intra_threads(10, 6, slot))
+            .collect();
+        assert_eq!(dist, vec![2, 2, 2, 2, 1, 1]);
+        assert_eq!(dist.iter().sum::<usize>(), 10);
+        assert_eq!(balanced_intra_threads(10, 1, 0), 8);
+        assert_eq!(balanced_intra_threads(1, 4, 0), 1);
+        assert_eq!(balanced_intra_threads(1, 4, 3), 1);
+    }
+
+    #[test]
+    fn is_safe_anon_rodata_name_accepts_anon_and_dot_l_prefixes() {
+        assert!(is_safe_anon_rodata_name("anon.0123456789abcdef.0.llvm.1"));
+        assert!(is_safe_anon_rodata_name(".L__unnamed_1"));
+        assert!(is_safe_anon_rodata_name("__wz_shrod_deadbeef"));
+        assert!(!is_safe_anon_rodata_name("USER_STATIC"));
+        assert!(!is_safe_anon_rodata_name("my_static"));
     }
 }

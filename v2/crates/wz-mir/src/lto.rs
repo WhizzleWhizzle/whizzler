@@ -1085,6 +1085,7 @@ pub fn merge_ir_modules_with_externs(
             let target_fid = merged_funcs_by_name[&f.name];
             let mut remapped = f.clone();
             remapped.id = target_fid;
+            remapped.compact_aux_tables();
             remap_function_globals(&mut remapped, f_map, d_map);
 
             // Internalize non-exported definitions when an export set is provided.
@@ -2628,7 +2629,6 @@ fn canonicalize_func_for_dedup(
     enc.signature(&func.sig);
     enc.calling_conv(func.meta.calling_conv);
     enc.cpu_features(func.meta.target_features);
-    enc.bool(func.meta.cold);
     enc.bool(func.meta.no_inline);
     enc.visibility(func.meta.visibility);
     enc.bool(func.meta.address_significant);
@@ -2711,17 +2711,47 @@ fn canonicalize_func_for_dedup(
         canon_bb.get(bb.index()).copied().flatten()
     };
 
+    // Canonicalize only semantic `RegionKind::EhScope` regions so non-semantic
+    // `Loop`/`Cold` regions never block cross-partition function deduplication.
+    let mut eh_entries: Vec<(u32, bool, usize)> = Vec::new();
+    for (ri, reg) in func.regions.iter().enumerate() {
+        if let RegionKind::EhScope {
+            pad_inst,
+            is_funclet,
+        } = reg.kind
+        {
+            let ci = canon_inst.get(pad_inst.index()).copied().unwrap_or(u32::MAX);
+            if ci == u32::MAX {
+                return None;
+            }
+            eh_entries.push((ci, is_funclet, ri));
+        }
+    }
+    eh_entries.sort_unstable();
+    let mut eh_region_map: Vec<u32> = vec![u32::MAX; func.regions.len()];
+    for (new_idx, &(_, _, orig_ri)) in eh_entries.iter().enumerate() {
+        eh_region_map[orig_ri] = new_idx as u32;
+    }
+    let map_eh_region = |mut rid: wz_ir::RegionId| -> u32 {
+        let mut steps = 0usize;
+        let max_steps = func.regions.len();
+        while rid.is_valid() && rid.index() < func.regions.len() && steps < max_steps {
+            let mapped = eh_region_map[rid.index()];
+            if mapped != u32::MAX {
+                return mapped;
+            }
+            rid = func.regions[rid.index()].parent;
+            steps += 1;
+        }
+        u32::MAX
+    };
+
     // 3. Emit exact slot count, blocks, flags, and instruction sequences.
     enc.u32(func.slots.len() as u32);
     enc.u32(order.len() as u32);
     for &bb in &order {
         let blk = &func.blocks[bb.index()];
-        enc.bool(blk.cold);
-        enc.u32(if blk.region.is_valid() {
-            blk.region.index() as u32
-        } else {
-            u32::MAX
-        });
+        enc.u32(map_eh_region(blk.region));
 
         let insts: Vec<_> = func.block_insts(bb).collect();
         enc.u32(insts.len() as u32);
@@ -3076,78 +3106,14 @@ fn canonicalize_func_for_dedup(
         enc.bool(addr_taken);
     }
 
-    // 5. Regions, branch weights, and value ranges.
-    enc.u32(func.regions.len() as u32);
-    for reg in &func.regions {
-        enc.u32(if reg.parent.is_valid() {
-            reg.parent.index() as u32
-        } else {
-            u32::MAX
-        });
-        match &reg.kind {
-            RegionKind::Loop {
-                header,
-                latches,
-                depth,
-            } => {
-                enc.u8(0);
-                enc.u32(map_bb(header.raw())?);
-                enc.u16(*depth);
-                let mut clatches: Vec<u32> = Vec::with_capacity(latches.len());
-                for &l in latches {
-                    clatches.push(map_bb(l.raw())?);
-                }
-                clatches.sort_unstable();
-                enc.u32(clatches.len() as u32);
-                for cl in clatches {
-                    enc.u32(cl);
-                }
-            }
-            RegionKind::Cold => {
-                enc.u8(1);
-            }
-            RegionKind::EhScope {
-                pad_inst,
-                is_funclet,
-            } => {
-                enc.u8(2);
-                let ci = canon_inst.get(pad_inst.index()).copied().unwrap_or(u32::MAX);
-                if ci == u32::MAX {
-                    return None;
-                }
-                enc.u32(ci);
-                enc.bool(*is_funclet);
-            }
-        }
-    }
-
-    let mut bws: Vec<(u32, u32, u32)> = Vec::with_capacity(func.branch_weights.len());
-    for &(bb, tw, fw) in &func.branch_weights {
-        if let Some(cbb) = canon_bb.get(bb.index()).copied().flatten() {
-            bws.push((cbb, tw, fw));
-        }
-    }
-    bws.sort_unstable();
-    enc.u32(bws.len() as u32);
-    for (cbb, tw, fw) in bws {
-        enc.u32(cbb);
-        enc.u32(tw);
-        enc.u32(fw);
-    }
-
-    let mut vrs: Vec<(u32, u128, u128)> = Vec::with_capacity(func.value_ranges.len());
-    for &(vid, vr) in &func.value_ranges {
-        let cv = map_val(vid.raw());
-        if cv != u32::MAX {
-            vrs.push((cv, vr.lo, vr.hi));
-        }
-    }
-    vrs.sort_unstable();
-    enc.u32(vrs.len() as u32);
-    for (cv, lo, hi) in vrs {
-        enc.u32(cv);
-        enc.u128(lo);
-        enc.u128(hi);
+    // 5. Semantic EH-scope regions only (`Loop`/`Cold` regions, `branch_weights`, and
+    //    `value_ranges` are excluded so identical bodies dedup cleanly; winners clear
+    //    `value_ranges` and propagate non-cold status).
+    enc.u32(eh_entries.len() as u32);
+    for &(ci, is_funclet, orig_ri) in &eh_entries {
+        enc.u32(map_eh_region(func.regions[orig_ri].parent));
+        enc.u32(ci);
+        enc.bool(is_funclet);
     }
 
     Some(enc.buf)
@@ -3409,7 +3375,7 @@ fn canonicalize_rodata_relocs(
     did: DataId,
     d: &wz_ir::DataObject,
     alias_ids: &FxHashSet<DataId>,
-    local_sym_names: &FxHashSet<String>,
+    local_sym_names: &FxHashSet<&str>,
 ) -> Option<Vec<CanonDataReloc>> {
     let ptr_bytes = ir.target.pointer_bytes() as u64;
     let mut out = Vec::with_capacity(d.relocs.len());
@@ -3492,170 +3458,236 @@ pub fn dedup_cross_partition_rodata(partitions: &mut [(Module, WzModuleMeta)]) -
     if partitions.len() < 2 {
         return 0;
     }
-    let mut reserved_names: FxHashSet<String> = FxHashSet::default();
-    let mut local_sym_names: FxHashSet<String> = FxHashSet::default();
-    for (ir, meta) in partitions.iter() {
-        let alias_links: FxHashMap<DataId, Linkage> = meta
-            .data_aliases
-            .iter()
-            .map(|&(aid, _, l, _)| (aid, l))
-            .collect();
-        for f in &ir.functions {
-            reserved_names.insert(f.name.clone());
-            if is_local_linkage(f.meta.linkage) {
-                local_sym_names.insert(f.name.clone());
-            }
-        }
-        for a in &ir.aliases {
-            reserved_names.insert(a.name.clone());
-            if is_local_linkage(a.linkage) {
-                local_sym_names.insert(a.name.clone());
-            }
-        }
-        for e in &ir.extern_funcs {
-            reserved_names.insert(e.name.clone());
-        }
-        for (di, d) in ir.data_objects.iter().enumerate() {
-            reserved_names.insert(d.name.clone());
-            let did = DataId::from_usize(di);
-            let is_alias = alias_links.contains_key(&did);
-            if meta.extern_data.contains(&did) && !is_alias {
-                continue;
-            }
-            let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
-            if is_local_linkage(eff_link) {
-                local_sym_names.insert(d.name.clone());
-            }
-        }
+    struct RodataCandidate {
+        pi: usize,
+        di: usize,
+        len: usize,
+        digest: [u8; 32],
+        canon_relocs: Vec<CanonDataReloc>,
     }
 
-    let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize, Vec<CanonDataReloc>)>> =
-        FxHashMap::default();
-    let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
-    for (pi, (ir, meta)) in partitions.iter().enumerate() {
-        let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
-        for &(aid, tid, _, _) in &meta.data_aliases {
-            alias_ids.insert(aid);
-            alias_ids.insert(tid);
-        }
-        let used_set: FxHashSet<&str> = meta.used_symbols.iter().map(String::as_str).collect();
-        let has_global_asm = !ir.global_asm.is_empty();
-        for (di, d) in ir.data_objects.iter().enumerate() {
-            let did = DataId::from_usize(di);
-            let has_relocs = !d.relocs.is_empty();
-            let name_ok = if has_relocs {
-                is_safe_anon_rodata_name(&d.name)
-            } else {
-                is_unnamed_dedup_rodata_name(&d.name)
-            };
-            if !is_local_linkage(d.linkage)
-                || d.writable
-                || d.section != DataSection::Rodata
-                || d.bytes.len() < 8
-                || meta.extern_data.contains(&did)
-                || alias_ids.contains(&did)
-                || used_set.contains(d.name.as_str())
-                || meta.data_link_sections.contains_key(&did)
-                || !name_ok
-                || (has_global_asm
-                    && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
-            {
-                continue;
-            }
-            let canon_relocs = if has_relocs {
-                let Some(cr) = canonicalize_rodata_relocs(
-                    ir,
-                    meta,
-                    did,
-                    d,
-                    &alias_ids,
-                    &local_sym_names,
-                ) else {
-                    continue;
-                };
-                cr
-            } else {
-                Vec::new()
-            };
-            let digest = if canon_relocs.is_empty() {
-                *blake3::hash(&d.bytes).as_bytes()
-            } else {
-                let mut h = blake3::Hasher::new();
-                h.update(&[1u8]);
-                h.update(&(d.bytes.len() as u64).to_le_bytes());
-                h.update(&d.bytes);
-                h.update(&(canon_relocs.len() as u64).to_le_bytes());
-                for r in &canon_relocs {
-                    h.update(&r.offset.to_le_bytes());
-                    h.update(&[r.kind, u8::from(r.is_data)]);
-                    h.update(&r.addend.to_le_bytes());
-                    h.update(&(r.target_name.len() as u64).to_le_bytes());
-                    h.update(r.target_name.as_bytes());
-                }
-                *h.finalize().as_bytes()
-            };
-            let key = (d.bytes.len(), digest);
-            if let Some(members) = hash_groups.get_mut(&key) {
-                members.push((pi, di, canon_relocs));
-            } else {
-                hash_groups.insert(key, vec![(pi, di, canon_relocs)]);
-                group_order.push(key);
-            }
-        }
-    }
-
-    let mut promoted: Vec<(usize, usize, String, u32)> = Vec::new();
-    let mut replaced: Vec<(usize, usize, String, u32)> = Vec::new();
-    for key in group_order {
-        let members = &hash_groups[&key];
-        if members.len() < 2 {
-            continue;
-        }
-        // Group strictly by exact bytes and canonicalized relocs so a hash collision
-        // could never merge distinct payloads or relocation targets.
-        let mut exact_clusters: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-        for (mi, (pi, di, relocs)) in members.iter().enumerate() {
-            let bytes = partitions[*pi].0.data_objects[*di].bytes.as_slice();
-            if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
-                let (p0, d0, m0) = c[0];
-                partitions[p0].0.data_objects[d0].bytes.as_slice() == bytes
-                    && members[m0].2 == *relocs
-            }) {
-                cluster.push((*pi, *di, mi));
-            } else {
-                exact_clusters.push(vec![(*pi, *di, mi)]);
-            }
-        }
-
-        let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
-        let hex16 = &digest_hex[..16];
-        for cluster in exact_clusters {
-            let (p_can, d_can, _) = cluster[0];
-            if !cluster.iter().any(|&(pi, _, _)| pi != p_can) {
-                continue;
-            }
-            let max_align = cluster
+    let (promoted, replaced): (
+        Vec<(usize, usize, String, u32)>,
+        Vec<(usize, usize, String, u32)>,
+    ) = {
+        let parts_ref: &[(Module, WzModuleMeta)] = &*partitions;
+        let mut reserved_names: FxHashSet<&str> = FxHashSet::default();
+        let mut local_sym_names: FxHashSet<&str> = FxHashSet::default();
+        for (ir, meta) in parts_ref.iter() {
+            let alias_links: FxHashMap<DataId, Linkage> = meta
+                .data_aliases
                 .iter()
-                .map(|&(pi, di, _)| partitions[pi].0.data_objects[di].align)
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let mut cand = format!("__wz_shrod_{hex16}");
-            let mut suffix = 1u32;
-            while !reserved_names.insert(cand.clone()) {
-                cand = format!("__wz_shrod_{hex16}_{suffix}");
-                suffix += 1;
+                .map(|&(aid, _, l, _)| (aid, l))
+                .collect();
+            for f in &ir.functions {
+                reserved_names.insert(f.name.as_str());
+                if is_local_linkage(f.meta.linkage) {
+                    local_sym_names.insert(f.name.as_str());
+                }
             }
-            promoted.push((p_can, d_can, cand.clone(), max_align));
-            let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
-            for &(pi, di, _) in &cluster[1..] {
-                if pi == p_can || !redirected_parts.insert(pi) {
+            for a in &ir.aliases {
+                reserved_names.insert(a.name.as_str());
+                if is_local_linkage(a.linkage) {
+                    local_sym_names.insert(a.name.as_str());
+                }
+            }
+            for e in &ir.extern_funcs {
+                reserved_names.insert(e.name.as_str());
+            }
+            for (di, d) in ir.data_objects.iter().enumerate() {
+                reserved_names.insert(d.name.as_str());
+                let did = DataId::from_usize(di);
+                let is_alias = alias_links.contains_key(&did);
+                if meta.extern_data.contains(&did) && !is_alias {
                     continue;
                 }
-                replaced.push((pi, di, cand.clone(), max_align));
+                let eff_link = alias_links.get(&did).copied().unwrap_or(d.linkage);
+                if is_local_linkage(eff_link) {
+                    local_sym_names.insert(d.name.as_str());
+                }
             }
         }
-    }
+
+        let local_sym_ref = &local_sym_names;
+        let collect_part = |pi: usize| -> Vec<RodataCandidate> {
+            let (ir, meta) = &parts_ref[pi];
+            let mut alias_ids: FxHashSet<DataId> = FxHashSet::default();
+            for &(aid, tid, _, _) in &meta.data_aliases {
+                alias_ids.insert(aid);
+                alias_ids.insert(tid);
+            }
+            let used_set: FxHashSet<&str> = meta.used_symbols.iter().map(String::as_str).collect();
+            let has_global_asm = !ir.global_asm.is_empty();
+            let mut cands: Vec<RodataCandidate> = Vec::new();
+            for (di, d) in ir.data_objects.iter().enumerate() {
+                let did = DataId::from_usize(di);
+                let has_relocs = !d.relocs.is_empty();
+                let name_ok = if has_relocs {
+                    is_safe_anon_rodata_name(&d.name)
+                } else {
+                    is_unnamed_dedup_rodata_name(&d.name)
+                };
+                if !is_local_linkage(d.linkage)
+                    || d.writable
+                    || d.section != DataSection::Rodata
+                    || d.bytes.len() < 8
+                    || meta.extern_data.contains(&did)
+                    || alias_ids.contains(&did)
+                    || used_set.contains(d.name.as_str())
+                    || meta.data_link_sections.contains_key(&did)
+                    || !name_ok
+                    || (has_global_asm
+                        && ir.global_asm.iter().any(|asm| asm.contains(d.name.as_str())))
+                {
+                    continue;
+                }
+                let canon_relocs = if has_relocs {
+                    let Some(cr) = canonicalize_rodata_relocs(
+                        ir,
+                        meta,
+                        did,
+                        d,
+                        &alias_ids,
+                        local_sym_ref,
+                    ) else {
+                        continue;
+                    };
+                    cr
+                } else {
+                    Vec::new()
+                };
+                let digest = if canon_relocs.is_empty() {
+                    *blake3::hash(&d.bytes).as_bytes()
+                } else {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&[1u8]);
+                    h.update(&(d.bytes.len() as u64).to_le_bytes());
+                    h.update(&d.bytes);
+                    h.update(&(canon_relocs.len() as u64).to_le_bytes());
+                    for r in &canon_relocs {
+                        h.update(&r.offset.to_le_bytes());
+                        h.update(&[r.kind, u8::from(r.is_data)]);
+                        h.update(&r.addend.to_le_bytes());
+                        h.update(&(r.target_name.len() as u64).to_le_bytes());
+                        h.update(r.target_name.as_bytes());
+                    }
+                    *h.finalize().as_bytes()
+                };
+                cands.push(RodataCandidate {
+                    pi,
+                    di,
+                    len: d.bytes.len(),
+                    digest,
+                    canon_relocs,
+                });
+            }
+            cands
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(parts_ref.len())
+            .max(1);
+        let chunk_size = parts_ref.len().div_ceil(workers);
+        let collect_part_ref = &collect_part;
+        let part_batches: Vec<Vec<RodataCandidate>> = if workers >= 2 {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk_start in (0..parts_ref.len()).step_by(chunk_size) {
+                    let chunk_end = (chunk_start + chunk_size).min(parts_ref.len());
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for pi in chunk_start..chunk_end {
+                            local.extend(collect_part_ref(pi));
+                        }
+                        local
+                    }));
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(h.join().expect("rodata dedup hash worker panicked"));
+                }
+                out
+            })
+        } else {
+            vec![(0..parts_ref.len()).flat_map(collect_part_ref).collect()]
+        };
+
+        let mut hash_groups: FxHashMap<(usize, [u8; 32]), Vec<(usize, usize, Vec<CanonDataReloc>)>> =
+            FxHashMap::default();
+        let mut group_order: Vec<(usize, [u8; 32])> = Vec::new();
+        for batch in part_batches {
+            for c in batch {
+                let key = (c.len, c.digest);
+                if let Some(members) = hash_groups.get_mut(&key) {
+                    members.push((c.pi, c.di, c.canon_relocs));
+                } else {
+                    hash_groups.insert(key, vec![(c.pi, c.di, c.canon_relocs)]);
+                    group_order.push(key);
+                }
+            }
+        }
+
+        let mut allocated_names: FxHashSet<String> = FxHashSet::default();
+        let mut promoted: Vec<(usize, usize, String, u32)> = Vec::new();
+        let mut replaced: Vec<(usize, usize, String, u32)> = Vec::new();
+        for key in group_order {
+            let members = &hash_groups[&key];
+            if members.len() < 2 {
+                continue;
+            }
+            // Group strictly by exact bytes and canonicalized relocs so a hash collision
+            // could never merge distinct payloads or relocation targets.
+            let mut exact_clusters: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+            for (mi, (pi, di, relocs)) in members.iter().enumerate() {
+                let bytes = parts_ref[*pi].0.data_objects[*di].bytes.as_slice();
+                if let Some(cluster) = exact_clusters.iter_mut().find(|c| {
+                    let (p0, d0, m0) = c[0];
+                    parts_ref[p0].0.data_objects[d0].bytes.as_slice() == bytes
+                        && members[m0].2 == *relocs
+                }) {
+                    cluster.push((*pi, *di, mi));
+                } else {
+                    exact_clusters.push(vec![(*pi, *di, mi)]);
+                }
+            }
+
+            let digest_hex = blake3::Hash::from_bytes(key.1).to_hex();
+            let hex16 = &digest_hex[..16];
+            for cluster in exact_clusters {
+                let (p_can, d_can, _) = cluster[0];
+                if !cluster.iter().any(|&(pi, _, _)| pi != p_can) {
+                    continue;
+                }
+                let max_align = cluster
+                    .iter()
+                    .map(|&(pi, di, _)| parts_ref[pi].0.data_objects[di].align)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let mut cand = format!("__wz_shrod_{hex16}");
+                let mut suffix = 1u32;
+                while reserved_names.contains(cand.as_str())
+                    || allocated_names.contains(cand.as_str())
+                {
+                    cand = format!("__wz_shrod_{hex16}_{suffix}");
+                    suffix += 1;
+                }
+                allocated_names.insert(cand.clone());
+                promoted.push((p_can, d_can, cand.clone(), max_align));
+                let mut redirected_parts: FxHashSet<usize> = FxHashSet::default();
+                for &(pi, di, _) in &cluster[1..] {
+                    if pi == p_can || !redirected_parts.insert(pi) {
+                        continue;
+                    }
+                    replaced.push((pi, di, cand.clone(), max_align));
+                }
+            }
+        }
+        (promoted, replaced)
+    };
 
     for (p_can, d_can, canon_name, max_align) in promoted {
         let obj = &mut partitions[p_can].0.data_objects[d_can];
@@ -3792,6 +3824,7 @@ fn dedup_rust_locals_inner(
     // unblocks callers referencing them in later rounds.
     for _round in 0..MAX_DEDUP_ROUNDS {
         let mut promoted: Vec<((usize, usize), String)> = Vec::new();
+        let mut warm_winners: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
         {
             if !post_opt_mode && !rust_local_counts.values().any(|&c| c >= 2) {
@@ -4003,6 +4036,9 @@ fn dedup_rust_locals_inner(
                                     cand
                                 }
                             };
+                            if !inputs[m_idx].ir.functions[fi].meta.cold {
+                                warm_winners.insert((*m_can, *fi_can));
+                            }
                             removed.entry(m_idx).or_default().insert(fi, canon_name);
                         }
                     }
@@ -4041,6 +4077,12 @@ fn dedup_rust_locals_inner(
             f.name = canon_name;
             f.meta.linkage = Linkage::External;
             f.meta.visibility = wz_ir::Visibility::Hidden;
+            // Clear value ranges (matching `BisimulationIcfPass`) and preserve non-cold
+            // status whenever any merged duplicate was warm.
+            f.value_ranges.clear();
+            if warm_winners.contains(&(m_can, fi_can)) {
+                f.meta.cold = false;
+            }
         }
 
         for (m_idx, mut removed_map) in removed {
@@ -4257,6 +4299,173 @@ pub fn merge_lto_modules(
     internalize_non_roots: Option<&HashSet<String>>,
 ) -> Result<(Module, WzModuleMeta), String> {
     merge_lto_modules_inner(inputs, internalize_non_roots, false)
+}
+
+/// Merges post-late FatLTO partitions into a single whole-program `(Module, WzModuleMeta)`,
+/// disambiguating any colliding local symbols created by late passes, resolving
+/// `AvailableExternally` stubs/references to their canonical owners, preserving all side
+/// tables (`extern_data`, `fn_link_sections`, `data_link_sections`, `fn_aligns`,
+/// `data_aliases`, `used_symbols`, `global_asm`), and internalizing non-root definitions.
+pub fn merge_post_late_partitions(
+    partitions: Vec<(Module, WzModuleMeta)>,
+    external_roots: &HashSet<String>,
+) -> Result<(Module, WzModuleMeta), String> {
+    const X86_V3_PROBE_NAME: &str = "__wz_x86_64_v3_probe";
+    const X86_V3_STATE_NAME: &str = "__wz_x86_64_v3_state";
+
+    let Some(target) = partitions.first().map(|(ir, _)| ir.target) else {
+        return Err("cannot merge empty list of post-late partitions".to_owned());
+    };
+    let mut inputs: Vec<LtoInputModule> = partitions
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (ir, meta))| {
+            !ir.functions.is_empty()
+                || !ir.aliases.is_empty()
+                || !ir.data_objects.is_empty()
+                || !ir.global_asm.is_empty()
+                || !meta.used_symbols.is_empty()
+        })
+        .map(|(idx, (ir, meta))| LtoInputModule {
+            crate_name: format!("p{idx}"),
+            is_local: false,
+            ir,
+            meta,
+        })
+        .collect();
+    if inputs.is_empty() {
+        return Ok((Module::new(target), WzModuleMeta::default()));
+    }
+
+    // Coalesce compiler-synthesized x86_64 multiversion intrinsics (`__wz_x86_64_v3_probe` /
+    // `__wz_x86_64_v3_state`) across partitions before disambiguating colliding internal
+    // names, so `wz-x86_64` and `BisimulationIcfPass` keep matching their exact canonical names.
+    let mut promoted_x86_v3_probe = false;
+    let mut promoted_x86_v3_state = false;
+    for im in &mut inputs {
+        for f in &mut im.ir.functions {
+            if f.name == X86_V3_PROBE_NAME
+                && f.meta.linkage == Linkage::Internal
+                && f.sig.params.is_empty()
+                && f.sig.returns.as_slice() == [TypeId::I32]
+            {
+                f.meta.linkage = Linkage::External;
+                promoted_x86_v3_probe = true;
+            }
+        }
+        for (di, d) in im.ir.data_objects.iter_mut().enumerate() {
+            let did = DataId::from_usize(di);
+            if d.name == X86_V3_STATE_NAME
+                && d.linkage == Linkage::Internal
+                && d.section == DataSection::Bss
+                && d.bytes.len() == 4
+                && d.relocs.is_empty()
+                && !im.meta.extern_data.contains(&did)
+            {
+                d.linkage = Linkage::External;
+                promoted_x86_v3_state = true;
+            }
+        }
+    }
+
+    disambiguate_internal_symbols_inner(&mut inputs, false);
+    let (mut merged_ir, merged_meta) = merge_lto_modules_inner(inputs, Some(external_roots), true)?;
+    if promoted_x86_v3_probe {
+        for f in &mut merged_ir.functions {
+            if f.name == X86_V3_PROBE_NAME {
+                f.meta.linkage = Linkage::Internal;
+                f.meta.visibility = Visibility::Hidden;
+            }
+        }
+    }
+    if promoted_x86_v3_state {
+        for d in &mut merged_ir.data_objects {
+            if d.name == X86_V3_STATE_NAME {
+                d.linkage = Linkage::Internal;
+                d.visibility = Visibility::Hidden;
+            }
+        }
+    }
+    Ok((merged_ir, merged_meta))
+}
+
+/// Runs [`merge_post_late_partitions`] followed by a single whole-program
+/// `BisimulationIcfPass` (preserving `used_symbols`, `fn_link_sections`, and `fn_aligns`)
+/// and whole-program GC / re-internalization across the merged FatLTO module.
+pub fn merge_and_icf_post_late_partitions(
+    partitions: Vec<(Module, WzModuleMeta)>,
+    external_roots: &HashSet<String>,
+    ext_roots_fx: &FxHashSet<String>,
+    opt_level: OptLevel,
+    threads: usize,
+) -> Result<(Module, WzModuleMeta), String> {
+    let (mut merged_ir, mut merged_meta) = merge_post_late_partitions(partitions, external_roots)?;
+    if opt_level != OptLevel::None {
+        let has_meta = !merged_meta.used_symbols.is_empty()
+            || !merged_meta.fn_link_sections.is_empty()
+            || !merged_meta.fn_aligns.is_empty();
+        let mut saved_sections: Vec<(String, String)> = Vec::new();
+        let mut saved_aligns: Vec<(String, u32)> = Vec::new();
+        let mut pinned_names: FxHashSet<String> = FxHashSet::default();
+        if has_meta {
+            let used_set: HashSet<&str> =
+                merged_meta.used_symbols.iter().map(String::as_str).collect();
+            for func in &mut merged_ir.functions {
+                let mut pin = used_set.contains(func.name.as_str());
+                if let Some(sec) = merged_meta.fn_link_sections.get(&func.id) {
+                    saved_sections.push((func.name.clone(), sec.clone()));
+                    pin = true;
+                }
+                if let Some(&align) = merged_meta.fn_aligns.get(&func.id) {
+                    saved_aligns.push((func.name.clone(), align));
+                    pin = true;
+                }
+                if pin && !func.meta.pin_identity {
+                    func.meta.pin_identity = true;
+                    pinned_names.insert(func.name.clone());
+                }
+            }
+        }
+        let icf_cfg =
+            wz_opt::pipeline::OptPipelineConfig::for_level(opt_level, merged_ir.target)
+                .with_threads(threads.max(1));
+        let mut cache = wz_opt::pipeline::AnalysisCache::new();
+        let icf_res = {
+            use wz_opt::pipeline::ModulePass;
+            wz_opt::passes::BisimulationIcfPass.run(&mut merged_ir, &icf_cfg, &mut cache, None)
+        };
+        if has_meta {
+            let mut name_to_fid: FxHashMap<&str, FuncId> =
+                FxHashMap::with_capacity_and_hasher(merged_ir.functions.len(), Default::default());
+            for func in &mut merged_ir.functions {
+                if pinned_names.contains(func.name.as_str()) {
+                    func.meta.pin_identity = false;
+                }
+                name_to_fid.insert(func.name.as_str(), func.id);
+            }
+            if !saved_sections.is_empty() {
+                merged_meta.fn_link_sections.clear();
+                for (name, sec) in saved_sections {
+                    if let Some(&fid) = name_to_fid.get(name.as_str()) {
+                        merged_meta.fn_link_sections.insert(fid, sec);
+                    }
+                }
+            }
+            if !saved_aligns.is_empty() {
+                merged_meta.fn_aligns.clear();
+                for (name, align) in saved_aligns {
+                    if let Some(&fid) = name_to_fid.get(name.as_str()) {
+                        merged_meta.fn_aligns.insert(fid, align);
+                    }
+                }
+            }
+        }
+        icf_res.map_err(|e| format!("post-late FatLTO global ICF failed: {e}"))?;
+    }
+    let mut single = [(merged_ir, merged_meta)];
+    let _ = gc_and_reinternalize_partitions(&mut single, ext_roots_fx);
+    let [(final_ir, final_meta)] = single;
+    Ok((final_ir, final_meta))
 }
 
 fn merge_lto_modules_inner(
@@ -4586,6 +4795,7 @@ fn merge_lto_modules_inner(
                 ),
             );
             remapped.id = target_fid;
+            remapped.compact_aux_tables();
             remap_function_globals(&mut remapped, f_map, d_map);
 
             if exp_roots.is_some()
@@ -10183,5 +10393,325 @@ mod tests {
         assert!(!inputs[0].ir.defined_func(thin_ok).unwrap().meta.address_significant);
         assert!(inputs[0].ir.defined_func(thin_pinned).unwrap().meta.address_significant);
         assert!(inputs[0].ir.defined_func(c_fn).unwrap().meta.address_significant);
+    }
+
+    #[test]
+    fn merge_and_icf_post_late_partitions_resolves_avail_ext_disambiguates_and_runs_icf() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let shared_bytes: Vec<u8> = (10u8..26u8).collect();
+
+        let mk_add_fn = |ir: &mut Module, name: &str, k: u128, linkage: Linkage| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = linkage;
+            f.meta.address_significant = false;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let c = b.const_int(TypeId::I64, k);
+            let s = b.add(p0, c);
+            b.ret(&[s]);
+            b.finish();
+            fid
+        };
+
+        // Partition 0: canonical hidden External rodata, colliding internal helper,
+        // `main` root, and a function `dup_a` identical to partition 1's `dup_b`.
+        let mut p0 = Module::new(target);
+        let p0_shared =
+            p0.add_data_object("__wz_shrod_deadbeef", 16, DataSection::Rodata, shared_bytes.clone());
+        p0.data_objects[p0_shared.index()].linkage = Linkage::External;
+        p0.data_objects[p0_shared.index()].visibility = Visibility::Hidden;
+
+        let p0_priv = mk_add_fn(&mut p0, "priv_helper", 11, Linkage::Internal);
+        let p0_dup = mk_add_fn(&mut p0, "_RNvCs1_test5dup_a", 42, Linkage::Internal);
+        let p0_aligned = mk_add_fn(&mut p0, "_RNvCs1_test7aligned", 42, Linkage::Internal);
+        let p0_ext_other = p0.declare_extern_func("_RNvCs1_test5dup_b", sig.clone());
+        let p0_ext_p1_entry = p0.declare_extern_func("p1_entry", sig.clone());
+        let main_id = p0.define_function("main", sig.clone(), None);
+        {
+            let f = p0.defined_func_mut(main_id).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            let dp = b.addr_of_data(p0_shared);
+            let lv = b.load(dp, TypeId::I64, 8);
+            let r1 = b.add(p, lv);
+            let r2 = b.call(p0_priv, &[r1], TypeId::I64, None, None).unwrap();
+            let r3 = b.call(p0_dup, &[r2], TypeId::I64, None, None).unwrap();
+            let r4 = b.call(p0_aligned, &[r3], TypeId::I64, None, None).unwrap();
+            let r5 = b.call(p0_ext_other, &[r4], TypeId::I64, None, None).unwrap();
+            let r6 = b.call(p0_ext_p1_entry, &[r5], TypeId::I64, None, None).unwrap();
+            b.ret(&[r6]);
+            b.finish();
+        }
+        let mut m0 = WzModuleMeta {
+            module_name: "k.wz_lto_p0".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        m0.fn_aligns.insert(p0_aligned, 32);
+
+        // Partition 1: AvailableExternally copy of `__wz_shrod_deadbeef`, colliding internal
+        // helper with different body, `dup_b` (identical to `dup_a`), an AvailableExternally
+        // function stub, and a dead External function.
+        let mut p1 = Module::new(target);
+        let p1_shared =
+            p1.add_data_object("__wz_shrod_deadbeef", 16, DataSection::Rodata, shared_bytes);
+        p1.data_objects[p1_shared.index()].linkage = Linkage::AvailableExternally;
+        p1.data_objects[p1_shared.index()].visibility = Visibility::Hidden;
+
+        let p1_priv = mk_add_fn(&mut p1, "priv_helper", 99, Linkage::Internal);
+        let p1_dup = mk_add_fn(&mut p1, "_RNvCs1_test5dup_b", 42, Linkage::External);
+        let _p1_avail_fn = mk_add_fn(&mut p1, "main", 7, Linkage::AvailableExternally);
+        let _p1_dead = mk_add_fn(&mut p1, "dead_cross_fn", 123, Linkage::External);
+        let p1_entry = p1.define_function("p1_entry", sig, None);
+        {
+            let f = p1.defined_func_mut(p1_entry).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            let dp = b.addr_of_data(p1_shared);
+            let lv = b.load(dp, TypeId::I64, 8);
+            let r1 = b.add(p, lv);
+            let r2 = b.call(p1_priv, &[r1], TypeId::I64, None, None).unwrap();
+            let r3 = b.call(p1_dup, &[r2], TypeId::I64, None, None).unwrap();
+            b.ret(&[r3]);
+            b.finish();
+        }
+        let mut m1 = WzModuleMeta {
+            module_name: "k.wz_lto_p1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        m1.extern_data.insert(p1_shared);
+
+        // Partition 2: empty partition should be ignored cleanly.
+        let p2 = Module::new(target);
+        let m2 = WzModuleMeta::default();
+
+        let ext_roots: HashSet<String> = ["main".to_owned()].into_iter().collect();
+        let ext_roots_fx: FxHashSet<String> = ext_roots.iter().cloned().collect();
+        let (merged, merged_meta) = merge_and_icf_post_late_partitions(
+            vec![(p0, m0), (p1, m1), (p2, m2)],
+            &ext_roots,
+            &ext_roots_fx,
+            OptLevel::Default,
+            2,
+        )
+        .expect("post-late merge + global ICF must succeed");
+
+        verify_module(&merged).expect("merged post-late module must verify");
+        assert!(merged.extern_funcs.is_empty());
+        assert!(
+            merged_meta.extern_data.is_empty(),
+            "AvailableExternally rodata must resolve to canonical owner"
+        );
+        assert!(
+            merged.functions.iter().all(|f| f.name != "dead_cross_fn"),
+            "dead cross-partition function must be GC'd"
+        );
+        assert!(
+            merged.functions.iter().all(|f| f.meta.linkage != Linkage::AvailableExternally),
+            "AvailableExternally function stub must be dropped"
+        );
+        // Both distinct colliding internal `priv_helper` definitions survive with unique names.
+        assert_eq!(
+            merged
+                .functions
+                .iter()
+                .filter(|f| f.name.starts_with("priv_helper"))
+                .count(),
+            2
+        );
+        // Global BisimulationIcfPass merges cross-partition identical `dup_a`/`dup_b` into 1
+        // while keeping `fn_aligns`-pinned `_RNvCs1_test7aligned` intact and remapped.
+        assert_eq!(
+            merged
+                .functions
+                .iter()
+                .filter(|f| f.name.starts_with("_RNvCs1_test5dup_"))
+                .count(),
+            1,
+            "cross-partition identical dup_a and dup_b must fold under global ICF"
+        );
+        let aligned_fid = merged
+            .functions
+            .iter()
+            .find(|f| f.name == "_RNvCs1_test7aligned")
+            .expect("fn_aligns-pinned function must survive")
+            .id;
+        assert_eq!(merged_meta.fn_aligns.get(&aligned_fid), Some(&32));
+        assert_eq!(
+            merged
+                .functions
+                .iter()
+                .find(|f| f.name == "p1_entry")
+                .unwrap()
+                .meta
+                .linkage,
+            Linkage::Internal
+        );
+        let shrod = merged
+            .data_objects
+            .iter()
+            .find(|d| d.name == "__wz_shrod_deadbeef")
+            .expect("canonical shared rodata must survive");
+        assert_eq!(shrod.linkage, Linkage::Internal);
+        assert!(!shrod.bytes.is_empty());
+    }
+
+    #[test]
+    fn dedup_cross_partition_rodata_parallel_is_deterministic() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let make_parts = || {
+            (0..8usize)
+                .map(|pi| {
+                    let mut ir = Module::new(target);
+                    for k in 0..4u8 {
+                        let bytes: Vec<u8> = (0u8..24u8).map(|b| b.wrapping_add(k * 17)).collect();
+                        let did = ir.add_data_object(
+                            format!("__wz_rodata_p{pi}_{k}"),
+                            if pi % 2 == 0 { 8 } else { 16 },
+                            DataSection::Rodata,
+                            bytes,
+                        );
+                        ir.data_objects[did.index()].linkage = Linkage::Internal;
+                    }
+                    let uniq_bytes: Vec<u8> = vec![pi as u8 + 1; 16];
+                    let uid = ir.add_data_object(
+                        format!("__wz_rodata_uniq_{pi}"),
+                        8,
+                        DataSection::Rodata,
+                        uniq_bytes,
+                    );
+                    ir.data_objects[uid.index()].linkage = Linkage::Internal;
+                    (ir, WzModuleMeta::default())
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut run1 = make_parts();
+        let mut run2 = make_parts();
+        let n1 = dedup_cross_partition_rodata(&mut run1);
+        let n2 = dedup_cross_partition_rodata(&mut run2);
+        // 4 shared payloads across 8 partitions => 7 duplicate replacements each = 28.
+        assert_eq!(n1, 28);
+        assert_eq!(n2, 28);
+        assert_eq!(run1, run2, "parallel rodata dedup must be deterministic");
+        for k in 0..4usize {
+            let can = &run1[0].0.data_objects[k];
+            assert!(can.name.starts_with("__wz_shrod_"));
+            assert_eq!(can.linkage, Linkage::External);
+            assert_eq!(can.align, 16);
+            for pi in 1..8usize {
+                let dup = &run1[pi].0.data_objects[k];
+                assert_eq!(dup.name, can.name);
+                assert_eq!(dup.linkage, Linkage::AvailableExternally);
+                assert!(run1[pi].1.extern_data.contains(&DataId::from_usize(k)));
+            }
+        }
+    }
+
+    #[test]
+    fn dedup_identical_functions_ignores_non_semantic_metadata_and_keeps_eh_scope() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let mk_mod = |m_idx: usize,
+                      fn_name: &str,
+                      cold: bool,
+                      add_hints: bool,
+                      is_funclet: Option<bool>| {
+            let mut ir = Module::new(target);
+            let fid = ir.define_function(fn_name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = Linkage::Internal;
+            f.meta.cold = cold;
+            f.meta.address_significant = false;
+            let mut b = FunctionBuilder::new(f);
+            let bb0 = b.create_block();
+            let bb_t = b.create_block();
+            let bb_f = b.create_block();
+            b.switch_to_block(bb0);
+            let p = b.param(0);
+            let z = b.const_int(TypeId::I64, 0);
+            let cond = b.icmp(wz_ir::ICmpPred::Ne, p, z);
+            b.branch(cond, bb_t, bb_f);
+            b.switch_to_block(bb_t);
+            let one = b.const_int(TypeId::I64, 1);
+            let r_t = b.add(p, one);
+            b.ret(&[r_t]);
+            b.switch_to_block(bb_f);
+            b.ret(&[p]);
+            b.finish();
+            if add_hints {
+                f.blocks[bb_t.index()].cold = true;
+                let cold_rid = wz_ir::RegionId::from_usize(f.regions.len());
+                f.regions.push(wz_ir::Region {
+                    id: cold_rid,
+                    parent: wz_ir::RegionId::INVALID,
+                    kind: RegionKind::Cold,
+                });
+                f.blocks[bb_t.index()].region = cold_rid;
+                f.branch_weights.push((bb0, 1, 99));
+                f.value_ranges.push((p, wz_ir::ValueRange::new(0, 100)));
+            }
+            if let Some(funclet) = is_funclet {
+                let first_inst = f.block_insts(bb_t).next().unwrap();
+                let eh_rid = wz_ir::RegionId::from_usize(f.regions.len());
+                f.regions.push(wz_ir::Region {
+                    id: eh_rid,
+                    parent: wz_ir::RegionId::INVALID,
+                    kind: RegionKind::EhScope {
+                        pad_inst: first_inst,
+                        is_funclet: funclet,
+                    },
+                });
+                f.blocks[bb_t.index()].region = eh_rid;
+            }
+            LtoInputModule {
+                crate_name: format!("c{m_idx}"),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta {
+                    module_name: format!("m{m_idx}"),
+                    ..WzModuleMeta::default()
+                },
+            }
+        };
+
+        // Module 0 is cold with Cold region, branch_weights, and value_ranges;
+        // Module 1 is warm with none of those. They MUST dedup, clearing value_ranges
+        // and preserving non-cold (`cold = false`) on the promoted winner.
+        let mut inputs = vec![
+            mk_mod(0, "_RNvCs1_test6meta_a", true, true, None),
+            mk_mod(1, "_RNvCs1_test6meta_b", false, false, None),
+        ];
+        let removed = dedup_identical_functions(&mut inputs);
+        assert_eq!(removed, 1);
+        let winner = &inputs[0].ir.functions[0];
+        assert!(winner.name.starts_with("__wzdedup_"));
+        assert!(!winner.meta.cold, "merging a warm copy must clear cold");
+        assert!(
+            winner.value_ranges.is_empty(),
+            "merging must clear value_ranges on winner"
+        );
+
+        // Differing `RegionKind::EhScope` flags MUST prevent merging.
+        let mut eh_inputs = vec![
+            mk_mod(0, "_RNvCs1_test4eh_a", false, false, Some(false)),
+            mk_mod(1, "_RNvCs1_test4eh_b", false, false, Some(true)),
+        ];
+        assert_eq!(dedup_identical_functions(&mut eh_inputs), 0);
     }
 }
