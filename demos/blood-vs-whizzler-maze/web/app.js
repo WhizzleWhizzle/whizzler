@@ -222,25 +222,25 @@ function handleResize() {
 // ==================== SILKSCREEN MONO FLOOR LABEL ====================
 function makePlinthLabelMesh(text, accentCss, boardWidth) {
   const canvas = document.createElement('canvas');
-  canvas.width = 768;
-  canvas.height = 104;
+  canvas.width = 920;
+  canvas.height = 124;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  ctx.font = '600 48px "SF Mono", ui-monospace, Menlo, monospace';
+  ctx.font = '700 62px "SF Mono", ui-monospace, Menlo, monospace';
   ctx.textBaseline = 'middle';
   const metrics = ctx.measureText(text);
-  const sq = 16;
-  const gap = 16;
+  const sq = 22;
+  const gap = 18;
   const totalW = sq + gap + metrics.width;
   const startX = (canvas.width - totalW) / 2;
 
   ctx.fillStyle = accentCss;
   ctx.beginPath();
-  ctx.roundRect(startX, canvas.height / 2 - sq / 2, sq, sq, 4);
+  ctx.roundRect(startX, canvas.height / 2 - sq / 2, sq, sq, 5);
   ctx.fill();
 
-  ctx.fillStyle = '#e4e4e7';
+  ctx.fillStyle = '#f4f4f5';
   ctx.fillText(text, startX + sq + gap, canvas.height / 2 + 2);
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -251,7 +251,7 @@ function makePlinthLabelMesh(text, accentCss, boardWidth) {
     transparent: true,
     depthWrite: false,
   });
-  const plateW = Math.min(boardWidth * 0.94, 12.2);
+  const plateW = Math.min(boardWidth * 1.04, 13.6);
   const plateH = plateW * (canvas.height / canvas.width);
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(plateW, plateH), mat);
   mesh.rotation.x = -Math.PI / 2;
@@ -737,7 +737,8 @@ function getCameraPose() {
       }
     }
   }
-  const targetPos = direction.multiplyScalar(distance * 1.04).add(lookAt);
+  const pad = els.stage.classList.contains('record-mode') ? 1.15 : 1.07;
+  const targetPos = direction.multiplyScalar(distance * pad).add(lookAt);
   return {targetPos, lookAt};
 }
 

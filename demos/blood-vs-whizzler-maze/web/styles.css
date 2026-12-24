@@ -471,16 +471,156 @@ body {
   display: block;
 }
 
-/* Deterministic Video Capture Mode (?record=1) */
+/* Deterministic Video Capture Mode (?record=1) — X / broadcast-legible scale */
 #stage.record-mode .top-pills,
 #stage.record-mode .transport-controls,
 #stage.record-mode .restore-dock-btn {
   display: none !important;
 }
 
+#stage.record-mode .top-stack {
+  top: 18px;
+  left: 26px;
+  right: 26px;
+  gap: 12px;
+}
+
+#stage.record-mode .status-strip {
+  padding: 0 8px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #c4c4cc;
+}
+
+#stage.record-mode .status-right {
+  color: #ffffff;
+  font-weight: 700;
+}
+
+#stage.record-mode .telemetry-panel {
+  padding: 18px 24px 20px;
+  border-radius: 20px;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+#stage.record-mode .panel-topbar {
+  padding-bottom: 13px;
+  margin-bottom: 16px;
+}
+
+#stage.record-mode .brand-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+#stage.record-mode .micro-label {
+  font-size: 19px;
+}
+
+#stage.record-mode .micro-sep {
+  font-size: 19px;
+}
+
+#stage.record-mode .micro-muted {
+  font-size: 17px;
+  color: #b4b4bd;
+}
+
+#stage.record-mode .metric-col {
+  padding: 0 18px;
+}
+
+#stage.record-mode .metric-col:first-child {
+  padding-left: 2px;
+}
+
+#stage.record-mode .metric-col:last-child {
+  padding-right: 2px;
+}
+
+#stage.record-mode .col-head {
+  margin-bottom: 12px;
+}
+
+#stage.record-mode .col-id {
+  gap: 10px;
+}
+
+#stage.record-mode .col-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+}
+
+#stage.record-mode .col-title {
+  font-size: 24px;
+  font-weight: 700;
+}
+
+#stage.record-mode .col-ver {
+  font-size: 15px;
+  color: #a1a1aa;
+}
+
+#stage.record-mode .col-rank {
+  font-size: 22px;
+  font-weight: 700;
+  padding-top: 2px;
+}
+
+#stage.record-mode .col-value-row {
+  gap: 5px;
+  margin-bottom: 13px;
+}
+
+#stage.record-mode .col-num {
+  font-size: 56px;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+}
+
+#stage.record-mode .col-unit {
+  font-size: 22px;
+  font-weight: 500;
+  color: #b4b4bd;
+}
+
+#stage.record-mode .col-delta {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+#stage.record-mode .col-bar {
+  height: 6px;
+  border-radius: 3px;
+  margin-bottom: 12px;
+}
+
+#stage.record-mode .col-foot {
+  font-size: 17px;
+  font-weight: 500;
+  color: #b4b4bd;
+}
+
+#stage.record-mode .col-rate {
+  color: #f4f4f5;
+  font-weight: 600;
+}
+
 #stage.record-mode .bottom-bar {
+  bottom: 16px;
+  left: 26px;
+  right: 26px;
   justify-content: center;
-  padding: 8px 18px;
+  padding: 11px 22px;
+  border-radius: 16px;
+}
+
+#stage.record-mode .footnote {
+  font-size: 17px;
+  color: #b4b4bd;
 }
 
 #stage.record-mode .col-bar-fill,

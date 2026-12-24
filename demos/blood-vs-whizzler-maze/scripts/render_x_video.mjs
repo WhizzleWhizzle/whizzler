@@ -251,7 +251,16 @@ async function main() {
     cdp?.close();
     chrome.kill('SIGTERM');
     server.close();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 300));
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    // Clean any macOS AVAssetWriter safe-save sidecar left beside OUT_MP4
+    try {
+      const outDir = path.dirname(OUT_MP4);
+      const base = path.basename(OUT_MP4) + '.sb-';
+      for (const f of fs.readdirSync(outDir)) {
+        if (f.startsWith(base)) fs.rmSync(path.join(outDir, f), { force: true });
+      }
+    } catch {}
   }
 }
 
