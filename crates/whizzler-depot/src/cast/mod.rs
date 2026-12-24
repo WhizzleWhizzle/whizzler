@@ -517,7 +517,7 @@ impl Depot {
     fn judge_cleanliness(&self, place: &GitPlace, yard: &Path, found: Option<&FoundCast>) -> Result<Cleanliness, String> {
         #[cfg(unix)]
         if let Some(found) = found {
-            match index::check_index(place, yard, &found.record.tree) {
+            match index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads()) {
                 index::IndexVerdict::Clean { hashed } => return Ok(Cleanliness::ByIndex { hashed }),
                 index::IndexVerdict::Never => return Err("the work tree is dirty".to_string()),
                 index::IndexVerdict::Unknown => {}
@@ -589,13 +589,13 @@ fn regular_inode_stamp(path: &Path, now: SystemTime) -> Option<(InodeStamp, bool
     Some((stamp, has_quiesced(&meta, now)))
 }
 
-fn read_u32_le(bytes: &[u8], at: &mut usize) -> Option<u32> {
+pub(super) fn read_u32_le(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let slice = bytes.get(*at..at.checked_add(4)?)?;
     *at += 4;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn read_u64_le(bytes: &[u8], at: &mut usize) -> Option<u64> {
+pub(super) fn read_u64_le(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let slice = bytes.get(*at..at.checked_add(8)?)?;
     *at += 8;
     Some(u64::from_le_bytes([
@@ -603,7 +603,7 @@ fn read_u64_le(bytes: &[u8], at: &mut usize) -> Option<u64> {
     ]))
 }
 
-fn read_i128_le(bytes: &[u8], at: &mut usize) -> Option<i128> {
+pub(super) fn read_i128_le(bytes: &[u8], at: &mut usize) -> Option<i128> {
     let slice = bytes.get(*at..at.checked_add(16)?)?;
     *at += 16;
     let arr: [u8; 16] = slice.try_into().ok()?;
@@ -785,6 +785,39 @@ impl Depot {
         }
     }
 
+    /// Validates `AREA_BARE` once and each unique shard directory at most once,
+    /// returning `(bare_root, unique_shards_checked)`. Fail-closed on symlinks or missing/wrong-size objects.
+    fn check_cast_artifacts(&self, artifacts: &[CastArtifact], verify: bool) -> Result<(PathBuf, usize), String> {
+        if artifacts.is_empty() {
+            return Ok((self.base().join(AREA_BARE), 0));
+        }
+        let bare_root = match self.seek_dir(&[AREA_BARE]) {
+            Ok(Some(dir)) => dir,
+            Ok(None) | Err(_) => return Err(cast_refused_object(artifacts[0].key.as_str())),
+        };
+        let mut bare_shards: HashMap<&str, Option<PathBuf>> = HashMap::with_capacity(artifacts.len().min(4096));
+        for artifact in artifacts {
+            let shard = artifact.key.shard();
+            let shard_dir = bare_shards
+                .entry(shard)
+                .or_insert_with(|| {
+                    let candidate = bare_root.join(shard);
+                    std::fs::symlink_metadata(&candidate)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .then_some(candidate)
+                })
+                .as_ref();
+            let sound = shard_dir.is_some_and(|dir| {
+                std::fs::symlink_metadata(dir.join(artifact.key.as_str()))
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == artifact.size)
+            }) && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
+            if !sound {
+                return Err(cast_refused_object(artifact.key.as_str()));
+            }
+        }
+        Ok((bare_root, bare_shards.len()))
+    }
+
     /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
     fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool), String> {
         self.restore_cast_with_tally(plan, cast_key, record)
@@ -877,13 +910,7 @@ impl Depot {
         if stat_dirty {
             self.save_cast_stat_sidecar(cast_key, &stat_cache);
         }
-        for artifact in &record.artifacts {
-            let sound = self.holds_bare(&artifact.key, artifact.size)
-                && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
-            if !sound {
-                return Err(cast_refused_object(artifact.key.as_str()));
-            }
-        }
+        let (bare_root, _) = self.check_cast_artifacts(&record.artifacts, verify)?;
         let mut rel_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
         let mut seen_rels: HashSet<&str> = HashSet::with_capacity(record.artifacts.len());
         let mut has_dup_rel = false;
@@ -938,7 +965,6 @@ impl Depot {
                 Err(e) => return Err(format!("restore failed: {} ({e})", dir.display())),
             }
         }
-        let bare_root = self.base().join(AREA_BARE);
         let pid = std::process::id();
         let restore_one = |artifact: &CastArtifact| -> Result<(), String> {
             let (dir, leaf) = match artifact.rel.rsplit_once('/') {
@@ -2472,5 +2498,49 @@ mod tests {
         std::fs::remove_file(&legacy_path).unwrap();
         let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("binary hit");
         assert_eq!(warm, StatCheckTally { stat_hits: 1, hashed: 0 });
+    }
+
+    #[test]
+    fn cast_check_artifacts_caches_shards_and_refuses_symlinks() {
+        let s = scene("cast-shard-cache");
+        let b1 = b"artifact-one";
+        let b2 = b"artifact-two";
+        let b3 = b"artifact-three";
+        let k1 = HexKey::parse(&format!("aaa{}", "1".repeat(61))).unwrap();
+        let k2 = HexKey::parse(&format!("aaa{}", "2".repeat(61))).unwrap();
+        let k3 = HexKey::parse(&format!("bbb{}", "3".repeat(61))).unwrap();
+        let base = s.depot.base();
+        for (k, body) in [(k1, b1.as_slice()), (k2, b2.as_slice()), (k3, b3.as_slice())] {
+            let dir = base.join(AREA_BARE).join(k.shard());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(k.as_str()), body).unwrap();
+        }
+        let artifacts = vec![
+            CastArtifact { rel: "a1".into(), key: k1, size: b1.len() as u64, executable: false },
+            CastArtifact { rel: "a2".into(), key: k2, size: b2.len() as u64, executable: false },
+            CastArtifact { rel: "a3".into(), key: k3, size: b3.len() as u64, executable: false },
+        ];
+        // Three artifacts across two unique shards (`aaa`, `bbb`) probe each shard once.
+        let (root, probed) = s.depot.check_cast_artifacts(&artifacts, false).expect("valid artifacts");
+        assert_eq!(root, base.join(AREA_BARE));
+        assert_eq!(probed, 2);
+
+        // Wrong size fails closed.
+        let mut wrong_size = artifacts.clone();
+        wrong_size[1].size += 1;
+        assert!(s.depot.check_cast_artifacts(&wrong_size, false).is_err());
+
+        // Symlinked shard directory fails closed even when target holds valid files.
+        #[cfg(unix)]
+        {
+            let real_bbb = s.scratch.join("real-bbb");
+            let orig_bbb = base.join(AREA_BARE).join("bbb");
+            std::fs::rename(&orig_bbb, &real_bbb).unwrap();
+            std::os::unix::fs::symlink(&real_bbb, &orig_bbb).unwrap();
+            let err = s.depot.check_cast_artifacts(&artifacts, false).unwrap_err();
+            assert!(err.contains(k3.as_str()), "unexpected error: {err}");
+            std::fs::remove_file(&orig_bbb).unwrap();
+            std::fs::rename(&real_bbb, &orig_bbb).unwrap();
+        }
     }
 }

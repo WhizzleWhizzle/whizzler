@@ -22,11 +22,17 @@ use wz_runtime::conductor::driver_contract::fnv1a64;
 use wz_runtime::conductor::sha256::{hex_of, Sha256};
 
 use super::codec::{leaf_is_safe, BUILD_DIR, DEPS_DIR, EXAMPLES_DIR, OUT_DIR};
-use super::{CaptureScene, CastPlan, NeedleScan, OBJECT_EXEC_MODE, OBJECT_FILE_MODE, RESTORED_EXEC_MODE, RESTORED_FILE_MODE};
+use super::{
+    read_i128_le, read_u32_le, read_u64_le, CaptureScene, CastPlan, NeedleScan, OBJECT_EXEC_MODE, OBJECT_FILE_MODE,
+    RESTORED_EXEC_MODE, RESTORED_FILE_MODE,
+};
 use crate::cow::{clone_dir_or_fail, clones_switched_off, duplicate_into, reflink_or_fail};
-use crate::fsguard::{chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped, set_mtime_unfollowed};
+use crate::fsguard::{
+    chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped,
+    set_mtime_unfollowed, swap_in_owner_note, InodeStamp,
+};
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
-use crate::layout::{Depot, AREA_CAST_COMPANIONS};
+use crate::layout::{Depot, AREA_CAST_COMPANIONS, AREA_WZ};
 
 const COMPANION_BLOBS_SUBDIR: &str = "blobs";
 const COMPANION_TREES_SUBDIR: &str = "trees";
@@ -58,9 +64,20 @@ const HOT_STATE_POLL: Duration = Duration::from_millis(10);
 /// Minimum number of unique source files before hashing in parallel.
 const SOURCE_HASH_PARALLEL_FROM: usize = 8;
 const SOURCE_HASH_MAX_THREADS: usize = 8;
+/// Minimum number of companion build package directories before scanning in parallel.
+const TREE_DISCOVER_PARALLEL_FROM: usize = 16;
 /// Minimum number of independent companion directory trees before restoring in parallel.
 const TREE_RESTORE_PARALLEL_FROM: usize = 4;
 const TREE_RESTORE_MAX_THREADS: usize = 8;
+/// Minimum number of restored files before stamping mtimes in parallel.
+const MTIME_PARALLEL_FROM: usize = 16;
+const MTIME_MAX_THREADS: usize = 8;
+/// Persistent binary stat cache for quiesced source files verified by companion restore.
+const COMPANION_STAT_CACHE_DIR: &str = "companion-seen-stat";
+const COMPANION_STAT_CACHE_MAGIC: &[u8; 8] = b"WZCP\x01\0\0\0";
+const COMPANION_STAT_CACHE_LIMIT_BYTES: u64 = 16 << 20;
+const COMPANION_STAT_CACHE_MAX_ENTRIES: usize = 100_000;
+const COMPANION_QUIESCENCE: Duration = Duration::from_secs(2);
 /// Maximum inline text file size packed directly into the bundle JSON (2 MiB).
 const INLINE_FILE_CAP: u64 = 2 << 20;
 
@@ -489,6 +506,153 @@ fn stat_source_fields(path: &Path) -> Option<SourceFields> {
     source_fields_from_meta(&meta)
 }
 
+fn source_meta_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
+    let settled = |t: SystemTime| t.checked_add(COMPANION_QUIESCENCE).is_some_and(|ready| ready <= now);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since_epoch = |secs: i64, nsec: i64| -> Option<SystemTime> {
+            let ns = u32::try_from(nsec).ok()?;
+            if secs < 0 || ns >= 1_000_000_000 {
+                return None;
+            }
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, ns))
+        };
+        let Some(mtime) = since_epoch(meta.mtime(), meta.mtime_nsec()) else { return false };
+        let Some(ctime) = since_epoch(meta.ctime(), meta.ctime_nsec()) else { return false };
+        settled(mtime) && settled(ctime)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified().ok().is_some_and(settled)
+    }
+}
+
+#[cfg(windows)]
+fn stamp_quiesced_2s(stamp: InodeStamp, now: SystemTime) -> bool {
+    let settled_ns = |ns: i128| -> bool {
+        let Ok(ns) = u128::try_from(ns) else { return false };
+        let secs = u64::try_from(ns / 1_000_000_000).ok();
+        let sub = (ns % 1_000_000_000) as u32;
+        secs.and_then(|s| SystemTime::UNIX_EPOCH.checked_add(Duration::new(s, sub)))
+            .and_then(|t| t.checked_add(COMPANION_QUIESCENCE))
+            .is_some_and(|ready| ready <= now)
+    };
+    settled_ns(stamp.mtime_ns) && settled_ns(stamp.ctime_ns)
+}
+
+fn regular_source_stamp_2s(path: &Path, now: SystemTime) -> Option<(InodeStamp, bool)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let stamp = InodeStamp::at(path).ok()?;
+        let quiesced = source_meta_quiesced_2s(&meta, now) && stamp_quiesced_2s(stamp, now);
+        Some((stamp, quiesced))
+    }
+    #[cfg(not(windows))]
+    {
+        let stamp = InodeStamp::of(&meta);
+        Some((stamp, source_meta_quiesced_2s(&meta, now)))
+    }
+}
+
+fn stamp_to_source_fields(stamp: InodeStamp) -> Option<SourceFields> {
+    let mod_ns = u128::try_from(stamp.mtime_ns).ok()?;
+    #[cfg(unix)]
+    let (dev, ino, ctime_ns) = (stamp.dev, stamp.ino, u128::try_from(stamp.ctime_ns).ok()?);
+    #[cfg(not(unix))]
+    let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+    Some((stamp.len, mod_ns, dev, ino, ctime_ns))
+}
+
+/// Depot-local binary stat cache mapping regular non-symlink source file path to
+/// `(InodeStamp, sha256_digest)` so repeat companion restores avoid re-reading and
+/// re-hashing unchanged, 2-second-quiesced source files.
+#[derive(Default)]
+struct CompanionStatCache {
+    entries: HashMap<PathBuf, (InodeStamp, [u8; 32])>,
+}
+
+impl CompanionStatCache {
+    fn decode(bytes: &[u8]) -> Self {
+        if !bytes.starts_with(COMPANION_STAT_CACHE_MAGIC) {
+            return Self::default();
+        }
+        let mut at = COMPANION_STAT_CACHE_MAGIC.len();
+        let Some(count) = read_u32_le(bytes, &mut at) else {
+            return Self::default();
+        };
+        let cap = (count as usize).min(COMPANION_STAT_CACHE_MAX_ENTRIES).min(bytes.len() / 92);
+        let mut entries = HashMap::with_capacity(cap);
+        for _ in 0..count.min(COMPANION_STAT_CACHE_MAX_ENTRIES as u32) {
+            let Some(path_len) = read_u32_le(bytes, &mut at) else {
+                return Self::default();
+            };
+            let Some(path_end) = at.checked_add(path_len as usize) else {
+                return Self::default();
+            };
+            let Some(path_bytes) = bytes.get(at..path_end) else {
+                return Self::default();
+            };
+            at = path_end;
+            let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                return Self::default();
+            };
+            let Some(digest_end) = at.checked_add(32) else {
+                return Self::default();
+            };
+            let Some(digest_slice) = bytes.get(at..digest_end) else {
+                return Self::default();
+            };
+            at = digest_end;
+            let Ok(digest): Result<[u8; 32], _> = digest_slice.try_into() else {
+                return Self::default();
+            };
+            let (Some(dev), Some(ino), Some(len), Some(mtime_ns), Some(ctime_ns)) = (
+                read_u64_le(bytes, &mut at),
+                read_u64_le(bytes, &mut at),
+                read_u64_le(bytes, &mut at),
+                read_i128_le(bytes, &mut at),
+                read_i128_le(bytes, &mut at),
+            ) else {
+                return Self::default();
+            };
+            entries.insert(PathBuf::from(path_str), (InodeStamp { dev, ino, len, mtime_ns, ctime_ns }, digest));
+        }
+        Self { entries }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut rows: Vec<(&PathBuf, &(InodeStamp, [u8; 32]))> = self.entries.iter().collect();
+        if rows.len() > COMPANION_STAT_CACHE_MAX_ENTRIES {
+            rows.sort_by_key(|(_, (stamp, _))| std::cmp::Reverse(stamp.ctime_ns));
+            rows.truncate(COMPANION_STAT_CACHE_MAX_ENTRIES);
+        }
+        let mut out = Vec::with_capacity(12 + rows.len() * 140);
+        out.extend_from_slice(COMPANION_STAT_CACHE_MAGIC);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut written = 0u32;
+        for (path, (stamp, digest)) in rows {
+            let Some(path_str) = path.to_str() else { continue };
+            let Ok(path_len) = u32::try_from(path_str.len()) else { continue };
+            out.extend_from_slice(&path_len.to_le_bytes());
+            out.extend_from_slice(path_str.as_bytes());
+            out.extend_from_slice(digest);
+            out.extend_from_slice(&stamp.dev.to_le_bytes());
+            out.extend_from_slice(&stamp.ino.to_le_bytes());
+            out.extend_from_slice(&stamp.len.to_le_bytes());
+            out.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&stamp.ctime_ns.to_le_bytes());
+            written += 1;
+        }
+        out[COMPANION_STAT_CACHE_MAGIC.len()..COMPANION_STAT_CACHE_MAGIC.len() + 4].copy_from_slice(&written.to_le_bytes());
+        out
+    }
+}
+
 #[cfg(test)]
 fn sha256_file_hex(path: &Path) -> Option<String> {
     let mut file = open_unfollowed(path).ok()?;
@@ -504,32 +668,69 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(HexKey::from_digest(&hasher.finish()).as_str().to_string())
 }
 
+type ProbeResult = (Option<SourceFields>, Option<String>, bool, Option<(PathBuf, InodeStamp, [u8; 32])>);
+
 /// Opens `path` without following symlinks, inspects its metadata from the same
 /// descriptor (TOCTOU-free), and computes its SHA-256 only if it is a regular file
-/// whose length matches one of `expected_lens`.
-fn probe_source_for_hash(path: &Path, expected_lens: &[u64]) -> (Option<SourceFields>, Option<String>) {
+/// whose length matches one of `expected_lens`. When `prev_cache` is provided, a
+/// 2-second-quiesced regular non-symlink file whose `InodeStamp` matches returns the
+/// cached digest without opening or hashing the file.
+fn probe_source_for_hash_cached(
+    path: &Path,
+    expected_lens: &[u64],
+    prev_cache: Option<&CompanionStatCache>,
+    now: SystemTime,
+) -> ProbeResult {
+    let regular_stamp = prev_cache.and_then(|_| regular_source_stamp_2s(path, now));
+    if let (Some(cache), Some((stamp, true))) = (prev_cache, regular_stamp)
+        && let Some((cached_stamp, cached_digest)) = cache.entries.get(path)
+        && *cached_stamp == stamp
+        && let Some(fields) = stamp_to_source_fields(stamp)
+    {
+        let hash = expected_lens
+            .contains(&stamp.len)
+            .then(|| HexKey::from_digest(cached_digest).as_str().to_string());
+        return (Some(fields), hash, true, None);
+    }
     let Ok(mut file) = open_unfollowed(path) else {
-        return (None, None);
+        return (None, None, false, None);
     };
     let Ok(meta) = file.metadata() else {
-        return (None, None);
+        return (None, None, false, None);
     };
     let stat = source_fields_from_meta(&meta);
     if !meta.is_file() || !expected_lens.contains(&meta.len()) {
-        return (stat, None);
+        return (stat, None, false, None);
     }
+    #[cfg(not(windows))]
+    let fd_matches_before = regular_stamp.is_some_and(|(before, q)| q && InodeStamp::of(&meta) == before && source_meta_quiesced_2s(&meta, now));
+    #[cfg(windows)]
+    let fd_matches_before = regular_stamp.is_some_and(|(before, q)| q && meta.len() == before.len);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         let Ok(n) = file.read(&mut buf) else {
-            return (stat, None);
+            return (stat, None, false, None);
         };
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    (stat, Some(HexKey::from_digest(&hasher.finish()).as_str().to_string()))
+    let digest = hasher.finish();
+    let seed = if fd_matches_before && let Some((stamp_before, true)) = regular_stamp {
+        #[cfg(not(windows))]
+        let unchanged = file
+            .metadata()
+            .ok()
+            .is_some_and(|after| InodeStamp::of(&after) == stamp_before && source_meta_quiesced_2s(&after, now));
+        #[cfg(windows)]
+        let unchanged = regular_source_stamp_2s(path, now).is_some_and(|(after, q)| q && after == stamp_before);
+        unchanged.then(|| (path.to_path_buf(), stamp_before, digest))
+    } else {
+        None
+    };
+    (stat, Some(HexKey::from_digest(&digest).as_str().to_string()), false, seed)
 }
 
 /// Per-restore cache of source file metadata and SHA-256 digests shared across
@@ -540,18 +741,28 @@ struct SourceCheckCache {
     hashes: HashMap<PathBuf, Option<String>>,
     #[cfg(test)]
     hash_calls: usize,
+    #[cfg(test)]
+    stat_hits: usize,
 }
 
 impl SourceCheckCache {
+    #[cfg(test)]
     fn prefetch(&mut self, need_hash: &HashMap<PathBuf, Vec<u64>>, need_stat: &HashSet<PathBuf>) {
+        let _ = self.prefetch_cached(need_hash, need_stat, None, SystemTime::now());
+    }
+
+    fn prefetch_cached(
+        &mut self,
+        need_hash: &HashMap<PathBuf, Vec<u64>>,
+        need_stat: &HashSet<PathBuf>,
+        prev_cache: Option<&CompanionStatCache>,
+        now: SystemTime,
+    ) -> Vec<(PathBuf, InodeStamp, [u8; 32])> {
         let hash_jobs: Vec<(&PathBuf, &[u64])> = need_hash.iter().map(|(p, lens)| (p, lens.as_slice())).collect();
-        let mut probed: Vec<(PathBuf, Option<SourceFields>, Option<String>)> = if hash_jobs.len() < SOURCE_HASH_PARALLEL_FROM {
+        let mut probed: Vec<(PathBuf, ProbeResult)> = if hash_jobs.len() < SOURCE_HASH_PARALLEL_FROM {
             hash_jobs
                 .iter()
-                .map(|(path, lens)| {
-                    let (stat, hash) = probe_source_for_hash(path, lens);
-                    ((*path).clone(), stat, hash)
-                })
+                .map(|(path, lens)| ((*path).clone(), probe_source_for_hash_cached(path, lens, prev_cache, now)))
                 .collect()
         } else {
             let workers = std::thread::available_parallelism()
@@ -571,8 +782,7 @@ impl SourceCheckCache {
                                 break;
                             }
                             let (path, lens) = hash_jobs[i];
-                            let (stat, hash) = probe_source_for_hash(path, lens);
-                            local.push((path.clone(), stat, hash));
+                            local.push((path.clone(), probe_source_for_hash_cached(path, lens, prev_cache, now)));
                         }
                         local
                     }));
@@ -586,10 +796,18 @@ impl SourceCheckCache {
                 all
             })
         };
-        for (path, stat, hash) in probed.drain(..) {
+        let mut new_seeds = Vec::new();
+        for (path, (stat, hash, hit, seed)) in probed.drain(..) {
             #[cfg(test)]
-            if hash.is_some() {
+            if hit {
+                self.stat_hits += 1;
+            } else if hash.is_some() {
                 self.hash_calls += 1;
+            }
+            #[cfg(not(test))]
+            let _ = hit;
+            if let Some(seed) = seed {
+                new_seeds.push(seed);
             }
             if let Some(s) = stat {
                 self.stats.insert(path.clone(), Some(s));
@@ -603,6 +821,7 @@ impl SourceCheckCache {
                 self.stats.insert(path.clone(), stat_source_fields(path));
             }
         }
+        new_seeds
     }
 
     /// Returns `Some(stat)` iff `on_disk.len == recorded_len` and either the cached
@@ -629,7 +848,7 @@ impl SourceCheckCache {
         let ok = match recorded_hash {
             Some(expected_hex) => {
                 if !self.hashes.contains_key(path) {
-                    let (_, hash) = probe_source_for_hash(path, &[recorded_len]);
+                    let (_, hash, _, _) = probe_source_for_hash_cached(path, &[recorded_len], None, SystemTime::now());
                     #[cfg(test)]
                     if hash.is_some() {
                         self.hash_calls += 1;
@@ -792,12 +1011,20 @@ fn ensure_safe_dir_cached(
         if verified_dirs.contains(&cur) {
             continue;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if !meta.is_dir() {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.is_dir() => {
                 return Err(format!("non-directory in companion path: {}", cur.display()));
             }
-        } else {
-            std::fs::create_dir(&cur).map_err(|e| format!("create dir {}: {e}", cur.display()))?;
+            Ok(_) => {}
+            Err(_) => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+                        return Err(format!("non-directory in companion path: {}", cur.display()));
+                    }
+                }
+                Err(e) => return Err(format!("create dir {}: {e}", cur.display())),
+            },
         }
         verified_dirs.insert(cur.clone());
     }
@@ -846,6 +1073,33 @@ impl Depot {
             .join(COMPANION_TREES_SUBDIR)
             .join(cast_key.shard())
             .join(cast_key.as_str())
+    }
+
+    fn companion_stat_cache_path(&self, cast_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_WZ)
+            .join(COMPANION_STAT_CACHE_DIR)
+            .join(cast_key.shard())
+            .join(cast_key.as_str())
+    }
+
+    fn load_companion_stat_cache(&self, cast_key: &HexKey) -> CompanionStatCache {
+        let path = self.companion_stat_cache_path(cast_key);
+        let Ok(mut file) = open_unfollowed(&path) else {
+            return CompanionStatCache::default();
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return CompanionStatCache::default();
+        }
+        let Ok(bytes) = read_capped(&mut file, COMPANION_STAT_CACHE_LIMIT_BYTES) else {
+            return CompanionStatCache::default();
+        };
+        CompanionStatCache::decode(&bytes)
+    }
+
+    fn save_companion_stat_cache(&self, cast_key: &HexKey, cache: &CompanionStatCache) {
+        let path = self.companion_stat_cache_path(cast_key);
+        let _ = swap_in_owner_note(&path, &cache.encode());
     }
 
     /// Snapshots `<shelf>/.fingerprint`, Cargo 1.102+ `<shelf>/build/<pkg>/<hash>/fingerprint/`,
@@ -1246,16 +1500,19 @@ impl Depot {
                 dst_leaf: &'static str,
             },
             BuildFingerprint {
+                pkg: String,
+                hash: String,
                 src_fp: PathBuf,
-                dst_unit: PathBuf,
             },
             BuildScript {
+                pkg: String,
+                hash: String,
                 src_unit: PathBuf,
-                dst_unit: PathBuf,
             },
             CustomBuild {
+                pkg: String,
+                hash: String,
                 src_unit: PathBuf,
-                dst_unit: PathBuf,
                 is_run_dir: bool,
                 has_out_dir: bool,
             },
@@ -1266,11 +1523,14 @@ impl Depot {
             mtime_targets: Vec<PathBuf>,
             unchecked_mtime_targets: Vec<PathBuf>,
         }
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum BuildRootKind {
+            Fingerprint = 0,
+            Script = 1,
+            Custom = 2,
+        }
 
-        let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
-        let mut seen_units: HashSet<(String, String)> = HashSet::new();
         let mut jobs: Vec<TreeRestoreJob> = Vec::new();
-
         for (src_leaf, dst_leaf) in [("fingerprint", ".fingerprint"), ("incremental", "incremental")] {
             let src = tree_dir.join(src_leaf);
             if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
@@ -1278,11 +1538,19 @@ impl Depot {
             }
         }
 
-        // Discover Cargo 1.102+ per-unit `build/<pkg>/<hash>/fingerprint/` directories.
-        let bf_root = tree_dir.join(BUILD_FINGERPRINTS_SUBDIR);
-        if std::fs::symlink_metadata(&bf_root).is_ok_and(|m| m.is_dir())
-            && let Ok(pkgs) = std::fs::read_dir(&bf_root)
-        {
+        // Collect `<pkg>` directories from all 3 build subtrees first, then scan `<pkg>/<hash>`
+        // entries in parallel across up to `TREE_RESTORE_MAX_THREADS` threads.
+        let mut pkg_scans: Vec<(BuildRootKind, PathBuf, String)> = Vec::new();
+        for (kind, subdir) in [
+            (BuildRootKind::Fingerprint, BUILD_FINGERPRINTS_SUBDIR),
+            (BuildRootKind::Script, BUILD_SCRIPTS_SUBDIR),
+            (BuildRootKind::Custom, BUILD_CUSTOM_SUBDIR),
+        ] {
+            let root = tree_dir.join(subdir);
+            if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Ok(pkgs) = std::fs::read_dir(&root) else { continue };
             for pkg in pkgs.flatten() {
                 if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
@@ -1291,120 +1559,145 @@ impl Depot {
                 if !leaf_is_safe(&pkg_name) {
                     continue;
                 }
-                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
-                for hash in hashes.flatten() {
-                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
-                        continue;
-                    }
-                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
-                    if !leaf_is_safe(&hash_name) {
-                        continue;
-                    }
-                    let src_fp = hash.path().join("fingerprint");
-                    if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
-                        continue;
-                    }
-                    if !seen_units.insert((pkg_name.clone(), hash_name.clone())) {
-                        continue;
-                    }
-                    let unit_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}");
-                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, &mut verified_dirs) else { continue };
-                    jobs.push(TreeRestoreJob::BuildFingerprint { src_fp, dst_unit });
-                }
+                pkg_scans.push((kind, pkg.path(), pkg_name));
             }
         }
 
-        // Discover compiled `build-scripts/<pkg>/<hash>/{out, out-tmpl, fingerprint}` units.
-        let bs_root = tree_dir.join(BUILD_SCRIPTS_SUBDIR);
-        if std::fs::symlink_metadata(&bs_root).is_ok_and(|m| m.is_dir())
-            && let Ok(pkgs) = std::fs::read_dir(&bs_root)
-        {
-            for pkg in pkgs.flatten() {
-                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+        let scan_pkg = |&(kind, ref pkg_path, ref pkg_name): &(BuildRootKind, PathBuf, String)| -> Vec<(BuildRootKind, String, String, TreeRestoreJob)> {
+            let mut found = Vec::new();
+            let Ok(hashes) = std::fs::read_dir(pkg_path) else { return found };
+            for hash in hashes.flatten() {
+                if !hash.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
-                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
-                if !leaf_is_safe(&pkg_name) {
+                let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
+                if !leaf_is_safe(&hash_name) {
                     continue;
                 }
-                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
-                for hash in hashes.flatten() {
-                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
-                        continue;
-                    }
-                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
-                    if !leaf_is_safe(&hash_name) {
-                        continue;
-                    }
-                    let src_unit = hash.path();
-                    if !std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir())
-                        || !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir())
-                    {
-                        continue;
-                    }
-                    if !seen_units.insert((pkg_name.clone(), hash_name.clone())) {
-                        continue;
-                    }
-                    let unit_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}");
-                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, &mut verified_dirs) else { continue };
-                    jobs.push(TreeRestoreJob::BuildScript { src_unit, dst_unit });
-                }
-            }
-        }
-
-        // Discover portable `custom-build` units (`out/`, `output`, `root-output`, then `fingerprint/`).
-        let bc_root = tree_dir.join(BUILD_CUSTOM_SUBDIR);
-        if std::fs::symlink_metadata(&bc_root).is_ok_and(|m| m.is_dir())
-            && let Ok(pkgs) = std::fs::read_dir(&bc_root)
-        {
-            for pkg in pkgs.flatten() {
-                if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let Some(pkg_name) = pkg.file_name().to_str().map(str::to_string) else { continue };
-                if !leaf_is_safe(&pkg_name) {
-                    continue;
-                }
-                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
-                for hash in hashes.flatten() {
-                    if !hash.file_type().is_ok_and(|t| t.is_dir()) {
-                        continue;
-                    }
-                    let Some(hash_name) = hash.file_name().to_str().map(str::to_string) else { continue };
-                    if !leaf_is_safe(&hash_name) {
-                        continue;
-                    }
-                    let src_unit = hash.path();
-                    if !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir()) {
-                        continue;
-                    }
-                    let is_run_dir = std::fs::symlink_metadata(src_unit.join("run-stdout.tmpl")).is_ok_and(|m| m.is_file())
-                        && std::fs::symlink_metadata(src_unit.join("run-root-output.tmpl")).is_ok_and(|m| m.is_file());
-                    let is_legacy = !is_run_dir
-                        && std::fs::symlink_metadata(src_unit.join("output.tmpl")).is_ok_and(|m| m.is_file())
-                        && std::fs::symlink_metadata(src_unit.join("root-output.tmpl")).is_ok_and(|m| m.is_file());
-                    if !is_run_dir && !is_legacy {
-                        continue;
-                    }
-                    if !seen_units.insert((pkg_name.clone(), hash_name.clone())) {
-                        continue;
-                    }
-                    let unit_rel = format!("{BUILD_DIR}/{pkg_name}/{hash_name}");
-                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, &mut verified_dirs) else { continue };
-                    if is_run_dir {
-                        let run_rel = format!("{unit_rel}/run");
-                        if ensure_safe_dir_cached(shelf, &run_rel, &mut verified_dirs).is_err() {
+                let src_unit = hash.path();
+                match kind {
+                    BuildRootKind::Fingerprint => {
+                        let src_fp = src_unit.join("fingerprint");
+                        if !std::fs::symlink_metadata(&src_fp).is_ok_and(|m| m.is_dir()) {
                             continue;
                         }
+                        found.push((
+                            kind,
+                            pkg_name.clone(),
+                            hash_name.clone(),
+                            TreeRestoreJob::BuildFingerprint {
+                                pkg: pkg_name.clone(),
+                                hash: hash_name,
+                                src_fp,
+                            },
+                        ));
                     }
-                    let has_out_dir = std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir());
-                    jobs.push(TreeRestoreJob::CustomBuild { src_unit, dst_unit, is_run_dir, has_out_dir });
+                    BuildRootKind::Script => {
+                        if !std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir())
+                            || !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir())
+                        {
+                            continue;
+                        }
+                        found.push((
+                            kind,
+                            pkg_name.clone(),
+                            hash_name.clone(),
+                            TreeRestoreJob::BuildScript {
+                                pkg: pkg_name.clone(),
+                                hash: hash_name,
+                                src_unit,
+                            },
+                        ));
+                    }
+                    BuildRootKind::Custom => {
+                        if !std::fs::symlink_metadata(src_unit.join("fingerprint")).is_ok_and(|m| m.is_dir()) {
+                            continue;
+                        }
+                        let is_run_dir = std::fs::symlink_metadata(src_unit.join("run-stdout.tmpl")).is_ok_and(|m| m.is_file())
+                            && std::fs::symlink_metadata(src_unit.join("run-root-output.tmpl")).is_ok_and(|m| m.is_file());
+                        let is_legacy = !is_run_dir
+                            && std::fs::symlink_metadata(src_unit.join("output.tmpl")).is_ok_and(|m| m.is_file())
+                            && std::fs::symlink_metadata(src_unit.join("root-output.tmpl")).is_ok_and(|m| m.is_file());
+                        if !is_run_dir && !is_legacy {
+                            continue;
+                        }
+                        let has_out_dir = std::fs::symlink_metadata(src_unit.join(OUT_DIR)).is_ok_and(|m| m.is_dir());
+                        found.push((
+                            kind,
+                            pkg_name.clone(),
+                            hash_name.clone(),
+                            TreeRestoreJob::CustomBuild {
+                                pkg: pkg_name.clone(),
+                                hash: hash_name,
+                                src_unit,
+                                is_run_dir,
+                                has_out_dir,
+                            },
+                        ));
+                    }
                 }
+            }
+            found
+        };
+
+        let mut discovered: Vec<(BuildRootKind, String, String, TreeRestoreJob)> = if pkg_scans.len() < TREE_DISCOVER_PARALLEL_FROM {
+            pkg_scans.iter().flat_map(scan_pkg).collect()
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .min(TREE_RESTORE_MAX_THREADS)
+                .min(pkg_scans.len());
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= pkg_scans.len() {
+                                break;
+                            }
+                            local.extend(scan_pkg(&pkg_scans[i]));
+                        }
+                        local
+                    }));
+                }
+                let mut all = Vec::new();
+                for handle in handles {
+                    if let Ok(local) = handle.join() {
+                        all.extend(local);
+                    }
+                }
+                all
+            })
+        };
+
+        // Preserve deterministic priority order: build-fingerprints -> build-scripts -> build-custom.
+        discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let mut seen_units: HashSet<(String, String)> = HashSet::with_capacity(discovered.len());
+        let mut has_build_jobs = false;
+        for (_, pkg_name, hash_name, job) in discovered {
+            if seen_units.insert((pkg_name, hash_name)) {
+                has_build_jobs = true;
+                jobs.push(job);
             }
         }
 
+        // Validate/create `<shelf>/build` once before workers create `<pkg>/<hash>` dirs in parallel.
+        let verified_build_root = if has_build_jobs {
+            let mut root_set = HashSet::new();
+            match ensure_safe_dir_cached(shelf, BUILD_DIR, &mut root_set) {
+                Ok(dir) => Some(dir),
+                Err(_) => return 0,
+            }
+        } else {
+            None
+        };
+
         let pid = std::process::id();
-        let run_job = |job: &TreeRestoreJob| -> TreeRestoreOutcome {
+        let run_job = |job: &TreeRestoreJob, verified_dirs: &mut HashSet<PathBuf>| -> TreeRestoreOutcome {
             let mut out = TreeRestoreOutcome {
                 restored: false,
                 script_out_files: Vec::new(),
@@ -1434,7 +1727,9 @@ impl Depot {
                     }
                     out.restored = true;
                 }
-                TreeRestoreJob::BuildFingerprint { src_fp, dst_unit } => {
+                TreeRestoreJob::BuildFingerprint { pkg, hash, src_fp } => {
+                    let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
+                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
                     let dst_fp = dst_unit.join("fingerprint");
                     let temp = dst_unit.join(format!(".fingerprint.wz~{pid}.{}", next_seq()));
                     if clone_dir_or_fail(src_fp, &temp).is_err() {
@@ -1449,7 +1744,9 @@ impl Depot {
                     push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
                     out.restored = true;
                 }
-                TreeRestoreJob::BuildScript { src_unit, dst_unit } => {
+                TreeRestoreJob::BuildScript { pkg, hash, src_unit } => {
+                    let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
+                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
                     let src_out = src_unit.join(OUT_DIR);
                     let src_fp = src_unit.join("fingerprint");
                     let dst_out = dst_unit.join(OUT_DIR);
@@ -1511,7 +1808,15 @@ impl Depot {
                     push_regular_files_known_dir(&dst_fp, &mut out.mtime_targets);
                     out.restored = true;
                 }
-                TreeRestoreJob::CustomBuild { src_unit, dst_unit, is_run_dir, has_out_dir } => {
+                TreeRestoreJob::CustomBuild { pkg, hash, src_unit, is_run_dir, has_out_dir } => {
+                    let unit_rel = format!("{BUILD_DIR}/{pkg}/{hash}");
+                    let Ok(dst_unit) = ensure_safe_dir_cached(shelf, &unit_rel, verified_dirs) else { return out };
+                    if *is_run_dir {
+                        let run_rel = format!("{unit_rel}/run");
+                        if ensure_safe_dir_cached(shelf, &run_rel, verified_dirs).is_err() {
+                            return out;
+                        }
+                    }
                     let src_fp = src_unit.join("fingerprint");
                     let dst_fp = dst_unit.join("fingerprint");
                     if *has_out_dir {
@@ -1593,7 +1898,11 @@ impl Depot {
         };
 
         let outcomes: Vec<TreeRestoreOutcome> = if jobs.len() < TREE_RESTORE_PARALLEL_FROM {
-            jobs.iter().map(run_job).collect()
+            let mut local_verified = HashSet::new();
+            if let Some(ref b) = verified_build_root {
+                local_verified.insert(b.clone());
+            }
+            jobs.iter().map(|job| run_job(job, &mut local_verified)).collect()
         } else {
             let workers = std::thread::available_parallelism()
                 .map(usize::from)
@@ -1605,13 +1914,17 @@ impl Depot {
                 let mut handles = Vec::with_capacity(workers);
                 for _ in 0..workers {
                     handles.push(s.spawn(|| {
+                        let mut local_verified = HashSet::new();
+                        if let Some(ref b) = verified_build_root {
+                            local_verified.insert(b.clone());
+                        }
                         let mut local = Vec::new();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             if i >= jobs.len() {
                                 break;
                             }
-                            local.push(run_job(&jobs[i]));
+                            local.push(run_job(&jobs[i], &mut local_verified));
                         }
                         local
                     }));
@@ -1647,17 +1960,7 @@ impl Depot {
         // regular non-symlink files via `DirEntry::file_type()` or `write_atomic_bytes_existing`.
         let stamp_now = SystemTime::now();
         let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
-        for path in script_out_files {
-            let _ = set_mtime_unfollowed(&path, script_time);
-        }
-        for path in mtime_targets {
-            let _ = set_mtime_unfollowed(&path, stamp_now);
-        }
-        for path in unchecked_mtime_targets {
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                let _ = set_mtime_unfollowed(&path, stamp_now);
-            }
-        }
+        apply_restored_mtimes(&script_out_files, script_time, &mtime_targets, &unchecked_mtime_targets, stamp_now);
         restored
     }
 
@@ -2064,7 +2367,7 @@ impl Depot {
         };
 
         let mut written_files: Vec<PathBuf> = Vec::new();
-        let outcome = self.restore_companion_inner(&bundle, plan, &mut written_files);
+        let outcome = self.restore_companion_inner(cast_key, &bundle, plan, &mut written_files);
         if outcome.is_err() {
             for path in written_files.iter().rev() {
                 let _ = std::fs::remove_file(path);
@@ -2078,6 +2381,7 @@ impl Depot {
 
     fn restore_companion_inner(
         &self,
+        cast_key: &HexKey,
         bundle: &CompanionBundle,
         plan: &CastPlan,
         written_files: &mut Vec<PathBuf>,
@@ -2208,7 +2512,27 @@ impl Depot {
         }
         let mut source_cache = SourceCheckCache::default();
         if !need_hash.is_empty() || !need_stat.is_empty() {
-            source_cache.prefetch(&need_hash, &need_stat);
+            let verify = self.verify_reads();
+            let now = SystemTime::now();
+            let mut prev_cache = if !verify && !need_hash.is_empty() {
+                Some(self.load_companion_stat_cache(cast_key))
+            } else {
+                None
+            };
+            let new_seeds = source_cache.prefetch_cached(&need_hash, &need_stat, prev_cache.as_ref(), now);
+            if let Some(ref mut cache) = prev_cache {
+                let mut dirty = false;
+                for (path, stamp, digest) in new_seeds {
+                    let entry = (stamp, digest);
+                    if cache.entries.get(&path) != Some(&entry) {
+                        cache.entries.insert(path, entry);
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    self.save_companion_stat_cache(cast_key, cache);
+                }
+            }
         }
 
         for (text, parsed) in other_texts.into_iter().zip(parsed_docs) {
@@ -2662,6 +2986,57 @@ fn shelf_outputs_covered(shelf: &Path, covered_rels: &BTreeSet<String>) -> bool 
         }
     }
     true
+}
+
+fn apply_restored_mtimes(
+    script_out_files: &[PathBuf],
+    script_time: SystemTime,
+    mtime_targets: &[PathBuf],
+    unchecked_mtime_targets: &[PathBuf],
+    stamp_now: SystemTime,
+) {
+    let n_script = script_out_files.len();
+    let n_mtime = mtime_targets.len();
+    let total = n_script + n_mtime + unchecked_mtime_targets.len();
+    let apply_one = |idx: usize| {
+        if idx < n_script {
+            let _ = set_mtime_unfollowed(&script_out_files[idx], script_time);
+        } else if idx < n_script + n_mtime {
+            let _ = set_mtime_unfollowed(&mtime_targets[idx - n_script], stamp_now);
+        } else {
+            let path = &unchecked_mtime_targets[idx - n_script - n_mtime];
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                let _ = set_mtime_unfollowed(path, stamp_now);
+            }
+        }
+    };
+    if total < MTIME_PARALLEL_FROM {
+        for idx in 0..total {
+            apply_one(idx);
+        }
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(MTIME_MAX_THREADS)
+        .min(total);
+    let next = AtomicUsize::new(0);
+    const CHUNK: usize = 16;
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+                if start >= total {
+                    break;
+                }
+                let end = (start + CHUNK).min(total);
+                for idx in start..end {
+                    apply_one(idx);
+                }
+            });
+        }
+    });
 }
 
 fn push_regular_files_known_dir(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -3678,5 +4053,202 @@ mod tests {
         let mut corrupt_doc: Value = serde_json::from_str(&delta_abi).unwrap();
         corrupt_doc["source_files_hash"] = Value::String("0".repeat(64));
         assert!(!verify_delta_abi_json(&corrupt_doc.to_string()));
+    }
+
+    #[test]
+    fn companion_stat_cache_hits_when_quiesced_and_invalidates_on_stat_changes() {
+        let s = scene("cast-companion-stat-cache");
+        let main_rs = s.repo.join("src/main.rs");
+        let cargo_toml = s.repo.join("Cargo.toml");
+        let main_len = std::fs::metadata(&main_rs).unwrap().len();
+        let toml_len = std::fs::metadata(&cargo_toml).unwrap().len();
+        let main_hash = sha256_file_hex(&main_rs).unwrap();
+        let toml_hash = sha256_file_hex(&cargo_toml).unwrap();
+
+        let mut need_hash = HashMap::new();
+        need_hash.insert(main_rs.clone(), vec![main_len]);
+        need_hash.insert(cargo_toml.clone(), vec![toml_len]);
+        let need_stat = HashSet::new();
+
+        // Within the 2-second quiescence window: never caches or hits.
+        let now = SystemTime::now();
+        let mut cold = CompanionStatCache::default();
+        let mut c0 = SourceCheckCache::default();
+        let seeds0 = c0.prefetch_cached(&need_hash, &need_stat, Some(&cold), now);
+        assert!(seeds0.is_empty());
+        assert_eq!((c0.hash_calls, c0.stat_hits), (2, 0));
+
+        // After 2-second quiescence: first pass hashes & seeds, second pass hits binary cache.
+        let later = now + Duration::from_secs(10);
+        let mut c1 = SourceCheckCache::default();
+        let seeds1 = c1.prefetch_cached(&need_hash, &need_stat, Some(&cold), later);
+        assert_eq!(seeds1.len(), 2);
+        assert_eq!((c1.hash_calls, c1.stat_hits), (2, 0));
+        for (p, st, dig) in seeds1 {
+            cold.entries.insert(p, (st, dig));
+        }
+        let encoded = cold.encode();
+        assert!(encoded.starts_with(COMPANION_STAT_CACHE_MAGIC));
+        let decoded = CompanionStatCache::decode(&encoded);
+        assert_eq!(decoded.entries.len(), 2);
+
+        let mut c2 = SourceCheckCache::default();
+        let seeds2 = c2.prefetch_cached(&need_hash, &need_stat, Some(&decoded), later);
+        assert!(seeds2.is_empty());
+        assert_eq!((c2.hash_calls, c2.stat_hits), (0, 2));
+        assert_eq!(c2.hashes.get(&main_rs).and_then(Option::as_deref), Some(main_hash.as_str()));
+        assert_eq!(c2.hashes.get(&cargo_toml).and_then(Option::as_deref), Some(toml_hash.as_str()));
+
+        // `verify_reads` bypass (`prev_cache == None`) forces full re-hash.
+        let mut c_ver = SourceCheckCache::default();
+        c_ver.prefetch_cached(&need_hash, &need_stat, None, later);
+        assert_eq!((c_ver.hash_calls, c_ver.stat_hits), (2, 0));
+
+        // Same-size edit invalidates the cache (both quiescence & ctime/mtime).
+        let edited_bytes = vec![b'x'; main_len as usize];
+        std::fs::write(&main_rs, &edited_bytes).unwrap();
+        let mut c3 = SourceCheckCache::default();
+        c3.prefetch_cached(&need_hash, &need_stat, Some(&decoded), later + Duration::from_secs(10));
+        assert_eq!((c3.hash_calls, c3.stat_hits), (1, 1));
+        assert_ne!(c3.hashes.get(&main_rs).and_then(Option::as_deref), Some(main_hash.as_str()));
+
+        // Restore original bytes and check chmod (ctime change) invalidates `cargo_toml`.
+        #[cfg(unix)]
+        {
+            crate::fsguard::chmod_path(&cargo_toml, 0o640).unwrap();
+            let mut c4 = SourceCheckCache::default();
+            c4.prefetch_cached(&need_hash, &need_stat, Some(&decoded), later + Duration::from_secs(20));
+            assert_eq!(c4.stat_hits, 0, "changed main.rs and chmod'd Cargo.toml must both re-hash");
+            assert_eq!(c4.hash_calls, 2);
+        }
+
+        // Replacing inode via rename invalidates cache.
+        let tmp = s.scratch.join("toml.new");
+        std::fs::write(&tmp, std::fs::read(&cargo_toml).unwrap()).unwrap();
+        std::fs::rename(&tmp, &cargo_toml).unwrap();
+        let mut c5 = SourceCheckCache::default();
+        c5.prefetch_cached(&need_hash, &need_stat, Some(&decoded), later + Duration::from_secs(30));
+        assert_eq!(c5.stat_hits, 0);
+        assert_eq!(c5.hash_calls, 2);
+    }
+
+    #[test]
+    fn companion_parallel_mtimes_and_discovery_restore_correctly() {
+        let s = scene("cast-companion-parallel-trees");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        let tree_dir = s.depot.companion_tree_dir(&plan.portable);
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+
+        // Create 20 packages (> TREE_DISCOVER_PARALLEL_FROM = 16) across build-fingerprints,
+        // build-scripts, and build-custom, plus one duplicate unit where build-fingerprints wins.
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..10 {
+            let pkg = format!("fp-{i:02}");
+            files.push((format!("build-fingerprints/{pkg}/h{i:02}/fingerprint/invoked.timestamp"), Vec::new()));
+            files.push((format!("build-fingerprints/{pkg}/h{i:02}/fingerprint/lib-{pkg}.json"), b"{}".to_vec()));
+        }
+        // Duplicate of `fp-00/h00` in build-scripts must lose to build-fingerprints.
+        files.push(("build-scripts/fp-00/h00/out/should-not-win".into(), b"nope".to_vec()));
+        files.push(("build-scripts/fp-00/h00/fingerprint/invoked.timestamp".into(), Vec::new()));
+        for i in 0..6 {
+            let pkg = format!("bs-{i:02}");
+            files.push((format!("build-scripts/{pkg}/h{i:02}/out/build_script_build"), b"bin".to_vec()));
+            files.push((format!("build-scripts/{pkg}/h{i:02}/fingerprint/invoked.timestamp"), Vec::new()));
+            files.push((format!("build-scripts/{pkg}/h{i:02}/fingerprint/build-script-build"), b"{}".to_vec()));
+        }
+        for i in 0..4 {
+            let pkg = format!("cb-{i:02}");
+            files.push((format!("build-custom/{pkg}/h{i:02}/run-stdout.tmpl"), format!("out=@@wz:checkout@@/{pkg}\n").into_bytes()));
+            files.push((format!("build-custom/{pkg}/h{i:02}/run-root-output.tmpl"), b"@@wz:shelf@@/out\n".to_vec()));
+            files.push((format!("build-custom/{pkg}/h{i:02}/fingerprint/invoked.timestamp"), Vec::new()));
+        }
+        for (rel, bytes) in &files {
+            let full = tree_dir.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+            let _ = set_mtime_unfollowed(&full, old_time);
+        }
+
+        std::fs::create_dir_all(shelf).unwrap();
+        let restored = s.depot.restore_companion_trees(&plan.portable, &plan);
+        if clones_switched_off() || cfg!(not(target_os = "macos")) {
+            // `clone_dir_or_fail` may be unsupported off macOS/CoW filesystems; test `apply_restored_mtimes` directly too.
+            let mtime_dir = s.scratch.join("parallel-mtimes");
+            std::fs::create_dir_all(&mtime_dir).unwrap();
+            let mut scripts = Vec::new();
+            let mut fps = Vec::new();
+            let mut unchecked = Vec::new();
+            for i in 0..12 {
+                let sp = mtime_dir.join(format!("s-{i}"));
+                let fp = mtime_dir.join(format!("f-{i}"));
+                std::fs::write(&sp, b"s").unwrap();
+                std::fs::write(&fp, b"f").unwrap();
+                set_mtime_unfollowed(&sp, old_time).unwrap();
+                set_mtime_unfollowed(&fp, old_time).unwrap();
+                scripts.push(sp);
+                fps.push(fp);
+            }
+            unchecked.push(mtime_dir.join("missing"));
+            let stamp_now = SystemTime::now();
+            let script_time = stamp_now - Duration::from_secs(1);
+            apply_restored_mtimes(&scripts, script_time, &fps, &unchecked, stamp_now);
+            let s0 = std::fs::metadata(&scripts[0]).unwrap().modified().unwrap();
+            let f0 = std::fs::metadata(&fps[0]).unwrap().modified().unwrap();
+            assert!(s0 < f0);
+            for p in &scripts {
+                assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), s0);
+            }
+            for p in &fps {
+                assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), f0);
+            }
+            return;
+        }
+
+        assert_eq!(restored, 20);
+        // Duplicate resolved to build-fingerprints (not build-scripts).
+        assert!(shelf.join("build/fp-00/h00/fingerprint/lib-fp-00.json").is_file());
+        assert!(!shelf.join("build/fp-00/h00/out/should-not-win").exists());
+
+        let expected_fp_ts = std::fs::metadata(shelf.join("build/fp-00/h00/fingerprint/invoked.timestamp"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let expected_bs_ts = std::fs::metadata(shelf.join("build/bs-00/h00/out/build_script_build"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(expected_bs_ts < expected_fp_ts);
+        for i in 0..10 {
+            let pkg = format!("fp-{i:02}");
+            let ts = std::fs::metadata(shelf.join(format!("build/{pkg}/h{i:02}/fingerprint/invoked.timestamp")))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(ts, expected_fp_ts);
+        }
+        for i in 0..6 {
+            let pkg = format!("bs-{i:02}");
+            let out_ts = std::fs::metadata(shelf.join(format!("build/{pkg}/h{i:02}/out/build_script_build")))
+                .unwrap()
+                .modified()
+                .unwrap();
+            let fp_ts = std::fs::metadata(shelf.join(format!("build/{pkg}/h{i:02}/fingerprint/invoked.timestamp")))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(out_ts, expected_bs_ts);
+            assert_eq!(fp_ts, expected_fp_ts);
+        }
+        for i in 0..4 {
+            let pkg = format!("cb-{i:02}");
+            let stdout_text = std::fs::read_to_string(shelf.join(format!("build/{pkg}/h{i:02}/run/stdout"))).unwrap();
+            assert_eq!(stdout_text, format!("out={}/{pkg}\n", plan.checkout_top.display()));
+            let ts = std::fs::metadata(shelf.join(format!("build/{pkg}/h{i:02}/run/invoked.timestamp")))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(ts, expected_fp_ts);
+        }
     }
 }

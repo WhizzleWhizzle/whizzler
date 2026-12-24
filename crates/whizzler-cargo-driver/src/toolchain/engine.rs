@@ -21,7 +21,7 @@ use crate::voice::lines;
 const CACHE_AREA: &str = "cache";
 const MEMO_AREA: &str = "engine-memo";
 const MEMO_SUFFIX: &str = "memo";
-const MEMO_HEAD: &str = "wz-engine-memo 1";
+const MEMO_HEAD: &str = "wz-engine-memo 2";
 const MEMO_KEY_HEX_LEN: usize = 32;
 const BOOTSTRAP_REFUSED: &str = "-1";
 const READ_CHUNK_BYTES: usize = 1 << 20;
@@ -41,6 +41,32 @@ pub(super) fn seek(ctx: &Ctx, v2: bool) -> (Option<PathBuf>, Vec<PathBuf>) {
     let absolute = explicit.map(|p| ctx.cwd.join(p));
     let search = search_paths(absolute.as_deref(), &ctx.self_exe, &ctx.home, v2);
     (search.found.map(|(path, _)| path), search.searched)
+}
+
+/// Cached `rustc_driver-*` tags for one toolchain sysroot, keyed by the stat marks
+/// of `<sysroot>/lib` and `<sysroot>/bin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SysrootMemo {
+    pub sysroot_esc: String,
+    pub lib_mark: Option<FileMark>,
+    pub bin_mark: Option<FileMark>,
+    pub tags: Vec<String>,
+}
+
+impl SysrootMemo {
+    fn matches(&self, sysroot: &Path, lib_mark: Option<FileMark>, bin_mark: Option<FileMark>) -> bool {
+        self.sysroot_esc == memo_escape(sysroot) && self.lib_mark == lib_mark && self.bin_mark == bin_mark
+    }
+}
+
+/// Loaded or freshly computed state for one plugin's memo entry.
+struct MemoState {
+    canonical: PathBuf,
+    slot: PathBuf,
+    mark: FileMark,
+    settled: bool,
+    recall: Recall,
+    sysroot: Option<SysrootMemo>,
 }
 
 /// What the memo knows about one plugin file.
@@ -73,12 +99,17 @@ pub(super) trait EngineFacts {
 
 struct DiskFacts<'a> {
     home: &'a Path,
-    recall: OnceCell<Option<Recall>>,
+    plugin: Option<&'a Path>,
+    memo: OnceCell<Option<MemoState>>,
 }
 
 impl DiskFacts<'_> {
+    fn memo_state(&self, plugin: &Path) -> Option<&MemoState> {
+        self.memo.get_or_init(|| load_or_compute_memo(plugin, self.home, Remember::Yes, SystemTime::now())).as_ref()
+    }
+
     fn known(&self, plugin: &Path) -> Option<&Recall> {
-        self.recall.get_or_init(|| recall(plugin, self.home, Remember::Yes)).as_ref()
+        self.memo_state(plugin).map(|m| &m.recall)
     }
 }
 
@@ -90,7 +121,10 @@ impl EngineFacts for DiskFacts<'_> {
         self.known(plugin).and_then(|r| r.driver.clone())
     }
     fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String> {
-        sysroot_driver_tags(sysroot)
+        match self.plugin.and_then(|p| self.memo_state(p)) {
+            Some(memo) => sysroot_tags_for(sysroot, memo, Remember::Yes, SystemTime::now()),
+            None => sysroot_driver_tags(sysroot),
+        }
     }
     fn marker(&self, plugin: &Path) -> Option<VersionMarker> {
         read_vv_marker(plugin)
@@ -118,7 +152,7 @@ pub(super) fn judge(ctx: &Ctx, _v2: bool, env: &ConductorEnv, pick: &ToolchainPi
         bootstrap_refused: env.text(names::RUSTC_BOOTSTRAP).map(str::trim) == Some(BOOTSTRAP_REFUSED),
         allow_untrusted: ctx.knobs.plugin_allow_untrusted,
     };
-    let facts = DiskFacts { home: &ctx.home, recall: OnceCell::new() };
+    let facts = DiskFacts { home: &ctx.home, plugin: found, memo: OnceCell::new() };
     rule_engine(&facts, &stance, pick, found, searched)
 }
 
@@ -196,17 +230,61 @@ pub(super) fn recall(plugin: &Path, home: &Path, remember: Remember) -> Option<R
 
 /// `recall` with the instant the file must have settled before.
 fn recall_against(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<Recall> {
+    load_or_compute_memo(plugin, home, remember, reference).map(|m| m.recall)
+}
+
+fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<MemoState> {
     let canonical = std::fs::canonicalize(plugin).ok()?;
     let slot = memo_slot(home, &canonical);
     let mark = FileMark::of(&std::fs::metadata(&canonical).ok()?);
-    if let Some(known) = std::fs::read_to_string(&slot).ok().and_then(|text| memo_lookup(&text, &canonical, &mark)) {
-        return Some(known);
+    if let Some((known, sysroot)) = std::fs::read_to_string(&slot).ok().and_then(|text| memo_lookup_full(&text, &canonical, &mark)) {
+        return Some(MemoState { canonical, slot, mark, settled: true, recall: known, sysroot });
     }
     let (known, mark, settled) = fresh_recall(&canonical, reference)?;
     if remember == Remember::Yes && settled {
         let _ = whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &known).as_bytes());
     }
-    Some(known)
+    Some(MemoState { canonical, slot, mark, settled, recall: known, sysroot: None })
+}
+
+fn sysroot_dir_mark(path: &Path) -> Option<(FileMark, std::fs::Metadata)> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (FileMark::of(&meta), meta))
+}
+
+fn sysroot_tags_for(sysroot: &Path, memo: &MemoState, remember: Remember, reference: SystemTime) -> Vec<String> {
+    let lib_before = sysroot_dir_mark(&sysroot.join("lib"));
+    let bin_before = sysroot_dir_mark(&sysroot.join("bin"));
+    let lib_mark_before = lib_before.as_ref().map(|(f, _)| *f);
+    let bin_mark_before = bin_before.as_ref().map(|(f, _)| *f);
+    if let Some(cached) = &memo.sysroot
+        && cached.matches(sysroot, lib_mark_before, bin_mark_before)
+    {
+        return cached.tags.clone();
+    }
+    let tags = sysroot_driver_tags(sysroot);
+    if remember == Remember::Yes && memo.settled {
+        let lib_after = sysroot_dir_mark(&sysroot.join("lib"));
+        let bin_after = sysroot_dir_mark(&sysroot.join("bin"));
+        let same_marks = lib_after.as_ref().map(|(f, _)| *f) == lib_mark_before
+            && bin_after.as_ref().map(|(f, _)| *f) == bin_mark_before;
+        let settled = same_marks
+            && lib_after.as_ref().is_none_or(|(_, m)| whizzler_depot::has_quiesced(m, reference))
+            && bin_after.as_ref().is_none_or(|(_, m)| whizzler_depot::has_quiesced(m, reference));
+        if settled {
+            let sm = SysrootMemo {
+                sysroot_esc: memo_escape(sysroot),
+                lib_mark: lib_mark_before,
+                bin_mark: bin_mark_before,
+                tags: tags.clone(),
+            };
+            let _ = whizzler_depot::swap_in_owner_note(
+                &memo.slot,
+                memo_text_full(&memo.canonical, &memo.mark, &memo.recall, Some(&sm)).as_bytes(),
+            );
+        }
+    }
+    tags
 }
 
 /// Hashes the file between two stats; a change in between is retried once, then given up.
@@ -275,8 +353,40 @@ pub(super) fn memo_escape(path: &Path) -> String {
     out
 }
 
+fn format_opt_mark(mark: Option<FileMark>) -> String {
+    match mark {
+        None => "-".to_string(),
+        Some(m) => format!("{},{},{},{},{}", m.dev, m.ino, m.len, m.mod_ns, m.chg_ns),
+    }
+}
+
+fn parse_opt_mark(raw: &str) -> Option<Option<FileMark>> {
+    if raw == "-" {
+        return Some(None);
+    }
+    let mut parts = raw.split(',');
+    let dev = parts.next()?.parse::<u64>().ok()?;
+    let ino = parts.next()?.parse::<u64>().ok()?;
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let mod_ns = parts.next()?.parse::<i128>().ok()?;
+    let chg_ns = parts.next()?.parse::<i128>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Some(FileMark { dev, ino, len, mod_ns, chg_ns }))
+}
+
+fn valid_driver_tag(tag: &str) -> bool {
+    tag.strip_prefix("rustc_driver-")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub(super) fn memo_text(canonical: &Path, mark: &FileMark, known: &Recall) -> String {
-    format!(
+    memo_text_full(canonical, mark, known, None)
+}
+
+pub(super) fn memo_text_full(canonical: &Path, mark: &FileMark, known: &Recall, sysroot: Option<&SysrootMemo>) -> String {
+    let mut out = format!(
         "{MEMO_HEAD}\nalgo {DIGEST_ALGO}\npath {}\ndev {}\nino {}\nlen {}\nmod_ns {}\nchg_ns {}\ndigest {}\ndriver {}\n",
         memo_escape(canonical),
         mark.dev,
@@ -286,11 +396,28 @@ pub(super) fn memo_text(canonical: &Path, mark: &FileMark, known: &Recall) -> St
         mark.chg_ns,
         known.digest,
         known.driver.as_deref().unwrap_or("-"),
-    )
+    );
+    if let Some(sm) = sysroot {
+        let tags = if sm.tags.is_empty() { "-".to_string() } else { sm.tags.join(",") };
+        out.push_str(&format!(
+            "sysroot {}\nsysroot_lib {}\nsysroot_bin {}\nsysroot_tags {}\n",
+            sm.sysroot_esc,
+            format_opt_mark(sm.lib_mark),
+            format_opt_mark(sm.bin_mark),
+            tags,
+        ));
+    }
+    out
 }
 
 /// The stored entry, only when its algorithm, path and every stat field match.
+#[cfg(test)]
 pub(super) fn memo_lookup(text: &str, canonical: &Path, mark: &FileMark) -> Option<Recall> {
+    memo_lookup_full(text, canonical, mark).map(|(recall, _)| recall)
+}
+
+/// Like [`memo_lookup`], also returning the optional cached sysroot driver tags when present and valid.
+pub(super) fn memo_lookup_full(text: &str, canonical: &Path, mark: &FileMark) -> Option<(Recall, Option<SysrootMemo>)> {
     let mut lines = text.lines();
     if lines.next()? != MEMO_HEAD {
         return None;
@@ -323,7 +450,33 @@ pub(super) fn memo_lookup(text: &str, canonical: &Path, mark: &FileMark) -> Opti
     if digest_shape.len() != 64 || !digest_shape.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(Recall { digest, driver: (driver != "-" && !driver.is_empty()).then_some(driver) })
+    let recall = Recall { digest, driver: (driver != "-" && !driver.is_empty()).then_some(driver) };
+    let sysroot = match lines.next() {
+        None => None,
+        Some(sysroot_line) => {
+            let mut parse_opt = || -> Option<SysrootMemo> {
+                let sysroot_esc = sysroot_line.strip_prefix("sysroot ")?.to_string();
+                let lib_mark = parse_opt_mark(lines.next()?.strip_prefix("sysroot_lib ")?.trim())?;
+                let bin_mark = parse_opt_mark(lines.next()?.strip_prefix("sysroot_bin ")?.trim())?;
+                let tags_raw = lines.next()?.strip_prefix("sysroot_tags ")?.trim();
+                let tags = if tags_raw == "-" {
+                    Vec::new()
+                } else {
+                    let mut parsed = Vec::new();
+                    for tag in tags_raw.split(',') {
+                        if !valid_driver_tag(tag) {
+                            return None;
+                        }
+                        parsed.push(tag.to_string());
+                    }
+                    parsed
+                };
+                Some(SysrootMemo { sysroot_esc, lib_mark, bin_mark, tags })
+            };
+            parse_opt()
+        }
+    };
+    Some((recall, sysroot))
 }
 
 #[cfg(test)]
@@ -553,5 +706,93 @@ mod tests {
         } else {
             assert_eq!(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         }
+    }
+
+    #[test]
+    fn sysroot_memo_roundtrips_and_invalidates_on_dir_mark_change() {
+        let mark = FileMark { dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 };
+        let lib_mark = FileMark { dev: 1, ino: 10, len: 64, mod_ns: 100, chg_ns: 101 };
+        let bin_mark = FileMark { dev: 1, ino: 20, len: 32, mod_ns: 200, chg_ns: 201 };
+        let plugin = Path::new("/p/plugin.so");
+        let sysroot = Path::new("/tc/sysroot");
+        let known = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
+            driver: Some("rustc_driver-0011223344".into()),
+        };
+        let sm = SysrootMemo {
+            sysroot_esc: memo_escape(sysroot),
+            lib_mark: Some(lib_mark),
+            bin_mark: Some(bin_mark),
+            tags: vec!["rustc_driver-0011223344".into(), "rustc_driver-aabbccddeeff".into()],
+        };
+        let text = memo_text_full(plugin, &mark, &known, Some(&sm));
+        assert!(text.starts_with("wz-engine-memo 2\n"));
+        let (got_recall, got_sm) = memo_lookup_full(&text, plugin, &mark).unwrap();
+        assert_eq!(got_recall, known);
+        assert_eq!(got_sm.as_ref(), Some(&sm));
+        let got_sm = got_sm.unwrap();
+        assert!(got_sm.matches(sysroot, Some(lib_mark), Some(bin_mark)));
+        assert!(!got_sm.matches(Path::new("/tc/other"), Some(lib_mark), Some(bin_mark)));
+        assert!(!got_sm.matches(sysroot, Some(FileMark { chg_ns: 999, ..lib_mark }), Some(bin_mark)));
+        assert!(!got_sm.matches(sysroot, Some(lib_mark), Some(FileMark { mod_ns: 999, ..bin_mark })));
+        assert!(!got_sm.matches(sysroot, Some(lib_mark), None));
+        // v1 header is rejected cleanly.
+        assert_eq!(memo_lookup_full(&text.replacen("wz-engine-memo 2", "wz-engine-memo 1", 1), plugin, &mark), None);
+        // Invalid tag drops only the sysroot memo while preserving the plugin recall.
+        let bad_tag_text = text.replace("sysroot_tags rustc_driver-0011223344", "sysroot_tags not_a_driver");
+        let (got_r2, got_sm2) = memo_lookup_full(&bad_tag_text, plugin, &mark).unwrap();
+        assert_eq!(got_r2, known);
+        assert_eq!(got_sm2, None);
+    }
+
+    #[test]
+    fn sysroot_tags_for_caches_when_settled_and_invalidates_on_dir_change() {
+        let dir = scratch("sysroot-memo");
+        let home = dir.join("home");
+        let plugin = dir.join("plugin.so");
+        let sysroot = dir.join("sysroot");
+        let lib_dir = sysroot.join("lib");
+        let bin_dir = sysroot.join("bin");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(&plugin, b"plugin bytes").unwrap();
+        std::fs::write(lib_dir.join("librustc_driver-0123456789abcdef.so"), b"drv").unwrap();
+        let far_later = SystemTime::now() + std::time::Duration::from_secs(3600);
+
+        // Unsettled directory is not written to memo.
+        let memo = load_or_compute_memo(&plugin, &home, Remember::Yes, far_later).unwrap();
+        let tags_unsettled = sysroot_tags_for(&sysroot, &memo, Remember::Yes, SystemTime::UNIX_EPOCH);
+        assert_eq!(tags_unsettled, vec!["rustc_driver-0123456789abcdef".to_string()]);
+        let raw = std::fs::read_to_string(&memo.slot).unwrap();
+        assert!(!raw.contains("sysroot "));
+
+        // Settled directory persists sysroot tags into engine-memo.
+        let tags_settled = sysroot_tags_for(&sysroot, &memo, Remember::Yes, far_later);
+        assert_eq!(tags_settled, vec!["rustc_driver-0123456789abcdef".to_string()]);
+        let loaded = load_or_compute_memo(&plugin, &home, Remember::No, far_later).unwrap();
+        assert_eq!(loaded.sysroot.as_ref().unwrap().tags, tags_settled);
+
+        // Plant a distinct tag in the memo to prove repeat lookup hits memo without re-reading dir.
+        let mut planted = loaded.sysroot.clone().unwrap();
+        planted.tags = vec!["rustc_driver-fedcba9876543210".to_string()];
+        whizzler_depot::swap_in_owner_note(
+            &memo.slot,
+            memo_text_full(&memo.canonical, &memo.mark, &memo.recall, Some(&planted)).as_bytes(),
+        )
+        .unwrap();
+        let loaded2 = load_or_compute_memo(&plugin, &home, Remember::No, far_later).unwrap();
+        assert_eq!(
+            sysroot_tags_for(&sysroot, &loaded2, Remember::No, far_later),
+            vec!["rustc_driver-fedcba9876543210".to_string()]
+        );
+
+        // Adding a file inside `<sysroot>/lib` changes the directory mark and forces fresh scan.
+        // Sleep past one OS timestamp tick (Linux ext4 ~4ms, Windows NTFS ~15.6ms) so directory mtime advances.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(lib_dir.join("extra.tmp"), b"x").unwrap();
+        assert_eq!(
+            sysroot_tags_for(&sysroot, &loaded2, Remember::No, far_later),
+            vec!["rustc_driver-0123456789abcdef".to_string()]
+        );
     }
 }

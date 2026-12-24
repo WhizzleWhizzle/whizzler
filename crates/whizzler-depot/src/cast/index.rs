@@ -4,11 +4,16 @@
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
+
+use wz_runtime::conductor::sha256::Sha256;
 
 use super::gitdir::{GitPlace, ObjectFormat};
-use crate::fsguard::read_capped;
+use super::{read_i128_le, read_u64_le};
+use crate::fsguard::{open_unfollowed, read_capped, swap_in_owner_note, InodeStamp};
+use crate::layout::AREA_WZ;
 
 const INDEX_SIGNATURE: &[u8; 4] = b"DIRC";
 const INDEX_LIMIT_BYTES: u64 = 1 << 30;
@@ -22,6 +27,10 @@ const EXT_INTENT_TO_ADD: u16 = 1 << 13;
 const PARALLEL_FROM_COUNT: usize = 256;
 const HASH_THREADS_COUNT: usize = 16;
 const HASH_BATCH_COUNT: usize = 32;
+const INDEX_STAT_CACHE_DIR: &str = "git-index-stat";
+const INDEX_STAT_CACHE_MAGIC: &[u8; 8] = b"WZIS\x01\0\0\0";
+const INDEX_STAT_CACHE_BYTES: usize = 136;
+const INDEX_QUIESCENCE: Duration = Duration::from_secs(2);
 
 /// The answer of the fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,16 +73,23 @@ fn path_is_safe(name: &[u8]) -> bool {
 
 /// Parses an index. `Err` carries `Unknown` (structural problems) or `Never`
 /// (entries that hide work-tree state).
+#[cfg(test)]
 pub(crate) fn decode_git_index(bytes: &[u8], format: ObjectFormat) -> Result<Vec<StagedRow>, IndexVerdict> {
+    decode_git_index_inner(bytes, format, true)
+}
+
+fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: bool) -> Result<Vec<StagedRow>, IndexVerdict> {
     use IndexVerdict::{Never, Unknown};
     let id_len = format.id_bytes();
     if bytes.len() < 12 + id_len || &bytes[..4] != INDEX_SIGNATURE {
         return Err(Unknown);
     }
     let body_end = bytes.len() - id_len;
-    let checksum = &bytes[body_end..];
-    if checksum.iter().all(|b| *b == 0) || format.hash(&[&bytes[..body_end]]) != checksum {
-        return Err(Unknown);
+    if verify_checksum {
+        let checksum = &bytes[body_end..];
+        if checksum.iter().all(|b| *b == 0) || format.hash(&[&bytes[..body_end]]) != checksum {
+            return Err(Unknown);
+        }
     }
     let version = be32(bytes, 4).ok_or(Unknown)?;
     if !(2..=4).contains(&version) {
@@ -310,23 +326,183 @@ fn hex_of(bytes: &[u8]) -> String {
     wz_runtime::conductor::sha256::hex(bytes)
 }
 
-/// The whole fast path: parse, compare the tree, check every entry, walk the tree.
-pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) -> IndexVerdict {
-    let index_path = place.git_dir.join("index");
-    let Ok(mut file) = crate::fsguard::open_unfollowed(&index_path) else { return IndexVerdict::Unknown };
-    let Ok(meta) = file.metadata() else { return IndexVerdict::Unknown };
-    if !meta.is_file() {
-        return IndexVerdict::Unknown;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexStatSidecar {
+    git_dir_hash: [u8; 32],
+    format: ObjectFormat,
+    stamp: InodeStamp,
+    tree_oid: [u8; 32],
+}
+
+impl IndexStatSidecar {
+    fn encode(&self) -> [u8; INDEX_STAT_CACHE_BYTES] {
+        let mut out = [0u8; INDEX_STAT_CACHE_BYTES];
+        let (format_tag, oid_len) = match self.format {
+            ObjectFormat::Sha1 => (1u8, 20usize),
+            ObjectFormat::Sha256 => (2u8, 32usize),
+        };
+        out[..8].copy_from_slice(INDEX_STAT_CACHE_MAGIC);
+        out[8] = format_tag;
+        out[9] = oid_len as u8;
+        // out[10..16] stay zero.
+        out[16..48].copy_from_slice(&self.git_dir_hash);
+        out[48..56].copy_from_slice(&self.stamp.dev.to_le_bytes());
+        out[56..64].copy_from_slice(&self.stamp.ino.to_le_bytes());
+        out[64..72].copy_from_slice(&self.stamp.len.to_le_bytes());
+        out[72..88].copy_from_slice(&self.stamp.mtime_ns.to_le_bytes());
+        out[88..104].copy_from_slice(&self.stamp.ctime_ns.to_le_bytes());
+        out[104..104 + oid_len].copy_from_slice(&self.tree_oid[..oid_len]);
+        out
     }
-    let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return IndexVerdict::Unknown };
-    let format = super::gitdir::object_format(place);
-    let entries = match decode_git_index(&bytes, format) {
-        Ok(entries) => entries,
-        Err(verdict) => return verdict,
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != INDEX_STAT_CACHE_BYTES || &bytes[..8] != INDEX_STAT_CACHE_MAGIC {
+            return None;
+        }
+        let format = match bytes[8] {
+            1 => ObjectFormat::Sha1,
+            2 => ObjectFormat::Sha256,
+            _ => return None,
+        };
+        let oid_len = format.id_bytes();
+        if bytes[9] as usize != oid_len || bytes[10..16].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let git_dir_hash: [u8; 32] = bytes[16..48].try_into().ok()?;
+        let mut at = 48usize;
+        let dev = read_u64_le(bytes, &mut at)?;
+        let ino = read_u64_le(bytes, &mut at)?;
+        let len = read_u64_le(bytes, &mut at)?;
+        let mtime_ns = read_i128_le(bytes, &mut at)?;
+        let ctime_ns = read_i128_le(bytes, &mut at)?;
+        let tree_oid: [u8; 32] = bytes[104..136].try_into().ok()?;
+        if tree_oid[oid_len..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some(Self {
+            git_dir_hash,
+            format,
+            stamp: InodeStamp { dev, ino, len, mtime_ns, ctime_ns },
+            tree_oid,
+        })
+    }
+}
+
+fn index_sidecar_path(depot_base: &Path, git_dir: &Path) -> (PathBuf, [u8; 32]) {
+    let canonical = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    let mut sha = Sha256::new();
+    sha.update(canonical.as_os_str().as_encoded_bytes());
+    let hash = sha.finish();
+    let hex = wz_runtime::conductor::sha256::hex(&hash);
+    let path = depot_base.join(AREA_WZ).join(INDEX_STAT_CACHE_DIR).join(format!("{}.idx", &hex[..32]));
+    (path, hash)
+}
+
+fn load_index_sidecar(path: &Path) -> Option<IndexStatSidecar> {
+    let mut file = open_unfollowed(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() != INDEX_STAT_CACHE_BYTES as u64 {
+        return None;
+    }
+    let bytes = read_capped(&mut file, INDEX_STAT_CACHE_BYTES as u64).ok()?;
+    IndexStatSidecar::decode(&bytes)
+}
+
+fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
+    let since_epoch = |secs: i64, nsec: i64| -> Option<SystemTime> {
+        let ns = u32::try_from(nsec).ok()?;
+        if secs < 0 || ns >= 1_000_000_000 {
+            return None;
+        }
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, ns))
     };
-    match tree_id_of(&entries, format) {
-        Some(id) if hex_of(&id) == expected_tree => {}
-        _ => return IndexVerdict::Unknown,
+    let settled = |t: SystemTime| t.checked_add(INDEX_QUIESCENCE).is_some_and(|ready| ready <= now);
+    let Some(mtime) = since_epoch(meta.mtime(), meta.mtime_nsec()) else { return false };
+    let Some(ctime) = since_epoch(meta.ctime(), meta.ctime_nsec()) else { return false };
+    settled(mtime) && settled(ctime)
+}
+
+/// The whole fast path: parse, compare the tree, check every entry, walk the tree.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) -> IndexVerdict {
+    check_index_inner(None, place, yard, expected_tree, true, SystemTime::now()).0
+}
+
+/// Like [`check_index`], reusing a 2-second-quiesced depot sidecar keyed by canonical
+/// `git_dir` and `.git/index` stat identity to skip the trailing SHA-1 checksum pass and
+/// `tree_id_of` directory hashing. Always reads index entries (checking flags/safety) and
+/// always runs the full live worktree walk and racy-file check.
+pub(crate) fn check_index_cached(
+    depot_base: &Path,
+    place: &GitPlace,
+    yard: &Path,
+    expected_tree: &str,
+    verify_reads: bool,
+) -> IndexVerdict {
+    check_index_inner(Some(depot_base), place, yard, expected_tree, verify_reads, SystemTime::now()).0
+}
+
+fn check_index_inner(
+    depot_base: Option<&Path>,
+    place: &GitPlace,
+    yard: &Path,
+    expected_tree: &str,
+    verify_reads: bool,
+    now: SystemTime,
+) -> (IndexVerdict, bool) {
+    let index_path = place.git_dir.join("index");
+    let Ok(mut file) = open_unfollowed(&index_path) else { return (IndexVerdict::Unknown, false) };
+    let Ok(meta) = file.metadata() else { return (IndexVerdict::Unknown, false) };
+    if !meta.is_file() {
+        return (IndexVerdict::Unknown, false);
+    }
+    let format = super::gitdir::object_format(place);
+    let stamp = InodeStamp::of(&meta);
+    let quiesced = meta_is_quiesced_2s(&meta, now);
+    let sidecar_target = if !verify_reads {
+        depot_base.map(|base| index_sidecar_path(base, &place.git_dir))
+    } else {
+        None
+    };
+    let cache_hit = if quiesced
+        && let Some((path, git_dir_hash)) = &sidecar_target
+        && let Some(cached) = load_index_sidecar(path)
+        && cached.git_dir_hash == *git_dir_hash
+        && cached.format == format
+        && cached.stamp == stamp
+    {
+        if hex_of(&cached.tree_oid[..format.id_bytes()]) != expected_tree {
+            return (IndexVerdict::Unknown, true);
+        }
+        true
+    } else {
+        false
+    };
+    let Ok(bytes) = read_capped(&mut file, INDEX_LIMIT_BYTES) else { return (IndexVerdict::Unknown, cache_hit) };
+    let after_same = bytes.len() as u64 == stamp.len
+        && file.metadata().ok().is_some_and(|m| m.is_file() && InodeStamp::of(&m) == stamp);
+    if cache_hit && !after_same {
+        return (IndexVerdict::Unknown, false);
+    }
+    let entries = match decode_git_index_inner(&bytes, format, !cache_hit) {
+        Ok(entries) => entries,
+        Err(verdict) => return (verdict, cache_hit),
+    };
+    if !cache_hit {
+        let Some(id) = tree_id_of(&entries, format) else { return (IndexVerdict::Unknown, false) };
+        if hex_of(&id) != expected_tree {
+            return (IndexVerdict::Unknown, false);
+        }
+        if quiesced
+            && after_same
+            && let Some((path, git_dir_hash)) = &sidecar_target
+            && id.len() == format.id_bytes()
+        {
+            let mut tree_oid = [0u8; 32];
+            tree_oid[..id.len()].copy_from_slice(&id);
+            let sidecar = IndexStatSidecar { git_dir_hash: *git_dir_hash, format, stamp, tree_oid };
+            let _ = swap_in_owner_note(path, &sidecar.encode());
+        }
     }
     let index_mtime = meta.mtime();
     let failed = AtomicBool::new(false);
@@ -336,12 +512,13 @@ pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) ->
             tracked.insert(e.name.as_slice());
         }
         if !walk_is_clean(&place.checkout_top, yard, &tracked, &failed) {
-            return IndexVerdict::Unknown;
+            return (IndexVerdict::Unknown, cache_hit);
         }
-        return match check_entries(&place.checkout_top, &entries, index_mtime, format, &failed) {
+        let verdict = match check_entries(&place.checkout_top, &entries, index_mtime, format, &failed) {
             Some(hashed) => IndexVerdict::Clean { hashed },
             None => IndexVerdict::Unknown,
         };
+        return (verdict, cache_hit);
     }
     let (walk_ok, checked) = std::thread::scope(|scope| {
         let walk_handle = scope.spawn(|| {
@@ -363,12 +540,13 @@ pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) ->
         (walk_ok, checked)
     });
     if !walk_ok {
-        return IndexVerdict::Unknown;
+        return (IndexVerdict::Unknown, cache_hit);
     }
-    match checked {
+    let verdict = match checked {
         Some(hashed) => IndexVerdict::Clean { hashed },
         None => IndexVerdict::Unknown,
-    }
+    };
+    (verdict, cache_hit)
 }
 
 /// Checks every entry against the work tree; `None` on the first mismatch.
@@ -836,5 +1014,80 @@ pub(crate) mod tests {
         // A lost executable bit: unknown.
         crate::fsguard::chmod_path(&top.join("run.sh"), 0o644).unwrap();
         assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
+    }
+
+    #[test]
+    fn index_stat_sidecar_caches_quiesced_index_and_invalidates_on_stat_or_worktree_change() {
+        let top = crate::testkit::scratch_dir("index-sidecar");
+        let depot_base = crate::testkit::scratch_dir("index-sidecar-depot");
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "-A"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "one"]);
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+        let index_path = place.git_dir.join("index");
+        let (sidecar_path, _) = index_sidecar_path(&depot_base, &place.git_dir);
+
+        // Fresh index (< 2s quiescence): never writes or hits sidecar.
+        let now = SystemTime::now();
+        let (v0, hit0) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
+        assert!(matches!(v0, IndexVerdict::Clean { .. }));
+        assert!(!hit0);
+        assert!(!sidecar_path.exists());
+
+        // Quiesced (>= 2s): first call populates sidecar, second hits it without rehashing.
+        let later = now + Duration::from_secs(10);
+        let (v1, hit1) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(v1, IndexVerdict::Clean { .. }));
+        assert!(!hit1);
+        assert!(sidecar_path.is_file());
+
+        let (v2, hit2) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(v2, IndexVerdict::Clean { .. }));
+        assert!(hit2);
+
+        // `verify_reads == true` bypasses the sidecar.
+        let (v_ver, hit_ver) = check_index_inner(Some(&depot_base), &place, &yard, &tree, true, later);
+        assert!(matches!(v_ver, IndexVerdict::Clean { .. }));
+        assert!(!hit_ver);
+
+        // Different expected tree fails closed immediately even on cache hit.
+        let (v_bad_tree, hit_bad_tree) = check_index_inner(Some(&depot_base), &place, &yard, &"0".repeat(40), false, later);
+        assert_eq!(v_bad_tree, IndexVerdict::Unknown);
+        assert!(hit_bad_tree);
+
+        // Same-size worktree modification is STILL caught even when the index sidecar hits!
+        std::fs::write(top.join("src/lib.rs"), b"pub fn y() {}\n").unwrap();
+        let (v_dirty, hit_dirty) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(v_dirty, IndexVerdict::Unknown);
+        assert!(hit_dirty);
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+
+        // Untracked file is STILL caught even when the index sidecar hits!
+        std::fs::write(top.join("untracked.txt"), b"u").unwrap();
+        let (v_untracked, hit_untracked) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert_eq!(v_untracked, IndexVerdict::Unknown);
+        assert!(hit_untracked);
+        std::fs::remove_file(top.join("untracked.txt")).unwrap();
+
+        // Changing `.git/index` mtime/ctime invalidates the sidecar.
+        crate::fsguard::set_mtime_unfollowed(&index_path, past).unwrap();
+        let (v_after_touch, hit_after_touch) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(v_after_touch, IndexVerdict::Clean { .. }));
+        assert!(!hit_after_touch);
+
+        // `decode_git_index_inner` with `verify_checksum = false` still enforces safety flags.
+        let entries = vec![entry("a", MODE_FILE, b"a")];
+        let assume = build_index(2, &entries, &|_| (FLAG_ASSUME_VALID, None), &[]);
+        assert_eq!(decode_git_index_inner(&assume, ObjectFormat::Sha1, false), Err(IndexVerdict::Never));
+        let bad_path = vec![entry("../escape", MODE_FILE, b"a")];
+        assert_eq!(decode_git_index_inner(&build_index(2, &bad_path, &plain, &[]), ObjectFormat::Sha1, false), Err(IndexVerdict::Unknown));
     }
 }
