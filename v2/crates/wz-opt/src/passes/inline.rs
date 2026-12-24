@@ -385,7 +385,7 @@ fn inline_into_caller(
     interposable_tainted: &mut Option<FxHashSet<FuncId>>,
 ) -> bool {
     // Reuse caller's cached ColdTierMap / CfgInfo and collect candidate direct Call instructions.
-    let (mut block_tiers, call_insts, mut caller_live_insts): (Vec<Tier>, Vec<InstId>, usize) = {
+    let (mut block_tiers, mut call_insts, mut caller_live_insts): (Vec<Tier>, Vec<InstId>, usize) = {
         let Some(caller) = module.defined_func(caller_id) else {
             return false;
         };
@@ -436,6 +436,7 @@ fn inline_into_caller(
     };
 
     let mut added_insts = 0usize;
+    let mut hot_drop_followup_added = 0usize;
     let mut same_scc_added_insts = 0usize;
     let mut inlined_same_scc: FxHashSet<FuncId> = FxHashSet::default();
     let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
@@ -443,8 +444,11 @@ fn inline_into_caller(
     let mut caller_has_seh_cache: Option<bool> = None;
     let mut caller_has_itanium_eh_cache: Option<bool> = None;
 
-    for call_iid in call_insts {
-        if added_insts >= max_caller_inlined {
+    let mut call_idx = 0usize;
+    while call_idx < call_insts.len() {
+        let call_iid = call_insts[call_idx];
+        call_idx += 1;
+        if added_insts >= max_caller_inlined && hot_drop_followup_added >= 256 {
             break;
         }
 
@@ -524,7 +528,14 @@ fn inline_into_caller(
             };
 
             let callee_inst_count = summary.live_insts;
-            if added_insts + callee_inst_count > max_caller_inlined {
+            let is_hot_small_drop_glue = call_site_tier == Tier::Hot
+                && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                && summary.is_drop_glue
+                && callee_inst_count <= 50;
+            if added_insts + callee_inst_count > max_caller_inlined
+                && !(is_hot_small_drop_glue
+                    && hot_drop_followup_added + callee_inst_count <= 256)
+            {
                 continue;
             }
             if is_same_scc && same_scc_added_insts + callee_inst_count > MAX_SAME_SCC_INLINED_INSTS {
@@ -619,9 +630,19 @@ fn inline_into_caller(
                 }
                 // Never inline non-tiny call- or dealloc-containing `drop_glue` / `Drop::drop`
                 // into non-tiny callers (unless `always_inline` on a non-cold site, handled above).
+                // On `Tier::Hot` loop sites under `-O2`/`-O3`, allow small (`<= 50`-inst) drop
+                // glue so `HeapOptPass` can observe `__rust_dealloc` and promote/hoist temporary
+                // loop-local `Vec`/`VecDeque` allocations out of the loop.
+                let drop_glue_inst_limit = if call_site_tier == Tier::Hot
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                {
+                    50
+                } else {
+                    16
+                };
                 if summary.is_drop_glue
                     && (summary.has_calls || summary.has_invoke_or_dealloc)
-                    && callee_inst_count > 16
+                    && callee_inst_count > drop_glue_inst_limit
                     && caller_live_insts > 40
                 {
                     continue;
@@ -831,6 +852,16 @@ fn inline_into_caller(
             FxHashSet::default()
         };
 
+        let callee_block_tiers: Option<Vec<Tier>> = if call_site_tier == Tier::Hot
+            && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+        {
+            module
+                .defined_func(callee_id)
+                .map(|cf| analyses.func_cache(callee_id).cold_tiers(cf, Some(module)).tiers.clone())
+        } else {
+            None
+        };
+
         let (FuncEntry::Defined(caller_fi), FuncEntry::Defined(callee_fi)) = (
             module.func_index[caller_id.index()],
             module.func_index[callee_id.index()],
@@ -852,12 +883,14 @@ fn inline_into_caller(
             TypeId::I64
         };
 
+        let prev_inst_len = caller.insts.len();
         inline_call_site(
             caller,
             callee,
             call_bb,
             call_iid,
             call_site_tier,
+            callee_block_tiers.as_deref(),
             &mut block_tiers,
             pair_extracts,
             invoke_targets,
@@ -866,11 +899,52 @@ fn inline_into_caller(
             &callee_nounwind_targets,
         );
 
+        // When a non-drop helper (e.g. a const-specialized function creating local Vec/VecDeque
+        // buffers) is inlined into a `Tier::Hot` loop, its own `Tier::Default` drop-glue calls
+        // become `Tier::Hot` in the caller. Enqueue those newly exposed non-cold drop-glue calls
+        // so `HeapOptPass` can observe `__rust_dealloc` and hoist/promote loop-local allocations.
+        let mut newly_exposed_hot_drops: Vec<(InstId, FuncId)> = Vec::new();
+        if call_site_tier == Tier::Hot
+            && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+            && hot_drop_followup_added < 256
+        {
+            for raw_idx in prev_inst_len..caller.insts.len() {
+                let inst = caller.insts[raw_idx];
+                if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+                    continue;
+                }
+                let new_bb = caller.inst_links[raw_idx].block;
+                if new_bb.is_invalid()
+                    || block_tiers.get(new_bb.index()).copied() != Some(Tier::Hot)
+                {
+                    continue;
+                }
+                if let Some(cd) = caller.aux_calls.get(inst.aux as usize)
+                    && let CallTarget::Direct(target_fid) = cd.target
+                    && target_fid != caller_id
+                {
+                    newly_exposed_hot_drops.push((InstId::from_usize(raw_idx), target_fid));
+                }
+            }
+        }
+        if !newly_exposed_hot_drops.is_empty() {
+            for (new_iid, target_fid) in newly_exposed_hot_drops {
+                if let Some(target_fn) = module.defined_func(target_fid)
+                    && is_drop_glue_name(&target_fn.name)
+                {
+                    call_insts.push(new_iid);
+                }
+            }
+        }
+
         if callee_has_seh {
             caller_has_seh_cache = Some(true);
         }
         if callee_has_itanium_eh {
             caller_has_itanium_eh_cache = Some(true);
+        }
+        if added_insts + callee_inst_count > max_caller_inlined {
+            hot_drop_followup_added += callee_inst_count;
         }
         added_insts += callee_inst_count;
         caller_live_insts = caller_live_insts.saturating_add(callee_inst_count.saturating_sub(1));
@@ -1307,6 +1381,7 @@ fn inline_call_site(
     call_bb: BlockId,
     call_iid: InstId,
     call_site_tier: Tier,
+    callee_block_tiers: Option<&[Tier]>,
     block_tiers: &mut Vec<Tier>,
     pair_extracts: Option<Vec<(InstId, u16)>>,
     invoke_targets: Option<(BlockId, BlockId)>,
@@ -1384,11 +1459,17 @@ fn inline_call_site(
     // 3. Clone callee Blocks (`block_map` = entry block for each callee block; `tail_block_map` =
     //    block holding that callee block's terminator after any Call -> Invoke block splits).
     let mut block_map: Vec<BlockId> = Vec::with_capacity(callee.blocks.len());
-    for blk in &callee.blocks {
+    for (bi, blk) in callee.blocks.iter().enumerate() {
         let new_bb = caller.create_block();
         let is_cold = blk.cold || caller.blocks[call_bb.index()].cold;
+        let callee_tier_cold =
+            callee_block_tiers.is_some_and(|tiers| tiers.get(bi).copied() == Some(Tier::Cold));
         caller.blocks[new_bb.index()].cold = is_cold;
-        let tier = if is_cold { Tier::Cold } else { call_site_tier };
+        let tier = if is_cold || callee_tier_cold {
+            Tier::Cold
+        } else {
+            call_site_tier
+        };
         ensure_tier_slot(block_tiers, new_bb, tier);
         block_map.push(new_bb);
     }
@@ -4953,6 +5034,45 @@ mod tests {
             fb.finish();
         }
 
+        // Hot-loop call site in a large caller (> 40 insts): small (<= 50-inst) dealloc drop
+        // glue MUST still inline under -O3 so HeapOptPass can see `__rust_dealloc` and
+        // hoist/promote temporary loop-local Vec/VecDeque buffers.
+        let hot_loop_caller = mb.declare_function(
+            "hot_loop_caller_with_raw_vec_drop",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(hot_loop_caller);
+            let p = fb.param(0);
+            let sz = fb.param(1);
+            let n = fb.param(2);
+            let entry = fb.create_block();
+            let loop_bb = fb.create_block();
+            let exit_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let mut pad = sz;
+            for _ in 0..45 {
+                pad = fb.add(pad, one);
+            }
+            fb.jump(loop_bb);
+
+            fb.switch_to_block(loop_bb);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            fb.call(raw_vec_drop, &[p, pad], TypeId::VOID, None, None);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, loop_bb, next_i);
+            let cond = fb.icmp(wz_ir::ICmpPred::Ult, next_i, n);
+            fb.branch(cond, loop_bb, exit_bb);
+
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[pad]);
+            fb.finish();
+        }
+
         let mut module = mb.finish();
         let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let mut cache = AnalysisCache::new();
@@ -4988,6 +5108,11 @@ mod tests {
             count_calls(large_caller, raw_vec_drop),
             1,
             "large caller (> 40 insts) must NOT inline > 16-inst drop glue with calls"
+        );
+        assert_eq!(
+            count_calls(hot_loop_caller, raw_vec_drop),
+            0,
+            "Tier::Hot loop call site must inline small (<= 50-inst) dealloc drop glue under -O3"
         );
     }
 

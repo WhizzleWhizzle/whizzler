@@ -1,0 +1,45 @@
+# Agent Instructions for Whizzler
+
+These rules apply to every AI agent and contributor making changes in this repository.
+
+## Mandatory Pre-Commit Benchmark & Parity Gate
+
+Before committing **any** change to compiler optimization, lowering, LTO, codegen, object emission (`v2/crates/*`), or the build conductor / depot / daemon (`crates/*`), you **must** rebuild and deploy the local binaries and run the benchmark and parity checks below to prove there are **zero runtime, compile-time, or correctness regressions**:
+
+### 1. Rebuild and deploy locally (before benchmarking)
+Use the pinned nightly toolchain (`nightly-2026-11-13`):
+- Build `whizzler` (`crates/whizzler-cargo-driver`), `librustc_codegen_whizzler_v2.{dylib,so,dll}`, and `whizzlerd-v2` (`v2/crates/wz-mir`) in `--release`.
+- On macOS Apple Silicon, **remove before copying** (`rm -f` then `cp`) into `~/.whizzler/bin/` and `~/.whizzler/backend/`, run `codesign -s - --force` on the installed binaries, and run `~/.whizzler/bin/whizzler pool shutdown` so benchmarks never test stale daemon workers or hit kernel code-sign `SIGKILL` (exit 137).
+
+### 2. Required benchmark checks (zero regressions allowed)
+1. **Track B — Generated Code Runtime (`bfs_maze` + `levenshtein`):**
+   ```sh
+   python3 bench/runtime_arena.py
+   ```
+   - Verify `bfs_maze` and `levenshtein` on **both** `macos_arm64` and `linux_x86_64` (via Docker/OrbStack when available; at minimum the host platform).
+   - Must preserve **100% bit-identical output/trace parity** (`trace_match=True`, `output_match=True`), **`0` LLVM fallbacks**, and **no runtime regression** (in particular, `bfs_maze` must stay strongly faster than `cargo_llvm` on both architectures—never break hot-loop `drop_glue` inlining or `HeapOptPass` allocation hoisting/promotion).
+
+2. **Assembly & SIMD Kernel Suite:**
+   ```sh
+   python3 bench/assembly
+   ```
+   - Verify all **30,312/30,312** output checks pass, compile time stays faster than stock LLVM, and all 7 vector kernels (`wz_bit_distance`, `wz_sum`, `wz_count`, `wz_digits`, `wz_find`, `wz_delimiters`, `wz_min_plus`) sweep **12/12** paired wins.
+
+3. **Track A — Compile Time & Worktree Scaling:**
+   - For **optimizer, LTO, or codegen (`v2/crates/*`)** changes, benchmark `helix` cold release at minimum:
+     ```sh
+     CI=1 python3 bench/multi_tool.py --repos helix --tools whizzler --modes defaults --profiles release --workflows cold_release
+     ```
+     Verify `helix` cold release does not regress (guard against `O(B×I)` quadratic scans in passes and LTO partition skew) and reports `fb=0` (`PASS`).
+   - For **conductor, depot, cache, or daemon (`crates/*`)** changes, also run the `omp-diff` and `ripgrep` worktree workflows (`fresh_worktree`, `unchanged_test`, `single_edit`, `parallel_4_edit`, `same_size_mtime_edit`) and confirm `PASS` across every workflow.
+
+### 3. Required correctness & parity suites
+- `cargo test --manifest-path v2/crates/wz-opt/Cargo.toml --lib --tests` (unit tests, integration, `fuzz_10k`, `pipeline_and_size`)
+- `cargo test --manifest-path v2/crates/wz-mir/Cargo.toml --lib`
+- `WHIZZLER_BACKEND_PLUGIN=... WHIZZLER_DAEMON_BIN=... cargo test -p whizzler-conductor --test llvm_diff_gate --locked`
+
+Do **not** commit if any benchmark above regresses materially—profile, fix the root cause, and re-measure first.
+
+## Commit & Workspace Hygiene
+- Never touch unrelated directories owned by sibling sessions (for example `demos/`).
+- Include before/after benchmark numbers in the commit message or PR description for any performance-sensitive change.

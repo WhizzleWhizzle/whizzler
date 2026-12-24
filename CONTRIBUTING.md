@@ -51,3 +51,14 @@ For a performance change, give reviewers enough information to repeat the
 comparison. Include the workload and revision, machine, toolchain, commands
 and timings before and after the change. Label cold builds, warm builds and
 edits separately, and explain how you checked the output for correctness.
+
+## Pre-commit benchmark gate
+
+Before committing changes to `v2/crates/*` or `crates/*`, rebuild and deploy the
+local binaries and run the benchmark and parity checks documented in
+[AGENTS.md](AGENTS.md):
+
+- `python3 bench/runtime_arena.py` (`bfs_maze` and `levenshtein`, checking for zero runtime regressions and exact trace/output parity)
+- `python3 bench/assembly` (all 30,312 output checks and 7/7 SIMD kernel wins)
+- `CI=1 python3 bench/multi_tool.py --repos helix --tools whizzler --modes defaults --profiles release --workflows cold_release` (for compiler/LTO changes, plus `omp-diff`/`ripgrep` worktree workflows for conductor/depot changes)
+- `wz-opt` (`--lib --tests`), `wz-mir` (`--lib`), and `llvm_diff_gate`
