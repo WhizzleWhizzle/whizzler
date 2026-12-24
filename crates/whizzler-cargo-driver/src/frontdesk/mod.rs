@@ -80,6 +80,31 @@ fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Dep
     }
 }
 
+/// Returns `true` when every non-internal (`__WHIZZLER_*`) environment entry matches
+/// between two `ConductorEnv::pairs()` snapshots, ignoring order. Used to avoid a
+/// redundant second `depot.plan_cast` when only internal handoff markers changed.
+fn cast_env_unchanged(before: &[(OsString, OsString)], after: &[(OsString, OsString)]) -> bool {
+    fn collect_visible(pairs: &[(OsString, OsString)]) -> Vec<(&OsStr, &OsStr)> {
+        let prefix = names::HANDOFF_FAMILY.as_bytes();
+        let mut visible: Vec<(&OsStr, &OsStr)> = pairs
+            .iter()
+            .filter_map(|(name, value)| {
+                let bytes = name.as_encoded_bytes();
+                let internal = bytes.len() >= prefix.len()
+                    && if cfg!(windows) {
+                        bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    } else {
+                        &bytes[..prefix.len()] == prefix
+                    };
+                (!internal).then_some((name.as_os_str(), value.as_os_str()))
+            })
+            .collect();
+        visible.sort_unstable();
+        visible
+    }
+    collect_visible(before) == collect_visible(after)
+}
+
 fn builtin_subcommand_name(word: &str) -> Option<&'static str> {
     Some(match word {
         "build" | "b" => "build",
@@ -914,6 +939,7 @@ impl BuildErrand<'_> {
         // load, opening the seat board, or setting up native C/C++ alias symlinks / ccache.
         let replay_enabled = wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
         let mut early_cast_planned = false;
+        let mut early_cast_env: Option<Vec<(OsString, OsString)>> = None;
         let mut replay_env_path: Option<Option<OsString>> = None;
         if cast_eligible
             && replay_enabled
@@ -943,6 +969,7 @@ impl BuildErrand<'_> {
                 canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
             cast = depot.plan_cast(&request);
+            early_cast_env = Some(handed);
             early_cast_planned = true;
             if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
                 && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
@@ -1070,8 +1097,10 @@ impl BuildErrand<'_> {
         }
         crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);
 
-        // Refresh the cast plan with the final environment Cargo will receive; retry
-        // `try_cast` only if `nativecc::prepare` altered `PATH` or enabled ccache mode.
+        // Refresh the cast plan with the final environment Cargo will receive only when
+        // a deferred ccache-watching record is pending, `nativecc::prepare` altered `PATH`
+        // or enabled ccache mode, or any non-internal (`__WHIZZLER_*`) environment entry
+        // changed since the early `plan_cast` call.
         if early_cast_planned
             && cast.is_some()
             && let Some(depot) = &plan.depot
@@ -1081,43 +1110,48 @@ impl BuildErrand<'_> {
                 .as_ref()
                 .is_some_and(|before| plan.env.get(names::PATH).map(OsString::from) != *before);
             let ccache_active = plan.env.get(names::CC_CCACHE).is_some();
-            let started = Instant::now();
             let mut handed = plan.env.pairs();
             if incremental_hinted {
                 handed.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
             }
-            let request = CastRequest {
-                cargo_words: &user_words,
-                subcommand: &sub,
-                profile: &profile,
-                targets: &targets,
-                quiet,
-                uncached: self.flags.uncached,
-                timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
-                compiler_banner: &plan.compiler_banner,
-                setup_print: &plan.setup_print,
-                handed_env: &handed,
-                flag_files,
-                cwd: &ctx.cwd,
-                facts: &facts,
-                cargo_config_paths: config_paths_for_cast.as_deref(),
-                canonical_cwd: canon_cwd_for_cast.as_deref(),
-            };
-            cast = depot.plan_cast(&request);
-            if (path_changed || ccache_active)
-                && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
-                && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
-                    depot.try_cast(found, started, quiet)
-            {
-                if hot_state_restored {
-                    maybe_adopt_restored_hot_shape(
-                        &plan.shelf,
-                        restored_hot_shape.as_deref(),
-                        || hot_shape(&plan, &plan.env, incremental_hinted),
-                    );
+            let env_unchanged = early_cast_env
+                .as_deref()
+                .is_some_and(|before| cast_env_unchanged(before, &handed));
+            if deferred_ccache_cast || path_changed || ccache_active || !env_unchanged {
+                let started = Instant::now();
+                let request = CastRequest {
+                    cargo_words: &user_words,
+                    subcommand: &sub,
+                    profile: &profile,
+                    targets: &targets,
+                    quiet,
+                    uncached: self.flags.uncached,
+                    timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
+                    compiler_banner: &plan.compiler_banner,
+                    setup_print: &plan.setup_print,
+                    handed_env: &handed,
+                    flag_files,
+                    cwd: &ctx.cwd,
+                    facts: &facts,
+                    cargo_config_paths: config_paths_for_cast.as_deref(),
+                    canonical_cwd: canon_cwd_for_cast.as_deref(),
+                };
+                cast = depot.plan_cast(&request);
+                if (deferred_ccache_cast || path_changed || ccache_active || !env_unchanged)
+                    && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
+                    && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
+                        depot.try_cast(found, started, quiet)
+                {
+                    if hot_state_restored {
+                        maybe_adopt_restored_hot_shape(
+                            &plan.shelf,
+                            restored_hot_shape.as_deref(),
+                            || hot_shape(&plan, &plan.env, incremental_hinted),
+                        );
+                    }
+                    clock_build(build_started_us, 0);
+                    return RunCode::OK;
                 }
-                clock_build(build_started_us, 0);
-                return RunCode::OK;
             }
         }
 
@@ -1250,7 +1284,7 @@ impl BuildErrand<'_> {
         drop(board);
         drop(rundir);
         // Do not block foreground exit scanning/shutting down surplus idle workers:
-        // auto `berth_count` is capped to P-cores on macOS (matching `WARM_RESERVE_BERTHS`),
+        // auto `berth_count` matches logical concurrency up to `MAX_AUTO_BERTHS` (10),
         // and any surplus workers (`berth >= WARM_RESERVE_BERTHS`) self-exit after `SURPLUS_IDLE_SECS`.
 
         if code != RunCode::OK && hot_outcome == HotOutcome::Unchanged {
@@ -1788,5 +1822,51 @@ mod tests {
         let (cast_cfg2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
         assert!(cast_cfg2.is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cast_env_unchanged_ignores_internal_handoff_markers_only() {
+        let pairs = |items: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            items.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+        };
+        let base = pairs(&[("PATH", "/wz:/usr/bin"), ("CC", "cc"), ("RUSTFLAGS", "-Copt-level=3")]);
+        let with_internal = pairs(&[
+            ("RUSTFLAGS", "-Copt-level=3"),
+            (names::TREE_FRESH, "1"),
+            (names::CPU_ZTHREADS, "1"),
+            (names::SESSION, "/tmp/session/events"),
+            (names::SLOT_COUNT, "10"),
+            (names::NATIVE_WRAPPERS, "/wz"),
+            (names::ROLE_CC, "1"),
+            (names::CC_OBJDIR, "/depot"),
+            ("PATH", "/wz:/usr/bin"),
+            ("CC", "cc"),
+        ]);
+        assert!(cast_env_unchanged(&base, &with_internal));
+
+        for changed in [
+            pairs(&[("PATH", "/usr/bin"), ("CC", "cc"), ("RUSTFLAGS", "-Copt-level=3")]),
+            pairs(&[("PATH", "/wz:/usr/bin"), ("CC", "clang"), ("RUSTFLAGS", "-Copt-level=3")]),
+            pairs(&[
+                ("PATH", "/wz:/usr/bin"),
+                ("CC", "cc"),
+                ("RUSTFLAGS", "-Copt-level=3"),
+                ("CCACHE_NODIRECT", "1"),
+            ]),
+            pairs(&[
+                ("PATH", "/wz:/usr/bin"),
+                ("CC", "cc"),
+                ("RUSTFLAGS", "-Copt-level=3"),
+                (names::TIMINGS_LOG, "/tmp/clock.tsv"),
+            ]),
+            pairs(&[
+                ("PATH", "/wz:/usr/bin"),
+                ("CC", "cc"),
+                ("RUSTFLAGS", "-Copt-level=3"),
+                (names::CARGO_INCREMENTAL, "0"),
+            ]),
+        ] {
+            assert!(!cast_env_unchanged(&base, &changed), "expected change detected for {changed:?}");
+        }
     }
 }

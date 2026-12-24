@@ -19,41 +19,22 @@ pub fn lane_for(args: &[String]) -> Lane {
     if wants_parallel_frontend(args) { Lane::Many } else { Lane::One }
 }
 
+/// Maximum automatic workers per lane (matches `budget::plan_cpu`'s unreserved
+/// logical-core ceiling on 10-core hosts like Apple M1 Max).
+pub const MAX_AUTO_BERTHS: usize = 10;
+
 /// Workers per lane: the knob (1–32), else the CPU count (capped by active build
-/// seats when known) clamped to 2–10 so workers saturate builds without spawning
-/// excess daemons beyond physical cores on 10-core hosts.
+/// seats when known) clamped to 2–10 so workers match Cargo's logical concurrency
+/// without spawning excess daemons beyond 10 on larger hosts.
 pub fn berth_count(knob: Option<u32>, cpus: Option<usize>, seats: Option<usize>) -> u8 {
     match knob {
         Some(n) => n.clamp(1, u32::from(BERTH_LIMIT_COUNT)) as u8,
-        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, 10) as u8,
+        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, MAX_AUTO_BERTHS) as u8,
     }
 }
 
-/// Returns the host's physical performance-core count on macOS via
-/// `hw.perflevel0.physicalcpu` when available and positive.
-#[cfg(target_os = "macos")]
-fn macos_perf_cores() -> Option<usize> {
-    let mut count: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>();
-    // SAFETY: `hw.perflevel0.physicalcpu` writes a 32-bit integer count into `count`.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            (&raw mut count).cast::<libc::c_void>(),
-            &raw mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && len == std::mem::size_of::<libc::c_int>() && count > 0 {
-        usize::try_from(count).ok()
-    } else {
-        None
-    }
-}
-
-/// Effective CPU ceiling for automatic berth sizing: prefers `perf_cores` (macOS
-/// P-cores, e.g. 8 on Apple M1 Max) capped to `available_parallelism`, falling back
+/// Effective CPU ceiling for automatic berth sizing: prefers `perf_cores` when
+/// explicitly supplied and positive, capped to `available_parallelism`, falling back
 /// to `available_parallelism` whenever `perf_cores` is absent or zero.
 pub fn auto_berth_cpus(perf_cores: Option<usize>, available_parallelism: Option<usize>) -> Option<usize> {
     match (perf_cores.filter(|&c| c > 0), available_parallelism.filter(|&c| c > 0)) {
@@ -63,16 +44,14 @@ pub fn auto_berth_cpus(perf_cores: Option<usize>, available_parallelism: Option<
     }
 }
 
-/// Cached host CPU ceiling for automatic berth sizing (respects macOS P-cores).
+/// Cached host CPU ceiling for automatic berth sizing. Uses `available_parallelism()`
+/// so berth counts match `budget::plan_cpu`'s Cargo `-j` concurrency (e.g. 10 on
+/// Apple M1 Max), preventing excess Cargo jobs from stalling in `busy_wait`.
 pub fn host_berth_cpus() -> Option<usize> {
     static HOST_BERTH_CPUS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *HOST_BERTH_CPUS.get_or_init(|| {
         let avail = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).ok();
-        #[cfg(target_os = "macos")]
-        let perf = macos_perf_cores();
-        #[cfg(not(target_os = "macos"))]
-        let perf = None;
-        auto_berth_cpus(perf, avail)
+        auto_berth_cpus(None, avail)
     })
 }
 
@@ -461,9 +440,13 @@ mod tests {
         assert_eq!(auto_berth_cpus(Some(0), Some(10)), Some(10));
         assert_eq!(auto_berth_cpus(None, Some(10)), Some(10));
         assert_eq!(auto_berth_cpus(None, None), None);
-        #[cfg(target_os = "macos")]
-        if let (Some(effective), Ok(avail)) = (host_berth_cpus(), std::thread::available_parallelism()) {
-            assert!((1..=avail.get()).contains(&effective), "effective={effective}, avail={avail}");
+        let avail = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).ok();
+        assert_eq!(host_berth_cpus(), avail, "host_berth_cpus must match available_parallelism so berths match Cargo -j");
+        if let Some(cpus) = avail {
+            assert_eq!(
+                berth_count(None, host_berth_cpus(), Some(cpus)),
+                cpus.clamp(2, MAX_AUTO_BERTHS) as u8,
+            );
         }
     }
 

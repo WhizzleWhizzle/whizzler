@@ -24,6 +24,12 @@ use wire::{CrewLine, CrewOrder, FrameVerdict};
 
 /// Connect timeout for a running worker.
 const REACH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on polling for a freed berth when all berths are busy (avoids burning
+/// a full second under explicit `-j` oversubscription or >10-core hosts).
+const BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Delta fast-edit compiles cannot fall back to standalone `rustc`, so give them a wider
+/// busy-wait window under concurrent load before aborting fast-edit.
+const DELTA_BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Warm workers retained per lane when all builds finish (keeps repeated cold and
 /// parallel builds hot without killing and cold-spawning workers every run).
 pub const WARM_RESERVE_BERTHS: usize = 8;
@@ -209,7 +215,13 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     let (live, cold) = partition_berths(job.home, lane, &order, &mark);
     let active_builds = crate::budget::SeatBoard::active_build_count(job.home).max(1);
     let live_wait = live_berth_wait_for(job, active_builds, live.len(), usize::from(count));
-    let busy_wait = if job.order.prewarm { Duration::ZERO } else { Duration::from_millis(1000) };
+    let busy_wait = if job.order.prewarm {
+        Duration::ZERO
+    } else if !job.order.changed_files.is_empty() {
+        DELTA_BUSY_WAIT_TIMEOUT
+    } else {
+        BUSY_WAIT_TIMEOUT
+    };
     let Some(hold) = take_from_partition(job.home, lane, &order, &live, &cold, live_wait, busy_wait, active_builds) else {
         return Err(None);
     };

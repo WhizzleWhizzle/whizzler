@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
-use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, HexKey, Payload, UnitOutput, UnitRecord, WriteOutcome};
+use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, HexKey, Payload, PutReceipt, UnitOutput, UnitRecord, WriteOutcome};
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
@@ -18,7 +18,7 @@ use crate::nativecc::argscan::{read_cc_line, CcLang, CcLine};
 use crate::keys::Keyer;
 use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard_env, recall_answer_sheet, reprobe_wanted, AnswerSheet, PeekGrain};
 use crate::nativecc::headers::{depfile_inputs, header_placed, read_ladder, shadow_marks, HeaderSeen, SearchLadder, ShadowFacts};
-use crate::nativecc::keying::{forge_keys, pick_shelf, CcKeys, KeyFacts, PathMasks, ShelfKind, MASK_MARK};
+use crate::nativecc::keying::{forge_keys, CcKeys, KeyFacts, PathMasks, ShelfKind, MASK_MARK};
 use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, text_taint, IncludeProbe};
 use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
 use crate::seams::RunCode;
@@ -106,10 +106,17 @@ fn ready_call(call: &CcCall) -> Result<Readied, String> {
     }
     let env_rows = keyed_env_rows(&call.env)?;
     let source_path = call.cwd.join(&line.source);
-    if !std::fs::metadata(&source_path).is_ok_and(|m| m.is_file()) {
+    // Check `metadata` before `open` so FIFOs/process substitutions never block or break writers.
+    let source_meta = std::fs::metadata(&source_path).map_err(|e| format!("cannot read {}: {e}", line.source))?;
+    if !source_meta.is_file() {
         return Err(format!("{} is not a file", line.source));
     }
-    let source = std::fs::read(&source_path).map_err(|e| format!("cannot read {}: {e}", line.source))?;
+    let mut source_file = std::fs::File::open(&source_path).map_err(|e| format!("cannot read {}: {e}", line.source))?;
+    let mut source = Vec::new();
+    if let Some(cap) = usize::try_from(source_meta.len()).ok().and_then(|n| n.checked_add(1)) {
+        let _ = source.try_reserve_exact(cap);
+    }
+    source_file.read_to_end(&mut source).map_err(|e| format!("cannot read {}: {e}", line.source))?;
     if let Some(taint) = text_taint(&source, true) {
         return Err(format!("the source uses {taint}"));
     }
@@ -186,10 +193,14 @@ fn bring_back(depot: &Depot, found: &FoundUnit, line: &CcLine, cwd: &Path) -> Re
     Ok(stderr)
 }
 
+/// (dev, ino, len, mtime ns) from an already-fetched metadata value.
+fn meta_print(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
+    (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
+}
+
 /// (dev, ino, len, mtime ns) of a path, without following a symlink.
 fn file_print(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+    std::fs::symlink_metadata(path).ok().map(|meta| meta_print(&meta))
 }
 
 struct Ran {
@@ -541,6 +552,29 @@ fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeS
     stamp_quiesced(stamp, epoch).then_some(stamp)
 }
 
+/// Classifies an object as `Shared` or `Exact` and ingests it directly from disk via
+/// `put_file_digest_if_clean` / `put_file_digest` without heap-buffering the whole `.o`.
+fn select_shelf_and_store(
+    depot: &Depot,
+    masks: &PathMasks,
+    object_path: &Path,
+    stderr: &[u8],
+    depfile: Option<&[u8]>,
+) -> Result<(ShelfKind, PutReceipt), String> {
+    if masks.mentioned_in(stderr) || depfile.is_some_and(|d| masks.mentioned_in(d)) {
+        let receipt = depot.put_file_digest(object_path).map_err(|e| e.to_string())?;
+        return Ok((ShelfKind::Exact, receipt));
+    }
+    let needles: Vec<&[u8]> = masks.marks().iter().map(String::as_bytes).collect();
+    match depot.put_file_digest_if_clean(object_path, &needles).map_err(|e| e.to_string())? {
+        Some(receipt) => Ok((ShelfKind::Shared, receipt)),
+        None => {
+            let receipt = depot.put_file_digest(object_path).map_err(|e| e.to_string())?;
+            Ok((ShelfKind::Exact, receipt))
+        }
+    }
+}
+
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
 fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile: Option<&Path>, before: Option<(u64, u64, u64, i64, i64)>, compile_ms: u64) -> Result<ShelfKind, String> {
     let line = &ready.line;
@@ -552,21 +586,25 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         return Err("stderr mentions the added depfile flags".into());
     }
     let object_path = cwd.join(&line.object);
-    let after = file_print(&object_path).ok_or("the compile wrote no object")?;
-    if !std::fs::symlink_metadata(&object_path).is_ok_and(|m| m.is_file()) || before == Some(after) {
+    let obj_meta = std::fs::symlink_metadata(&object_path).map_err(|_| "the compile wrote no object".to_string())?;
+    if !obj_meta.is_file() || before == Some(meta_print(&obj_meta)) {
         return Err("the object did not change on disk".into());
     }
     let caller_depfile = match &line.depfile {
         Some(mf) => Some(std::fs::read(cwd.join(mf)).map_err(|_| "the depfile was not written".to_string())?),
         None => None,
     };
-    let dep_text = match (own_depfile, &caller_depfile) {
-        (Some(own), _) => Some(std::fs::read(own).map_err(|_| "the compiler wrote no depfile".to_string())?),
-        (None, Some(bytes)) => Some(bytes.clone()),
+    let own_depfile_bytes = match own_depfile {
+        Some(own) => Some(std::fs::read(own).map_err(|_| "the compiler wrote no depfile".to_string())?),
+        None => None,
+    };
+    let dep_bytes = match (own_depfile_bytes.as_deref(), caller_depfile.as_deref()) {
+        (Some(bytes), _) => Some(bytes),
+        (None, Some(bytes)) => Some(bytes),
         (None, None) if line.lang == CcLang::Asm => None,
         (None, None) => return Err("no depfile".into()),
     };
-    let dep_text = dep_text.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let dep_text = dep_bytes.map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
     let mut records: Vec<(String, String)> = Vec::new();
     let mut headers = Vec::new();
     let mut probes = ready.probes.clone();
@@ -617,13 +655,21 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                     return Err(format!("{input} uses {taint}"));
                 }
                 let hdr_probes = include_probes(&bytes).map_err(|e| format!("{input}: {e}"))?;
-                let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
-                if !whizzler_depot::has_quiesced(&meta, ready.epoch) {
+                let after_link_meta = std::fs::symlink_metadata(&real).map_err(|e| e.to_string())?;
+                let after_regular = !after_link_meta.file_type().is_symlink() && after_link_meta.file_type().is_file();
+                let after_quiesced = if after_regular {
+                    whizzler_depot::has_quiesced(&after_link_meta, ready.epoch)
+                } else {
+                    let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+                    whizzler_depot::has_quiesced(&meta, ready.epoch)
+                };
+                if !after_quiesced {
                     return Err(format!("{input} changed during the compile"));
                 }
                 let sha = hash_of_bytes(&bytes);
-                if let Some(stamp) = before_stamp
-                    && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
+                if after_regular
+                    && let Some(stamp) = before_stamp
+                    && HeaderInodeStamp::from_meta(&after_link_meta) == stamp
                 {
                     let encoded_probes = hdr_probes.iter().map(encode_probe).collect();
                     write_hdr_memo(
@@ -678,18 +724,18 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     if records.len() > RECORD_LIMIT_COUNT {
         return Err("too many input records".into());
     }
-    let object = std::fs::read(&object_path).map_err(|e| e.to_string())?;
-    let kind = pick_shelf(&ready.masks, &object, &ran.stderr, caller_depfile.as_deref());
+    if let Some((path, _)) = records.iter().find(|(p, _)| p.contains(MASK_MARK)) {
+        return Err(format!("{path} contains {MASK_MARK}"));
+    }
+    let (kind, receipt) = select_shelf_and_store(depot, &ready.masks, &object_path, &ran.stderr, caller_depfile.as_deref())?;
     let mut inputs = Vec::with_capacity(records.len());
     for (path, value) in records {
         let shaped = match kind {
             ShelfKind::Shared => ready.masks.mask(&path)?,
-            ShelfKind::Exact if path.contains(MASK_MARK) => return Err(format!("{path} contains {MASK_MARK}")),
             ShelfKind::Exact => path,
         };
         inputs.push((shaped, value));
     }
-    let receipt = depot.put_bytes_digest(&object, false).map_err(|e| e.to_string())?;
     let record = UnitRecord {
         label: line.source.clone(),
         created_secs: whizzler_depot::unix_now(),
@@ -999,6 +1045,41 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&decoy, &path).unwrap();
         assert_eq!(read_hdr_memo(&memo_root, &header, qstamp), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_select_shelf_and_store_streams_object_and_classifies_marks() {
+        let dir = bench_dir("shelf-stream");
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let masks = PathMasks::new(&dir, None, None);
+
+        let clean_obj = dir.join("clean.o");
+        let clean_bytes = b"\x7fELF clean object bytes".to_vec();
+        std::fs::write(&clean_obj, &clean_bytes).unwrap();
+        let (kind, receipt) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", None).unwrap();
+        assert_eq!(kind, ShelfKind::Shared);
+        assert_eq!(receipt.key, hash_of_bytes(&clean_bytes));
+        assert_eq!(receipt.size, clean_bytes.len() as u64);
+
+        let (kind_err, receipt_err) = select_shelf_and_store(&depot, &masks, &clean_obj, dir.to_string_lossy().as_bytes(), None).unwrap();
+        assert_eq!(kind_err, ShelfKind::Exact);
+        assert_eq!(receipt_err.key, receipt.key);
+
+        let (kind_dep, receipt_dep) = select_shelf_and_store(&depot, &masks, &clean_obj, b"", Some(dir.to_string_lossy().as_bytes())).unwrap();
+        assert_eq!(kind_dep, ShelfKind::Exact);
+        assert_eq!(receipt_dep.key, receipt.key);
+
+        let marked_obj = dir.join("marked.o");
+        let marked_bytes = format!("DW_AT_comp_dir={}\0", dir.display()).into_bytes();
+        std::fs::write(&marked_obj, &marked_bytes).unwrap();
+        let (kind_marked, receipt_marked) = select_shelf_and_store(&depot, &masks, &marked_obj, b"", None).unwrap();
+        assert_eq!(kind_marked, ShelfKind::Exact);
+        assert_eq!(receipt_marked.key, hash_of_bytes(&marked_bytes));
+        assert_eq!(receipt_marked.size, marked_bytes.len() as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

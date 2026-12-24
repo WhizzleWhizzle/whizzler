@@ -259,7 +259,17 @@ fn forget_baseline(artifact: &Path, exe: bool) {
     }
 }
 
-fn hash_source_file(path: &Path) -> Option<[u8; 32]> {
+fn hash_source_file(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
+    // Only reuse the (dev, ino, len, mtime, ctime) digest memo for quiesced files so a
+    // same-tick / same-second in-place edit can never record a stale `content_hash`.
+    if whizzler_depot::has_quiesced(meta, SystemTime::now()) {
+        match crate::rustcwrap::depot_route::digest_file_memoized(path) {
+            Ok((sha, _)) => return Some(sha.digest()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {}
+        }
+    }
+    // Unquiesced edits and symlinked source files hash directly from disk (`digest_file_memoized` uses `O_NOFOLLOW`).
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
@@ -307,7 +317,7 @@ fn source_stamp_from_meta(
             return Some(prev);
         }
     }
-    let content_hash = hash_source_file(path);
+    let content_hash = hash_source_file(path, meta);
     Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
 }
 
@@ -388,7 +398,7 @@ pub fn settle_delta_hit(artifact: &Path) {
             continue;
         }
         let twin = whizzler_depot::scratch_twin(&dest);
-        let placed = std::fs::copy(&base, &twin)
+        let placed = whizzler_depot::duplicate_into(&base, &twin)
             .and_then(|_| std::fs::File::options().write(true).open(&twin))
             .and_then(|f| f.set_modified(stamp_time))
             .and_then(|()| crate::chores::deploy::swap_into_place(&twin, &dest));

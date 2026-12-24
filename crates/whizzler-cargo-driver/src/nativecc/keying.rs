@@ -110,6 +110,11 @@ impl PathMasks {
     pub fn mentioned_in(&self, bytes: &[u8]) -> bool {
         self.marks.iter().any(|m| memmem::find(bytes, m.as_bytes()).is_some())
     }
+
+    /// Raw spellings of the templated directories (for streaming needle scans).
+    pub fn marks(&self) -> &[String] {
+        &self.marks
+    }
 }
 
 /// Which key an entry lives under.
