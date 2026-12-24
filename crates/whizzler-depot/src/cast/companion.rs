@@ -28,8 +28,8 @@ use super::{
 };
 use crate::cow::{clone_dir_or_fail, clones_switched_off, duplicate_into, reflink_or_fail};
 use crate::fsguard::{
-    chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped,
-    set_mtime_unfollowed, swap_in_owner_note, InodeStamp,
+    chmod_path, erase_path, has_exec_bit, mint_owner_file, next_seq, open_regular_unfollowed,
+    open_unfollowed, read_capped, set_mtime_unfollowed, swap_in_owner_note, InodeStamp,
 };
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::layout::{Depot, AREA_CAST_COMPANIONS, AREA_WZ};
@@ -1273,10 +1273,7 @@ impl TreeMtimesManifest {
 }
 
 fn load_tree_mtimes_manifest(tree_dir: &Path) -> Option<TreeMtimesManifest> {
-    let mut file = open_unfollowed(&tree_dir.join(TREE_MTIMES_LEAF)).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let (mut file, _meta) = open_regular_unfollowed(&tree_dir.join(TREE_MTIMES_LEAF)).ok()?;
     let bytes = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES).ok()?;
     TreeMtimesManifest::decode(&bytes)
 }
@@ -1862,17 +1859,14 @@ impl Depot {
     /// Returns `None` on unexpected I/O errors, symlinks, or corrupt companion manifests
     /// so snapshot callers fail closed.
     #[cfg(target_os = "macos")]
-    pub(crate) fn snapshot_companion_state_digest(&self, cast_key: &HexKey) -> Option<(HexKey, bool)> {
+    pub(crate) fn snapshot_companion_state_digest(&self, cast_key: &HexKey) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
         let mut h = Sha256::new();
         h.field("whizzler-cast-companion-state/k1");
 
         let manifest_path = self.companion_manifest_path(cast_key);
         let mut snapshot_safe = true;
-        match open_unfollowed(&manifest_path) {
-            Ok(mut file) => {
-                if !file.metadata().ok()?.is_file() {
-                    return None;
-                }
+        match open_regular_unfollowed(&manifest_path) {
+            Ok((mut file, _meta)) => {
                 let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).ok()?;
                 let bundle = CompanionBundle::decode(&bytes)?;
                 if !bundle.splices.is_empty()
@@ -1899,18 +1893,17 @@ impl Depot {
         }
 
         let tree_dir = self.companion_tree_dir(cast_key);
+        let mut tree_mtimes_bytes = None;
         match std::fs::symlink_metadata(&tree_dir) {
             Ok(meta) if meta.is_dir() => {
                 h.field("tree-dir-present");
                 let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
-                match open_unfollowed(&mtimes_path) {
-                    Ok(mut file) => {
-                        if !file.metadata().ok()?.is_file() {
-                            return None;
-                        }
+                match open_regular_unfollowed(&mtimes_path) {
+                    Ok((mut file, _meta)) => {
                         let bytes = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES).ok()?;
                         h.field("tree-mtimes-present");
                         h.field(&bytes);
+                        tree_mtimes_bytes = Some(bytes);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         h.field("tree-mtimes-absent");
@@ -1926,7 +1919,7 @@ impl Depot {
             Err(_) => return None,
         }
 
-        Some((HexKey::from_digest(&h.finish()), snapshot_safe))
+        Some((HexKey::from_digest(&h.finish()), snapshot_safe, tree_mtimes_bytes))
     }
 
     #[cfg(target_os = "macos")]
@@ -1945,8 +1938,8 @@ impl Depot {
     #[cfg(target_os = "macos")]
     pub(crate) fn snapshot_companion_trim_paths(&self, cast_key: &HexKey, plan: &CastPlan) -> Option<Vec<(String, String)>> {
         let manifest_path = self.companion_manifest_path(cast_key);
-        let mut file = match open_unfollowed(&manifest_path) {
-            Ok(file) => file,
+        let (mut file, _meta) = match open_regular_unfollowed(&manifest_path) {
+            Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
             Err(_) => return None,
         };
@@ -1981,7 +1974,12 @@ impl Depot {
     /// `now - 1s`, `invoked.timestamp` and fingerprint files to `now`) when an input file
     /// has `mtime >= snapshot_stamp_ns` after a whole-`<shelf>` APFS `clonefile(2)`.
     #[cfg(target_os = "macos")]
-    pub(crate) fn refresh_companion_tree_mtimes(&self, cast_key: &HexKey, shelf: &Path) {
+    pub(crate) fn refresh_companion_tree_mtimes(
+        &self,
+        cast_key: &HexKey,
+        shelf: &Path,
+        tree_mtimes_bytes: Option<&[u8]>,
+    ) {
         let tree_dir = self.companion_tree_dir(cast_key);
         if !std::fs::symlink_metadata(&tree_dir).is_ok_and(|m| m.is_dir()) {
             return;
@@ -1989,7 +1987,7 @@ impl Depot {
         let mut script_out_files: Vec<PathBuf> = Vec::new();
         let mut mtime_targets: Vec<PathBuf> = Vec::new();
         let mut unchecked_mtime_targets: Vec<PathBuf> = Vec::new();
-        if let Some(manifest) = load_tree_mtimes_manifest(&tree_dir) {
+        if let Some(manifest) = tree_mtimes_bytes.and_then(TreeMtimesManifest::decode) {
             if manifest.has_fp {
                 let fp_dst = shelf.join(".fingerprint");
                 if let Some(entries) = manifest.top_fp_entries {

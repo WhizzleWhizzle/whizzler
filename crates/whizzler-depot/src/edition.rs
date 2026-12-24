@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use crate::fault::{DepotError, DepotResult, DANGLING_ROOT_OP};
-use crate::fsguard::{mint_owner_dirs, mint_owner_file, next_seq, open_unfollowed};
+use crate::fsguard::{mint_owner_dirs, mint_owner_file, next_seq, open_regular_unfollowed};
 
 pub const EDITION: u32 = 1;
 pub const EDITION_MARKER: &str = ".depot-edition";
@@ -62,14 +62,13 @@ enum MarkerState {
 }
 
 fn probe_edition_file(path: &Path) -> MarkerState {
-    let file = match open_unfollowed(path) {
-        Ok(file) => file,
+    let (file, meta) = match open_regular_unfollowed(path) {
+        Ok(pair) => pair,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return MarkerState::Missing,
         Err(_) => return MarkerState::Invalid(format!("its {EDITION_MARKER} marker is not a regular file")),
     };
-    match file.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() <= MARKER_LIMIT_BYTES => {}
-        _ => return MarkerState::Invalid(format!("its {EDITION_MARKER} marker is not valid")),
+    if meta.len() > MARKER_LIMIT_BYTES {
+        return MarkerState::Invalid(format!("its {EDITION_MARKER} marker is not valid"));
     }
     let mut bytes = Vec::new();
     if file.take(MARKER_LIMIT_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes != EDITION_TEXT.as_bytes() {

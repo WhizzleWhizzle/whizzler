@@ -22,6 +22,8 @@ const INDEX_LIMIT_BYTES: u64 = 1 << 30;
 const MODE_FILE: u32 = 0o100644;
 const MODE_EXEC: u32 = 0o100755;
 const MODE_LINK: u32 = 0o120000;
+const MODE_GITLINK: u32 = 0o160000;
+const GITIGNORE_LIMIT_BYTES: u64 = 64 << 10;
 const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
@@ -176,7 +178,7 @@ fn decode_git_index_inner(bytes: &[u8], format: ObjectFormat, verify_checksum: b
         if (declared < 0x0fff && declared != name.len()) || (declared == 0x0fff && name.len() < 0x0fff) {
             return Err(Unknown);
         }
-        if !matches!(mode, MODE_FILE | MODE_EXEC | MODE_LINK) || !path_is_safe(&name) {
+        if !matches!(mode, MODE_FILE | MODE_EXEC | MODE_LINK | MODE_GITLINK) || !path_is_safe(&name) {
             return Err(Unknown);
         }
         if !entries.is_empty() && name.as_ref() <= prev {
@@ -210,6 +212,7 @@ fn push_blob_entry(body: &mut Vec<u8>, mode: u32, name: &[u8], id: &[u8]) {
         MODE_FILE => body.extend_from_slice(b"100644 "),
         MODE_EXEC => body.extend_from_slice(b"100755 "),
         MODE_LINK => body.extend_from_slice(b"120000 "),
+        MODE_GITLINK => body.extend_from_slice(b"160000 "),
         other => {
             body.extend_from_slice(format!("{other:o}").as_bytes());
             body.push(b' ');
@@ -441,7 +444,7 @@ struct BlobCacheEntry {
 
 impl BlobCacheEntry {
     fn from_row(entry: &StagedRow<'_>, stamp: InodeStamp) -> Option<Self> {
-        if entry.mode == MODE_LINK || entry.id.len() > 32 {
+        if matches!(entry.mode, MODE_LINK | MODE_GITLINK) || entry.id.len() > 32 {
             return None;
         }
         let mut oid = [0u8; 32];
@@ -752,22 +755,16 @@ fn check_index_inner(
         failed: AtomicBool::new(false),
     };
     let (walk_ok, check_res) = if entries.len() < PARALLEL_FROM_COUNT {
-        let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
-        for e in &entries {
-            tracked.insert(e.name.as_ref());
-        }
-        if !walk_is_clean(&place.checkout_top, yard, &tracked, &ctx.failed) {
+        let (tracked, gitlinks) = build_tracked_sets(&entries);
+        if !walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed) {
             return unknown(cache_hit, 0);
         }
         (true, check_entries(&ctx, &entries))
     } else {
         std::thread::scope(|scope| {
             let walk_handle = scope.spawn(|| {
-                let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
-                for e in &entries {
-                    tracked.insert(e.name.as_ref());
-                }
-                let ok = walk_is_clean(&place.checkout_top, yard, &tracked, &ctx.failed);
+                let (tracked, gitlinks) = build_tracked_sets(&entries);
+                let ok = walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed);
                 if !ok {
                     ctx.failed.store(true, Ordering::Relaxed);
                 }
@@ -828,7 +825,7 @@ pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: S
     let prev_blobs = load_index_blob_sidecar(&blobs_path, &git_dir_hash, format);
     let index_mtime = meta.mtime();
     let collect_one = |entry: &StagedRow<'_>, scratch: &mut Vec<u8>| -> Option<(Vec<u8>, BlobCacheEntry)> {
-        if entry.mode == MODE_LINK {
+        if matches!(entry.mode, MODE_LINK | MODE_GITLINK) {
             return None;
         }
         let path = place.checkout_top.join(std::ffi::OsStr::from_bytes(entry.name.as_ref()));
@@ -967,6 +964,7 @@ fn collect_worker_results<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>,
 fn kind_matches(mode: u32, meta: &std::fs::Metadata) -> bool {
     match mode {
         MODE_LINK => meta.file_type().is_symlink(),
+        MODE_GITLINK => meta.is_dir(),
         MODE_EXEC => meta.is_file() && meta.mode() & 0o100 != 0,
         _ => meta.is_file() && meta.mode() & 0o100 == 0,
     }
@@ -1059,6 +1057,19 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
     if !kind_matches(entry.mode, &meta) {
         return None;
     }
+    if entry.mode == MODE_GITLINK {
+        // Never trust stat metadata alone for gitlinks; only an empty directory
+        // matches Git's clean uninitialized submodule state.
+        let mut listing = std::fs::read_dir(&path).ok()?;
+        if listing.next().is_some() {
+            return None;
+        }
+        return Some(EntryCheck {
+            outcome: EntryOutcome::StatMatched,
+            mtime_ns: Some(meta_mtime_ns(&meta)),
+            seed: None,
+        });
+    }
     // Tracked symlinks poison `max_tracked_mtime_ns` (symlink target mtime is not captured).
     let mtime_ns = if entry.mode == MODE_LINK { None } else { Some(meta_mtime_ns(&meta)) };
     if entry_stat_matches(&meta, entry, ctx.index_mtime) {
@@ -1105,14 +1116,212 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
     Some(EntryCheck { outcome: EntryOutcome::Hashed, mtime_ns, seed })
 }
 
-/// True when every file and symlink outside the yard is tracked, nothing is
-/// non-regular, there is no nested `.git`, and every directory is readable.
-fn walk_is_clean(top: &Path, yard: &Path, tracked: &HashSet<&[u8]>, failed: &AtomicBool) -> bool {
+fn build_tracked_sets<'a>(entries: &'a [StagedRow<'a>]) -> (HashSet<&'a [u8]>, HashSet<&'a [u8]>) {
+    let mut tracked = HashSet::with_capacity(entries.len());
+    let mut gitlinks = HashSet::new();
+    for e in entries {
+        let name = e.name.as_ref();
+        tracked.insert(name);
+        if e.mode == MODE_GITLINK {
+            gitlinks.insert(name);
+        }
+    }
+    (tracked, gitlinks)
+}
+
+enum RootIgnoreRule {
+    Literal { path: Vec<u8>, dir_only: bool },
+    RootGlob { prefix: Vec<u8>, suffix: Vec<u8>, dir_only: bool },
+}
+
+impl RootIgnoreRule {
+    fn matches(&self, rel_path: &[u8], base_len: usize, is_dir: bool) -> bool {
+        match self {
+            RootIgnoreRule::Literal { path, dir_only } => {
+                (!*dir_only || is_dir) && rel_path == path.as_slice()
+            }
+            RootIgnoreRule::RootGlob { prefix, suffix, dir_only } => {
+                base_len == 0
+                    && (!*dir_only || is_dir)
+                    && rel_path.len() >= prefix.len() + suffix.len()
+                    && rel_path.starts_with(prefix)
+                    && rel_path.ends_with(suffix)
+            }
+        }
+    }
+}
+
+enum LazyIgnore {
+    Unloaded,
+    Unavailable,
+    Loaded(Vec<RootIgnoreRule>),
+}
+
+impl LazyIgnore {
+    fn load_if_needed<'a>(
+        &'a mut self,
+        top: &Path,
+        git_dir: &Path,
+        common_dir: &Path,
+        tracked: &HashSet<&[u8]>,
+    ) -> Option<&'a [RootIgnoreRule]> {
+        if matches!(self, LazyIgnore::Unloaded) {
+            *self = match load_root_gitignore(top, git_dir, common_dir, tracked) {
+                Some(rules) => LazyIgnore::Loaded(rules),
+                None => LazyIgnore::Unavailable,
+            };
+        }
+        match self {
+            LazyIgnore::Loaded(rules) => Some(rules.as_slice()),
+            LazyIgnore::Unloaded | LazyIgnore::Unavailable => None,
+        }
+    }
+
+    fn loaded_rules(&self) -> Option<&[RootIgnoreRule]> {
+        match self {
+            LazyIgnore::Loaded(rules) => Some(rules.as_slice()),
+            LazyIgnore::Unloaded | LazyIgnore::Unavailable => None,
+        }
+    }
+}
+
+fn rules_match(rules: &[RootIgnoreRule], rel_path: &[u8], base_len: usize, is_dir: bool) -> bool {
+    rules.iter().any(|rule| rule.matches(rel_path, base_len, is_dir))
+}
+
+fn parse_root_gitignore(text: &str) -> Option<Vec<RootIgnoreRule>> {
+    let mut rules = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Per gitignore(5), unescaped trailing ASCII spaces are ignored.
+        // Any `\` line is rejected below, so trimming trailing `' '` is exact.
+        let line = line.trim_end_matches(' ');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('!') || line.contains("**") || line.contains(['[', '?', '\\']) {
+            return None;
+        }
+        let rest = line.strip_prefix('/')?;
+        if rest.is_empty() {
+            return None;
+        }
+        let (pattern, dir_only) = match rest.strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (rest, false),
+        };
+        if pattern.is_empty()
+            || pattern
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+        {
+            return None;
+        }
+        if let Some(star_pos) = pattern.find('*') {
+            if pattern.contains('/') || pattern[star_pos + 1..].contains('*') {
+                return None;
+            }
+            rules.push(RootIgnoreRule::RootGlob {
+                prefix: pattern.as_bytes()[..star_pos].to_vec(),
+                suffix: pattern.as_bytes()[star_pos + 1..].to_vec(),
+                dir_only,
+            });
+        } else {
+            rules.push(RootIgnoreRule::Literal {
+                path: pattern.as_bytes().to_vec(),
+                dir_only,
+            });
+        }
+    }
+    Some(rules)
+}
+
+fn exclude_file_is_empty_or_absent(path: &Path) -> bool {
+    let (mut file, meta) = match open_regular_unfollowed(path) {
+        Ok(pair) => pair,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if meta.len() > GITIGNORE_LIMIT_BYTES {
+        return false;
+    }
+    let Ok(bytes) = read_capped(&mut file, GITIGNORE_LIMIT_BYTES) else { return false };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return false };
+    text.split('\n').all(|raw| {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        line.trim_end_matches(' ').is_empty() || line.starts_with('#')
+    })
+}
+
+fn load_root_gitignore(
+    top: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    tracked: &HashSet<&[u8]>,
+) -> Option<Vec<RootIgnoreRule>> {
+    if !tracked.contains(b".gitignore".as_slice()) {
+        return None;
+    }
+    if !exclude_file_is_empty_or_absent(&common_dir.join("info").join("exclude")) {
+        return None;
+    }
+    if git_dir != common_dir && !exclude_file_is_empty_or_absent(&git_dir.join("info").join("exclude")) {
+        return None;
+    }
+    let (mut file, meta) = open_regular_unfollowed(&top.join(".gitignore")).ok()?;
+    if meta.len() > GITIGNORE_LIMIT_BYTES {
+        return None;
+    }
+    let bytes = read_capped(&mut file, GITIGNORE_LIMIT_BYTES).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_root_gitignore(text)
+}
+
+fn build_tracked_dirs<'a>(tracked: &HashSet<&'a [u8]>) -> HashSet<&'a [u8]> {
+    let mut dirs = HashSet::new();
+    for &path in tracked {
+        let mut end = path.len();
+        while let Some(slash) = path[..end].iter().rposition(|&b| b == b'/') {
+            if !dirs.insert(&path[..slash]) {
+                break;
+            }
+            end = slash;
+        }
+    }
+    dirs
+}
+
+/// True when every file and symlink outside the yard (and outside safely matched
+/// root-anchored `.gitignore` rules) is tracked, nothing is non-regular, there is
+/// no nested `.git`, and every directory is readable.
+fn walk_is_clean(
+    top: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    yard: &Path,
+    tracked: &HashSet<&[u8]>,
+    gitlinks: &HashSet<&[u8]>,
+    failed: &AtomicBool,
+) -> bool {
     let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(top.to_path_buf(), Vec::new())];
     let mut child: Vec<u8> = Vec::new();
+    let mut ignore_state = LazyIgnore::Unloaded;
+    let mut saw_nested_gitignore = false;
+    let mut tracked_dirs: Option<HashSet<&[u8]>> = None;
+    let mut ignored_prefixes: Vec<Vec<u8>> = Vec::new();
     while let Some((dir, rel)) = stack.pop() {
         if failed.load(Ordering::Relaxed) {
             return false;
+        }
+        if !ignored_prefixes.is_empty()
+            && ignored_prefixes
+                .iter()
+                .any(|p| rel.starts_with(p.as_slice()) && (rel.len() == p.len() || rel[p.len()] == b'/'))
+        {
+            continue;
         }
         let check_yard = yard.starts_with(&dir);
         let Ok(listing) = std::fs::read_dir(&dir) else { return false };
@@ -1139,13 +1348,57 @@ fn walk_is_clean(top: &Path, yard: &Path, tracked: &HashSet<&[u8]>, failed: &Ato
             if check_yard && dir.join(&name) == yard {
                 continue;
             }
+            if base_len > 0 && name_bytes.eq_ignore_ascii_case(b".gitignore") {
+                if ignore_state.loaded_rules().is_some() {
+                    return false;
+                }
+                saw_nested_gitignore = true;
+            }
             child.truncate(prefix_len);
             child.extend_from_slice(name_bytes);
             let Ok(kind) = entry.file_type() else { return false };
             if kind.is_dir() {
+                if !gitlinks.is_empty() && gitlinks.contains(child.as_slice()) {
+                    continue;
+                }
+                if let Some(rules) = ignore_state.loaded_rules()
+                    && !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice())
+                    && rules_match(rules, child.as_slice(), base_len, true)
+                {
+                    continue;
+                }
                 stack.push((dir.join(&name), child.clone()));
             } else if kind.is_file() || kind.is_symlink() {
                 if !tracked.contains(child.as_slice()) {
+                    if tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice()) {
+                        return false;
+                    }
+                    if saw_nested_gitignore {
+                        return false;
+                    }
+                    let Some(rules) = ignore_state.load_if_needed(top, git_dir, common_dir, tracked) else {
+                        return false;
+                    };
+                    if rules_match(rules, child.as_slice(), base_len, false) {
+                        continue;
+                    }
+                    let mut ignored_anc: Option<Vec<u8>> = None;
+                    let mut end = base_len;
+                    while end > 0 {
+                        let anc = &child[..end];
+                        let anc_base = anc.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
+                        if rules_match(rules, anc, anc_base, true) {
+                            if !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(anc) {
+                                ignored_anc = Some(anc.to_vec());
+                            }
+                            break;
+                        }
+                        end = anc_base.saturating_sub(1);
+                    }
+                    if let Some(anc) = ignored_anc {
+                        ignored_prefixes.push(anc);
+                        break;
+                    }
                     return false;
                 }
             } else {
@@ -1323,15 +1576,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn index_rejects_unsorted_unsafe_and_gitlinks() {
+    fn index_rejects_unsorted_unsafe_and_unknown_modes_and_parses_gitlinks() {
         let unsorted = vec![entry("b", MODE_FILE, b"b"), entry("a", MODE_FILE, b"a")];
         assert_eq!(decode_git_index(&build_index(2, &as_rows(&unsorted), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
         for bad in ["a/../b", "./a", "a//b", ".git/config", "x/.GIT/y"] {
             let e = vec![entry(bad, MODE_FILE, b"x")];
             assert_eq!(decode_git_index(&build_index(2, &as_rows(&e), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown), "{bad}");
         }
-        let gitlink = vec![entry("sub", 0o160000, b"")];
-        assert_eq!(decode_git_index(&build_index(2, &as_rows(&gitlink), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
+        let bad_mode = vec![entry("dir", 0o040000, b"")];
+        assert_eq!(decode_git_index(&build_index(2, &as_rows(&bad_mode), &plain, &[]), ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
+        let gitlink = vec![entry("sub", MODE_GITLINK, b"")];
+        let gitlink_bytes = build_index(2, &as_rows(&gitlink), &plain, &[]);
+        let parsed = decode_git_index(&gitlink_bytes, ObjectFormat::Sha1).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].mode, MODE_GITLINK);
         // Declared name length that disagrees with the name.
         let one = vec![entry("abc", MODE_FILE, b"x")];
         let mut bytes = build_index(2, &as_rows(&one), &plain, &[]);
@@ -1775,5 +2033,133 @@ pub(crate) mod tests {
         let decoded = IndexBlobCache::decode(&capped, &hash, ObjectFormat::Sha1).expect("capped cache decodes");
         assert!(!decoded.entries.is_empty());
         assert!(decoded.entries.len() < cache.entries.len());
+    }
+
+    fn init_repo_with_gitignore(tag: &str, gitignore_body: &[u8], track_gitignore: bool) -> (PathBuf, GitPlace, String, PathBuf) {
+        let top = crate::testkit::scratch_dir(tag);
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        std::fs::write(top.join(".gitignore"), gitignore_body).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&top.join(".gitignore"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        if track_gitignore {
+            super::super::fixture::git(&top, &["add", "src/lib.rs", ".gitignore"]);
+        } else {
+            super::super::fixture::git(&top, &["add", "src/lib.rs"]);
+        }
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "init"]);
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+        (top, place, tree, yard)
+    }
+
+    #[test]
+    fn index_root_gitignore_handles_literal_and_simple_glob_and_fails_closed() {
+        // Literal `/Cargo.lock` and simple glob `/*.perf` match cleanly; ignored dir is skipped.
+        let (top, place, tree, yard) = init_repo_with_gitignore(
+            "index-gitignore-clean",
+            b"# comment\n\n/Cargo.lock   \n/*.perf\n/cache/\n",
+            true,
+        );
+        std::fs::write(top.join("Cargo.lock"), b"lock\n").unwrap();
+        std::fs::write(top.join("run.perf"), b"perf\n").unwrap();
+        std::fs::create_dir_all(top.join("cache/deep")).unwrap();
+        std::fs::write(top.join("cache/deep/ignored.bin"), b"cached\n").unwrap();
+        assert!(matches!(check_index(&place, &yard, &tree), IndexVerdict::Clean { .. }));
+
+        // Non-ignored untracked file returns Unknown.
+        std::fs::write(top.join("extra.txt"), b"x").unwrap();
+        assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
+        std::fs::remove_file(top.join("extra.txt")).unwrap();
+
+        // Simple root glob does NOT match files inside subdirectories.
+        std::fs::write(top.join("src/nested.perf"), b"x").unwrap();
+        assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
+        std::fs::remove_file(top.join("src/nested.perf")).unwrap();
+
+        // Non-empty `.git/info/exclude` fails closed cleanly.
+        let exclude_path = place.common_dir.join("info").join("exclude");
+        std::fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
+        std::fs::write(&exclude_path, b"# comment\n\n*.tmp\n").unwrap();
+        assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
+        std::fs::write(&exclude_path, b"# only comment\n\n").unwrap();
+        assert!(matches!(check_index(&place, &yard, &tree), IndexVerdict::Clean { .. }));
+
+        // Untracked `.gitignore` fails closed.
+        let (ut_top, ut_place, ut_tree, ut_yard) = init_repo_with_gitignore(
+            "index-gitignore-untracked",
+            b"/Cargo.lock\n",
+            false,
+        );
+        std::fs::write(ut_top.join("Cargo.lock"), b"lock\n").unwrap();
+        assert_eq!(check_index(&ut_place, &ut_yard, &ut_tree), IndexVerdict::Unknown);
+
+        // Nested `.gitignore` fails closed when an untracked entry exists.
+        let (nest_top, nest_place, nest_tree, nest_yard) = init_repo_with_gitignore(
+            "index-gitignore-nested",
+            b"/Cargo.lock\n",
+            true,
+        );
+        std::fs::write(nest_top.join("src/.gitignore"), b"/foo\n").unwrap();
+        std::fs::write(nest_top.join("Cargo.lock"), b"lock\n").unwrap();
+        assert_eq!(check_index(&nest_place, &nest_yard, &nest_tree), IndexVerdict::Unknown);
+
+        // Negation (`!`) fails closed.
+        let (neg_top, neg_place, neg_tree, neg_yard) = init_repo_with_gitignore(
+            "index-gitignore-negation",
+            b"/Cargo.lock\n!/Cargo.lock\n",
+            true,
+        );
+        std::fs::write(neg_top.join("Cargo.lock"), b"lock\n").unwrap();
+        assert_eq!(check_index(&neg_place, &neg_yard, &neg_tree), IndexVerdict::Unknown);
+
+        // Parser rejects unsupported constructs (`**`, `[`, `?`, `\`, non-root-anchored).
+        for bad in ["Cargo.lock", "/**/*.perf", "/a[b]", "/a?b", r"/a\ b", "/a/*/b", "/a*b*c", "/"] {
+            assert!(parse_root_gitignore(bad).is_none(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn index_gitlink_empty_is_clean_and_matches_git_tree_while_non_empty_is_unknown() {
+        let top = crate::testkit::scratch_dir("index-gitlink-real");
+        let depot_base = crate::testkit::scratch_dir("index-gitlink-depot");
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "src/lib.rs"]);
+        let oid = "1111111111111111111111111111111111111111";
+        super::super::fixture::git(&top, &["update-index", "--add", "--cacheinfo", &format!("160000,{oid},sub")]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-gitlink"]);
+
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let head = super::super::gitdir::read_head(&place).unwrap();
+        let tree = super::super::gitdir::tree_of(&top, &head).unwrap();
+        let yard = top.join("target");
+
+        // Verify `tree_id_of` matches `git write-tree` with a 160000 gitlink entry.
+        let index_bytes = std::fs::read(place.git_dir.join("index")).unwrap();
+        let parsed = decode_git_index(&index_bytes, ObjectFormat::Sha1).expect("gitlink index decodes");
+        assert_eq!(hex_of(&tree_id_of(&parsed, ObjectFormat::Sha1).unwrap()), tree);
+
+        // Empty uninitialized submodule dir is Clean and never inserted into `.blobs`.
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let (clean_out, _, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, later);
+        assert!(matches!(clean_out.verdict, IndexVerdict::Clean { .. }));
+        assert!(clean_out.max_tracked_mtime_ns.is_some());
+        let (_, blobs_path, git_dir_hash) = index_sidecar_paths(&depot_base, &place.git_dir);
+        if let Some(cache) = load_index_blob_sidecar(&blobs_path, &git_dir_hash, ObjectFormat::Sha1) {
+            assert!(!cache.entries.contains_key(&b"sub"[..]), "gitlinks must never enter .blobs");
+        }
+
+        // Non-empty (initialized) submodule dir returns Unknown.
+        std::fs::write(top.join("sub/README.md"), b"initialized\n").unwrap();
+        assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
     }
 }

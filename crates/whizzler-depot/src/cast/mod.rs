@@ -399,8 +399,16 @@ fn word_is_refused(word: &OsStr) -> Option<String> {
 }
 
 fn write_head_mark(shelf: &Path, head: &str) {
-    let _ = std::fs::create_dir_all(shelf);
-    let _ = std::fs::write(shelf.join(HEAD_MARK_LEAF), format!("{head}\n"));
+    let path = shelf.join(HEAD_MARK_LEAF);
+    let body = format!("{head}\n");
+    match std::fs::write(&path, &body) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::create_dir_all(shelf);
+            let _ = std::fs::write(&path, &body);
+        }
+        Err(_) => {}
+    }
 }
 
 fn head_mark_matches(shelf: &Path, head: &str) -> bool {
@@ -494,7 +502,7 @@ impl Depot {
             Some(dir) => crate::fsguard::lexical_normalise(&cwd.join(dir)),
             None => tree_top.join(DEFAULT_YARD_LEAF),
         };
-        let yard = std::fs::canonicalize(&yard).unwrap_or(yard);
+        let yard = std::fs::canonicalize(&yard).unwrap_or_else(|_| canonical_longest_existing(&yard));
         let mut shelf = yard.clone();
         if let Some(target) = req.targets.first() {
             shelf.push(target);
@@ -593,11 +601,7 @@ impl Depot {
     fn load_cast(&self, key: &HexKey) -> Option<FoundCast> {
         self.seek_dir(&[AREA_CASTS, key.shard()]).ok()??;
         let path = sharded_path(&self.base(), AREA_CASTS, key);
-        let mut file = open_unfollowed(&path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
+        let (mut file, meta) = open_regular_unfollowed(&path).ok()?;
         let mtime = meta.modified().ok();
         let bytes = read_capped(&mut file, CAST_RECORD_LIMIT_BYTES).ok()?;
         #[cfg(target_os = "macos")]
@@ -1485,6 +1489,10 @@ impl Depot {
         companion: Option<(&CaptureScene, &BTreeSet<String>)>,
     ) -> Result<(), DepotError> {
         let text = record.encode();
+        if text.len() as u64 > CAST_RECORD_LIMIT_BYTES {
+            return Err(DepotError::BadName("the record exceeds the size limit".to_string()));
+        }
+        #[cfg(debug_assertions)]
         if CastRecord::decode(text.as_bytes()).as_ref() != Some(record) {
             return Err(DepotError::BadName("the record does not round-trip".to_string()));
         }
@@ -1680,22 +1688,130 @@ fn shelf_has_delta_or_splice(shelf: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+const SNAPSHOT_PARALLEL_FROM_COUNT: usize = 64;
+#[cfg(target_os = "macos")]
+const SNAPSHOT_THREADS_COUNT: usize = 8;
+
+/// Places `artifacts` from `bare_root` into freshly created `staging`, pre-creating
+/// unique parent directories sequentially and cloning artifacts in parallel when
+/// `artifacts.len() >= SNAPSHOT_PARALLEL_FROM_COUNT` with no duplicate relative paths.
+#[cfg(target_os = "macos")]
+fn place_snapshot_artifacts(staging: &Path, bare_root: &Path, artifacts: &[CastArtifact]) -> bool {
+    let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_rels: HashSet<String> = HashSet::with_capacity(artifacts.len());
+    let mut has_dup_rel = false;
+    for artifact in artifacts {
+        if !artifact_rel_is_safe(&artifact.rel) {
+            return false;
+        }
+        if !seen_rels.insert(artifact.rel.to_ascii_lowercase()) {
+            has_dup_rel = true;
+        }
+        if let Some((parent, _)) = artifact.rel.rsplit_once('/') {
+            parents.insert(staging.join(parent));
+        }
+    }
+    for parent in parents {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let place_one = |artifact: &CastArtifact, check_existing: bool| -> bool {
+        let dst = staging.join(&artifact.rel);
+        if check_existing && std::fs::symlink_metadata(&dst).is_ok() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        let src = bare_root.join(artifact.key.shard()).join(artifact.key.as_str());
+        duplicate_into(&src, &dst).is_ok()
+            && chmod_path(&dst, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE }).is_ok()
+    };
+    if artifacts.len() < SNAPSHOT_PARALLEL_FROM_COUNT || has_dup_rel {
+        return artifacts.iter().all(|a| place_one(a, true));
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, SNAPSHOT_THREADS_COUNT)
+        .min(artifacts.len());
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let mut worker_panicked = false;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= artifacts.len() {
+                        break;
+                    }
+                    if !place_one(&artifacts[i], false) {
+                        failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            if h.join().is_err() {
+                worker_panicked = true;
+            }
+        }
+    });
+    !worker_panicked && !failed.load(Ordering::Relaxed)
+}
+
+#[cfg(target_os = "macos")]
 impl Depot {
-    fn snapshot_key_for_plan(&self, cast_key: &HexKey, record_digest: &HexKey, plan: &CastPlan) -> Option<(HexKey, bool)> {
-        let (companion_digest, snapshot_safe) = self.snapshot_companion_state_digest(cast_key)?;
-        let canonical_shelf = canonical_longest_existing(&plan.shelf);
-        let canonical_checkout = canonical_longest_existing(&plan.checkout_top);
-        let canonical_tree = canonical_longest_existing(&plan.tree_top);
+    fn snapshot_key_for_plan(
+        &self,
+        cast_key: &HexKey,
+        record_digest: &HexKey,
+        plan: &CastPlan,
+    ) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
+        self.snapshot_key_for_plan_with(cast_key, record_digest, plan, false)
+    }
+
+    fn snapshot_key_for_plan_with(
+        &self,
+        cast_key: &HexKey,
+        record_digest: &HexKey,
+        plan: &CastPlan,
+        shelf_missing_yard_exists: bool,
+    ) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
+        let (companion_digest, snapshot_safe, tree_mtimes_bytes) = self.snapshot_companion_state_digest(cast_key)?;
+        let direct_child_of_yard = plan.shelf.parent() == Some(plan.yard.as_path());
+        let canonical_shelf = if shelf_missing_yard_exists
+            && direct_child_of_yard
+            && let Ok(rel) = plan.shelf.strip_prefix(&plan.yard)
+        {
+            plan.yard.join(rel)
+        } else {
+            match std::fs::canonicalize(&plan.shelf) {
+                Ok(real) => real,
+                Err(_) => match plan.shelf.strip_prefix(&plan.yard) {
+                    Ok(rel)
+                        if direct_child_of_yard
+                            && std::fs::symlink_metadata(&plan.yard)
+                                .is_ok_and(|m| m.is_dir()) =>
+                    {
+                        plan.yard.join(rel)
+                    }
+                    _ => canonical_longest_existing(&plan.shelf),
+                },
+            }
+        };
+        // `plan.checkout_top` and `plan.tree_top` are already canonicalized by `plan_inner`.
         let snap_key = cast_snapshot_key(
             cast_key,
             record_digest,
             &companion_digest,
             &canonical_shelf,
-            &canonical_checkout,
-            &canonical_tree,
+            &plan.checkout_top,
+            &plan.tree_top,
             &current_exe_identity(),
         );
-        Some((snap_key, snapshot_safe))
+        Some((snap_key, snapshot_safe, tree_mtimes_bytes))
     }
 
     fn snapshot_paths(&self, snap_key: &HexKey) -> (PathBuf, PathBuf) {
@@ -1741,7 +1857,7 @@ impl Depot {
         if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
             return false;
         }
-        let Some((snap_key, snapshot_safe)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
+        let Some((snap_key, snapshot_safe, _)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
             return false;
         };
         if !snapshot_safe {
@@ -1779,20 +1895,8 @@ impl Depot {
             return false;
         }
         let assembled = (|| -> Option<SystemTime> {
-            for artifact in &record.artifacts {
-                if !artifact_rel_is_safe(&artifact.rel) {
-                    return None;
-                }
-                let dst = staging.join(&artifact.rel);
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent).ok()?;
-                }
-                if std::fs::symlink_metadata(&dst).is_ok() {
-                    let _ = std::fs::remove_file(&dst);
-                }
-                let src = bare_root.join(artifact.key.shard()).join(artifact.key.as_str());
-                duplicate_into(&src, &dst).ok()?;
-                chmod_path(&dst, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE }).ok()?;
+            if !place_snapshot_artifacts(&staging, &bare_root, &record.artifacts) {
+                return None;
             }
             for (rel, body) in &trim_paths {
                 if !artifact_rel_is_safe(rel) {
@@ -1861,11 +1965,13 @@ impl Depot {
             _ => return SnapshotOutcome::Fallback,
         }
         // Refuse symlinked yard or intermediate target/<triple> directories before hashing or writing.
-        if let Ok(m) = std::fs::symlink_metadata(&plan.yard)
-            && !m.is_dir()
-        {
-            return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
-        }
+        let yard_exists = match std::fs::symlink_metadata(&plan.yard) {
+            Ok(m) if !m.is_dir() => {
+                return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
         if let Some(parent) = plan.shelf.parent()
             && parent != plan.yard
             && let Ok(m) = std::fs::symlink_metadata(parent)
@@ -1873,7 +1979,9 @@ impl Depot {
         {
             return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
         }
-        let Some((snap_key, snapshot_safe)) = self.snapshot_key_for_plan(&found.key, &found.record_digest, plan) else {
+        let Some((snap_key, snapshot_safe, tree_mtimes_bytes)) =
+            self.snapshot_key_for_plan_with(&found.key, &found.record_digest, plan, yard_exists)
+        else {
             return SnapshotOutcome::Fallback;
         };
         if !snapshot_safe {
@@ -1949,7 +2057,7 @@ impl Depot {
         let mtimes_refreshed = if stamp_valid && max_input_mtime.is_some_and(|m| m < meta.snapshot_stamp_ns) {
             false
         } else {
-            self.refresh_companion_tree_mtimes(&found.key, &plan.shelf);
+            self.refresh_companion_tree_mtimes(&found.key, &plan.shelf, tree_mtimes_bytes.as_deref());
             true
         };
         SnapshotOutcome::Restored { artifacts: found.record.artifacts.len(), mtimes_refreshed }
@@ -3206,7 +3314,7 @@ mod tests {
 
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         let found = s.depot.load_cast(&plan.portable).expect("stored");
-        let (snap_key, snap_safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        let (snap_key, snap_safe, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
         assert!(snap_safe);
         let (snap_dir, meta_path) = s.depot.snapshot_paths(&snap_key);
         assert!(snap_dir.is_dir(), "snapshot dir must exist");
@@ -3318,7 +3426,7 @@ mod tests {
         std::fs::create_dir_all(plan_delta.shelf().join(".whizzler-delta")).unwrap();
         assert!(matches!(s_delta.depot.record_cast(&plan_delta, &listing_delta), CastRecording::Recorded { artifacts: 1 }));
         let delta_found = s_delta.depot.load_cast(&plan_delta.portable).expect("stored");
-        let (delta_snap_key, _) = s_delta
+        let (delta_snap_key, _, _) = s_delta
             .depot
             .snapshot_key_for_plan(&delta_found.key, &delta_found.record_digest, &plan_delta)
             .expect("delta snap key");
@@ -3344,7 +3452,7 @@ mod tests {
         );
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         let found = s.depot.load_cast(&plan.portable).expect("stored");
-        let (snap_key, safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        let (snap_key, safe, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
         assert!(safe);
         let (snap_dir, meta_path) = s.depot.snapshot_paths(&snap_key);
         let orig_ino = std::fs::symlink_metadata(&snap_dir).unwrap().ino();
@@ -3357,7 +3465,7 @@ mod tests {
 
         // Changing record_digest changes snap_key.
         let other_digest = crate::hexkey::hash_of_bytes(b"different-record");
-        let (other_key, _) = s.depot.snapshot_key_for_plan(&found.key, &other_digest, &plan).expect("other key");
+        let (other_key, _, _) = s.depot.snapshot_key_for_plan(&found.key, &other_digest, &plan).expect("other key");
         assert_ne!(other_key, snap_key, "record_digest must enter snap_key");
 
         // Pre-existing bare dir at other_key without .meta is never overwritten in place.
@@ -3381,7 +3489,7 @@ mod tests {
             .join("tree-mtimes.bin");
         let orig_mtimes_bytes = std::fs::read(&tree_mtimes).unwrap();
         std::fs::write(&tree_mtimes, [orig_mtimes_bytes.as_slice(), b"x"].concat()).unwrap();
-        let (mtimes_changed_key, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
+        let (mtimes_changed_key, _, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
         assert_ne!(mtimes_changed_key, snap_key, "tree-mtimes.bin change must change snap_key");
         std::fs::write(&tree_mtimes, &orig_mtimes_bytes).unwrap();
 
@@ -3401,7 +3509,7 @@ mod tests {
         })
         .to_string();
         std::fs::write(&comp_path, delta_manifest).unwrap();
-        let (delta_comp_key, delta_safe) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
+        let (delta_comp_key, delta_safe, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("key");
         assert_ne!(delta_comp_key, snap_key, "companion manifest change must change snap_key");
         assert!(!delta_safe, "companion manifest with .whizzler-delta must disallow whole-shelf snapshot");
         std::fs::remove_dir_all(shelf).unwrap();
@@ -3441,7 +3549,7 @@ mod tests {
 
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         let found = s.depot.load_cast(&plan.portable).expect("stored");
-        let (snap_key, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
+        let (snap_key, _, _) = s.depot.snapshot_key_for_plan(&found.key, &found.record_digest, &plan).expect("snap key");
         let (_, meta_path) = s.depot.snapshot_paths(&snap_key);
         let orig_meta_bytes = std::fs::read(&meta_path).unwrap();
         let orig_meta = SnapshotMeta::decode(&orig_meta_bytes).unwrap();
@@ -3515,5 +3623,115 @@ mod tests {
             s.depot.try_restore_cast_snapshot(&sub_plan, sub_plan.found.as_ref().unwrap()),
             SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
         ));
+    }
+
+    #[test]
+    fn store_artifacts_preserves_deterministic_order_and_fails_closed_for_many_artifacts() {
+        let s = scene("cast-store-many");
+        let plan = s.plan().expect("clean tree plans");
+        let scene = plan.capture_scene();
+        let count = 72usize;
+        let mut listed = Vec::with_capacity(count);
+        let mut expected_keys = Vec::with_capacity(count);
+        for i in 0..count {
+            let rel = if i % 3 == 0 {
+                format!("examples/ex_{i:03}")
+            } else {
+                format!("bin_{i:03}")
+            };
+            let body = format!("artifact-payload-{i:03}").into_bytes();
+            let path = plan.shelf().join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &body).unwrap();
+            let exec = i % 2 == 0;
+            crate::fsguard::chmod_path(&path, if exec { 0o755 } else { 0o644 }).unwrap();
+            expected_keys.push((rel.clone(), crate::hexkey::hash_of_bytes(&body), body.len() as u64, exec));
+            listed.push(ListedArtifact { rel, path, executable: exec });
+        }
+        let stored = s.depot.store_artifacts(&scene, &listed).ok().expect("many artifacts store");
+        assert!(!stored.bound);
+        assert_eq!(stored.artifacts.len(), count);
+        for (art, (rel, key, size, exec)) in stored.artifacts.iter().zip(expected_keys.iter()) {
+            assert_eq!(&art.rel, rel);
+            assert_eq!(&art.key, key);
+            assert_eq!(art.size, *size);
+            #[cfg(unix)]
+            assert_eq!(art.executable, *exec);
+            #[cfg(not(unix))]
+            let _ = exec;
+        }
+        // Fail-closed if one artifact is missing.
+        let mut broken = listed;
+        broken[41].path = plan.shelf().join("does-not-exist");
+        assert!(s.depot.store_artifacts(&scene, &broken).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn record_cast_snapshot_parallel_matches_sequential_for_many_artifacts() {
+        let s = scene("cast-snapshot-many");
+        let plan = s.plan().expect("clean tree plans");
+        let scene = plan.capture_scene();
+        let count = 72usize;
+        let mut listed = Vec::with_capacity(count);
+        let mut expected = Vec::with_capacity(count);
+        for i in 0..count {
+            let rel = match i % 4 {
+                0 => format!("examples/ex_{i:03}"),
+                1 => format!("deps/lib_{i:03}.rlib"),
+                2 => format!("build/pkg_{i:03}/abcd/out/gen_{i:03}.bin"),
+                _ => format!("top_{i:03}"),
+            };
+            let body = format!("snap-artifact-{i:03}").into_bytes();
+            let path = plan.shelf().join(&rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &body).unwrap();
+            let exec = i % 2 == 0;
+            crate::fsguard::chmod_path(&path, if exec { 0o755 } else { 0o644 }).unwrap();
+            expected.push((rel.clone(), body, exec));
+            listed.push(ListedArtifact { rel, path, executable: exec });
+        }
+        let stored = s.depot.store_artifacts(&scene, &listed).ok().expect("stored");
+        let record = CastRecord {
+            tree: tree_of(&s.repo, &plan.head).unwrap(),
+            artifacts: stored.artifacts,
+            seen: Vec::new(),
+            env: Vec::new(),
+            external: Vec::new(),
+        };
+        let record_digest = crate::hexkey::hash_of_bytes(record.encode().as_bytes());
+        assert!(s.depot.record_cast_snapshot(&plan.portable, &record, &record_digest, &plan, false));
+        let (snap_key, safe, _) = s
+            .depot
+            .snapshot_key_for_plan(&plan.portable, &record_digest, &plan)
+            .expect("snap key");
+        assert!(safe);
+        let (snap_dir, meta_path) = s.depot.snapshot_paths(&snap_key);
+        assert!(snap_dir.is_dir());
+        assert!(meta_path.is_file());
+
+        // Verify every artifact matches bytes and mode, and compare against sequential placement.
+        let seq_dir = s.scratch.join("seq-artifacts");
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        let bare_root = s.depot.base().join(AREA_BARE);
+        assert!(place_snapshot_artifacts(&seq_dir, &bare_root, &record.artifacts[..60]));
+        use std::os::unix::fs::PermissionsExt;
+        for (idx, (rel, body, exec)) in expected.iter().enumerate() {
+            let par_path = snap_dir.join(rel);
+            assert_eq!(std::fs::read(&par_path).unwrap(), *body, "mismatch at {rel}");
+            let expected_mode = if *exec { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE };
+            assert_eq!(std::fs::metadata(&par_path).unwrap().permissions().mode() & 0o777, expected_mode, "mode at {rel}");
+            if idx < 60 {
+                let seq_path = seq_dir.join(rel);
+                assert_eq!(std::fs::read(&seq_path).unwrap(), *body, "seq mismatch at {rel}");
+                assert_eq!(std::fs::metadata(&seq_path).unwrap().permissions().mode() & 0o777, expected_mode);
+            }
+        }
+        // Fail-closed when an artifact path is unsafe or missing.
+        let fail_dir = s.scratch.join("fail-artifacts");
+        std::fs::create_dir_all(&fail_dir).unwrap();
+        let mut bad = record.artifacts.clone();
+        bad[50].key = HexKey::parse(&"f".repeat(64)).unwrap();
+        assert!(!place_snapshot_artifacts(&fail_dir, &bare_root, &bad));
     }
 }
