@@ -149,6 +149,10 @@ pub struct ModuleInfo<'a> {
     pub helpers: Vec<Helper>,
     /// Module-local frameless `__wz_copy_dyn_32` helper symbol when not in JIT/patchable mode.
     pub copy_dyn_32_sym: Option<SymRef>,
+    /// Verified byte alignment of defined non-extern, non-weak/linkonce/common data symbols
+    /// keyed by `SymRef::0`, used to guard `adrp+add+ldr/str -> adrp+ldr/str [xN, #:lo12:sym]`
+    /// fusion on Mach-O/ELF ARM64 (`ARM64_RELOC_PAGEOFF12` requires `align >= access_size`).
+    pub data_sym_aligns: FxHashMap<u32, u32>,
     pub next_free_sym: u32,
 }
 
@@ -215,6 +219,28 @@ impl<'a> ModuleInfo<'a> {
         } else {
             None
         };
+        let mut data_sym_aligns = FxHashMap::default();
+        for (idx, d) in m.data_objects.iter().enumerate() {
+            if ctx.extern_data.get(idx).copied().unwrap_or(false)
+                || d.section == wz_ir::DataSection::Tls
+            {
+                continue;
+            }
+            if matches!(
+                d.linkage,
+                wz_ir::Linkage::WeakAny
+                    | wz_ir::Linkage::LinkOnceAny
+                    | wz_ir::Linkage::WeakOdr
+                    | wz_ir::Linkage::LinkOnceOdr
+                    | wz_ir::Linkage::Common
+                    | wz_ir::Linkage::AvailableExternally
+            ) {
+                continue;
+            }
+            if let Some(&sym) = ctx.data_syms.get(idx) {
+                data_sym_aligns.insert(sym.0, d.align.max(1));
+            }
+        }
         Self {
             m,
             func_syms: ctx.func_syms,
@@ -223,6 +249,7 @@ impl<'a> ModuleInfo<'a> {
             pic: ctx.pic,
             helpers,
             copy_dyn_32_sym,
+            data_sym_aligns,
             next_free_sym: next,
         }
     }
@@ -776,22 +803,21 @@ impl<'a> Lower<'a> {
     }
 
     /// Identifies multi-instruction (`materialize_imm64().len() >= 2`) non-zero `<=64`-bit
-    /// integer constants consumed inside non-cold loops (`loop_depth > 0`) — including both
-    /// non-foldable IR `ConstInt` operands and magic-multiplier constants synthesized for
-    /// `UDiv`/`URem`/`SDiv`/`SRem` — and plans to hoist each constant into the deepest common
-    /// dominator / loop preheader outside its loops (`<= 4` with calls, `<= 6` without).
+    /// integer constants (plus 1-instruction non-foldable 64-bit SWAR masks / reg-only ALU
+    /// constants in call-free loops) consumed inside non-cold loops (`loop_depth > 0`) —
+    /// including both non-foldable IR `ConstInt` operands and magic-multiplier constants
+    /// synthesized for `UDiv`/`URem`/`SDiv`/`SRem` — and plans to hoist each constant into
+    /// the deepest common dominator / loop preheader outside its loops (`<= 4` per dom with
+    /// calls, `<= 6` per dom in call-free loops).
     ///
-    /// Never hoists 1-instruction constants (`movz`/`movn`/bitmask immediates) except when
-    /// consumed inside a leaf loop (no non-cold calls in loops) by a register-only ALU op
-    /// (`Mul` excluding shift-add immediates, `SDiv`/`UDiv`/`SRem`/`URem`, or `madd`/`msub`),
-    /// and skips hoisting to a branching entry block (`mb == 0`, `succs.len() > 1`) unless
-    /// the constant is used in at least 2 distinct entry-successor arms.
+    /// Uses exact per-loop reverse-CFG reachability (`block_has_call` / `block_has_vec_clobber`)
+    /// so a call in one loop never blocks hoisting inside a call-free inner or sibling loop.
     fn plan_hoisted_loop_consts(&mut self) {
         let f = self.f;
         // Map `val -> (materialize_cost, loop_use_count, distinct_loop_mblocks, reg_only_alu)`.
         let mut imm_stats: FxHashMap<u64, (u32, u32, Vec<MBlock>, bool)> = FxHashMap::default();
-        let mut has_calls = false;
-        let mut has_loop_call = false;
+        let mut block_has_call = vec![false; self.cfg.blocks.len()];
+        let mut block_has_vec_clobber = vec![false; self.cfg.blocks.len()];
 
         for (b, _) in f.blocks.iter().enumerate() {
             let Some(mb) = self.cfg.ir_to_m[b] else {
@@ -805,7 +831,7 @@ impl<'a> Lower<'a> {
                 }
                 let cost = crate::enc::materialize_imm64(crate::enc::Gpr::new(9), val, Size::X)
                     .len() as u32;
-                if cost == 0 || (cost == 1 && !reg_only_alu) {
+                if cost == 0 || (cost == 1 && !reg_only_alu && val <= u64::from(u32::MAX)) {
                     return;
                 }
                 let entry = imm_stats
@@ -819,14 +845,39 @@ impl<'a> Lower<'a> {
             };
             for iid in f.block_insts(BlockId::from_usize(b)) {
                 let inst = &f.insts[iid.index()];
+                let ops = f.inst_raw_operands(inst);
+                let inline_mem_limit = match (inst.op, self.opt_level) {
+                    (
+                        Opcode::Memmove,
+                        wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive,
+                    ) => 64,
+                    (Opcode::Memmove, _) => 16,
+                    (
+                        Opcode::Memcpy | Opcode::Memset,
+                        wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive,
+                    ) => 128,
+                    (Opcode::Memcpy | Opcode::Memset, _) => 64,
+                    _ => 0,
+                };
+                let is_large_mem_call = matches!(
+                    inst.op,
+                    Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
+                ) && (ops.len() < 3
+                    || self
+                        .ir_const_int(ValueId::new(ops[2]))
+                        .is_none_or(|n| n > inline_mem_limit));
+                let asm_clobbers_vec = inst.op == Opcode::InlineAsm
+                    && f.aux_asm
+                        .get(inst.aux as usize)
+                        .is_none_or(inline_asm_may_clobber_vec);
                 if matches!(
                     inst.op,
                     Opcode::Call | Opcode::IndirectCall | Opcode::Invoke
-                ) {
-                    has_calls = true;
-                    if is_hot_loop {
-                        has_loop_call = true;
-                    }
+                ) || asm_clobbers_vec
+                    || is_large_mem_call
+                {
+                    block_has_call[mb as usize] = true;
+                    block_has_vec_clobber[mb as usize] = true;
                 }
                 if !is_hot_loop {
                     continue;
@@ -1028,6 +1079,62 @@ impl<'a> Lower<'a> {
             }
         }
 
+        let mut seen_stamp = vec![0u32; self.cfg.blocks.len()];
+        let mut cur_stamp = 0u32;
+        let mut stack: Vec<MBlock> = Vec::new();
+        let mut path_has_flag = |flags: &[bool], dom: MBlock, ubs: &[MBlock]| -> bool {
+            cur_stamp = cur_stamp.wrapping_add(1);
+            if cur_stamp == 0 {
+                seen_stamp.fill(0);
+                cur_stamp = 1;
+            }
+            stack.clear();
+            for &ub in ubs {
+                if flags[ub as usize] {
+                    return true;
+                }
+                if ub != dom && seen_stamp[ub as usize] != cur_stamp {
+                    seen_stamp[ub as usize] = cur_stamp;
+                    stack.push(ub);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &pred in &self.cfg.blocks[cur as usize].preds {
+                    if pred == dom {
+                        continue;
+                    }
+                    if flags[pred as usize] {
+                        return true;
+                    }
+                    if seen_stamp[pred as usize] != cur_stamp {
+                        seen_stamp[pred as usize] = cur_stamp;
+                        stack.push(pred);
+                    }
+                }
+            }
+            false
+        };
+        let dom_outside_loops = |ubs: &[MBlock]| -> Option<MBlock> {
+            let target_depth = ubs
+                .iter()
+                .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                .min()?;
+            if target_depth == 0 {
+                return None;
+            }
+            let mut dom = ubs[0];
+            for &ub in &ubs[1..] {
+                dom = self.cfg.common_dominator(dom, ub);
+            }
+            while dom != 0 && self.cfg.blocks[dom as usize].loop_depth >= target_depth {
+                dom = self.cfg.idom[dom as usize];
+            }
+            if self.cfg.blocks[dom as usize].cold {
+                return None;
+            }
+            Some(dom)
+        };
+
         let mut candidates: Vec<(u32, u32, u64, Vec<MBlock>, bool)> = imm_stats
             .into_iter()
             .map(|(val, (cost, uses, use_blocks, reg_only_alu))| {
@@ -1036,29 +1143,54 @@ impl<'a> Lower<'a> {
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
 
-        let cap = if has_calls { 4 } else { 6 };
         let entry_succs = self.cfg.blocks[0].succs.len();
         let entry_branches = entry_succs > 1;
-        let mut placed = 0usize;
+        let mut placed_per_dom: FxHashMap<MBlock, usize> = FxHashMap::default();
+        let mut total_placed = 0usize;
         for (cost, _uses, val, use_blocks, reg_only_alu) in candidates {
-            if placed >= cap {
-                break;
-            }
-            if cost <= 1 && (has_loop_call || !reg_only_alu) {
+            if total_placed >= 12 || use_blocks.is_empty() {
                 continue;
             }
-            if use_blocks.is_empty() {
+            let Some(mut dom) = dom_outside_loops(&use_blocks) else {
+                continue;
+            };
+            let mut has_call_in_loop =
+                block_has_call[dom as usize] || path_has_flag(&block_has_call, dom, &use_blocks);
+            // If the outer region contains a call, check whether the deepest loop level
+            // using this constant is call-free so SWAR masks still hoist out of the inner loop.
+            if has_call_in_loop {
+                let max_depth = use_blocks
+                    .iter()
+                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                    .max()
+                    .unwrap_or(0);
+                let min_depth = use_blocks
+                    .iter()
+                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                    .min()
+                    .unwrap_or(0);
+                if max_depth > min_depth {
+                    let deepest: Vec<MBlock> = use_blocks
+                        .iter()
+                        .copied()
+                        .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
+                        .collect();
+                    if let Some(deep_dom) = dom_outside_loops(&deepest)
+                        && !block_has_call[deep_dom as usize]
+                        && !path_has_flag(&block_has_call, deep_dom, &deepest)
+                        && cost <= 1
+                    {
+                        dom = deep_dom;
+                        has_call_in_loop = false;
+                    }
+                }
+            }
+            if cost <= 1 && (has_call_in_loop || (!reg_only_alu && val <= u64::from(u32::MAX))) {
                 continue;
             }
-            let mut dom = use_blocks[0];
-            for &ub in &use_blocks[1..] {
-                dom = self.cfg.common_dominator(dom, ub);
-            }
-            // Walk up out of enclosing loops to the loop preheader / dominating entry.
-            while dom != 0 && self.cfg.blocks[dom as usize].loop_depth > 0 {
-                dom = self.cfg.idom[dom as usize];
-            }
-            if self.cfg.blocks[dom as usize].cold {
+            let dom_cap = if has_call_in_loop { 4 } else { 6 };
+            let dom_used = placed_per_dom.get(&dom).copied().unwrap_or(0);
+            if dom_used >= dom_cap {
                 continue;
             }
             if dom == 0 && entry_branches {
@@ -1067,17 +1199,19 @@ impl<'a> Lower<'a> {
                     .iter()
                     .filter(|&&s| use_blocks.iter().any(|&ub| self.cfg.dominates(s, ub)))
                     .count();
-                // For cheap constants (`cost < 3`), skip hoisting into a branching entry unless
-                // >= 2 arms use it. For expensive `cost >= 3` loop constants, allow hoisting when
-                // `arms_with_use == 0` (post-diamond merge loop reached from multiple entry arms,
-                // e.g. `if b == '-' { ... } -> digit_loop`) or `arms_with_use >= 2`, and only
-                // reject `arms_with_use == 1` (single-arm loop / switch arm).
-                if (cost < 3 && arms_with_use < 2) || arms_with_use == 1 {
+                // Allow hoisting `cost >= 2` and 64-bit SWAR constants (`val > u32::MAX`)
+                // out of call-free hot loops even when `arms_with_use == 1` (single-arm
+                // validate/escape loops), while keeping the conservative guard when calls exist.
+                let allow_call_free_loop =
+                    !has_call_in_loop && (cost >= 2 || val > u64::from(u32::MAX));
+                if !allow_call_free_loop && ((cost < 3 && arms_with_use < 2) || arms_with_use == 1)
+                {
                     continue;
                 }
             }
             self.hoisted_imms_plan.entry(dom).or_default().push(val);
-            placed += 1;
+            *placed_per_dom.entry(dom).or_insert(0) += 1;
+            total_placed += 1;
         }
 
         // Hoist non-zero loop-invariant `ConstVec` chunks and `movi`/`mvni`-encodable
@@ -1086,9 +1220,11 @@ impl<'a> Lower<'a> {
         // `movi` inside the loop body. Clobber checks are strictly per-loop via exact
         // reverse-CFG reachability from `use_blocks` back to the loop preheader `dom`,
         // allowing call-free inner loops inside call-containing outer loops to hoist.
-        let mut block_has_vec_clobber = vec![false; self.cfg.blocks.len()];
+        // Pure, `nomem`, `nostack`, non-unwinding `InlineAsm` with empty clobbers and no
+        // fixed physical vector registers (e.g. `umaxp.16b`) does NOT mark a vec clobber.
         let mut vconst_stats: FxHashMap<[u8; 16], Vec<MBlock>> = FxHashMap::default();
-        let record_vdef = |def: &Inst, mb: MBlock, stats: &mut FxHashMap<[u8; 16], Vec<MBlock>>| {
+        let record_vdef =
+            |def: &Inst, mb: MBlock, stats: &mut FxHashMap<[u8; 16], Vec<MBlock>>| {
             let mut push = |bytes: [u8; 16]| {
                 if bytes == [0u8; 16] {
                     return;
@@ -1130,25 +1266,12 @@ impl<'a> Lower<'a> {
             };
             let is_hot_loop = !self.cfg.blocks[mb as usize].cold
                 && self.cfg.blocks[mb as usize].loop_depth > 0;
+            if !is_hot_loop {
+                continue;
+            }
             for iid in f.block_insts(BlockId::from_usize(b)) {
                 let inst = &f.insts[iid.index()];
                 let ops = f.inst_raw_operands(inst);
-                let clobbers_vec = matches!(
-                    inst.op,
-                    Opcode::Call | Opcode::IndirectCall | Opcode::Invoke | Opcode::InlineAsm
-                ) || (matches!(
-                    inst.op,
-                    Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
-                ) && (ops.len() < 3
-                    || self
-                        .ir_const_int(ValueId::new(ops[2]))
-                        .is_none_or(|n| n > 128)));
-                if clobbers_vec {
-                    block_has_vec_clobber[mb as usize] = true;
-                }
-                if !is_hot_loop {
-                    continue;
-                }
                 if inst.op != Opcode::ICmp
                     && inst.result.is_valid()
                     && (self.fused[inst.result.index()]
@@ -1184,62 +1307,14 @@ impl<'a> Lower<'a> {
                 .map(|(bytes, ubs)| (ubs.len(), bytes, ubs))
                 .collect();
             vcands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let v_cap = if has_calls { 4 } else { 6 };
+            let any_calls = block_has_call.iter().any(|&c| c);
+            let v_cap = if any_calls { 4 } else { 6 };
             let mut v_placed = 0usize;
-            let mut seen_stamp = vec![0u32; self.cfg.blocks.len()];
-            let mut cur_stamp = 0u32;
-            let mut stack: Vec<MBlock> = Vec::new();
-            let mut path_has_vec_clobber = |dom: MBlock, ubs: &[MBlock]| -> bool {
-                cur_stamp = cur_stamp.wrapping_add(1);
-                if cur_stamp == 0 {
-                    seen_stamp.fill(0);
-                    cur_stamp = 1;
-                }
-                stack.clear();
-                for &ub in ubs {
-                    if block_has_vec_clobber[ub as usize] {
-                        return true;
-                    }
-                    if ub != dom && seen_stamp[ub as usize] != cur_stamp {
-                        seen_stamp[ub as usize] = cur_stamp;
-                        stack.push(ub);
-                    }
-                }
-                while let Some(cur) = stack.pop() {
-                    for &pred in &self.cfg.blocks[cur as usize].preds {
-                        if pred == dom {
-                            continue;
-                        }
-                        if block_has_vec_clobber[pred as usize] {
-                            return true;
-                        }
-                        if seen_stamp[pred as usize] != cur_stamp {
-                            seen_stamp[pred as usize] = cur_stamp;
-                            stack.push(pred);
-                        }
-                    }
-                }
-                false
-            };
             let mut try_find_dom = |ubs: &[MBlock]| -> Option<MBlock> {
-                let target_depth = ubs
-                    .iter()
-                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                    .min()?;
-                if target_depth == 0 {
-                    return None;
-                }
-                let mut dom = ubs[0];
-                for &ub in &ubs[1..] {
-                    dom = self.cfg.common_dominator(dom, ub);
-                }
-                while dom != 0 && self.cfg.blocks[dom as usize].loop_depth >= target_depth {
-                    dom = self.cfg.idom[dom as usize];
-                }
-                if self.cfg.blocks[dom as usize].cold || block_has_vec_clobber[dom as usize] {
-                    return None;
-                }
-                if path_has_vec_clobber(dom, ubs) {
+                let dom = dom_outside_loops(ubs)?;
+                if block_has_vec_clobber[dom as usize]
+                    || path_has_flag(&block_has_vec_clobber, dom, ubs)
+                {
                     return None;
                 }
                 Some(dom)
@@ -4080,6 +4155,102 @@ fn for_each_value_operand(f: &Function, inst: &Inst, mut cb: impl FnMut(ValueId)
             }
         }
     }
+}
+
+/// Returns `true` if `asm` may clobber any vector register implicitly (conservatively
+/// rejecting anything that is not `pure + nomem + nostack`, non-unwinding, returning,
+/// empty-clobber, register-class-only, and free of literal physical vector register names
+/// in its template outside `{...}` operand placeholders).
+fn inline_asm_may_clobber_vec(asm: &wz_ir::AsmData) -> bool {
+    if !asm.options.pure_asm
+        || !asm.options.nomem
+        || !asm.options.nostack
+        || asm.options.may_unwind
+        || asm.options.noreturn
+        || asm.options.att_syntax
+        || !asm.clobbers.is_empty()
+    {
+        return true;
+    }
+    for op in &asm.operands {
+        let cstr = match op {
+            AsmOperandKind::In { constraint, .. }
+            | AsmOperandKind::Out { constraint, .. }
+            | AsmOperandKind::LateOut { constraint, .. }
+            | AsmOperandKind::InOut { constraint, .. }
+            | AsmOperandKind::InLateOut { constraint, .. } => constraint.as_str(),
+            AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) => continue,
+        };
+        let owned = cstr.trim().to_ascii_lowercase();
+        let norm = owned
+            .strip_prefix("aarch64(")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(owned.as_str())
+            .trim();
+        if !matches!(norm, "reg" | "vreg") {
+            return true;
+        }
+    }
+    // Fail closed if the template contains comments, unbalanced braces, or names a literal
+    // physical vector/SVE register (`v`/`q`/`d`/`s`/`h`/`b`/`z` 0..31) outside `{...}`.
+    let bytes = asm.template.as_bytes();
+    let mut i = 0usize;
+    let mut in_brace = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_brace {
+            if b == b'}' {
+                in_brace = false;
+            }
+            i += 1;
+            continue;
+        }
+        // Fail closed on asm comments (`//`, `/*`, `;` is instruction separator in AArch64).
+        if b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*') {
+            return true;
+        }
+        // Escaped literal braces `{{` / `}}` (e.g. NEON vector register lists `{v0.16b, v1.16b}`).
+        if b == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            in_brace = true;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if !preceded_by_dot {
+                let tok = &bytes[start..i];
+                if tok.len() >= 2
+                    && matches!(
+                        tok[0].to_ascii_lowercase(),
+                        b'v' | b'q' | b'd' | b's' | b'h' | b'b' | b'z'
+                    )
+                    && tok[1..].iter().all(u8::is_ascii_digit)
+                    && let Ok(num) = core::str::from_utf8(&tok[1..]).unwrap_or("").parse::<u8>()
+                    && num < 32
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    in_brace
 }
 
 pub(crate) fn mask128(bits: u8) -> u128 {
@@ -8299,5 +8470,283 @@ mod tests {
             .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16]))
             .count();
         assert_eq!(hoisted_bad, 0, "call on inner backedge must block VConst hoisting");
+    }
+
+    #[test]
+    fn hoisted_vconsts_allows_pure_inline_asm_and_blocks_impure_or_fixed_vec_asm() {
+        use wz_ir::{AsmData, AsmOperandKind, AsmOptions};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let build_loop =
+            |template: &str, c_out: &str, c_in1: &str, c_in2: &str, clobbers: Vec<String>, options: AsmOptions| {
+                let mut m = Module::new(target);
+                let fid = m.define_function(
+                    "vec_asm_loop",
+                    Signature::new(
+                        vec![TypeId::PTR, TypeId::I64],
+                        vec![TypeId::I64],
+                        CallingConv::Aapcs64,
+                    ),
+                    Some(FunctionMeta::new(target.features)),
+                );
+                {
+                    let f = m.defined_func_mut(fid).unwrap();
+                    let entry = f.create_block();
+                    let hdr = f.create_block();
+                    let exit = f.create_block();
+                    let (ptr, len) = (f.params[0], f.params[1]);
+                    let mut fb = FunctionBuilder::new(f);
+                    fb.switch_to_block(entry);
+                    let c0 = fb.const_int(TypeId::I64, 0);
+                    let c16 = fb.const_int(TypeId::I64, 16);
+                    let c0_16 = fb.const_int(TypeId::I16, 0);
+                    fb.jump(hdr);
+
+                    fb.switch_to_block(hdr);
+                    let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+                    let p = fb.ptr_offset(ptr, i);
+                    let v = fb.load(p, TypeId::V128_I8, 1);
+                    let cq = fb.const_int(TypeId::I8, 0x22);
+                    let vq = fb.vec_splat(cq, TypeId::V128_I8);
+                    let eq = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
+                    let reduced = fb
+                        .inline_asm(
+                            AsmData {
+                                template: template.to_string(),
+                                operands: vec![
+                                    AsmOperandKind::LateOut {
+                                        constraint: c_out.to_string(),
+                                        ty: TypeId::V128_I8,
+                                    },
+                                    AsmOperandKind::In {
+                                        constraint: c_in1.to_string(),
+                                        value: eq,
+                                    },
+                                    AsmOperandKind::In {
+                                        constraint: c_in2.to_string(),
+                                        value: v,
+                                    },
+                                ],
+                                clobbers,
+                                options,
+                            },
+                            TypeId::V128_I8,
+                        )
+                        .expect("inline_asm output");
+                    let mm = fb.vec_movemask(reduced, TypeId::I16);
+                    let ni = fb.binop(Opcode::Add, InstFlags::NONE, i, c16);
+                    let done = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
+                    let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
+                    let stop = fb.binop(Opcode::Or, InstFlags::NONE, done, oob);
+                    fb.add_phi_incoming(phi_i, hdr, ni);
+                    fb.branch(stop, exit, hdr);
+
+                    fb.switch_to_block(exit);
+                    fb.ret(&[ni]);
+                }
+                let ctx = ModuleCtx {
+                    func_syms: &[SymRef(0)],
+                    data_syms: &[],
+                    extern_data: &[],
+                    first_free_sym: 1,
+                    pic: true,
+                    emit_debug: false,
+                    verify_regalloc: true,
+                    force_dwarf_unwind: false,
+                    patchable_min_prefix: 0,
+                    outline_size_opt: false,
+                };
+                let mi = ModuleInfo::new(&m, &ctx);
+                lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+                    .expect("lower vec_asm_loop")
+            };
+        let has_hoisted_vconst = |lowered: &Lowered, byte: u8| -> bool {
+            let want = [byte; 16];
+            lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth == 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == want))
+            })
+        };
+        let pure_opts = AsmOptions {
+            pure_asm: true,
+            nomem: true,
+            nostack: true,
+            ..AsmOptions::default()
+        };
+
+        // Pure `umaxp.16b` with `vreg` operands and empty clobbers MUST allow hoisting `0x22`.
+        let ok = build_loop(
+            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
+            "vreg",
+            "vreg",
+            "vreg",
+            Vec::new(),
+            pure_opts,
+        );
+        assert!(
+            has_hoisted_vconst(&ok, 0x22),
+            "pure nomem nostack vreg InlineAsm must not block VConst hoisting"
+        );
+
+        // Explicit vector clobber MUST block hoisting.
+        let clob = build_loop(
+            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
+            "vreg",
+            "vreg",
+            "vreg",
+            vec!["v0".to_string()],
+            pure_opts,
+        );
+        assert!(
+            !has_hoisted_vconst(&clob, 0x22),
+            "InlineAsm with explicit vector clobber must block VConst hoisting"
+        );
+
+        // Fixed physical vector register constraints MUST block hoisting.
+        let fixed = build_loop(
+            "umaxp {0:v}.16b, {1:v}.16b, {2:v}.16b",
+            "v0",
+            "v1",
+            "v2",
+            Vec::new(),
+            pure_opts,
+        );
+        assert!(
+            !has_hoisted_vconst(&fixed, 0x22),
+            "InlineAsm with fixed physical vector register must block VConst hoisting"
+        );
+    }
+
+    #[test]
+    fn hoisted_imms_per_loop_swar_masks_hoist_in_call_free_loop_only() {
+        const MASK_20: u64 = 0x2020_2020_2020_2020;
+        const MASK_01: u64 = 0x0101_0101_0101_0101;
+        const MASK_5C: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+        const MASK_7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let ext_fn = m.declare_extern_func("escape_helper", ext_sig);
+        let fid = m.define_function(
+            "per_loop_swar_hoist",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let call_pre = f.create_block();
+            let call_hdr = f.create_block();
+            let swar_pre = f.create_block();
+            let swar_hdr = f.create_block();
+            let exit = f.create_block();
+            let (flag, n, x) = (f.params[0], f.params[1], f.params[2]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let is_call = fb.icmp(ICmpPred::Eq, flag, z);
+            fb.branch(is_call, call_pre, swar_pre);
+
+            fb.switch_to_block(call_pre);
+            fb.jump(call_hdr);
+
+            // Sibling loop WITH a call: must NOT block SWAR hoisting in `swar_hdr`, and must
+            // NOT hoist its own `cost == 1` mask `MASK_7F`.
+            fb.switch_to_block(call_hdr);
+            let (p_ci, ci) = fb.phi(TypeId::I64, &[(call_pre, n)]);
+            let (p_ca, ca) = fb.phi(TypeId::I64, &[(call_pre, x)]);
+            let m7f = fb.const_int(TypeId::I64, u128::from(MASK_7F));
+            let s_c = fb.sub(ca, m7f);
+            let called = fb.call(ext_fn, &[s_c], TypeId::I64, None, None).unwrap();
+            let ci_n = fb.sub(ci, c1);
+            let ca_again = fb.icmp(ICmpPred::Ne, ci_n, z);
+            fb.add_phi_incoming(p_ci, call_hdr, ci_n);
+            fb.add_phi_incoming(p_ca, call_hdr, called);
+            fb.branch(ca_again, call_hdr, exit);
+
+            fb.switch_to_block(swar_pre);
+            fb.jump(swar_hdr);
+
+            // Call-free SWAR loop using `MASK_20`, `MASK_01`, `MASK_5C` (all MUST hoist to `swar_pre`).
+            fb.switch_to_block(swar_hdr);
+            let (p_si, si) = fb.phi(TypeId::I64, &[(swar_pre, n)]);
+            let (p_sa, sa) = fb.phi(TypeId::I64, &[(swar_pre, x)]);
+            let m20 = fb.const_int(TypeId::I64, u128::from(MASK_20));
+            let m01 = fb.const_int(TypeId::I64, u128::from(MASK_01));
+            let m5c = fb.const_int(TypeId::I64, u128::from(MASK_5C));
+            let t1 = fb.sub(sa, m20);
+            let t2 = fb.add(t1, m01);
+            let t3 = fb.binop(Opcode::Xor, InstFlags::NONE, t2, m5c);
+            let si_n = fb.sub(si, c1);
+            let sw_again = fb.icmp(ICmpPred::Ne, si_n, z);
+            fb.add_phi_incoming(p_si, swar_hdr, si_n);
+            fb.add_phi_incoming(p_sa, swar_hdr, t3);
+            fb.branch(sw_again, swar_hdr, exit);
+
+            fb.switch_to_block(exit);
+            let (_, ret_v) = fb.phi(TypeId::I64, &[(call_hdr, called), (swar_hdr, t3)]);
+            fb.ret(&[ret_v]);
+        }
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0), SymRef(1)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 2,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower per_loop_swar_hoist");
+        let block_consts = |blk: &crate::vcode::VBlock| -> Vec<u64> {
+            lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                .iter()
+                .filter_map(|vi| match vi.kind {
+                    MKind::Const { bits } => Some(bits),
+                    _ => None,
+                })
+                .collect()
+        };
+        let swar_hdr_consts: Vec<u64> = lowered
+            .vcode
+            .blocks
+            .iter()
+            .filter(|blk| {
+                blk.loop_depth > 0
+                    && !lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
+            })
+            .flat_map(block_consts)
+            .collect();
+        for mask in [MASK_20, MASK_01, MASK_5C] {
+            assert!(
+                !swar_hdr_consts.contains(&mask),
+                "SWAR mask {mask:#x} must hoist out of call-free loop: {swar_hdr_consts:?}"
+            );
+        }
+        let pre_consts: Vec<u64> = lowered
+            .vcode
+            .blocks
+            .iter()
+            .filter(|blk| blk.loop_depth == 0)
+            .flat_map(block_consts)
+            .collect();
+        assert!(
+            !pre_consts.contains(&MASK_7F),
+            "cost-1 MASK_7F in call-containing loop must NOT hoist: {pre_consts:?}"
+        );
     }
 }

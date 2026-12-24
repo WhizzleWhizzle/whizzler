@@ -709,7 +709,7 @@ pub fn emit_function_with_opt_and_nounwind(
     e.a.peephole_zext_and_pair_ldst(min_bytes as usize);
     if !skip_opts && patchable_min_prefix == 0 {
         e.a.peephole_ushr_xtn_to_shrn();
-        e.a.peephole_elide_shrn_tst_0x8888();
+        e.a.peephole_elide_shrn_tst_0x8888_with_cfg(e.invoke_sites.is_empty());
     }
     if patchable_min_prefix == 0
         && format != ObjectFormat::Coff
@@ -727,6 +727,8 @@ pub fn emit_function_with_opt_and_nounwind(
             && !e.has_inline_asm;
         e.a.peephole_branch_folding(allow_b_to_ret);
         e.a.peephole_misc_cleanup();
+        e.a.peephole_size_and_bool_cleanup();
+        e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
     }
 
     let code_end_lbl = e.a.new_label();
