@@ -24,9 +24,9 @@ use wire::{CrewLine, CrewOrder, FrameVerdict};
 
 /// Connect timeout for a running worker.
 const REACH_TIMEOUT: Duration = Duration::from_secs(2);
-/// Warm workers retained per lane when all builds finish (keeps single-edit and 4-way
-/// parallel worktree edits hot with zero cold-spawn penalty while releasing burst workers).
-pub const WARM_RESERVE_BERTHS: usize = 4;
+/// Warm workers retained per lane when all builds finish (keeps repeated cold and
+/// parallel builds hot without killing and cold-spawning workers every run).
+pub const WARM_RESERVE_BERTHS: usize = 8;
 
 /// What the pool did with the last compile of this process (the wrapper runs one unit).
 #[derive(Clone, Debug, PartialEq)]
@@ -226,7 +226,7 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
                 if files.rendezvous.exists() || files.badge.exists() {
                     retire_worker(files);
                 }
-                summon_worker(job, files, whizzlerd, &mark, count)
+                summon_worker(job, files, whizzlerd, &mark)
             }
         };
         let (line, verdict) = match reached {
@@ -303,24 +303,141 @@ fn muster_daemon(job: &CrewJob<'_>) -> Option<(PathBuf, PathBuf)> {
     Some((whizzlerd, loaded))
 }
 
-/// Per-worker `WHIZZLER_RMETA_CACHE_MB` budget (384 MiB shared across active berths,
-/// clamped to `[16, 64]` MiB; always `>= 1` because `WzBackendEnv::parse` rejects `0`).
-fn dynamic_rmeta_cache_mb(berth_count: u8) -> u32 {
-    (384u32 / u32::from(berth_count.max(1))).clamp(16, 64)
+/// Per-worker memory limits and allocator policy chosen from physical host RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerMemoryBudget {
+    soft_rss_mb: u32,
+    max_rss_mb: u32,
+    rmeta_cache_mb: u32,
+    disallow_mimalloc_arenas: bool,
 }
 
-/// Per-worker `WHIZZLER_WORKER_SOFT_RSS_MB` budget (2880 MiB aggregate soft target
-/// across active berths, clamped to `[360, 640]` MiB) so workers keep `GLOBAL_RMETA_CACHE`
-/// warm across normal compiles and rely on macOS `malloc_zone_pressure_relief` first.
-fn dynamic_worker_soft_rss_mb(berth_count: u8) -> u32 {
-    (2880u32 / u32::from(berth_count.max(1))).clamp(360, 640)
+const RAM_TIER_HIGH_MIB: u64 = 24 * 1024;
+const RAM_TIER_MID_MIB: u64 = 16 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo_total_mib(text: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let mut parts = line.split_whitespace();
+    let value = parts.next()?.parse::<u64>().ok().filter(|&v| v > 0)?;
+    let mib = match parts.next() {
+        Some("kB" | "KB") | None => value / 1024,
+        Some("mB" | "MB") => value,
+        Some("B") => value / (1024 * 1024),
+        Some(_) => return None,
+    };
+    (mib > 0).then_some(mib)
 }
 
-/// Per-worker `WHIZZLER_WORKER_MAX_RSS_MB` budget (4608 MiB aggregate hard ceiling
-/// across active berths, clamped to `[576, 1024]` MiB) so single-crate working sets
-/// never cause recycle thrashing while leaked/runaway workers still recycle cleanly.
-fn dynamic_worker_max_rss_mb(berth_count: u8) -> u32 {
-    (4608u32 / u32::from(berth_count.max(1))).clamp(576, 1024)
+/// Returns total physical host RAM in MiB when cheaply queryable from the OS.
+fn total_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `hw.memsize` writes a 64-bit unsigned byte count into `memsize`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut memsize).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
+            let mib = memsize / (1024 * 1024);
+            (mib > 0).then_some(mib)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| parse_meminfo_total_mib(&text))
+    }
+
+    #[cfg(windows)]
+    {
+        #[allow(dead_code)]
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        // SAFETY: plain-old-data Win32 struct zeroed with `dw_length` set.
+        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 && status.ull_total_phys > 0 {
+            let mib = status.ull_total_phys / (1024 * 1024);
+            (mib > 0).then_some(mib)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+fn host_total_memory_mib() -> Option<u64> {
+    static TOTAL_RAM_MIB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL_RAM_MIB.get_or_init(total_memory_mib)
+}
+
+/// Scales worker RSS ceilings, rmeta cache budget, and mimalloc arena policy by host RAM
+/// so `>= 16 GiB` machines stop wiping warm caches at 360 MiB or thrashing OS mmap/munmap.
+fn worker_memory_budget_for_ram(total_ram_mib: Option<u64>) -> WorkerMemoryBudget {
+    match total_ram_mib {
+        Some(ram) if ram >= RAM_TIER_HIGH_MIB => WorkerMemoryBudget {
+            soft_rss_mb: 1024,
+            max_rss_mb: 1536,
+            rmeta_cache_mb: 128,
+            disallow_mimalloc_arenas: false,
+        },
+        Some(ram) if ram >= RAM_TIER_MID_MIB => WorkerMemoryBudget {
+            soft_rss_mb: 768,
+            max_rss_mb: 1152,
+            rmeta_cache_mb: 96,
+            disallow_mimalloc_arenas: false,
+        },
+        _ => WorkerMemoryBudget {
+            soft_rss_mb: 360,
+            max_rss_mb: 576,
+            rmeta_cache_mb: 32,
+            disallow_mimalloc_arenas: true,
+        },
+    }
+}
+
+fn apply_worker_memory_env(
+    env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    budget: WorkerMemoryBudget,
+) {
+    inject_default_env(env, names::RMETA_CACHE_MB, budget.rmeta_cache_mb);
+    inject_default_env(env, names::WORKER_SOFT_RSS_MB, budget.soft_rss_mb);
+    inject_default_env(env, names::WORKER_MAX_RSS_MB, budget.max_rss_mb);
+    if budget.disallow_mimalloc_arenas {
+        // On constrained (< 16 GiB) or unknown-RAM hosts, keep strict arena limits so
+        // `mi_collect(true)` immediately `munmap()`s empty compile arenas.
+        inject_default_env(env, "MIMALLOC_ARENA_RESERVE", 0);
+        inject_default_env(env, "MIMALLOC_DISALLOW_ARENA_ALLOC", 1);
+        inject_default_env(env, "MIMALLOC_PURGE_DELAY", 500);
+    }
 }
 
 fn inject_default_env(env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>, name: &str, value: u32) {
@@ -341,17 +458,9 @@ fn summon_worker(
     files: &crate::poolmap::BerthFiles,
     whizzlerd: &Path,
     mark: &str,
-    berth_count: u8,
 ) -> Result<CrewLine, Option<String>> {
     let mut env = launch::worker_birth_env_with_sysroot(job.env, job.home, job.rustc.parent(), None);
-    inject_default_env(&mut env, names::RMETA_CACHE_MB, dynamic_rmeta_cache_mb(berth_count));
-    inject_default_env(&mut env, names::WORKER_SOFT_RSS_MB, dynamic_worker_soft_rss_mb(berth_count));
-    inject_default_env(&mut env, names::WORKER_MAX_RSS_MB, dynamic_worker_max_rss_mb(berth_count));
-    // Ensure mimalloc inside `whizzlerd-v2` reads arena/purge defaults during early
-    // `mi_process_init()` so `mi_collect(true)` immediately `munmap()`s empty compile arenas.
-    inject_default_env(&mut env, "MIMALLOC_ARENA_RESERVE", 0);
-    inject_default_env(&mut env, "MIMALLOC_DISALLOW_ARENA_ALLOC", 1);
-    inject_default_env(&mut env, "MIMALLOC_PURGE_DELAY", 500);
+    apply_worker_memory_env(&mut env, worker_memory_budget_for_ram(host_total_memory_mib()));
     let idle_secs = if usize::from(files.berth) >= WARM_RESERVE_BERTHS {
         launch::SURPLUS_IDLE_SECS
     } else {
@@ -580,31 +689,57 @@ mod prewarm_tests {
     }
 
     #[test]
-    fn dynamic_rmeta_cache_mb_scales_and_clamps_to_safe_bounds() {
-        assert_eq!(dynamic_rmeta_cache_mb(0), 64);
-        assert_eq!(dynamic_rmeta_cache_mb(1), 64);
-        assert_eq!(dynamic_rmeta_cache_mb(2), 64);
-        assert_eq!(dynamic_rmeta_cache_mb(6), 64);
-        assert_eq!(dynamic_rmeta_cache_mb(8), 48);
-        assert_eq!(dynamic_rmeta_cache_mb(14), 27);
-        assert_eq!(dynamic_rmeta_cache_mb(16), 24);
-        assert_eq!(dynamic_rmeta_cache_mb(32), 16);
-    }
+    fn worker_memory_budget_scales_with_host_ram() {
+        assert_eq!(WARM_RESERVE_BERTHS, 8);
+        assert_eq!(
+            worker_memory_budget_for_ram(None),
+            WorkerMemoryBudget { soft_rss_mb: 360, max_rss_mb: 576, rmeta_cache_mb: 32, disallow_mimalloc_arenas: true }
+        );
+        assert_eq!(
+            worker_memory_budget_for_ram(Some(8 * 1024)),
+            WorkerMemoryBudget { soft_rss_mb: 360, max_rss_mb: 576, rmeta_cache_mb: 32, disallow_mimalloc_arenas: true }
+        );
+        assert_eq!(
+            worker_memory_budget_for_ram(Some(16 * 1024)),
+            WorkerMemoryBudget { soft_rss_mb: 768, max_rss_mb: 1152, rmeta_cache_mb: 96, disallow_mimalloc_arenas: false }
+        );
+        assert_eq!(
+            worker_memory_budget_for_ram(Some(24 * 1024 - 1)),
+            WorkerMemoryBudget { soft_rss_mb: 768, max_rss_mb: 1152, rmeta_cache_mb: 96, disallow_mimalloc_arenas: false }
+        );
+        assert_eq!(
+            worker_memory_budget_for_ram(Some(24 * 1024)),
+            WorkerMemoryBudget { soft_rss_mb: 1024, max_rss_mb: 1536, rmeta_cache_mb: 128, disallow_mimalloc_arenas: false }
+        );
+        assert_eq!(
+            worker_memory_budget_for_ram(Some(64 * 1024)),
+            WorkerMemoryBudget { soft_rss_mb: 1024, max_rss_mb: 1536, rmeta_cache_mb: 128, disallow_mimalloc_arenas: false }
+        );
 
-    #[test]
-    fn dynamic_worker_rss_scales_with_berth_count() {
-        assert_eq!(dynamic_worker_soft_rss_mb(1), 640);
-        assert_eq!(dynamic_worker_soft_rss_mb(4), 640);
-        assert_eq!(dynamic_worker_soft_rss_mb(6), 480);
-        assert_eq!(dynamic_worker_soft_rss_mb(7), 411);
-        assert_eq!(dynamic_worker_soft_rss_mb(8), 360);
-        assert_eq!(dynamic_worker_soft_rss_mb(16), 360);
-        assert_eq!(dynamic_worker_max_rss_mb(1), 1024);
-        assert_eq!(dynamic_worker_max_rss_mb(4), 1024);
-        assert_eq!(dynamic_worker_max_rss_mb(6), 768);
-        assert_eq!(dynamic_worker_max_rss_mb(7), 658);
-        assert_eq!(dynamic_worker_max_rss_mb(8), 576);
-        assert_eq!(dynamic_worker_max_rss_mb(16), 576);
+        let find = |env: &[(std::ffi::OsString, std::ffi::OsString)], key: &str| {
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.to_str().unwrap().to_string())
+        };
+        let mut high_env = Vec::new();
+        apply_worker_memory_env(&mut high_env, worker_memory_budget_for_ram(Some(32 * 1024)));
+        assert_eq!(find(&high_env, names::RMETA_CACHE_MB).as_deref(), Some("128"));
+        assert_eq!(find(&high_env, names::WORKER_SOFT_RSS_MB).as_deref(), Some("1024"));
+        assert_eq!(find(&high_env, names::WORKER_MAX_RSS_MB).as_deref(), Some("1536"));
+        assert_eq!(find(&high_env, "MIMALLOC_DISALLOW_ARENA_ALLOC"), None);
+        assert_eq!(find(&high_env, "MIMALLOC_ARENA_RESERVE"), None);
+        assert_eq!(find(&high_env, "MIMALLOC_PURGE_DELAY"), None);
+
+        let mut low_env = Vec::new();
+        apply_worker_memory_env(&mut low_env, worker_memory_budget_for_ram(Some(8 * 1024)));
+        assert_eq!(find(&low_env, names::RMETA_CACHE_MB).as_deref(), Some("32"));
+        assert_eq!(find(&low_env, names::WORKER_SOFT_RSS_MB).as_deref(), Some("360"));
+        assert_eq!(find(&low_env, names::WORKER_MAX_RSS_MB).as_deref(), Some("576"));
+        assert_eq!(find(&low_env, "MIMALLOC_DISALLOW_ARENA_ALLOC").as_deref(), Some("1"));
+        assert_eq!(find(&low_env, "MIMALLOC_ARENA_RESERVE").as_deref(), Some("0"));
+        assert_eq!(find(&low_env, "MIMALLOC_PURGE_DELAY").as_deref(), Some("500"));
+
+        assert_eq!(parse_meminfo_total_mib("MemTotal:       32768000 kB\nMemFree: 100 kB\n"), Some(32000));
+        assert_eq!(parse_meminfo_total_mib("MemTotal: 0 kB\n"), None);
+        assert_eq!(parse_meminfo_total_mib("MemFree: 100 kB\n"), None);
     }
 
     #[test]

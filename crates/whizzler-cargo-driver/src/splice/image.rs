@@ -158,24 +158,43 @@ impl ImageLinks {
 
 /// Stores a fresh snapshot of `output` and its manifest as a pair: both temps are
 /// written, the snapshot is renamed, then the manifest last. Any failure removes both.
+/// On Windows, retries transient `PermissionDenied` / sharing-violation errors briefly
+/// in case Windows Defender or an antivirus filter holds a fresh `.exe` right after link.
 pub fn keep_snapshot(dir: &ImageDir, output: &Path, mut links: ImageLinks) -> std::io::Result<()> {
     whizzler_depot::mint_owner_dirs(&dir.dir)?;
-    dir.forget();
-    let snap_twin = whizzler_depot::scratch_twin(&dir.snap);
-    let links_twin = whizzler_depot::scratch_twin(&dir.links);
-    let result = (|| {
-        whizzler_depot::duplicate_into(output, &snap_twin)?;
-        std::fs::rename(&snap_twin, &dir.snap)?;
-        links.snap_stamp = inode_stamp(&dir.snap);
-        std::fs::write(&links_twin, links.render())?;
-        std::fs::rename(&links_twin, &dir.links)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&snap_twin);
-        let _ = std::fs::remove_file(&links_twin);
+    let max_attempts = if cfg!(windows) { 6 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(25 * attempt as u64));
+        }
         dir.forget();
+        let snap_twin = whizzler_depot::scratch_twin(&dir.snap);
+        let links_twin = whizzler_depot::scratch_twin(&dir.links);
+        let result = (|| {
+            whizzler_depot::duplicate_into(output, &snap_twin)?;
+            std::fs::rename(&snap_twin, &dir.snap)?;
+            links.snap_stamp = inode_stamp(&dir.snap);
+            std::fs::write(&links_twin, links.render())?;
+            std::fs::rename(&links_twin, &dir.links)
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&snap_twin);
+                let _ = std::fs::remove_file(&links_twin);
+                dir.forget();
+                let transient = cfg!(windows)
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5 | 32 | 33)));
+                last_err = Some(e);
+                if !transient {
+                    break;
+                }
+            }
+        }
     }
-    result
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("keep_snapshot failed")))
 }
 
 /// The `fast-bins/<bin>.json` record of an executable (contract keys `output`, `rlibs`,

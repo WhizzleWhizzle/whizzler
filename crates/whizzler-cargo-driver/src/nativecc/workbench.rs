@@ -3,13 +3,13 @@
 //! doubt ends in "run the real compiler and store nothing".
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
-use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, Payload, UnitOutput, UnitRecord, WriteOutcome};
+use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, HexKey, Payload, UnitOutput, UnitRecord, WriteOutcome};
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
@@ -37,6 +37,14 @@ const LADDER_WAIT: Duration = Duration::from_secs(120);
 const LADDER_MEMO_TAG: &str = "whizzler-cc-ladder-memo/k1";
 /// File kind of a search-list answer.
 const LADDER_SHEET_KIND: &str = "ladder";
+/// On-disk header scan/hash memo directory under `<cc_objdir>`.
+const HDR_MEMO_DIR: &str = "hdr-memo";
+/// Magic header + format version of a binary header memo record.
+const HDR_MEMO_MAGIC: &[u8; 8] = b"WZHM\x01\0\0\0";
+/// Minimum age on both `mtime` and `ctime` before a header may be memoized or recalled.
+const HDR_MEMO_QUIESCE_SECS: u64 = 2;
+/// Maximum serialized byte size of one header memo record.
+const HDR_MEMO_MAX_BYTES: u64 = 1024 * 1024;
 /// The output's name inside an entry.
 const OBJECT_LEAF: &str = "object";
 /// The caller's depfile's name inside an entry.
@@ -302,6 +310,203 @@ fn presence(path: &Path) -> Option<bool> {
     }
 }
 
+/// Full Unix inode stamp used to validate a memoized header scan without re-reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeaderInodeStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl HeaderInodeStamp {
+    fn from_meta(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderMemo {
+    stamp: HeaderInodeStamp,
+    sha256: [u8; 32],
+    tainted: bool,
+    probes: Vec<String>,
+}
+
+fn stamp_time(sec: i64, nsec: i64) -> Option<SystemTime> {
+    let nsec = u32::try_from(nsec).ok().filter(|&n| n < 1_000_000_000)?;
+    if sec >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(sec as u64, nsec))
+    } else {
+        SystemTime::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(sec.unsigned_abs()))?
+            .checked_add(Duration::from_nanos(u64::from(nsec)))
+    }
+}
+
+fn stamp_quiesced(stamp: HeaderInodeStamp, reference: SystemTime) -> bool {
+    let guard = Duration::from_secs(HDR_MEMO_QUIESCE_SECS);
+    let mtime_ok = stamp_time(stamp.mtime_sec, stamp.mtime_nsec)
+        .and_then(|t| t.checked_add(guard))
+        .is_some_and(|settled| settled < reference);
+    let ctime_ok = stamp_time(stamp.ctime_sec, stamp.ctime_nsec)
+        .and_then(|t| t.checked_add(guard))
+        .is_some_and(|settled| settled < reference);
+    mtime_ok && ctime_ok
+}
+
+fn encode_probe(probe: &IncludeProbe) -> String {
+    let tag = if probe.quoted { 'q' } else { 'a' };
+    let mut out = String::with_capacity(1 + probe.name.len());
+    out.push(tag);
+    out.push_str(&probe.name);
+    out
+}
+
+fn decode_probe(raw: &str) -> Option<IncludeProbe> {
+    let (quoted, name) = if let Some(name) = raw.strip_prefix('q') {
+        (true, name)
+    } else {
+        let name = raw.strip_prefix('a')?;
+        (false, name)
+    };
+    (!name.is_empty()).then(|| IncludeProbe { name: name.to_string(), quoted })
+}
+
+fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let raw: [u8; 4] = take_slice(buf, pos, 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+fn read_u64_le(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let raw: [u8; 8] = take_slice(buf, pos, 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(raw))
+}
+
+fn read_i64_le(buf: &[u8], pos: &mut usize) -> Option<i64> {
+    let raw: [u8; 8] = take_slice(buf, pos, 8)?.try_into().ok()?;
+    Some(i64::from_le_bytes(raw))
+}
+
+fn encode_hdr_memo(memo: &HeaderMemo) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(HDR_MEMO_MAGIC.len() + 56 + 32 + 1 + 4);
+    out.extend_from_slice(HDR_MEMO_MAGIC);
+    out.extend_from_slice(&memo.stamp.dev.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.ino.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.len.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.mtime_sec.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.mtime_nsec.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.ctime_sec.to_le_bytes());
+    out.extend_from_slice(&memo.stamp.ctime_nsec.to_le_bytes());
+    out.extend_from_slice(&memo.sha256);
+    out.push(u8::from(memo.tainted));
+    out.extend_from_slice(&u32::try_from(memo.probes.len()).ok()?.to_le_bytes());
+    for probe in &memo.probes {
+        decode_probe(probe)?;
+        out.extend_from_slice(&u32::try_from(probe.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(probe.as_bytes());
+        if u64::try_from(out.len()).ok()? > HDR_MEMO_MAX_BYTES {
+            return None;
+        }
+    }
+    (u64::try_from(out.len()).ok()? <= HDR_MEMO_MAX_BYTES).then_some(out)
+}
+
+fn decode_hdr_memo(bytes: &[u8]) -> Option<HeaderMemo> {
+    if u64::try_from(bytes.len()).ok()? > HDR_MEMO_MAX_BYTES {
+        return None;
+    }
+    let mut pos = 0usize;
+    if take_slice(bytes, &mut pos, HDR_MEMO_MAGIC.len())? != HDR_MEMO_MAGIC {
+        return None;
+    }
+    let stamp = HeaderInodeStamp {
+        dev: read_u64_le(bytes, &mut pos)?,
+        ino: read_u64_le(bytes, &mut pos)?,
+        len: read_u64_le(bytes, &mut pos)?,
+        mtime_sec: read_i64_le(bytes, &mut pos)?,
+        mtime_nsec: read_i64_le(bytes, &mut pos)?,
+        ctime_sec: read_i64_le(bytes, &mut pos)?,
+        ctime_nsec: read_i64_le(bytes, &mut pos)?,
+    };
+    let sha256: [u8; 32] = take_slice(bytes, &mut pos, 32)?.try_into().ok()?;
+    let tainted = match *take_slice(bytes, &mut pos, 1)?.first()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let probe_count = read_u32_le(bytes, &mut pos)? as usize;
+    let remaining = bytes.len().saturating_sub(pos);
+    let mut probes = Vec::with_capacity(probe_count.min(remaining / 5));
+    for _ in 0..probe_count {
+        let len = read_u32_le(bytes, &mut pos)? as usize;
+        let raw = std::str::from_utf8(take_slice(bytes, &mut pos, len)?).ok()?;
+        decode_probe(raw)?;
+        probes.push(raw.to_string());
+    }
+    (pos == bytes.len()).then_some(HeaderMemo { stamp, sha256, tainted, probes })
+}
+
+fn hdr_memo_path(memo_root: &Path, header_path: &Path) -> PathBuf {
+    let key = hash_of_bytes(header_path.as_os_str().as_encoded_bytes());
+    memo_root.join(&key.as_str()[..2]).join(key.as_str())
+}
+
+fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
+    let path = hdr_memo_path(memo_root, header_path);
+    let file = whizzler_depot::open_unfollowed(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: `geteuid` has no preconditions.
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() > HDR_MEMO_MAX_BYTES
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(HDR_MEMO_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    let memo = decode_hdr_memo(&bytes)?;
+    (memo.stamp == expected).then_some(memo)
+}
+
+fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
+    let Some(bytes) = encode_hdr_memo(memo) else { return };
+    let path = hdr_memo_path(memo_root, header_path);
+    if let Some(parent) = path.parent()
+        && whizzler_depot::mint_owner_dirs(parent).is_ok()
+    {
+        let _ = whizzler_depot::swap_in_owner_note(&path, &bytes);
+    }
+}
+
+fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let stamp = HeaderInodeStamp::from_meta(&meta);
+    stamp_quiesced(stamp, epoch).then_some(stamp)
+}
+
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
 fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile: Option<&Path>, before: Option<(u64, u64, u64, i64, i64)>, compile_ms: u64) -> Result<ShelfKind, String> {
     let line = &ready.line;
@@ -331,6 +536,8 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     let mut records: Vec<(String, String)> = Vec::new();
     let mut headers = Vec::new();
     let mut probes = ready.probes.clone();
+    let hdr_memo_root = depot.root().join(HDR_MEMO_DIR);
+    let verify_reads = whizzler_depot::verify_on_read_requested();
     for input in depfile_inputs(&dep_text) {
         if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
             continue;
@@ -341,16 +548,59 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         let real = cwd.join(&input);
         let sealed = ready.tool.sdk_roots.iter().any(|root| real.starts_with(root));
         if !sealed {
-            let bytes = std::fs::read(&real).map_err(|e| format!("cannot read {input}: {e}"))?;
-            if let Some(taint) = text_taint(&bytes, false) {
-                return Err(format!("{input} uses {taint}"));
+            let before_stamp = regular_quiesced_stamp(&real, ready.epoch);
+            let memo_hit = if !verify_reads
+                && let Some(stamp) = before_stamp
+            {
+                read_hdr_memo(&hdr_memo_root, &real, stamp)
+            } else {
+                None
+            };
+            if let Some(ref memo) = memo_hit
+                && !memo.tainted
+                && let Some(decoded_probes) = memo
+                    .probes
+                    .iter()
+                    .map(|p| decode_probe(p))
+                    .collect::<Option<Vec<_>>>()
+            {
+                probes.extend(decoded_probes);
+                records.push((input.clone(), HexKey::from_digest(&memo.sha256).as_str().to_string()));
+            } else {
+                let memo_was_tainted = memo_hit.as_ref().is_some_and(|m| m.tainted);
+                let bytes = std::fs::read(&real).map_err(|e| format!("cannot read {input}: {e}"))?;
+                if let Some(taint) = text_taint(&bytes, false) {
+                    if !memo_was_tainted
+                        && let Some(stamp) = before_stamp
+                        && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
+                    {
+                        write_hdr_memo(
+                            &hdr_memo_root,
+                            &real,
+                            &HeaderMemo { stamp, sha256: [0u8; 32], tainted: true, probes: Vec::new() },
+                        );
+                    }
+                    return Err(format!("{input} uses {taint}"));
+                }
+                let hdr_probes = include_probes(&bytes).map_err(|e| format!("{input}: {e}"))?;
+                let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
+                if !whizzler_depot::has_quiesced(&meta, ready.epoch) {
+                    return Err(format!("{input} changed during the compile"));
+                }
+                let sha = hash_of_bytes(&bytes);
+                if let Some(stamp) = before_stamp
+                    && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
+                {
+                    let encoded_probes = hdr_probes.iter().map(encode_probe).collect();
+                    write_hdr_memo(
+                        &hdr_memo_root,
+                        &real,
+                        &HeaderMemo { stamp, sha256: sha.digest(), tainted: false, probes: encoded_probes },
+                    );
+                }
+                probes.extend(hdr_probes);
+                records.push((input.clone(), sha.as_str().to_string()));
             }
-            probes.extend(include_probes(&bytes).map_err(|e| format!("{input}: {e}"))?);
-            let meta = std::fs::metadata(&real).map_err(|e| e.to_string())?;
-            if !whizzler_depot::has_quiesced(&meta, ready.epoch) {
-                return Err(format!("{input} changed during the compile"));
-            }
-            records.push((input.clone(), hash_of_bytes(&bytes).as_str().to_string()));
         }
         headers.push(HeaderSeen { path: input, sealed });
     }
@@ -611,6 +861,108 @@ mod tests {
         assert!(matches!(drive_quietly(&call(words), &depot), CcOutcome::Compiled { .. }));
         // Uncacheable calls are handed back untouched.
         assert!(matches!(drive_quietly(&call("-E src/a.c -o out/a.i"), &depot), CcOutcome::Passthrough(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_header_memo_round_trips_and_rejects_corrupt_entries() {
+        let stamp = HeaderInodeStamp {
+            dev: 7,
+            ino: 42,
+            len: 128,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 123,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 456,
+        };
+        let probes = vec![
+            encode_probe(&IncludeProbe { name: "local.h".into(), quoted: true }),
+            encode_probe(&IncludeProbe { name: "sys/opt.h".into(), quoted: false }),
+        ];
+        let memo = HeaderMemo { stamp, sha256: [0xab; 32], tainted: false, probes };
+        let encoded = encode_hdr_memo(&memo).expect("encode memo");
+        assert!(encoded.starts_with(b"WZHM\x01\0\0\0"));
+        assert_eq!(decode_hdr_memo(&encoded), Some(memo.clone()));
+
+        let tainted = HeaderMemo { stamp, sha256: [0; 32], tainted: true, probes: Vec::new() };
+        let encoded_tainted = encode_hdr_memo(&tainted).expect("encode tainted memo");
+        assert_eq!(decode_hdr_memo(&encoded_tainted), Some(tainted));
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode_hdr_memo(&bad_magic), None);
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(decode_hdr_memo(&trailing), None);
+
+        assert_eq!(decode_hdr_memo(&encoded[..encoded.len() - 1]), None);
+
+        let mut bad_taint = encoded.clone();
+        bad_taint[8 + 56 + 32] = 2;
+        assert_eq!(decode_hdr_memo(&bad_taint), None);
+
+        let bad_probe = HeaderMemo { stamp, sha256: [0; 32], tainted: false, probes: vec!["xbad.h".into()] };
+        assert_eq!(encode_hdr_memo(&bad_probe), None);
+    }
+
+    #[test]
+    fn nativecc_header_memo_hits_and_invalidates_on_change_symlink_and_quiescence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("hdr-memo");
+        let memo_root = dir.join("hdr-memo");
+        let header = dir.join("foo.h");
+        std::fs::write(&header, b"#if __has_include(\"opt.h\")\n#endif\n").unwrap();
+        let meta = std::fs::symlink_metadata(&header).unwrap();
+        let stamp = HeaderInodeStamp::from_meta(&meta);
+
+        // Fresh header is not 2s-quiesced at `now + 500ms`.
+        let too_soon = SystemTime::now() + Duration::from_millis(500);
+        assert_eq!(regular_quiesced_stamp(&header, too_soon), None);
+
+        // Once strictly past the 2s guard on both mtime and ctime, memo hits cleanly.
+        let settled_epoch = SystemTime::now() + Duration::from_secs(5);
+        let qstamp = regular_quiesced_stamp(&header, settled_epoch).expect("quiesced stamp");
+        assert_eq!(qstamp, stamp);
+        let sha = hash_of_bytes(b"memo-value").digest();
+        let memo = HeaderMemo {
+            stamp: qstamp,
+            sha256: sha,
+            tainted: false,
+            probes: vec![encode_probe(&IncludeProbe { name: "opt.h".into(), quoted: true })],
+        };
+        write_hdr_memo(&memo_root, &header, &memo);
+        let hit = read_hdr_memo(&memo_root, &header, qstamp).expect("warm memo hit");
+        assert_eq!(hit, memo);
+
+        // Modifying the header invalidates the memo (new stamp does not match).
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&header, b"#define CHANGED 1\n").unwrap();
+        let changed_stamp = regular_quiesced_stamp(&header, settled_epoch).expect("changed stamp");
+        assert_ne!(changed_stamp, qstamp);
+        assert_eq!(read_hdr_memo(&memo_root, &header, changed_stamp), None);
+
+        // Symlinked headers bypass the memo completely.
+        let target = dir.join("target.h");
+        std::fs::write(&target, b"int target;\n").unwrap();
+        let link = dir.join("link.h");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(regular_quiesced_stamp(&link, settled_epoch), None);
+
+        // World-readable memo files are rejected.
+        let path = hdr_memo_path(&memo_root, &header);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_hdr_memo(&memo_root, &header, qstamp), None);
+
+        // Symlinked memo files are rejected.
+        let decoy = dir.join("decoy.memo");
+        std::fs::copy(&path, &decoy).unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert_eq!(read_hdr_memo(&memo_root, &header, qstamp), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

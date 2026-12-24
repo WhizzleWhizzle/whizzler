@@ -124,6 +124,22 @@ pub fn is_no_run_test_build(words: &[OsString]) -> bool {
         && !has_flag(words, &["--doc"])
 }
 
+/// §4.2: the `WHIZZLER_LAZY_LIBS` value to export when the user did not set one.
+///
+/// Unwinding-sensitive targets and projects carrying a whole-library fallback note
+/// stay fully eager (`"0"`). When a build publishes a library `.rlib`, only primary
+/// package `.rlib`s need eager native code (`"deps"`), keeping transitive dependencies
+/// lazy.
+pub fn lazy_libs_policy(unwinding_target: bool, noted: bool, published: bool) -> Option<&'static str> {
+    if unwinding_target || noted {
+        Some("0")
+    } else if published {
+        Some("deps")
+    } else {
+        None
+    }
+}
+
 /// Whether a build should enable `WHIZZLER_DEV_LAZY=1` by default.
 ///
 /// Eager `-O0` (with fast register allocation and zero-label debug offsets) beats
@@ -545,5 +561,15 @@ mod tests {
         assert!(!default_dev_lazy(true, true, true, false, false, false, true, false, false));
         assert!(!default_dev_lazy(true, true, true, false, false, false, false, true, false));
         assert!(!default_dev_lazy(true, true, true, false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn lazy_libs_policy_scopes_published_rlibs_to_deps() {
+        assert_eq!(lazy_libs_policy(false, false, false), None);
+        assert_eq!(lazy_libs_policy(false, false, true), Some("deps"));
+        assert_eq!(lazy_libs_policy(true, false, false), Some("0"));
+        assert_eq!(lazy_libs_policy(true, false, true), Some("0"));
+        assert_eq!(lazy_libs_policy(false, true, false), Some("0"));
+        assert_eq!(lazy_libs_policy(false, true, true), Some("0"));
     }
 }

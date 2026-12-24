@@ -318,10 +318,16 @@ pub fn plan_cpu(budget: CpuBudget, knobs: &Knobs, load: &HostLoad) -> CpuPlan {
         seats = seats.max(requested.min(cores));
     }
     let jobs = explicit_jobs.unwrap_or(seats);
-    let frontend_threads = knobs
-        .cpu_frontend
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| frontend_share_for_builds(seats, jobs, load.active_builds));
+    // When Cargo can already saturate every logical core with independent crates
+    // (`jobs >= cores`), keep `-Zthreads=1` (`Lane::One`) to avoid 2x frontend
+    // oversubscription; use parallel frontend threads only when `jobs < cores`.
+    let frontend_threads = knobs.cpu_frontend.filter(|n| *n > 0).unwrap_or_else(|| {
+        if jobs >= cores {
+            1
+        } else {
+            frontend_share_for_builds(seats, jobs, load.active_builds)
+        }
+    });
     CpuPlan {
         budget,
         logical_cores: cores,
@@ -368,7 +374,7 @@ mod tests {
         assert!(!attended);
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(16, attended, true));
         assert_eq!((plan.seats, plan.jobs, plan.qos_clamp), (16, 16, false));
-        assert_eq!(plan.frontend_threads, 2);
+        assert_eq!(plan.frontend_threads, 1);
         assert_eq!(plan.backend_threads, 0);
     }
 
@@ -413,7 +419,7 @@ mod tests {
     fn budget_export_sets_the_thread_variables() {
         let mut env = env_of(&[(names::CPU_QOS, "1")]);
         plan_cpu(CpuBudget::Full, &Knobs::default(), &load(8, false, false)).export(&mut env);
-        assert_eq!(env.text(names::CPU_ZTHREADS), Some("2"));
+        assert_eq!(env.text(names::CPU_ZTHREADS), Some("1"));
         assert_eq!(env.text(names::CPU_LLVM), Some("8"));
         assert_eq!(env.get(names::CPU_QOS), None);
         assert_eq!(env.text(names::CPU_BACKEND_LANES), Some("0"));
@@ -434,17 +440,17 @@ mod tests {
             (CpuBudget::Adaptive, 20, true, false, (18, 18, 2)),
             (CpuBudget::Adaptive, 32, true, false, (30, 30, 2)),
             (CpuBudget::Adaptive, 64, true, false, (62, 62, 2)),
-            (CpuBudget::Adaptive, 8, true, false, (8, 8, 2)),
-            (CpuBudget::Adaptive, 4, true, false, (4, 4, 2)),
-            (CpuBudget::Adaptive, 14, false, false, (14, 14, 2)),
+            (CpuBudget::Adaptive, 8, true, false, (8, 8, 1)),
+            (CpuBudget::Adaptive, 4, true, false, (4, 4, 1)),
+            (CpuBudget::Adaptive, 14, false, false, (14, 14, 1)),
             (CpuBudget::Adaptive, 14, true, true, (3, 3, 1)),
             (CpuBudget::Quiet, 32, false, false, (8, 8, 2)),
             (CpuBudget::Quiet, 14, true, false, (3, 3, 1)),
-            (CpuBudget::Full, 14, true, false, (14, 14, 2)),
-            (CpuBudget::Full, 4, true, false, (4, 4, 2)),
+            (CpuBudget::Full, 14, true, false, (14, 14, 1)),
+            (CpuBudget::Full, 4, true, false, (4, 4, 1)),
             (four, 14, true, false, (4, 4, 2)),
             (one, 14, true, false, (1, 1, 1)),
-            (twenty, 8, true, false, (20, 20, 2)),
+            (twenty, 8, true, false, (20, 20, 1)),
         ];
         for (budget, cores, attended, on_battery, want) in cases {
             let plan = plan_cpu(budget, &Knobs::default(), &load(cores, attended, on_battery));
@@ -453,18 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn budget_busy_jobs_never_force_a_serial_frontend() {
-        // The adaptive budget always gives jobs ≥ cores / 2; that alone must not mean 1.
+    fn budget_busy_jobs_never_oversubscribe_cores() {
+        // When `jobs >= cores`, keep frontend serial (`1`) to avoid 2x oversubscription;
+        // when `jobs < cores` with enough seats, keep the parallel frontend (`> 1`).
         for cores in 6..=64 {
-            for budget in [CpuBudget::Adaptive, CpuBudget::Full] {
-                let plan = plan_cpu(budget, &Knobs::default(), &load(cores, true, false));
-                assert!(plan.jobs >= cores / 2);
-                assert!(plan.frontend_threads > 1, "{budget:?} on {cores} cores");
-                assert!(plan.frontend_threads <= FRONTEND_THREADS_LIMIT);
+            let full = plan_cpu(CpuBudget::Full, &Knobs::default(), &load(cores, true, false));
+            assert_eq!(full.jobs, cores);
+            assert_eq!(full.frontend_threads, 1, "Full on {cores} cores");
+
+            let adaptive = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(cores, true, false));
+            let expected_serial = adaptive.jobs >= cores;
+            if expected_serial {
+                assert_eq!(adaptive.frontend_threads, 1, "Adaptive on {cores} cores");
+            } else {
+                assert!(adaptive.frontend_threads > 1, "Adaptive on {cores} cores");
+                assert!(adaptive.frontend_threads <= FRONTEND_THREADS_LIMIT);
             }
         }
         let busy = Knobs { cpu_concurrency: Some(64), ..Knobs::default() };
-        assert_eq!(plan_cpu(CpuBudget::Full, &busy, &load(16, true, false)).frontend_threads, 2);
+        assert_eq!(plan_cpu(CpuBudget::Full, &busy, &load(16, true, false)).frontend_threads, 1);
+        let four_on_ten = Knobs { cpu_concurrency: Some(4), ..Knobs::default() };
+        assert_eq!(plan_cpu(CpuBudget::Adaptive, &four_on_ten, &load(10, true, false)).frontend_threads, 2);
         // A low-job build (e.g. -j 1 or -j 2) still gets up to FRONTEND_THREADS_LIMIT.
         let pair = Knobs { cpu_concurrency: Some(2), ..Knobs::default() };
         assert_eq!(plan_cpu(CpuBudget::Full, &pair, &load(16, true, false)).frontend_threads, FRONTEND_THREADS_LIMIT);
@@ -472,9 +487,11 @@ mod tests {
         let lone = Knobs { cpu_concurrency: Some(1), ..Knobs::default() };
         assert_eq!(plan_cpu(CpuBudget::Cores(NonZeroU32::new(3).unwrap()), &lone, &load(16, true, false)).frontend_threads, 3);
         assert_eq!(plan_cpu(CpuBudget::Cores(NonZeroU32::new(3).unwrap()), &Knobs::default(), &load(16, true, false)).frontend_threads, 1);
-        // The knob always wins, including an explicit serial frontend.
+        // The knob always wins, including an explicit serial or parallel frontend.
         let serial = Knobs { cpu_frontend: Some(1), ..Knobs::default() };
         assert_eq!(plan_cpu(CpuBudget::Full, &serial, &load(16, true, false)).frontend_threads, 1);
+        let parallel = Knobs { cpu_frontend: Some(2), ..Knobs::default() };
+        assert_eq!(plan_cpu(CpuBudget::Full, &parallel, &load(10, true, false)).frontend_threads, 2);
         assert_eq!(frontend_share_of(0, 0), 1);
         assert_eq!(frontend_share_of(u32::MAX, 1), FRONTEND_THREADS_LIMIT);
         assert_eq!(frontend_share_of(u32::MAX, u32::MAX), 2);
@@ -522,10 +539,11 @@ mod tests {
 
     #[test]
     fn budget_explicit_jobs_raises_seats_capped_to_cores_and_scales_zthreads_by_concurrency() {
-        // Explicit -j 14 on 14-core attended AC raises seats from 12 -> 14 (capped to logical cores).
+        // Explicit -j 14 on 14-core attended AC raises seats from 12 -> 14 (capped to logical cores)
+        // and keeps frontend serial (`1`) since `jobs == cores`.
         let with_j14 = HostLoad { explicit_jobs: Some(14), ..load(14, true, false) };
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &with_j14);
-        assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (14, 14, 2));
+        assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (14, 14, 1));
 
         // Oversized -j 32 caps seats to 14 logical cores.
         let with_j32 = HostLoad { explicit_jobs: Some(32), ..load(14, true, false) };
@@ -561,20 +579,27 @@ mod tests {
     fn budget_m1_max_ten_core_ac_uses_all_cores_when_sole_build() {
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, false));
         assert_eq!((plan.seats, plan.jobs, plan.qos_clamp), (10, 10, false));
-        assert_eq!((plan.frontend_threads, plan.backend_threads), (2, 0));
+        assert_eq!((plan.frontend_threads, plan.backend_threads), (1, 0));
+
+        // Lower explicit `-j 4` on 10 cores keeps parallel frontend (`2`).
+        let j4 = HostLoad { explicit_jobs: Some(4), ..load(10, true, false) };
+        let j4_plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &j4);
+        assert_eq!((j4_plan.seats, j4_plan.jobs, j4_plan.frontend_threads), (10, 4, 2));
 
         let twelve = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(12, true, false));
-        assert_eq!((twelve.seats, twelve.jobs, twelve.qos_clamp), (12, 12, false));
+        assert_eq!((twelve.seats, twelve.jobs, twelve.qos_clamp, twelve.frontend_threads), (12, 12, false, 1));
 
         // Multiple concurrent builds keep conservative seat reservation on <= 12-core hosts.
         let concurrent = HostLoad { active_builds: 2, ..load(10, true, false) };
         let shared = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &concurrent);
-        assert_eq!((shared.seats, shared.jobs, shared.qos_clamp), (8, 8, false));
+        assert_eq!((shared.seats, shared.jobs, shared.qos_clamp, shared.frontend_threads), (8, 8, false, 2));
 
-        // Battery and Quiet remain unchanged on 10-core hosts.
+        // Battery and Quiet remain unchanged on 10-core hosts; 16-core Quiet keeps zthreads=2.
         let battery = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, true));
         assert_eq!((battery.seats, battery.jobs, battery.qos_clamp, battery.backend_threads), (2, 2, true, 1));
         let quiet = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(10, true, false));
         assert_eq!((quiet.seats, quiet.jobs, quiet.qos_clamp, quiet.backend_threads), (2, 2, true, 1));
+        let quiet16 = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(16, true, false));
+        assert_eq!((quiet16.seats, quiet16.jobs, quiet16.frontend_threads, quiet16.qos_clamp), (4, 4, 2, true));
     }
 }

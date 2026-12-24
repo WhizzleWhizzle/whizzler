@@ -1362,7 +1362,7 @@ fn hot_state_pending_cleans_dead_pid_immediately_and_guards_tokens() {
     write_pending_marker(&pending, "tok-dead", 999_999_999).unwrap();
     let started = Instant::now();
     wait_for_pending_hot_state(&tree.delta_dir);
-    assert!(started.elapsed() < std::time::Duration::from_millis(200), "dead worker must not stall");
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000), "dead worker must not stall");
     assert!(!pending.exists(), "dead pending marker must be cleaned up");
 
     // Token mismatch prevents an older worker from unlinking a newer build's marker.

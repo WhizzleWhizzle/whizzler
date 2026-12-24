@@ -105,12 +105,15 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
         }
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
             // Resolve and cache the macOS SDK lazily only when a C/C++ compiler wrapper
-            // is actually invoked, avoiding `xcrun` startup overhead on pure-Rust builds.
-            let home = env
-                .present_value(names::HOME)
-                .map(PathBuf::from)
-                .unwrap_or_else(whizzler_depot::home_base);
-            pin_sdk_cached(&home, &mut env);
+            // is actually invoked, avoiding `xcrun` startup overhead on pure-Rust builds
+            // and skipping `home_base()` / cache checks when already pinned in `env`.
+            if !sdk_already_pinned(&env) {
+                let home = env
+                    .present_value(names::HOME)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(whizzler_depot::home_base);
+                pin_sdk_cached(&home, &mut env);
+            }
             let depot = whizzler_depot::Depot::natives_at(root);
             let call = workbench::CcCall {
                 driver,
@@ -302,6 +305,13 @@ fn look_at_ccache(home: &Path, env: &ConductorEnv, me: &Path) -> ccache::CcacheV
     }
 }
 
+/// True when both `__WHIZZLER_CC_SDK` (non-empty) and `__WHIZZLER_CC_DEVDIR` (present,
+/// possibly empty when `DEVELOPER_DIR` is unset) are already pinned in `env`.
+#[cfg(unix)]
+fn sdk_already_pinned(env: &ConductorEnv) -> bool {
+    env.present_value(names::CC_SDK).is_some() && env.get(names::CC_DEVDIR).is_some()
+}
+
 /// Resolves and caches `xcrun --show-sdk-path` on macOS under `<home>/cache/sdk-pin.v1`
 /// keyed by `DEVELOPER_DIR` (and `/var/db/xcode_select_link` when `DEVELOPER_DIR` is
 /// unset so `xcode-select -s` invalidates immediately). Skips reading/writing the cache
@@ -309,7 +319,8 @@ fn look_at_ccache(home: &Path, env: &ConductorEnv, me: &Path) -> ccache::CcacheV
 /// inside `nativecc::run` when a C/C++ compiler wrapper actually runs.
 #[cfg(unix)]
 fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
-    if !cfg!(target_os = "macos")
+    if sdk_already_pinned(env)
+        || !cfg!(target_os = "macos")
         || env.present_value(names::SDKROOT).is_some()
         || env.present_value(names::CC_SDK).is_some()
     {
@@ -625,5 +636,30 @@ exit 0
         }
         assert!(has_compile_flag(&os(&["-c", "src/a.c", "-o", "out/a.o"])));
         assert!(has_compile_flag(&os(&["-O2", "-Iinc", "-c", "src/a.c"])));
+    }
+
+    #[test]
+    fn nativecc_pin_sdk_short_circuits_when_sdk_and_devdir_present() {
+        let dir = std::env::temp_dir().join(format!("wz-sdk-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut env = ConductorEnv::seeded_with([
+            (OsString::from(names::CC_SDK), OsString::from("/pinned/sdk")),
+            (OsString::from(names::CC_DEVDIR), OsString::from("")),
+        ]);
+        assert!(sdk_already_pinned(&env));
+        pin_sdk_cached(&dir, &mut env);
+        assert_eq!(env.text(names::CC_SDK), Some("/pinned/sdk"));
+        assert_eq!(env.get(names::CC_DEVDIR), Some(std::ffi::OsStr::new("")));
+        assert!(!dir.join("cache/sdk-pin.v1").exists());
+
+        env.set(names::CC_DEVDIR, "/Applications/Xcode.app/Contents/Developer");
+        assert!(sdk_already_pinned(&env));
+        pin_sdk_cached(&dir, &mut env);
+        assert_eq!(env.text(names::CC_DEVDIR), Some("/Applications/Xcode.app/Contents/Developer"));
+
+        let missing_devdir = ConductorEnv::seeded_with([
+            (OsString::from(names::CC_SDK), OsString::from("/pinned/sdk")),
+        ]);
+        assert!(!sdk_already_pinned(&missing_devdir));
     }
 }

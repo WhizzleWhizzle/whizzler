@@ -405,7 +405,12 @@ fn link_cold(
     if code != RunCode::OK {
         return code;
     }
-    let Some(objects) = objects else { return code };
+    let Some(objects) = objects else {
+        if knob_on(names::SPLICE_REPORT) || knob_on("WHIZZLER_DELTA_TRACE") {
+            voice.note(&format!("splice snapshot skipped for {}: could not hash link objects", shown_bin(output)));
+        }
+        return code;
+    };
     let links = ImageLinks {
         output: output.to_path_buf(),
         statics,
@@ -414,7 +419,10 @@ fn link_cold(
         cold_compile: knob_on(names::SPLICE_COLD),
         snap_stamp: String::new(),
     };
-    if keep_snapshot(dir, output, links).is_err() {
+    if let Err(e) = keep_snapshot(dir, output, links) {
+        if knob_on(names::SPLICE_REPORT) || knob_on("WHIZZLER_DELTA_TRACE") {
+            voice.note(&format!("splice snapshot failed for {}: {e}", shown_bin(output)));
+        }
         return code;
     }
     let shelf = shelf_of(output);
@@ -432,7 +440,11 @@ fn link_cold(
         setup: std::env::var(names::SETUP_PRINT_ID).unwrap_or_default(),
         stamp: crate::pool::berth::inode_stamp(output),
     };
-    let _ = record.write();
+    if let Err(e) = record.write()
+        && (knob_on(names::SPLICE_REPORT) || knob_on("WHIZZLER_DELTA_TRACE"))
+    {
+        voice.note(&format!("splice ticket write failed for {}: {e}", shown_bin(output)));
+    }
     spawn_stager(&dir.snap, &dir.prepared);
     code
 }

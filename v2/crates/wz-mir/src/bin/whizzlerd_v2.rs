@@ -2578,7 +2578,11 @@ fn execute_compile_request(
     let prune_off = wz_runtime::conductor::env_registry::flag_is_on(
         std::env::var_os("WHIZZLER_HOTEDIT_PRUNE_OFF").as_deref(),
     );
-    let baseline_path = locate_baseline_sidecar(&req, delta_dir.as_deref());
+    let baseline_path = if req.changed_files.is_empty() && req.delta_rlib.is_none() {
+        None
+    } else {
+        locate_baseline_sidecar(&req, delta_dir.as_deref())
+    };
     let preloaded_baseline: Option<Arc<DeltaAbiFingerprint>> = baseline_path
         .as_deref()
         .and_then(|p| load_delta_abi_cached(p).ok());

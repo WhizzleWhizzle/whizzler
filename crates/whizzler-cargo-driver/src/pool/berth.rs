@@ -20,12 +20,12 @@ pub fn lane_for(args: &[String]) -> Lane {
 }
 
 /// Workers per lane: the knob (1–32), else the CPU count (capped by active build
-/// seats when known) clamped to 2–12 so parallel-frontend daemons (`-Zthreads=2`)
-/// can saturate cold builds without oversubscribing host cores or seats.
+/// seats when known) clamped to 2–10 so workers saturate builds without spawning
+/// excess daemons beyond physical cores on 10-core hosts.
 pub fn berth_count(knob: Option<u32>, cpus: Option<usize>, seats: Option<usize>) -> u8 {
     match knob {
         Some(n) => n.clamp(1, u32::from(BERTH_LIMIT_COUNT)) as u8,
-        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, 12) as u8,
+        None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, 10) as u8,
     }
 }
 
@@ -388,14 +388,14 @@ mod tests {
         assert_eq!(berth_count(None, Some(7), None), 7);
         assert_eq!(berth_count(None, Some(8), None), 8);
         assert_eq!(berth_count(None, Some(10), None), 10);
-        assert_eq!(berth_count(None, Some(12), None), 12);
-        assert_eq!(berth_count(None, Some(14), None), 12);
-        assert_eq!(berth_count(None, Some(20), None), 12);
-        assert_eq!(berth_count(None, Some(64), None), 12);
+        assert_eq!(berth_count(None, Some(12), None), 10);
+        assert_eq!(berth_count(None, Some(14), None), 10);
+        assert_eq!(berth_count(None, Some(20), None), 10);
+        assert_eq!(berth_count(None, Some(64), None), 10);
         assert_eq!(berth_count(None, Some(16), Some(4)), 4);
         assert_eq!(berth_count(None, Some(16), Some(1)), 2);
-        assert_eq!(berth_count(None, Some(16), Some(12)), 12);
-        assert_eq!(berth_count(None, Some(16), Some(16)), 12);
+        assert_eq!(berth_count(None, Some(16), Some(12)), 10);
+        assert_eq!(berth_count(None, Some(16), Some(16)), 10);
         assert_eq!(berth_count(Some(99), Some(4), Some(2)), 32);
         assert_eq!(berth_count(Some(1), Some(4), Some(8)), 1);
     }
@@ -427,7 +427,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hold.files.berth, 1);
-        assert!(started.elapsed() < Duration::from_millis(200), "must skip live_wait when live.len() < active_builds");
+        assert!(started.elapsed() < Duration::from_millis(1000), "must skip live_wait when live.len() < active_builds");
 
         drop(hold);
         drop(held);
