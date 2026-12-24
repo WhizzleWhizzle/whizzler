@@ -170,7 +170,8 @@ fn interp_u64(m: &Module, func: &str, args: &[u64]) -> u64 {
             step_fuel: 50_000_000,
             ..InterpConfig::default()
         },
-    );
+    )
+    .with_zero_init_stack_slots(true);
     let width = |i: usize| -> u8 {
         let ty = m.defined_func(fid).unwrap().sig.params[i];
         ty.int_bits().unwrap_or(64)

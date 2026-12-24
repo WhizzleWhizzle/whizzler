@@ -378,6 +378,11 @@ pub struct ObjectOptions {
     /// Emit budgeted per-symbol PE/COFF COMDAT sections (`NoDuplicates` for non-weak
     /// functions and eligible data) so `link.exe /OPT:REF` strips dead code and data.
     pub emit_per_symbol_comdats: bool,
+    /// Rewrite `Linkage::Local` user functions to linker-private `l_` names on Mach-O
+    /// when debug info is disabled (for `-C strip=symbols`) so `ld64` strips them from
+    /// `__LINKEDIT`. Defaults to `false` so backtraces and delta patching retain local
+    /// function symbols.
+    pub strip_local_symbols: bool,
     /// Debug section format selection.
     pub debug_format: DebugFormat,
     /// Optional Mach-O `LC_BUILD_VERSION` minimum OS version `(major, minor, patch)`.
@@ -397,6 +402,7 @@ impl Default for ObjectOptions {
             cold_section_split: false,
             emit_addrsig: true,
             emit_per_symbol_comdats: false,
+            strip_local_symbols: false,
             debug_format: DebugFormat::Auto,
             macho_min_os: None,
             macho_sdk: None,
