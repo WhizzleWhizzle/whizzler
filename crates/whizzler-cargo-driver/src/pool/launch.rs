@@ -55,10 +55,93 @@ pub fn fd_sweep_end(open_max: i64) -> i64 {
     if open_max <= 3 { FD_SWEEP_CEILING_COUNT } else { open_max.min(FD_SWEEP_CEILING_COUNT) }
 }
 
+/// Returns `true` when `dir` looks like a rustc sysroot library directory (contains
+/// `rustlib/` or a `librustc_driver*` shared library).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn dir_looks_like_rustc_lib(dir: &Path) -> bool {
+    if dir.join("rustlib").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("librustc_driver")))
+}
+
+/// Returns `true` when `tc_bin` appears to be a rustup proxy bin directory (`~/.cargo/bin`
+/// or `$CARGO_HOME/bin`, or containing `rustup`) so we never prepend `~/.cargo/lib`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn looks_like_cargo_bin(tc_bin: &Path, env: &ConductorEnv) -> bool {
+    if let Some(cargo_home) = env.present_value(names::CARGO_HOME)
+        && Path::new(cargo_home).join("bin") == tc_bin
+    {
+        return true;
+    }
+    if tc_bin.file_name().and_then(|n| n.to_str()) == Some("bin")
+        && tc_bin.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some(".cargo")
+    {
+        return true;
+    }
+    tc_bin.join(exe_leaf("rustup")).is_file()
+}
+
+/// Picks the toolchain library directory for `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`:
+/// prefers explicit `sysroot_lib`, then `<tc_bin>/../lib` when it holds rustc libs,
+/// then any matching entry from `env`'s dynamic-library path variables, and never
+/// prepends a rustup proxy dir such as `~/.cargo/lib`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_toolchain_lib(
+    env: &ConductorEnv,
+    toolchain_bin: Option<&Path>,
+    sysroot_lib: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(lib) = sysroot_lib {
+        return Some(lib.to_path_buf());
+    }
+    let candidate = toolchain_bin.and_then(Path::parent).map(|root| root.join("lib"));
+    if let Some(lib) = &candidate
+        && lib.is_dir()
+        && dir_looks_like_rustc_lib(lib)
+    {
+        return Some(lib.clone());
+    }
+    let fallback_vars: &[&str] = if cfg!(target_os = "macos") {
+        &["DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]
+    } else {
+        &["LD_LIBRARY_PATH"]
+    };
+    for fallback_var in fallback_vars {
+        for (_, value) in env.pairs().into_iter().filter(|(k, _)| k.to_str() == Some(*fallback_var)) {
+            for entry in std::env::split_paths(&value) {
+                if dir_looks_like_rustc_lib(&entry) {
+                    return Some(entry);
+                }
+            }
+        }
+    }
+    match (candidate, toolchain_bin) {
+        (Some(lib), Some(tc_bin)) if !lib.exists() && !looks_like_cargo_bin(tc_bin, env) => Some(lib),
+        _ => None,
+    }
+}
+
 /// The worker's process environment: only the baseline names, taken from `env`;
 /// prepends the backend and toolchain library directories to `PATH` (Windows),
 /// `LD_LIBRARY_PATH` (Linux), or `DYLD_LIBRARY_PATH` (macOS) when needed.
 pub fn worker_birth_env(env: &ConductorEnv, home: &Path, toolchain_bin: Option<&Path>) -> Vec<(OsString, OsString)> {
+    worker_birth_env_with_sysroot(env, home, toolchain_bin, None)
+}
+
+/// Like [`worker_birth_env`], accepting an explicit `<sysroot>/lib` directory so a
+/// rustup proxy path (`~/.cargo/bin/rustc`) never causes `~/.cargo/lib` to be prepended.
+pub fn worker_birth_env_with_sysroot(
+    env: &ConductorEnv,
+    home: &Path,
+    toolchain_bin: Option<&Path>,
+    sysroot_lib: Option<&Path>,
+) -> Vec<(OsString, OsString)> {
     let mut out: Vec<(OsString, OsString)> = Vec::new();
     for (name, value) in env.pairs() {
         let Some(text) = name.to_str() else { continue };
@@ -71,6 +154,7 @@ pub fn worker_birth_env(env: &ConductorEnv, home: &Path, toolchain_bin: Option<&
         }
     }
     if cfg!(windows) {
+        let _ = sysroot_lib;
         let mut dirs = vec![home.join("backend")];
         dirs.extend(toolchain_bin.map(Path::to_path_buf));
         let rest = out.iter().find(|(k, _)| k.to_str().is_some_and(|k| k.eq_ignore_ascii_case("PATH"))).map(|(_, v)| v.clone());
@@ -79,19 +163,20 @@ pub fn worker_birth_env(env: &ConductorEnv, home: &Path, toolchain_bin: Option<&
             out.retain(|(k, _)| !k.to_str().is_some_and(|k| k.eq_ignore_ascii_case("PATH")));
             out.push((OsString::from("PATH"), joined));
         }
-    } else if cfg!(any(target_os = "linux", target_os = "macos"))
-        && let Some(tc_bin) = toolchain_bin
-    {
-        let var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
-        let mut dirs = vec![home.join("backend")];
-        if let Some(tc_lib) = tc_bin.parent().map(|root| root.join("lib")) {
-            dirs.push(tc_lib);
-        }
-        let rest = env.pairs().into_iter().find(|(k, _)| k.to_str() == Some(var)).map(|(_, v)| v);
-        dirs.extend(rest.iter().flat_map(std::env::split_paths));
-        if let Ok(joined) = std::env::join_paths(dirs) {
-            out.retain(|(k, _)| k.to_str() != Some(var));
-            out.push((OsString::from(var), joined));
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if sysroot_lib.is_some() || toolchain_bin.is_some() {
+            let var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+            let mut dirs = vec![home.join("backend")];
+            if let Some(tc_lib) = resolve_toolchain_lib(env, toolchain_bin, sysroot_lib) {
+                dirs.push(tc_lib);
+            }
+            let rest = env.pairs().into_iter().find(|(k, _)| k.to_str() == Some(var)).map(|(_, v)| v);
+            dirs.extend(rest.iter().flat_map(std::env::split_paths));
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                out.retain(|(k, _)| k.to_str() != Some(var));
+                out.push((OsString::from(var), joined));
+            }
         }
     }
     out
@@ -579,5 +664,63 @@ mod tests {
         let d3 = next_ready_poll_delay(d2);
         let d4 = next_ready_poll_delay(d3);
         assert_eq!([d0, d1, d2, d3, d4].map(|d| d.as_millis()), [1, 2, 5, 10, 10]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn launch_env_prefers_sysroot_lib_over_rustup_proxy_dir() {
+        let base = crate::chores::burrow::scratch_den_in(Path::new("/tmp"), "pool-sysroot-lib");
+        let proxy_bin = base.join(".cargo/bin");
+        let proxy_lib = base.join(".cargo/lib");
+        let sysroot_lib = base.join("rustup/toolchains/nightly/lib");
+        std::fs::create_dir_all(&proxy_bin).unwrap();
+        std::fs::create_dir_all(&proxy_lib).unwrap();
+        std::fs::create_dir_all(sysroot_lib.join("rustlib")).unwrap();
+        std::fs::write(proxy_bin.join("rustc"), b"").unwrap();
+        std::fs::write(proxy_lib.join("unrelated.txt"), b"").unwrap();
+
+        let var = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+        let fallback_var = if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+        let read_dirs = |pairs: &[(OsString, OsString)]| -> Vec<PathBuf> {
+            pairs
+                .iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| std::env::split_paths(v).collect())
+                .unwrap_or_default()
+        };
+
+        // 1. Explicit sysroot_lib wins over ~/.cargo/bin proxy parent/lib.
+        let bare_env = ConductorEnv::from_text_pairs(&[("PATH", "/bin"), ("HOME", "/h")]);
+        let explicit = worker_birth_env_with_sysroot(&bare_env, Path::new("/wh"), Some(&proxy_bin), Some(&sysroot_lib));
+        let dirs = read_dirs(&explicit);
+        assert_eq!(dirs[0], PathBuf::from("/wh/backend"));
+        assert_eq!(dirs[1], sysroot_lib);
+        assert!(!dirs.contains(&proxy_lib), "must never prepend ~/.cargo/lib: {dirs:?}");
+
+        // 2. Without explicit sysroot_lib, falls back to DYLD_FALLBACK_LIBRARY_PATH / LD_LIBRARY_PATH.
+        let mut with_fallback = bare_env.clone();
+        with_fallback.set(fallback_var, std::env::join_paths([PathBuf::from("/other/lib"), sysroot_lib.clone()]).unwrap());
+        let resolved = worker_birth_env_with_sysroot(&with_fallback, Path::new("/wh"), Some(&proxy_bin), None);
+        let dirs = read_dirs(&resolved);
+        assert_eq!(dirs[0], PathBuf::from("/wh/backend"));
+        assert_eq!(dirs[1], sysroot_lib);
+        assert!(!dirs.contains(&proxy_lib), "must never prepend ~/.cargo/lib: {dirs:?}");
+
+        // 3. Without explicit sysroot_lib or fallback, ~/.cargo/lib is never prepended (existing or missing).
+        let none_found = worker_birth_env_with_sysroot(&bare_env, Path::new("/wh"), Some(&proxy_bin), None);
+        let dirs = read_dirs(&none_found);
+        assert_eq!(dirs, vec![PathBuf::from("/wh/backend")]);
+        std::fs::remove_dir_all(&proxy_lib).unwrap();
+        let none_missing = worker_birth_env_with_sysroot(&bare_env, Path::new("/wh"), Some(&proxy_bin), None);
+        assert_eq!(read_dirs(&none_missing), vec![PathBuf::from("/wh/backend")]);
+
+        // 4. Direct librustc_driver* file also qualifies as a rustc sysroot lib dir.
+        let driver_lib = base.join("driver-only/lib");
+        std::fs::create_dir_all(&driver_lib).unwrap();
+        let driver_name = if cfg!(target_os = "macos") { "librustc_driver-abc.dylib" } else { "librustc_driver-abc.so" };
+        std::fs::write(driver_lib.join(driver_name), b"").unwrap();
+        assert!(dir_looks_like_rustc_lib(&driver_lib));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

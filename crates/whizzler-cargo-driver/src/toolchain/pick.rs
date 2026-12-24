@@ -219,14 +219,18 @@ fn dir_toolchain(ctx: &Ctx, env: &ConductorEnv, dir: &Path, source: String, reme
     assemble(ctx, &dir_env, Some(what), source, rustc, sysroot, remember)
 }
 
+fn resolve_sysroot_rustc(fallback: PathBuf, sysroot: &Path) -> PathBuf {
+    let real = sysroot_bin(sysroot).join(exe_leaf("rustc"));
+    if real.is_file() { real } else { fallback }
+}
+
 fn from_path_rustc(ctx: &Ctx, env: &ConductorEnv, source: String, remember: Remember) -> Result<ToolchainPick, Said> {
     let Some(on_path) = find_on_path("rustc", env.get(names::PATH), env.get(names::PATHEXT)) else {
         return Err(lines::toolchain_unusable("rustc", "there is no rustc on PATH"));
     };
     let sysroot = sysroot_answer(&on_path, env, &ctx.cwd)
         .ok_or_else(|| lines::toolchain_unusable(&on_path.display().to_string(), "rustc --print sysroot did not answer"))?;
-    let real = sysroot_bin(&sysroot).join(exe_leaf("rustc"));
-    let rustc = if real.is_file() { real } else { on_path };
+    let rustc = resolve_sysroot_rustc(on_path, &sysroot);
     let rustup_dir = sysroot.parent().and_then(Path::file_name).is_some_and(|leaf| leaf == RUSTUP_TOOLCHAINS_DIR);
     let name = rustup_dir.then(|| sysroot.file_name().map(|leaf| leaf.to_string_lossy().into_owned())).flatten();
     let mut named_env = env.clone();
@@ -394,5 +398,18 @@ mod tests {
         assert!(listed_as("stable-aarch64-apple-darwin", "stable", host));
         assert!(!listed_as("nightly-2026-11-13-aarch64-apple-darwin", "nightly", host));
         assert!(!listed_as("stable-x86_64-apple-darwin", "stable", host));
+    }
+
+    #[test]
+    fn resolve_sysroot_rustc_prefers_real_sysroot_binary_over_proxy() {
+        let dir = scratch("sysroot-rustc");
+        let proxy = dir.join(".cargo/bin").join(exe_leaf("rustc"));
+        let sysroot = dir.join("sysroot");
+        let real = sysroot_bin(&sysroot).join(exe_leaf("rustc"));
+        assert_eq!(resolve_sysroot_rustc(proxy.clone(), &sysroot), proxy);
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        assert_eq!(resolve_sysroot_rustc(proxy, &sysroot), real);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -272,18 +272,19 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     }
 }
 
-/// How long a warm/delta request waits for a busy live worker before cold-spawning a
-/// new `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU per cold spawn). Cold builds (`TREE_FRESH`)
-/// and prewarms return `Duration::ZERO` so wave-based cold builds ramp up immediately
-/// (while `busy_wait` still coalesces excess jobs once all berths are occupied).
+/// How long a request waits for a busy live worker before cold-spawning a new
+/// `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU per cold spawn). Only prewarm returns
+/// `Duration::ZERO`; delta edits wait 150 ms, and cold (`TREE_FRESH`) or concurrent
+/// (`active_builds >= 2`) waves wait 80 ms so crates reuse warm daemons while still
+/// scaling up when genuinely saturated.
 fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize) -> Duration {
-    if job.env.get(names::TREE_FRESH).is_some() || job.order.prewarm {
+    if job.order.prewarm {
         return Duration::ZERO;
     }
     if !job.order.changed_files.is_empty() {
         return Duration::from_millis(150);
     }
-    if active_builds >= 2 {
+    if active_builds >= 2 || job.env.get(names::TREE_FRESH).is_some() {
         return Duration::from_millis(80);
     }
     Duration::ZERO
@@ -341,7 +342,7 @@ fn summon_worker(
     mark: &str,
     berth_count: u8,
 ) -> Result<CrewLine, Option<String>> {
-    let mut env = launch::worker_birth_env(job.env, job.home, job.rustc.parent());
+    let mut env = launch::worker_birth_env_with_sysroot(job.env, job.home, job.rustc.parent(), None);
     inject_default_env(&mut env, names::RMETA_CACHE_MB, dynamic_rmeta_cache_mb(berth_count));
     inject_default_env(&mut env, names::WORKER_SOFT_RSS_MB, dynamic_worker_soft_rss_mb(berth_count));
     inject_default_env(&mut env, names::WORKER_MAX_RSS_MB, dynamic_worker_max_rss_mb(berth_count));
@@ -626,5 +627,48 @@ mod prewarm_tests {
         assert_eq!(trim_surplus_idle_workers(&home, 4), 0);
         drop(busy);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_berth_wait_reuses_workers_on_cold_and_concurrent_builds() {
+        fn make_job<'a>(
+            env: &'a ConductorEnv,
+            prewarm: bool,
+            changed_files: Vec<PathBuf>,
+        ) -> CrewJob<'a> {
+            CrewJob {
+                home: Path::new("/wh"),
+                self_exe: Path::new("/wh/bin/whizzler"),
+                explicit_exe: None,
+                berths: None,
+                rustc: Path::new("/tc/bin/rustc"),
+                engine_id: "whizzler-v2:aa",
+                plugin: Path::new("/wh/backend/lib.dylib"),
+                claimed_root: None,
+                krate: "demo",
+                env,
+                order: CrewOrder { prewarm, changed_files, ..CrewOrder::default() },
+            }
+        }
+        let plain = ConductorEnv::default();
+        let fresh = ConductorEnv::from_text_pairs(&[(names::TREE_FRESH, "1")]);
+
+        assert_eq!(live_berth_wait_for(&make_job(&fresh, true, vec![]), 4), Duration::ZERO, "prewarm never waits");
+        assert_eq!(
+            live_berth_wait_for(&make_job(&plain, false, vec![PathBuf::from("src/lib.rs")]), 1),
+            Duration::from_millis(150),
+            "delta edits wait for live worker"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1),
+            Duration::from_millis(80),
+            "cold TREE_FRESH builds reuse warm daemons instead of cold-spawn storming"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&plain, false, vec![]), 2),
+            Duration::from_millis(80),
+            "concurrent builds wait briefly for live workers"
+        );
+        assert_eq!(live_berth_wait_for(&make_job(&plain, false, vec![]), 1), Duration::ZERO);
     }
 }

@@ -45,8 +45,38 @@ const LAYOUT_WAIT: Duration = Duration::from_secs(60);
 const LISTING_WAIT: Duration = Duration::from_secs(300);
 /// The host-macro generation exported while host macros are on.
 const MACRO_EPOCH: &str = "1";
-/// The host-macro optimisation level.
+/// The host-macro optimisation level for release-like profiles.
 const MACRO_OPT: &str = "1";
+/// The host-macro optimisation level for debug/dev profiles.
+const MACRO_OPT_DEBUG: &str = "0";
+
+fn macro_opt_for_profile(release: bool) -> &'static str {
+    if release { MACRO_OPT } else { MACRO_OPT_DEBUG }
+}
+
+/// Prepends whizzler's native C/C++ alias dir to `PATH` without touching disk,
+/// matching `nativecc::prepare`'s `PATH` shaping so the early whole-tree replay key
+/// matches recordings captured after `nativecc::prepare`.
+fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Depot>) {
+    #[cfg(unix)]
+    {
+        if ctx.knobs.cc_off || depot.is_none() {
+            return;
+        }
+        let aliases = crate::nativecc::alias::shim_den_path(&ctx.home, &ctx.self_exe);
+        let mut dirs = vec![aliases.clone()];
+        if let Some(path) = env.get(names::PATH) {
+            dirs.extend(std::env::split_paths(path).filter(|d| *d != aliases));
+        }
+        if let Ok(path) = std::env::join_paths(dirs) {
+            env.set(names::PATH, path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (env, ctx, depot);
+    }
+}
 
 /// Runs a Cargo-driving command end to end.
 pub fn drive(ctx: &Ctx, run: CargoRun) -> RunCode {
@@ -211,20 +241,6 @@ impl BuildErrand<'_> {
         let tests = self.class == ErrandKind::Tests;
         let codegen_class = matches!(self.class, ErrandKind::Codegen | ErrandKind::Tests);
 
-        let tmp = session_tmp_dir(&env);
-        sweep_crash_leftovers(&tmp);
-        let rundir = match RunDir::open(&tmp) {
-            Ok(dir) => Some(dir),
-            Err(e) => {
-                voice.say_warn(&lines::session_unavailable(&e.to_string()));
-                None
-            }
-        };
-        let _guard = InterruptGuard::arm();
-        if let Some(dir) = &rundir {
-            dir.export(&mut env);
-        }
-
         let v2 = self.flags.codegen == Some(Backend::WhizzlerV2);
         let mut plugin = None;
         let mut engine_id = LLVM_ENGINE.to_string();
@@ -300,6 +316,7 @@ impl BuildErrand<'_> {
             && env.present_value(names::CARGO_TARGET_DIR).is_none()
             && !has_flag(&words, &["--path"]);
         let (yard, yard_is_scratch) = if scratch {
+            let tmp = session_tmp_dir(&env);
             let token = crate::session::mint_token_hex();
             (tmp.join(format!("wz-install-{}", &token[..token.len().min(16)])), true)
         } else {
@@ -377,10 +394,11 @@ impl BuildErrand<'_> {
         put_switch(&mut env, names::GEN_EH, policy.eh);
         put_switch(&mut env, names::GEN_EH_MSVC, policy.eh_msvc);
         put_switch(&mut env, names::GEN_FOREIGN, policy.foreign);
+        let release = release_like(tree_top.as_deref(), &profile);
         if macros_on {
             env.set(names::GEN_MACRO_EPOCH, MACRO_EPOCH);
         }
-        env.set(names::GEN_MACRO_OPT, MACRO_OPT);
+        env.set(names::GEN_MACRO_OPT, macro_opt_for_profile(release));
         env.set(names::GEN_TIER, &profile);
         put_switch(&mut env, names::TREE_REMAP, policy.relocate);
         if let Some(top) = &tree_top {
@@ -397,15 +415,7 @@ impl BuildErrand<'_> {
             env.set(names::TREE_FRESH, "1");
         }
 
-        let cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&env));
-        cpu.export(&mut env);
-        let board = SeatBoard::open(&ctx.home, &cpu, knobs);
-        if let Some(board) = &board {
-            board.export(&mut env);
-        }
-
         let is_v2_engine = v2 || engine_id.starts_with(crate::toolchain::V2_PREFIX);
-        let release = release_like(tree_top.as_deref(), &profile);
 
         if plugin.is_some() {
             let user_lto = env.present_value(names::LTO).is_some();
@@ -468,10 +478,6 @@ impl BuildErrand<'_> {
         let mut cargo_words = vec![OsString::from(&sub)];
         cargo_words.extend(words.iter().cloned());
         let user_words = cargo_words.clone();
-        if !jobs_given(&words) && env.present_value(names::CARGO_BUILD_JOBS).is_none() {
-            cargo_words = with_jobs(&cargo_words, cpu.jobs);
-        }
-        crate::nativecc::prepare(ctx, depot.as_ref(), &mut env);
         ensure_git_optional_locks(&mut env);
 
         let mut plan = BuildPlan {
@@ -535,9 +541,9 @@ impl BuildErrand<'_> {
             && crate::hotedit::fast_edit_applies(&plan);
         // Fast edit compares this print with the one of the last successful build (§3.10);
         // it is taken again after the build (Cargo may have written the lock file).
-        let hot_shape = |plan: &BuildPlan| match (&flag_files, &tree_top) {
+        let hot_shape = |plan: &BuildPlan, shape_env: &ConductorEnv| match (&flag_files, &tree_top) {
             (Some(flag_files), Some(top)) if fast_edit_eligible => {
-                let mut handed = plan.env.pairs();
+                let mut handed = shape_env.pairs();
                 handed.retain(|(name, _)| name != names::DELTA && !(incremental_hinted && name == names::CARGO_INCREMENTAL));
                 let words: Vec<OsString> = crate::hotedit::state::words_without_jobs(&plan.cargo_words).into_iter().map(OsString::from).collect();
                 Some(whizzler_depot::hot_shape_print(&whizzler_depot::HotShapeFacts {
@@ -554,13 +560,93 @@ impl BuildErrand<'_> {
             }
             _ => None,
         };
+        // Fast whole-tree replay runs BEFORE creating a session directory, sweeping tmp
+        // leftovers, querying host battery/seat load, opening the seat board, or setting
+        // up native C/C++ alias symlinks / ccache settings.
+        let replay_enabled = wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
+        let mut early_cast_planned = false;
+        let mut replay_env_path: Option<Option<OsString>> = None;
         if cast_eligible
+            && replay_enabled
             && let Some(depot) = &plan.depot
             && let Some(flag_files) = &flag_files
         {
             let started = Instant::now();
+            let mut replay_env = plan.env.clone();
+            apply_native_alias_path(&mut replay_env, ctx, Some(depot));
+            replay_env_path = Some(replay_env.get(names::PATH).map(OsString::from));
             // The injected cold-target hint does not shape the tree (like the config ID,
             // §3.3 ignores cold-target hints); a user's own CARGO_INCREMENTAL stays keyed.
+            let mut handed = replay_env.pairs();
+            if incremental_hinted {
+                handed.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
+            }
+            let request = CastRequest {
+                cargo_words: &user_words,
+                subcommand: &sub,
+                profile: &profile,
+                targets: &targets,
+                quiet,
+                uncached: self.flags.uncached,
+                timings_active: replay_env.present_value(names::TIMINGS_LOG).is_some(),
+                compiler_banner: &plan.compiler_banner,
+                setup_print: &plan.setup_print,
+                handed_env: &handed,
+                flag_files,
+                cwd: &ctx.cwd,
+                facts: &facts,
+            };
+            cast = depot.plan_cast(&request);
+            early_cast_planned = true;
+            if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
+                && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
+            {
+                if hot_state_restored
+                    && let Some(shape) = hot_shape(&plan, &replay_env)
+                {
+                    crate::hotedit::adopt_restored_hot_shape(&plan.shelf, &shape);
+                }
+                clock_build(build_started_us, 0);
+                return RunCode::OK;
+            }
+        }
+
+        let tmp = session_tmp_dir(&plan.env);
+        sweep_crash_leftovers(&tmp);
+        let rundir = match RunDir::open(&tmp) {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                voice.say_warn(&lines::session_unavailable(&e.to_string()));
+                None
+            }
+        };
+        let _guard = InterruptGuard::arm();
+        if let Some(dir) = &rundir {
+            dir.export(&mut plan.env);
+        }
+        let cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
+        cpu.export(&mut plan.env);
+        let board = SeatBoard::open(&ctx.home, &cpu, knobs);
+        if let Some(board) = &board {
+            board.export(&mut plan.env);
+        }
+        if !jobs_given(&words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
+            plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
+        }
+        crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);
+
+        // Refresh the cast plan with the final environment Cargo will receive; retry
+        // `try_cast` only if `nativecc::prepare` altered `PATH` or enabled ccache mode.
+        if early_cast_planned
+            && cast.is_some()
+            && let Some(depot) = &plan.depot
+            && let Some(flag_files) = &flag_files
+        {
+            let path_changed = replay_env_path
+                .as_ref()
+                .is_some_and(|before| plan.env.get(names::PATH).map(OsString::from) != *before);
+            let ccache_active = plan.env.get(names::CC_CCACHE).is_some();
+            let started = Instant::now();
             let mut handed = plan.env.pairs();
             if incremental_hinted {
                 handed.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
@@ -581,11 +667,12 @@ impl BuildErrand<'_> {
                 facts: &facts,
             };
             cast = depot.plan_cast(&request);
-            if let Some(found) = cast.as_ref().filter(|c| c.holds_record())
+            if (path_changed || ccache_active)
+                && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
                 && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
             {
                 if hot_state_restored
-                    && let Some(shape) = hot_shape(&plan)
+                    && let Some(shape) = hot_shape(&plan, &plan.env)
                 {
                     crate::hotedit::adopt_restored_hot_shape(&plan.shelf, &shape);
                 }
@@ -594,7 +681,7 @@ impl BuildErrand<'_> {
             }
         }
 
-        let hot_cue = crate::hotedit::HotCue { shape: hot_shape(&plan), started: SystemTime::now() };
+        let hot_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
         let mut refresh_candidate = if fast_edit_eligible {
             crate::hotedit::capture_refresh_candidate(ctx, &plan, &hot_cue)
         } else {
@@ -724,7 +811,7 @@ impl BuildErrand<'_> {
         // listing and one `build_env_names` pass and feed both consumers; on the async
         // path keep both detached workers (`spawn_cast_recorder` and `note_build_async`).
         let hot_cue_post = if code == RunCode::OK && fast_edit_eligible {
-            let cue = crate::hotedit::HotCue { shape: hot_shape(&plan), started: hot_cue.started };
+            let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: hot_cue.started };
             let unchanged_noop = hot_outcome == HotOutcome::Unchanged
                 && ledger.attempts == 0
                 && records.is_empty()
@@ -1016,5 +1103,70 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macro_opt_for_profile_isolates_debug_and_release_setup_prints() {
+        assert_eq!(macro_opt_for_profile(false), "0");
+        assert_eq!(macro_opt_for_profile(true), "1");
+        let env = ConductorEnv::default();
+        let dev = setup_print(&SetupFacts {
+            engine_id: "whizzler-v2:aa",
+            landing_pads: false,
+            landing_pads_msvc: false,
+            foreign: false,
+            macro_epoch: Some(MACRO_EPOCH),
+            macro_opt: Some(macro_opt_for_profile(false)),
+            tier: Some("dev"),
+            relocate: true,
+            env: &env,
+        });
+        let rel = setup_print(&SetupFacts {
+            engine_id: "whizzler-v2:aa",
+            landing_pads: false,
+            landing_pads_msvc: false,
+            foreign: false,
+            macro_epoch: Some(MACRO_EPOCH),
+            macro_opt: Some(macro_opt_for_profile(true)),
+            tier: Some("dev"),
+            relocate: true,
+            env: &env,
+        });
+        assert_ne!(dev, rel, "setup_print must isolate macro_opt=0 from macro_opt=1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_native_alias_path_prepends_and_dedups_without_touching_disk() {
+        let base = crate::chores::burrow::scratch_den("early-alias-path");
+        let home = base.join("home");
+        let self_exe = base.join("whizzler");
+        std::fs::write(&self_exe, b"").unwrap();
+        let depot = Depot::at(base.join("depot"));
+        let ctx = Ctx {
+            cwd: base.clone(),
+            home: home.clone(),
+            self_exe: self_exe.clone(),
+            toolchain_arg: None,
+            knobs: crate::envplan::knobs::Knobs::default(),
+            voice: crate::voice::Voice::for_stderr(),
+        };
+        let expected = crate::nativecc::alias::shim_den_path(&home, &self_exe);
+        let initial = std::env::join_paths([PathBuf::from("/usr/bin"), expected.clone(), PathBuf::from("/bin")]).unwrap();
+        let mut env = ConductorEnv::seeded_with([(OsString::from(names::PATH), initial)]);
+        apply_native_alias_path(&mut env, &ctx, Some(&depot));
+        let dirs: Vec<PathBuf> = std::env::split_paths(env.get(names::PATH).unwrap()).collect();
+        assert_eq!(dirs, vec![expected.clone(), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        assert!(!expected.exists(), "early alias PATH shaping must not create alias dirs on disk");
+
+        // No-op without a depot or when cc_off is enabled.
+        let mut no_depot = ConductorEnv::seeded_with([(OsString::from(names::PATH), OsString::from("/usr/bin"))]);
+        apply_native_alias_path(&mut no_depot, &ctx, None);
+        assert_eq!(no_depot.text(names::PATH), Some("/usr/bin"));
+        let off_ctx = Ctx { knobs: crate::envplan::knobs::Knobs { cc_off: true, ..crate::envplan::knobs::Knobs::default() }, ..ctx };
+        apply_native_alias_path(&mut no_depot, &off_ctx, Some(&depot));
+        assert_eq!(no_depot.text(names::PATH), Some("/usr/bin"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

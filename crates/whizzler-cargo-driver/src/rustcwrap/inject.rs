@@ -131,6 +131,23 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     if apple_link && line.makes_macro_lib() && let Some(stem) = line.artifact_stem() {
         push(&mut dress, format!("-Clink-arg=-Wl,-install_name,@rpath/lib{stem}.dylib"), true);
     }
+    let user_has_dead_strip = line.words.iter().any(|w| {
+        w.split([',', '=', ' '])
+            .any(|tok| matches!(tok.trim_matches(['"', '\'']), "-dead_strip" | "-no_dead_strip"))
+    });
+    let user_keeps_dead_code = line.has_knob("link-dead-code")
+        && line
+            .knob("link-dead-code")
+            .is_none_or(|v| !matches!(v, "n" | "no" | "off" | "false"));
+    if plugin_unit
+        && apple_link
+        && line.yields_exe()
+        && line.opt_level().is_some_and(|o| o != "0")
+        && !user_has_dead_strip
+        && !user_keeps_dead_code
+    {
+        push(&mut dress, "-Clink-arg=-Wl,-dead_strip".to_string(), true);
+    }
     if line.links_artifact() && line.yields_exe() {
         let shape = UnitShape {
             target,
@@ -412,5 +429,49 @@ mod tests {
         assert!(!d.flags.contains(&"-Clinker=rust-lld".to_string()));
         let user = dress(&mac, "--crate-name b b.rs --crate-type bin --target x86_64-unknown-linux-musl -C linker=cc", true, false, &base);
         assert!(!user.flags.contains(&"-Clinker=rust-lld".to_string()));
+    }
+
+    #[test]
+    fn apple_release_exe_gets_dead_strip_only_when_appropriate() {
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let base = env_of(&[]);
+        let flag = "-Clink-arg=-Wl,-dead_strip".to_string();
+
+        let rel_exe = dress(&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3", true, false, &base);
+        assert!(rel_exe.flags.contains(&flag), "{:?}", rel_exe.flags);
+        assert!(rel_exe.keyed_flags.contains(&flag), "{:?}", rel_exe.keyed_flags);
+
+        let rel_test = dress(&mac, "--crate-name app src/lib.rs --test --emit=link -C opt-level=2", true, false, &base);
+        assert!(rel_test.flags.contains(&flag), "{:?}", rel_test.flags);
+
+        // Debug -O0, default opt, dylib, cdylib, proc-macro, non-plugin, and non-Apple stay untouched.
+        for (h, args, plugin_unit) in [
+            (&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=0", true),
+            (&mac, "--crate-name app src/main.rs --crate-type bin --emit=link", true),
+            (&mac, "--crate-name lib src/lib.rs --crate-type dylib --emit=link -C opt-level=3", true),
+            (&mac, "--crate-name lib src/lib.rs --crate-type cdylib --emit=link -C opt-level=3", true),
+            (&mac, "--crate-name m src/lib.rs --crate-type proc-macro --emit=link -C opt-level=3", true),
+            (&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3", false),
+            (&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Wl,-no_dead_strip", true),
+            (&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Wl,-dead_strip", true),
+        ] {
+            let d = dress(h, args, plugin_unit, false, &base);
+            assert!(!d.flags.contains(&flag), "unexpected -dead_strip for `{args}` (plugin={plugin_unit}): {:?}", d.flags);
+        }
+        let linux = handoff("x86_64-unknown-linux-gnu", &[]);
+        let d_linux = dress(&linux, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3", true, false, &base);
+        assert!(!d_linux.flags.contains(&flag), "{:?}", d_linux.flags);
+
+        // `-dead_strip_dylibs` is distinct from `-dead_strip`.
+        let d_dylibs = dress(&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Wl,-dead_strip_dylibs", true, false, &base);
+        assert!(d_dylibs.flags.contains(&flag), "{:?}", d_dylibs.flags);
+    }
+
+    #[test]
+    fn host_macro_honors_debug_opt_zero_handoff() {
+        let h = handoff("aarch64-apple-darwin", &[("__WHIZZLER_GEN_MACRO_OPT", "0")]);
+        let pm = dress(&h, "--crate-name m m.rs --crate-type proc-macro", true, false, &env_of(&[]));
+        assert!(pm.flags.contains(&"-Copt-level=0".to_string()), "{:?}", pm.flags);
+        assert!(!pm.flags.contains(&"-Copt-level=1".to_string()), "{:?}", pm.flags);
     }
 }

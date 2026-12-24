@@ -30,8 +30,8 @@ pub use hotfeed::{build_env_names, dep_info_inputs, frozen_roots, hot_shape_prin
 pub use scriptfeeds::{script_watches, ScriptWatch};
 
 use self::codec::{
-    artifact_rel_is_safe, leaf_is_safe, CastArtifact, CastRecord, SeenInput, BUILD_DIR, CAST_RECORD_LIMIT_BYTES,
-    DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
+    artifact_rel_is_safe, escape_field, leaf_is_safe, unescape_text, CastArtifact, CastRecord, SeenInput,
+    SeenPrint, BUILD_DIR, CAST_RECORD_LIMIT_BYTES, DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
 use self::inputs::{env_inputs, gather_env_names, gather_seen, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop};
@@ -39,10 +39,10 @@ use self::scriptfeeds::{script_feeds, FeedScope};
 use self::key::{bound_key, cargo_config_files, config_arg_contents, portable_key, registry_class, shaping_env, ExeIdentity, RigProfile, KeyFacts};
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
-use crate::fsguard::{has_exec_bit, mint_owner_file, next_seq, open_unfollowed, read_capped, refresh_mtime, chmod_path};
+use crate::fsguard::{has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_unfollowed, read_capped, refresh_mtime, swap_in_owner_note, chmod_path, InodeStamp};
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
-use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS};
+use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_WZ};
 use crate::notices::{
     cast_not_applicable, cast_not_recorded, cast_planned_by_index, cast_planned_by_status, cast_recorded, cast_refused_env,
     cast_refused_input, cast_refused_object, cast_refused_symlink, say_cast_restored, say_cast_trace,
@@ -54,6 +54,10 @@ const ENV_TIMINGS_LOG: &str = "WHIZZLER_TIMINGS_LOG";
 const ENV_CARGO_HOME: &str = "CARGO_HOME";
 const TARGET_DIR_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
 const HEAD_MARK_LEAF: &str = ".wz-cast-head";
+const CAST_STAT_CACHE_LEAF: &str = "cast-seen-stat.v1";
+const CAST_STAT_CACHE_HEADER: &str = "whizzler-cast-stat 1";
+const CAST_STAT_CACHE_LIMIT_BYTES: u64 = 16 << 20;
+const CAST_STAT_CACHE_MAX_ENTRIES: usize = 50_000;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
 const BUILD_WORDS: [&str; 2] = ["build", "b"];
@@ -147,6 +151,14 @@ impl CastPlan {
 
     pub fn holds_record(&self) -> bool {
         self.found.is_some()
+    }
+
+    /// Returns `true` if the matched replay record depends on any `CCACHE_*` environment
+    /// variable (so early replay defers until `nativecc::prepare` populates them).
+    pub fn record_watches_ccache(&self) -> bool {
+        self.found.as_ref().is_some_and(|found| {
+            found.record.env.iter().any(|(name, _)| name.starts_with("CCACHE_"))
+        })
     }
 
     /// Config changed during retries (§2.6): never record under this plan.
@@ -549,9 +561,118 @@ impl Depot {
             }
         }
     }
+}
+
+/// Depot-local (non-portable) stat cache mapping `(absolute path, expected file print)`
+/// to `(dev, ino, len, mtime_ns, ctime_ns)` so repeat whole-tree restores avoid reopening
+/// and SHA-256 hashing unchanged, quiesced regular files in `record.seen` / `record.external`.
+#[derive(Default)]
+struct CastStatCache {
+    entries: HashMap<(String, String), InodeStamp>,
+}
+
+impl CastStatCache {
+    fn decode(bytes: &[u8]) -> CastStatCache {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return CastStatCache::default();
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(CAST_STAT_CACHE_HEADER) {
+            return CastStatCache::default();
+        }
+        let mut entries = HashMap::new();
+        for line in lines {
+            if entries.len() >= CAST_STAT_CACHE_MAX_ENTRIES {
+                break;
+            }
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [path_esc, hex, dev, ino, len, mtime_ns, ctime_ns] = fields.as_slice() else {
+                continue;
+            };
+            let Some(path) = unescape_text(path_esc) else { continue };
+            let Some(key) = HexKey::parse(hex) else { continue };
+            let (Ok(dev), Ok(ino), Ok(len), Ok(mtime_ns), Ok(ctime_ns)) = (
+                dev.parse::<u64>(),
+                ino.parse::<u64>(),
+                len.parse::<u64>(),
+                mtime_ns.parse::<i128>(),
+                ctime_ns.parse::<i128>(),
+            ) else {
+                continue;
+            };
+            entries.insert((path, key.as_str().to_string()), InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
+        }
+        CastStatCache { entries }
+    }
+
+    fn encode(&self) -> String {
+        let mut rows: Vec<(&(String, String), &InodeStamp)> = self.entries.iter().collect();
+        if rows.len() > CAST_STAT_CACHE_MAX_ENTRIES {
+            rows.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.ctime_ns));
+            rows.truncate(CAST_STAT_CACHE_MAX_ENTRIES);
+        } else {
+            rows.sort_by_key(|(a, _)| *a);
+        }
+        let mut out = format!("{CAST_STAT_CACHE_HEADER}\n");
+        for ((path, hex), stamp) in rows {
+            out.push_str(&format!(
+                "{} {} {} {} {} {} {}\n",
+                escape_field(path.as_bytes()),
+                hex,
+                stamp.dev,
+                stamp.ino,
+                stamp.len,
+                stamp.mtime_ns,
+                stamp.ctime_ns
+            ));
+        }
+        out
+    }
+}
+
+/// Counts how `restore_cast` checked regular-file entries in `seen` and `external`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StatCheckTally {
+    stat_hits: usize,
+    hashed: usize,
+}
+
+impl Depot {
+    fn cast_stat_cache_path(&self) -> PathBuf {
+        self.base().join(AREA_WZ).join(CAST_STAT_CACHE_LEAF)
+    }
+
+    fn load_cast_stat_cache(&self) -> CastStatCache {
+        let path = self.cast_stat_cache_path();
+        let Ok(mut file) = open_unfollowed(&path) else {
+            return CastStatCache::default();
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return CastStatCache::default();
+        }
+        let Ok(bytes) = read_capped(&mut file, CAST_STAT_CACHE_LIMIT_BYTES) else {
+            return CastStatCache::default();
+        };
+        CastStatCache::decode(&bytes)
+    }
+
+    fn save_cast_stat_cache(&self, cache: &CastStatCache) {
+        let path = self.cast_stat_cache_path();
+        let _ = swap_in_owner_note(&path, cache.encode().as_bytes());
+    }
 
     /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
     fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool), String> {
+        self.restore_cast_with_tally(plan, cast_key, record)
+            .map(|(artifacts, hot_state_restored, _)| (artifacts, hot_state_restored))
+    }
+
+    fn restore_cast_with_tally(
+        &self,
+        plan: &CastPlan,
+        cast_key: &HexKey,
+        record: &CastRecord,
+    ) -> Result<(usize, bool, StatCheckTally), String> {
         for (name, recorded) in &record.env {
             let now = env_of(&plan.cargo_env, name).map(|v| v.into_string());
             let same = match (now, recorded) {
@@ -563,18 +684,70 @@ impl Depot {
                 return Err(cast_refused_env(name));
             }
         }
+        let verify = self.verify_reads();
+        let now = SystemTime::now();
+        let mut stat_cache = if !verify && (!record.seen.is_empty() || !record.external.is_empty()) {
+            self.load_cast_stat_cache()
+        } else {
+            CastStatCache::default()
+        };
+        let mut stat_dirty = false;
+        let mut tally = StatCheckTally::default();
+        let mut check_input = |path: &Path, expected: &SeenPrint, label: &str| -> Result<(), String> {
+            if !verify && let SeenPrint::File(expected_key) = expected {
+                let cache_key = (path.to_string_lossy().into_owned(), expected_key.as_str().to_string());
+                // Only non-symlink regular files may hit the stat cache; symlinks fall back
+                // to `print_of`, matching compiler symlink-following semantics. Use
+                // `InodeStamp::at(path)` so Windows captures NTFS volume serial, file index,
+                // and ChangeTime rather than zeros.
+                let regular_stamp = std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| {
+                        let stamp = InodeStamp::at(path).ok()?;
+                        Some((stamp, has_quiesced(&m, now)))
+                    });
+                if let Some((stamp, true)) = regular_stamp
+                    && stat_cache.entries.get(&cache_key) == Some(&stamp)
+                {
+                    tally.stat_hits += 1;
+                    return Ok(());
+                }
+                tally.hashed += 1;
+                if print_of(path, &plan.yard).ok().as_ref() != Some(expected) {
+                    return Err(cast_refused_input(label));
+                }
+                if let Some((stamp, true)) = regular_stamp
+                    && stat_cache.entries.get(&cache_key) != Some(&stamp)
+                    && std::fs::symlink_metadata(path)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .and_then(|_| InodeStamp::at(path).ok())
+                        == Some(stamp)
+                {
+                    stat_cache.entries.insert(cache_key, stamp);
+                    stat_dirty = true;
+                }
+                return Ok(());
+            }
+            if matches!(expected, SeenPrint::File(_)) {
+                tally.hashed += 1;
+            }
+            if print_of(path, &plan.yard).ok().as_ref() != Some(expected) {
+                return Err(cast_refused_input(label));
+            }
+            Ok(())
+        };
         for input in &record.seen {
             let path = seen_path(&plan.checkout_top, &input.path);
-            if print_of(&path, &plan.yard).ok().as_ref() != Some(&input.print) {
-                return Err(cast_refused_input(&input.path));
-            }
+            check_input(&path, &input.print, &input.path)?;
         }
         for input in &record.external {
-            if print_of(Path::new(&input.path), &plan.yard).ok().as_ref() != Some(&input.print) {
-                return Err(cast_refused_input(&input.path));
-            }
+            check_input(Path::new(&input.path), &input.print, &input.path)?;
         }
-        let verify = self.verify_reads();
+        if stat_dirty {
+            self.save_cast_stat_cache(&stat_cache);
+        }
         for artifact in &record.artifacts {
             let sound = self.holds_bare(&artifact.key, artifact.size)
                 && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
@@ -650,7 +823,7 @@ impl Depot {
         if !hot_state_restored {
             let _ = std::fs::remove_file(plan.shelf.join(".whizzler-delta").join("hot-state.json"));
         }
-        Ok((record.artifacts.len(), hot_state_restored))
+        Ok((record.artifacts.len(), hot_state_restored, tally))
     }
 
     /// Synchronous recording: `listing_stdout` is the output of the listing command the binary ran (300 s limit).
@@ -1901,5 +2074,92 @@ mod tests {
         assert!(s.depot.load_cast(&plan.portable).is_none());
         assert!(s.depot.load_cast(&plan.bound).is_none());
         assert!(!plan.shelf().join(HEAD_MARK_LEAF).exists());
+    }
+
+    #[test]
+    fn cast_stat_cache_hits_on_repeat_restore_and_invalidates_on_same_size_edit() {
+        let s = scene("cast-stat-cache");
+        let plan = s.plan().expect("clean tree plans");
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        clear_mark(&plan);
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+
+        // 1st restore hashes `s.outside` and populates the depot-local stat cache under `ed1/wz/`.
+        let (_, _, first_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first restore");
+        assert_eq!(first_tally, StatCheckTally { stat_hits: 0, hashed: 1 });
+        let stat_path = s.depot.cast_stat_cache_path();
+        assert!(stat_path.is_file(), "stat cache must be persisted at {}", stat_path.display());
+        assert!(stat_path.starts_with(s.depot.base().join(AREA_WZ)), "stat cache must stay outside AREA_CASTS");
+
+        // 2nd restore hits the stat cache and skips SHA-256 hashing.
+        let (_, _, second_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("second restore");
+        assert_eq!(second_tally, StatCheckTally { stat_hits: 1, hashed: 0 });
+
+        // CRITICAL SOUNDNESS: modifying a `seen` file with the exact same byte length invalidates
+        // the stat cache, forces full SHA-256, and refuses replay.
+        assert_eq!(std::fs::read(&s.outside).unwrap().len(), 2);
+        std::fs::write(&s.outside, b"v2").unwrap();
+        let err = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).unwrap_err();
+        assert!(err.contains(s.outside.to_str().unwrap()), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cast_stat_cache_is_bypassed_when_verify_reads_is_enabled() {
+        let s = scene("cast-stat-verify");
+        let plan = s.plan().expect("clean tree plans");
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        clear_mark(&plan);
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+
+        // Warm the stat cache via a normal restore.
+        let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("warm restore");
+        assert_eq!(warm, StatCheckTally { stat_hits: 0, hashed: 1 });
+
+        // Enabling `verify_reads` (backing WHIZZLER_STORE_VERIFY=1) bypasses the stat cache and re-hashes.
+        let verifying = s.depot.clone().with_options(crate::layout::DepotOptions {
+            verify_reads: Some(true),
+            ..crate::layout::DepotOptions::default()
+        });
+        let (_, _, verified) = verifying.restore_cast_with_tally(&plan, &found.key, &found.record).expect("verified restore");
+        assert_eq!(verified, StatCheckTally { stat_hits: 0, hashed: 1 });
+
+        // Normal reads still hit the warm stat cache.
+        let (_, _, hit) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cached restore");
+        assert_eq!(hit, StatCheckTally { stat_hits: 1, hashed: 0 });
+    }
+
+    #[test]
+    fn cast_stat_cache_covers_external_files_and_rejects_same_size_edit() {
+        let s = scene("cast-stat-external");
+        let ext_file = s.scratch.join("outside/ext with space%.bin");
+        std::fs::write(&ext_file, b"aa").unwrap();
+        let plan = s.plan().expect("clean tree plans");
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let mut record = s.depot.load_cast(&plan.portable).expect("stored").record;
+        record.external.push(SeenInput {
+            path: ext_file.to_str().unwrap().to_string(),
+            print: SeenPrint::File(crate::hexkey::hash_of_bytes(b"aa")),
+        });
+
+        let (_, _, first) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("first restore");
+        assert_eq!(first, StatCheckTally { stat_hits: 0, hashed: 2 });
+        let (_, _, second) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("second restore");
+        assert_eq!(second, StatCheckTally { stat_hits: 2, hashed: 0 });
+
+        std::fs::write(&ext_file, b"bb").unwrap();
+        let err = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).unwrap_err();
+        assert!(err.contains("ext with space%.bin"), "unexpected error: {err}");
     }
 }

@@ -3,11 +3,14 @@
 //! falling back to `cargo metadata --no-deps --format-version 1` with a timeout.
 
 use std::ffi::OsString;
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use toml_edit::{DocumentMut, Item};
+use wz_runtime::conductor::env_registry::flag_is_on;
+use wz_runtime::conductor::sha256::Sha256;
 
 use super::run::{find_program, run_bounded};
 use crate::envplan::child::ConductorEnv;
@@ -20,6 +23,258 @@ use crate::frontdesk::plan::option_values;
 pub const LAYOUT_PROBE_SPAN: Duration = Duration::from_secs(30);
 
 const CONFIG_LEAVES: [&str; 2] = ["config.toml", "config"];
+const LAYOUT_CACHE_AREA: &str = "cache";
+const LAYOUT_TOOLFACTS_AREA: &str = "toolfacts";
+const LAYOUT_CACHE_SUFFIX: &str = "layout";
+const LAYOUT_CACHE_TAG: &str = "whizzler-cargo-layout/k1";
+const LAYOUT_CACHE_VERSION: u64 = 1;
+
+/// Stat identity of a manifest or config file used to validate cached ambiguous layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutFileMark {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mod_ns: i128,
+    chg_ns: i128,
+}
+
+impl LayoutFileMark {
+    fn of(meta: &Metadata) -> LayoutFileMark {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ns = |secs: i64, nanos: i64| i128::from(secs) * 1_000_000_000 + i128::from(nanos);
+            LayoutFileMark {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mod_ns: ns(meta.mtime(), meta.mtime_nsec()),
+                chg_ns: ns(meta.ctime(), meta.ctime_nsec()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let since = |t: std::io::Result<SystemTime>| {
+                t.ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128)
+            };
+            let mod_ns = since(meta.modified());
+            LayoutFileMark { dev: 0, ino: 0, len: meta.len(), mod_ns, chg_ns: mod_ns }
+        }
+    }
+
+    fn feed(&self, sha: &mut Sha256) {
+        for number in [
+            self.dev.to_string(),
+            self.ino.to_string(),
+            self.len.to_string(),
+            self.mod_ns.to_string(),
+            self.chg_ns.to_string(),
+        ] {
+            sha.field(number.as_bytes());
+        }
+    }
+}
+
+struct LayoutCacheInput {
+    slot: PathBuf,
+    manifest_path: PathBuf,
+    manifest_mark: LayoutFileMark,
+    all_quiesced: bool,
+}
+
+fn locate_manifest_for_cache(dir: &Path, cwd: &Path, words: &[OsString]) -> Option<PathBuf> {
+    if let Some(mp) = option_values(words, "--manifest-path", None).pop() {
+        let joined = if Path::new(&mp).is_absolute() { PathBuf::from(&mp) } else { cwd.join(&mp) };
+        let canon = strip_verbatim_prefix(std::fs::canonicalize(joined).ok()?);
+        return canon.is_file().then_some(canon);
+    }
+    let start_dir = strip_verbatim_prefix(std::fs::canonicalize(dir).ok()?);
+    if !start_dir.is_dir() {
+        return None;
+    }
+    start_dir
+        .ancestors()
+        .map(|a| a.join("Cargo.toml"))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(strip_verbatim_prefix)
+}
+
+fn collect_layout_cache_input(
+    home: &Path,
+    dir: &Path,
+    cwd: &Path,
+    words: &[OsString],
+    env: &ConductorEnv,
+    toolchain: Option<&str>,
+) -> Option<LayoutCacheInput> {
+    let manifest_path = locate_manifest_for_cache(dir, cwd, words)?;
+    let manifest_meta = std::fs::metadata(&manifest_path).ok()?;
+    let manifest_mark = LayoutFileMark::of(&manifest_meta);
+    let now = SystemTime::now();
+    let mut all_quiesced = whizzler_depot::has_quiesced(&manifest_meta, now);
+
+    let mut sha = Sha256::new();
+    sha.field(LAYOUT_CACHE_TAG);
+    sha.field(manifest_path.as_os_str().as_encoded_bytes());
+    manifest_mark.feed(&mut sha);
+    let canon_dir = strip_verbatim_prefix(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    sha.field(canon_dir.as_os_str().as_encoded_bytes());
+    sha.field(toolchain.unwrap_or(""));
+    sha.field(env.present_value(names::CARGO_TARGET_DIR).map_or(&[][..], std::ffi::OsStr::as_encoded_bytes));
+    sha.field(env.present_value(names::CARGO_BUILD_TARGET_DIR).map_or(&[][..], std::ffi::OsStr::as_encoded_bytes));
+
+    // Fold enclosing workspace manifests and Cargo config layers by stat identity.
+    // Refuse caching when an ancestor `[workspace]` exists with an explicit non-glob
+    // `members` list that omits this crate (implicit path-dependency membership depends
+    // on sibling member manifests that aren't hashed here).
+    if let Some(manifest_dir) = manifest_path.parent() {
+        for anc in manifest_dir.ancestors().skip(1) {
+            let anc_manifest = anc.join("Cargo.toml");
+            if let Ok(meta) = std::fs::metadata(&anc_manifest)
+                && meta.is_file()
+            {
+                if let Some(anc_doc) = load_toml_doc(&anc_manifest)
+                    && let Some(ws_item) = anc_doc.get("workspace")
+                    && let Some(members) = ws_item.get("members").and_then(Item::as_array)
+                    && members.iter().all(|m| {
+                        m.as_str().is_some_and(|s| !s.contains(['*', '?', '[']))
+                    })
+                    && let Ok(rel_path) = manifest_dir.strip_prefix(anc)
+                    && matches!(check_workspace_membership(ws_item, rel_path), Membership::Ambiguous)
+                {
+                    return None;
+                }
+                sha.field("anc-manifest");
+                sha.field(anc_manifest.as_os_str().as_encoded_bytes());
+                LayoutFileMark::of(&meta).feed(&mut sha);
+                all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
+            }
+        }
+    }
+    for anc in canon_dir.ancestors() {
+        for leaf in CONFIG_LEAVES {
+            let cfg = anc.join(".cargo").join(leaf);
+            if let Ok(meta) = std::fs::metadata(&cfg)
+                && meta.is_file()
+            {
+                sha.field("cfg");
+                sha.field(cfg.as_os_str().as_encoded_bytes());
+                LayoutFileMark::of(&meta).feed(&mut sha);
+                all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
+            }
+        }
+    }
+    if let Some(cargo_home) = cargo_home_of(env) {
+        for leaf in CONFIG_LEAVES {
+            let cfg = cargo_home.join(leaf);
+            if let Ok(meta) = std::fs::metadata(&cfg)
+                && meta.is_file()
+            {
+                sha.field("home-cfg");
+                sha.field(cfg.as_os_str().as_encoded_bytes());
+                LayoutFileMark::of(&meta).feed(&mut sha);
+                all_quiesced &= whizzler_depot::has_quiesced(&meta, now);
+            }
+        }
+    }
+    let slot = home
+        .join(LAYOUT_CACHE_AREA)
+        .join(LAYOUT_TOOLFACTS_AREA)
+        .join(format!("{}.{LAYOUT_CACHE_SUFFIX}", sha.hex()));
+    Some(LayoutCacheInput { slot, manifest_path, manifest_mark, all_quiesced })
+}
+
+fn read_cached_layout(input: &LayoutCacheInput) -> Option<CargoLayout> {
+    if !input.all_quiesced {
+        return None;
+    }
+    let bytes = std::fs::read(&input.slot).ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if doc.get("version")?.as_u64()? != LAYOUT_CACHE_VERSION {
+        return None;
+    }
+    if doc.get("manifest_path")?.as_str()? != input.manifest_path.to_str()? {
+        return None;
+    }
+    let dev = doc.get("dev")?.as_u64()?;
+    let ino = doc.get("ino")?.as_u64()?;
+    let len = doc.get("len")?.as_u64()?;
+    let mod_ns = doc.get("mod_ns")?.as_str()?.parse::<i128>().ok()?;
+    let chg_ns = doc.get("chg_ns")?.as_str()?.parse::<i128>().ok()?;
+    let saved = LayoutFileMark { dev, ino, len, mod_ns, chg_ns };
+    if saved != input.manifest_mark {
+        return None;
+    }
+    let yard = PathBuf::from(doc.get("yard")?.as_str()?);
+    let tree_top = PathBuf::from(doc.get("tree_top")?.as_str()?);
+    if !tree_top.is_dir() {
+        return None;
+    }
+    Some(CargoLayout { yard, tree_top })
+}
+
+fn write_cached_layout(input: &LayoutCacheInput, layout: &CargoLayout) {
+    if !input.all_quiesced {
+        return;
+    }
+    // Re-check manifest stat so a mid-probe edit never poisons the cache slot.
+    let Ok(after_meta) = std::fs::metadata(&input.manifest_path) else {
+        return;
+    };
+    if LayoutFileMark::of(&after_meta) != input.manifest_mark {
+        return;
+    }
+    let (Some(manifest), Some(yard), Some(tree_top)) = (
+        input.manifest_path.to_str(),
+        layout.yard.to_str(),
+        layout.tree_top.to_str(),
+    ) else {
+        return;
+    };
+    let doc = serde_json::json!({
+        "version": LAYOUT_CACHE_VERSION,
+        "manifest_path": manifest,
+        "dev": input.manifest_mark.dev,
+        "ino": input.manifest_mark.ino,
+        "len": input.manifest_mark.len,
+        "mod_ns": input.manifest_mark.mod_ns.to_string(),
+        "chg_ns": input.manifest_mark.chg_ns.to_string(),
+        "yard": yard,
+        "tree_top": tree_top,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&doc) {
+        let _ = whizzler_depot::swap_in_owner_note(&input.slot, &bytes);
+    }
+}
+
+fn cargo_layout_ambiguous_with_probe<F>(
+    home: &Path,
+    dir: &Path,
+    cwd: &Path,
+    words: &[OsString],
+    env: &ConductorEnv,
+    toolchain: Option<&str>,
+    probe: F,
+) -> Option<CargoLayout>
+where
+    F: FnOnce() -> Option<CargoLayout>,
+{
+    let reprobe = flag_is_on(env.get(names::REPROBE));
+    let cache_input = collect_layout_cache_input(home, dir, cwd, words, env, toolchain);
+    if !reprobe
+        && let Some(input) = &cache_input
+        && let Some(cached) = read_cached_layout(input)
+    {
+        return Some(cached);
+    }
+    let layout = probe()?;
+    if let Some(input) = &cache_input {
+        write_cached_layout(input, &layout);
+    }
+    Some(layout)
+}
 
 /// A project's target dir (`yard`) and workspace root (`tree_top`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,8 +304,14 @@ pub fn cargo_layout_for_build(
         FastLayout::Resolved(layout) => Some(layout),
         FastLayout::NotAProject => None,
         FastLayout::Ambiguous => {
-            let meta = cargo_metadata(dir, toolchain, timeout)?;
-            layout_from_metadata(&meta)
+            let home = env
+                .present_value(names::HOME)
+                .map(PathBuf::from)
+                .unwrap_or_else(whizzler_depot::home_base);
+            cargo_layout_ambiguous_with_probe(&home, dir, cwd, words, env, toolchain, || {
+                let meta = cargo_metadata(dir, toolchain, timeout)?;
+                layout_from_metadata(&meta)
+            })
         }
     }
 }
@@ -677,6 +938,87 @@ mod tests {
         let missing = base.join("ws/target/debug/deps");
         assert!(path_starts_with(&missing, &fast.yard));
         assert!(path_starts_with(&app_dir, &fast.tree_top));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ambiguous_cargo_layout_is_cached_and_invalidated_on_manifest_change() {
+        use std::cell::Cell;
+
+        let base = crate::chores::burrow::scratch_den("layout-cache");
+        let home = base.join("home");
+        crate::chores::burrow::plant_files(
+            &base,
+            &[
+                ("ws/Cargo.toml", b"[workspace]\nmembers = [\"a/**/b\"]\n"),
+                ("ws/a/x/b/Cargo.toml", b"[package]\nname = \"b\"\nversion = \"0.1.0\"\n"),
+            ],
+        );
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let ws = strip_verbatim_prefix(std::fs::canonicalize(base.join("ws")).unwrap());
+        let member = ws.join("a/x/b");
+        let expected = CargoLayout { yard: ws.join("target"), tree_top: ws.clone() };
+        let env = ConductorEnv::seeded_with([(OsString::from(names::HOME), home.clone().into_os_string())]);
+        let calls = Cell::new(0usize);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            Some(expected.clone())
+        };
+
+        assert_eq!(
+            fast_cargo_layout(&member, &member, &[], &env),
+            FastLayout::Ambiguous,
+            "fixture must exercise the Ambiguous fallback path"
+        );
+        // First call probes and writes a `.layout` cache file under `$WHIZZLER_HOME/cache/toolfacts/`.
+        let first = cargo_layout_ambiguous_with_probe(&home, &member, &member, &[], &env, None, probe);
+        assert_eq!(first.as_ref(), Some(&expected));
+        assert_eq!(calls.get(), 1);
+        let toolfacts_dir = home.join(LAYOUT_CACHE_AREA).join(LAYOUT_TOOLFACTS_AREA);
+        assert!(
+            std::fs::read_dir(&toolfacts_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == LAYOUT_CACHE_SUFFIX)),
+            "expected a .layout file in {}",
+            toolfacts_dir.display()
+        );
+
+        // Second call with unchanged manifests hits the cache without probing.
+        let second = cargo_layout_ambiguous_with_probe(&home, &member, &member, &[], &env, None, probe);
+        assert_eq!(second.as_ref(), Some(&expected));
+        assert_eq!(calls.get(), 1);
+
+        // Same-length modification to the member Cargo.toml invalidates the cache.
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::fs::write(member.join("Cargo.toml"), b"[package]\nname = \"b\"\nversion = \"0.2.0\"\n").unwrap();
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let third = cargo_layout_ambiguous_with_probe(&home, &member, &member, &[], &env, None, probe);
+        assert_eq!(third.as_ref(), Some(&expected));
+        assert_eq!(calls.get(), 2);
+
+        // Modifying the enclosing workspace Cargo.toml invalidates the cache too.
+        std::fs::write(ws.join("Cargo.toml"), b"[workspace]\nmembers = [\"a/**/b\"]\nexclude = []\n").unwrap();
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let fourth = cargo_layout_ambiguous_with_probe(&home, &member, &member, &[], &env, None, probe);
+        assert_eq!(fourth.as_ref(), Some(&expected));
+        assert_eq!(calls.get(), 3);
+
+        // WHIZZLER_REPROBE=1 bypasses the cached layout.
+        let mut reprobe_env = env.clone();
+        reprobe_env.set(names::REPROBE, "1");
+        let fifth = cargo_layout_ambiguous_with_probe(&home, &member, &member, &[], &reprobe_env, None, probe);
+        assert_eq!(fifth.as_ref(), Some(&expected));
+        assert_eq!(calls.get(), 4);
 
         let _ = std::fs::remove_dir_all(&base);
     }
