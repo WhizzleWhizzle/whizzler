@@ -4,15 +4,15 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    Block, BlockId, EhAux, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, Region,
-    RegionId, RegionKind, ValueFlags, ValueId,
+    Block, BlockId, CallTarget, ConstData, EhAux, Function, ICmpPred, Inst, InstFlags, InstId,
+    Module, Opcode, OptLevel, Region, RegionId, RegionKind, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
-    insert_const_int_before, mask_bits, remove_phi_incoming, rename_phi_pred, sign_extend_bits,
-    unlink_inst_clean,
+    insert_const_int_before, mask_bits, operand_pool_span, remove_phi_incoming, rename_phi_pred,
+    sign_extend_bits, unlink_inst_clean, value_use_counts,
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
@@ -74,7 +74,7 @@ impl FunctionPass for CfgSimplifyPass {
         &self,
         func: &mut Function,
         _module: Option<&Module>,
-        _cfg: &OptPipelineConfig,
+        cfg: &OptPipelineConfig,
         _analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if func.blocks.is_empty() {
@@ -237,6 +237,18 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_val_uses = None;
                     round_changed = true;
                 }
+            }
+
+            if cfg.level != OptLevel::None
+                && func.blocks.len() > 2
+                && merge_identical_cold_trap_blocks(func, &mut shared_cfg)
+            {
+                shared_cfg = None;
+                shared_dom = None;
+                shared_val_uses = None;
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                round_changed = true;
             }
 
             flush_dirty_branch_weights(func, &mut dirty_bw);
@@ -4731,6 +4743,595 @@ fn resolve_bit0_outside(func: &Function, v: ValueId, depth: u32) -> Option<(Valu
         _ => None,
     }
 }
+// ---------------------------------------------------------------------------
+// 11. Intra-function cold trap / panic_in_cleanup tail merging
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+enum ColdSetupSig {
+    Int { ty: TypeId, bits: u128 },
+    Float { ty: TypeId, bits: u128 },
+    Vec { ty: TypeId, bytes: [u8; 64], len: u8 },
+    Zero { ty: TypeId },
+    Undef { ty: TypeId },
+    Poison { ty: TypeId },
+    Global { ty: TypeId, is_func: bool, id: u32 },
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+enum ColdArgSig {
+    Local(ColdSetupSig),
+    EntryVal(ValueId),
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct ColdCallSig {
+    callee: wz_ir::FuncId,
+    flags: u16,
+    fixed_arg_count: Option<u16>,
+    args: Vec<ColdArgSig>,
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+#[allow(clippy::enum_variant_names)]
+enum ColdTrapKey {
+    /// Category 1: pure `Unreachable` or `Trap` block (no `Phi`, no EH pad, no `Call`).
+    PureTrap {
+        funclet_region: RegionId,
+        funclet_color: Option<ValueId>,
+        term_op: Opcode,
+        term_flags: u16,
+        term_aux: u16,
+    },
+    /// Category 2: direct `Call` (0 args or local const/global / entry-block args) + `Unreachable`/`Trap`.
+    CallTrap {
+        funclet_region: RegionId,
+        funclet_color: Option<ValueId>,
+        call: ColdCallSig,
+        term_op: Opcode,
+        term_flags: u16,
+        term_aux: u16,
+    },
+    /// Category 3: cleanup-only Itanium `LandingPad` + direct `Call` + `Unreachable`/`Trap`.
+    CleanupLandingPadTrap {
+        personality: wz_ir::FuncId,
+        call: ColdCallSig,
+        term_op: Opcode,
+        term_flags: u16,
+        term_aux: u16,
+    },
+}
+
+/// Computes Windows MSVC SEH per-block funclet color via BFS from `bb0` (mirroring
+/// `wz_ir::verify::verify_eh_structure` and `wz_x86_64::seh`), returning `None` when
+/// the function contains no SEH pads (`CleanupPad` / `CatchPad` / `CatchSwitch`).
+///
+/// Each entry is:
+/// - `Some(Some(pad))`: block belongs uniquely to SEH funclet `pad`
+/// - `Some(None)`: block belongs uniquely to root function scope
+/// - `None`: block is unvisited or has conflicting incoming funclet colors (must not merge)
+fn compute_seh_funclet_colors(
+    func: &Function,
+    cfg: &CfgInfo,
+) -> Option<Vec<Option<Option<ValueId>>>> {
+    let num_blocks = func.blocks.len();
+    let mut first_non_phi: Vec<Option<Inst>> = vec![None; num_blocks];
+    let mut pad_parent: FxHashMap<ValueId, Option<ValueId>> = FxHashMap::default();
+    let mut catch_switch_of_pad: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut has_seh = false;
+
+    for (bi, slot) in first_non_phi.iter_mut().enumerate() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if slot.is_none() && inst.op != Opcode::Phi {
+                *slot = Some(inst);
+            }
+            match inst.op {
+                Opcode::CatchSwitch => {
+                    has_seh = true;
+                    if let Some(EhAux::CatchSwitch { parent_pad, .. }) =
+                        func.aux_eh.get(inst.aux as usize)
+                        && inst.result.is_valid()
+                    {
+                        pad_parent.insert(inst.result, *parent_pad);
+                    }
+                }
+                Opcode::CatchPad => {
+                    has_seh = true;
+                    if inst.result.is_valid()
+                        && let Some(&sw_raw) = func.inst_raw_operands(&inst).first()
+                    {
+                        catch_switch_of_pad.push((inst.result, ValueId::new(sw_raw)));
+                    }
+                }
+                Opcode::CleanupPad => {
+                    has_seh = true;
+                    let parent = if inst.flags.contains(InstFlags::HAS_PARENT_PAD) {
+                        func.inst_raw_operands(&inst).first().copied().map(ValueId::new)
+                    } else {
+                        None
+                    };
+                    if inst.result.is_valid() {
+                        pad_parent.insert(inst.result, parent);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_seh {
+        return None;
+    }
+    for (cp_val, sw_val) in catch_switch_of_pad {
+        let parent = pad_parent.get(&sw_val).copied().flatten();
+        pad_parent.insert(cp_val, parent);
+    }
+
+    let mut color: Vec<Option<Option<ValueId>>> = vec![None; num_blocks];
+    let mut conflict = vec![false; num_blocks];
+    let mut queue: std::collections::VecDeque<BlockId> = std::collections::VecDeque::new();
+    color[0] = Some(None);
+    queue.push_back(BlockId::new(0));
+
+    let set_color = |target: BlockId,
+                     expected: Option<ValueId>,
+                     color: &mut [Option<Option<ValueId>>],
+                     conflict: &mut [bool],
+                     queue: &mut std::collections::VecDeque<BlockId>| {
+        if target.index() >= num_blocks {
+            return;
+        }
+        let block_color = match first_non_phi[target.index()] {
+            Some(fi) if fi.op == Opcode::CatchPad || fi.op == Opcode::CleanupPad => {
+                Some(fi.result)
+            }
+            _ => expected,
+        };
+        match color[target.index()] {
+            None => {
+                color[target.index()] = Some(block_color);
+                queue.push_back(target);
+            }
+            Some(existing) if existing != block_color => {
+                conflict[target.index()] = true;
+            }
+            Some(_) => {}
+        }
+    };
+
+    while let Some(bb) = queue.pop_front() {
+        if !cfg.is_reachable(bb) {
+            continue;
+        }
+        let Some(cur_color) = color[bb.index()] else {
+            continue;
+        };
+        let last_id = func.blocks[bb.index()].last_inst;
+        if last_id.is_invalid() {
+            continue;
+        }
+        let last = func.insts[last_id.index()];
+        let ops = func.inst_raw_operands(&last);
+        match last.op {
+            Opcode::Jump => {
+                if let Some(&t) = ops.first() {
+                    set_color(BlockId::new(t), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+            }
+            Opcode::Branch => {
+                if let Some(&t) = ops.get(1) {
+                    set_color(BlockId::new(t), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+                if let Some(&e) = ops.get(2) {
+                    set_color(BlockId::new(e), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+            }
+            Opcode::Switch => {
+                if let Some(&d) = ops.get(1) {
+                    set_color(BlockId::new(d), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+                if let Some(sw) = func.aux_switches.get(last.aux as usize) {
+                    for &(_, t) in &sw.cases {
+                        set_color(t, cur_color, &mut color, &mut conflict, &mut queue);
+                    }
+                }
+            }
+            Opcode::Invoke => {
+                if let Some(&n) = ops.first() {
+                    set_color(BlockId::new(n), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+                if let Some(&u) = ops.get(1) {
+                    set_color(BlockId::new(u), cur_color, &mut color, &mut conflict, &mut queue);
+                }
+            }
+            Opcode::CatchSwitch => {
+                if let Some(EhAux::CatchSwitch {
+                    handlers,
+                    unwind_dest,
+                    ..
+                }) = func.aux_eh.get(last.aux as usize)
+                {
+                    for &h in handlers {
+                        set_color(h, cur_color, &mut color, &mut conflict, &mut queue);
+                    }
+                    if let Some(u) = *unwind_dest {
+                        set_color(u, cur_color, &mut color, &mut conflict, &mut queue);
+                    }
+                }
+            }
+            Opcode::CatchRet => {
+                if let (Some(&tok_raw), Some(&target_raw)) = (ops.first(), ops.get(1)) {
+                    let parent = pad_parent.get(&ValueId::new(tok_raw)).copied().flatten();
+                    set_color(
+                        BlockId::new(target_raw),
+                        parent,
+                        &mut color,
+                        &mut conflict,
+                        &mut queue,
+                    );
+                }
+            }
+            Opcode::CleanupRet => {
+                if last.flags.contains(InstFlags::HAS_UNWIND_DEST)
+                    && let (Some(&tok_raw), Some(&u_raw)) = (ops.first(), ops.get(1))
+                {
+                    let parent = pad_parent.get(&ValueId::new(tok_raw)).copied().flatten();
+                    set_color(
+                        BlockId::new(u_raw),
+                        parent,
+                        &mut color,
+                        &mut conflict,
+                        &mut queue,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for bi in 0..num_blocks {
+        if conflict[bi] {
+            color[bi] = None;
+        }
+    }
+    Some(color)
+}
+
+fn enclosing_funclet_region(func: &Function, mut reg: RegionId) -> RegionId {
+    let mut fuel = func.regions.len();
+    while reg.is_valid() && reg.index() < func.regions.len() && fuel > 0 {
+        let r = &func.regions[reg.index()];
+        if matches!(r.kind, RegionKind::EhScope { is_funclet: true, .. }) {
+            return reg;
+        }
+        reg = r.parent;
+        fuel -= 1;
+    }
+    RegionId::INVALID
+}
+
+fn extract_cold_setup_sig(func: &Function, inst: &Inst) -> Option<ColdSetupSig> {
+    if inst.result.is_invalid() {
+        return None;
+    }
+    let ty = func.value_type(inst.result)?;
+    match inst.op {
+        Opcode::ConstInt => match func.aux_consts.get(inst.ops_start as usize)? {
+            ConstData::Int(bits) => Some(ColdSetupSig::Int { ty, bits: *bits }),
+            _ => None,
+        },
+        Opcode::ConstFloat => match func.aux_consts.get(inst.ops_start as usize)? {
+            ConstData::Float(bits) => Some(ColdSetupSig::Float { ty, bits: *bits }),
+            _ => None,
+        },
+        Opcode::ConstVec => match func.aux_consts.get(inst.ops_start as usize)? {
+            ConstData::Vec { bytes, len } => Some(ColdSetupSig::Vec {
+                ty,
+                bytes: *bytes,
+                len: *len,
+            }),
+            _ => None,
+        },
+        Opcode::ConstZero => Some(ColdSetupSig::Zero { ty }),
+        Opcode::ConstUndef => Some(ColdSetupSig::Undef { ty }),
+        Opcode::ConstPoison => Some(ColdSetupSig::Poison { ty }),
+        Opcode::AddrOfGlobal => {
+            let &raw = func.inst_raw_operands(inst).first()?;
+            Some(ColdSetupSig::Global {
+                ty,
+                is_func: inst.flags.contains(InstFlags::GLOBAL_IS_FUNC),
+                id: raw,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn classify_cold_trap_block(
+    func: &Function,
+    bb: BlockId,
+    use_counts: &[u32],
+    funclet_color: Option<ValueId>,
+) -> Option<ColdTrapKey> {
+    let blk = func.blocks.get(bb.index())?;
+    let last = blk.last_inst;
+    if last.is_invalid() {
+        return None;
+    }
+    let term = func.insts[last.index()];
+    if !matches!(term.op, Opcode::Unreachable | Opcode::Trap) {
+        return None;
+    }
+
+    let funclet_region = enclosing_funclet_region(func, blk.region);
+    let mut lp_personality: Option<wz_ir::FuncId> = None;
+    let mut local_setups: FxHashMap<ValueId, (ColdSetupSig, u32)> = FxHashMap::default();
+    let mut call_sig: Option<ColdCallSig> = None;
+    let mut is_first = true;
+
+    for iid in func.block_insts(bb) {
+        if iid == last {
+            break;
+        }
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            return None;
+        }
+        if is_first && inst.op == Opcode::LandingPad {
+            is_first = false;
+            if funclet_region.is_valid() || funclet_color.is_some() {
+                return None;
+            }
+            if inst.result.is_valid()
+                && use_counts.get(inst.result.index()).copied().unwrap_or(0) != 0
+            {
+                return None;
+            }
+            let Some(EhAux::LandingPad {
+                personality,
+                is_cleanup: true,
+                clauses,
+            }) = func.aux_eh.get(inst.aux as usize)
+            else {
+                return None;
+            };
+            if !clauses.is_empty() {
+                return None;
+            }
+            lp_personality = Some(*personality);
+            continue;
+        }
+        is_first = false;
+
+        if call_sig.is_some() {
+            return None;
+        }
+        if inst.op == Opcode::Call {
+            if inst.result.is_valid()
+                && use_counts.get(inst.result.index()).copied().unwrap_or(0) != 0
+            {
+                return None;
+            }
+            let cd = func.aux_calls.get(inst.aux as usize)?;
+            let CallTarget::Direct(callee) = cd.target else {
+                return None;
+            };
+            if cd.funclet.is_some() {
+                return None;
+            }
+            let raw_ops = func.inst_raw_operands(&inst);
+            let mut args = Vec::with_capacity(raw_ops.len());
+            for &raw in raw_ops {
+                let arg_val = ValueId::new(raw);
+                if let Some((setup_sig, local_uses)) = local_setups.get_mut(&arg_val) {
+                    *local_uses = local_uses.saturating_add(1);
+                    args.push(ColdArgSig::Local(setup_sig.clone()));
+                } else {
+                    let meta = func.value_meta(arg_val)?;
+                    let dominates_all = if meta.flags.contains(ValueFlags::IS_PARAM) {
+                        true
+                    } else {
+                        let def_idx = InstId::new(meta.def).index();
+                        def_idx < func.inst_links.len()
+                            && func.inst_links[def_idx].block == BlockId::new(0)
+                            && !func.insts[def_idx].op.is_terminator()
+                    };
+                    if !dominates_all {
+                        return None;
+                    }
+                    args.push(ColdArgSig::EntryVal(arg_val));
+                }
+            }
+            // Every local setup instruction must be consumed exclusively by this Call.
+            for (val, (_, local_uses)) in &local_setups {
+                let total = use_counts.get(val.index()).copied().unwrap_or(0);
+                if *local_uses == 0 || *local_uses != total {
+                    return None;
+                }
+            }
+            call_sig = Some(ColdCallSig {
+                callee,
+                flags: inst.flags.raw(),
+                fixed_arg_count: cd.fixed_arg_count,
+                args,
+            });
+            continue;
+        }
+        let setup_sig = extract_cold_setup_sig(func, &inst)?;
+        if local_setups.insert(inst.result, (setup_sig, 0)).is_some() {
+            return None;
+        }
+    }
+
+    match (lp_personality, call_sig) {
+        (Some(personality), Some(call)) => Some(ColdTrapKey::CleanupLandingPadTrap {
+            personality,
+            call,
+            term_op: term.op,
+            term_flags: term.flags.raw(),
+            term_aux: term.aux,
+        }),
+        (Some(_), None) => None,
+        (None, Some(call)) => Some(ColdTrapKey::CallTrap {
+            funclet_region,
+            funclet_color,
+            call,
+            term_op: term.op,
+            term_flags: term.flags.raw(),
+            term_aux: term.aux,
+        }),
+        (None, None) if local_setups.is_empty() => Some(ColdTrapKey::PureTrap {
+            funclet_region,
+            funclet_color,
+            term_op: term.op,
+            term_flags: term.flags.raw(),
+            term_aux: term.aux,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// Tail-merges identical reachable non-entry trap / `panic_in_cleanup` blocks within `func`,
+/// keeping normal CFG targets (Categories 1 & 2) strictly disjoint from Itanium `LandingPad`
+/// unwind targets (Category 3). Merged-away blocks are left unreachable for the surrounding
+/// dead-block pruning pass to remove.
+fn merge_identical_cold_trap_blocks(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+) -> bool {
+    // Cheap pre-scan: skip building `CfgInfo` and `value_use_counts` unless at least two
+    // non-entry blocks terminate in `Unreachable` or `Trap`.
+    let mut cand_count = 0usize;
+    for bi in 1..func.blocks.len() {
+        let last = func.blocks[bi].last_inst;
+        if last.is_valid()
+            && matches!(
+                func.insts[last.index()].op,
+                Opcode::Unreachable | Opcode::Trap
+            )
+        {
+            cand_count += 1;
+            if cand_count >= 2 {
+                break;
+            }
+        }
+    }
+    if cand_count < 2 {
+        return false;
+    }
+
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let seh_colors = compute_seh_funclet_colors(func, cfg);
+    let use_counts = value_use_counts(func);
+
+    let mut canonical: FxHashMap<ColdTrapKey, BlockId> = FxHashMap::default();
+    let mut normal_remap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    let mut unwind_remap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+
+    for bi in 1..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if !cfg.is_reachable(bb) {
+            continue;
+        }
+        let funclet_color = if let Some(ref colors) = seh_colors {
+            let Some(c) = colors[bi] else {
+                continue;
+            };
+            c
+        } else {
+            None
+        };
+        let Some(key) = classify_cold_trap_block(func, bb, &use_counts, funclet_color) else {
+            continue;
+        };
+        let is_unwind = matches!(key, ColdTrapKey::CleanupLandingPadTrap { .. });
+        if let Some(&canon) = canonical.get(&key) {
+            if canon != bb {
+                if is_unwind {
+                    unwind_remap.insert(bb, canon);
+                } else {
+                    normal_remap.insert(bb, canon);
+                }
+            }
+        } else {
+            canonical.insert(key, bb);
+        }
+    }
+
+    if normal_remap.is_empty() && unwind_remap.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    let mut remapped_switches = vec![false; func.aux_switches.len()];
+    for bi in 0..func.blocks.len() {
+        let last = func.blocks[bi].last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let inst = func.insts[last.index()];
+        let (start, len) = operand_pool_span(func, &inst);
+        match inst.op {
+            Opcode::Jump if !normal_remap.is_empty() => {
+                if len >= 1 {
+                    let old_t = BlockId::new(func.operand_pool[start]);
+                    if let Some(&new_t) = normal_remap.get(&old_t) {
+                        func.operand_pool[start] = new_t.raw();
+                        changed = true;
+                    }
+                }
+            }
+            Opcode::Branch if !normal_remap.is_empty() => {
+                for slot in 1..len.min(3) {
+                    let old_t = BlockId::new(func.operand_pool[start + slot]);
+                    if let Some(&new_t) = normal_remap.get(&old_t) {
+                        func.operand_pool[start + slot] = new_t.raw();
+                        changed = true;
+                    }
+                }
+            }
+            Opcode::Switch if !normal_remap.is_empty() => {
+                if len >= 2 {
+                    let old_t = BlockId::new(func.operand_pool[start + 1]);
+                    if let Some(&new_t) = normal_remap.get(&old_t) {
+                        func.operand_pool[start + 1] = new_t.raw();
+                        changed = true;
+                    }
+                }
+                let aux = inst.aux as usize;
+                if aux < func.aux_switches.len() && !remapped_switches[aux] {
+                    remapped_switches[aux] = true;
+                    for (_, tgt) in &mut func.aux_switches[aux].cases {
+                        if let Some(&new_t) = normal_remap.get(tgt) {
+                            *tgt = new_t;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            Opcode::Invoke => {
+                if !normal_remap.is_empty() && len >= 1 {
+                    let old_n = BlockId::new(func.operand_pool[start]);
+                    if let Some(&new_n) = normal_remap.get(&old_n) {
+                        func.operand_pool[start] = new_n.raw();
+                        changed = true;
+                    }
+                }
+                if !unwind_remap.is_empty() && len >= 2 {
+                    let old_u = BlockId::new(func.operand_pool[start + 1]);
+                    if let Some(&new_u) = unwind_remap.get(&old_u) {
+                        func.operand_pool[start + 1] = new_u.raw();
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    changed
+}
+
 fn branch_arm_val_for(
     func: &Function,
     m: BlockId,
@@ -6703,5 +7304,397 @@ mod tests {
             );
             let _ = has_zext;
         }
+    }
+
+    #[test]
+    fn cfg_simplify_merges_pure_trap_and_unreachable_blocks_and_skips_o0() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "merge_pure_traps",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            let u1 = fb.create_block();
+            let u2 = fb.create_block();
+            let t_ovf1 = fb.create_block();
+            let t_ovf2 = fb.create_block();
+            let t_oob = fb.create_block();
+            let ok = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.switch(
+                x,
+                ok,
+                vec![
+                    (0, u1),
+                    (1, u2),
+                    (2, t_ovf1),
+                    (3, t_ovf2),
+                    (4, t_oob),
+                ],
+            );
+
+            fb.switch_to_block(u1);
+            fb.unreachable();
+
+            fb.switch_to_block(u2);
+            fb.unreachable();
+
+            fb.switch_to_block(t_ovf1);
+            fb.trap(wz_ir::TrapCode::Overflow);
+
+            fb.switch_to_block(t_ovf2);
+            fb.trap(wz_ir::TrapCode::Overflow);
+
+            fb.switch_to_block(t_oob);
+            fb.trap(wz_ir::TrapCode::BoundsCheck);
+
+            fb.switch_to_block(ok);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        wz_ir::verify_module(&module).unwrap();
+
+        // `-O0` must keep all 7 blocks distinct.
+        let mut o0 = module.clone();
+        let cfg_o0 = OptPipelineConfig::for_level(OptLevel::None, target);
+        CfgSimplifyPass
+            .run(
+                o0.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg_o0,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&o0, fid).unwrap();
+        assert_eq!(o0.defined_func(fid).unwrap().blocks.len(), 7);
+
+        // Optimized builds merge `u1`/`u2` and `t_ovf1`/`t_ovf2` while keeping `t_oob` distinct.
+        let mut opt = module;
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                opt.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg_opt,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&opt, fid).unwrap();
+        let f = opt.defined_func(fid).unwrap();
+        assert_eq!(f.blocks.len(), 5, "expected entry + ok + 1 unreachable + 1 overflow + 1 bounds");
+        let unreachable_cnt = (0..f.blocks.len())
+            .filter(|&bi| f.insts[f.blocks[bi].last_inst.index()].op == Opcode::Unreachable)
+            .count();
+        let trap_cnt = (0..f.blocks.len())
+            .filter(|&bi| f.insts[f.blocks[bi].last_inst.index()].op == Opcode::Trap)
+            .count();
+        assert_eq!(unreachable_cnt, 1);
+        assert_eq!(trap_cnt, 2);
+    }
+
+    #[test]
+    fn cfg_simplify_merges_identical_panic_calls_with_zero_or_local_const_args() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let panic0 = mb.declare_extern(
+            "panic_in_cleanup",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let panic0_other = mb.declare_extern(
+            "panic_other",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let panic1 = mb.declare_extern(
+            "panic_code",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::Rust),
+        );
+        let fid = mb.declare_function(
+            "merge_call_traps",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            let c0_a = fb.create_block();
+            let c0_b = fb.create_block();
+            let c0_diff = fb.create_block();
+            let c1_a = fb.create_block();
+            let c1_b = fb.create_block();
+            let c1_diff = fb.create_block();
+            let ok = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.switch(
+                x,
+                ok,
+                vec![
+                    (0, c0_a),
+                    (1, c0_b),
+                    (2, c0_diff),
+                    (3, c1_a),
+                    (4, c1_b),
+                    (5, c1_diff),
+                ],
+            );
+
+            fb.switch_to_block(c0_a);
+            fb.call(panic0, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(c0_b);
+            fb.call(panic0, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(c0_diff);
+            fb.call(panic0_other, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(c1_a);
+            let k42_a = fb.const_int(TypeId::I64, 42);
+            fb.call(panic1, &[k42_a], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(c1_b);
+            let k42_b = fb.const_int(TypeId::I64, 42);
+            fb.call(panic1, &[k42_b], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(c1_diff);
+            let k99 = fb.const_int(TypeId::I64, 99);
+            fb.call(panic1, &[k99], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(ok);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        wz_ir::verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        // entry + ok + c0_a/b + c0_diff + c1_a/b + c1_diff = 6 blocks.
+        assert_eq!(f.blocks.len(), 6);
+        let call_blocks = (0..f.blocks.len())
+            .filter(|&bi| {
+                f.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Call)
+            })
+            .count();
+        assert_eq!(call_blocks, 4);
+    }
+
+    #[test]
+    fn cfg_simplify_merges_cleanup_landing_pads_and_keeps_catch_and_used_separate() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "rust_eh_personality",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let may_throw = mb.declare_extern(
+            "may_throw",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let panic_cleanup = mb.declare_extern(
+            "panic_in_cleanup",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let mut meta = wz_ir::FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "merge_cleanup_lpads",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::Rust),
+            meta,
+        );
+        let lp_pair = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let bb1 = fb.create_block();
+            let bb2 = fb.create_block();
+            let bb3 = fb.create_block();
+            let done = fb.create_block();
+            let lp_clean_1 = fb.create_block();
+            let lp_clean_2 = fb.create_block();
+            let lp_catch = fb.create_block();
+            let lp_used = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            fb.invoke(may_throw, &[], TypeId::VOID, bb1, lp_clean_1, None, None);
+
+            fb.switch_to_block(bb1);
+            fb.invoke(may_throw, &[], TypeId::VOID, bb2, lp_clean_2, None, None);
+
+            fb.switch_to_block(bb2);
+            fb.invoke(may_throw, &[], TypeId::VOID, bb3, lp_catch, None, None);
+
+            fb.switch_to_block(bb3);
+            fb.invoke(may_throw, &[], TypeId::VOID, done, lp_used, None, None);
+
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+
+            fb.switch_to_block(lp_clean_1);
+            fb.landingpad(lp_pair, pers, true, vec![]);
+            fb.call(panic_cleanup, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(lp_clean_2);
+            fb.landingpad(lp_pair, pers, true, vec![]);
+            fb.call(panic_cleanup, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(lp_catch);
+            fb.landingpad(lp_pair, pers, true, vec![wz_ir::EhClause::CatchAll]);
+            fb.call(panic_cleanup, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(lp_used);
+            let (_, used_pair) = fb.landingpad(lp_pair, pers, true, vec![]);
+            let exn = fb.extract_result(used_pair, 0);
+            fb.resume(exn);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        wz_ir::verify_module(&module).unwrap();
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        // bb0, bb1, bb2, bb3, done, 1 merged cleanup LP, lp_catch, lp_used = 8 blocks.
+        assert_eq!(f.blocks.len(), 8);
+        let lp_count = (0..f.blocks.len())
+            .filter(|&bi| {
+                f.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::LandingPad)
+            })
+            .count();
+        assert_eq!(lp_count, 3, "only the two identical pure cleanup pads should merge");
+        let u0 = BlockId::new(f.inst_raw_operands(&f.insts[f.blocks[0].last_inst.index()])[1]);
+        let u1 = BlockId::new(f.inst_raw_operands(&f.insts[f.blocks[1].last_inst.index()])[1]);
+        assert_eq!(u0, u1, "both cleanup invokes must target the canonical cleanup LandingPad");
+    }
+
+    #[test]
+    fn cfg_simplify_isolates_win64_seh_funclet_pure_traps_without_regions() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "__CxxFrameHandler3",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let may_throw = mb.declare_extern(
+            "may_throw_seh",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let mut meta = wz_ir::FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "seh_funclet_traps",
+            wz_ir::Signature::new(vec![TypeId::I1, TypeId::I1], vec![], CallingConv::C),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let c0 = fb.param(0);
+            let c1 = fb.param(1);
+            let bb0 = fb.create_block();
+            let bb_root_trap = fb.create_block();
+            let bb_inv = fb.create_block();
+            let bb_ok = fb.create_block();
+            let bb_cleanup = fb.create_block();
+            let bb_pad_trap1 = fb.create_block();
+            let bb_pad_trap2 = fb.create_block();
+            let bb_pad_ret = fb.create_block();
+            let bb_pad_end = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            fb.branch(c0, bb_root_trap, bb_inv);
+
+            fb.switch_to_block(bb_root_trap);
+            fb.unreachable();
+
+            fb.switch_to_block(bb_inv);
+            fb.invoke(may_throw, &[], TypeId::VOID, bb_ok, bb_cleanup, None, None);
+
+            fb.switch_to_block(bb_ok);
+            fb.ret(&[]);
+
+            fb.switch_to_block(bb_cleanup);
+            let (_, pad) = fb.cleanup_pad(None, &[]);
+            fb.branch(c1, bb_pad_trap1, bb_pad_ret);
+
+            fb.switch_to_block(bb_pad_trap1);
+            fb.unreachable();
+
+            fb.switch_to_block(bb_pad_ret);
+            fb.branch(c0, bb_pad_trap2, bb_pad_end);
+
+            fb.switch_to_block(bb_pad_trap2);
+            fb.unreachable();
+
+            fb.switch_to_block(bb_pad_end);
+            fb.cleanup_ret(pad, None);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        assert!(
+            module.defined_func(fid).unwrap().regions.is_empty(),
+            "real MIR-lowered SEH functions have empty regions"
+        );
+        wz_ir::verify_function(&module, fid).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        wz_ir::verify_function(&module, fid).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        // Root PureTrap must remain distinct from CleanupPad PureTrap, while the two
+        // PureTraps inside the same CleanupPad merge into 1 (total 2 Unreachable blocks).
+        let unreach_count = (0..f.blocks.len())
+            .filter(|&bi| {
+                let last = f.blocks[bi].last_inst;
+                last.is_valid() && f.insts[last.index()].op == Opcode::Unreachable
+            })
+            .count();
+        assert_eq!(
+            unreach_count, 2,
+            "root and SEH-funclet Unreachable blocks must stay isolated while same-funclet traps merge"
+        );
     }
 }

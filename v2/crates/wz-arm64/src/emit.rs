@@ -13,8 +13,9 @@ use crate::CodegenError;
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
-    LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, Shift, Size, SymAccess,
-    SymRef, VArr, VReg, VecBinOp, fp_imm8_from_f32, fp_imm8_from_f64, materialize_imm64,
+    LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, RelocKind, Shift, Size,
+    SymAccess, SymRef, VArr, VReg, VecBinOp, fp_imm8_from_f32, fp_imm8_from_f64,
+    materialize_imm64,
 };
 use crate::frame::FrameLayout;
 use crate::isel::{HelperId, Lowered, ModuleInfo};
@@ -32,6 +33,8 @@ const X17: Gpr = Gpr::IP1;
 pub struct EmitOutput {
     pub asm: AsmOutput,
     pub invoke_sites: Vec<ResolvedInvokeSite>,
+    /// Sorted, deduplicated byte offsets of every emitted non-`Invoke` `bl`/`blr` in `[0, code_end)`.
+    pub non_invoke_call_offsets: Vec<u32>,
     pub epilog_offsets: Vec<u32>,
     pub prolog_setup_nops: usize,
     pub inst_offsets: Vec<(u32, u32)>,
@@ -70,6 +73,7 @@ struct Emitter<'a> {
     resolved_target: Vec<usize>,
     next_emitted: Vec<Option<usize>>,
     invoke_sites: Vec<(Label, Label, BlockId, MBlock)>,
+    non_invoke_call_labels: Vec<Label>,
     epilog_labels: Vec<Label>,
     slow_epilog_spans: Vec<(Label, Label)>,
     post_index: Vec<Option<i16>>,
@@ -191,6 +195,7 @@ pub fn emit_function_with_opt(
         resolved_target: resolved_target.clone(),
         next_emitted,
         invoke_sites: Vec::new(),
+        non_invoke_call_labels: Vec::new(),
         epilog_labels: Vec::new(),
         slow_epilog_spans: Vec::new(),
         post_index: pi_plan.post_index,
@@ -275,6 +280,7 @@ pub fn emit_function_with_opt(
 
     let labels = e.labels;
     let pending_invokes = e.invoke_sites;
+    let non_invoke_call_labels = e.non_invoke_call_labels;
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
     let has_jump_table = e.has_jump_table;
@@ -302,6 +308,13 @@ pub fn emit_function_with_opt(
             }
         })
         .collect();
+
+    let mut non_invoke_call_offsets: Vec<u32> = non_invoke_call_labels
+        .into_iter()
+        .filter_map(|lbl| asm.label_offset(lbl))
+        .collect();
+    non_invoke_call_offsets.sort_unstable();
+    non_invoke_call_offsets.dedup();
 
     let epilog_offsets: Vec<u32> = epilog_labels
         .into_iter()
@@ -333,6 +346,7 @@ pub fn emit_function_with_opt(
     Ok(EmitOutput {
         asm,
         invoke_sites,
+        non_invoke_call_offsets,
         epilog_offsets,
         prolog_setup_nops,
         inst_offsets,
@@ -484,6 +498,7 @@ impl Emitter<'_> {
         }
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
+        let mut probe_call_lbl: Option<Label> = None;
         if self.layout.needs_probe() {
             if self.layout.os == Os::Windows {
                 // Windows ARM64 probe protocol (spec 05 §7.1):
@@ -493,7 +508,10 @@ impl Emitter<'_> {
                 for i in seq.iter() {
                     a.emit(*i);
                 }
+                let lbl = a.new_label();
+                a.bind(lbl);
                 a.bl_sym(chkstk, 0);
+                probe_call_lbl = Some(lbl);
                 setup_nops = seq.len() + 1;
                 a.emit(A64Inst::AddSubExtended {
                     op: AddSubOp::Sub,
@@ -510,7 +528,10 @@ impl Emitter<'_> {
                 for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
                     a.emit(*i);
                 }
+                let lbl = a.new_label();
+                a.bind(lbl);
                 a.bl_sym(chkstk, 0);
+                probe_call_lbl = Some(lbl);
                 for i in materialize_imm64(X17, total, Size::X).iter() {
                     a.emit(*i);
                 }
@@ -558,6 +579,9 @@ impl Emitter<'_> {
             // `and` (immediate) reads XZR for register 31, so go through x17.
             a.emit(A64Inst::mov(Size::X, X17, Gpr::SP));
             a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, Gpr::SP, X17, mask).expect("alignment mask"));
+        }
+        if let Some(call_lbl) = probe_call_lbl {
+            self.non_invoke_call_labels.push(call_lbl);
         }
         setup_nops
     }
@@ -693,7 +717,17 @@ impl Emitter<'_> {
     // ------------------------------------------------------------- helpers
 
     #[inline]
+    fn record_non_invoke_call(&mut self) {
+        let lbl = self.a.new_label();
+        self.a.bind(lbl);
+        self.non_invoke_call_labels.push(lbl);
+    }
+
+    #[inline]
     fn emit_a64(&mut self, inst: A64Inst) {
+        if is_a64_call(&inst) {
+            self.record_non_invoke_call();
+        }
         if a64_writes_x17_or_sp(&inst) {
             self.x17_sp_base = None;
         }
@@ -1136,7 +1170,33 @@ impl Emitter<'_> {
             }
             MKind::Tlv { sym } => {
                 self.x17_sp_base = None;
-                self.a.tlv_addr(*sym);
+                let x0 = Gpr::new(0);
+                let x8 = Gpr::new(8);
+                self.a.emit_reloc(
+                    A64Inst::Adrp { rd: x0, pages: 0 },
+                    RelocKind::TlvpLoadPage21,
+                    *sym,
+                    0,
+                );
+                self.a.emit_reloc(
+                    A64Inst::LoadStore {
+                        op: LdStOp::LdrX,
+                        rt: x0,
+                        rn: x0,
+                        mode: AddrMode::Scaled(0),
+                    },
+                    RelocKind::TlvpLoadPageOff12,
+                    *sym,
+                    0,
+                );
+                self.a.emit(A64Inst::LoadStore {
+                    op: LdStOp::LdrX,
+                    rt: x8,
+                    rn: x0,
+                    mode: AddrMode::Scaled(0),
+                });
+                self.record_non_invoke_call();
+                self.a.emit(A64Inst::Blr { rn: x8 });
             }
             MKind::TlsElfLe { sym } => {
                 self.x17_sp_base = None;
@@ -1205,6 +1265,7 @@ impl Emitter<'_> {
             MKind::Args | MKind::FixedDefs | MKind::Nop => {}
             MKind::Call { tgt } => {
                 self.x17_sp_base = None;
+                self.record_non_invoke_call();
                 match tgt {
                     CallTgt::Sym(s) => self.a.bl_sym(*s, 0),
                     CallTgt::Reg => {
@@ -2194,6 +2255,7 @@ impl Emitter<'_> {
 
         // len > 32: fallback to libc `memcpy(x0, x1, x2)` (`x0..x2` untouched).
         self.a.bind(slow);
+        self.record_non_invoke_call();
         self.a.bl_sym(sym, 0);
 
         self.a.bind(done);
@@ -2522,7 +2584,12 @@ impl Emitter<'_> {
         let asm_labels: Vec<Label> = (0..label_count).map(|_| self.a.new_label()).collect();
         for step in steps {
             match *step {
-                AsmStep::Raw(inst) => self.a.emit(inst),
+                AsmStep::Raw(inst) => {
+                    if is_a64_call(&inst) {
+                        self.record_non_invoke_call();
+                    }
+                    self.a.emit(inst);
+                }
                 AsmStep::Mrs { rt, reg } => {
                     let rt = self.resolve_asm_gpr(i, rt);
                     self.a.emit(A64Inst::Mrs { rt, reg });
@@ -3042,6 +3109,7 @@ impl Emitter<'_> {
                 }
                 AsmStep::Bl { label_slot } => {
                     let target = asm_labels[label_slot as usize];
+                    self.record_non_invoke_call();
                     self.a.bl(target);
                 }
                 AsmStep::Cbz {
@@ -3064,6 +3132,20 @@ impl Emitter<'_> {
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn is_a64_call(inst: &A64Inst) -> bool {
+    match *inst {
+        A64Inst::Bl { .. } | A64Inst::Blr { .. } => true,
+        A64Inst::RawWord(w) => {
+            (w & 0xFC00_0000) == 0x9400_0000
+                || (w & 0xFFFF_FC1F) == 0xD63F_0000
+                || (w & 0xFFFF_F81F) == 0xD63F_081F
+                || (w & 0xFFFF_F800) == 0xD73F_0800
+        }
+        _ => false,
     }
 }
 
@@ -4512,6 +4594,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
@@ -4608,6 +4691,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: pi_plan.post_index.clone(),
@@ -4843,6 +4927,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
@@ -5003,6 +5088,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
@@ -5173,6 +5259,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
@@ -5203,6 +5290,7 @@ mod tests {
             resolved_target: Vec::new(),
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             post_index: Vec::new(),
@@ -5373,5 +5461,120 @@ mod tests {
             encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, 512))
         );
         assert_eq!(lg_epilog, epilog);
+    }
+
+    #[test]
+    fn non_invoke_call_offsets_tracks_calls_and_tlv_and_excludes_invokes() {
+        let mut vc = VCode::default();
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Call {
+                tgt: CallTgt::Sym(SymRef(0)),
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: true,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Invoke {
+                tgt: CallTgt::Sym(SymRef(1)),
+                normal: 1,
+                unwind: 2,
+                unwind_ir: BlockId::new(2),
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: true,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Tlv { sym: SymRef(2) },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: true,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 2,
+            ..crate::vcode::VBlock::default()
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 2,
+            end: 4,
+            ..crate::vcode::VBlock::default()
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 4,
+            end: 5,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 0, 0, 0, 0, 0],
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let layout = FrameLayout {
+            frameless: true,
+            ..FrameLayout::default()
+        };
+        let emitted = emit_function_with_opt(
+            &mi,
+            &lowered,
+            &alloc,
+            &layout,
+            false,
+            0,
+            OptLevel::Default,
+        )
+        .expect("emit call/invoke/tlv");
+        assert_eq!(emitted.invoke_sites.len(), 1);
+        // Layout: bl(Call) @ 0, bl(Invoke) @ 4, adrp/ldr/ldr/blr(Tlv) @ 8/12/16/20, ret @ 24, ret @ 28
+        assert_eq!(emitted.invoke_sites[0].start, 4);
+        assert_eq!(emitted.invoke_sites[0].length, 4);
+        assert_eq!(emitted.non_invoke_call_offsets, vec![0, 20]);
     }
 }

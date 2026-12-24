@@ -666,8 +666,9 @@ fn compile_one(
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()
         && let Some(pers_sym) = lowered.itanium_personality
     {
-        let lsda = unwind::build_itanium_lsda(
+        let lsda = unwind::build_itanium_lsda_with_calls(
             &emitted.invoke_sites,
+            &emitted.non_invoke_call_offsets,
             &lowered.itanium_landing_pads,
             emitted.code_end,
         );

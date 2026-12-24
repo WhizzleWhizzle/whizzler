@@ -467,8 +467,39 @@ fn intern_lsda_filter(
 /// Builds a `wz_obj::ItaniumLsda` from resolved invoke call sites and landing-pad descriptors,
 /// covering all non-invoke gaps in `[0..code_end)` with `landing_pad = 0` entries so ordinary
 /// calls continue unwinding instead of aborting.
+///
+/// This legacy entry point does not receive non-invoke `bl`/`blr` offsets, so it conservatively
+/// skips coalescing; prefer [`build_itanium_lsda_with_calls`] when those offsets are available.
 pub fn build_itanium_lsda(
     sites: &[ResolvedInvokeSite],
+    landing_pads: &[(BlockId, ItaniumLpDesc)],
+    code_end: u32,
+) -> ItaniumLsda {
+    build_itanium_lsda_impl(sites, None, landing_pads, code_end)
+}
+
+/// Builds a `wz_obj::ItaniumLsda` from resolved invoke call sites, sorted non-invoke `bl`/`blr`
+/// byte offsets, and landing-pad descriptors.
+///
+/// Consecutive invoke sites sharing the same non-zero `(landing_pad, action)` are coalesced into
+/// a single entry whenever no offset in `non_invoke_call_offsets` lies in `[prev_end, cs.start)`,
+/// avoiding redundant `lp = 0` gap entries while keeping `[0..code_end)` contiguously covered.
+pub fn build_itanium_lsda_with_calls(
+    sites: &[ResolvedInvokeSite],
+    non_invoke_call_offsets: &[u32],
+    landing_pads: &[(BlockId, ItaniumLpDesc)],
+    code_end: u32,
+) -> ItaniumLsda {
+    debug_assert!(
+        non_invoke_call_offsets.windows(2).all(|w| w[0] <= w[1]),
+        "non_invoke_call_offsets must be sorted"
+    );
+    build_itanium_lsda_impl(sites, Some(non_invoke_call_offsets), landing_pads, code_end)
+}
+
+fn build_itanium_lsda_impl(
+    sites: &[ResolvedInvokeSite],
+    non_invoke_call_offsets: Option<&[u32]>,
     landing_pads: &[(BlockId, ItaniumLpDesc)],
     code_end: u32,
 ) -> ItaniumLsda {
@@ -537,6 +568,26 @@ pub fn build_itanium_lsda(
     let mut call_sites: Vec<ItaniumCallSite> = Vec::with_capacity(invoke_sites.len() * 2 + 1);
     let mut cursor = 0u32;
     for cs in invoke_sites {
+        let cs_end = cs.start.saturating_add(cs.length);
+        if let Some(non_invokes) = non_invoke_call_offsets
+            && let Some(prev) = call_sites.last_mut()
+            && prev.landing_pad != 0
+            && prev.landing_pad == cs.landing_pad
+            && prev.action == cs.action
+        {
+            let prev_end = prev.start.saturating_add(prev.length);
+            if cs.start >= prev_end {
+                let idx = non_invokes.partition_point(|&off| off < prev_end);
+                let has_intervening = non_invokes
+                    .get(idx)
+                    .is_some_and(|&off| off < cs.start);
+                if !has_intervening {
+                    prev.length = cs_end.saturating_sub(prev.start);
+                    cursor = cursor.max(cs_end);
+                    continue;
+                }
+            }
+        }
         if cs.start > cursor {
             call_sites.push(ItaniumCallSite {
                 start: cursor,
@@ -545,8 +596,7 @@ pub fn build_itanium_lsda(
                 action: 0,
             });
         }
-        let end = cs.start.saturating_add(cs.length);
-        cursor = cursor.max(end);
+        cursor = cursor.max(cs_end);
         call_sites.push(cs);
     }
     if cursor < code_end {
@@ -973,5 +1023,210 @@ mod tests {
         assert!(!uses_unified_single_sp_frame(&win, win.os));
         assert!(!uses_parallel_frame(&win));
         assert!(matches!(frame_cfi(&win)[1], CfiOp::DefCfaOffset(16)));
+    }
+
+    fn cleanup_lp(bb: u32) -> (BlockId, ItaniumLpDesc) {
+        (
+            BlockId::new(bb),
+            ItaniumLpDesc {
+                is_cleanup: true,
+                clauses: Vec::new(),
+            },
+        )
+    }
+
+    fn catch_all_lp(bb: u32) -> (BlockId, ItaniumLpDesc) {
+        (
+            BlockId::new(bb),
+            ItaniumLpDesc {
+                is_cleanup: false,
+                clauses: vec![ItaniumLpClause::Catch(None)],
+            },
+        )
+    }
+
+    fn assert_contiguous_coverage(lsda: &ItaniumLsda, code_end: u32) {
+        let mut cursor = 0u32;
+        for cs in &lsda.call_sites {
+            assert_eq!(cs.start, cursor, "LSDA call_sites must be contiguous");
+            cursor = cursor.saturating_add(cs.length);
+        }
+        assert_eq!(cursor, code_end, "LSDA call_sites must cover [0..code_end)");
+    }
+
+    #[test]
+    fn lsda_coalesces_consecutive_invokes_with_same_lp_and_action() {
+        let sites = vec![
+            ResolvedInvokeSite {
+                start: 16,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+            // Adjacent to previous site (`20 == 16 + 4`).
+            ResolvedInvokeSite {
+                start: 20,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+            // Separated by non-call instructions (`[24..40)` has no non-invoke `bl`/`blr`).
+            ResolvedInvokeSite {
+                start: 40,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+        ];
+        let lps = vec![cleanup_lp(1)];
+        let lsda = build_itanium_lsda_with_calls(&sites, &[8, 48], &lps, 64);
+        assert_contiguous_coverage(&lsda, 64);
+        assert_eq!(
+            lsda.call_sites,
+            vec![
+                ItaniumCallSite {
+                    start: 0,
+                    length: 16,
+                    landing_pad: 0,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 16,
+                    length: 28,
+                    landing_pad: 120,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 44,
+                    length: 20,
+                    landing_pad: 0,
+                    action: 0,
+                },
+            ]
+        );
+
+        // Legacy 3-arg entry point stays conservative (no coalescing without call offsets).
+        let legacy = build_itanium_lsda(&sites, &lps, 64);
+        assert_contiguous_coverage(&legacy, 64);
+        assert_eq!(
+            legacy.call_sites.iter().filter(|cs| cs.landing_pad == 120).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn lsda_does_not_coalesce_across_intervening_non_invoke_call() {
+        let sites = vec![
+            ResolvedInvokeSite {
+                start: 16,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+            ResolvedInvokeSite {
+                start: 32,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+            ResolvedInvokeSite {
+                start: 48,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+        ];
+        let lps = vec![cleanup_lp(1)];
+        // Calls at exact gap boundaries `20 == prev_end` and `44 == cs.start - 4` must both block coalescing.
+        let lsda = build_itanium_lsda_with_calls(&sites, &[20, 44], &lps, 64);
+        assert_contiguous_coverage(&lsda, 64);
+        assert_eq!(
+            lsda.call_sites,
+            vec![
+                ItaniumCallSite {
+                    start: 0,
+                    length: 16,
+                    landing_pad: 0,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 16,
+                    length: 4,
+                    landing_pad: 120,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 20,
+                    length: 12,
+                    landing_pad: 0,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 32,
+                    length: 4,
+                    landing_pad: 120,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 36,
+                    length: 12,
+                    landing_pad: 0,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 48,
+                    length: 4,
+                    landing_pad: 120,
+                    action: 0,
+                },
+                ItaniumCallSite {
+                    start: 52,
+                    length: 12,
+                    landing_pad: 0,
+                    action: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn lsda_does_not_coalesce_different_landing_pad_or_action() {
+        let sites = vec![
+            ResolvedInvokeSite {
+                start: 16,
+                length: 4,
+                landing_pad: 100,
+                unwind_ir: BlockId::new(1),
+            },
+            // Same action (0), different landing pad (120).
+            ResolvedInvokeSite {
+                start: 24,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(1),
+            },
+            // Same landing pad (120), different action (catch-all != cleanup).
+            ResolvedInvokeSite {
+                start: 32,
+                length: 4,
+                landing_pad: 120,
+                unwind_ir: BlockId::new(2),
+            },
+        ];
+        let lps = vec![cleanup_lp(1), catch_all_lp(2)];
+        let lsda = build_itanium_lsda_with_calls(&sites, &[], &lps, 48);
+        assert_contiguous_coverage(&lsda, 48);
+        let invoke_entries: Vec<&ItaniumCallSite> = lsda
+            .call_sites
+            .iter()
+            .filter(|cs| cs.landing_pad != 0)
+            .collect();
+        assert_eq!(invoke_entries.len(), 3);
+        assert_eq!(invoke_entries[0].landing_pad, 100);
+        assert_eq!(invoke_entries[0].action, 0);
+        assert_eq!(invoke_entries[1].landing_pad, 120);
+        assert_eq!(invoke_entries[1].action, 0);
+        assert_eq!(invoke_entries[2].landing_pad, 120);
+        assert_ne!(invoke_entries[2].action, 0);
     }
 }
