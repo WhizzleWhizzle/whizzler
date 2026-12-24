@@ -819,16 +819,12 @@ impl BuildErrand<'_> {
             _ => None,
         };
         let auto_dev_lazy = false;
+        let mut wholelib_noted = false;
         if !user_lazy {
             let wasm_target = targets.iter().any(|t| t.starts_with("wasm32-"));
             let unwinding_target = wasm_target || targets.iter().any(|t| t.ends_with("-windows-msvc") && !is_v2_engine && !policy.eh);
-            let noted = wholelib_note.as_deref().is_some_and(|n| {
-                let exists = n.is_file();
-                if exists {
-                    let _ = std::fs::File::options().append(true).open(n).and_then(|f| f.set_modified(SystemTime::now()));
-                }
-                exists
-            });
+            let noted = wholelib_note.as_deref().is_some_and(|n| n.is_file());
+            wholelib_noted = noted;
             // §4.2: an rlib published by a build in lazy/LTO mode must carry its native code.
             let lazy_mode = plugin.is_some()
                 && (env
@@ -991,6 +987,13 @@ impl BuildErrand<'_> {
                 }
             }
             replay_env_path = Some(shaped_path);
+        }
+
+        // Deferred until after early whole-tree replay so warm replays skip the metadata write.
+        if wholelib_noted
+            && let Some(n) = wholelib_note.as_deref()
+        {
+            let _ = std::fs::File::options().append(true).open(n).and_then(|f| f.set_modified(SystemTime::now()));
         }
 
         // Deferred until early replay misses so warm replays skip the `build/` scan.

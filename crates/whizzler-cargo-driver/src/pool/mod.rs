@@ -308,7 +308,10 @@ fn muster_daemon(job: &CrewJob<'_>) -> Option<(PathBuf, PathBuf)> {
     let whizzlerd = launch::seek_whizzlerd(job.explicit_exe, job.self_exe, job.home)?;
     let loaded = launch::plugin_loaded_by(&whizzlerd)?;
     let same_file = loaded.as_path() == job.plugin
-        || std::fs::canonicalize(&loaded).ok() == std::fs::canonicalize(job.plugin).ok();
+        || matches!(
+            (std::fs::canonicalize(&loaded), std::fs::canonicalize(job.plugin)),
+            (Ok(a), Ok(b)) if a == b
+        );
     if !same_file && crate::toolchain::engine_id_of(&loaded, job.home).as_deref() != Some(job.engine_id) {
         return None;
     }

@@ -124,10 +124,13 @@ pub fn take_berth(home: &Path, lane: Lane, order: &[u8]) -> Option<BerthHold> {
 
 /// Returns whether `files` appears to host a live worker whose badge matches `mark`.
 fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
+    if !files.rendezvous.exists() {
+        return false;
+    }
     let Some((found_mark, pid)) = read_badge(&files.badge) else {
         return false;
     };
-    if found_mark != mark || !files.rendezvous.exists() {
+    if found_mark != mark {
         return false;
     }
     #[cfg(unix)]

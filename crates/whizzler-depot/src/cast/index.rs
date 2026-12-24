@@ -29,7 +29,7 @@ const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
 const EXT_INTENT_TO_ADD: u16 = 1 << 13;
-const PARALLEL_FROM_COUNT: usize = 256;
+const PARALLEL_FROM_COUNT: usize = 1024;
 const SMALL_PARALLEL_UNTIL_COUNT: usize = 4096;
 const SMALL_HASH_THREADS_COUNT: usize = 4;
 const HASH_THREADS_COUNT: usize = 16;
@@ -1683,6 +1683,7 @@ pub(crate) mod tests {
 
     #[test]
     fn index_worker_pool_caps_threads_by_entry_count() {
+        assert_eq!(PARALLEL_FROM_COUNT, 1024);
         assert_eq!(worker_thread_count(1024, 16), 4);
         assert_eq!(worker_thread_count(1024, 2), 2);
         assert_eq!(worker_thread_count(4095, 16), 4);

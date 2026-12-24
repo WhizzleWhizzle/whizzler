@@ -124,6 +124,48 @@ pub fn digest_file_memoized(path: &Path) -> std::io::Result<(HexKey, u64)> {
     digest_file_memoized_in(path, session_digest_memo_dir(), SESSION_DIGEST_MEMO_MIN_BYTES)
 }
 
+/// Computes `path`'s SHA-256 digest using only the process-local in-memory memo,
+/// skipping on-disk `<dev>-<ino>.sha` reads and temp+rename writes (for freshly
+/// produced crate outputs that are never shared build inputs).
+pub fn digest_file_process_memoized(path: &Path) -> std::io::Result<(HexKey, u64)> {
+    digest_file_memoized_in(path, None, u64::MAX)
+}
+
+#[cfg(unix)]
+fn digest_regular_unfollowed(path: &Path) -> std::io::Result<(HexKey, u64, DigestStamp, DigestStamp)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use wz_runtime::conductor::sha256::Sha256;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let open_meta = file.metadata()?;
+    if !open_meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let open_stamp = DigestStamp::of(&open_meta);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let after_meta = file.metadata()?;
+    if !after_meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    Ok((HexKey::from_digest(&hasher.finish()), total, open_stamp, DigestStamp::of(&after_meta)))
+}
+
 fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes: u64) -> std::io::Result<(HexKey, u64)> {
     let meta = std::fs::symlink_metadata(path)?;
     // Only memoize regular files; symlinks and special files fall straight through to
@@ -132,26 +174,30 @@ fn digest_file_memoized_in(path: &Path, memo_dir: Option<&Path>, min_disk_bytes:
         return digest_file(path);
     }
     let stamp = DigestStamp::of(&meta);
-    if stamp.ino != 0
-        && let Some(hit) = process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).get(&stamp).copied()
-    {
+    if stamp.ino == 0 {
+        return digest_file(path);
+    }
+    if let Some(hit) = process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).get(&stamp).copied() {
         return Ok((hit, stamp.len));
     }
-    if stamp.ino != 0
-        && stamp.len >= min_disk_bytes
+    if stamp.len >= min_disk_bytes
         && let Some(dir) = memo_dir
         && let Some(hit) = read_session_memo(dir, stamp)
     {
         process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).insert(stamp, hit);
         return Ok((hit, stamp.len));
     }
-    let (sha, len) = digest_file(path)?;
-    if stamp.ino != 0
-        && len == stamp.len
-        && let Ok(after_meta) = std::fs::symlink_metadata(path)
-        && after_meta.file_type().is_file()
-        && DigestStamp::of(&after_meta) == stamp
-    {
+    #[cfg(unix)]
+    let (sha, len, stable) = {
+        let (sha, len, open_stamp, after_stamp) = digest_regular_unfollowed(path)?;
+        (sha, len, len == stamp.len && open_stamp == stamp && after_stamp == stamp)
+    };
+    #[cfg(not(unix))]
+    let (sha, len, stable) = {
+        let (sha, len) = digest_file(path)?;
+        (sha, len, len == stamp.len)
+    };
+    if stable {
         process_digest_memo().lock().unwrap_or_else(|p| p.into_inner()).insert(stamp, sha);
         if stamp.len >= min_disk_bytes
             && let Some(dir) = memo_dir
@@ -1089,6 +1135,20 @@ mod tests {
         assert!(
             digest_file_memoized_in(&link, Some(&memo_dir), 0).is_err(),
             "symlinks must fall through to digest_file and be rejected even when target is memoized"
+        );
+
+        // Process-only memo skips on-disk `.sha` writes even for large freshly produced outputs.
+        let fresh_out = base.join("fresh-lib.rlib");
+        std::fs::write(&fresh_out, vec![b'F'; SESSION_DIGEST_MEMO_MIN_BYTES as usize]).unwrap();
+        let fresh_stamp = DigestStamp::of(&std::fs::metadata(&fresh_out).unwrap());
+        let (fresh_sha, fresh_len) = digest_file_process_memoized(&fresh_out).unwrap();
+        assert_eq!(fresh_len, SESSION_DIGEST_MEMO_MIN_BYTES);
+        assert_eq!(fresh_sha, digest_file(&fresh_out).unwrap().0);
+        assert_eq!(read_session_memo(&memo_dir, fresh_stamp), None);
+        assert!(!memo_dir.join(format!("{:x}-{:x}.sha", fresh_stamp.dev, fresh_stamp.ino)).exists());
+        assert_eq!(
+            process_digest_memo().lock().unwrap().get(&fresh_stamp).copied(),
+            Some(fresh_sha)
         );
 
         let _ = std::fs::remove_dir_all(&base);

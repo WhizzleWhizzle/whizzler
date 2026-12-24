@@ -36,7 +36,7 @@ use self::codec::{
     SeenPrint, BUILD_DIR, CAST_RECORD_LIMIT_BYTES, DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
-use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop, StatSeed};
+use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, print_of_with_max_mtime, seen_path, SeenScope, SeenStop, StatSeed};
 use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
 use self::key::{
     bound_key, cargo_config_files, cargo_config_files_from, config_arg_contents, portable_key, registry_class,
@@ -74,7 +74,7 @@ const CAST_SNAPSHOT_META_MAGIC: &[u8; 8] = b"WZSS\x01\0\0\0";
 pub(crate) const CAST_SNAPSHOT_META_BYTES: usize = 96;
 const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
 const RESTORE_THREADS_COUNT: usize = 8;
-const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 16;
+const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 128;
 const INPUT_CHECK_THREADS_COUNT: usize = 4;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
@@ -503,10 +503,27 @@ impl Depot {
         let rel_cwd = rel_cwd.to_str().ok_or("a path is not valid UTF-8")?.replace('\\', "/");
 
         let yard = match TARGET_DIR_VARS.iter().find_map(|v| env_of(env, v).filter(|x| !x.is_empty())) {
-            Some(dir) => crate::fsguard::lexical_normalise(&cwd.join(dir)),
-            None => tree_top.join(DEFAULT_YARD_LEAF),
+            Some(dir) => {
+                let raw = crate::fsguard::lexical_normalise(&cwd.join(dir));
+                std::fs::canonicalize(&raw).unwrap_or_else(|_| canonical_longest_existing(&raw))
+            }
+            None => {
+                let raw = tree_top.join(DEFAULT_YARD_LEAF);
+                match std::fs::canonicalize(&raw) {
+                    Ok(real) => real,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && matches!(
+                                std::fs::symlink_metadata(&raw),
+                                Err(m) if m.kind() == std::io::ErrorKind::NotFound
+                            ) =>
+                    {
+                        raw
+                    }
+                    Err(_) => canonical_longest_existing(&raw),
+                }
+            }
         };
-        let yard = std::fs::canonicalize(&yard).unwrap_or_else(|_| canonical_longest_existing(&yard));
         let mut shelf = yard.clone();
         if let Some(target) = req.targets.first() {
             shelf.push(target);
@@ -1064,7 +1081,8 @@ impl Depot {
 
     /// Validates `record.seen` and `record.external`, using `CastStatCache` when
     /// `!verify` and returning `(tally, max_seen_mtime_ns)` (`Some(i128::MIN)` when empty;
-    /// `None` if any input is a symlink, directory, or verified with `verify == true`).
+    /// `None` if any input is a symlink, contains a symlinked/unreadable directory entry,
+    /// or is verified with `verify == true`).
     fn check_cast_inputs_with_max_mtime(
         &self,
         plan: &CastPlan,
@@ -1138,11 +1156,15 @@ impl Depot {
                 };
                 return Ok(OneCheck { stat_hit: false, hashed: true, mtime_ns, seed });
             }
-            let mtime_ns = if verify || matches!(expected, SeenPrint::Dir(_)) {
-                None
-            } else {
-                Some(i128::MIN)
-            };
+            if !verify && matches!(expected, SeenPrint::Dir(_)) {
+                let (actual, dir_max_mtime) =
+                    print_of_with_max_mtime(&path, &plan.yard).map_err(|_| cast_refused_input(label))?;
+                if &actual != expected {
+                    return Err(cast_refused_input(label));
+                }
+                return Ok(OneCheck { stat_hit: false, hashed: false, mtime_ns: dir_max_mtime, seed: None });
+            }
+            let mtime_ns = if verify { None } else { Some(i128::MIN) };
             let hashed = matches!(expected, SeenPrint::File(_));
             if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
                 return Err(cast_refused_input(label));
@@ -1913,8 +1935,7 @@ fn cast_snapshot_key(
     HexKey::from_digest(&h.finish())
 }
 
-#[cfg(target_os = "macos")]
-fn system_time_to_ns(t: SystemTime) -> Option<i128> {
+pub(crate) fn system_time_to_ns(t: SystemTime) -> Option<i128> {
     match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => i128::try_from(d.as_nanos()).ok(),
         Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),
@@ -2308,7 +2329,7 @@ impl Depot {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return SnapshotOutcome::Fallback,
         }
-        if crate::cow::clone_dir_parallel_or_fail(&snapshot_dir, &plan.shelf).is_err() {
+        if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
             return SnapshotOutcome::Fallback;
         }
         let t_after_clone = tracing.then(Instant::now);
@@ -4340,12 +4361,15 @@ mod tests {
             env: Vec::new(),
             artifacts: Vec::new(),
         };
+        // 132 entries exercises the parallel path (`>= INPUT_CHECK_PARALLEL_FROM_COUNT`).
+        let count = 132usize;
+        assert!(count >= INPUT_CHECK_PARALLEL_FROM_COUNT);
         let mut expected_max_mtime: Option<i128> = None;
-        for i in 0..20usize {
-            let file = ext_dir.join(format!("in-{i:02}.rs"));
+        for i in 0..count {
+            let file = ext_dir.join(format!("in-{i:03}.rs"));
             let body = format!("pub const V: usize = {i};\n");
             std::fs::write(&file, body.as_bytes()).unwrap();
-            let mtime = past + std::time::Duration::from_secs(i as u64);
+            let mtime = past + std::time::Duration::from_secs((i % 30) as u64);
             let _ = crate::fsguard::set_mtime_unfollowed(&file, mtime);
             let stamp = regular_inode_stamp(&file, SystemTime::now()).expect("stamp").0;
             expected_max_mtime = Some(expected_max_mtime.map_or(stamp.mtime_ns, |cur| cur.max(stamp.mtime_ns)));
@@ -4357,12 +4381,12 @@ mod tests {
         #[cfg(all(not(target_os = "macos"), not(windows)))]
         std::thread::sleep(std::time::Duration::from_millis(40));
 
-        // First parallel pass hashes all 20 quiesced files and persists the binary sidecar.
+        // First parallel pass hashes all 132 quiesced files and persists the binary sidecar.
         let (first_tally, first_max) = s
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
             .expect("first parallel check");
-        assert_eq!(first_tally, StatCheckTally { stat_hits: 0, hashed: 20 });
+        assert_eq!(first_tally, StatCheckTally { stat_hits: 0, hashed: count });
         assert_eq!(first_max, expected_max_mtime);
 
         // Second parallel pass hits every entry from the binary sidecar with zero hashes.
@@ -4370,20 +4394,43 @@ mod tests {
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
             .expect("warm parallel check");
-        assert_eq!(warm_tally, StatCheckTally { stat_hits: 20, hashed: 0 });
+        assert_eq!(warm_tally, StatCheckTally { stat_hits: count, hashed: 0 });
         assert_eq!(warm_max, expected_max_mtime);
+
+        // Small subset (< INPUT_CHECK_PARALLEL_FROM_COUNT) takes the sequential path identically.
+        let mut small_record = record.clone();
+        small_record.external.truncate(20);
+        assert!(small_record.external.len() < INPUT_CHECK_PARALLEL_FROM_COUNT);
+        let (seq_tally, seq_max) = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &small_record, false)
+            .expect("sequential subset check");
+        assert_eq!(seq_tally, StatCheckTally { stat_hits: 20, hashed: 0 });
+        assert_eq!(seq_max, Some(
+            small_record
+                .external
+                .iter()
+                .map(|e| regular_inode_stamp(Path::new(&e.path), SystemTime::now()).unwrap().0.mtime_ns)
+                .max()
+                .unwrap()
+        ));
 
         // `verify == true` bypasses the stat cache and clears `max_mtime_ns`.
         let (ver_tally, ver_max) = s
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, true)
             .expect("verified parallel check");
-        assert_eq!(ver_tally, StatCheckTally { stat_hits: 0, hashed: 20 });
+        assert_eq!(ver_tally, StatCheckTally { stat_hits: 0, hashed: count });
         assert_eq!(ver_max, None);
 
-        // A `SeenPrint::Dir` input forces `max_mtime_ns` to `None`.
+        // A plain `SeenPrint::Dir` input preserves `Some(max_mtime_ns)` instead of poisoning.
         let dir_in = ext_dir.join("dir-input");
         std::fs::create_dir_all(&dir_in).unwrap();
+        let dir_file = dir_in.join("asset.txt");
+        std::fs::write(&dir_file, b"asset").unwrap();
+        let _ = crate::fsguard::set_mtime_unfollowed(&dir_file, past);
+        let _ = crate::fsguard::set_mtime_unfollowed(&dir_in, past);
+        let expected_dir_mtime = system_time_to_ns(std::fs::metadata(&dir_in).unwrap().modified().unwrap()).unwrap();
         let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard).expect("dir print") else {
             panic!("expected dir print");
         };
@@ -4396,14 +4443,35 @@ mod tests {
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_dir, false)
             .expect("dir check");
-        assert_eq!(dir_tally, StatCheckTally { stat_hits: 20, hashed: 0 });
-        assert_eq!(dir_max, None);
+        assert_eq!(dir_tally, StatCheckTally { stat_hits: count, hashed: 0 });
+        assert_eq!(dir_max, expected_max_mtime.map(|m| m.max(expected_dir_mtime)));
+
+        // A `SeenPrint::Dir` containing a symlink fails closed and poisons `max_mtime_ns` to `None`.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("asset.txt", dir_in.join("sym")).unwrap();
+            let SeenPrint::Dir(sym_dir_key) = print_of(&dir_in, &plan.yard).expect("sym dir print") else {
+                panic!("expected dir print");
+            };
+            let mut with_sym_dir = record.clone();
+            with_sym_dir.external.push(SeenInput {
+                path: dir_in.to_string_lossy().into_owned(),
+                print: SeenPrint::Dir(sym_dir_key),
+            });
+            let (sym_dir_tally, sym_dir_max) = s
+                .depot
+                .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_sym_dir, false)
+                .expect("sym dir check");
+            assert_eq!(sym_dir_tally, StatCheckTally { stat_hits: count, hashed: 0 });
+            assert_eq!(sym_dir_max, None);
+            std::fs::remove_file(dir_in.join("sym")).unwrap();
+        }
 
         // A symlink input forces `max_mtime_ns` to `None`.
         #[cfg(unix)]
         {
             let link_in = ext_dir.join("link-input.rs");
-            std::os::unix::fs::symlink(ext_dir.join("in-00.rs"), &link_in).unwrap();
+            std::os::unix::fs::symlink(ext_dir.join("in-000.rs"), &link_in).unwrap();
             let link_print = print_of(&link_in, &plan.yard).expect("link print");
             let mut with_link = record.clone();
             with_link.external.push(SeenInput {
@@ -4414,12 +4482,12 @@ mod tests {
                 .depot
                 .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_link, false)
                 .expect("link check");
-            assert_eq!(link_tally, StatCheckTally { stat_hits: 20, hashed: 1 });
+            assert_eq!(link_tally, StatCheckTally { stat_hits: count, hashed: 1 });
             assert_eq!(link_max, None);
         }
 
         // Same-size edit with preserved mtime on one file is caught and fails closed.
-        let edited = ext_dir.join("in-07.rs");
+        let edited = ext_dir.join("in-007.rs");
         let orig_mtime = past + std::time::Duration::from_secs(7);
         std::fs::write(&edited, b"pub const V: usize = 9;\n").unwrap();
         let _ = crate::fsguard::set_mtime_unfollowed(&edited, orig_mtime);
@@ -4427,7 +4495,7 @@ mod tests {
             .depot
             .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
             .unwrap_err();
-        assert!(err.contains("in-07.rs"), "unexpected error: {err}");
+        assert!(err.contains("in-007.rs"), "unexpected error: {err}");
 
         // Multiple expected digests for the same path survive binary encode/decode.
         let mut multi = CastStatCache::default();
@@ -4443,5 +4511,84 @@ mod tests {
         assert_eq!(round.get(&shared, &d1), Some(s1));
         assert_eq!(round.get(&shared, &d2), Some(s2));
         assert_eq!(round.get(&shared, &crate::hexkey::hash_of_bytes(b"three").digest()), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cast_snapshot_skips_mtime_refresh_for_old_seen_dir_and_refreshes_on_touch() {
+        if clones_switched_off() {
+            return;
+        }
+        let s = scene("cast-snapshot-seen-dir");
+        let assets = s.scratch.join("outside/assets");
+        let asset_file = assets.join("sub/theme.txt");
+        std::fs::create_dir_all(asset_file.parent().unwrap()).unwrap();
+        std::fs::write(&asset_file, b"theme-v1").unwrap();
+        let plan = s.plan().expect("plans");
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"\x7fELF dir-seen");
+        let dep_info = format!(
+            "{}: {} {}\n\n{}:\n",
+            shelf.join("app").display(),
+            s.repo.join("src/main.rs").display(),
+            assets.display(),
+            s.repo.join("src/main.rs").display(),
+        );
+        crate::testkit::sow_files(
+            shelf,
+            &[
+                ("app.d", dep_info.as_bytes()),
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+            ],
+        );
+        let past = SystemTime::now() - std::time::Duration::from_secs(30);
+        for p in [
+            s.repo.join("src/main.rs"),
+            s.repo.join("Cargo.toml"),
+            s.repo.join("Cargo.lock"),
+            asset_file.clone(),
+            assets.join("sub"),
+            assets.clone(),
+        ] {
+            crate::fsguard::set_mtime_unfollowed(&p, past).unwrap();
+        }
+        git(&s.repo, &["update-index", "--refresh"]);
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/HEAD"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&s.repo.join(".git/index"), past).unwrap();
+
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        assert!(
+            found.record.seen.iter().chain(found.record.external.iter()).any(|i| matches!(i.print, SeenPrint::Dir(_))),
+            "expected recorded SeenPrint::Dir input"
+        );
+
+        // Older watched dir + files skip companion mtime refresh.
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay, replay.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: false }
+        ));
+
+        // Touching a file inside the watched dir (same bytes, newer mtime) triggers refresh.
+        let future = SystemTime::now() + std::time::Duration::from_secs(5);
+        crate::fsguard::set_mtime_unfollowed(&asset_file, future).unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay_touched = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay_touched, replay_touched.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, mtimes_refreshed: true }
+        ));
+
+        // Modifying file content inside the watched dir refuses the snapshot restore.
+        std::fs::write(&asset_file, b"theme-v2").unwrap();
+        std::fs::remove_dir_all(shelf).unwrap();
+        let replay_dirty = s.plan().expect("plans");
+        assert!(matches!(
+            s.depot.try_restore_cast_snapshot(&replay_dirty, replay_dirty.found.as_ref().unwrap()),
+            SnapshotOutcome::Refused(_)
+        ));
     }
 }
