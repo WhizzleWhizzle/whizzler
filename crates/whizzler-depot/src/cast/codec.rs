@@ -170,24 +170,30 @@ impl CastRecord {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
-        let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
-        let (last, middle) = lines.split_last()?;
-        let mut middle = middle.iter();
-        if *middle.next()? != CAST_HEADER {
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        let last = lines.next_back()?;
+        if lines.next()? != CAST_HEADER {
             return None;
         }
-        let tree = middle.next()?.strip_prefix("tree ")?;
+        let tree = lines.next()?.strip_prefix("tree ")?;
         if !is_tree_id(tree) {
             return None;
         }
         let mut record = CastRecord { tree: tree.to_string(), artifacts: Vec::new(), seen: Vec::new(), env: Vec::new(), external: Vec::new() };
         // 0 = art, 1 = seen, 2 = env, 3 = ext
         let mut phase = 0u8;
-        for line in middle {
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields.as_slice() {
-                ["art", flag, size, sha, rel] if phase == 0 => {
-                    let executable = match *flag {
+        for line in lines {
+            let mut fields = line.split(' ');
+            match fields.next()? {
+                "art" if phase == 0 => {
+                    let flag = fields.next()?;
+                    let size = fields.next()?;
+                    let sha = fields.next()?;
+                    let rel = fields.next()?;
+                    if fields.next().is_some() {
+                        return None;
+                    }
+                    let executable = match flag {
                         "x" => true,
                         "-" => false,
                         _ => return None,
@@ -198,12 +204,18 @@ impl CastRecord {
                     }
                     record.artifacts.push(CastArtifact { rel, key: HexKey::parse(sha)?, size: size.parse().ok()?, executable });
                 }
-                ["seen", kind, sha, path] if phase <= 1 && !record.artifacts.is_empty() => {
+                "seen" if phase <= 1 && !record.artifacts.is_empty() => {
+                    let kind = fields.next()?;
+                    let sha = fields.next()?;
+                    let path = fields.next()?;
+                    if fields.next().is_some() {
+                        return None;
+                    }
                     phase = 1;
-                    let print = match *kind {
+                    let print = match kind {
                         "file" => SeenPrint::File(HexKey::parse(sha)?),
                         "dir" => SeenPrint::Dir(HexKey::parse(sha)?),
-                        "gone" if *sha == "-" => SeenPrint::Gone,
+                        "gone" if sha == "-" => SeenPrint::Gone,
                         _ => return None,
                     };
                     let path = unescape_text(path)?;
@@ -212,17 +224,36 @@ impl CastRecord {
                     }
                     record.seen.push(SeenInput { path, print });
                 }
-                ["env", "set", name, value] if phase <= 2 && !record.artifacts.is_empty() => {
+                "env" if phase <= 2 && !record.artifacts.is_empty() => {
+                    let sub = fields.next()?;
+                    let name = fields.next()?;
                     phase = 2;
-                    record.env.push((unescape_text(name)?, Some(unescape_text(value)?)));
+                    match sub {
+                        "set" => {
+                            let value = fields.next()?;
+                            if fields.next().is_some() {
+                                return None;
+                            }
+                            record.env.push((unescape_text(name)?, Some(unescape_text(value)?)));
+                        }
+                        "unset" => {
+                            if fields.next().is_some() {
+                                return None;
+                            }
+                            record.env.push((unescape_text(name)?, None));
+                        }
+                        _ => return None,
+                    }
                 }
-                ["env", "unset", name] if phase <= 2 && !record.artifacts.is_empty() => {
-                    phase = 2;
-                    record.env.push((unescape_text(name)?, None));
-                }
-                ["ext", kind, sha, path] if !record.artifacts.is_empty() => {
+                "ext" if !record.artifacts.is_empty() => {
+                    let kind = fields.next()?;
+                    let sha = fields.next()?;
+                    let path = fields.next()?;
+                    if fields.next().is_some() {
+                        return None;
+                    }
                     phase = 3;
-                    let print = match *kind {
+                    let print = match kind {
                         "file" => SeenPrint::File(HexKey::parse(sha)?),
                         "dir" => SeenPrint::Dir(HexKey::parse(sha)?),
                         _ => return None,

@@ -932,6 +932,26 @@ impl Depot {
         if record.env.is_empty() {
             return Ok(());
         }
+        let matches_recorded = |now: Option<&OsStr>, recorded: &Option<String>| match (now, recorded) {
+            (None, None) => true,
+            (Some(val), Some(recorded)) => val.to_str() == Some(recorded.as_str()),
+            _ => false,
+        };
+        if record.env.len() <= 16 {
+            for (name, recorded) in &record.env {
+                let now = plan.cargo_env.iter().rev().find_map(|(k, v)| {
+                    #[cfg(not(windows))]
+                    let hit = k.as_os_str() == OsStr::new(name.as_str());
+                    #[cfg(windows)]
+                    let hit = k.to_str().is_some_and(|key| key.eq_ignore_ascii_case(name));
+                    hit.then_some(v.as_os_str())
+                });
+                if !matches_recorded(now, recorded) {
+                    return Err(cast_refused_env(name));
+                }
+            }
+            return Ok(());
+        }
         #[cfg(not(windows))]
         let env_map: HashMap<&str, &OsStr> = plan
             .cargo_env
@@ -949,12 +969,7 @@ impl Depot {
             let now = env_map.get(name.as_str()).copied();
             #[cfg(windows)]
             let now = env_map.get(&name.to_ascii_uppercase()).copied();
-            let same = match (now, recorded) {
-                (None, None) => true,
-                (Some(val), Some(recorded)) => val.to_str() == Some(recorded.as_str()),
-                _ => false,
-            };
-            if !same {
+            if !matches_recorded(now, recorded) {
                 return Err(cast_refused_env(name));
             }
         }
@@ -1832,7 +1847,8 @@ impl Depot {
         plan: &CastPlan,
         shelf_missing_yard_exists: bool,
     ) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
-        let (companion_digest, snapshot_safe, tree_mtimes_bytes) = self.snapshot_companion_state_digest(cast_key)?;
+        let (companion_digest, snapshot_safe, tree_mtimes_bytes) =
+            self.snapshot_companion_state_digest(cast_key, self.verify_reads())?;
         let direct_child_of_yard = plan.shelf.parent() == Some(plan.yard.as_path());
         let canonical_shelf = if shelf_missing_yard_exists
             && direct_child_of_yard
@@ -2094,7 +2110,7 @@ impl Depot {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return SnapshotOutcome::Fallback,
         }
-        if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
+        if crate::cow::clone_dir_parallel_or_fail(&snapshot_dir, &plan.shelf).is_err() {
             return SnapshotOutcome::Fallback;
         }
         let t_after_clone = tracing.then(Instant::now);
@@ -3192,9 +3208,13 @@ mod tests {
         let s = scene("cast-stat-cache");
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        if !cfg!(target_os = "macos") {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        #[cfg(windows)]
+        {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            let _ = crate::fsguard::set_mtime_unfollowed(&s.outside, past);
         }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
@@ -3249,9 +3269,14 @@ mod tests {
             "out_dir": out_dir,
         });
         listing.extend_from_slice(format!("{pkg_artifact}\n{script_exec}\n").as_bytes());
-        if !cfg!(target_os = "macos") {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        #[cfg(windows)]
+        {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            let _ = crate::fsguard::set_mtime_unfollowed(&s.outside, past);
+            let _ = crate::fsguard::set_mtime_unfollowed(&ext_file, past);
         }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
 
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         assert!(s.depot.cast_stat_sidecar_path(&plan.portable).is_file());
@@ -3283,9 +3308,13 @@ mod tests {
         let s = scene("cast-stat-verify");
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        if !cfg!(target_os = "macos") {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        #[cfg(windows)]
+        {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            let _ = crate::fsguard::set_mtime_unfollowed(&s.outside, past);
         }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
@@ -3314,9 +3343,13 @@ mod tests {
         std::fs::write(&ext_file, b"aa").unwrap();
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        if !cfg!(target_os = "macos") {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        #[cfg(windows)]
+        {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            let _ = crate::fsguard::set_mtime_unfollowed(&s.outside, past);
         }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         let mut record = s.depot.load_cast(&plan.portable).expect("stored").record;
         record.external.push(SeenInput {
@@ -3340,9 +3373,13 @@ mod tests {
         let s = scene("cast-stat-legacy-bin");
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        if !cfg!(target_os = "macos") {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        #[cfg(windows)]
+        {
+            let past = SystemTime::now() - Duration::from_secs(10);
+            let _ = crate::fsguard::set_mtime_unfollowed(&s.outside, past);
         }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
@@ -3976,5 +4013,115 @@ mod tests {
         assert!(!stored2.bound);
         assert_eq!(stored2.artifacts[0].key, real_key);
         assert!(s.depot.holds_bare(&real_key, updated.len() as u64));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clone_dir_parallel_matches_sequential_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn assert_trees_equal(a: &Path, b: &Path) {
+            let read_sorted = |dir: &Path| {
+                let mut rows: Vec<_> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        (e.file_name(), e.path())
+                    })
+                    .collect();
+                rows.sort_by(|x, y| x.0.cmp(&y.0));
+                rows
+            };
+            let am = std::fs::symlink_metadata(a).unwrap();
+            let bm = std::fs::symlink_metadata(b).unwrap();
+            assert_eq!(am.is_dir(), bm.is_dir());
+            assert_eq!(am.permissions().mode() & 0o777, bm.permissions().mode() & 0o777);
+            if am.is_dir() {
+                let ae = read_sorted(a);
+                let be = read_sorted(b);
+                assert_eq!(ae.len(), be.len(), "entry count mismatch at {}", a.display());
+                for ((an, ap), (bn, bp)) in ae.iter().zip(be.iter()) {
+                    assert_eq!(an, bn);
+                    assert_trees_equal(ap, bp);
+                }
+            } else {
+                assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap(), "bytes mismatch at {}", a.display());
+            }
+        }
+
+        if clones_switched_off() {
+            return;
+        }
+        let dir = crate::testkit::scratch_dir("cow-parallel-clone");
+        let src = dir.join("snap");
+        std::fs::create_dir_all(src.join("deps")).unwrap();
+        std::fs::create_dir_all(src.join("incremental/inc-0")).unwrap();
+        for i in 0..8 {
+            std::fs::write(src.join(format!("deps/libfoo-{i}.rlib")), format!("rlib-{i}")).unwrap();
+            let b_fp = src.join(format!("build/pkg-{i:02}/h{i:02}/fingerprint"));
+            let b_out = src.join(format!("build/pkg-{i:02}/h{i:02}/out"));
+            std::fs::create_dir_all(&b_fp).unwrap();
+            std::fs::create_dir_all(&b_out).unwrap();
+            std::fs::write(b_fp.join("invoked.timestamp"), b"").unwrap();
+            std::fs::write(b_out.join("cfg.rs"), format!("const N: usize = {i};\n")).unwrap();
+            let fp = src.join(format!(".fingerprint/pkg-{i:02}"));
+            std::fs::create_dir_all(&fp).unwrap();
+            std::fs::write(fp.join("invoked.timestamp"), b"").unwrap();
+            std::fs::write(fp.join("lib.json"), format!("{{\"i\":{i}}}")).unwrap();
+        }
+        std::fs::write(src.join("incremental/inc-0/state.bin"), b"inc").unwrap();
+        let app = src.join("app");
+        std::fs::write(&app, b"\x7fELFapp").unwrap();
+        chmod_path(&app, RESTORED_EXEC_MODE).unwrap();
+        chmod_path(&src, 0o755).unwrap();
+        chmod_path(&src.join("build"), 0o755).unwrap();
+        chmod_path(&src.join(".fingerprint"), 0o755).unwrap();
+
+        let seq_dst = dir.join("seq");
+        let par_dst = dir.join("par");
+        crate::cow::clone_dir_or_fail(&src, &seq_dst).expect("seq clone");
+        crate::cow::clone_dir_parallel_or_fail(&src, &par_dst).expect("par clone");
+        assert_trees_equal(&seq_dst, &par_dst);
+
+        // Existing destination is refused without erasing its sentinel.
+        let existing = dir.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("keep"), b"safe").unwrap();
+        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &existing).is_err());
+        assert_eq!(std::fs::read(existing.join("keep")).unwrap(), b"safe");
+
+        // Top-level symlink is rejected without creating destination.
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("top-link")).unwrap();
+        let top_sym_dst = dir.join("top-sym-dst");
+        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &top_sym_dst).is_err());
+        assert!(!top_sym_dst.exists());
+        std::fs::remove_file(src.join("top-link")).unwrap();
+
+        // Symlink inside fanned-out `build/` is rejected and destination is cleaned up.
+        std::os::unix::fs::symlink(&outside, src.join("build/evil-link")).unwrap();
+        let build_sym_dst = dir.join("build-sym-dst");
+        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &build_sym_dst).is_err());
+        assert!(!build_sym_dst.exists());
+        std::fs::remove_file(src.join("build/evil-link")).unwrap();
+
+        // Symlink inside fanned-out `.fingerprint/` is rejected and destination is cleaned up.
+        std::os::unix::fs::symlink(&outside, src.join(".fingerprint/evil-link")).unwrap();
+        let fp_sym_dst = dir.join("fp-sym-dst");
+        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &fp_sym_dst).is_err());
+        assert!(!fp_sym_dst.exists());
+        std::fs::remove_file(src.join(".fingerprint/evil-link")).unwrap();
+
+        // Fewer than 3 top-level entries still matches sequential clone.
+        let small_src = dir.join("small");
+        std::fs::create_dir_all(&small_src).unwrap();
+        std::fs::write(small_src.join("a"), b"1").unwrap();
+        std::fs::write(small_src.join("b"), b"2").unwrap();
+        let small_seq = dir.join("small-seq");
+        let small_par = dir.join("small-par");
+        crate::cow::clone_dir_or_fail(&small_src, &small_seq).expect("small seq");
+        crate::cow::clone_dir_parallel_or_fail(&small_src, &small_par).expect("small par");
+        assert_trees_equal(&small_seq, &small_par);
     }
 }

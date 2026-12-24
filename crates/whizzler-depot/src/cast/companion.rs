@@ -91,6 +91,96 @@ const COMPANION_STAT_CACHE_MAGIC: &[u8; 8] = b"WZCP\x01\0\0\0";
 const COMPANION_STAT_CACHE_LIMIT_BYTES: u64 = 16 << 20;
 const COMPANION_STAT_CACHE_MAX_ENTRIES: usize = 100_000;
 const COMPANION_QUIESCENCE: Duration = Duration::from_secs(2);
+pub(crate) const COMPANION_STATE_DIGEST_DIR: &str = "companion-state-digest";
+#[cfg(target_os = "macos")]
+const STATE_DIGEST_MAGIC: &[u8; 8] = b"WZSD\x01\0\0\0";
+#[cfg(target_os = "macos")]
+const STATE_DIGEST_BYTES: usize = 156;
+#[cfg(target_os = "macos")]
+const ZERO_INODE_STAMP: InodeStamp = InodeStamp { dev: 0, ino: 0, len: 0, mtime_ns: 0, ctime_ns: 0 };
+
+#[cfg(target_os = "macos")]
+struct CompanionStateDigest {
+    value: Option<(HexKey, bool, Option<Vec<u8>>)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    sidecar_hit: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StateDigestSidecar {
+    has_manifest: u8,
+    tree_state: u8,
+    snapshot_safe: bool,
+    manifest_stamp: InodeStamp,
+    tree_mtimes_stamp: InodeStamp,
+    companion_digest: [u8; 32],
+}
+
+#[cfg(target_os = "macos")]
+impl StateDigestSidecar {
+    fn encode(&self) -> [u8; STATE_DIGEST_BYTES] {
+        let mut out = [0u8; STATE_DIGEST_BYTES];
+        out[0..8].copy_from_slice(STATE_DIGEST_MAGIC);
+        out[8] = self.has_manifest;
+        out[9] = self.tree_state;
+        out[10] = u8::from(self.snapshot_safe);
+        out[11] = 0;
+        let write_stamp = |buf: &mut [u8], stamp: InodeStamp| {
+            buf[0..8].copy_from_slice(&stamp.dev.to_le_bytes());
+            buf[8..16].copy_from_slice(&stamp.ino.to_le_bytes());
+            buf[16..24].copy_from_slice(&stamp.len.to_le_bytes());
+            buf[24..40].copy_from_slice(&stamp.mtime_ns.to_le_bytes());
+            buf[40..56].copy_from_slice(&stamp.ctime_ns.to_le_bytes());
+        };
+        write_stamp(&mut out[12..68], self.manifest_stamp);
+        write_stamp(&mut out[68..124], self.tree_mtimes_stamp);
+        out[124..156].copy_from_slice(&self.companion_digest);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STATE_DIGEST_BYTES || &bytes[0..8] != STATE_DIGEST_MAGIC {
+            return None;
+        }
+        let has_manifest = bytes[8];
+        let tree_state = bytes[9];
+        let snapshot_safe = match bytes[10] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        if has_manifest > 1 || tree_state > 2 || bytes[11] != 0 {
+            return None;
+        }
+        let mut at = 12usize;
+        let mut read_stamp = || -> Option<InodeStamp> {
+            Some(InodeStamp {
+                dev: read_u64_le(bytes, &mut at)?,
+                ino: read_u64_le(bytes, &mut at)?,
+                len: read_u64_le(bytes, &mut at)?,
+                mtime_ns: read_i128_le(bytes, &mut at)?,
+                ctime_ns: read_i128_le(bytes, &mut at)?,
+            })
+        };
+        let manifest_stamp = read_stamp()?;
+        let tree_mtimes_stamp = read_stamp()?;
+        if (has_manifest == 0 && manifest_stamp != ZERO_INODE_STAMP)
+            || (tree_state != 2 && tree_mtimes_stamp != ZERO_INODE_STAMP)
+        {
+            return None;
+        }
+        let companion_digest: [u8; 32] = bytes[124..156].try_into().ok()?;
+        Some(Self {
+            has_manifest,
+            tree_state,
+            snapshot_safe,
+            manifest_stamp,
+            tree_mtimes_stamp,
+            companion_digest,
+        })
+    }
+}
 /// Maximum inline text file size packed directly into the bundle JSON (2 MiB).
 const INLINE_FILE_CAP: u64 = 2 << 20;
 
@@ -1852,23 +1942,107 @@ impl Depot {
         std::fs::symlink_metadata(self.companion_tree_dir(cast_key)).is_ok_and(|m| m.is_dir())
     }
 
+    #[cfg(target_os = "macos")]
+    fn companion_state_digest_path(&self, cast_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_WZ)
+            .join(COMPANION_STATE_DIGEST_DIR)
+            .join(cast_key.shard())
+            .join(format!("{}.state-digest.bin", cast_key.as_str()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_state_digest_sidecar(&self, cast_key: &HexKey) -> Option<StateDigestSidecar> {
+        let path = self.companion_state_digest_path(cast_key);
+        let (mut file, meta) = open_regular_unfollowed(&path).ok()?;
+        if meta.len() != STATE_DIGEST_BYTES as u64 {
+            return None;
+        }
+        let bytes = read_capped(&mut file, STATE_DIGEST_BYTES as u64).ok()?;
+        StateDigestSidecar::decode(&bytes)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save_state_digest_sidecar(&self, cast_key: &HexKey, sidecar: &StateDigestSidecar) {
+        let path = self.companion_state_digest_path(cast_key);
+        let _ = swap_in_owner_note(&path, &sidecar.encode());
+    }
+
     /// Computes a content digest over the cast's companion manifest bytes (if present) and
     /// `cast-companions/trees/<shard>/<cast_key>/tree-mtimes.bin` bytes (if present), plus
     /// whether the companion state is eligible for whole-`<shelf>` snapshots (no
     /// `.whizzler-delta/`, `.wz-splice/`, blobs, or non-trim-paths entries).
+    /// When `!verify_reads`, reuses a quiesced `state-digest.bin` sidecar matched against
+    /// `InodeStamp`s so hot replays avoid parsing the manifest and hashing `tree-mtimes.bin`.
     /// Returns `None` on unexpected I/O errors, symlinks, or corrupt companion manifests
     /// so snapshot callers fail closed.
     #[cfg(target_os = "macos")]
-    pub(crate) fn snapshot_companion_state_digest(&self, cast_key: &HexKey) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
+    pub(crate) fn snapshot_companion_state_digest(
+        &self,
+        cast_key: &HexKey,
+        verify_reads: bool,
+    ) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
+        self.snapshot_companion_state_digest_inner(cast_key, verify_reads, SystemTime::now()).value
+    }
+
+    #[cfg(target_os = "macos")]
+    fn snapshot_companion_state_digest_inner(
+        &self,
+        cast_key: &HexKey,
+        verify_reads: bool,
+        now: SystemTime,
+    ) -> CompanionStateDigest {
+        use crate::fsguard::has_quiesced;
+
+        let miss_none = CompanionStateDigest { value: None, sidecar_hit: false };
+        let manifest_path = self.companion_manifest_path(cast_key);
+        let tree_dir = self.companion_tree_dir(cast_key);
+        if !verify_reads {
+            let (has_manifest, manifest_stamp, manifest_quiesced) =
+                match std::fs::symlink_metadata(&manifest_path) {
+                    Ok(meta) if meta.is_file() => (1u8, InodeStamp::of(&meta), has_quiesced(&meta, now)),
+                    Ok(_) => return miss_none,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0u8, ZERO_INODE_STAMP, true),
+                    Err(_) => return miss_none,
+                };
+            let (tree_state, tree_mtimes_stamp, mtimes_quiesced) = match std::fs::symlink_metadata(&tree_dir) {
+                Ok(meta) if meta.is_dir() => {
+                    let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
+                    match std::fs::symlink_metadata(&mtimes_path) {
+                        Ok(tm) if tm.is_file() => (2u8, InodeStamp::of(&tm), has_quiesced(&tm, now)),
+                        Ok(_) => return miss_none,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (1u8, ZERO_INODE_STAMP, true),
+                        Err(_) => return miss_none,
+                    }
+                }
+                Ok(_) => return miss_none,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0u8, ZERO_INODE_STAMP, true),
+                Err(_) => return miss_none,
+            };
+            if manifest_quiesced
+                && mtimes_quiesced
+                && let Some(cached) = self.load_state_digest_sidecar(cast_key)
+                && cached.has_manifest == has_manifest
+                && cached.tree_state == tree_state
+                && cached.manifest_stamp == manifest_stamp
+                && cached.tree_mtimes_stamp == tree_mtimes_stamp
+            {
+                return CompanionStateDigest {
+                    value: Some((HexKey::from_digest(&cached.companion_digest), cached.snapshot_safe, None)),
+                    sidecar_hit: true,
+                };
+            }
+        }
+
         let mut h = Sha256::new();
         h.field("whizzler-cast-companion-state/k1");
 
-        let manifest_path = self.companion_manifest_path(cast_key);
         let mut snapshot_safe = true;
-        match open_regular_unfollowed(&manifest_path) {
-            Ok((mut file, _meta)) => {
-                let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).ok()?;
-                let bundle = CompanionBundle::decode(&bytes)?;
+        let (has_manifest, manifest_stamp, manifest_stable_quiesced) = match open_regular_unfollowed(&manifest_path) {
+            Ok((mut file, open_meta)) => {
+                let open_stamp = InodeStamp::of(&open_meta);
+                let Ok(bytes) = read_capped(&mut file, COMPANION_LIMIT_BYTES) else { return miss_none };
+                let Some(bundle) = CompanionBundle::decode(&bytes) else { return miss_none };
                 if !bundle.splices.is_empty()
                     || !bundle.blobs.is_empty()
                     || bundle.texts.iter().any(|text| {
@@ -1885,41 +2059,76 @@ impl Depot {
                 }
                 h.field("manifest-present");
                 h.field(&bytes);
+                let stable = !verify_reads
+                    && has_quiesced(&open_meta, now)
+                    && bytes.len() as u64 == open_stamp.len
+                    && file
+                        .metadata()
+                        .ok()
+                        .is_some_and(|after| after.is_file() && InodeStamp::of(&after) == open_stamp && has_quiesced(&after, now));
+                (1u8, open_stamp, stable)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 h.field("manifest-absent");
+                (0u8, ZERO_INODE_STAMP, !verify_reads)
             }
-            Err(_) => return None,
-        }
+            Err(_) => return miss_none,
+        };
 
-        let tree_dir = self.companion_tree_dir(cast_key);
         let mut tree_mtimes_bytes = None;
-        match std::fs::symlink_metadata(&tree_dir) {
+        let (tree_state, tree_mtimes_stamp, mtimes_stable_quiesced) = match std::fs::symlink_metadata(&tree_dir) {
             Ok(meta) if meta.is_dir() => {
                 h.field("tree-dir-present");
                 let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
                 match open_regular_unfollowed(&mtimes_path) {
-                    Ok((mut file, _meta)) => {
-                        let bytes = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES).ok()?;
+                    Ok((mut file, open_meta)) => {
+                        let open_stamp = InodeStamp::of(&open_meta);
+                        let Ok(bytes) = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES) else { return miss_none };
                         h.field("tree-mtimes-present");
                         h.field(&bytes);
+                        let stable = !verify_reads
+                            && has_quiesced(&open_meta, now)
+                            && bytes.len() as u64 == open_stamp.len
+                            && file.metadata().ok().is_some_and(|after| {
+                                after.is_file() && InodeStamp::of(&after) == open_stamp && has_quiesced(&after, now)
+                            });
                         tree_mtimes_bytes = Some(bytes);
+                        (2u8, open_stamp, stable)
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         h.field("tree-mtimes-absent");
+                        (1u8, ZERO_INODE_STAMP, !verify_reads)
                     }
-                    Err(_) => return None,
+                    Err(_) => return miss_none,
                 }
             }
-            Ok(_) => return None,
+            Ok(_) => return miss_none,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 h.field("tree-dir-absent");
                 h.field("tree-mtimes-absent");
+                (0u8, ZERO_INODE_STAMP, !verify_reads)
             }
-            Err(_) => return None,
-        }
+            Err(_) => return miss_none,
+        };
 
-        Some((HexKey::from_digest(&h.finish()), snapshot_safe, tree_mtimes_bytes))
+        let companion_digest = h.finish();
+        if !verify_reads && manifest_stable_quiesced && mtimes_stable_quiesced {
+            self.save_state_digest_sidecar(
+                cast_key,
+                &StateDigestSidecar {
+                    has_manifest,
+                    tree_state,
+                    snapshot_safe,
+                    manifest_stamp,
+                    tree_mtimes_stamp,
+                    companion_digest,
+                },
+            );
+        }
+        CompanionStateDigest {
+            value: Some((HexKey::from_digest(&companion_digest), snapshot_safe, tree_mtimes_bytes)),
+            sidecar_hit: false,
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1987,7 +2196,17 @@ impl Depot {
         let mut script_out_files: Vec<PathBuf> = Vec::new();
         let mut mtime_targets: Vec<PathBuf> = Vec::new();
         let mut unchecked_mtime_targets: Vec<PathBuf> = Vec::new();
-        if let Some(manifest) = tree_mtimes_bytes.and_then(TreeMtimesManifest::decode) {
+        let owned_mtimes = if tree_mtimes_bytes.is_none() {
+            let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
+            open_regular_unfollowed(&mtimes_path)
+                .ok()
+                .filter(|(_, m)| m.len() <= TREE_MTIMES_LIMIT_BYTES)
+                .and_then(|(mut f, _)| read_capped(&mut f, TREE_MTIMES_LIMIT_BYTES).ok())
+        } else {
+            None
+        };
+        let manifest_bytes = tree_mtimes_bytes.or(owned_mtimes.as_deref());
+        if let Some(manifest) = manifest_bytes.and_then(TreeMtimesManifest::decode) {
             if manifest.has_fp {
                 let fp_dst = shelf.join(".fingerprint");
                 if let Some(entries) = manifest.top_fp_entries {
@@ -4932,7 +5151,11 @@ mod tests {
         let need_stat = HashSet::new();
 
         // Within the 2-second quiescence window: never caches or hits.
-        let now = SystemTime::now();
+        // Anchor `now` to the latest file mtime so slow Windows `git.exe` setup in `scene()`
+        // cannot push `SystemTime::now()` past the 2-second quiescence window before the check.
+        let main_mtime = std::fs::metadata(&main_rs).unwrap().modified().unwrap();
+        let toml_mtime = std::fs::metadata(&cargo_toml).unwrap().modified().unwrap();
+        let now = main_mtime.max(toml_mtime);
         let mut cold = CompanionStatCache::default();
         let mut c0 = SourceCheckCache::default();
         let seeds0 = c0.prefetch_cached(&need_hash, &need_stat, Some(&cold), now);
@@ -5201,5 +5424,118 @@ mod tests {
         assert!(TreeMtimesManifest::decode(&unsafe_manifest.encode().unwrap()).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn companion_state_digest_sidecar_hits_quiesces_invalidates_and_respects_verify() {
+        let s = scene("cast-state-digest-sidecar");
+        let plan = s.plan().expect("clean tree plans");
+        let cast_key = plan.portable;
+        let manifest_path = s.depot.companion_manifest_path(&cast_key);
+        let tree_dir = s.depot.companion_tree_dir(&cast_key);
+        let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
+        let sidecar_path = s.depot.companion_state_digest_path(&cast_key);
+
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&tree_dir).unwrap();
+        let trim_manifest = json!({
+            "wz_cast_companion": COMPANION_FORMAT,
+            "splices": [],
+            "blobs": [],
+            "texts": [{"rel": "deps/app.trim-paths.json", "kind": "json", "body": "{}"}],
+        })
+        .to_string();
+        std::fs::write(&manifest_path, &trim_manifest).unwrap();
+        let orig_mtimes = TreeMtimesManifest {
+            has_fp: true,
+            has_inc: false,
+            top_fp_entries: Some(vec![("app-1234".into(), vec!["invoked.timestamp".into()])]),
+            units: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        std::fs::write(&mtimes_path, &orig_mtimes).unwrap();
+
+        // Unsettled (`now == UNIX_EPOCH < ctime`): never hits and never writes sidecar.
+        let unsettled = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, SystemTime::UNIX_EPOCH);
+        let (d0, safe0, bytes0) = unsettled.value.expect("digest computes");
+        assert!(safe0);
+        assert_eq!(bytes0.as_deref(), Some(orig_mtimes.as_slice()));
+        assert!(!unsettled.sidecar_hit);
+        assert!(!sidecar_path.exists());
+
+        // Quiesced miss populates `state-digest.bin`; subsequent quiesced call hits without reading mtimes bytes.
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let miss = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later);
+        let (d1, safe1, bytes1) = miss.value.expect("quiesced miss");
+        assert_eq!((d1, safe1), (d0, true));
+        assert_eq!(bytes1.as_deref(), Some(orig_mtimes.as_slice()));
+        assert!(!miss.sidecar_hit);
+        assert!(sidecar_path.is_file());
+        assert_eq!(std::fs::metadata(&sidecar_path).unwrap().len(), STATE_DIGEST_BYTES as u64);
+
+        let hit_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later);
+        let (d2, safe2, bytes2) = hit_res.value.expect("quiesced hit");
+        assert!(hit_res.sidecar_hit);
+        assert_eq!((d2, safe2), (d0, true));
+        assert!(bytes2.is_none(), "sidecar hit must avoid reading tree-mtimes.bin");
+
+        // `verify_reads == true` bypasses the sidecar.
+        let ver_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, true, later);
+        let (d_ver, safe_ver, bytes_ver) = ver_res.value.expect("verify reads");
+        assert!(!ver_res.sidecar_hit);
+        assert_eq!((d_ver, safe_ver), (d0, true));
+        assert_eq!(bytes_ver.as_deref(), Some(orig_mtimes.as_slice()));
+
+        // Editing the companion manifest (including toggling `snapshot_safe` to false) invalidates the sidecar.
+        let delta_manifest = json!({
+            "wz_cast_companion": COMPANION_FORMAT,
+            "splices": [],
+            "blobs": [],
+            "texts": [{"rel": ".whizzler-delta/hot-state.json", "kind": "json", "body": "{}"}],
+        })
+        .to_string();
+        std::fs::write(&manifest_path, &delta_manifest).unwrap();
+        let later2 = SystemTime::now() + Duration::from_secs(20);
+        let man_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later2);
+        let (d_man, safe_man, _) = man_res.value.expect("manifest edit recomputes");
+        assert!(!man_res.sidecar_hit);
+        assert_ne!(d_man, d0);
+        assert!(!safe_man);
+
+        // Editing `tree-mtimes.bin` invalidates the sidecar.
+        let mut edited_mtimes = orig_mtimes.clone();
+        edited_mtimes.push(0x55);
+        std::fs::write(&mtimes_path, &edited_mtimes).unwrap();
+        let later3 = SystemTime::now() + Duration::from_secs(30);
+        let mt_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later3);
+        let (d_mt, safe_mt, _) = mt_res.value.expect("tree-mtimes edit recomputes");
+        assert!(!mt_res.sidecar_hit);
+        assert_ne!(d_mt, d_man);
+        assert!(!safe_mt);
+
+        // A sidecar hit still lets `refresh_companion_tree_mtimes` load `tree-mtimes.bin` on demand.
+        std::fs::write(&mtimes_path, &orig_mtimes).unwrap();
+        let later4 = SystemTime::now() + Duration::from_secs(40);
+        let _ = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later4);
+        let hit_again = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later4);
+        assert!(hit_again.sidecar_hit);
+        let fp_ts = plan.shelf().join(".fingerprint/app-1234/invoked.timestamp");
+        std::fs::create_dir_all(fp_ts.parent().unwrap()).unwrap();
+        std::fs::write(&fp_ts, b"").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        set_mtime_unfollowed(&fp_ts, old_time).unwrap();
+        s.depot.refresh_companion_tree_mtimes(&cast_key, plan.shelf(), None);
+        assert!(std::fs::metadata(&fp_ts).unwrap().modified().unwrap() > old_time);
+
+        // Symlinked companion manifest fails closed instead of hitting the sidecar.
+        std::fs::remove_file(&manifest_path).unwrap();
+        let outside = s.scratch.join("outside-manifest.json");
+        std::fs::write(&outside, &trim_manifest).unwrap();
+        std::os::unix::fs::symlink(&outside, &manifest_path).unwrap();
+        let sym_res = s.depot.snapshot_companion_state_digest_inner(&cast_key, false, later4);
+        assert!(sym_res.value.is_none());
+        assert!(!sym_res.sidecar_hit);
     }
 }

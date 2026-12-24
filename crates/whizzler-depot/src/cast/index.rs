@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use wz_runtime::conductor::sha256::Sha256;
@@ -742,16 +743,16 @@ fn check_index_inner(
             let _ = swap_in_owner_note(idx_path, &sidecar.encode());
         }
     }
-    let prev_blobs = sidecar_target
-        .as_ref()
-        .and_then(|(_, blobs_path, git_dir_hash)| load_index_blob_sidecar(blobs_path, git_dir_hash, format));
     let ctx = BlobCheckCtx {
         top: &place.checkout_top,
         index_mtime: meta.mtime(),
         format,
         verify_reads,
         now,
-        prev_blobs: prev_blobs.as_ref(),
+        blobs_source: sidecar_target
+            .as_ref()
+            .map(|(_, blobs_path, git_dir_hash)| (blobs_path.as_path(), git_dir_hash)),
+        prev_blobs: OnceLock::new(),
         failed: AtomicBool::new(false),
     };
     let (walk_ok, check_res) = if entries.len() < PARALLEL_FROM_COUNT {
@@ -784,9 +785,13 @@ fn check_index_inner(
     let Some(checked) = check_res else {
         return unknown(cache_hit, 0);
     };
+    let BlobCheckCtx { prev_blobs, .. } = ctx;
+    let loaded_prev_blobs = prev_blobs.into_inner();
     if !checked.new_seeds.is_empty()
         && let Some((_, blobs_path, git_dir_hash)) = sidecar_target
     {
+        let prev_blobs = loaded_prev_blobs
+            .unwrap_or_else(|| load_index_blob_sidecar(&blobs_path, &git_dir_hash, format));
         save_merged_blob_cache(&blobs_path, git_dir_hash, format, prev_blobs, checked.new_seeds, &entries);
     }
     (
@@ -920,8 +925,18 @@ struct BlobCheckCtx<'a> {
     format: ObjectFormat,
     verify_reads: bool,
     now: SystemTime,
-    prev_blobs: Option<&'a IndexBlobCache>,
+    blobs_source: Option<(&'a Path, &'a [u8; 32])>,
+    prev_blobs: OnceLock<Option<IndexBlobCache>>,
     failed: AtomicBool,
+}
+
+impl BlobCheckCtx<'_> {
+    fn prev_blobs(&self) -> Option<&IndexBlobCache> {
+        let (path, git_dir_hash) = self.blobs_source?;
+        self.prev_blobs
+            .get_or_init(|| load_index_blob_sidecar(path, git_dir_hash, self.format))
+            .as_ref()
+    }
 }
 
 struct EntriesChecked {
@@ -1100,7 +1115,7 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
     let fstamp = InodeStamp::of(&meta);
     let quiesced = !ctx.verify_reads && meta_is_quiesced_2s(&meta, ctx.now);
     if quiesced
-        && let Some(cache) = ctx.prev_blobs
+        && let Some(cache) = ctx.prev_blobs()
         && let Some(cached) = cache.entries.get(entry.name.as_ref())
         && cached.matches(entry, fstamp)
     {
@@ -1263,15 +1278,26 @@ fn parse_root_gitignore(text: &str) -> Option<Vec<RootIgnoreRule>> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('!') || line.contains("**") || line.contains(['[', '?', '\\']) {
+        if line.starts_with('!') || line.contains(['[', '?', '\\']) {
             return None;
         }
         let (body, dir_only) = match line.strip_suffix('/') {
             Some(stripped) => (stripped, true),
             None => (line, false),
         };
-        let anchored = body.starts_with('/') || body.contains('/');
-        let pattern = body.strip_prefix('/').unwrap_or(body);
+        let (body, had_leading_globstar) = match body.strip_prefix("**/") {
+            Some(rest) => (rest, true),
+            None => (body, false),
+        };
+        if body.contains("**") || (had_leading_globstar && body.contains('/')) {
+            return None;
+        }
+        let anchored = !had_leading_globstar && (body.starts_with('/') || body.contains('/'));
+        let pattern = if had_leading_globstar {
+            body
+        } else {
+            body.strip_prefix('/').unwrap_or(body)
+        };
         if pattern.is_empty()
             || pattern
                 .split('/')
@@ -2313,11 +2339,50 @@ pub(crate) mod tests {
         assert!(rules_match(&anchored_rules, b"a/b", false));
         assert!(!rules_match(&anchored_rules, b"x/a/b", false));
 
-        // Parser rejects unsupported constructs (`!`, `**`, `[`, `?`, `\`, BOM, interior `*`, >1 `*`).
+        // Safe single leading `**/` lowers to unrooted basename literal/glob (gitignore(5)).
+        let globstar_rules = parse_root_gitignore("**/*.rs.bk\n**/out/\n**/foo\n").expect("leading **/ parses");
+        assert!(rules_match(&globstar_rules, b"main.rs.bk", false));
+        assert!(rules_match(&globstar_rules, b"src/deep/main.rs.bk", false));
+        assert!(!rules_match(&globstar_rules, b"src/main.rs", false));
+        assert!(rules_match(&globstar_rules, b"out", true));
+        assert!(rules_match(&globstar_rules, b"src/out", true));
+        assert!(!rules_match(&globstar_rules, b"out", false));
+        assert!(!rules_match(&globstar_rules, b"src/out", false));
+        assert!(rules_match(&globstar_rules, b"foo", false));
+        assert!(rules_match(&globstar_rules, b"a/b/foo", true));
+
+        let (gs_top, gs_place, gs_tree, gs_yard) = init_repo_with_gitignore(
+            "index-gitignore-leading-globstar",
+            b"**/*.rs.bk\n**/out/\n",
+            true,
+        );
+        std::fs::write(gs_top.join("root.rs.bk"), b"bak\n").unwrap();
+        std::fs::write(gs_top.join("src/nested.rs.bk"), b"bak\n").unwrap();
+        std::fs::create_dir_all(gs_top.join("src/out/deep")).unwrap();
+        std::fs::write(gs_top.join("src/out/deep/gen.bin"), b"gen\n").unwrap();
+        assert!(matches!(check_index(&gs_place, &gs_yard, &gs_tree), IndexVerdict::Clean { .. }));
+        std::fs::remove_dir_all(gs_top.join("src/out")).unwrap();
+        std::fs::write(gs_top.join("src/out"), b"file-not-dir\n").unwrap();
+        assert_eq!(check_index(&gs_place, &gs_yard, &gs_tree), IndexVerdict::Unknown);
+
+        // Parser rejects unsupported constructs (`!`, unsafe `**`, `[`, `?`, `\`, BOM, interior `*`, >1 `*`).
         for bad in [
             "!Cargo.lock",
             "/**/*.perf",
-            "**/foo",
+            "/**/",
+            "/**",
+            "**",
+            "**/",
+            "**/**",
+            "**/a/b",
+            "**/a/b/",
+            "a/**/b",
+            "**//foo",
+            "**/.git",
+            "**/.GIT/",
+            "**/.",
+            "**/..",
+            "**/*a*b",
             "/a[b]",
             "/a?b",
             r"/a\ b",
@@ -2332,6 +2397,58 @@ pub(crate) mod tests {
         ] {
             assert!(parse_root_gitignore(bad).is_none(), "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn index_blob_sidecar_lazy_load_skips_disk_when_all_entries_stat_match() {
+        let top = crate::testkit::scratch_dir("index-lazy-blobs");
+        let depot_base = crate::testkit::scratch_dir("index-lazy-blobs-depot");
+        std::fs::create_dir_all(top.join("src")).unwrap();
+        std::fs::write(top.join("src/lib.rs"), b"pub fn lazy() {}\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
+        super::super::fixture::git(&top, &["init", "-q"]);
+        super::super::fixture::git(&top, &["add", "-A"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "one"]);
+        let place = super::super::gitdir::discover(&top).unwrap();
+        let (_, blobs_path, git_dir_hash) = index_sidecar_paths(&depot_base, &place.git_dir);
+        let index_bytes = std::fs::read(place.git_dir.join("index")).unwrap();
+        let index_meta = std::fs::symlink_metadata(place.git_dir.join("index")).unwrap();
+        let entries = decode_git_index(&index_bytes, ObjectFormat::Sha1).expect("index decodes");
+
+        // Write a valid `.blobs` sidecar and confirm stat-matched checks never initialize `prev_blobs`.
+        let empty = IndexBlobCache::empty(git_dir_hash, ObjectFormat::Sha1);
+        swap_in_owner_note(&blobs_path, &empty.encode()).unwrap();
+        let now = SystemTime::now() + Duration::from_secs(10);
+        let ctx = BlobCheckCtx {
+            top: &place.checkout_top,
+            index_mtime: index_meta.mtime(),
+            format: ObjectFormat::Sha1,
+            verify_reads: false,
+            now,
+            blobs_source: Some((blobs_path.as_path(), &git_dir_hash)),
+            prev_blobs: OnceLock::new(),
+            failed: AtomicBool::new(false),
+        };
+        let checked = check_entries(&ctx, &entries).expect("stat-matched entries are clean");
+        assert_eq!(checked.hashed, 0);
+        assert_eq!(checked.blob_hits, 0);
+        assert!(ctx.prev_blobs.get().is_none(), "stat-matched check must not load .blobs");
+
+        // Forcing racy `.git/index` mtime triggers lazy load once on the first non-stat-matched entry.
+        let racy_ctx = BlobCheckCtx {
+            top: &place.checkout_top,
+            index_mtime: past.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64 - 60,
+            format: ObjectFormat::Sha1,
+            verify_reads: false,
+            now,
+            blobs_source: Some((blobs_path.as_path(), &git_dir_hash)),
+            prev_blobs: OnceLock::new(),
+            failed: AtomicBool::new(false),
+        };
+        let racy_checked = check_entries(&racy_ctx, &entries).expect("racy entries hash cleanly");
+        assert_eq!(racy_checked.hashed, 1);
+        assert!(racy_ctx.prev_blobs.get().is_some(), "non-stat-matched quiesced entry must lazy-load .blobs");
     }
 
     #[test]

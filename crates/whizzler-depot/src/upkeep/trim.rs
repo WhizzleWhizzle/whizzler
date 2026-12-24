@@ -13,7 +13,7 @@ use super::tally::{
 };
 use super::{Survey, TrimPlan, TrimReport};
 use crate::cast::codec::{unescape_text, CastRecord, CAST_RECORD_LIMIT_BYTES};
-use crate::cast::companion::companion_blob_refs;
+use crate::cast::companion::{companion_blob_refs, COMPANION_STATE_DIGEST_DIR};
 use crate::cast::{cast_snapshot_meta_owner, CAST_SNAPSHOTS_DIR, CAST_SNAPSHOT_META_BYTES};
 use crate::edition::EDITION_MARKER;
 use crate::fault::DepotResult;
@@ -783,6 +783,32 @@ impl TrimJob<'_> {
                 }
             }
         }
+        if let Some(digests_dir) = area_dir(depot, &[AREA_WZ, COMPANION_STATE_DIGEST_DIR]) {
+            for shard in list_entries(&digests_dir).unwrap_or_default() {
+                if !shard.names_plain_dir() {
+                    continue;
+                }
+                for entry in list_entries(&shard.path).unwrap_or_default() {
+                    let name = entry.name.to_str().unwrap_or("");
+                    if name.starts_with(TEMP_PREFIX) {
+                        continue;
+                    }
+                    let kept = entry.meta.is_file()
+                        && name
+                            .strip_suffix(".state-digest.bin")
+                            .and_then(HexKey::parse)
+                            .is_some_and(|key| kept_casts.contains_key(&key));
+                    if kept {
+                        continue;
+                    }
+                    if !self.graced(&entry.meta) {
+                        self.spare(&entry.path);
+                    } else if self.drop_path(&entry.path) {
+                        self.report.objects_removed += 1;
+                    }
+                }
+            }
+        }
     }
 
     // ----- phase 4: housekeeping ----------------------------------------------------------------
@@ -846,6 +872,15 @@ impl TrimJob<'_> {
                 && let Some(snaps_dir) = area_dir(&depot, &[AREA_WZ, CAST_SNAPSHOTS_DIR])
             {
                 for shard in list_entries(&snaps_dir).unwrap_or_default() {
+                    if shard.names_plain_dir() && self.settled(&shard.path, &shard.meta) {
+                        self.drop_empty_dir(&shard.path);
+                    }
+                }
+            }
+            if !depot.is_natives()
+                && let Some(digests_dir) = area_dir(&depot, &[AREA_WZ, COMPANION_STATE_DIGEST_DIR])
+            {
+                for shard in list_entries(&digests_dir).unwrap_or_default() {
                     if shard.names_plain_dir() && self.settled(&shard.path, &shard.meta) {
                         self.drop_empty_dir(&shard.path);
                     }

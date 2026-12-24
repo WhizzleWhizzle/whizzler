@@ -171,6 +171,158 @@ pub(crate) fn clone_dir_or_fail(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "directory clonefile is only supported on macOS"))
 }
 
+/// Parallel copy-on-write directory tree clone on macOS APFS.
+/// Rejects top-level symlinks via `symlink_metadata`, falls back to a single
+/// `clonefile(CLONE_NOFOLLOW)` when `src` has fewer than 3 immediate entries, and
+/// otherwise populates a hidden sibling staging directory in parallel (fanning out
+/// `build/` and `.fingerprint/` one level deeper when they hold 3+ entries), applies
+/// final directory permissions after workers finish, and atomically publishes `dst`
+/// via `renamex_np(RENAME_EXCL)`. Never modifies or erases an already-existing `dst`.
+#[cfg(target_os = "macos")]
+pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if clones_switched_off() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "clones switched off"));
+    }
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if !src_meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "source is not a directory"));
+    }
+    // Fail fast if `dst` already exists so we never do wasted parallel clone work.
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"));
+    }
+    let src_mode = src_meta.permissions().mode() & 0o7777;
+    let mut top_entries: Vec<(OsString, PathBuf, std::fs::Metadata)> = Vec::new();
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink or special entry in snapshot"));
+        }
+        top_entries.push((entry.file_name(), path, meta));
+    }
+    if top_entries.len() < 3 {
+        return reflink_or_fail(src, dst);
+    }
+
+    let staging = crate::fsguard::scratch_twin(dst);
+    let mut subdirs_to_create: Vec<(PathBuf, u32)> = Vec::new();
+    let mut tasks: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(top_entries.len());
+    for (name, src_path, meta) in top_entries {
+        let dst_path = staging.join(&name);
+        if meta.is_dir() && (name == "build" || name == ".fingerprint") {
+            let mut children: Vec<(OsString, PathBuf)> = Vec::new();
+            for child in std::fs::read_dir(&src_path)? {
+                let child = child?;
+                children.push((child.file_name(), child.path()));
+            }
+            if children.len() >= 3 {
+                let mode = meta.permissions().mode() & 0o7777;
+                subdirs_to_create.push((dst_path.clone(), mode));
+                for (child_name, child_src) in children {
+                    tasks.push((child_src, dst_path.join(child_name)));
+                }
+                continue;
+            }
+        }
+        tasks.push((src_path, dst_path));
+    }
+    tasks.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&staging)?;
+
+    let run = (|| -> io::Result<()> {
+        crate::fsguard::chmod_path(&staging, 0o700)?;
+        for (subdir, _) in &subdirs_to_create {
+            let mut sb = std::fs::DirBuilder::new();
+            sb.mode(0o700);
+            sb.create(subdir)?;
+            crate::fsguard::chmod_path(subdir, 0o700)?;
+        }
+        let clone_one = |task_src: &Path, task_dst: &Path| -> io::Result<()> {
+            let meta = std::fs::symlink_metadata(task_src)?;
+            if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink or special entry in snapshot"));
+            }
+            reflink_or_fail(task_src, task_dst)
+        };
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let workers = tasks.len().min(6).min(cpus.max(1));
+        if workers <= 1 {
+            for (task_src, task_dst) in &tasks {
+                clone_one(task_src, task_dst)?;
+            }
+        } else {
+            let cursor = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            let mut panicked = false;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            while !failed.load(Ordering::Relaxed) {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                let Some((task_src, task_dst)) = tasks.get(idx) else {
+                                    break;
+                                };
+                                if let Err(err) = clone_one(task_src, task_dst) {
+                                    failed.store(true, Ordering::Relaxed);
+                                    if let Ok(mut slot) = first_err.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if handle.join().is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                        panicked = true;
+                    }
+                }
+            });
+            if failed.load(Ordering::Relaxed) {
+                let err = first_err
+                    .into_inner()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        let msg = if panicked { "parallel snapshot clone worker panicked" } else { "parallel snapshot clone failed" };
+                        io::Error::other(msg)
+                    });
+                return Err(err);
+            }
+        }
+        // Apply final directory modes only after all parallel child clones succeed (supports `0o555`).
+        for (subdir, mode) in &subdirs_to_create {
+            crate::fsguard::chmod_path(subdir, *mode)?;
+        }
+        crate::fsguard::chmod_path(&staging, src_mode)?;
+        crate::sickbay::shift_into_ward(&staging, dst)
+    })();
+    if run.is_err() {
+        let _ = crate::fsguard::chmod_path(&staging, 0o700);
+        for (subdir, _) in &subdirs_to_create {
+            let _ = crate::fsguard::chmod_path(subdir, 0o700);
+        }
+        let _ = crate::fsguard::erase_path(&staging);
+    }
+    run
+}
+
 /// True for the error a clone gives when source and destination are on different
 /// filesystems.
 pub(crate) fn is_cross_device(err: &io::Error) -> bool {
