@@ -1207,3 +1207,101 @@ fn order_acq_rel(order: AtomicOrder) -> (bool, bool) {
         AtomicOrder::AcqRel | AtomicOrder::SeqCst => (true, true),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{CallingConv, ModuleBuilder, TypeId};
+    use wz_target::{OptLevel, TargetSpec};
+
+    use super::*;
+    use crate::ModuleCtx;
+    use crate::enc::SymRef;
+    use crate::isel::{ModuleInfo, lower_function_with_opt};
+
+    fn has_inline_copy_dyn(m: &wz_ir::Module, opt: OptLevel) -> bool {
+        let func_syms: Vec<SymRef> = (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], opt).expect("lower");
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. }))
+    }
+
+    #[test]
+    fn inline_copy_dyn_skips_cold_blocks_and_keeps_hot_non_loop_copies() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // 1. Large non-cold function keeps `InlineCopyDyn` (e.g. post-loop clean-string copies).
+        let mut mb_large = ModuleBuilder::new(target);
+        let f_large = mb_large.declare_function(
+            "large_non_loop_copy",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_large.build_function(f_large);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, src, mut acc) = (fb.param(0), fb.param(1), fb.param(2));
+            let c1 = fb.const_int(TypeId::I64, 1);
+            for _ in 0..150 {
+                acc = fb.add(acc, c1);
+            }
+            fb.memcpy(dst, src, acc, 1, false);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut m_large = mb_large.finish();
+        m_large.defined_func_mut(f_large).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        assert!(
+            has_inline_copy_dyn(&m_large, OptLevel::Aggressive),
+            "non-cold dynamic memcpy must keep InlineCopyDyn even in large functions"
+        );
+
+        // 2. Dynamic memcpy in a cold block emits `bl _memcpy`, not `InlineCopyDyn`.
+        let mut mb_cold = ModuleBuilder::new(target);
+        let f_cold = mb_cold.declare_function(
+            "cold_block_copy",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_cold.build_function(f_cold);
+            let entry = fb.create_block();
+            let cold = fb.create_block();
+            let hot = fb.create_block();
+            fb.set_block_cold(cold, true);
+            fb.switch_to_block(entry);
+            let (dst, src, n, cond) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+            fb.branch(cond, cold, hot);
+            fb.switch_to_block(cold);
+            fb.memcpy(dst, src, n, 1, false);
+            fb.ret(&[n]);
+            fb.switch_to_block(hot);
+            fb.ret(&[n]);
+            fb.finish();
+        }
+        let mut m_cold = mb_cold.finish();
+        m_cold.defined_func_mut(f_cold).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        assert!(
+            !has_inline_copy_dyn(&m_cold, OptLevel::Aggressive),
+            "cold-block dynamic memcpy must emit bl memcpy"
+        );
+    }
+}

@@ -541,6 +541,11 @@ fn inline_into_caller(
             }
 
             if !callee.meta.always_inline {
+                // Refuse non-tiny callees at cold call sites (e.g. error/growth/escape
+                // branches) so cold paths never bloat callers like `StrRead::parse_str`.
+                if call_site_tier == Tier::Cold && callee_inst_count > 30 {
+                    continue;
+                }
                 let caller_site_count = total_callers.get(&callee_id).copied().unwrap_or(0);
                 let mut threshold =
                     cfg.target
@@ -579,12 +584,25 @@ fn inline_into_caller(
                     && !is_same_scc
                     && !summary.is_drop_glue
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private);
+                let is_cold_heavy = cold_insts > non_cold_insts;
+                let is_rec_hint_helper = caller_is_recursive
+                    && !is_same_scc
+                    && !caller.meta.cold
+                    && call_site_tier != Tier::Cold
+                    && !summary.is_drop_glue
+                    && !is_cold_heavy
+                    && callee.meta.inline_hint
+                    && non_cold_insts <= 140
+                    && callee_inst_count <= 260;
                 // Caller total-size cap: `800` on general `Tier::Default` sites, `1600` on
-                // `Tier::Hot` (non-leaf) and small (`<= 320` inst) single-caller internal helpers,
-                // while preserving tiny `<= 60`-inst helpers and `Hot`-tier `<= 120`-non-cold-inst
+                // `Tier::Hot` (non-leaf), small (`<= 320` inst) single-caller internal helpers,
+                // and small `inline_hint` non-cold helpers inside recursive non-cold callers
+                // (`<= 1200` insts, e.g. `Number::serialize` into `Value::serialize`), while
+                // preserving tiny `<= 60`-inst helpers and `Hot`-tier `<= 120`-non-cold-inst
                 // leaf helpers.
                 let total_insts_cap = if call_site_tier == Tier::Hot
                     || (is_single_caller_internal && callee_inst_count <= 320)
+                    || (is_rec_hint_helper && caller_live_insts <= 1200)
                 {
                     MAX_CALLER_TOTAL_INSTS_OPT
                 } else {
@@ -615,16 +633,20 @@ fn inline_into_caller(
                     && non_cold_insts <= 80
                     && caller_site_count <= 4
                     && callee_inst_count <= 450;
+                let allow_rec_hint_discount = cfg.level == OptLevel::Aggressive
+                    && is_rec_hint_helper
+                    && invoke_targets.is_none();
                 let no_cold_discount = crate::optimize_for_size(cfg.level)
                     || invoke_targets.is_some()
-                    || (callee_inst_count > 200 && call_site_tier != Tier::Hot)
-                    || (caller_site_count >= 3
-                        && cold_insts > non_cold_insts
-                        && callee_inst_count > 60
-                        && !is_hot_small_cold_call_leaf)
-                    || (caller_site_count >= 3
-                        && callee_inst_count > 120
-                        && call_site_tier != Tier::Hot);
+                    || (!allow_rec_hint_discount
+                        && ((callee_inst_count > 200 && call_site_tier != Tier::Hot)
+                            || (caller_site_count >= 3
+                                && cold_insts > non_cold_insts
+                                && callee_inst_count > 60
+                                && !is_hot_small_cold_call_leaf)
+                            || (caller_site_count >= 3
+                                && callee_inst_count > 120
+                                && call_site_tier != Tier::Hot)));
                 let cost_insts = if no_cold_discount {
                     non_cold_insts + cold_insts
                 } else {
@@ -659,7 +681,7 @@ fn inline_into_caller(
                     && callee_inst_count <= 350
                     && matches!(
                         callee.meta.linkage,
-                        Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::AvailableExternally
+                        Linkage::LinkOnceOdr | Linkage::WeakOdr
                     )
                 {
                     if call_site_tier == Tier::Hot {
@@ -667,13 +689,20 @@ fn inline_into_caller(
                     } else if call_site_tier == Tier::Default {
                         threshold = threshold.max(800);
                     }
+                } else if cfg.level == OptLevel::Aggressive && is_rec_hint_helper {
+                    // Allow small non-cold-heavy `#[inline]` helpers (e.g. `Number::serialize`)
+                    // into non-cold recursive callers (e.g. `Value::serialize`) even with
+                    // multiple monomorphized callers.
+                    threshold = threshold.max(380);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && ((!summary.has_calls
                         && !summary.is_drop_glue
                         && caller_site_count <= 2
-                        && callee_inst_count <= 320)
+                        && callee_inst_count <= 320
+                        && (call_site_tier == Tier::Hot
+                            || callee.meta.linkage != Linkage::AvailableExternally))
                         || (summary.has_calls
                             && !has_non_cold_calls
                             && !summary.is_drop_glue
@@ -699,11 +728,16 @@ fn inline_into_caller(
                     // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
-                let is_cold_heavy = cold_insts > non_cold_insts;
                 let allow_hint_bonus = !(call_site_tier != Tier::Hot
                     && caller_site_count >= 3
                     && callee_inst_count > 80
                     && is_cold_heavy);
+                let extra_hint_bonus: u32 =
+                    if cfg.level == OptLevel::Aggressive && is_rec_hint_helper {
+                        75
+                    } else {
+                        0
+                    };
                 let apply_multi_caller_penalty = caller_site_count >= 3
                     && cost_insts > 80
                     && (is_cold_heavy || cost_insts > 180);
@@ -715,6 +749,7 @@ fn inline_into_caller(
                     caller_site_count,
                     cfg.level,
                     allow_hint_bonus,
+                    extra_hint_bonus,
                     apply_multi_caller_penalty,
                 );
                 if cost > threshold {
@@ -1185,6 +1220,7 @@ fn compute_inline_cost(
     caller_site_count: usize,
     level: OptLevel,
     allow_hint_bonus: bool,
+    extra_hint_bonus: u32,
     apply_multi_caller_penalty: bool,
 ) -> u32 {
     let base = callee_inst_count.saturating_mul(4);
@@ -1213,20 +1249,20 @@ fn compute_inline_cost(
             callee.meta.linkage,
             Linkage::Internal
                 | Linkage::Private
-                | Linkage::AvailableExternally
                 | Linkage::LinkOnceOdr
                 | Linkage::WeakOdr
         )
     {
         24
-    } else if caller_site_count == 1 {
+    } else if caller_site_count == 1 && callee.meta.linkage != Linkage::AvailableExternally {
         12
     } else {
         0
     };
 
     let hint_bonus: u32 = if callee.meta.inline_hint && allow_hint_bonus {
-        if level == OptLevel::Aggressive { 120 } else { 40 }
+        let base_hint: u32 = if level == OptLevel::Aggressive { 120 } else { 40 };
+        base_hint.saturating_add(extra_hint_bonus)
     } else {
         0
     };
@@ -5117,6 +5153,148 @@ mod tests {
             remaining, 4,
             "multi-caller (4 sites) inline_hint helper with heavy cold panic path (>80 insts) must stay outlined at non-Hot sites"
         );
+    }
+
+    #[test]
+    fn inline_blocks_cold_site_nontiny_and_avail_ext_single_caller_and_unlocks_rec_hint() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let build_fn =
+            |mb: &mut ModuleBuilder, name: &str, linkage: Linkage, hint: bool, adds: usize| {
+                let mut meta = FunctionMeta::new(target.features);
+                meta.linkage = linkage;
+                meta.inline_hint = hint;
+                let fid = mb.declare_function_with_meta(
+                    name,
+                    Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                    meta,
+                );
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let mut acc = x;
+                for _ in 0..adds {
+                    acc = fb.add(acc, c1);
+                }
+                fb.ret(&[acc]);
+                fb.finish();
+                fid
+            };
+
+        // 1. Cold-site non-tiny (> 30 insts) inline_hint callee must NOT inline into Tier::Cold.
+        let cold_hint_40 = build_fn(&mut mb, "cold_parse_escape_like", Linkage::Internal, true, 40);
+        // 2. Single-caller AvailableExternally import (> 240/4 = 60 insts) must NOT get 800 bonus.
+        let avail_ext_150 = build_fn(
+            &mut mb,
+            "thin_part_avail_ext_150",
+            Linkage::AvailableExternally,
+            false,
+            150,
+        );
+        // 3. Multi-caller (3 sites) inline_hint non-cold helper (125 insts) in a recursive caller.
+        let rec_hint_125 = build_fn(
+            &mut mb,
+            "number_serialize_hint_125",
+            Linkage::External,
+            true,
+            125,
+        );
+
+        let caller_cold_and_avail = mb.declare_function(
+            "caller_cold_and_avail",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller_cold_and_avail);
+            let x = fb.param(0);
+            let cond = fb.param(1);
+            let entry = fb.create_block();
+            let cold_bb = fb.create_block();
+            let hot_bb = fb.create_block();
+            fb.set_block_cold(cold_bb, true);
+            fb.switch_to_block(entry);
+            fb.branch(cond, cold_bb, hot_bb);
+            fb.switch_to_block(cold_bb);
+            let c_res = fb.call(cold_hint_40, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[c_res]);
+            fb.switch_to_block(hot_bb);
+            let h_res = fb.call(avail_ext_150, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[h_res]);
+            fb.finish();
+        }
+
+        // Three recursive callers so `rec_hint_125` has `caller_site_count == 3`.
+        let mut rec_callers = Vec::new();
+        for i in 0..3 {
+            let rf = mb.declare_function(
+                format!("value_ser_mono_{i}"),
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(rf);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(entry);
+            let z = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, n, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            let r = fb.call(rec_hint_125, &[n], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.switch_to_block(rec);
+            let nm1 = fb.sub(n, c1);
+            let rr = fb.call(rf, &[nm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[rr]);
+            fb.finish();
+            rec_callers.push(rf);
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(caller_cold_and_avail, cold_hint_40),
+            1,
+            "non-tiny (> 30 inst) inline_hint callee must NOT inline at Tier::Cold site"
+        );
+        assert_eq!(
+            count_calls(caller_cold_and_avail, avail_ext_150),
+            1,
+            "AvailableExternally import must NOT receive single-caller 800 bonus"
+        );
+        for rf in rec_callers {
+            assert_eq!(
+                count_calls(rf, rec_hint_125),
+                0,
+                "multi-caller inline_hint helper (<= 140 non-cold insts) must inline into non-cold recursive caller"
+            );
+        }
     }
 
     #[test]

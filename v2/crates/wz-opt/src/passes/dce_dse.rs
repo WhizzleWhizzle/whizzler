@@ -974,7 +974,12 @@ fn is_adce_root(
         // dereference is UB, not a defined trap); keep only volatile loads as ADCE roots.
         Opcode::Load => inst.flags.contains(InstFlags::VOLATILE),
 
-        // Terminators, EH pads, memory writes, atomics, lifetimes, and unchecked traps:
+        // Lifetime markers for dead slots (zero live `AddrOfSlot` uses) are swept in
+        // `run_adce` after liveness propagation so orphaned `sret`/SROA lifetimes never
+        // block `ScanUnrollPass` / `ByteReductionsPass` / `LicmPass`.
+        Opcode::LifetimeStart | Opcode::LifetimeEnd => false,
+
+        // Terminators, EH pads, memory writes, atomics, and unchecked traps:
         // always ADCE roots.
         Opcode::Jump
         | Opcode::Branch
@@ -998,8 +1003,6 @@ fn is_adce_root(
         | Opcode::Memset
         | Opcode::Memcpy
         | Opcode::Memmove
-        | Opcode::LifetimeStart
-        | Opcode::LifetimeEnd
         | Opcode::AtomicLoad
         | Opcode::AtomicStore
         | Opcode::AtomicRmw
@@ -1027,11 +1030,12 @@ fn run_adce(
     let num_insts = func.insts.len();
     let mut live = vec![false; num_insts];
     let mut worklist: Vec<InstId> = Vec::new();
+    let mut lifetime_insts: Vec<InstId> = Vec::new();
     let mut total_insts = 0usize;
     let mut live_count = 0usize;
 
-    // Seed all root side-effecting, control-flow, EH, and lifetime instructions,
-    // reusing `pre_dse_live_insts` when available to avoid linked-list pointer chasing.
+    // Seed all root side-effecting, control-flow, and EH instructions, deferring
+    // `LifetimeStart`/`LifetimeEnd` until we know which slots still have a live `AddrOfSlot`.
     if !pre_dse_live_insts.is_empty() {
         for &iid in pre_dse_live_insts {
             if dse_changed && !func.inst_links[iid.index()].block.is_valid() {
@@ -1039,7 +1043,9 @@ fn run_adce(
             }
             total_insts += 1;
             let inst = func.insts[iid.index()];
-            if is_adce_root(func, &inst, effects) {
+            if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+                lifetime_insts.push(iid);
+            } else if is_adce_root(func, &inst, effects) {
                 live[iid.index()] = true;
                 live_count += 1;
                 worklist.push(iid);
@@ -1051,7 +1057,9 @@ fn run_adce(
             for iid in func.block_insts(bb) {
                 total_insts += 1;
                 let inst = func.insts[iid.index()];
-                if is_adce_root(func, &inst, effects) {
+                if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+                    lifetime_insts.push(iid);
+                } else if is_adce_root(func, &inst, effects) {
                     live[iid.index()] = true;
                     live_count += 1;
                     worklist.push(iid);
@@ -1060,9 +1068,24 @@ fn run_adce(
         }
     }
 
+    let mut slot_has_live_addr = if lifetime_insts.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; func.slots.len()]
+    };
+
     // Transitively mark operand-defining instructions live.
     while let Some(iid) = worklist.pop() {
         let inst = func.insts[iid.index()];
+        if inst.op == Opcode::AddrOfSlot
+            && !slot_has_live_addr.is_empty()
+            && let Some(&raw) = func.inst_raw_operands(&inst).first()
+        {
+            let si = SlotId::new(raw).index();
+            if si < slot_has_live_addr.len() {
+                slot_has_live_addr[si] = true;
+            }
+        }
         for_each_inst_value_use(func, &inst, |v| {
             let Some(meta) = func.value_meta(v) else {
                 return;
@@ -1080,6 +1103,24 @@ fn run_adce(
                 worklist.push(def_iid);
             }
         });
+    }
+
+    // Keep `LifetimeStart`/`LifetimeEnd` only for slots with at least one live `AddrOfSlot`.
+    for iid in lifetime_insts {
+        let inst = func.insts[iid.index()];
+        let keep = func
+            .inst_raw_operands(&inst)
+            .first()
+            .is_some_and(|&raw| {
+                slot_has_live_addr
+                    .get(SlotId::new(raw).index())
+                    .copied()
+                    .unwrap_or(false)
+            });
+        if keep {
+            live[iid.index()] = true;
+            live_count += 1;
+        }
     }
 
     // Fast path: every linked instruction is live; skip the sweep pass entirely.
@@ -1629,5 +1670,72 @@ mod tests {
             .count();
         assert_eq!(load_count, 2, "only the volatile load and live load must remain");
         assert_eq!(ptr_off_count, 0, "dead PtrOffset feeding only deleted load must be swept");
+    }
+
+    #[test]
+    fn adce_sweeps_orphaned_lifetime_markers_for_dead_slots_and_preserves_live_ones() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "orphaned_lifetimes",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let dead_slot = fb.create_slot(32, 8);
+            let live_slot = fb.create_slot(8, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let x = fb.param(0);
+            // Dead slot: only orphaned lifetime markers (zero live `AddrOfSlot` uses).
+            fb.lifetime_start(dead_slot);
+            fb.lifetime_end(dead_slot);
+            // Live slot: accessed via `AddrOfSlot` + `Store`/`Load`.
+            fb.lifetime_start(live_slot);
+            let p = fb.addr_of_slot(live_slot);
+            fb.store(p, x, 8);
+            let v = fb.load(p, TypeId::I64, 8);
+            fb.lifetime_end(live_slot);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let entry = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let c42 = fb.const_int(TypeId::I64, 42);
+            let r = fb.call(fid, &[c42], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+        let f = after.defined_func(fid).unwrap();
+        let mut dead_markers = 0usize;
+        let mut live_markers = 0usize;
+        for iid in f.block_insts(BlockId::new(0)) {
+            let inst = f.insts[iid.index()];
+            if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+                let sid = SlotId::new(f.inst_raw_operands(&inst)[0]);
+                if sid == SlotId::new(0) {
+                    dead_markers += 1;
+                } else if sid == SlotId::new(1) {
+                    live_markers += 1;
+                }
+            }
+        }
+        assert_eq!(dead_markers, 0, "orphaned lifetimes for dead slot must be swept");
+        assert_eq!(live_markers, 2, "lifetimes for live slot must be preserved");
     }
 }
