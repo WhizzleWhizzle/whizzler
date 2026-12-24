@@ -28,11 +28,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use rustc_hash::FxHashSet;
-use wz_ir::{BlockId, Function, InstId, Module, Opcode, OptLevel, SlotId, StackSlot, TypeId, ValueId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{
+    BlockId, CallTarget, FuncId, Function, Inst, InstFlags, InstId, Module, Opcode, OptLevel,
+    ParamKind, SlotId, StackSlot, TypeId, ValueId,
+};
 
-use crate::analysis::{CfgInfo, EscapeKind, compute_escape_map};
-use crate::passes::util::{batch_unlink_insts_clean, operand_pool_span};
+use crate::analysis::{CfgInfo, EscapeKind, FnEffectSummary, compute_escape_map};
+use crate::passes::util::{batch_unlink_insts_clean, for_each_inst_value_use, operand_pool_span};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Exact triangular bit-matrix capacity (`8192` slots -> `~4.03 MiB`).
@@ -50,7 +53,7 @@ impl FunctionPass for StackColoringPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -58,49 +61,30 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast pre-scan: coloring requires at least 2 slots with explicit LifetimeStart
-        // and LifetimeEnd markers. Skip CfgInfo/escape/origin analyses when fewer exist.
+        // Fast pre-scan: coloring requires at least 2 distinct slots referenced by AddrOfSlot
+        // (either with explicit LifetimeStart/LifetimeEnd markers or eligible for sound
+        // single-block lifetime inference).
         let num_slots = func.slots.len();
-        let mut saw_start = vec![false; num_slots];
-        let mut saw_end = vec![false; num_slots];
-        let mut eligible_pairs = 0usize;
+        let mut saw_addr = vec![false; num_slots];
+        let mut addr_count = 0usize;
         'prescan: for bi in 0..func.blocks.len() {
             for iid in func.block_insts(BlockId::from_usize(bi)) {
                 let inst = func.insts[iid.index()];
-                match inst.op {
-                    Opcode::LifetimeStart => {
-                        if let Some(&raw) = func.inst_raw_operands(&inst).first() {
-                            let s = SlotId::new(raw).index();
-                            if s < num_slots && !saw_start[s] {
-                                saw_start[s] = true;
-                                if saw_end[s] {
-                                    eligible_pairs += 1;
-                                    if eligible_pairs >= 2 {
-                                        break 'prescan;
-                                    }
-                                }
-                            }
+                if inst.op == Opcode::AddrOfSlot
+                    && let Some(&raw) = func.inst_raw_operands(&inst).first()
+                {
+                    let s = SlotId::new(raw).index();
+                    if s < num_slots && !saw_addr[s] {
+                        saw_addr[s] = true;
+                        addr_count += 1;
+                        if addr_count >= 2 {
+                            break 'prescan;
                         }
                     }
-                    Opcode::LifetimeEnd => {
-                        if let Some(&raw) = func.inst_raw_operands(&inst).first() {
-                            let s = SlotId::new(raw).index();
-                            if s < num_slots && !saw_end[s] {
-                                saw_end[s] = true;
-                                if saw_start[s] {
-                                    eligible_pairs += 1;
-                                    if eligible_pairs >= 2 {
-                                        break 'prescan;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
-        if eligible_pairs < 2 {
+        if addr_count < 2 {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -110,7 +94,8 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let changed = color_stack_slots(func, cfg_info, effects.as_deref());
+        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let changed = color_stack_slots(func, module, cfg_info, effects.as_deref(), ptr_bytes);
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)
@@ -133,10 +118,190 @@ struct ColorGroup {
     members: Vec<u32>,
 }
 
+fn call_arg_non_capturing(
+    func: &Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    inst: &Inst,
+    arg_idx: usize,
+) -> bool {
+    let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+        return false;
+    };
+    let CallTarget::Direct(callee) = cd.target else {
+        return false;
+    };
+    let sig = if callee == func.id {
+        Some(&func.sig)
+    } else {
+        module.and_then(|m| m.func_signature(callee))
+    };
+    if sig.is_some_and(|s| {
+        matches!(
+            s.param_attr(arg_idx).kind,
+            ParamKind::SRet | ParamKind::ByVal { .. }
+        )
+    }) {
+        return true;
+    }
+    effects
+        .and_then(|em| em.get(&callee))
+        .is_some_and(|s| s.nocapture_params.get(arg_idx) == Some(&true))
+}
+
+fn block_in_cfg_cycle(cfg: &CfgInfo, target: BlockId, num_blocks: usize) -> bool {
+    let mut visited = vec![false; num_blocks];
+    let mut stack: Vec<BlockId> = Vec::new();
+    for &succ in cfg.succs(target) {
+        if succ == target {
+            return true;
+        }
+        if succ.index() < num_blocks && !visited[succ.index()] {
+            visited[succ.index()] = true;
+            stack.push(succ);
+        }
+    }
+    while let Some(bb) = stack.pop() {
+        for &succ in cfg.succs(bb) {
+            if succ == target {
+                return true;
+            }
+            if succ.index() < num_blocks && !visited[succ.index()] {
+                visited[succ.index()] = true;
+                stack.push(succ);
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `v` resolves directly (peeling only pointer `Bitcast`s, never
+/// `Select`/`PtrOffset`/`Phi`) to `AddrOfSlot(target_slot)` at offset 0.
+fn is_exact_offset0_slot_ptr(func: &Function, mut v: ValueId, target_slot: SlotId) -> bool {
+    for _ in 0..8 {
+        let Some(meta) = func.value_meta(v) else {
+            return false;
+        };
+        if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            return false;
+        };
+        match inst.op {
+            Opcode::AddrOfSlot => {
+                return func.inst_raw_operands(inst).first().copied() == Some(target_slot.raw());
+            }
+            Opcode::Bitcast => {
+                let Some(&src) = func.inst_raw_operands(inst).first() else {
+                    return false;
+                };
+                v = ValueId::new(src);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `first_iid` unconditionally overwrites all `slot.size` bytes of
+/// `slot` before any byte of `slot` can be read, making synthetic single-block lifetime
+/// inference sound even when `first_iid`'s block sits inside a CFG cycle (loop).
+fn first_mem_unconditionally_kills_slot(
+    func: &Function,
+    module: Option<&Module>,
+    val_slots: &[Vec<SlotId>],
+    ptr_bytes: u32,
+    slot: SlotId,
+    first_iid: InstId,
+) -> bool {
+    let slot_size = func.slots[slot.index()].size;
+    if slot_size == 0 {
+        return false;
+    }
+    let inst = func.insts[first_iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    let val_refs_slot = |v: ValueId| -> bool {
+        v.is_valid()
+            && val_slots
+                .get(v.index())
+                .is_some_and(|slots| slots.contains(&slot))
+    };
+    match inst.op {
+        Opcode::Call => {
+            let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+                return false;
+            };
+            let CallTarget::Direct(callee) = cd.target else {
+                return false;
+            };
+            let sig = if callee == func.id {
+                Some(&func.sig)
+            } else {
+                module.and_then(|m| m.func_signature(callee))
+            };
+            let Some(sig) = sig else {
+                return false;
+            };
+            let mut saw_sret = false;
+            for (arg_idx, &raw) in ops.iter().enumerate() {
+                let v = ValueId::new(raw);
+                if !val_refs_slot(v) {
+                    continue;
+                }
+                if sig.param_attr(arg_idx).kind == ParamKind::SRet
+                    && is_exact_offset0_slot_ptr(func, v, slot)
+                    && !saw_sret
+                {
+                    saw_sret = true;
+                } else {
+                    return false;
+                }
+            }
+            saw_sret
+        }
+        Opcode::Store if ops.len() >= 2 => {
+            let dst = ValueId::new(ops[0]);
+            let val = ValueId::new(ops[1]);
+            !val_refs_slot(val)
+                && is_exact_offset0_slot_ptr(func, dst, slot)
+                && func
+                    .value_type(val)
+                    .and_then(|ty| ty.byte_size(ptr_bytes))
+                    == Some(slot_size)
+        }
+        Opcode::Memset if ops.len() >= 3 => {
+            let dst = ValueId::new(ops[0]);
+            let val = ValueId::new(ops[1]);
+            let len_v = ValueId::new(ops[2]);
+            !val_refs_slot(val)
+                && !val_refs_slot(len_v)
+                && is_exact_offset0_slot_ptr(func, dst, slot)
+                && crate::passes::util::const_int_of(func, len_v)
+                    .and_then(|(n, _)| u32::try_from(n).ok())
+                    == Some(slot_size)
+        }
+        Opcode::Memcpy | Opcode::Memmove if ops.len() >= 3 => {
+            let dst = ValueId::new(ops[0]);
+            let src = ValueId::new(ops[1]);
+            let len_v = ValueId::new(ops[2]);
+            !val_refs_slot(src)
+                && !val_refs_slot(len_v)
+                && is_exact_offset0_slot_ptr(func, dst, slot)
+                && crate::passes::util::const_int_of(func, len_v)
+                    .and_then(|(n, _)| u32::try_from(n).ok())
+                    == Some(slot_size)
+        }
+        _ => false,
+    }
+}
+
 fn color_stack_slots(
     func: &mut Function,
+    module: Option<&Module>,
     cfg: &CfgInfo,
-    effects: Option<&rustc_hash::FxHashMap<wz_ir::FuncId, crate::analysis::FnEffectSummary>>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    ptr_bytes: u32,
 ) -> bool {
     let num_slots = func.slots.len();
     let escapes = compute_escape_map(func, effects);
@@ -546,10 +711,222 @@ fn color_stack_slots(
         }
     }
 
+    // Infer sound single-block lifetimes for unmarked slots (no LifetimeStart/LifetimeEnd)
+    // whose references and derived values stay strictly inside one basic block `bb`, never
+    // feed a Phi/terminator/InlineAsm/ICmp/PtrToInt, and never escape past `bb`.
+    let mut syn_bad: Vec<bool> = (0..num_slots)
+        .map(|si| blocked[si] || has_start[si] || has_end[si])
+        .collect();
+    let has_unmarked = syn_bad.iter().any(|&b| !b);
+    let mut syn_bb: Vec<Option<BlockId>> = if has_unmarked {
+        vec![None; num_slots]
+    } else {
+        Vec::new()
+    };
+    let mut syn_first_mem: Vec<Option<InstId>> = if has_unmarked {
+        vec![None; num_slots]
+    } else {
+        Vec::new()
+    };
+    let mut syn_last_mem: Vec<Option<InstId>> = if has_unmarked {
+        vec![None; num_slots]
+    } else {
+        Vec::new()
+    };
+
+    if has_unmarked {
+        let record_bb = |s: SlotId,
+                         bb: BlockId,
+                         syn_bb: &mut [Option<BlockId>],
+                         syn_bad: &mut [bool]| {
+            let si = s.index();
+            if si >= syn_bad.len() || syn_bad[si] {
+                return;
+            }
+            match syn_bb[si] {
+                None => syn_bb[si] = Some(bb),
+                Some(prev) if prev != bb => syn_bad[si] = true,
+                Some(_) => {}
+            }
+        };
+        let record_mem = |s: SlotId,
+                          bb: BlockId,
+                          iid: InstId,
+                          syn_bb: &mut [Option<BlockId>],
+                          syn_first_mem: &mut [Option<InstId>],
+                          syn_last_mem: &mut [Option<InstId>],
+                          syn_bad: &mut [bool]| {
+            let si = s.index();
+            if si >= syn_bad.len() || syn_bad[si] {
+                return;
+            }
+            match syn_bb[si] {
+                None => syn_bb[si] = Some(bb),
+                Some(prev) if prev != bb => {
+                    syn_bad[si] = true;
+                    return;
+                }
+                Some(_) => {}
+            }
+            if syn_first_mem[si].is_none() {
+                syn_first_mem[si] = Some(iid);
+            }
+            syn_last_mem[si] = Some(iid);
+        };
+
+        for &bb in cfg.rpo() {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                let ops = func.inst_raw_operands(&inst);
+                match inst.op {
+                    Opcode::AddrOfSlot => {
+                        if let Some(&raw) = ops.first() {
+                            record_bb(SlotId::new(raw), bb, &mut syn_bb, &mut syn_bad);
+                        }
+                    }
+                    Opcode::PtrOffset | Opcode::Bitcast | Opcode::Select => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &s in slots {
+                                    record_bb(s, bb, &mut syn_bb, &mut syn_bad);
+                                }
+                            }
+                        });
+                        if inst.result.is_valid()
+                            && let Some(slots) = val_slots.get(inst.result.index())
+                        {
+                            for &s in slots {
+                                record_bb(s, bb, &mut syn_bb, &mut syn_bad);
+                            }
+                        }
+                    }
+                    Opcode::Phi => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &s in slots {
+                                    if s.index() < syn_bad.len() {
+                                        syn_bad[s.index()] = true;
+                                    }
+                                }
+                            }
+                        });
+                        if inst.result.is_valid()
+                            && let Some(slots) = val_slots.get(inst.result.index())
+                        {
+                            for &s in slots {
+                                if s.index() < syn_bad.len() {
+                                    syn_bad[s.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Load
+                    | Opcode::Store
+                    | Opcode::Memset
+                    | Opcode::Memcpy
+                    | Opcode::Memmove
+                    | Opcode::AtomicLoad
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg
+                    | Opcode::VecMaskedLoad
+                    | Opcode::VecMaskedStore => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &s in slots {
+                                    record_mem(
+                                        s,
+                                        bb,
+                                        iid,
+                                        &mut syn_bb,
+                                        &mut syn_first_mem,
+                                        &mut syn_last_mem,
+                                        &mut syn_bad,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Opcode::Call => {
+                        for (arg_idx, &raw) in ops.iter().enumerate() {
+                            let v = ValueId::new(raw);
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                let non_cap =
+                                    call_arg_non_capturing(func, module, effects, &inst, arg_idx);
+                                for &s in slots {
+                                    let si = s.index();
+                                    if si < syn_bad.len() && !syn_bad[si] {
+                                        if escapes[si] == EscapeKind::NoEscape || non_cap {
+                                            record_mem(
+                                                s,
+                                                bb,
+                                                iid,
+                                                &mut syn_bb,
+                                                &mut syn_first_mem,
+                                                &mut syn_last_mem,
+                                                &mut syn_bad,
+                                            );
+                                        } else {
+                                            syn_bad[si] = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &s in slots {
+                                    if s.index() < syn_bad.len() {
+                                        syn_bad[s.index()] = true;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut candidates: Vec<SlotId> = Vec::new();
+    let mut syn_bounds: Vec<Option<(InstId, InstId)>> = vec![None; num_slots];
+    let mut syn_starts_at: FxHashMap<InstId, Vec<SlotId>> = FxHashMap::default();
+    let mut syn_ends_at: FxHashMap<InstId, Vec<SlotId>> = FxHashMap::default();
+    let mut bb_cycle_cache: FxHashMap<BlockId, bool> = FxHashMap::default();
     for si in 0..num_slots {
         if !blocked[si] && has_start[si] && has_end[si] {
             candidates.push(SlotId::from_usize(si));
+        } else if !syn_bad[si]
+            && let Some(bb) = syn_bb.get(si).copied().flatten()
+            && let (Some(first_iid), Some(last_iid)) = (syn_first_mem[si], syn_last_mem[si])
+        {
+            let sid = SlotId::from_usize(si);
+            let in_cycle = *bb_cycle_cache
+                .entry(bb)
+                .or_insert_with(|| block_in_cfg_cycle(cfg, bb, func.blocks.len()));
+            if in_cycle
+                && !first_mem_unconditionally_kills_slot(
+                    func, module, &val_slots, ptr_bytes, sid, first_iid,
+                )
+            {
+                continue;
+            }
+            syn_bounds[si] = Some((first_iid, last_iid));
+            syn_starts_at.entry(first_iid).or_default().push(sid);
+            syn_ends_at.entry(last_iid).or_default().push(sid);
+            candidates.push(sid);
         }
     }
     if candidates.len() < 2 {
@@ -585,6 +962,8 @@ fn color_stack_slots(
             cfg,
             &val_slots,
             &exact_slots,
+            &syn_starts_at,
+            &syn_ends_at,
             &mut redundant_ends,
         );
         for g in exact_groups {
@@ -609,6 +988,8 @@ fn color_stack_slots(
             cfg,
             &val_slots,
             &fallback_slots,
+            &syn_starts_at,
+            &syn_ends_at,
             &mut redundant_ends,
         );
         for g in fb_groups {
@@ -682,6 +1063,55 @@ fn color_stack_slots(
     }
 
     batch_unlink_insts_clean(func, &to_unlink);
+
+    // Materialize explicit LifetimeEnd/LifetimeStart brackets for merged synthetic slots.
+    // Insert all LifetimeEnds immediately after `last_mem` BEFORE inserting LifetimeStarts
+    // immediately before `first_mem` so adjacent slots `[a..b]` and `[b_next..c]` emit
+    // `[a, ..., b, End, Start, b_next, ..., c]` cleanly.
+    if !syn_starts_at.is_empty() {
+        let merged_syn: Vec<(SlotId, InstId, InstId)> = (0..num_slots)
+            .filter_map(|si| {
+                if merged_mask[si]
+                    && let Some((first_iid, last_iid)) = syn_bounds[si]
+                {
+                    Some((old_to_new[si], first_iid, last_iid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for &(new_slot, _, last_iid) in &merged_syn {
+            let (ops_start, ops_len) = func.push_operands(&[new_slot.raw()]);
+            let end_inst = Inst {
+                op: Opcode::LifetimeEnd,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: 0,
+            };
+            let after = func.inst_links[last_iid.index()].next;
+            if after.is_valid() {
+                func.insert_inst_before(after, end_inst);
+            } else {
+                let bb = func.inst_links[last_iid.index()].block;
+                func.append_inst(bb, end_inst);
+            }
+        }
+        for &(new_slot, first_iid, _) in &merged_syn {
+            let (ops_start, ops_len) = func.push_operands(&[new_slot.raw()]);
+            let start_inst = Inst {
+                op: Opcode::LifetimeStart,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+                aux: 0,
+            };
+            func.insert_inst_before(first_iid, start_inst);
+        }
+    }
+
     func.slots = new_slots;
 
     true
@@ -810,6 +1240,8 @@ fn color_exact_tier(
     cfg: &CfgInfo,
     val_slots: &[Vec<SlotId>],
     exact_slots: &[SlotId],
+    syn_starts_at: &FxHashMap<InstId, Vec<SlotId>>,
+    syn_ends_at: &FxHashMap<InstId, Vec<SlotId>>,
     redundant_ends: &mut FxHashSet<InstId>,
 ) -> Vec<ColorGroup> {
     let s_count = exact_slots.len();
@@ -980,6 +1412,17 @@ fn color_exact_tier(
         cur_must.copy_from_slice(&must_in[bi]);
 
         for iid in func.block_insts(bb) {
+            if let Some(starts) = syn_starts_at.get(&iid) {
+                for &sid in starts {
+                    if sid.index() < slot_to_exact.len() {
+                        let ei = slot_to_exact[sid.index()];
+                        if ei != u32::MAX {
+                            set_bit(&mut cur_may, ei as usize);
+                            set_bit(&mut cur_must, ei as usize);
+                        }
+                    }
+                }
+            }
             let inst = func.insts[iid.index()];
             let ops = func.inst_raw_operands(&inst);
             match inst.op {
@@ -1010,12 +1453,14 @@ fn color_exact_tier(
                         }
                     }
                 }
-                Opcode::Return | Opcode::TailCall => {
+                Opcode::TailCall => {
                     invalidate_live_bits(&cur_may, &mut exact_valid);
                 }
-                // `Resume` unwinds and destroys the frame and `Unreachable` terminates diverging/UB
-                // paths; no subsequent code executes in this function after either terminator.
-                Opcode::Resume | Opcode::Unreachable => {}
+                // `Return`, `Resume`, and `Unreachable` destroy or terminate the current frame,
+                // so a slot with valid explicit start/end on normal paths that omits `LifetimeEnd`
+                // on an early-return or unwind exit remains safe (while still interfering with
+                // every slot started along that exit path).
+                Opcode::Return | Opcode::Resume | Opcode::Unreachable => {}
                 Opcode::CleanupRet if !inst.flags.contains(wz_ir::InstFlags::HAS_UNWIND_DEST) => {
                     invalidate_live_bits(&cur_may, &mut exact_valid);
                 }
@@ -1030,6 +1475,17 @@ fn color_exact_tier(
                                     exact_valid[ei as usize] = false;
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            if let Some(ends) = syn_ends_at.get(&iid) {
+                for &sid in ends {
+                    if sid.index() < slot_to_exact.len() {
+                        let ei = slot_to_exact[sid.index()];
+                        if ei != u32::MAX {
+                            clear_bit(&mut cur_may, ei as usize);
+                            clear_bit(&mut cur_must, ei as usize);
                         }
                     }
                 }
@@ -1078,6 +1534,18 @@ fn color_exact_tier(
         }
 
         for iid in func.block_insts(bb) {
+            if let Some(starts) = syn_starts_at.get(&iid) {
+                for &sid in starts {
+                    if sid.index() < slot_to_exact.len() {
+                        let ei = slot_to_exact[sid.index()];
+                        if ei != u32::MAX && exact_valid[ei as usize] {
+                            let a = ei as usize;
+                            matrix.add_live_interferences(a, &live);
+                            set_bit(&mut live, a);
+                        }
+                    }
+                }
+            }
             let inst = func.insts[iid.index()];
             match inst.op {
                 Opcode::LifetimeStart => {
@@ -1105,6 +1573,16 @@ fn color_exact_tier(
                     }
                 }
                 _ => {}
+            }
+            if let Some(ends) = syn_ends_at.get(&iid) {
+                for &sid in ends {
+                    if sid.index() < slot_to_exact.len() {
+                        let ei = slot_to_exact[sid.index()];
+                        if ei != u32::MAX && exact_valid[ei as usize] {
+                            clear_bit(&mut live, ei as usize);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1184,6 +1662,8 @@ fn color_fallback_tier(
     cfg: &CfgInfo,
     val_slots: &[Vec<SlotId>],
     fallback_slots: &[SlotId],
+    syn_starts_at: &FxHashMap<InstId, Vec<SlotId>>,
+    syn_ends_at: &FxHashMap<InstId, Vec<SlotId>>,
     redundant_ends: &mut FxHashSet<InstId>,
 ) -> Vec<ColorGroup> {
     let f_count = fallback_slots.len();
@@ -1195,6 +1675,7 @@ fn color_fallback_tier(
     // Track single-block well-formed lifetimes in linear RPO instruction coordinates.
     let mut owner_block: Vec<Option<BlockId>> = vec![None; f_count];
     let mut valid = vec![true; f_count];
+    let mut is_syn = vec![false; f_count];
     let mut cur_live = vec![false; f_count];
     let mut first_start = vec![u32::MAX; f_count];
     let mut last_end = vec![0u32; f_count];
@@ -1205,6 +1686,29 @@ fn color_fallback_tier(
         active_in_block.clear();
 
         for iid in func.block_insts(bb) {
+            if let Some(starts) = syn_starts_at.get(&iid) {
+                for &sid in starts {
+                    if sid.index() < slot_to_fb.len() {
+                        let fi = slot_to_fb[sid.index()];
+                        if fi != u32::MAX {
+                            let idx = fi as usize;
+                            is_syn[idx] = true;
+                            match owner_block[idx] {
+                                None => owner_block[idx] = Some(bb),
+                                Some(prev) if prev != bb => valid[idx] = false,
+                                _ => {}
+                            }
+                            if !cur_live[idx] {
+                                cur_live[idx] = true;
+                                active_in_block.push(idx);
+                            }
+                            if pos < first_start[idx] {
+                                first_start[idx] = pos;
+                            }
+                        }
+                    }
+                }
+            }
             let inst = func.insts[iid.index()];
             let ops = func.inst_raw_operands(&inst);
             match inst.op {
@@ -1278,6 +1782,25 @@ fn color_fallback_tier(
                     }
                 }
             }
+            if let Some(ends) = syn_ends_at.get(&iid) {
+                for &sid in ends {
+                    if sid.index() < slot_to_fb.len() {
+                        let fi = slot_to_fb[sid.index()];
+                        if fi != u32::MAX {
+                            let idx = fi as usize;
+                            match owner_block[idx] {
+                                None => owner_block[idx] = Some(bb),
+                                Some(prev) if prev != bb => valid[idx] = false,
+                                _ => {}
+                            }
+                            cur_live[idx] = false;
+                            if pos > last_end[idx] {
+                                last_end[idx] = pos;
+                            }
+                        }
+                    }
+                }
+            }
             pos = pos.saturating_add(1);
         }
 
@@ -1292,7 +1815,8 @@ fn color_fallback_tier(
 
     let mut intervals: Vec<FallbackInterval> = Vec::new();
     for fi in 0..f_count {
-        if valid[fi] && first_start[fi] < last_end[fi] {
+        if valid[fi] && (first_start[fi] < last_end[fi] || (is_syn[fi] && first_start[fi] != u32::MAX))
+        {
             intervals.push(FallbackInterval {
                 fb_idx: fi as u32,
                 start: first_start[fi],
@@ -1789,7 +2313,10 @@ mod tests {
         .expect("unmarked/unclosed slots must stay untouched and verify");
 
         let f = after.defined_func(fid).unwrap();
-        assert_eq!(f.slots.len(), 3);
+        // `s0` (unmarked single-block NoEscape) soundly infers `[store(p0), load(p0)]` and
+        // merges with disjoint `s2`, while unclosed `s1` (LifetimeStart without LifetimeEnd)
+        // stays untouched.
+        assert_eq!(f.slots.len(), 2);
     }
 
     #[test]
@@ -2241,6 +2768,259 @@ mod tests {
                 module.defined_func(fid).unwrap().slots.len(),
                 2,
                 "Return-escaped slot must never merge"
+            );
+        }
+    }
+
+    #[test]
+    fn unmarked_single_block_sret_slots_merge_and_reject_unsound() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: two sequential unmarked `sret` staging slots merge into 1 slot.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("produce_val", sret_sig);
+            let fid = mb.declare_function(
+                "seq_sret",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let x = fb.param(1);
+                let s0 = fb.create_slot(32, 8);
+                let s1 = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.call(callee, &[p0, x], TypeId::VOID, None, None);
+                fb.memcpy(out, p0, c32, 8, false);
+                fb.call(callee, &[p1, x], TypeId::VOID, None, None);
+                fb.memcpy(out, p1, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                1,
+                "disjoint unmarked single-block sret slots must merge into 1"
+            );
+        }
+
+        // Negative 1: unmarked slot passed to non-sret capturing external call stays separate.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let cap = mb.declare_extern(
+                "capture_ext",
+                wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+            let fid = mb.declare_function(
+                "neg_cap_unmarked",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let s0 = fb.create_slot(32, 8);
+                let s1 = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.call(cap, &[p0], TypeId::VOID, None, None);
+                fb.memcpy(out, p0, c32, 8, false);
+                fb.call(cap, &[p1], TypeId::VOID, None, None);
+                fb.memcpy(out, p1, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                2,
+                "unmarked slot passed to capturing call must NOT merge"
+            );
+        }
+
+        // Negative 2: unmarked slot referenced across 2 blocks stays separate.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_cross_bb_unmarked",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let s0 = fb.create_slot(8, 8);
+                let s1 = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.store(p0, x, 8);
+                fb.jump(bb1);
+                fb.switch_to_block(bb1);
+                let v0 = fb.load(p0, TypeId::I64, 8);
+                fb.store(p1, v0, 8);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                fb.ret(&[v1]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                2,
+                "unmarked slot spanning 2 blocks must NOT merge"
+            );
+        }
+
+        // Positive 2: slot with LifetimeEnd on ok path and omitted LifetimeEnd on early Return.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "early_return_no_end",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let ok = fb.param(0);
+                let x = fb.param(1);
+                let s0 = fb.create_slot(16, 8);
+                let s1 = fb.create_slot(16, 8);
+                let bb0 = fb.create_block();
+                let bb_ok = fb.create_block();
+                let bb_err = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.lifetime_start(s0);
+                fb.store(p0, x, 8);
+                fb.branch(ok, bb_ok, bb_err);
+
+                fb.switch_to_block(bb_ok);
+                let v0 = fb.load(p0, TypeId::I64, 8);
+                fb.lifetime_end(s0);
+                fb.lifetime_start(s1);
+                fb.store(p1, v0, 8);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                fb.lifetime_end(s1);
+                fb.ret(&[v1]);
+
+                fb.switch_to_block(bb_err);
+                let z = fb.const_zero(TypeId::I64);
+                fb.ret(&[z]);
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &StackColoringPass,
+                fid,
+                &[InterpValue::bool_val(true), InterpValue::i64(42)],
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                1,
+                "slot omitting LifetimeEnd on early Return path must still merge with disjoint normal-path slot"
+            );
+        }
+
+        // Negative 5: Unmarked single-block slot inside a CFG cycle (loop) that reads
+        // loop-carried state before writing must NOT be synthetically colored with a later slot.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "loop_carried_unmarked_slot",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let n = fb.param(0);
+                let sa = fb.create_slot(8, 8);
+                let sb = fb.create_slot(8, 8);
+                let sd = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                let bb_loop = fb.create_block();
+                let bb_exit = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c999 = fb.const_int(TypeId::I64, 999);
+                let pd = fb.addr_of_slot(sd);
+                fb.store(pd, c0, 8);
+                fb.jump(bb_loop);
+
+                fb.switch_to_block(bb_loop);
+                let (phi_i, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+                let pa = fb.addr_of_slot(sa);
+                let pb = fb.addr_of_slot(sb);
+                let is_first = fb.icmp(wz_ir::ICmpPred::Eq, i, c0);
+                let rd = fb.select(is_first, pd, pa);
+                let prev = fb.load(rd, TypeId::I64, 8);
+                let inc = fb.add(prev, c1);
+                fb.store(pa, inc, 8);
+                fb.store(pb, c999, 8);
+                let _vb = fb.load(pb, TypeId::I64, 8);
+                let next_i = fb.add(i, c1);
+                fb.add_phi_incoming(phi_i, bb_loop, next_i);
+                let done = fb.icmp(wz_ir::ICmpPred::Eq, next_i, n);
+                fb.branch(done, bb_exit, bb_loop);
+
+                fb.switch_to_block(bb_exit);
+                fb.ret(&[inc]);
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &StackColoringPass,
+                fid,
+                &[InterpValue::i64(4)],
+                cfg,
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                3,
+                "loop-carried unmarked slot read before write in a CFG cycle must NOT merge"
             );
         }
     }

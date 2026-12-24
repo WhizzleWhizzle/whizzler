@@ -12,14 +12,14 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId, StackSlot,
-    TypeId, ValueFlags, ValueId,
+    BlockId, CallTarget, ConstData, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId,
+    StackSlot, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::{EscapeKind, compute_escape_map_with_live};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, first_non_phi_inst,
-    for_each_inst_value_use, insert_const_int_before, sign_extend_bits,
+    for_each_inst_value_use, insert_const_int_before, operand_pool_span, sign_extend_bits,
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
@@ -35,7 +35,7 @@ impl FunctionPass for SroaMem2RegPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -49,47 +49,92 @@ impl FunctionPass for SroaMem2RegPass {
         let effects_arc = analyses.module_effects_arc();
         let effects = effects_arc.as_deref();
         let (mut escapes, mut live_insts, saw_addr) = compute_escape_map_with_live(func, effects);
-        if !saw_addr || !escapes.contains(&EscapeKind::NoEscape) {
+        if !saw_addr {
             return Ok(PreservedAnalyses::ALL);
         }
-        let mut traced = trace_slot_pointers(func, &live_insts, &escapes);
-        if traced.0.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
+        let mut has_noescape = escapes.contains(&EscapeKind::NoEscape);
         let mut has_memcpy = live_insts
             .iter()
             .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
+        let can_try_sret = !func.aux_calls.is_empty()
+            && has_memcpy
+            && (has_noescape || func.sig.sret_index().is_some());
+        if !has_noescape && !can_try_sret {
+            return Ok(PreservedAnalyses::ALL);
+        }
+        let mut traced = if has_noescape {
+            trace_slot_pointers(func, &live_insts, &escapes)
+        } else {
+            (FxHashMap::default(), vec![true; func.slots.len()])
+        };
+        if traced.0.is_empty() && !can_try_sret {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
         for _ in 0..4 {
-            if !has_memcpy
-                || !forward_staging_slot_memcpys(
+            if !has_memcpy {
+                break;
+            }
+            let forwarded_sret = !func.aux_calls.is_empty()
+                && forward_sret_staging_slots(
+                    func,
+                    module,
+                    ptr_bytes,
+                    analyses,
+                    &live_insts,
+                    &escapes,
+                    &traced.0,
+                );
+            let forwarded_staging = if forwarded_sret || traced.0.is_empty() {
+                false
+            } else {
+                forward_staging_slot_memcpys(
                     func,
                     ptr_bytes,
+                    cfg.allow_uninit_memcpy_scalarize,
                     &live_insts,
                     &traced.0,
                     &traced.1,
                 )
-            {
+            };
+            if !forwarded_sret && !forwarded_staging {
                 break;
             }
             changed = true;
             let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
-            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
+            if !sa2 {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
                     .union(PreservedAnalyses::EFFECTS));
             }
             escapes = e2;
             live_insts = l2;
-            traced = trace_slot_pointers(func, &live_insts, &escapes);
-            if traced.0.is_empty() {
+            has_noescape = escapes.contains(&EscapeKind::NoEscape);
+            has_memcpy = live_insts
+                .iter()
+                .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
+            traced = if has_noescape {
+                trace_slot_pointers(func, &live_insts, &escapes)
+            } else {
+                (FxHashMap::default(), vec![true; func.slots.len()])
+            };
+            let more_sret = !func.aux_calls.is_empty()
+                && has_memcpy
+                && (has_noescape || func.sig.sret_index().is_some());
+            if !has_noescape && !more_sret {
                 return Ok(PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
                     .union(PreservedAnalyses::EFFECTS));
             }
-            has_memcpy = live_insts
-                .iter()
-                .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
+        }
+        if !has_noescape || traced.0.is_empty() {
+            return Ok(if changed {
+                PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS)
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         if has_memcpy
@@ -533,7 +578,7 @@ enum StagingRewrite {
         r_iid: InstId,
         r_dst: ValueId,
         tag_val: ValueId,
-        tag_size: u32,
+        payload_off: u32,
         store_align: u32,
         src_payload: ValueId,
         payload_len: u32,
@@ -542,9 +587,645 @@ enum StagingRewrite {
     },
 }
 
+enum SretForwardDst {
+    CallerSret(ValueId),
+    LocalSlot { slot: SlotId, off: u32 },
+}
+
+fn slot_or_val_used_reachable_from(
+    func: &Function,
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    start_bb: BlockId,
+    target_slot: Option<SlotId>,
+    target_val: Option<ValueId>,
+) -> bool {
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack = vec![start_bb];
+    let mut seen_count = 0usize;
+    if start_bb.is_invalid() || start_bb.index() >= visited.len() {
+        return true;
+    }
+    visited[start_bb.index()] = true;
+    while let Some(bb) = stack.pop() {
+        seen_count += 1;
+        if seen_count > 32 {
+            return true;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if target_val.is_some() && matches!(inst.op, Opcode::Return | Opcode::TailCall) {
+                return true;
+            }
+            if let Some(ts) = target_slot
+                && matches!(
+                    inst.op,
+                    Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd
+                )
+                && func.inst_raw_operands(&inst).first().copied() == Some(ts.raw())
+            {
+                return true;
+            }
+            if target_slot.is_some() || target_val.is_some() {
+                let mut hit = false;
+                for_each_inst_value_use(func, &inst, |v| {
+                    if target_val == Some(v) {
+                        hit = true;
+                    }
+                    if let Some(ts) = target_slot
+                        && ptr_map.get(&v).is_some_and(|pi| pi.slot == ts)
+                    {
+                        hit = true;
+                    }
+                });
+                if hit {
+                    return true;
+                }
+            }
+        }
+        let last = func.blocks[bb.index()].last_inst;
+        if last.is_valid() {
+            let term = &func.insts[last.index()];
+            func.for_each_terminator_succ(term, |succ| {
+                if succ.is_valid() && succ.index() < visited.len() && !visited[succ.index()] {
+                    visited[succ.index()] = true;
+                    stack.push(succ);
+                }
+            });
+        }
+    }
+    false
+}
+
+fn intervening_ok_for_sret(
+    func: &Function,
+    ptr_bytes: u32,
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    intervening: &[InstId],
+    tmp_slot: SlotId,
+    dst: &SretForwardDst,
+    len: u32,
+) -> bool {
+    for &iid in intervening {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Load | Opcode::VecMaskedLoad => {
+                if inst.flags.contains(InstFlags::VOLATILE) || ops.is_empty() {
+                    return false;
+                }
+                let ptr = ValueId::new(ops[0]);
+                match *dst {
+                    SretForwardDst::LocalSlot { slot, off } => {
+                        let Some(sz) = func
+                            .value_type(inst.result)
+                            .and_then(|t| t.byte_size(ptr_bytes))
+                        else {
+                            return false;
+                        };
+                        if let Some(pi) = ptr_map.get(&ptr) {
+                            if pi.slot == slot {
+                                let (Some(p_end), d_start, d_end) = (
+                                    pi.offset.checked_add(i128::from(sz)),
+                                    i128::from(off),
+                                    i128::from(off) + i128::from(len),
+                                ) else {
+                                    return false;
+                                };
+                                if !(p_end <= d_start || d_end <= pi.offset) {
+                                    return false;
+                                }
+                            }
+                        } else if !matches!(
+                            trace_ptr_root(func, ptr),
+                            Some(PtrRoot::Slot(_) | PtrRoot::Global | PtrRoot::Param)
+                        ) {
+                            return false;
+                        }
+                    }
+                    SretForwardDst::CallerSret(_) => {
+                        if !matches!(
+                            trace_ptr_root(func, ptr),
+                            Some(PtrRoot::Slot(_) | PtrRoot::Global)
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Opcode::Store => {
+                if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
+                    return false;
+                }
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                match *dst {
+                    SretForwardDst::LocalSlot { slot, off } => {
+                        let Some(sz) = func.value_type(val).and_then(|t| t.byte_size(ptr_bytes))
+                        else {
+                            return false;
+                        };
+                        if let Some(pi) = ptr_map.get(&ptr) {
+                            if pi.slot == slot {
+                                let (Some(p_end), d_start, d_end) = (
+                                    pi.offset.checked_add(i128::from(sz)),
+                                    i128::from(off),
+                                    i128::from(off) + i128::from(len),
+                                ) else {
+                                    return false;
+                                };
+                                if !(p_end <= d_start || d_end <= pi.offset) {
+                                    return false;
+                                }
+                            }
+                        } else if !matches!(
+                            trace_ptr_root(func, ptr),
+                            Some(PtrRoot::Slot(_) | PtrRoot::Global | PtrRoot::Param)
+                        ) {
+                            return false;
+                        }
+                    }
+                    SretForwardDst::CallerSret(_) => {
+                        if !matches!(
+                            trace_ptr_root(func, ptr),
+                            Some(PtrRoot::Slot(_) | PtrRoot::Global)
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Opcode::Memset | Opcode::Memcpy | Opcode::Memmove => {
+                if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 4 {
+                    return false;
+                }
+                let Some(mlen) =
+                    const_int_of(func, ValueId::new(ops[2])).and_then(|(lb, _)| u32::try_from(lb).ok())
+                else {
+                    return false;
+                };
+                let ptr_range_disjoint = |ptr: ValueId| -> bool {
+                    match *dst {
+                        SretForwardDst::LocalSlot { slot, off } => {
+                            if let Some(pi) = ptr_map.get(&ptr) {
+                                if pi.slot == slot {
+                                    let (Some(p_end), d_start, d_end) = (
+                                        pi.offset.checked_add(i128::from(mlen)),
+                                        i128::from(off),
+                                        i128::from(off) + i128::from(len),
+                                    ) else {
+                                        return false;
+                                    };
+                                    if !(p_end <= d_start || d_end <= pi.offset) {
+                                        return false;
+                                    }
+                                }
+                                true
+                            } else {
+                                matches!(
+                                    trace_ptr_root(func, ptr),
+                                    Some(PtrRoot::Slot(_) | PtrRoot::Global | PtrRoot::Param)
+                                )
+                            }
+                        }
+                        SretForwardDst::CallerSret(_) => matches!(
+                            trace_ptr_root(func, ptr),
+                            Some(PtrRoot::Slot(_) | PtrRoot::Global)
+                        ),
+                    }
+                };
+                if !ptr_range_disjoint(ValueId::new(ops[0])) {
+                    return false;
+                }
+                if matches!(inst.op, Opcode::Memcpy | Opcode::Memmove)
+                    && !ptr_range_disjoint(ValueId::new(ops[1]))
+                {
+                    return false;
+                }
+            }
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                let Some(&slot_raw) = ops.first() else {
+                    return false;
+                };
+                let ls = SlotId::new(slot_raw);
+                if ls == tmp_slot {
+                    return false;
+                }
+                if let SretForwardDst::LocalSlot { slot, .. } = *dst
+                    && ls == slot
+                {
+                    return false;
+                }
+            }
+            Opcode::Call
+            | Opcode::IndirectCall
+            | Opcode::TailCall
+            | Opcode::Invoke
+            | Opcode::InlineAsm
+            | Opcode::AtomicLoad
+            | Opcode::AtomicStore
+            | Opcode::AtomicRmw
+            | Opcode::AtomicCmpXchg
+            | Opcode::Fence
+            | Opcode::VecMaskedStore
+            | Opcode::Trap
+            | Opcode::Unreachable
+            | Opcode::Resume => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Forwards single-use `sret` staging slots directly into the destination of a subsequent
+/// `Memcpy(dst, sret_tmp, size)`:
+/// - `Call/Invoke @f(sret_tmp, args...); Memcpy(dst, sret_tmp, size)`
+///   -> `Call/Invoke @f(dst, args...)`
+///
+/// `dst` is either the caller's own unaliased `ParamKind::SRet` parameter or a
+/// `NoEscape` local `StackSlot` (materializing `AddrOfSlot` + optional constant `PtrOffset`
+/// before the call so dominance is always preserved).
+fn forward_sret_staging_slots(
+    func: &mut Function,
+    module: Option<&Module>,
+    ptr_bytes: u32,
+    analyses: &mut FunctionAnalysisCache,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+) -> bool {
+    let num_slots = func.slots.len();
+    let num_vals = func.values.len();
+
+    // Map every exact offset-0 `AddrOfSlot(s)` value to `s`.
+    let mut val_exact_slot: Vec<Option<SlotId>> = vec![None; num_vals];
+    let mut slot_disqualified = vec![false; num_slots];
+    let mut local_slot_has_indirect_alias = vec![false; num_slots];
+    for (si, slot) in func.slots.iter().enumerate() {
+        if slot.size == 0 {
+            slot_disqualified[si] = true;
+        }
+    }
+
+    let caller_sret_val: Option<ValueId> = func
+        .sig
+        .sret_index()
+        .and_then(|idx| func.params.get(idx).copied());
+    let mut caller_sret_safe = caller_sret_val.is_some();
+
+    let mut slot_calls: Vec<Vec<(InstId, usize)>> = vec![Vec::new(); num_slots];
+    let mut slot_reads: Vec<Vec<(InstId, ValueId, u32, u32)>> = vec![Vec::new(); num_slots];
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::AddrOfSlot
+            && inst.result.is_valid()
+            && inst.result.index() < num_vals
+            && let Some(&slot_raw) = func.inst_raw_operands(&inst).first()
+        {
+            let s = SlotId::new(slot_raw);
+            if s.index() < num_slots {
+                val_exact_slot[inst.result.index()] = Some(s);
+            }
+        }
+    }
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+            Opcode::Call | Opcode::Invoke => {
+                let arg_start = if inst.op == Opcode::Invoke { 2 } else { 0 };
+                let args = ops.get(arg_start..).unwrap_or(&[]);
+                let cd = func.aux_calls.get(inst.aux as usize);
+                let sret_idx_opt = cd.and_then(|c| match c.target {
+                    CallTarget::Direct(callee) => {
+                        let sig = if callee == func.id {
+                            Some(&func.sig)
+                        } else {
+                            module.and_then(|m| m.func_signature(callee))
+                        };
+                        sig.and_then(|s| s.sret_index())
+                    }
+                    CallTarget::Indirect(_) => None,
+                });
+                if let Some(cs_v) = caller_sret_val {
+                    for (arg_idx, &raw) in args.iter().enumerate() {
+                        if ValueId::new(raw) == cs_v && sret_idx_opt != Some(arg_idx) {
+                            caller_sret_safe = false;
+                        }
+                    }
+                    if cd.and_then(|c| c.funclet) == Some(cs_v) {
+                        caller_sret_safe = false;
+                    }
+                }
+                for (arg_idx, &raw) in args.iter().enumerate() {
+                    let v = ValueId::new(raw);
+                    if v.is_valid()
+                        && let Some(s) = val_exact_slot.get(v.index()).copied().flatten()
+                    {
+                        if sret_idx_opt == Some(arg_idx) {
+                            slot_calls[s.index()].push((iid, arg_idx));
+                        } else {
+                            slot_disqualified[s.index()] = true;
+                        }
+                    }
+                }
+                if let Some(tok) = cd.and_then(|c| c.funclet)
+                    && let Some(s) = val_exact_slot.get(tok.index()).copied().flatten()
+                {
+                    slot_disqualified[s.index()] = true;
+                }
+            }
+            Opcode::Memcpy if ops.len() >= 4 => {
+                let dst = ValueId::new(ops[0]);
+                let src = ValueId::new(ops[1]);
+                let len_v = ValueId::new(ops[2]);
+                let align = ops[3].max(1);
+                if let Some(s) = val_exact_slot.get(dst.index()).copied().flatten() {
+                    slot_disqualified[s.index()] = true;
+                }
+                if let Some(s) = val_exact_slot.get(len_v.index()).copied().flatten() {
+                    slot_disqualified[s.index()] = true;
+                }
+                if let Some(cs_v) = caller_sret_val
+                    && (src == cs_v || len_v == cs_v)
+                {
+                    caller_sret_safe = false;
+                }
+                if let Some(s) = val_exact_slot.get(src.index()).copied().flatten() {
+                    if !inst.flags.contains(InstFlags::VOLATILE)
+                        && let Some(len) =
+                            const_int_of(func, len_v).and_then(|(lb, _)| u32::try_from(lb).ok())
+                        && len == func.slots[s.index()].size
+                    {
+                        slot_reads[s.index()].push((iid, dst, len, align));
+                    } else {
+                        slot_disqualified[s.index()] = true;
+                    }
+                }
+            }
+            Opcode::Store if ops.len() >= 3 => {
+                let val = ValueId::new(ops[1]);
+                if caller_sret_val.is_some_and(|cs_v| val == cs_v) {
+                    caller_sret_safe = false;
+                }
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(s) = val_exact_slot.get(v.index()).copied().flatten() {
+                        slot_disqualified[s.index()] = true;
+                    }
+                });
+            }
+            Opcode::PtrOffset | Opcode::Bitcast | Opcode::Select => {
+                let is_indirect_alias = matches!(inst.op, Opcode::Bitcast | Opcode::Select);
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(s) = val_exact_slot.get(v.index()).copied().flatten() {
+                        slot_disqualified[s.index()] = true;
+                        if is_indirect_alias {
+                            local_slot_has_indirect_alias[s.index()] = true;
+                        }
+                    }
+                    if is_indirect_alias
+                        && let Some(pi) = ptr_map.get(&v)
+                    {
+                        local_slot_has_indirect_alias[pi.slot.index()] = true;
+                    }
+                    if caller_sret_val.is_some_and(|cs_v| v == cs_v) {
+                        caller_sret_safe = false;
+                    }
+                });
+            }
+            _ => {
+                let is_phi = inst.op == Opcode::Phi;
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(s) = val_exact_slot.get(v.index()).copied().flatten() {
+                        slot_disqualified[s.index()] = true;
+                        if is_phi {
+                            local_slot_has_indirect_alias[s.index()] = true;
+                        }
+                    }
+                    if is_phi
+                        && let Some(pi) = ptr_map.get(&v)
+                    {
+                        local_slot_has_indirect_alias[pi.slot.index()] = true;
+                    }
+                    if caller_sret_val.is_some_and(|cs_v| v == cs_v) {
+                        caller_sret_safe = false;
+                    }
+                });
+            }
+        }
+    }
+
+    let mut has_invoke_cand = false;
+    let mut cands: Vec<(SlotId, InstId, usize, InstId, ValueId, u32, u32)> = Vec::new();
+    for si in 0..num_slots {
+        if slot_disqualified[si] || slot_calls[si].len() != 1 || slot_reads[si].len() != 1 {
+            continue;
+        }
+        let (call_iid, sret_idx) = slot_calls[si][0];
+        let (mc_iid, dst, len, r_align) = slot_reads[si][0];
+        if func.insts[call_iid.index()].op == Opcode::Invoke {
+            has_invoke_cand = true;
+        }
+        cands.push((
+            SlotId::from_usize(si),
+            call_iid,
+            sret_idx,
+            mc_iid,
+            dst,
+            len,
+            r_align,
+        ));
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    let cfg_opt = has_invoke_cand.then(|| analyses.cfg(func));
+    let mut block_insts_cache: FxHashMap<BlockId, (Vec<InstId>, FxHashMap<InstId, usize>)> =
+        FxHashMap::default();
+    let mut touched_slots: FxHashSet<SlotId> = FxHashSet::default();
+    let mut touched_insts: FxHashSet<InstId> = FxHashSet::default();
+    let mut applied: Vec<(InstId, usize, InstId, SretForwardDst, u32)> = Vec::new();
+
+    for (tmp_slot, call_iid, sret_idx, mc_iid, dst, len, r_align) in cands {
+        if touched_slots.contains(&tmp_slot)
+            || touched_insts.contains(&call_iid)
+            || touched_insts.contains(&mc_iid)
+        {
+            continue;
+        }
+        let tmp_align = func.slots[tmp_slot.index()].align.max(1);
+
+        let fwd_dst = if caller_sret_safe && caller_sret_val == Some(dst) {
+            if r_align < tmp_align {
+                continue;
+            }
+            // Ensure caller_sret does not appear in any operand of `call_iid`.
+            let call_inst = &func.insts[call_iid.index()];
+            let call_ops = func.inst_raw_operands(call_inst);
+            let arg_start = if call_inst.op == Opcode::Invoke { 2 } else { 0 };
+            if call_ops
+                .get(arg_start..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|&w| ValueId::new(w) == dst)
+            {
+                continue;
+            }
+            SretForwardDst::CallerSret(dst)
+        } else if let Some(&dinfo) = ptr_map.get(&dst) {
+            let ds = dinfo.slot;
+            if ds == tmp_slot
+                || touched_slots.contains(&ds)
+                || local_slot_has_indirect_alias[ds.index()]
+                || escapes.get(ds.index()).copied() != Some(EscapeKind::NoEscape)
+            {
+                continue;
+            }
+            let Ok(off) = u32::try_from(dinfo.offset) else {
+                continue;
+            };
+            if off.saturating_add(len) > func.slots[ds.index()].size {
+                continue;
+            }
+            if off > 0 && (off % tmp_align != 0 || func.slots[ds.index()].align < tmp_align) {
+                continue;
+            }
+            SretForwardDst::LocalSlot { slot: ds, off }
+        } else {
+            continue;
+        };
+
+        let call_inst = func.insts[call_iid.index()];
+        let call_bb = func.inst_links[call_iid.index()].block;
+        let mc_bb = func.inst_links[mc_iid.index()].block;
+
+        if call_inst.op == Opcode::Call {
+            if call_bb != mc_bb {
+                continue;
+            }
+            let (bb_insts, pos_map) = block_insts_cache.entry(call_bb).or_insert_with(|| {
+                let insts: Vec<InstId> = func.block_insts(call_bb).collect();
+                let mut map = FxHashMap::default();
+                for (i, &id) in insts.iter().enumerate() {
+                    map.insert(id, i);
+                }
+                (insts, map)
+            });
+            let (Some(&c_pos), Some(&m_pos)) = (pos_map.get(&call_iid), pos_map.get(&mc_iid)) else {
+                continue;
+            };
+            if c_pos >= m_pos {
+                continue;
+            }
+            if !intervening_ok_for_sret(
+                func,
+                ptr_bytes,
+                ptr_map,
+                &bb_insts[c_pos + 1..m_pos],
+                tmp_slot,
+                &fwd_dst,
+                len,
+            ) {
+                continue;
+            }
+        } else {
+            let call_ops = func.inst_raw_operands(&call_inst);
+            if call_ops.len() < 2 {
+                continue;
+            }
+            let normal_bb = BlockId::new(call_ops[0]);
+            let unwind_bb = BlockId::new(call_ops[1]);
+            if mc_bb != normal_bb || normal_bb == call_bb || normal_bb == unwind_bb {
+                continue;
+            }
+            let Some(cfg_info) = cfg_opt else {
+                continue;
+            };
+            if cfg_info.preds(normal_bb) != [call_bb] {
+                continue;
+            }
+            let (bb_insts, pos_map) = block_insts_cache.entry(normal_bb).or_insert_with(|| {
+                let insts: Vec<InstId> = func.block_insts(normal_bb).collect();
+                let mut map = FxHashMap::default();
+                for (i, &id) in insts.iter().enumerate() {
+                    map.insert(id, i);
+                }
+                (insts, map)
+            });
+            let Some(&m_pos) = pos_map.get(&mc_iid) else {
+                continue;
+            };
+            if !intervening_ok_for_sret(
+                func,
+                ptr_bytes,
+                ptr_map,
+                &bb_insts[..m_pos],
+                tmp_slot,
+                &fwd_dst,
+                len,
+            ) {
+                continue;
+            }
+            let (t_slot, t_val) = match fwd_dst {
+                SretForwardDst::CallerSret(v) => (None, Some(v)),
+                SretForwardDst::LocalSlot { slot, .. } => (Some(slot), None),
+            };
+            if slot_or_val_used_reachable_from(func, ptr_map, unwind_bb, t_slot, t_val) {
+                continue;
+            }
+        }
+
+        touched_slots.insert(tmp_slot);
+        if let SretForwardDst::LocalSlot { slot, .. } = fwd_dst {
+            touched_slots.insert(slot);
+        }
+        touched_insts.insert(call_iid);
+        touched_insts.insert(mc_iid);
+        applied.push((call_iid, sret_idx, mc_iid, fwd_dst, tmp_align));
+    }
+
+    if applied.is_empty() {
+        return false;
+    }
+
+    let mut dead_memcpys = Vec::with_capacity(applied.len());
+    for (call_iid, sret_idx, mc_iid, fwd_dst, tmp_align) in applied {
+        let new_arg = match fwd_dst {
+            SretForwardDst::CallerSret(v) => v,
+            SretForwardDst::LocalSlot { slot, off } => {
+                func.slots[slot.index()].addr_taken = true;
+                if off == 0 && func.slots[slot.index()].align < tmp_align {
+                    func.slots[slot.index()].align = tmp_align;
+                }
+                let base = insert_addr_of_slot_before(func, call_iid, slot);
+                if off == 0 {
+                    base
+                } else {
+                    insert_ptr_offset_const_before(func, call_iid, base, off)
+                }
+            }
+        };
+        let call_inst = func.insts[call_iid.index()];
+        let arg_start = if call_inst.op == Opcode::Invoke { 2 } else { 0 };
+        let (pool_start, pool_len) = operand_pool_span(func, &call_inst);
+        let pos = arg_start + sret_idx;
+        if pos < pool_len {
+            func.operand_pool[pool_start + pos] = new_arg.raw();
+        }
+        dead_memcpys.push(mc_iid);
+    }
+
+    batch_unlink_insts_clean(func, &dead_memcpys);
+    true
+}
+
 fn forward_staging_slot_memcpys(
     func: &mut Function,
     ptr_bytes: u32,
+    allow_uninit_padding_gap: bool,
     live_insts: &[InstId],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
     base_dq: &[bool],
@@ -833,13 +1514,17 @@ fn forward_staging_slot_memcpys(
             else {
                 continue;
             };
+            let gap_ok = if allow_uninit_padding_gap {
+                w2_off >= w1_size && w2_off.saturating_add(w2_len) <= read.len
+            } else {
+                w2_off == w1_size && w2_len == read.len - w1_size
+            };
             if w1_bb != read.bb
                 || w2_bb != read.bb
                 || w1_off != 0
                 || w1_size == 0
                 || w1_size >= read.len
-                || w2_off != w1_size
-                || w2_len != read.len - w1_size
+                || !gap_ok
             {
                 continue;
             }
@@ -873,7 +1558,7 @@ fn forward_staging_slot_memcpys(
                 continue;
             }
 
-            let dst_payload_align = read.align.min(1u32 << w1_size.trailing_zeros()).max(1);
+            let dst_payload_align = read.align.min(1u32 << w2_off.trailing_zeros()).max(1);
             let copy_align = w2_align.min(dst_payload_align).max(1);
             let store_align = w1_align.min(read.align).max(1);
             let r_len_ty = func.value_type(read.len_v).unwrap_or(TypeId::I64);
@@ -895,7 +1580,7 @@ fn forward_staging_slot_memcpys(
                 r_iid: read.iid,
                 r_dst: read.dst,
                 tag_val,
-                tag_size: w1_size,
+                payload_off: w2_off,
                 store_align,
                 src_payload,
                 payload_len: w2_len,
@@ -928,7 +1613,7 @@ fn forward_staging_slot_memcpys(
                 r_iid,
                 r_dst,
                 tag_val,
-                tag_size,
+                payload_off,
                 store_align,
                 src_payload,
                 payload_len,
@@ -936,7 +1621,7 @@ fn forward_staging_slot_memcpys(
                 copy_align,
             } => {
                 insert_store_before(func, r_iid, r_dst, tag_val, store_align);
-                let dst_k = insert_ptr_offset_const_before(func, r_iid, r_dst, tag_size);
+                let dst_k = insert_ptr_offset_const_before(func, r_iid, r_dst, payload_off);
                 let len_rem =
                     insert_const_int_before(func, r_iid, r_len_ty, u128::from(payload_len));
                 insert_memcpy_before(func, r_iid, dst_k, src_payload, len_rem, copy_align);
@@ -5169,7 +5854,7 @@ mod tests {
                 let f = direct_after.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
                 let traced = trace_slot_pointers(f, &live, &escapes);
-                assert!(forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1));
+                assert!(forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
                 wz_ir::verify_module(&direct_after).unwrap();
                 let f = direct_after.defined_func(fid).unwrap();
                 let memcpys: Vec<InstId> = f
@@ -5247,7 +5932,7 @@ mod tests {
                 let f = direct_after.defined_func_mut(fid).unwrap();
                 let (escapes, live, _) = compute_escape_map_with_live(f, None);
                 let traced = trace_slot_pointers(f, &live, &escapes);
-                assert!(forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1));
+                assert!(forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
                 wz_ir::verify_module(&direct_after).unwrap();
                 let f = direct_after.defined_func(fid).unwrap();
                 let memcpys: Vec<u128> = f
@@ -5369,7 +6054,7 @@ mod tests {
             let f = m.defined_func_mut(fid).unwrap();
             let (escapes, live, _) = compute_escape_map_with_live(f, None);
             let traced = trace_slot_pointers(f, &live, &escapes);
-            let did = forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1);
+            let did = forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1);
             wz_ir::verify_module(&m).unwrap();
             assert!(!did, "{label}: staging-slot forwarding must NOT fire");
         };
@@ -5572,6 +6257,361 @@ mod tests {
                 fb.finish();
             }
             assert_not_forwarded(&mb.finish(), fid, "intervening LifetimeStart(slot_b)");
+        }
+    }
+
+    #[test]
+    fn sroa_forwards_call_and_invoke_sret_staging_slots_and_padding_gap() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive 1: Call `sret_tmp` -> Memcpy(caller_sret, sret_tmp, 32)
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("build_value", sret_sig.clone());
+            let fid = mb.declare_function_with_meta(
+                "fwd_call_sret",
+                sret_sig,
+                wz_ir::FunctionMeta::new(target.features),
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let x = fb.param(1);
+                let tmp = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.call(callee, &[tp, x], TypeId::VOID, None, None);
+                fb.memcpy(out, tp, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy),
+                "Call sret staging copy into caller sret must be eliminated"
+            );
+            let call_iid = f
+                .block_insts(BlockId::new(0))
+                .find(|&iid| f.insts[iid.index()].op == Opcode::Call)
+                .unwrap();
+            let arg0 = ValueId::new(f.inst_raw_operands(&f.insts[call_iid.index()])[0]);
+            assert_eq!(arg0, f.params[0], "Call sret arg must be rewritten directly to caller sret param");
+        }
+
+        // Positive 2: Invoke `sret_tmp` -> normal_bb Memcpy(dst_slot, sret_tmp, 32), unwind_bb untouched
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("build_value_throw", sret_sig);
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta(
+                "fwd_invoke_sret",
+                wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let (bb_norm, bb_unwind);
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let tmp = fb.create_slot(32, 8);
+                let dst = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                bb_norm = fb.create_block();
+                bb_unwind = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp);
+                fb.invoke(callee, &[tp, x], TypeId::VOID, bb_norm, bb_unwind, None, None);
+
+                fb.switch_to_block(bb_norm);
+                // Intentionally define `dp` AFTER the invoke to verify freshly materialized AddrOfSlot.
+                let dp = fb.addr_of_slot(dst);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(dp, tp, c32, 8, false);
+                let v = fb.load(dp, TypeId::I64, 8);
+                fb.ret(&[v]);
+
+                fb.switch_to_block(bb_unwind);
+                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+                let (_, ex) = fb.landingpad(lpad_ty, pers, true, vec![]);
+                fb.resume(ex);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(bb_norm)
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy),
+                "Invoke sret staging copy into NoEscape dst slot must be eliminated"
+            );
+            let _ = bb_unwind;
+        }
+
+        // Negative: Invoke where `unwind_bb` reads `dst_slot` MUST NOT forward!
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("build_value_throw2", sret_sig);
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta(
+                "neg_invoke_sret_unwind_reads_dst",
+                wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let bb_norm;
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let tmp = fb.create_slot(32, 8);
+                let dst = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                bb_norm = fb.create_block();
+                let bb_unwind = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp);
+                let dp = fb.addr_of_slot(dst);
+                fb.store(dp, x, 8);
+                fb.invoke(callee, &[tp, x], TypeId::VOID, bb_norm, bb_unwind, None, None);
+
+                fb.switch_to_block(bb_norm);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(dp, tp, c32, 8, false);
+                let v = fb.load(dp, TypeId::I64, 8);
+                fb.ret(&[v]);
+
+                fb.switch_to_block(bb_unwind);
+                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+                let (_, _ex) = fb.landingpad(lpad_ty, pers, true, vec![]);
+                let saved = fb.load(dp, TypeId::I64, 8);
+                fb.ret(&[saved]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let inv_iid = f
+                .block_insts(BlockId::new(0))
+                .find(|&iid| f.insts[iid.index()].op == Opcode::Invoke)
+                .unwrap();
+            let sret_arg = ValueId::new(f.inst_raw_operands(&f.insts[inv_iid.index()])[2]);
+            let sret_def = f.insts[f.value_meta(sret_arg).unwrap().def as usize];
+            assert_eq!(sret_def.op, Opcode::AddrOfSlot);
+            assert_eq!(
+                SlotId::new(f.inst_raw_operands(&sret_def)[0]),
+                SlotId::new(0),
+                "Invoke sret must NOT forward into dst_slot observed on unwind path"
+            );
+        }
+
+        // Positive 3: Tag+padding+payload (tag I8 at 0, payload 24B at 8, total 32B)
+        // forwards when `allow_uninit_padding_gap == true` and stays untouched when `false`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "staging_value_padding_gap",
+                vec![TypeId::I8, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let tag = fb.param(0);
+                let final_dst = fb.param(1);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let z = fb.const_int(TypeId::I8, 0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let c24 = fb.const_int(TypeId::I64, 24);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memset(sa, z, c32, 8, false);
+                let sa8 = fb.ptr_offset(sa, c8);
+                let sb8 = fb.ptr_offset(sb, c8);
+                fb.store(sb, tag, 1);
+                fb.memcpy(sb8, sa8, c24, 8, false);
+                fb.memcpy(final_dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let base = mb.finish();
+
+            let mut m_strict = base.clone();
+            {
+                let f = m_strict.defined_func_mut(fid).unwrap();
+                let (escapes, live, _) = compute_escape_map_with_live(f, None);
+                let traced = trace_slot_pointers(f, &live, &escapes);
+                assert!(!forward_staging_slot_memcpys(f, 8, false, &live, &traced.0, &traced.1));
+            }
+            let mut m_native = base;
+            {
+                let f = m_native.defined_func_mut(fid).unwrap();
+                let (escapes, live, _) = compute_escape_map_with_live(f, None);
+                let traced = trace_slot_pointers(f, &live, &escapes);
+                assert!(forward_staging_slot_memcpys(f, 8, true, &live, &traced.0, &traced.1));
+            }
+            wz_ir::verify_module(&m_native).unwrap();
+        }
+
+        // Negative 2: Intervening `Memcpy(out_param, dst_slot, 32)` (`std::mem::replace`)
+        // reads `dst_slot` as `w_src` between Call and staging Memcpy -> must NOT forward!
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("build_replacement", sret_sig);
+            let fid = mb.declare_function(
+                "neg_mem_replace_w_src",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out_param = fb.param(0);
+                let x = fb.param(1);
+                let tmp = fb.create_slot(32, 8);
+                let dst = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp);
+                let dp = fb.addr_of_slot(dst);
+                let caa = fb.const_int(TypeId::I8, 0xAA);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memset(dp, caa, c32, 8, false);
+                fb.call(callee, &[tp, x], TypeId::VOID, None, None);
+                fb.memcpy(out_param, dp, c32, 8, false);
+                fb.memcpy(dp, tp, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+            );
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let call_iid = f
+                .block_insts(BlockId::new(0))
+                .find(|&iid| f.insts[iid.index()].op == Opcode::Call)
+                .unwrap();
+            let arg0 = ValueId::new(f.inst_raw_operands(&f.insts[call_iid.index()])[0]);
+            let def = f.insts[f.value_meta(arg0).unwrap().def as usize];
+            assert_eq!(def.op, Opcode::AddrOfSlot);
+            assert_eq!(
+                SlotId::new(f.inst_raw_operands(&def)[0]),
+                SlotId::new(0),
+                "intervening Memcpy reading dst_slot as w_src must block sret forwarding"
+            );
+        }
+
+        // Negative 3: Invoke sret into CallerSret when unwind_bb catches and returns normally.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("build_may_throw_sret", sret_sig.clone());
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta("neg_caller_sret_catch_ret", sret_sig, meta);
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let x = fb.param(1);
+                let tmp = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                let bb_norm = fb.create_block();
+                let bb_unwind = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp);
+                fb.store(out, x, 8);
+                fb.invoke(callee, &[tp, x], TypeId::VOID, bb_norm, bb_unwind, None, None);
+
+                fb.switch_to_block(bb_norm);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(out, tp, c32, 8, false);
+                fb.ret(&[]);
+
+                fb.switch_to_block(bb_unwind);
+                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+                let (_, _) = fb.landingpad(lpad_ty, pers, true, vec![]);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+            );
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let inv_iid = f
+                .block_insts(BlockId::new(0))
+                .find(|&iid| f.insts[iid.index()].op == Opcode::Invoke)
+                .unwrap();
+            let sret_arg = ValueId::new(f.inst_raw_operands(&f.insts[inv_iid.index()])[2]);
+            assert_ne!(
+                sret_arg, f.params[0],
+                "CallerSret must NOT be forwarded across Invoke when unwind path catches and returns"
+            );
         }
     }
 }

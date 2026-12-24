@@ -1,15 +1,15 @@
 //! Global Value Numbering (GVN), dominator-scoped CSE, and memory-versioned
 //! redundant load forwarding (`06-wz-opt.md` §3.3).
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
-    InstFlags, InstId, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
+    InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
-    alias_decomposed_with_param_safe, alias_with_module_and_param_safe, compute_noalias_param_safe,
-    ptr_base_safe_noalias_param,
+    BaseObj, alias_decomposed_with_param_safe, alias_with_module_and_param_safe,
+    compute_noalias_param_safe, ptr_base_safe_noalias_param,
 };
 use crate::analysis::{
     AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, FnEffectSummary,
@@ -164,6 +164,8 @@ impl FunctionPass for GvnPass {
         };
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
+        let mut arg_mem_only_memo: FxHashMap<(FuncId, bool), bool> = FxHashMap::default();
+        let mut branch_eq_facts: Vec<(ValueId, TypeId, u128)> = Vec::new();
 
         let mut expr_table: FxHashMap<ExprKey, ValueId> = FxHashMap::default();
         let mut undo_log: Vec<ExprKey> = Vec::new();
@@ -275,23 +277,43 @@ impl FunctionPass for GvnPass {
                                     cmp_undo.push((inv, prev_inv));
                                 }
                             }
-                            if !block_has_eh_pad(func, bb)
-                                && let Some((eq_key, ty, eq_val)) =
-                                    extract_branch_eq_const(func, &replacements, cond, truth)
-                                && !known_consts.contains_key(&eq_key)
-                            {
-                                let prev_c = known_consts.insert(eq_key, (bb, ty, eq_val));
-                                const_undo.push((eq_key, prev_c));
+                            branch_eq_facts.clear();
+                            extract_branch_eq_consts(
+                                func,
+                                &replacements,
+                                cond,
+                                truth,
+                                &mut branch_eq_facts,
+                            );
+                            for &(eq_key, ty, eq_val) in &branch_eq_facts {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    known_consts.entry(eq_key)
+                                {
+                                    e.insert((bb, ty, eq_val));
+                                    const_undo.push((eq_key, None));
+                                }
                             }
                         }
-                        Some(EdgeFact::EqConst(key, ty, case_val))
-                            if !known_consts.contains_key(&key)
-                                && !block_has_eh_pad(func, bb) =>
-                        {
-                            let prev = known_consts.insert(key, (bb, ty, case_val));
-                            const_undo.push((key, prev));
+                        Some(EdgeFact::EqConst(key, ty, case_val)) => {
+                            branch_eq_facts.clear();
+                            push_peeled_ext_eq_const(
+                                func,
+                                &replacements,
+                                key,
+                                ty,
+                                case_val,
+                                &mut branch_eq_facts,
+                            );
+                            for &(eq_key, eq_ty, eq_val) in &branch_eq_facts {
+                                if let std::collections::hash_map::Entry::Vacant(e) =
+                                    known_consts.entry(eq_key)
+                                {
+                                    e.insert((bb, eq_ty, eq_val));
+                                    const_undo.push((eq_key, None));
+                                }
+                            }
                         }
-                        Some(EdgeFact::EqConst(..)) | None => {}
+                        None => {}
                     }
 
                     // Inherit memory forwarding state from immediate dominator when `idom` is the
@@ -644,6 +666,27 @@ impl FunctionPass for GvnPass {
                                                 }
                                             }
                                         }
+                                        let callee_arg_mem_only = if !mem_state.is_empty()
+                                            && let Some(m) = module
+                                            && let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                                            && let CallTarget::Direct(callee) = cd.target
+                                        {
+                                            let mut visiting = FxHashSet::default();
+                                            let mut hit_cycle = false;
+                                            callee_is_arg_mem_only(
+                                                callee,
+                                                func.id,
+                                                m,
+                                                effects,
+                                                &mut arg_mem_only_memo,
+                                                &mut visiting,
+                                                &mut hit_cycle,
+                                                4,
+                                                inst.op == Opcode::Call,
+                                            )
+                                        } else {
+                                            false
+                                        };
                                         mem_state.retain(|e| {
                                             let heap_esc = ptr_base_tracked_heap_alloc(
                                                 func,
@@ -652,15 +695,17 @@ impl FunctionPass for GvnPass {
                                             );
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
                                                 || heap_esc == Some(EscapeKind::NoEscape)
-                                                || ((ptr_base_slot(func, e.ptr).is_some_and(|s| {
-                                                    escapes.get(s.index()).copied()
-                                                        == Some(EscapeKind::ArgEscape)
-                                                }) || ptr_base_safe_noalias_param(
-                                                    func,
-                                                    &param_safe,
-                                                    e.ptr,
-                                                )
-                                                .is_some()
+                                                || ((callee_arg_mem_only
+                                                    || ptr_base_slot(func, e.ptr).is_some_and(|s| {
+                                                        escapes.get(s.index()).copied()
+                                                            == Some(EscapeKind::ArgEscape)
+                                                    })
+                                                    || ptr_base_safe_noalias_param(
+                                                        func,
+                                                        &param_safe,
+                                                        e.ptr,
+                                                    )
+                                                    .is_some()
                                                     || heap_esc == Some(EscapeKind::ArgEscape))
                                                     && args.iter().enumerate().all(|(idx, &w)| {
                                                         let av = resolve_val(
@@ -959,7 +1004,11 @@ impl FunctionPass for GvnPass {
                             Some(EdgeFact::Bool(c, child == then_bb))
                         } else if let Some((key, key_ty, default_bb, sw_aux)) = outgoing_switch
                             && child != default_bb
-                            && cfg_info.preds(child) == [bb]
+                            && !cfg_info.preds(child).is_empty()
+                            && cfg_info
+                                .preds(child)
+                                .iter()
+                                .all(|&p| p == bb || dom.dominates(child, p))
                             && let Some(case_val) =
                                 unique_switch_case_val(func, key_ty, sw_aux, child)
                         {
@@ -1558,48 +1607,461 @@ fn hoist_same_block_div_before_rem(func: &mut Function) -> bool {
     moved_any
 }
 
-fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {
-    func.block_insts(bb)
-        .any(|iid| func.insts[iid.index()].op.is_eh_pad())
+/// Returns `true` if `callee` (and any non-`readonly` direct callees within `depth` steps)
+/// provably only writes directly to its own stack slots or its direct pointer parameter bases
+/// (never to globals, pointers loaded from memory, atomics, inline asm, or indirect/tail calls).
+///
+/// When `allow_skip_noreturn` is `true` (safe only when the caller invokes via `Opcode::Call`,
+/// whose continuation cannot execute if a callee block traps/aborts/unwinds out), blocks
+/// terminated by `Unreachable` or `Trap` are skipped.
+#[allow(clippy::too_many_arguments)]
+fn callee_is_arg_mem_only(
+    callee: FuncId,
+    caller_id: FuncId,
+    module: &Module,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    memo: &mut FxHashMap<(FuncId, bool), bool>,
+    visiting: &mut FxHashSet<FuncId>,
+    hit_cycle: &mut bool,
+    depth: u8,
+    allow_skip_noreturn: bool,
+) -> bool {
+    if callee == caller_id {
+        return false;
+    }
+    let key = (callee, allow_skip_noreturn);
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    let Some(callee_fn) = module.defined_func(callee) else {
+        return false;
+    };
+    if callee_fn.sig.variadic
+        || callee_fn.blocks.is_empty()
+        || callee_fn.insts.len() > 2048
+        || matches!(
+            callee_fn.meta.linkage,
+            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+        )
+    {
+        memo.insert(key, false);
+        return false;
+    }
+    if !visiting.insert(callee) {
+        *hit_cycle = true;
+        return false;
+    }
+
+    let mut local_cycle = false;
+    let mut ok = true;
+    let mut visited_blocks = vec![false; callee_fn.blocks.len()];
+    let mut stack = vec![BlockId::new(0)];
+    visited_blocks[0] = true;
+
+    'walk: while let Some(bb) = stack.pop() {
+        let blk = &callee_fn.blocks[bb.index()];
+        let term_is_noreturn = blk.last_inst.is_valid()
+            && matches!(
+                callee_fn.insts[blk.last_inst.index()].op,
+                Opcode::Unreachable | Opcode::Trap
+            );
+        if allow_skip_noreturn && term_is_noreturn {
+            continue;
+        }
+        for iid in callee_fn.block_insts(bb) {
+            let inst = callee_fn.insts[iid.index()];
+            let ops = callee_fn.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::Store | Opcode::Memcpy | Opcode::Memmove | Opcode::Memset => {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        ok = false;
+                        break 'walk;
+                    }
+                    let Some(&dst_raw) = ops.first() else {
+                        ok = false;
+                        break 'walk;
+                    };
+                    let base = decompose_ptr(callee_fn, None, ValueId::new(dst_raw)).base;
+                    if !matches!(base, BaseObj::Slot(_) | BaseObj::Param(_)) {
+                        ok = false;
+                        break 'walk;
+                    }
+                }
+                Opcode::Load | Opcode::VecMaskedLoad => {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        ok = false;
+                        break 'walk;
+                    }
+                }
+                Opcode::AtomicLoad
+                | Opcode::AtomicStore
+                | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg
+                | Opcode::Fence
+                | Opcode::VecMaskedStore
+                | Opcode::InlineAsm
+                | Opcode::IndirectCall
+                | Opcode::TailCall => {
+                    ok = false;
+                    break 'walk;
+                }
+                Opcode::Call | Opcode::Invoke => {
+                    let Some(cd) = callee_fn.aux_calls.get(inst.aux as usize) else {
+                        ok = false;
+                        break 'walk;
+                    };
+                    let CallTarget::Direct(sub_fid) = cd.target else {
+                        ok = false;
+                        break 'walk;
+                    };
+                    let Some(sub_sum) = effects.and_then(|em| em.get(&sub_fid)) else {
+                        ok = false;
+                        break 'walk;
+                    };
+                    let sub_interposable = module.defined_func(sub_fid).is_some_and(|f| {
+                        matches!(
+                            f.meta.linkage,
+                            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+                        )
+                    }) || module.extern_func(sub_fid).is_some_and(|e| {
+                        matches!(
+                            e.linkage,
+                            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+                        )
+                    });
+                    if sub_sum.readonly && !sub_interposable {
+                        continue;
+                    }
+                    if depth == 0
+                        || sub_interposable
+                        || !callee_is_arg_mem_only(
+                            sub_fid,
+                            caller_id,
+                            module,
+                            effects,
+                            memo,
+                            visiting,
+                            &mut local_cycle,
+                            depth - 1,
+                            allow_skip_noreturn && inst.op == Opcode::Call,
+                        )
+                    {
+                        ok = false;
+                        break 'walk;
+                    }
+                    let sub_args = if inst.op == Opcode::Invoke {
+                        ops.get(2..).unwrap_or(&[])
+                    } else {
+                        ops
+                    };
+                    for (idx, &arg_raw) in sub_args.iter().enumerate() {
+                        let arg_v = ValueId::new(arg_raw);
+                        if callee_fn.value_type(arg_v) != Some(TypeId::PTR) {
+                            continue;
+                        }
+                        if sub_sum.param_write_end.get(idx).copied().flatten() == Some(0) {
+                            continue;
+                        }
+                        let base = decompose_ptr(callee_fn, None, arg_v).base;
+                        if !matches!(base, BaseObj::Slot(_) | BaseObj::Param(_)) {
+                            ok = false;
+                            break 'walk;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if blk.last_inst.is_valid() {
+            let term = &callee_fn.insts[blk.last_inst.index()];
+            callee_fn.for_each_terminator_succ(term, |succ| {
+                if succ.is_valid()
+                    && succ.index() < visited_blocks.len()
+                    && !visited_blocks[succ.index()]
+                {
+                    visited_blocks[succ.index()] = true;
+                    stack.push(succ);
+                }
+            });
+        }
+    }
+
+    visiting.remove(&callee);
+    if local_cycle {
+        *hit_cycle = true;
+    }
+    if ok || !local_cycle {
+        memo.insert(key, ok);
+    }
+    ok
 }
 
-fn extract_branch_eq_const(
+fn push_eq_fact(out: &mut Vec<(ValueId, TypeId, u128)>, v: ValueId, ty: TypeId, c: u128) {
+    if out.len() < 8 && !out.iter().any(|&(ev, _, _)| ev == v) {
+        out.push((v, ty, c));
+    }
+}
+
+fn push_peeled_ext_eq_const(
     func: &Function,
     replacements: &[Option<ValueId>],
-    cond: ValueId,
-    truth: bool,
-) -> Option<(ValueId, TypeId, u128)> {
-    let meta = func.value_meta(cond)?;
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return None;
-    }
-    let cmp_inst = func.insts.get(meta.def as usize)?;
-    if cmp_inst.op != Opcode::ICmp {
-        return None;
-    }
-    let pred = ICmpPred::from_u16(cmp_inst.aux)?;
-    if !((truth && pred == ICmpPred::Eq) || (!truth && pred == ICmpPred::Ne)) {
-        return None;
-    }
-    let ops = func.inst_raw_operands(cmp_inst);
-    if ops.len() != 2 {
-        return None;
-    }
-    let lhs = resolve_val(replacements, ValueId::new(ops[0]));
-    let rhs = resolve_val(replacements, ValueId::new(ops[1]));
-    let (key, c_val) = if let Some((c, _)) = const_int_of(func, rhs) {
-        if const_int_of(func, lhs).is_some() {
-            return None;
-        }
-        (lhs, c)
-    } else if let Some((c, _)) = const_int_of(func, lhs) {
-        (rhs, c)
-    } else {
-        return None;
+    start_val: ValueId,
+    start_ty: TypeId,
+    start_c: u128,
+    out: &mut Vec<(ValueId, TypeId, u128)>,
+) {
+    let Some(start_bits) = start_ty.int_bits() else {
+        return;
     };
-    let ty = func.value_type(key)?;
-    let bits = ty.int_bits()?;
-    Some((key, ty, mask_bits(c_val, bits)))
+    let mut cur = resolve_val(replacements, start_val);
+    let mut cur_ty = start_ty;
+    let mut cur_bits = start_bits;
+    let mut cur_c = mask_bits(start_c, cur_bits);
+    push_eq_fact(out, cur, cur_ty, cur_c);
+
+    for _ in 0..4 {
+        let Some(meta) = func.value_meta(cur) else {
+            break;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            break;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            break;
+        };
+        let ops = func.inst_raw_operands(inst);
+        let Some(&inner_raw) = ops.first() else {
+            break;
+        };
+        let inner = resolve_val(replacements, ValueId::new(inner_raw));
+        let Some(inner_ty) = func.value_type(inner) else {
+            break;
+        };
+        let Some(inner_bits) = inner_ty.int_bits() else {
+            break;
+        };
+        match inst.op {
+            Opcode::ZExt if inner_bits < cur_bits => {
+                if cur_c > mask_bits(u128::MAX, inner_bits) {
+                    break;
+                }
+                cur = inner;
+                cur_ty = inner_ty;
+                cur_bits = inner_bits;
+                push_eq_fact(out, cur, cur_ty, cur_c);
+            }
+            Opcode::SExt if inner_bits < cur_bits => {
+                let narrow = mask_bits(cur_c, inner_bits);
+                let re_ext = mask_bits(sign_extend_bits(narrow, inner_bits) as u128, cur_bits);
+                if re_ext != cur_c {
+                    break;
+                }
+                cur = inner;
+                cur_ty = inner_ty;
+                cur_bits = inner_bits;
+                cur_c = narrow;
+                push_eq_fact(out, cur, cur_ty, cur_c);
+            }
+            Opcode::Trunc => {
+                // Only peel `Trunc(ZExt(src, mid), dst)` when `src_bits <= dst_bits` so no
+                // high bits of `src` can ever be lost.
+                let Some(imeta) = func.value_meta(inner) else {
+                    break;
+                };
+                if imeta.flags.contains(ValueFlags::IS_PARAM) {
+                    break;
+                }
+                let Some(zinst) = func.insts.get(imeta.def as usize) else {
+                    break;
+                };
+                if zinst.op != Opcode::ZExt {
+                    break;
+                }
+                let Some(&src_raw) = func.inst_raw_operands(zinst).first() else {
+                    break;
+                };
+                let src = resolve_val(replacements, ValueId::new(src_raw));
+                let Some(src_ty) = func.value_type(src) else {
+                    break;
+                };
+                let Some(src_bits) = src_ty.int_bits() else {
+                    break;
+                };
+                if src_bits > cur_bits || cur_c > mask_bits(u128::MAX, src_bits) {
+                    break;
+                }
+                cur = src;
+                cur_ty = src_ty;
+                cur_bits = src_bits;
+                push_eq_fact(out, cur, cur_ty, cur_c);
+            }
+            _ => break,
+        }
+    }
+}
+
+fn extract_branch_eq_consts(
+    func: &Function,
+    replacements: &[Option<ValueId>],
+    root_cond: ValueId,
+    root_truth: bool,
+    out: &mut Vec<(ValueId, TypeId, u128)>,
+) {
+    let mut stack: [(ValueId, bool, u8); 8] = [(root_cond, root_truth, 6); 8];
+    let mut sp = 1usize;
+
+    while sp > 0 && out.len() < 8 {
+        sp -= 1;
+        let (cond, truth, depth) = stack[sp];
+        if depth == 0 {
+            continue;
+        }
+        let cond = resolve_val(replacements, cond);
+        let Some(meta) = func.value_meta(cond) else {
+            continue;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            continue;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            continue;
+        };
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::Not if !ops.is_empty() && sp < stack.len() => {
+                stack[sp] = (ValueId::new(ops[0]), !truth, depth - 1);
+                sp += 1;
+            }
+            Opcode::Xor if ops.len() == 2 && func.value_type(cond) == Some(TypeId::I1) => {
+                let lhs = resolve_val(replacements, ValueId::new(ops[0]));
+                let rhs = resolve_val(replacements, ValueId::new(ops[1]));
+                let next = if let Some((c, _)) = const_int_of(func, rhs) {
+                    Some((lhs, if (c & 1) != 0 { !truth } else { truth }))
+                } else if let Some((c, _)) = const_int_of(func, lhs) {
+                    Some((rhs, if (c & 1) != 0 { !truth } else { truth }))
+                } else {
+                    None
+                };
+                if let Some((x, t)) = next
+                    && sp < stack.len()
+                {
+                    stack[sp] = (x, t, depth - 1);
+                    sp += 1;
+                }
+            }
+            Opcode::And if truth && ops.len() == 2 && func.value_type(cond) == Some(TypeId::I1) => {
+                if sp < stack.len() {
+                    stack[sp] = (ValueId::new(ops[0]), true, depth - 1);
+                    sp += 1;
+                }
+                if sp < stack.len() {
+                    stack[sp] = (ValueId::new(ops[1]), true, depth - 1);
+                    sp += 1;
+                }
+            }
+            Opcode::Or if !truth && ops.len() == 2 && func.value_type(cond) == Some(TypeId::I1) => {
+                if sp < stack.len() {
+                    stack[sp] = (ValueId::new(ops[0]), false, depth - 1);
+                    sp += 1;
+                }
+                if sp < stack.len() {
+                    stack[sp] = (ValueId::new(ops[1]), false, depth - 1);
+                    sp += 1;
+                }
+            }
+            Opcode::Trunc if !ops.is_empty() && func.value_type(cond) == Some(TypeId::I1) => {
+                // Only peel `Trunc(ZExt(b_i1, T), I1)`.
+                let inner = resolve_val(replacements, ValueId::new(ops[0]));
+                if let Some(imeta) = func.value_meta(inner)
+                    && !imeta.flags.contains(ValueFlags::IS_PARAM)
+                    && let Some(zinst) = func.insts.get(imeta.def as usize)
+                    && zinst.op == Opcode::ZExt
+                    && let Some(&b_raw) = func.inst_raw_operands(zinst).first()
+                {
+                    let b = resolve_val(replacements, ValueId::new(b_raw));
+                    if func.value_type(b) == Some(TypeId::I1) && sp < stack.len() {
+                        stack[sp] = (b, truth, depth - 1);
+                        sp += 1;
+                    }
+                }
+            }
+            Opcode::ICmp if ops.len() == 2 => {
+                let Some(pred) = ICmpPred::from_u16(inst.aux) else {
+                    continue;
+                };
+                if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+                    continue;
+                }
+                let lhs = resolve_val(replacements, ValueId::new(ops[0]));
+                let rhs = resolve_val(replacements, ValueId::new(ops[1]));
+                let Some((key, c_val)) = (if let Some((c, _)) = const_int_of(func, rhs) {
+                    if const_int_of(func, lhs).is_some() {
+                        None
+                    } else {
+                        Some((lhs, c))
+                    }
+                } else if let Some((c, _)) = const_int_of(func, lhs) {
+                    Some((rhs, c))
+                } else {
+                    None
+                }) else {
+                    continue;
+                };
+                let Some(ty) = func.value_type(key) else {
+                    continue;
+                };
+                let Some(bits) = ty.int_bits() else {
+                    continue;
+                };
+                let masked = mask_bits(c_val, bits);
+                let eff_eq =
+                    (truth && pred == ICmpPred::Eq) || (!truth && pred == ICmpPred::Ne);
+                if eff_eq {
+                    push_peeled_ext_eq_const(func, replacements, key, ty, masked, out);
+                    if ty == TypeId::I1 && (masked == 0 || masked == 1) && sp < stack.len() {
+                        stack[sp] = (key, masked == 1, depth - 1);
+                        sp += 1;
+                    } else if let Some(kmeta) = func.value_meta(key)
+                        && !kmeta.flags.contains(ValueFlags::IS_PARAM)
+                        && let Some(kinst) = func.insts.get(kmeta.def as usize)
+                        && let Some(&b_raw) = func.inst_raw_operands(kinst).first()
+                    {
+                        let b = resolve_val(replacements, ValueId::new(b_raw));
+                        if func.value_type(b) == Some(TypeId::I1) && sp < stack.len() {
+                            if kinst.op == Opcode::ZExt && (masked == 0 || masked == 1) {
+                                stack[sp] = (b, masked == 1, depth - 1);
+                                sp += 1;
+                            } else if kinst.op == Opcode::SExt
+                                && (masked == 0 || masked == mask_bits(u128::MAX, bits))
+                            {
+                                stack[sp] = (b, masked != 0, depth - 1);
+                                sp += 1;
+                            }
+                        }
+                    }
+                } else if ty == TypeId::I1 && (masked == 0 || masked == 1) && sp < stack.len() {
+                    stack[sp] = (key, masked == 0, depth - 1);
+                    sp += 1;
+                } else if let Some(kmeta) = func.value_meta(key)
+                    && !kmeta.flags.contains(ValueFlags::IS_PARAM)
+                    && let Some(kinst) = func.insts.get(kmeta.def as usize)
+                    && let Some(&b_raw) = func.inst_raw_operands(kinst).first()
+                {
+                    let b = resolve_val(replacements, ValueId::new(b_raw));
+                    if func.value_type(b) == Some(TypeId::I1)
+                        && sp < stack.len()
+                        && ((kinst.op == Opcode::ZExt && (masked == 0 || masked == 1))
+                            || (kinst.op == Opcode::SExt
+                                && (masked == 0 || masked == mask_bits(u128::MAX, bits))))
+                    {
+                        stack[sp] = (b, masked == 0, depth - 1);
+                        sp += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn unique_switch_case_val(
@@ -3281,6 +3743,383 @@ mod tests {
                     .count(),
                 1,
                 "escaped heap alloc must NOT forward stale store across opaque general call"
+            );
+        }
+    }
+
+    #[test]
+    fn gvn_peels_xor_zext_trunc_and_switch_loop_header_for_eq_const() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ro_key = mb.add_data(
+            "RO_GEO",
+            1,
+            wz_ir::DataSection::Rodata,
+            b"geometry".to_vec(),
+        );
+        let memcmp_fn = mb.declare_extern(
+            "memcmp",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I32],
+                CallingConv::C,
+            ),
+        );
+        let fid = mb.declare_function(
+            "peeled_branch_and_switch_loop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_match, bb_loop, bb_exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let len = fb.param(1);
+            let entry = fb.create_block();
+            let bb_sw = fb.create_block();
+            bb_match = fb.create_block();
+            bb_loop = fb.create_block();
+            bb_exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c1 = fb.const_int(TypeId::I1, 1);
+            let c0_64 = fb.const_zero(TypeId::I64);
+            // `!(len != 8)` via `Xor(ICmp(Ne, len, 8), 1)` -> `ZExt` -> `ICmp(Ne, ..., 0)` -> `Trunc(ZExt)`
+            let ne8 = fb.icmp(ICmpPred::Ne, len, c8);
+            let inv = fb.binop(Opcode::Xor, InstFlags::NONE, ne8, c1);
+            let zext = fb.cast(Opcode::ZExt, inv, TypeId::I64);
+            let nz = fb.icmp(ICmpPred::Ne, zext, c0_64);
+            let zext2 = fb.cast(Opcode::ZExt, nz, TypeId::I64);
+            let cond = fb.cast(Opcode::Trunc, zext2, TypeId::I1);
+            fb.branch(cond, bb_match, bb_sw);
+
+            fb.switch_to_block(bb_match);
+            let lit = fb.addr_of_data(ro_key);
+            let _cmp = fb
+                .call(memcmp_fn, &[p, lit, len], TypeId::I32, None, None)
+                .unwrap();
+            fb.ret(&[len]);
+
+            // Switch target `bb_loop` is also a loop header (has backedge dominated by `bb_loop`).
+            fb.switch_to_block(bb_sw);
+            let c0 = fb.const_zero(TypeId::I64);
+            fb.switch(len, bb_exit, vec![(4, bb_loop)]);
+
+            fb.switch_to_block(bb_loop);
+            let (phi_id, acc) = fb.phi(TypeId::I64, &[(bb_sw, c0)]);
+            let next = fb.add(acc, len);
+            fb.add_phi_incoming(phi_id, bb_loop, next);
+            let done = fb.icmp(ICmpPred::Eq, next, c8);
+            fb.branch(done, bb_exit, bb_loop);
+
+            fb.switch_to_block(bb_exit);
+            fb.ret(&[len]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut module, None).unwrap();
+        wz_ir::verify_module(&module).unwrap();
+
+        let f = module.defined_func(fid).unwrap();
+        let call_iid = f
+            .block_insts(bb_match)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Call)
+            .unwrap();
+        let len_arg = ValueId::new(f.inst_raw_operands(&f.insts[call_iid.index()])[2]);
+        assert_eq!(
+            const_int_of(f, len_arg),
+            Some((8, 64)),
+            "peeled Xor/ZExt/ICmp/Trunc branch must replace memcmp length arg with 8"
+        );
+        let add_loop = f
+            .block_insts(bb_loop)
+            .find(|&iid| f.insts[iid.index()].op == Opcode::Add)
+            .unwrap();
+        let rhs_loop = ValueId::new(f.inst_raw_operands(&f.insts[add_loop.index()])[1]);
+        assert_eq!(
+            const_int_of(f, rhs_loop),
+            Some((4, 64)),
+            "switch target that is also a loop header must still propagate case constant 4"
+        );
+    }
+
+    #[test]
+    fn gvn_arg_mem_only_preserves_non_noalias_param_across_slot_call_and_evicts_alias_or_global_write()
+    {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: `writer` is a plain (non-NO_ALIAS) Param; `fmt_local` only writes to its
+        // argument pointer `local_buf` (a local StackSlot) and reads a global LUT.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let lut = mb.add_data("DEC_LUT", 1, wz_ir::DataSection::Rodata, b"01234567".to_vec());
+            let fmt_local = mb.declare_function(
+                "fmt_local",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fmt_local);
+                let buf = fb.param(0);
+                let val = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let lp = fb.addr_of_data(lut);
+                let b = fb.load(lp, TypeId::I8, 1);
+                let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                let sum = fb.add(val, b64);
+                fb.store(buf, sum, 8);
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(fmt_local)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "serialize_like",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let writer = fb.param(0); // deliberately NO `ValueFlags::NO_ALIAS`
+                let d0 = fb.param(1);
+                let local_buf = fb.create_slot(16, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let lbuf = fb.addr_of_slot(local_buf);
+                let len1 = fb.load(writer, TypeId::I64, 8);
+                let _ = fb
+                    .call(fmt_local, &[lbuf, d0], TypeId::I64, None, None)
+                    .unwrap();
+                let len2 = fb.load(writer, TypeId::I64, 8);
+                let sum = fb.add(len1, len2);
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "non-NO_ALIAS Param load must survive arg_mem_only call writing only to local StackSlot"
+            );
+        }
+
+        // Negative 1: callee writes via a loaded pointer (NOT arg_mem_only) -> must reload!
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let indirect_write = mb.declare_function(
+                "indirect_write",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(indirect_write);
+                let holder = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let target_p = fb.load(holder, TypeId::PTR, 8);
+                let c99 = fb.const_int(TypeId::I64, 99);
+                fb.store(target_p, c99, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(indirect_write)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "must_reload_indirect",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let writer = fb.param(0);
+                let holder_slot = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let hp = fb.addr_of_slot(holder_slot);
+                fb.store(hp, writer, 8);
+                let c7 = fb.const_int(TypeId::I64, 7);
+                fb.store(writer, c7, 8);
+                fb.call(indirect_write, &[hp], TypeId::VOID, None, None);
+                let reloaded = fb.load(writer, TypeId::I64, 8);
+                fb.ret(&[reloaded]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let mut interp = wz_ir::Interpreter::new(&m, InterpConfig::default());
+            let buf = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+            let out = interp.run(fid, &[InterpValue::Ptr(buf)]).unwrap();
+            assert_eq!(out.status, wz_ir::InterpStatus::Returned(vec![InterpValue::i64(99)]));
+        }
+
+        // Negative 2: callee IS arg_mem_only, called with another non-NO_ALIAS Param -> must reload!
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let write_arg = mb.declare_function(
+                "write_arg",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(write_arg);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c55 = fb.const_int(TypeId::I64, 55);
+                fb.store(p, c55, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(write_arg)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "must_reload_alias_param",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let writer = fb.param(0);
+                let other = fb.param(1);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c7 = fb.const_int(TypeId::I64, 7);
+                fb.store(writer, c7, 8);
+                fb.call(write_arg, &[other], TypeId::VOID, None, None);
+                let reloaded = fb.load(writer, TypeId::I64, 8);
+                fb.ret(&[reloaded]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "arg_mem_only call with aliasing non-NO_ALIAS Param must evict writer"
+            );
+        }
+
+        // Negative 3: Invoke @mid -> Call @leaf -> Store(GLOBAL, 999); Call @panic; Unreachable
+        // must NOT propagate `allow_skip_noreturn = true` across nested Call below Invoke.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let panic_fn = mb.declare_extern(
+                "panic_unwind_helper",
+                wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+            );
+            let g_flag = mb.add_data(
+                "g_unwind_flag",
+                8,
+                wz_ir::DataSection::Data,
+                vec![0u8; 8],
+            );
+            let leaf_fid = mb.declare_function("leaf_store_and_panic", vec![], vec![], CallingConv::C);
+            {
+                let mut fb = mb.build_function(leaf_fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let gp = fb.addr_of_data(g_flag);
+                let c999 = fb.const_int(TypeId::I64, 999);
+                fb.store(gp, c999, 8);
+                fb.call(panic_fn, &[], TypeId::VOID, None, None);
+                fb.unreachable();
+                fb.finish();
+            }
+            let mid_fid = mb.declare_function("mid_calls_leaf", vec![], vec![], CallingConv::C);
+            {
+                let mut fb = mb.build_function(mid_fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                fb.call(leaf_fid, &[], TypeId::VOID, None, None);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let caller_fid = mb.declare_function_with_meta(
+                "caller_invokes_mid",
+                wz_ir::Signature::new(vec![], vec![TypeId::I64], CallingConv::C),
+                meta,
+            );
+            let bb_unwind;
+            {
+                let mut fb = mb.build_function(caller_fid);
+                let bb0 = fb.create_block();
+                let bb_norm = fb.create_block();
+                bb_unwind = fb.create_block();
+                fb.switch_to_block(bb0);
+                let gp = fb.addr_of_data(g_flag);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                fb.store(gp, c1, 8);
+                fb.invoke(mid_fid, &[], TypeId::VOID, bb_norm, bb_unwind, None, None);
+
+                fb.switch_to_block(bb_norm);
+                fb.ret(&[c1]);
+
+                fb.switch_to_block(bb_unwind);
+                let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+                let (_, _) = fb.landingpad(lpad_ty, pers, true, vec![]);
+                let observed = fb.load(gp, TypeId::I64, 8);
+                fb.ret(&[observed]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(caller_fid).unwrap();
+            assert_eq!(
+                f.block_insts(bb_unwind)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "Invoke unwinding through nested Call->Unreachable global store must reload GLOBAL in unwind pad"
             );
         }
     }
