@@ -490,7 +490,35 @@ fn pending_pid_alive(pid: u32) -> bool {
         // SAFETY: `kill(pid, 0)` only checks process liveness without delivering a signal.
         unsafe { libc::kill(raw, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: plain kernel32 calls on a numeric process id.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: `handle` is valid and closed immediately after querying.
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        queried != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
@@ -501,7 +529,7 @@ fn pending_pid_alive(pid: u32) -> bool {
 /// `hot-state.json`, waits briefly so back-to-back fast edits hit reliably.
 /// Returns immediately when no background indexer is active or if the recorded worker
 /// PID has already exited/crashed.
-fn wait_for_pending_hot_state(delta_dir: &Path) {
+pub(crate) fn wait_for_pending_hot_state(delta_dir: &Path) {
     let pending = hot_state_pending_file(delta_dir);
     if !pending.exists() {
         return;
@@ -1300,6 +1328,17 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
         canon_cache.insert(p.to_path_buf(), resolved.clone());
         resolved
     };
+    let mut uplift_cache: std::collections::HashMap<(PathBuf, Option<String>), Option<PathBuf>> =
+        std::collections::HashMap::new();
+    let mut cached_uplift = |bin: &SpliceTicket| -> Option<PathBuf> {
+        let key = (bin.output.clone(), bin.target.clone());
+        if let Some(hit) = uplift_cache.get(&key) {
+            return hit.clone();
+        }
+        let found = uplift_path(bin);
+        uplift_cache.insert(key, found.clone());
+        found
+    };
     let mut lib_outputs: Vec<PathBuf> = Vec::new();
     for g in state.gears.iter().filter(|g| g.role == GearRole::Lib) {
         for p in &g.outputs {
@@ -1326,12 +1365,12 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
         let outputs: Vec<PathBuf> = gear.outputs.iter().map(|o| canon(o)).collect();
         // The unit's own artifact: an rlib for a library, the executable Cargo uplifted
         // from for a binary (found through its link record).
-        let owns = |r: &Recipe, canon: &mut dyn FnMut(&Path) -> PathBuf| {
+        let owns = |r: &Recipe, canon: &mut dyn FnMut(&Path) -> PathBuf, cached_uplift: &mut dyn FnMut(&SpliceTicket) -> Option<PathBuf>| {
             if r.exe {
                 gear.role == GearRole::Bin
                     && recorded_bins
                         .iter()
-                        .any(|b| paths_match(&b.output, &r.rlib) && uplift_path(b).is_some_and(|u| outputs.contains(&canon(&u))))
+                        .any(|b| paths_match(&b.output, &r.rlib) && cached_uplift(b).is_some_and(|u| outputs.contains(&canon(&u))))
             } else {
                 gear.role == GearRole::Lib && outputs.contains(&canon(&r.rlib))
             }
@@ -1341,7 +1380,7 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
         // too) its own or that of a library of the build. Without its own baseline an
         // executable's sources cannot be told from its dependencies', so any change it
         // reads goes to Cargo.
-        let own: Vec<&Recipe> = recipes.iter().filter(|r| owns(r, &mut canon)).collect();
+        let own: Vec<&Recipe> = recipes.iter().filter(|r| owns(r, &mut canon, &mut cached_uplift)).collect();
         for at in gear.inputs.iter().filter(|i| changed.contains(i)) {
             let source = canon(&state.sources[*at].0);
             let path = shown(ctx, &state.sources[*at].0);
@@ -1365,7 +1404,7 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     for recipe in recipes {
         let current = if recipe.exe {
             recorded_bins.iter().any(|b| {
-                paths_match(&b.output, &recipe.rlib) && uplift_path(b).is_some_and(|u| current_exes.contains(&canon(&u)))
+                paths_match(&b.output, &recipe.rlib) && cached_uplift(b).is_some_and(|u| current_exes.contains(&canon(&u)))
             })
         } else {
             current_libs.contains(&canon(&recipe.rlib))
@@ -1430,7 +1469,9 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     // Test harnesses and build scripts are not published by `build`; Cargo relinks them
     // (with a full compile of the dirty crate) the next time they are built.
     bins.retain(|bin| {
-        bin.target.is_some() && bin_is_current(bin, route) && uplift_path(bin).is_some_and(|u| current_exes.contains(&canonical_or_same(&u)))
+        bin.target.is_some()
+            && bin_is_current(bin, route)
+            && cached_uplift(bin).is_some_and(|u| current_exes.contains(&canon(&u)))
     });
     let mut affected: Vec<SpliceTicket> = Vec::new();
     for crate_ in &dirty {
@@ -1469,13 +1510,13 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
         if !intact {
             return miss(format!("snapshot of {name} is stale or damaged"));
         }
-        let Some(uplift) = uplift_path(&bin) else {
+        let Some(uplift) = cached_uplift(&bin) else {
             return miss(format!("Cargo's copy of {name} is missing or differs"));
         };
         targets.push(PatchTarget { bin, uplift });
     }
     // Every executable of the build that reads a changed source must be patched here.
-    if let Some(left) = required_bins.iter().find(|r| !targets.iter().any(|t| canonical_or_same(&t.uplift) == canonical_or_same(r))) {
+    if let Some(left) = required_bins.iter().find(|r| !targets.iter().any(|t| canon(&t.uplift) == canon(r))) {
         return miss(format!("{} reads the change but has no snapshot to patch", shown(ctx, left)));
     }
     Ok(Preflight { route, dirty, affected: targets })
@@ -1739,7 +1780,10 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
     let (Some(plugin), Some(recorded_plugin)) = (plan.plugin.as_deref(), r.plugin()) else {
         return Err("no plugin".to_string());
     };
-    if r.engine_id().as_deref() != Some(plan.engine_id.as_str()) || std::fs::canonicalize(plugin).ok() != std::fs::canonicalize(&recorded_plugin).ok() {
+    if r.engine_id().as_deref() != Some(plan.engine_id.as_str())
+        || (plugin != recorded_plugin.as_path()
+            && std::fs::canonicalize(plugin).ok() != std::fs::canonicalize(&recorded_plugin).ok())
+    {
         return Err("the plugin changed".to_string());
     }
     let mut env = r.replay_env();

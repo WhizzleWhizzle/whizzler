@@ -440,6 +440,7 @@ fn fast_edit_matches_a_full_build() {
             .args(build_args(&[]))
             // say why an edit was not fast-patched
             .env("WHIZZLER_HOTEDIT_EXPLAIN", "1")
+            .env("WHIZZLER_HOTEDIT_SYNC", "1")
             .env("WHIZZLER_DELTA_TRACE", "1")
             .current_dir(&ws)
             .output()
@@ -523,17 +524,18 @@ fn fast_edit_matches_a_full_build() {
     assert!(log.contains("Fast-patched "), "edit introducing a new generic callee was not fast-patched:\n{log}");
     assert_eq!(run(), "bin-v2 v6-generic tag-v2 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with new generic callee");
 
-    // Introducing a trait-object vtable (`Box<dyn FnOnce() -> &'static str>`) inside
-    // an edited function must lower the vtable shim declared during `finalize_constants()`
-    // into `delta.o` instead of leaving an unresolved symbol in `__DATA,__const`.
+    // Introducing a trait-object vtable (`&dyn Fn() -> &'static str`, which carries a
+    // `FnOnce::call_once{{vtable.shim}}` entry) inside an edited function must lower the
+    // vtable shim declared during `finalize_constants()` into `delta.o` instead of leaving
+    // an unresolved symbol in `__DATA,__const`.
     edit(
         &gen_rs,
         "std::hint::black_box(\"v6-generic\")",
-        "{\n    let f: Box<dyn FnOnce() -> &'static str> = Box::new(|| \"v6b-vtable\");\n    f()\n}",
+        "{\n    let f: &dyn Fn() -> &'static str = &|| \"v6b-vtable\";\n    f()\n}",
     );
     let log = build();
-    assert!(log.contains("Fast-patched "), "edit introducing a dyn FnOnce vtable was not fast-patched:\n{log}");
-    assert_eq!(run(), "bin-v2 v6b-vtable tag-v2 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with dyn FnOnce vtable");
+    assert!(log.contains("Fast-patched "), "edit introducing a dyn Fn vtable was not fast-patched:\n{log}");
+    assert_eq!(run(), "bin-v2 v6b-vtable tag-v2 [7, 7, 7] other=[7, 7, 7]", "fast-patched edit with dyn Fn vtable");
 
     // WHIZZLER_TIME=1 must apply only to the build that sets it and never persist
     // into warm whizzlerd workers on subsequent builds.
@@ -602,8 +604,25 @@ fn first_regular_incremental_edit_after_cold_build_patches_without_fallback() {
     assert!(cold.status.success(), "cold build failed:\n{}", text(&cold));
     assert_eq!(run_exe(), "bin-v1 v1 tag-v1 [0, 1, 2] other=[7, 7, 7]");
 
-    // Cold build must seed gatelib's scoped incremental session immediately so Edit 1
-    // reuses `dep-graph.bin`/`query-cache.bin` (coherence_checking) instead of starting cold.
+    // Cold builds skip `-Cincremental` on workspace rlibs (`hotedit_shapes_workspace_rlibs_for_a_baseline`)
+    // to avoid 0%-hit dep-graph writes, while still recording `gatelib`'s `.whizzler-abi` baseline
+    // so Edit 1 patch-links directly and seeds Cargo's finalized incremental session.
+    let delta_dir = ws.join("target/debug/.whizzler-delta");
+    let has_gatelib_baseline = fs::read_dir(&delta_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("libgatelib-") && n.ends_with(".rlib.whizzler-abi")
+        });
+    assert!(
+        has_gatelib_baseline,
+        "cold build did not record gatelib's delta ABI baseline under {}",
+        delta_dir.display()
+    );
+
     let incr_root = ws.join("target/debug/incremental");
     let has_finalized_gatelib = |root: &Path| -> bool {
         let mut stack = vec![root.to_path_buf()];
@@ -631,11 +650,6 @@ fn first_regular_incremental_edit_after_cold_build_patches_without_fallback() {
         }
         false
     };
-    assert!(
-        has_finalized_gatelib(&incr_root),
-        "cold build did not seed gatelib's incremental session under {}",
-        incr_root.display()
-    );
 
     // First regular incremental edit (WHIZZLER_HOTEDIT_OFF=1) with WHIZZLER_SPLICE_REPORT=1:
     // 1) Toggling WHIZZLER_SPLICE_REPORT must not invalidate config_id / rebuild unchanged deps.

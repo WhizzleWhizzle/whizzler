@@ -371,10 +371,12 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     if !cfg!(target_arch = "aarch64") {
         return GraftVerdict::Refused("no patcher for this host".to_string());
     }
-    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+    let mut matched = prepared_base_matches_source(&dir.snap, &dir.prepared);
+    if !matched {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
+        matched = prepared_base_matches_source(&dir.snap, &dir.prepared);
     }
-    let (base, symidx) = if prepared_base_matches_source(&dir.snap, &dir.prepared) {
+    let (base, symidx) = if matched {
         (dir.prepared.clone(), Some(dir.symidx()))
     } else {
         (dir.snap.clone(), None)
@@ -397,9 +399,9 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     use wz_patcher::x86_64_pe::patch_pe_amd64_with_roots;
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
-    }
-    if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
-        return GraftVerdict::Refused("the patchable base is not ready".to_string());
+        if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
+            return GraftVerdict::Refused("the patchable base is not ready".to_string());
+        }
     }
     if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
         return GraftVerdict::Refused(format!("cannot copy the base ({e})"));

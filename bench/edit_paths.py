@@ -65,7 +65,12 @@ def prepare(root, route, toolchain):
     if route == "regular":
         env.update(WHIZZLER_DELTA="0", WHIZZLER_HOTEDIT_OFF="1")
     elif route == "control":
-        env.update(CARGO_INCREMENTAL="0", WHIZZLER_DELTA="0", WHIZZLER_HOTEDIT_OFF="1")
+        env.update(
+            CARGO_INCREMENTAL="0",
+            WHIZZLER_DELTA="0",
+            WHIZZLER_HOTEDIT_OFF="1",
+            WHIZZLER_FORCE_PRUNE_VAULT="1",
+        )
     (ws / "Cargo.toml").write_text(
         '[package]\nname="editbench"\nversion="0.1.0"\nedition="2021"\n'
         '[workspace]\n'

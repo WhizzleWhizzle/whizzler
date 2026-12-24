@@ -1157,7 +1157,17 @@ impl<'m> Interpreter<'m> {
                         _ => None,
                     };
                     // CatchPad handles the innermost active exception without clobbering outer cleanups
-                    frame.pending_unwinds.pop();
+                    let caught = frame.pending_unwinds.pop();
+                    // On MSVC SEH, `catchpad [type_desc, adjectives, catch_obj_slot]` populates the
+                    // catch-object stack slot (`ops[3]`) with the caught exception pointer.
+                    if let Some(&catch_obj_raw) = ops.get(3)
+                        && let Ok(InterpValue::Ptr(slot_ptr)) =
+                            read_reg(frame, ValueId::new(catch_obj_raw))
+                        && slot_ptr.alloc.is_some()
+                    {
+                        let exn_ptr = caught.map_or(Pointer::NULL, |uw| uw.exn_ptr);
+                        self.memory.write_ptr_checked(slot_ptr, exn_ptr, 8)?;
+                    }
                     write_reg(
                         frame,
                         inst.result,

@@ -611,6 +611,60 @@ impl BuildErrand<'_> {
             }
         }
 
+        // Plan CPU budget early (fast sysctl/env check) so both early fast-patch and normal
+        // builds share consistent `CPU_ZTHREADS` / `--cpu` scaling.
+        let cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
+        cpu.export(&mut plan.env);
+
+        // Fast-patch runs before session setup, SeatBoard, native C/C++ alias creation, or the
+        // post-nativecc cast re-plan: on a hit, return immediately.
+        // Skip early attempt if a deferred ccache-watching whole-tree cast is pending or if the
+        // recorded hot state watches `CCACHE_*` variables (which `nativecc::prepare` sets later).
+        let deferred_ccache_cast = cast
+            .as_ref()
+            .is_some_and(|c| c.holds_record() && c.record_watches_ccache());
+        let early_hot_ready = fast_edit_eligible
+            && !deferred_ccache_cast
+            && !knobs.hotedit_off
+            && !knobs.pool_off
+            && !plan.yard_is_scratch
+            && !matches!(plan.env.text(names::DELTA), Some("0" | "refresh"));
+        let mut early_hot: Option<(HotOutcome, crate::hotedit::HotCue, Option<crate::hotedit::state::HotState>)> = None;
+        if early_hot_ready {
+            let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+            crate::hotedit::wait_for_pending_hot_state(&delta_dir);
+            let watches_ccache = crate::hotedit::state::HotState::read(&delta_dir).is_some_and(|st| {
+                st.env_seen
+                    .iter()
+                    .any(|(k, _)| k.starts_with("CCACHE_") || k == names::CC_CCACHE)
+            });
+            if !watches_ccache {
+                let saved_path = plan.env.get(names::PATH).map(OsString::from);
+                if let Some(ref path) = replay_env_path {
+                    match path {
+                        Some(p) => plan.env.set(names::PATH, p),
+                        None => plan.env.remove(names::PATH),
+                    }
+                } else {
+                    apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref());
+                }
+                let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
+                let candidate = crate::hotedit::capture_refresh_candidate(ctx, &plan, &early_cue);
+                let outcome = crate::hotedit::attempt(ctx, &plan, &early_cue);
+                if outcome == HotOutcome::Patched {
+                    clock_build(build_started_us, 0);
+                    return RunCode::OK;
+                }
+                // Restore original unshaped PATH before `nativecc::prepare` runs.
+                match saved_path {
+                    Some(p) => plan.env.set(names::PATH, p),
+                    None => plan.env.remove(names::PATH),
+                }
+                let kept_candidate = if outcome == HotOutcome::NeedsRefresh { None } else { candidate };
+                early_hot = Some((outcome, early_cue, kept_candidate));
+            }
+        }
+
         let tmp = session_tmp_dir(&plan.env);
         sweep_crash_leftovers(&tmp);
         let rundir = match RunDir::open(&tmp) {
@@ -624,8 +678,6 @@ impl BuildErrand<'_> {
         if let Some(dir) = &rundir {
             dir.export(&mut plan.env);
         }
-        let cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
-        cpu.export(&mut plan.env);
         let board = SeatBoard::open(&ctx.home, &cpu, knobs);
         if let Some(board) = &board {
             board.export(&mut plan.env);
@@ -681,27 +733,38 @@ impl BuildErrand<'_> {
             }
         }
 
-        let hot_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
-        let mut refresh_candidate = if fast_edit_eligible {
-            crate::hotedit::capture_refresh_candidate(ctx, &plan, &hot_cue)
-        } else {
-            None
-        };
-        let mut hot_outcome = HotOutcome::Skipped;
-        if fast_edit_eligible {
-            hot_outcome = crate::hotedit::attempt(ctx, &plan, &hot_cue);
-            match hot_outcome {
-                HotOutcome::Patched => {
-                    clock_build(build_started_us, 0);
-                    return RunCode::OK;
-                }
-                HotOutcome::NeedsRefresh => {
+        let (hot_cue, mut refresh_candidate, hot_outcome) = match early_hot {
+            Some((outcome, cue, candidate)) => {
+                if outcome == HotOutcome::NeedsRefresh {
                     plan.env.set(names::DELTA, "refresh");
-                    refresh_candidate = None;
                 }
-                HotOutcome::Unchanged | HotOutcome::Skipped => {}
+                (cue, candidate, outcome)
             }
-        }
+            None => {
+                let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env), started: SystemTime::now() };
+                let mut candidate = if fast_edit_eligible {
+                    crate::hotedit::capture_refresh_candidate(ctx, &plan, &cue)
+                } else {
+                    None
+                };
+                let mut outcome = HotOutcome::Skipped;
+                if fast_edit_eligible {
+                    outcome = crate::hotedit::attempt(ctx, &plan, &cue);
+                    match outcome {
+                        HotOutcome::Patched => {
+                            clock_build(build_started_us, 0);
+                            return RunCode::OK;
+                        }
+                        HotOutcome::NeedsRefresh => {
+                            plan.env.set(names::DELTA, "refresh");
+                            candidate = None;
+                        }
+                        HotOutcome::Unchanged | HotOutcome::Skipped => {}
+                    }
+                }
+                (cue, candidate, outcome)
+            }
+        };
 
         if let Some(c) = cast.as_mut() {
             c.snapshot_git_index_mtime();

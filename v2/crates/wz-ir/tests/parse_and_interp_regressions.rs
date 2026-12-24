@@ -848,3 +848,64 @@ fn defect_10c_vec_masked_load_and_store_enforce_full_base_alignment() {
         InterpStatus::Returned(vec![InterpValue::i32(5)])
     );
 }
+
+#[test]
+fn msvc_catch_pad_populates_catch_object_slot_with_caught_exn_ptr() {
+    let win = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(win);
+    let throw = mb.declare_extern(
+        "throw_exn",
+        Signature::new(vec![TypeId::PTR, TypeId::I32], vec![], CallingConv::Win64),
+    );
+    let exn_obj = mb.add_data("exn_payload", 8, DataSection::Rodata, 42u64.to_le_bytes().to_vec());
+    let f = mb.declare_function("test_catch_obj", vec![], vec![TypeId::I64], CallingConv::Win64);
+    {
+        let mut fb = mb.build_function(f);
+        let bb0 = fb.create_block();
+        let bb_ok = fb.create_block();
+        let bb_cs = fb.create_block();
+        let bb_cp = fb.create_block();
+        let bb_cont = fb.create_block();
+
+        fb.switch_to_block(bb0);
+        let exn_slot = fb.create_slot(8, 8);
+        let exn_slot_ptr = fb.addr_of_slot(exn_slot);
+        let exn_p = fb.addr_of_data(exn_obj);
+        let sel = fb.const_int(TypeId::I32, 1);
+        let null_td = fb.const_zero(TypeId::PTR);
+        let adj = fb.const_int(TypeId::I32, 8);
+        fb.invoke(throw, &[exn_p, sel], TypeId::VOID, bb_ok, bb_cs, None, None);
+
+        fb.switch_to_block(bb_ok);
+        let zero = fb.const_int(TypeId::I64, 0);
+        fb.ret(&[zero]);
+
+        fb.switch_to_block(bb_cs);
+        let (_, sw_tok) = fb.catch_switch(None, vec![bb_cp], None);
+
+        fb.switch_to_block(bb_cp);
+        let (_, cp_tok) = fb.catch_pad(sw_tok, &[null_td, adj, exn_slot_ptr]);
+        let caught_ptr = fb.load(exn_slot_ptr, TypeId::PTR, 8);
+        let payload = fb.load(caught_ptr, TypeId::I64, 8);
+        fb.store(exn_slot_ptr, payload, 8);
+        fb.catch_ret(cp_tok, bb_cont);
+
+        fb.switch_to_block(bb_cont);
+        let out = fb.load(exn_slot_ptr, TypeId::I64, 8);
+        fb.ret(&[out]);
+        fb.finish();
+    }
+
+    let m = mb.finish();
+    verify_module(&m).expect("SEH catch-object module must verify");
+    let mut interp = Interpreter::new(&m, InterpConfig::default());
+    interp.register_extern("throw_exn", |_mem, args| {
+        let InterpValue::Ptr(exn_ptr) = args[0] else {
+            panic!("expected Ptr");
+        };
+        let selector = args[1].as_u64().unwrap() as i32;
+        Ok(ExternAction::Unwind { exn_ptr, selector })
+    });
+    let out = interp.run(f, &[]).expect("catchpad must initialize exn_slot");
+    assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::i64(42)]));
+}

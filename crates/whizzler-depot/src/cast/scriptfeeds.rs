@@ -8,11 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
 use super::codec::{SeenInput, SeenPrint};
-use super::inputs::{matches_volatile_git, print_of, volatile_git_paths};
+use super::inputs::{matches_volatile_git, print_of_with_seed, volatile_git_paths, StatSeed};
 use crate::fsguard::{lexical_normalise, open_unfollowed, read_capped};
 
 const SCRIPT_EXECUTED_REASON: &str = "build-script-executed";
@@ -507,19 +508,29 @@ pub(crate) fn collect_script_feed_paths(listing: &[u8], scope: &FeedScope<'_>) -
     feed_paths_from_parsed(&packages, &parsed, scope)
 }
 
-/// Fingerprints each distinct feed path (in parallel when there are multiple paths).
-pub(crate) fn fingerprint_script_feeds(paths: &BTreeSet<PathBuf>, yard: &Path) -> Result<Vec<SeenInput>, String> {
-    let fingerprint_one = |path: &Path| -> Result<(String, SeenPrint), String> {
+/// Fingerprints each distinct feed path (in parallel when there are multiple paths),
+/// also returning [`StatSeed`] entries for quiesced non-symlink regular files.
+pub(crate) fn fingerprint_script_feeds_with_seeds(
+    paths: &BTreeSet<PathBuf>,
+    yard: &Path,
+    now: SystemTime,
+) -> Result<(Vec<SeenInput>, Vec<StatSeed>), String> {
+    let fingerprint_one = |path: &Path| -> Result<(String, SeenPrint, Option<StatSeed>), String> {
         let key = path_text(path)?;
-        match print_of(path, yard)? {
+        let (print, seed) = print_of_with_seed(path, yard, now)?;
+        match print {
             SeenPrint::Gone => Err(format!("{} does not exist", path.display())),
-            print => Ok((key, print)),
+            print => Ok((key, print, seed)),
         }
     };
     let mut found: BTreeMap<String, SeenPrint> = BTreeMap::new();
+    let mut seeds: Vec<StatSeed> = Vec::new();
     if paths.len() <= 1 {
         for path in paths {
-            let (key, print) = fingerprint_one(path)?;
+            let (key, print, seed) = fingerprint_one(path)?;
+            if let Some(seed) = seed {
+                seeds.push(seed);
+            }
             found.insert(key, print);
         }
     } else {
@@ -560,16 +571,28 @@ pub(crate) fn fingerprint_script_feeds(paths: &BTreeSet<PathBuf>, yard: &Path) -
         })?;
         results.sort_by_key(|(idx, _)| *idx);
         for (_, res) in results {
-            let (key, print) = res?;
+            let (key, print, seed) = res?;
+            if let Some(seed) = seed {
+                seeds.push(seed);
+            }
             found.insert(key, print);
         }
     }
-    Ok(found.into_iter().map(|(path, print)| SeenInput { path, print }).collect())
+    Ok((found.into_iter().map(|(path, print)| SeenInput { path, print }).collect(), seeds))
 }
 
-pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<SeenInput>, String> {
+pub(crate) fn script_feeds_with_seeds(
+    listing: &[u8],
+    scope: &FeedScope<'_>,
+    now: SystemTime,
+) -> Result<(Vec<SeenInput>, Vec<StatSeed>), String> {
     let paths = collect_script_feed_paths(listing, scope)?;
-    fingerprint_script_feeds(&paths, scope.yard)
+    fingerprint_script_feeds_with_seeds(&paths, scope.yard, now)
+}
+
+#[cfg(test)]
+pub(crate) fn script_feeds(listing: &[u8], scope: &FeedScope<'_>) -> Result<Vec<SeenInput>, String> {
+    script_feeds_with_seeds(listing, scope, SystemTime::now()).map(|(inputs, _)| inputs)
 }
 
 #[cfg(test)]

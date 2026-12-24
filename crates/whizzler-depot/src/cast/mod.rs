@@ -34,8 +34,8 @@ use self::codec::{
     SeenPrint, BUILD_DIR, CAST_RECORD_LIMIT_BYTES, DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
-use self::inputs::{env_inputs, gather_env_names, gather_seen, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop};
-use self::scriptfeeds::{script_feeds, FeedScope};
+use self::inputs::{env_inputs, gather_env_names, gather_seen_with_seeds, frozen_prefixes, print_of, seen_path, SeenScope, SeenStop, StatSeed};
+use self::scriptfeeds::{script_feeds_with_seeds, FeedScope};
 use self::key::{bound_key, cargo_config_files, config_arg_contents, portable_key, registry_class, shaping_env, ExeIdentity, RigProfile, KeyFacts};
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
@@ -661,6 +661,23 @@ impl Depot {
         let _ = swap_in_owner_note(&path, cache.encode().as_bytes());
     }
 
+    fn merge_cast_stat_cache(&self, seeds: Vec<StatSeed>) {
+        if seeds.is_empty() || self.verify_reads() {
+            return;
+        }
+        let mut cache = self.load_cast_stat_cache();
+        let mut dirty = false;
+        for (cache_key, stamp) in seeds {
+            if cache.entries.get(&cache_key) != Some(&stamp) {
+                cache.entries.insert(cache_key, stamp);
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save_cast_stat_cache(&cache);
+        }
+    }
+
     /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
     fn restore_cast(&self, plan: &CastPlan, cast_key: &HexKey, record: &CastRecord) -> Result<(usize, bool), String> {
         self.restore_cast_with_tally(plan, cast_key, record)
@@ -852,6 +869,7 @@ impl Depot {
         write_head_mark(&plan.shelf, &plan.head);
         let scene = plan.capture_scene();
         let lookup = |name: &str| env_of(&plan.cargo_env, name);
+        let now = SystemTime::now();
         let outcome = (|| {
             let listed = list_artifacts_for(listing_stdout, &scene.shelf, scene.test_mode).map_err(CaptureStop::NotRecorded)?;
             let skip_roots = frozen_prefixes(&lookup);
@@ -869,7 +887,7 @@ impl Depot {
                         tracked: &tracked,
                         done: None,
                     };
-                    gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
+                    gather_seen_with_seeds(&scene.shelf, &rels, &scope, now).map_err(|stop| match stop {
                         SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
                         SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
                     })
@@ -883,7 +901,7 @@ impl Depot {
                 });
                 let external_h = s.spawn(|| {
                     let feeds = FeedScope::new(&scene.checkout_top, &scene.yard, &skip_roots);
-                    script_feeds(listing_stdout, &feeds)
+                    script_feeds_with_seeds(listing_stdout, &feeds, now)
                         .map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")))
                 });
                 let tree_res = tree_of(&scene.checkout_top, &scene.head)
@@ -897,12 +915,13 @@ impl Depot {
                 )
             });
             // Deterministic error priority: gathered (seen -> env -> external) -> stored -> tree.
-            let seen = seen_res?;
+            let (seen, mut stat_seeds) = seen_res?;
             let env = env_res?;
-            let external = external_res?;
+            let (external, ext_seeds) = external_res?;
+            stat_seeds.extend(ext_seeds);
             let stored = stored_res?;
             let tree = tree_res?;
-            self.publish_cast_with_tree(&scene, tree, Gathered { seen, env, external }, stored)
+            self.publish_cast_with_tree(&scene, tree, Gathered { seen, env, external, stat_seeds }, stored)
         })();
         match outcome {
             Ok(artifacts) => {
@@ -926,6 +945,7 @@ impl Depot {
         lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
         done: Option<SystemTime>,
     ) -> Result<Gathered, CaptureStop> {
+        let now = SystemTime::now();
         let skip_roots = frozen_prefixes(&|name| lookup(name));
         let rels: Vec<String> = listed.iter().map(|l| l.rel.clone()).collect();
         let (seen_res, env_res, external_res) = std::thread::scope(|s| {
@@ -940,7 +960,7 @@ impl Depot {
                     tracked: &tracked,
                     done,
                 };
-                gather_seen(&scene.shelf, &rels, &scope).map_err(|stop| match stop {
+                gather_seen_with_seeds(&scene.shelf, &rels, &scope, now).map_err(|stop| match stop {
                     SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
                     SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
                 })
@@ -950,16 +970,17 @@ impl Depot {
                 env_inputs(&names, &|name| lookup(name)).map_err(CaptureStop::NotRecorded)
             });
             let feeds = FeedScope::new(&scene.checkout_top, &scene.yard, &skip_roots);
-            let external_res = script_feeds(listing, &feeds)
+            let external_res = script_feeds_with_seeds(listing, &feeds, now)
                 .map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")));
             let seen_res = join_phase(seen_h, "gather_seen");
             let env_res = join_phase(env_h, "gather_env");
             (seen_res, env_res, external_res)
         });
-        let seen = seen_res?;
+        let (seen, mut stat_seeds) = seen_res?;
         let env = env_res?;
-        let external = external_res?;
-        Ok(Gathered { seen, env, external })
+        let (external, ext_seeds) = external_res?;
+        stat_seeds.extend(ext_seeds);
+        Ok(Gathered { seen, env, external, stat_seeds })
     }
 
     fn store_one_artifact(&self, scene: &CaptureScene, item: &ListedArtifact) -> Result<(CastArtifact, bool), CaptureStop> {
@@ -1096,12 +1117,14 @@ impl Depot {
 
     fn publish_cast_with_tree(&self, scene: &CaptureScene, tree: String, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
         let primary_rels: BTreeSet<String> = stored.artifacts.iter().map(|a| a.rel.clone()).collect();
+        let stat_seeds = gathered.stat_seeds;
         let record = CastRecord { tree, artifacts: stored.artifacts, seen: gathered.seen, env: gathered.env, external: gathered.external };
         let key = if stored.bound { scene.bound } else { scene.portable };
         self.write_cast_with_companion(&key, &record, Some((scene, &primary_rels))).map_err(|e| match e {
             DepotError::Busy => CaptureStop::NotRecorded("another process is writing this record".to_string()),
             other => CaptureStop::NotRecorded(other.to_string()),
         })?;
+        self.merge_cast_stat_cache(stat_seeds);
         Ok(record.artifacts.len())
     }
 
@@ -1184,6 +1207,7 @@ pub(crate) struct Gathered {
     seen: Vec<SeenInput>,
     env: Vec<(String, Option<String>)>,
     external: Vec<SeenInput>,
+    stat_seeds: Vec<StatSeed>,
 }
 
 pub(crate) struct Stored {
@@ -2081,21 +2105,27 @@ mod tests {
         let s = scene("cast-stat-cache");
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         if !cfg!(target_os = "macos") {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
-
-        // 1st restore hashes `s.outside` and populates the depot-local stat cache under `ed1/wz/`.
-        let (_, _, first_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first restore");
-        assert_eq!(first_tally, StatCheckTally { stat_hits: 0, hashed: 1 });
         let stat_path = s.depot.cast_stat_cache_path();
-        assert!(stat_path.is_file(), "stat cache must be persisted at {}", stat_path.display());
+        assert!(stat_path.is_file(), "stat cache must be pre-populated at {}", stat_path.display());
         assert!(stat_path.starts_with(s.depot.base().join(AREA_WZ)), "stat cache must stay outside AREA_CASTS");
 
-        // 2nd restore hits the stat cache and skips SHA-256 hashing.
+        // 1st restore after recording already hits the pre-populated stat cache.
+        let (_, _, first_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first restore");
+        assert_eq!(first_tally, StatCheckTally { stat_hits: 1, hashed: 0 });
+
+        // Removing the stat cache verifies restore-time warming still works cleanly.
+        std::fs::remove_file(&stat_path).unwrap();
+        let (_, _, cold_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("cold restore");
+        assert_eq!(cold_tally, StatCheckTally { stat_hits: 0, hashed: 1 });
+        assert!(stat_path.is_file(), "stat cache must be persisted at {}", stat_path.display());
+
+        // Repeat restore hits the stat cache and skips SHA-256 hashing.
         let (_, _, second_tally) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("second restore");
         assert_eq!(second_tally, StatCheckTally { stat_hits: 1, hashed: 0 });
 
@@ -2108,20 +2138,74 @@ mod tests {
     }
 
     #[test]
+    fn cast_record_prepopulates_stat_cache_for_seen_and_external_files() {
+        let s = scene("cast-stat-prepopulate");
+        let ext_file = s.scratch.join("outside/build_feed.bin");
+        std::fs::write(&ext_file, b"e1").unwrap();
+        let plan = s.plan().expect("clean tree plans");
+        let mut listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        let out_dir = plan.shelf().join("build/app-1/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let script_output = format!(
+            "cargo:rerun-if-env-changed=OTHER_VAR\ncargo:rerun-if-changed={}\n",
+            ext_file.display()
+        );
+        std::fs::write(out_dir.parent().unwrap().join("output"), script_output).unwrap();
+        let pkg_artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": "app 0.1.0",
+            "manifest_path": s.repo.join("Cargo.toml"),
+        });
+        let script_exec = serde_json::json!({
+            "reason": "build-script-executed",
+            "package_id": "app 0.1.0",
+            "out_dir": out_dir,
+        });
+        listing.extend_from_slice(format!("{pkg_artifact}\n{script_exec}\n").as_bytes());
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        assert!(s.depot.cast_stat_cache_path().is_file());
+        clear_mark(&plan);
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+        assert_eq!(found.record.seen.len(), 1);
+        assert_eq!(found.record.external.len(), 1);
+
+        // Very first replay hits both `seen` and `external` in CastStatCache with zero hashes.
+        let (_, _, first) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("first replay");
+        assert_eq!(first, StatCheckTally { stat_hits: 2, hashed: 0 });
+
+        // Replacing `s.outside` with a different inode carrying edited bytes invalidates the cache.
+        let replacement = s.scratch.join("outside/input.new");
+        std::fs::write(&replacement, b"v9").unwrap();
+        std::fs::rename(&replacement, &s.outside).unwrap();
+        let err = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).unwrap_err();
+        assert!(err.contains(s.outside.to_str().unwrap()), "unexpected error: {err}");
+
+        // Restore `s.outside` to valid bytes and verify same-size edit to `ext_file` is also caught.
+        std::fs::write(&s.outside, b"v1").unwrap();
+        std::fs::write(&ext_file, b"e2").unwrap();
+        let err = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).unwrap_err();
+        assert!(err.contains("build_feed.bin"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn cast_stat_cache_is_bypassed_when_verify_reads_is_enabled() {
         let s = scene("cast-stat-verify");
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         if !cfg!(target_os = "macos") {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
 
-        // Warm the stat cache via a normal restore.
+        // Recording already warmed the stat cache.
         let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("warm restore");
-        assert_eq!(warm, StatCheckTally { stat_hits: 0, hashed: 1 });
+        assert_eq!(warm, StatCheckTally { stat_hits: 1, hashed: 0 });
 
         // Enabling `verify_reads` (backing WHIZZLER_STORE_VERIFY=1) bypasses the stat cache and re-hashes.
         let verifying = s.depot.clone().with_options(crate::layout::DepotOptions {
@@ -2143,18 +2227,19 @@ mod tests {
         std::fs::write(&ext_file, b"aa").unwrap();
         let plan = s.plan().expect("clean tree plans");
         let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
-        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         if !cfg!(target_os = "macos") {
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         let mut record = s.depot.load_cast(&plan.portable).expect("stored").record;
         record.external.push(SeenInput {
             path: ext_file.to_str().unwrap().to_string(),
             print: SeenPrint::File(crate::hexkey::hash_of_bytes(b"aa")),
         });
 
+        // `s.outside` was pre-seeded during recording; manually appended `ext_file` is warmed here.
         let (_, _, first) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("first restore");
-        assert_eq!(first, StatCheckTally { stat_hits: 0, hashed: 2 });
+        assert_eq!(first, StatCheckTally { stat_hits: 1, hashed: 1 });
         let (_, _, second) = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).expect("second restore");
         assert_eq!(second, StatCheckTally { stat_hits: 2, hashed: 0 });
 

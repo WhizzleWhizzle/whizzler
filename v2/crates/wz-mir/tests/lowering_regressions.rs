@@ -1161,12 +1161,7 @@ pub extern "C" fn test_catch_unwind_unwinds() -> u64 {
             ..
         }) => {
             assert_eq!(vals.len(), 1);
-            // On MSVC, `catch_unwind` reads the exception pointer from the parent `exn_slot`
-            // populated by Windows `__CxxFrameHandler3` at runtime (tested live in
-            // `e2e_native_win64`); the abstract IR interpreter pops the unwind token without
-            // populating MSVC's `CatchPad` catch-object slot, so `saw_nonnull_exn` is 0 (`1110`).
-            let expected = if cfg!(target_env = "msvc") { 1110 } else { 1111 };
-            assert_eq!(vals[0].as_u64(), Some(expected));
+            assert_eq!(vals[0].as_u64(), Some(1111));
         }
         other => panic!("catch_unwind unwind test failed: {other:?}\n--- IR ---\n{printed}"),
     }

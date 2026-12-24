@@ -1737,7 +1737,7 @@ fn surface_fast_edit_patches_a_leaf_crate_like_a_full_build() {
     let s = Scratch::new("hot");
     let proj = labelled_project(&s);
     let plus = kit.plus();
-    let envs = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1")]);
+    let envs = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1"), ("WHIZZLER_HOTEDIT_SYNC", "1")]);
     let mut build = vec![plus.as_str(), "build"];
     if cfg!(windows) {
         build.push("--landing-pads");
@@ -1992,7 +1992,7 @@ fn surface_cargo_build_after_a_fast_patch_links_cleanly() {
     let s = Scratch::new("hotthen");
     let proj = labelled_project(&s);
     let plus = kit.plus();
-    let envs = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1")]);
+    let envs = kit.envs(&[("WHIZZLER_HOTEDIT_EXPLAIN", "1"), ("WHIZZLER_HOTEDIT_SYNC", "1")]);
     let mut build = vec![plus.as_str(), "build"];
     if cfg!(windows) {
         build.push("--landing-pads");

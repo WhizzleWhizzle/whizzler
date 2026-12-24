@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wz_runtime::conductor::sha256::Sha256;
 
 use super::codec::{artifact_rel_is_safe, SeenInput, SeenPrint};
-use crate::fsguard::{has_exec_bit, lexical_normalise, open_unfollowed, read_capped};
+use crate::fsguard::{has_exec_bit, has_quiesced, lexical_normalise, open_unfollowed, read_capped, InodeStamp};
 use crate::hexkey::{digest_file, digest_reader, HexKey};
 
 const DIRPRINT_TAG: &str = "whizzler-dirprint/k1";
@@ -217,11 +217,57 @@ pub(crate) fn matches_volatile_git(path: &Path, volatile_git: &HashSet<PathBuf>)
     volatile_git.contains(path) || volatile_git.contains(&comparable_path(path))
 }
 
+/// A depot-local stat-cache seed: `((absolute_path, sha256_hex), InodeStamp)`.
+pub(crate) type StatSeed = ((String, String), InodeStamp);
+
+/// Fingerprints `path` like [`print_of`], and when `path` is a quiesced non-symlink
+/// regular file whose `InodeStamp` is unchanged across the read, returns a [`StatSeed`]
+/// keyed by `path` so the first whole-tree replay can skip re-hashing it.
+pub(crate) fn print_of_with_seed(
+    path: &Path,
+    yard: &Path,
+    now: SystemTime,
+) -> Result<(SeenPrint, Option<StatSeed>), String> {
+    let stamp_before = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| {
+            if !has_quiesced(&m, now) {
+                return None;
+            }
+            InodeStamp::at(path).ok()
+        });
+    let print = print_of(path, yard)?;
+    let seed = if let (SeenPrint::File(key), Some(before)) = (&print, stamp_before)
+        && let Ok(meta_after) = std::fs::symlink_metadata(path)
+        && meta_after.is_file()
+        && has_quiesced(&meta_after, now)
+        && InodeStamp::at(path).ok() == Some(before)
+    {
+        Some(((path.to_string_lossy().into_owned(), key.as_str().to_string()), before))
+    } else {
+        None
+    };
+    Ok((print, seed))
+}
+
 /// The unseen inputs of a build (§11.8.6): dep-info right-hand sides of the recorded
 /// artifacts, minus the target directory, immutable toolchain and registry trees,
 /// volatile Git metadata (`.git/index`, `.git/logs/HEAD`), and tracked files, each with
 /// its fingerprint. Sorted by path.
+#[cfg(test)]
 pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenScope<'_>) -> Result<Vec<SeenInput>, SeenStop> {
+    gather_seen_with_seeds(shelf, artifact_rels, scope, SystemTime::now()).map(|(seen, _)| seen)
+}
+
+/// Like [`gather_seen`], also returning [`StatSeed`] entries for quiesced non-symlink
+/// regular files hashed during recording.
+pub(crate) fn gather_seen_with_seeds(
+    shelf: &Path,
+    artifact_rels: &[String],
+    scope: &SeenScope<'_>,
+    now: SystemTime,
+) -> Result<(Vec<SeenInput>, Vec<StatSeed>), SeenStop> {
     let mut read_any = false;
     let mut deps = BTreeSet::<String>::new();
     for rel in artifact_rels {
@@ -278,6 +324,7 @@ pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenSc
     let skip_roots: Vec<&Path> = scope.skip_roots.iter().map(PathBuf::as_path).collect();
     let volatile_git = volatile_git_paths(scope.checkout_top);
     let mut seen: BTreeMap<String, SeenPrint> = BTreeMap::new();
+    let mut seeds: Vec<StatSeed> = Vec::new();
     for dep in deps {
         let given = Path::new(&dep);
         let abs = if given.is_absolute() {
@@ -322,10 +369,25 @@ pub(crate) fn gather_seen(shelf: &Path, artifact_rels: &[String], scope: &SeenSc
         {
             return Err(SeenStop::Changed(recorded));
         }
-        let print = print_of(&abs, scope.yard).map_err(SeenStop::Refused)?;
+        let cache_path = seen_path(scope.checkout_top, &recorded);
+        let (print, seed) = if cache_path == abs {
+            print_of_with_seed(&abs, scope.yard, now).map_err(SeenStop::Refused)?
+        } else {
+            let same_regular = std::fs::symlink_metadata(&abs).ok().is_some_and(|m| m.is_file())
+                && std::fs::symlink_metadata(&cache_path).ok().is_some_and(|m| m.is_file())
+                && matches!((InodeStamp::at(&abs), InodeStamp::at(&cache_path)), (Ok(a), Ok(b)) if a == b);
+            if same_regular {
+                print_of_with_seed(&cache_path, scope.yard, now).map_err(SeenStop::Refused)?
+            } else {
+                (print_of(&abs, scope.yard).map_err(SeenStop::Refused)?, None)
+            }
+        };
+        if let Some(seed) = seed {
+            seeds.push(seed);
+        }
         seen.insert(recorded, print);
     }
-    Ok(seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect())
+    Ok((seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect(), seeds))
 }
 
 fn scan_env_file(
