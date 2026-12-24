@@ -439,10 +439,10 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                 compile_ms: outcome.millis,
             };
             let stored_ids = shelve_unit(depot, &job, &harvest);
-            let ids = match stored_ids {
-                Ok(Some(ids)) => {
+            let (ids, harvested_bytes) = match stored_ids {
+                Ok(Some(shelved)) => {
                     stored = true;
-                    ids
+                    (shelved.identities, shelved.bytes)
                 }
                 Ok(None) => raw_ids(&produced),
                 Err(why) => {
@@ -450,7 +450,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     raw_ids(&produced)
                 }
             };
-            bytes = ids.iter().filter_map(|(p, _)| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+            bytes = harvested_bytes;
             let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
             postunit::record_ids(&ids, unit.as_ref(), complete);
             Ok(())
@@ -471,8 +471,16 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     outcome.exit
 }
 
-fn raw_ids(paths: &[PathBuf]) -> Vec<(PathBuf, whizzler_depot::HexKey)> {
-    paths.iter().filter_map(|p| depot_route::digest_file_memoized(p).ok().map(|(sha, _)| (p.clone(), sha))).collect()
+fn raw_ids(paths: &[PathBuf]) -> (Vec<(PathBuf, whizzler_depot::HexKey)>, u64) {
+    let mut ids = Vec::with_capacity(paths.len());
+    let mut bytes = 0u64;
+    for p in paths {
+        if let Ok((sha, len)) = depot_route::digest_file_memoized(p) {
+            ids.push((p.clone(), sha));
+            bytes += len;
+        }
+    }
+    (ids, bytes)
 }
 
 /// §2.4 step 9: a plugin failure writes an LLVM-only marker (or refuses in strict mode).

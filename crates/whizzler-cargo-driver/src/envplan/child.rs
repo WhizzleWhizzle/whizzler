@@ -78,6 +78,11 @@ impl ConductorEnv {
         self.pairs.clone()
     }
 
+    /// Borrowed view of every pair, in order (avoids cloning on fast paths).
+    pub fn as_pairs(&self) -> &[(OsString, OsString)] {
+        &self.pairs
+    }
+
     /// The value as UTF-8 text when set, non-empty and valid.
     pub fn text(&self, k: &str) -> Option<&str> {
         self.get(k).and_then(OsStr::to_str).filter(|v| !v.is_empty())

@@ -21,7 +21,7 @@ use crate::toolfacts::cargo_layout::canonical_clean;
 
 /// Minimum file size (bytes) eligible for cross-invocation session memoization.
 /// Smaller files are cheap enough to hash directly without extra memo file I/O.
-const SESSION_DIGEST_MEMO_MIN_BYTES: u64 = 16 * 1024;
+const SESSION_DIGEST_MEMO_MIN_BYTES: u64 = 64 * 1024;
 
 /// Stat stamp `(dev, ino, len, mtime_ns, ctime_ns)` for memoizing file SHA-256 digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,7 +118,7 @@ fn write_session_memo(memo_dir: &Path, stamp: DigestStamp, sha: &HexKey) {
 
 /// Computes `path`'s SHA-256 digest with a two-level `(dev, ino, len, mtime_ns, ctime_ns)`
 /// memo: process-local in-memory cache + per-build session memo in `RunDir::memos/sha256/`
-/// for files `>= 16 KiB` (avoiding repeated re-reads of shared `.a` archives and `OUT_DIR`
+/// for files `>= 64 KiB` (avoiding repeated re-reads of shared `.a` archives and `OUT_DIR`
 /// inputs across crate units during cold builds).
 pub fn digest_file_memoized(path: &Path) -> std::io::Result<(HexKey, u64)> {
     digest_file_memoized_in(path, session_digest_memo_dir(), SESSION_DIGEST_MEMO_MIN_BYTES)
@@ -665,9 +665,15 @@ pub struct Harvest<'a> {
     pub compile_ms: u64,
 }
 
+/// Output identities and total byte size of a newly stored unit.
+pub struct ShelvedUnit {
+    pub identities: Vec<(PathBuf, HexKey)>,
+    pub bytes: u64,
+}
+
 /// Stores a fresh compile. `Ok(None)` when another writer held the entry; `Err` says
-/// why nothing may be stored. Returns the output identities either way it succeeds.
-pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<Vec<(PathBuf, HexKey)>>, String> {
+/// why nothing may be stored. Returns the output identities and total byte size when stored.
+pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<ShelvedUnit>, String> {
     let t = &job.relocation.templates;
     let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
     if !harvest.variant.settled {
@@ -701,6 +707,7 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
     };
     let mut outputs = Vec::with_capacity(harvest.outputs.len());
     let mut identities = Vec::with_capacity(harvest.outputs.len());
+    let mut bytes = 0u64;
     for path in harvest.outputs {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
@@ -722,6 +729,7 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
             size: receipt.size,
             executable: executable(&meta),
         });
+        bytes += receipt.size;
         identities.push((path.clone(), receipt.key));
     }
     let record = UnitRecord {
@@ -736,7 +744,7 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
         stdout: whizzler_depot::Payload::Empty,
     };
     match depot.write_unit_unsynced(&harvest.key.primary, &harvest.variant.key(), &record).map_err(|e| e.to_string())? {
-        WriteOutcome::Written => Ok(Some(identities)),
+        WriteOutcome::Written => Ok(Some(ShelvedUnit { identities, bytes })),
         WriteOutcome::SkippedBusy => Ok(None),
     }
 }
@@ -1024,6 +1032,32 @@ mod tests {
         let base = crate::chores::burrow::scratch_den("digest-memo");
         let memo_dir = base.join("memos/sha256");
         std::fs::create_dir_all(&memo_dir).unwrap();
+        let small = base.join("small.rs");
+        std::fs::write(&small, vec![b's'; 16 * 1024]).unwrap();
+        let (small_sha, small_len) =
+            digest_file_memoized_in(&small, Some(&memo_dir), SESSION_DIGEST_MEMO_MIN_BYTES).unwrap();
+        assert_eq!(small_len, 16 * 1024);
+        assert_eq!(small_sha, digest_file(&small).unwrap().0);
+        let small_stamp = DigestStamp::of(&std::fs::metadata(&small).unwrap());
+        assert_eq!(
+            read_session_memo(&memo_dir, small_stamp),
+            None,
+            "files below SESSION_DIGEST_MEMO_MIN_BYTES must skip on-disk session memo files"
+        );
+
+        let big = base.join("libhuge.a");
+        std::fs::write(&big, vec![b'H'; SESSION_DIGEST_MEMO_MIN_BYTES as usize]).unwrap();
+        let (big_sha, big_len) =
+            digest_file_memoized_in(&big, Some(&memo_dir), SESSION_DIGEST_MEMO_MIN_BYTES).unwrap();
+        assert_eq!(big_len, SESSION_DIGEST_MEMO_MIN_BYTES);
+        assert_eq!(big_sha, digest_file(&big).unwrap().0);
+        let big_stamp = DigestStamp::of(&std::fs::metadata(&big).unwrap());
+        assert_eq!(
+            read_session_memo(&memo_dir, big_stamp),
+            Some(big_sha),
+            "files at or above SESSION_DIGEST_MEMO_MIN_BYTES must persist session memo files"
+        );
+
         let file = base.join("libbig.a");
         let v1 = vec![b'A'; 1024];
         std::fs::write(&file, &v1).unwrap();

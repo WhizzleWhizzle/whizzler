@@ -843,7 +843,6 @@ impl BuildErrand<'_> {
 
         let mut cargo_words = vec![OsString::from(&sub)];
         cargo_words.extend(words.iter().cloned());
-        let user_words = cargo_words.clone();
         ensure_git_optional_locks(&mut env);
 
         let mut plan = BuildPlan {
@@ -947,21 +946,19 @@ impl BuildErrand<'_> {
             && let Some(flag_files) = &flag_files
         {
             let started = Instant::now();
-            let mut replay_env = plan.env.clone();
-            apply_native_alias_path(&mut replay_env, ctx, Some(depot));
-            replay_env_path = Some(replay_env.get(names::PATH).map(OsString::from));
-            let handed = replay_env.pairs();
+            let saved_path = plan.env.get(names::PATH).map(OsString::from);
+            apply_native_alias_path(&mut plan.env, ctx, Some(depot));
             let request = CastRequest {
-                cargo_words: &user_words,
+                cargo_words: &plan.cargo_words,
                 subcommand: &sub,
                 profile: &profile,
                 targets: &targets,
                 quiet,
                 uncached: self.flags.uncached,
-                timings_active: replay_env.present_value(names::TIMINGS_LOG).is_some(),
+                timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
                 compiler_banner: &plan.compiler_banner,
                 setup_print: &plan.setup_print,
-                handed_env: &handed,
+                handed_env: plan.env.as_pairs(),
                 flag_files,
                 cwd: &ctx.cwd,
                 facts: &facts,
@@ -969,7 +966,6 @@ impl BuildErrand<'_> {
                 canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
             cast = depot.plan_cast(&request);
-            early_cast_env = Some(handed);
             early_cast_planned = true;
             if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
                 && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
@@ -979,12 +975,22 @@ impl BuildErrand<'_> {
                     maybe_adopt_restored_hot_shape(
                         &plan.shelf,
                         restored_hot_shape.as_deref(),
-                        || hot_shape(&plan, &replay_env, false),
+                        || hot_shape(&plan, &plan.env, false),
                     );
                 }
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
             }
+            // Only snapshot the shaped replay env and PATH once early replay misses.
+            let shaped_path = plan.env.get(names::PATH).map(OsString::from);
+            early_cast_env = Some(plan.env.pairs());
+            if shaped_path != saved_path {
+                match saved_path {
+                    Some(p) => plan.env.set(names::PATH, p),
+                    None => plan.env.remove(names::PATH),
+                }
+            }
+            replay_env_path = Some(shaped_path);
         }
 
         // Deferred until early replay misses so warm replays skip the `build/` scan.
@@ -1092,6 +1098,7 @@ impl BuildErrand<'_> {
         if let Some(board) = &board {
             board.export(&mut plan.env);
         }
+        let user_words = plan.cargo_words.clone();
         if !jobs_given(&words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
             plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
         }

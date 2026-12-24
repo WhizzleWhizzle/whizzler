@@ -2,6 +2,7 @@
 //! entry up (shared, then exact), restore it, or compile and store the result. Every
 //! doubt ends in "run the real compiler and store nothing".
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -355,6 +356,124 @@ fn presence(path: &Path) -> Option<bool> {
     }
 }
 
+enum DirState {
+    /// `read_dir` returned `NotFound`: no child path under this directory exists.
+    Missing,
+    /// Directory cannot be cached safely (non-`NotFound` error, non-searchable dir,
+    /// unreadable entry, canonicalize failure, or non-ASCII entry); fall back to `symlink_metadata`.
+    Fallback,
+    /// ASCII-lowercased directory entry leaf names + safe max child filename length
+    /// computed from the directory's canonical path against `PATH_MAX` and `NAME_MAX`.
+    Entries { entries: HashSet<Vec<u8>>, max_name_len: usize },
+}
+
+fn dir_entry_key(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.is_ascii() {
+        return None;
+    }
+    let mut lower = bytes.to_vec();
+    lower.make_ascii_lowercase();
+    Some(lower)
+}
+
+fn dir_contains(entries: &HashSet<Vec<u8>>, raw: &[u8]) -> Option<bool> {
+    if !raw.is_ascii() {
+        return None;
+    }
+    if raw.iter().any(|b| b.is_ascii_uppercase()) {
+        let mut lower = raw.to_vec();
+        lower.make_ascii_lowercase();
+        Some(entries.contains(&lower))
+    } else {
+        Some(entries.contains(raw))
+    }
+}
+
+fn lookup_dir_state(state: &DirState, path: &Path, raw_path: &[u8], file_bytes: &[u8]) -> Option<bool> {
+    let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
+    match state {
+        DirState::Missing => {
+            if raw_path.len() >= path_max / 2 {
+                return presence(path);
+            }
+            Some(false)
+        }
+        DirState::Fallback => presence(path),
+        DirState::Entries { entries, max_name_len } => {
+            if file_bytes.len() > *max_name_len {
+                return presence(path);
+            }
+            match dir_contains(entries, file_bytes) {
+                Some(false) => Some(false),
+                // Confirm hits and non-ASCII lookups via `symlink_metadata` + `metadata` so
+                // case-sensitive volumes, casefold/VirtioFS mounts, and symlinks stay exact.
+                Some(true) | None => presence(path),
+            }
+        }
+    }
+}
+
+/// Per-TU directory-entry cache that avoids calling `symlink_metadata` for absent shadow
+/// and `__has_include` candidate paths across include directories.
+#[derive(Default)]
+struct PresenceCache {
+    dirs: HashMap<PathBuf, DirState>,
+}
+
+impl PresenceCache {
+    fn load_dir(dir: &Path) -> DirState {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirState::Missing,
+            Err(_) => return DirState::Fallback,
+        };
+        // `read_dir` only needs `r` permission whereas `lstat(dir/child)` also needs `x`.
+        if std::fs::symlink_metadata(dir.join(".")).is_err() {
+            return DirState::Fallback;
+        }
+        let Ok(canon) = std::fs::canonicalize(dir) else {
+            return DirState::Fallback;
+        };
+        let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
+        let canon_len = canon.as_os_str().as_encoded_bytes().len();
+        let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
+        let mut entries = HashSet::new();
+        for entry in rd {
+            let Ok(entry) = entry else {
+                return DirState::Fallback;
+            };
+            let name = entry.file_name();
+            let Some(key) = dir_entry_key(name.as_encoded_bytes()) else {
+                return DirState::Fallback;
+            };
+            entries.insert(key);
+        }
+        DirState::Entries { entries, max_name_len }
+    }
+
+    fn presence(&mut self, path: &Path) -> Option<bool> {
+        let raw_path = path.as_os_str().as_encoded_bytes();
+        let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
+        if raw_path.ends_with(b"/") || raw_path.len() >= path_max.saturating_sub(1) {
+            return presence(path);
+        }
+        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+            return presence(path);
+        };
+        let file_bytes = file_name.as_encoded_bytes();
+        if parent.as_os_str().is_empty() || file_bytes.len() > 255 || file_bytes.contains(&0) {
+            return presence(path);
+        }
+        if let Some(state) = self.dirs.get(parent) {
+            return lookup_dir_state(state, path, raw_path, file_bytes);
+        }
+        let loaded = Self::load_dir(parent);
+        let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
+        self.dirs.insert(parent.to_path_buf(), loaded);
+        result
+    }
+}
+
 /// Full Unix inode stamp used to validate a memoized header scan without re-reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeaderInodeStamp {
@@ -704,15 +823,16 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if ready.tool.gnu {
             shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
+        let mut presence_cache = PresenceCache::default();
         for spot in shadows {
-            match presence(&cwd.join(&spot)) {
+            match presence_cache.presence(&cwd.join(&spot)) {
                 Some(false) => records.push((spot, ABSENT.into())),
                 Some(true) => {} // exists and was not used: it cannot shadow
                 None => return Err(format!("{spot} is a dangling link")),
             }
         }
         for spot in asked {
-            match presence(&cwd.join(&spot)) {
+            match presence_cache.presence(&cwd.join(&spot)) {
                 Some(false) => records.push((spot, ABSENT.into())),
                 Some(true) => records.push((spot, PRESENT.into())),
                 None => return Err(format!("{spot} is a dangling link")),
@@ -853,6 +973,61 @@ mod tests {
         std::fs::remove_file(dir.join("shadow/h.h")).unwrap();
         std::fs::write(dir.join("h.h"), b"int z;\n").unwrap();
         assert!(!records_hold(&records, &masks, &dir), "a changed header misses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_presence_cache_matches_symlink_metadata() {
+        let dir = bench_dir("presence-cache");
+        let inc = dir.join("inc");
+        let missing = dir.join("missing");
+        let file_parent = dir.join("not-a-dir");
+        std::fs::create_dir_all(&inc).unwrap();
+        let target = inc.join("Foo.h");
+        std::fs::write(&target, b"int foo;\n").unwrap();
+        std::fs::write(&file_parent, b"plain file\n").unwrap();
+        std::os::unix::fs::symlink(&target, inc.join("live_link.h")).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere.h"), inc.join("dangling_link.h")).unwrap();
+
+        let non_ascii_dir = dir.join("unicode");
+        std::fs::create_dir_all(&non_ascii_dir).unwrap();
+        std::fs::write(non_ascii_dir.join("café.h"), b"int cafe;\n").unwrap();
+
+        let mut trailing_slash = inc.as_os_str().to_os_string();
+        trailing_slash.push("/");
+
+        let mut cache = PresenceCache::default();
+        let probes = [
+            missing.join("a.h"),
+            missing.join("b.h"),
+            inc.join("Foo.h"),
+            inc.join("foo.h"),
+            inc.join("FOO.H"),
+            inc.join("absent.h"),
+            inc.join("live_link.h"),
+            inc.join("dangling_link.h"),
+            file_parent.join("child.h"),
+            non_ascii_dir.join("café.h"),
+            non_ascii_dir.join("CAFÉ.h"),
+            non_ascii_dir.join("missing.h"),
+            PathBuf::from(trailing_slash),
+        ];
+        for probe in &probes {
+            assert_eq!(cache.presence(probe), presence(probe), "mismatch for {}", probe.display());
+        }
+
+        assert!(matches!(cache.dirs.get(&missing), Some(DirState::Missing)));
+        assert!(matches!(cache.dirs.get(&inc), Some(DirState::Entries { .. })));
+        assert!(matches!(cache.dirs.get(&file_parent), Some(DirState::Fallback)));
+        assert!(matches!(cache.dirs.get(&non_ascii_dir), Some(DirState::Fallback)));
+
+        if let Some(DirState::Entries { entries, .. }) = cache.dirs.get(&inc) {
+            assert_eq!(dir_contains(entries, b"foo.h"), Some(true));
+            assert_eq!(dir_contains(entries, b"FOO.H"), Some(true));
+            assert_eq!(dir_contains(entries, b"absent.h"), Some(false));
+            assert_eq!(dir_contains(entries, "café.h".as_bytes()), None);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
