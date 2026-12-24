@@ -101,7 +101,13 @@ pub(crate) fn prepare_module<'a>(
             canonicalize_functions(&mut fns, options, format);
             Cow::Owned(fns)
         };
-    let mut data = module.data.clone();
+    let mut data: Cow<'a, [DataObject]> = if is_data_canonically_sorted(&module.data, format) {
+        Cow::Borrowed(module.data.as_slice())
+    } else {
+        let mut objs = module.data.clone();
+        canonicalize_data(&mut objs, format);
+        Cow::Owned(objs)
+    };
     let extern_symbols: Cow<'a, [SymbolDecl]> =
         if is_externs_canonically_sorted(&module.extern_symbols, format) {
             Cow::Borrowed(module.extern_symbols.as_slice())
@@ -112,9 +118,6 @@ pub(crate) fn prepare_module<'a>(
         };
     let mut personality = module.personality;
 
-    // 1 & 2. Canonicalize data internal vectors and top-level deterministic ordering.
-    canonicalize_data(&mut data, format);
-
     let mut data_aliases: Cow<'a, [SymbolAlias]> = Cow::Borrowed(module.data_aliases.as_slice());
     let mut function_aliases: Cow<'a, [SymbolAlias]> =
         Cow::Borrowed(module.function_aliases.as_slice());
@@ -122,45 +125,64 @@ pub(crate) fn prepare_module<'a>(
     // 3. Optional read-only data / literal pool folding (runs BEFORE ICF so functions
     //    referencing deduplicated constants become identical and eligible for ICF!).
     //    Pass 1 folds plain immutable rodata/literal sections and remaps references;
-    //    Pass 2 folds non-cyclic `DataRelRo` objects (e.g. `panic::Location`, vtables,
-    //    and `&'static str` slice structs) in a bounded fixpoint so entries referencing
-    //    folded `Rodata` strings (or earlier folded `DataRelRo`s) collapse cleanly.
-    //    At `-O0` (`!fold_identical`), run at most 2 `DataRelRo` passes (breaking early
-    //    when `!changed`) to fold 2-hop immutable chains like `panic::Location` without
-    //    paying for an 8-round Tarjan SCC fixpoint.
+    //    Pass 2 (only when `options.fold_relro` is enabled) folds non-cyclic `DataRelRo`
+    //    objects (e.g. `panic::Location`, vtables, and `&'static str` slice structs) in a
+    //    bounded fixpoint so entries referencing folded `Rodata` strings (or earlier
+    //    folded `DataRelRo`s) collapse cleanly.
+    //    When `!options.fold_relro` (e.g. `-O0`), Tarjan SCC rounds are skipped completely
+    //    and `module.data` is never cloned if `< 2` foldable `Rodata` entries exist.
     if options.fold_rodata {
-        let retained_set: FxHashSet<ObjSymbolId> =
-            module.retained_symbols.iter().copied().collect();
-        let mut canon_target_map: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
-        fold_data_pass(
-            format,
-            &retained_set,
-            false,
-            &mut canon_target_map,
-            &mut functions,
-            &mut data,
-            &mut data_aliases,
-            &mut personality,
-        );
-        let relro_count = data
-            .iter()
-            .filter(|d| d.section == SectionKind::DataRelRo && !d.bytes.is_empty())
-            .count();
-        if relro_count >= 2 {
-            let max_relro_rounds = if options.fold_identical { 8 } else { 2 };
-            for _ in 0..max_relro_rounds {
-                let changed = fold_data_pass(
+        let has_foldable_pair = |datarelro_pass: bool| -> bool {
+            let mut count = 0usize;
+            let mut has_non_addr_sig = false;
+            for obj in data.iter() {
+                if is_foldable_data_candidate(obj, format, datarelro_pass) {
+                    count += 1;
+                    if !obj.address_significant {
+                        has_non_addr_sig = true;
+                    }
+                    if count >= 2 && has_non_addr_sig {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let run_rodata = has_foldable_pair(false);
+        let run_relro = options.fold_relro && has_foldable_pair(true);
+        if run_rodata || run_relro {
+            let retained_set: FxHashSet<ObjSymbolId> =
+                module.retained_symbols.iter().copied().collect();
+            let mut canon_target_map: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
+            let owned_data = data.to_mut();
+            if run_rodata {
+                fold_data_pass(
                     format,
                     &retained_set,
-                    true,
+                    false,
                     &mut canon_target_map,
                     &mut functions,
-                    &mut data,
+                    owned_data,
                     &mut data_aliases,
                     &mut personality,
                 );
-                if !changed {
-                    break;
+            }
+            if run_relro {
+                let max_relro_rounds = if options.fold_identical { 8 } else { 2 };
+                for _ in 0..max_relro_rounds {
+                    let changed = fold_data_pass(
+                        format,
+                        &retained_set,
+                        true,
+                        &mut canon_target_map,
+                        &mut functions,
+                        owned_data,
+                        &mut data_aliases,
+                        &mut personality,
+                    );
+                    if !changed {
+                        break;
+                    }
                 }
             }
         }
@@ -277,7 +299,7 @@ pub(crate) fn prepare_module<'a>(
                 }
             }
             if !remap.is_empty() {
-                apply_symbol_remap(&remap, &mut functions, &mut data, &mut personality);
+                apply_symbol_remap(&remap, &mut functions, data.to_mut(), &mut personality);
             }
         }
     }
@@ -296,7 +318,7 @@ pub(crate) fn prepare_module<'a>(
     PreparedModule {
         functions,
         function_aliases,
-        data: Cow::Owned(data),
+        data,
         data_aliases,
         extern_symbols,
         debug_info: module.debug_info.as_ref(),
@@ -451,6 +473,25 @@ fn custom_section_str(section: &SectionKind) -> &str {
     }
 }
 
+#[inline]
+fn is_foldable_data_candidate(obj: &DataObject, format: ObjectFormat, datarelro_pass: bool) -> bool {
+    let sec_match = if datarelro_pass {
+        obj.section == SectionKind::DataRelRo && !obj.bytes.is_empty()
+    } else {
+        obj.section.is_foldable_rodata() && obj.section != SectionKind::DataRelRo
+    };
+    let elf_preemptible = format == ObjectFormat::Elf
+        && obj.symbol.linkage == Linkage::Global
+        && obj.symbol.visibility == crate::model::Visibility::Default;
+    sec_match
+        && obj.section_override.is_none()
+        && obj.comdat.is_none()
+        && obj.zero_fill_len == 0
+        && obj.symbol.linkage != Linkage::Common
+        && obj.symbol.linkage != Linkage::Weak
+        && !elf_preemptible
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold_data_pass(
     format: ObjectFormat,
@@ -470,23 +511,8 @@ fn fold_data_pass(
 
     let mut groups: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
     for (idx, obj) in data.iter().enumerate() {
-        let sec_match = if datarelro_pass {
-            obj.section == SectionKind::DataRelRo
-                && !obj.bytes.is_empty()
-                && !cyclic.contains(&obj.symbol.id)
-        } else {
-            obj.section.is_foldable_rodata() && obj.section != SectionKind::DataRelRo
-        };
-        let elf_preemptible = format == ObjectFormat::Elf
-            && obj.symbol.linkage == Linkage::Global
-            && obj.symbol.visibility == crate::model::Visibility::Default;
-        if sec_match
-            && obj.section_override.is_none()
-            && obj.comdat.is_none()
-            && obj.zero_fill_len == 0
-            && obj.symbol.linkage != Linkage::Common
-            && obj.symbol.linkage != Linkage::Weak
-            && !elf_preemptible
+        if is_foldable_data_candidate(obj, format, datarelro_pass)
+            && !(datarelro_pass && cyclic.contains(&obj.symbol.id))
         {
             let fp = fingerprint_data(obj, canon_target_map);
             groups.entry(fp).or_default().push(idx);
@@ -1957,5 +1983,86 @@ mod tests {
             "hop 2 DataRelRo pair must fold within 2 rounds at -O0"
         );
         assert!(kept.contains(&prepared.functions[0].relocs[0].symbol.0));
+    }
+
+    #[test]
+    fn fold_rodata_without_fold_relro_folds_rodata_and_skips_datarelro_scc() {
+        use crate::model::{RelocKind, Relocation, SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut module = ObjectModule::new(target);
+
+        let mk_ro = |id: u32, name: &str| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::Rodata,
+            bytes: b"dup-rodata".to_vec(),
+            zero_fill_len: 0,
+            align: 1,
+            relocs: Vec::new(),
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        };
+        let mk_relro = |id: u32, name: &str, target_sym: ObjSymbolId| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::DataRelRo,
+            bytes: vec![0u8; 8],
+            zero_fill_len: 0,
+            align: 8,
+            relocs: vec![Relocation {
+                offset: 0,
+                symbol: target_sym,
+                kind: RelocKind::Abs64,
+                addend: 0,
+            }],
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        };
+        module.data.push(mk_ro(1, "ro_a"));
+        module.data.push(mk_ro(2, "ro_b"));
+        module.data.push(mk_relro(3, "relro_a", ObjSymbolId(1)));
+        module.data.push(mk_relro(4, "relro_b", ObjSymbolId(2)));
+
+        let opts = ObjectOptions {
+            fold_rodata: true,
+            fold_relro: false,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let prepared = prepare_module(&target, &module, &opts);
+        let kept: FxHashSet<u32> = prepared.data.iter().map(|d| d.symbol.id.0).collect();
+        // Plain `Rodata` still folds.
+        assert_eq!(
+            usize::from(kept.contains(&1)) + usize::from(kept.contains(&2)),
+            1,
+            "plain Rodata must still fold when fold_relro is false"
+        );
+        // `DataRelRo` folding (and Tarjan SCC) is skipped completely.
+        assert!(kept.contains(&3) && kept.contains(&4));
+
+        // When `< 2` foldable `Rodata` entries exist and `fold_relro` is false,
+        // `prepared.data` borrows `module.data` without cloning.
+        let mut sorted_only = ObjectModule::new(target);
+        sorted_only.data.push(mk_relro(3, "relro_a", ObjSymbolId(1)));
+        sorted_only.data.push(mk_relro(4, "relro_b", ObjSymbolId(1)));
+        let borrowed = prepare_module(&target, &sorted_only, &opts);
+        assert!(matches!(borrowed.data, Cow::Borrowed(_)));
     }
 }

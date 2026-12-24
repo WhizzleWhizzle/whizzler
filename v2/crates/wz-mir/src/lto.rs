@@ -393,7 +393,7 @@ impl WzThinData {
         let ext_nw = compute_global_extern_nounwind_fixed_point(
             &data.summaries,
             |idx| mods.get(idx).copied().flatten().map(|(ir, _, _, _)| ir),
-            8,
+            3,
         );
         data.extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
 
@@ -3751,19 +3751,29 @@ fn dedup_identical_functions_with_max_rounds(
     if inputs.len() < 2 || max_rounds == 0 {
         return 0;
     }
+    // `dedup_rust_locals_inner` only synthesizes `__wzdedup_*` names, so symbols
+    // without that prefix can never collide and do not need to be cloned.
     let mut reserved_names: FxHashSet<String> = FxHashSet::default();
     for m in inputs.iter() {
         for f in &m.ir.functions {
-            reserved_names.insert(f.name.clone());
+            if f.name.starts_with("__wzdedup_") {
+                reserved_names.insert(f.name.clone());
+            }
         }
         for a in &m.ir.aliases {
-            reserved_names.insert(a.name.clone());
+            if a.name.starts_with("__wzdedup_") {
+                reserved_names.insert(a.name.clone());
+            }
         }
         for e in &m.ir.extern_funcs {
-            reserved_names.insert(e.name.clone());
+            if e.name.starts_with("__wzdedup_") {
+                reserved_names.insert(e.name.clone());
+            }
         }
         for d in &m.ir.data_objects {
-            reserved_names.insert(d.name.clone());
+            if d.name.starts_with("__wzdedup_") {
+                reserved_names.insert(d.name.clone());
+            }
         }
     }
     dedup_rust_locals_inner(inputs, &mut reserved_names, true, max_rounds)
@@ -4171,20 +4181,30 @@ pub fn disambiguate_internal_symbols(inputs: &mut [LtoInputModule]) {
 }
 
 fn disambiguate_internal_symbols_inner(inputs: &mut [LtoInputModule], run_dedup: bool) {
-    // Linker symbols share one namespace across functions, aliases, and data objects.
+    // Only `__wzdedup_*` (Phase 0 dedup) and `*__wzm*` (disambiguation) names are
+    // synthesized here, so unrelated symbols can never collide and need not be cloned.
     let mut reserved_names: FxHashSet<String> = FxHashSet::default();
+    let is_reserved = |name: &str| name.starts_with("__wzdedup_") || name.contains("__wzm");
     for m in inputs.iter() {
         for f in &m.ir.functions {
-            reserved_names.insert(f.name.clone());
+            if is_reserved(&f.name) {
+                reserved_names.insert(f.name.clone());
+            }
         }
         for a in &m.ir.aliases {
-            reserved_names.insert(a.name.clone());
+            if is_reserved(&a.name) {
+                reserved_names.insert(a.name.clone());
+            }
         }
         for e in &m.ir.extern_funcs {
-            reserved_names.insert(e.name.clone());
+            if is_reserved(&e.name) {
+                reserved_names.insert(e.name.clone());
+            }
         }
         for d in &m.ir.data_objects {
-            reserved_names.insert(d.name.clone());
+            if is_reserved(&d.name) {
+                reserved_names.insert(d.name.clone());
+            }
         }
     }
 
@@ -4461,11 +4481,73 @@ pub fn merge_and_icf_post_late_partitions(
                 .with_threads(threads.max(1));
         let mut cache = wz_opt::pipeline::AnalysisCache::new();
         let icf_res = {
-            use wz_opt::pipeline::ModulePass;
+            use wz_opt::pipeline::{
+                FunctionAnalysisCache, FunctionPass, ModulePass, PreservedAnalyses,
+            };
+            // Track functions with `Invoke` terminators so post-`InvokeToCall` CFG/DSE/ADCE
+            // cleanup runs strictly on dirty functions where at least one `Invoke` was
+            // rewritten to `Call`, eliminating dead landing pads, cleanup stores, and stale
+            // LSDA/unwind metadata before `BisimulationIcfPass`.
+            let invoke_counts: Vec<(usize, FuncId, usize)> = merged_ir
+                .functions
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, f)| {
+                    let count = f
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            !b.last_inst.is_invalid()
+                                && f.insts[b.last_inst.index()].op == Opcode::Invoke
+                        })
+                        .count();
+                    (count > 0).then_some((fi, f.id, count))
+                })
+                .collect();
             wz_opt::passes::InvokeToCallPass
                 .run(&mut merged_ir, &icf_cfg, &mut cache, None)
                 .and_then(|preserved| {
                     cache.invalidate_module(preserved);
+                    if !invoke_counts.is_empty() {
+                        let mut any_dirty = false;
+                        for (fi, fid, prev_invokes) in invoke_counts {
+                            let Some(func) = merged_ir.functions.get_mut(fi) else {
+                                continue;
+                            };
+                            if func.id != fid {
+                                continue;
+                            }
+                            let cur_invokes = func
+                                .blocks
+                                .iter()
+                                .filter(|b| {
+                                    !b.last_inst.is_invalid()
+                                        && func.insts[b.last_inst.index()].op == Opcode::Invoke
+                                })
+                                .count();
+                            if cur_invokes >= prev_invokes {
+                                continue;
+                            }
+                            any_dirty = true;
+                            let mut fn_cache = FunctionAnalysisCache::new();
+                            let p1 = wz_opt::passes::CfgSimplifyPass.run(
+                                func,
+                                None,
+                                &icf_cfg,
+                                &mut fn_cache,
+                            )?;
+                            fn_cache.invalidate(p1);
+                            let _p2 = wz_opt::passes::DseAdcePass.run(
+                                func,
+                                None,
+                                &icf_cfg,
+                                &mut fn_cache,
+                            )?;
+                        }
+                        if any_dirty {
+                            cache.invalidate_module(PreservedAnalyses::NONE);
+                        }
+                    }
                     wz_opt::passes::BisimulationIcfPass.run(
                         &mut merged_ir,
                         &icf_cfg,
@@ -11067,6 +11149,177 @@ mod tests {
             main_fn.insts.iter().filter(|i| i.op == Opcode::Call).count(),
             1
         );
+        assert_eq!(main_fn.meta.personality, None);
+    }
+
+    #[test]
+    fn dedup_reserved_names_avoids_existing_wzdedup_collision_and_nounwind_caps_at_three() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+
+        // Build two identical Rust-mangled internal functions plus a pre-existing
+        // `__wzdedup_<hash16>` symbol matching what dedup would pick first.
+        let mk_mod = |name: &str, collision_name: Option<String>| {
+            let mut ir = Module::new(target);
+            let fid = ir.define_function(name, sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(fid).unwrap();
+                f.meta.linkage = Linkage::Internal;
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p = b.param(0);
+                let k = b.const_int(TypeId::I64, 42);
+                let s = b.add(p, k);
+                b.ret(&[s]);
+                b.finish();
+            }
+            if let Some(cname) = collision_name {
+                let cid = ir.define_function(&cname, sig.clone(), None);
+                let f = ir.defined_func_mut(cid).unwrap();
+                f.meta.linkage = Linkage::External;
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p = b.param(0);
+                b.ret(&[p]);
+                b.finish();
+            }
+            LtoInputModule {
+                crate_name: String::new(),
+                is_local: false,
+                ir,
+                meta: WzModuleMeta::default(),
+            }
+        };
+
+        let raw_name = "_RNvCs1_test5clash";
+        let mut h = blake3::Hasher::new();
+        h.update(raw_name.as_bytes());
+        h.update(&0u64.to_le_bytes());
+        h.update(&0u64.to_le_bytes());
+        let expected_first = format!("__wzdedup_{}", &h.finalize().to_hex()[..16]);
+
+        let mut inputs = vec![
+            mk_mod(raw_name, Some(expected_first.clone())),
+            mk_mod(raw_name, None),
+        ];
+        assert_eq!(dedup_identical_functions_with_max_rounds(&mut inputs, 2), 1);
+        let winner_name = &inputs[0].ir.functions[0].name;
+        assert_eq!(winner_name, &format!("{expected_first}_1"));
+        verify_module(&inputs[0].ir).expect("winner verifies");
+        verify_module(&inputs[1].ir).expect("caller verifies");
+
+        // Verify `compute_global_extern_nounwind_fixed_point` respects `max_rounds = 3`
+        // (matching production callers) while still propagating cleanly when given higher caps.
+        let unit_sig = Signature::new(vec![], vec![], CallingConv::C);
+        let mut mods = Vec::new();
+        let mut sums = Vec::new();
+        for i in 0..5usize {
+            let mut ir = Module::new(target);
+            let fname = format!("chain_{i}");
+            let fid = ir.define_function(&fname, unit_sig.clone(), None);
+            let ext = (i > 0).then(|| ir.declare_extern_func(&format!("chain_{}", i - 1), unit_sig.clone()));
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = Linkage::External;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            if let Some(callee) = ext {
+                b.call(callee, &[], TypeId::VOID, None, None);
+            }
+            b.ret(&[]);
+            b.finish();
+            sums.push(ModuleSymbolSummary::from_ir_with_used(&fname, &ir, &[]));
+            mods.push(ir);
+        }
+        let nw3 = compute_global_extern_nounwind_fixed_point(&sums, |idx| mods.get(idx), 3);
+        // Round 0 seeds `chain_0`; rounds 1..=3 add `chain_1`, `chain_2`, `chain_3`; `chain_4` stops at 3.
+        assert!(nw3.contains("chain_0"));
+        assert!(nw3.contains("chain_1"));
+        assert!(nw3.contains("chain_2"));
+        assert!(nw3.contains("chain_3"));
+        assert!(!nw3.contains("chain_4"));
+        let nw8 = compute_global_extern_nounwind_fixed_point(&sums, |idx| mods.get(idx), 8);
+        assert!(nw8.contains("chain_4"));
+    }
+
+    #[test]
+    fn merge_and_icf_post_late_cleans_dead_store_after_invoke_to_call() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let pers_sig = Signature::new(vec![], vec![TypeId::I32], CallingConv::C);
+
+        let mut p0 = Module::new(target);
+        let pers = p0.declare_extern_func("rust_eh_personality", pers_sig);
+        let ext_leaf = p0.declare_extern_func("dirty_nw_leaf", sig.clone());
+        let main_id = p0.define_function("main", sig.clone(), None);
+        {
+            let f = p0.defined_func_mut(main_id).unwrap();
+            f.meta.linkage = Linkage::External;
+            f.meta.personality = Some(pers);
+            let mut b = FunctionBuilder::new(f);
+            let dead_slot = b.create_slot(8, 8);
+            let entry = b.create_block();
+            let normal = b.create_block();
+            let unwind = b.create_block();
+            b.switch_to_block(entry);
+            let p = b.param(0);
+            let sp = b.addr_of_slot(dead_slot);
+            b.store(sp, p, 8);
+            let (_, rv_opt) = b.invoke(ext_leaf, &[p], TypeId::I64, normal, unwind, None, None);
+            let rv = rv_opt.unwrap();
+            b.switch_to_block(normal);
+            b.ret(&[rv]);
+            b.switch_to_block(unwind);
+            let (_, lp) = b.landingpad(TypeId::PTR, pers, true, Vec::new());
+            b.resume(lp);
+            b.finish();
+        }
+        let m0 = WzModuleMeta {
+            module_name: "k.wz_lto_p0".to_owned(),
+            ..WzModuleMeta::default()
+        };
+
+        let mut p1 = Module::new(target);
+        let leaf_id = p1.define_function("dirty_nw_leaf", sig, None);
+        {
+            let f = p1.defined_func_mut(leaf_id).unwrap();
+            f.meta.linkage = Linkage::External;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.param(0);
+            b.ret(&[p]);
+            b.finish();
+        }
+        let m1 = WzModuleMeta {
+            module_name: "k.wz_lto_p1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+
+        let ext_roots: HashSet<String> = ["main".to_owned()].into_iter().collect();
+        let ext_roots_fx: FxHashSet<String> = ext_roots.iter().cloned().collect();
+        let (merged, _) = merge_and_icf_post_late_partitions(
+            vec![(p0, m0), (p1, m1)],
+            &ext_roots,
+            &ext_roots_fx,
+            OptLevel::Default,
+            1,
+        )
+        .expect("post-late merge + dirty-gated cleanup + ICF must succeed");
+        verify_module(&merged).expect("merged module must verify");
+        let main_fn = merged.functions.iter().find(|f| f.name == "main").unwrap();
+        let live_op_count = |op: Opcode| -> usize {
+            (0..main_fn.blocks.len())
+                .flat_map(|bi| main_fn.block_insts(BlockId::new(bi as u32)))
+                .filter(|iid| main_fn.insts[iid.index()].op == op)
+                .count()
+        };
+        assert_eq!(live_op_count(Opcode::Invoke), 0);
+        assert_eq!(live_op_count(Opcode::LandingPad), 0);
+        assert_eq!(live_op_count(Opcode::Resume), 0);
+        assert_eq!(live_op_count(Opcode::Store), 0);
         assert_eq!(main_fn.meta.personality, None);
     }
 }

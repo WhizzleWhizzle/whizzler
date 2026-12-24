@@ -371,6 +371,10 @@ pub struct ObjectOptions {
     pub fold_identical: bool,
     /// Enable deduplication of immutable read-only data and literal pool constants.
     pub fold_rodata: bool,
+    /// Enable non-cyclic `DataRelRo` folding (Tarjan SCC rounds) when `fold_rodata` is set.
+    /// Defaults to `true` in [`ObjectOptions::default`]; `WzTargetMachine::emit_options` sets
+    /// this to `opt_level.is_optimized()` so `-O0` runs only the fast `Rodata`-only pass.
+    pub fold_relro: bool,
     /// Place `cold == true` functions into dedicated cold text sections.
     pub cold_section_split: bool,
     /// Emit `.llvm_addrsig` on ELF64 listing address-significant symbol indices.
@@ -399,6 +403,7 @@ impl Default for ObjectOptions {
             unwind_info: true,
             fold_identical: false,
             fold_rodata: false,
+            fold_relro: true,
             cold_section_split: false,
             emit_addrsig: true,
             emit_per_symbol_comdats: false,

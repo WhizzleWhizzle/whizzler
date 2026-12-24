@@ -1082,6 +1082,237 @@ pub fn encode_wzlt_bundle_with_externs(
     encode_wzlt_bundle_with_meta(ir, &meta, is_thin)
 }
 
+const TARGET_META_BIN_VERSION: u8 = 0x01;
+
+fn write_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_uleb128(bytes: &[u8], cursor: &mut usize) -> Result<u64, String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &byte = bytes
+            .get(*cursor)
+            .ok_or_else(|| "truncated TargetMeta varint".to_owned())?;
+        *cursor += 1;
+        if shift == 63 && byte > 1 {
+            return Err("TargetMeta varint overflow".to_owned());
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err("TargetMeta varint overflow".to_owned());
+        }
+    }
+}
+
+fn read_meta_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
+    let v = read_uleb128(bytes, cursor)?;
+    u32::try_from(v).map_err(|_| "TargetMeta u32 out of range".to_owned())
+}
+
+fn read_meta_count(bytes: &[u8], cursor: &mut usize, min_entry_bytes: usize) -> Result<usize, String> {
+    let raw = read_uleb128(bytes, cursor)?;
+    let count = usize::try_from(raw).map_err(|_| "TargetMeta count overflow".to_owned())?;
+    let rem = bytes.len().saturating_sub(*cursor);
+    if min_entry_bytes > 0 && count > rem / min_entry_bytes {
+        return Err("TargetMeta count exceeds remaining bytes".to_owned());
+    }
+    Ok(count)
+}
+
+fn write_meta_str(out: &mut Vec<u8>, s: &str) {
+    write_uleb128(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn read_meta_str<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a str, String> {
+    let len_u64 = read_uleb128(bytes, cursor)?;
+    let len = usize::try_from(len_u64).map_err(|_| "TargetMeta string length overflow".to_owned())?;
+    let end = cursor
+        .checked_add(len)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| "truncated TargetMeta string".to_owned())?;
+    let s = std::str::from_utf8(&bytes[*cursor..end])
+        .map_err(|_| "invalid UTF-8 in TargetMeta string".to_owned())?;
+    *cursor = end;
+    Ok(s)
+}
+
+fn encode_target_meta_binary(
+    meta: &WzModuleMeta,
+    is_thin: bool,
+    extern_ids: &[u32],
+    fn_sections: &[(u32, &str)],
+    data_sections: &[(u32, &str)],
+    fn_aligns: &[(u32, u32)],
+    data_aliases: &[(u32, u32, u8, u8)],
+) -> Vec<u8> {
+    let est = 16
+        + meta.module_name.len()
+        + extern_ids.len() * 2
+        + fn_sections.len() * 8
+        + data_sections.len() * 8
+        + fn_aligns.len() * 3
+        + data_aliases.len() * 6
+        + meta.used_symbols.len() * 16;
+    let mut out = Vec::with_capacity(est);
+    out.push(TARGET_META_BIN_VERSION);
+    out.push(u8::from(is_thin));
+    write_meta_str(&mut out, &meta.module_name);
+
+    write_uleb128(&mut out, extern_ids.len() as u64);
+    for &id in extern_ids {
+        write_uleb128(&mut out, u64::from(id));
+    }
+
+    write_uleb128(&mut out, fn_sections.len() as u64);
+    for &(id, sec) in fn_sections {
+        write_uleb128(&mut out, u64::from(id));
+        write_meta_str(&mut out, sec);
+    }
+
+    write_uleb128(&mut out, data_sections.len() as u64);
+    for &(id, sec) in data_sections {
+        write_uleb128(&mut out, u64::from(id));
+        write_meta_str(&mut out, sec);
+    }
+
+    write_uleb128(&mut out, fn_aligns.len() as u64);
+    for &(id, align) in fn_aligns {
+        write_uleb128(&mut out, u64::from(id));
+        write_uleb128(&mut out, u64::from(align));
+    }
+
+    write_uleb128(&mut out, data_aliases.len() as u64);
+    for &(a, t, l, v) in data_aliases {
+        write_uleb128(&mut out, u64::from(a));
+        write_uleb128(&mut out, u64::from(t));
+        out.push(l);
+        out.push(v);
+    }
+
+    write_uleb128(&mut out, meta.used_symbols.len() as u64);
+    for sym in &meta.used_symbols {
+        write_meta_str(&mut out, sym);
+    }
+    out
+}
+
+fn decode_target_meta_binary(
+    payload: &[u8],
+    ir: &Module,
+    meta: &mut WzModuleMeta,
+) -> Result<(), String> {
+    let mut cursor = 0usize;
+    let ver = *payload
+        .get(cursor)
+        .ok_or_else(|| "empty binary TargetMeta".to_owned())?;
+    cursor += 1;
+    if ver != TARGET_META_BIN_VERSION {
+        return Err(format!("unsupported binary TargetMeta version {ver}"));
+    }
+    let _flags = *payload
+        .get(cursor)
+        .ok_or_else(|| "truncated binary TargetMeta flags".to_owned())?;
+    cursor += 1;
+
+    meta.module_name = read_meta_str(payload, &mut cursor)?.to_owned();
+
+    let ext_count = read_meta_count(payload, &mut cursor, 1)?;
+    for _ in 0..ext_count {
+        let raw = read_meta_u32(payload, &mut cursor)?;
+        let did = DataId::new(raw);
+        if did.index() < ir.data_objects.len() {
+            meta.extern_data.insert(did);
+        }
+    }
+
+    let fn_sec_count = read_meta_count(payload, &mut cursor, 2)?;
+    for _ in 0..fn_sec_count {
+        let raw = read_meta_u32(payload, &mut cursor)?;
+        let sec = read_meta_str(payload, &mut cursor)?;
+        let fid = FuncId::new(raw);
+        if fid.index() < ir.func_index.len() {
+            meta.fn_link_sections.insert(fid, sec.to_owned());
+        }
+    }
+
+    let data_sec_count = read_meta_count(payload, &mut cursor, 2)?;
+    for _ in 0..data_sec_count {
+        let raw = read_meta_u32(payload, &mut cursor)?;
+        let sec = read_meta_str(payload, &mut cursor)?;
+        let did = DataId::new(raw);
+        if did.index() < ir.data_objects.len() {
+            meta.data_link_sections.insert(did, sec.to_owned());
+        }
+    }
+
+    let fn_align_count = read_meta_count(payload, &mut cursor, 2)?;
+    for _ in 0..fn_align_count {
+        let raw = read_meta_u32(payload, &mut cursor)?;
+        let align = read_meta_u32(payload, &mut cursor)?;
+        let fid = FuncId::new(raw);
+        if fid.index() < ir.func_index.len() {
+            meta.fn_aligns.insert(fid, align);
+        }
+    }
+
+    let alias_count = read_meta_count(payload, &mut cursor, 4)?;
+    for _ in 0..alias_count {
+        let a = read_meta_u32(payload, &mut cursor)?;
+        let t = read_meta_u32(payload, &mut cursor)?;
+        let l_tag = *payload
+            .get(cursor)
+            .ok_or_else(|| "truncated TargetMeta data_alias linkage".to_owned())?;
+        cursor += 1;
+        let v_tag = *payload
+            .get(cursor)
+            .ok_or_else(|| "truncated TargetMeta data_alias visibility".to_owned())?;
+        cursor += 1;
+        let (Some(l), Some(v)) = (
+            linkage_from_tag(u64::from(l_tag)),
+            visibility_from_tag(u64::from(v_tag)),
+        ) else {
+            continue;
+        };
+        let ad = DataId::new(a);
+        let td = DataId::new(t);
+        if ad.index() < ir.data_objects.len() && td.index() < ir.data_objects.len() {
+            meta.data_aliases.push((ad, td, l, v));
+        }
+    }
+
+    let used_count = read_meta_count(payload, &mut cursor, 1)?;
+    meta.used_symbols.reserve(used_count);
+    for _ in 0..used_count {
+        meta.used_symbols
+            .push(read_meta_str(payload, &mut cursor)?.to_owned());
+    }
+
+    if cursor != payload.len() {
+        return Err(format!(
+            "TargetMeta trailing bytes: consumed {cursor} of {}",
+            payload.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Encodes a `wz_ir::Module` together with all [`WzModuleMeta`] side tables into a
 /// deterministic BLAKE3-verified `WZLT` v1 envelope.
 pub fn encode_wzlt_bundle_with_meta(
@@ -1121,21 +1352,15 @@ pub fn encode_wzlt_bundle_with_meta(
         .map(|&(a, t, l, v)| (a.raw(), t.raw(), linkage_to_tag(l), visibility_to_tag(v)))
         .collect();
 
-    let target_meta = serde_json::json!({
-        "module_name": meta.module_name,
-        "arch": format!("{:?}", ir.target.arch),
-        "os": format!("{:?}", ir.target.os),
-        "abi": format!("{:?}", ir.target.abi),
-        "thin": is_thin,
-        "extern_data": extern_ids,
-        "fn_link_sections": fn_sections,
-        "data_link_sections": data_sections,
-        "fn_aligns": fn_aligns,
-        "data_aliases": data_aliases,
-        "used_symbols": meta.used_symbols,
-    })
-    .to_string()
-    .into_bytes();
+    let target_meta = encode_target_meta_binary(
+        meta,
+        is_thin,
+        &extern_ids,
+        &fn_sections,
+        &data_sections,
+        &fn_aligns,
+        &data_aliases,
+    );
     let mut flags = if is_thin { WZLT_FLAG_THIN_LTO } else { 0 };
     if meta.pre_lto_optimized {
         flags |= WZLT_FLAG_PRE_LTO_DONE;
@@ -1188,87 +1413,92 @@ pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), S
             pre_lto_optimized: (env.flags() & WZLT_FLAG_PRE_LTO_DONE) != 0,
             ..WzModuleMeta::default()
         };
-        if let Some(meta_rec) = env.first_of_kind(RecordKind::TargetMeta)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(meta_rec.payload)
-        {
-            if let Some(name) = val.get("module_name").and_then(|v| v.as_str()) {
-                meta.module_name = name.to_owned();
-            }
-            if let Some(arr) = val.get("extern_data").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(raw) = item.as_u64()
-                        && let Ok(raw_u32) = u32::try_from(raw)
-                    {
-                        let did = DataId::new(raw_u32);
-                        if did.index() < ir.data_objects.len() {
-                            meta.extern_data.insert(did);
+        if let Some(meta_rec) = env.first_of_kind(RecordKind::TargetMeta) {
+            if meta_rec.payload.first().is_some_and(|&v| v < 0x20) {
+                decode_target_meta_binary(meta_rec.payload, &ir, &mut meta)
+                    .map_err(|e| format!("invalid binary TargetMeta in WZLT: {e}"))?;
+            } else if meta_rec.payload.first() == Some(&b'{')
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(meta_rec.payload)
+            {
+                if let Some(name) = val.get("module_name").and_then(|v| v.as_str()) {
+                    meta.module_name = name.to_owned();
+                }
+                if let Some(arr) = val.get("extern_data").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(raw) = item.as_u64()
+                            && let Ok(raw_u32) = u32::try_from(raw)
+                        {
+                            let did = DataId::new(raw_u32);
+                            if did.index() < ir.data_objects.len() {
+                                meta.extern_data.insert(did);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(arr) = val.get("fn_link_sections").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let Some(pair) = entry.as_array()
-                        && pair.len() == 2
-                        && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(sec) = pair[1].as_str()
-                    {
-                        let fid = FuncId::new(raw);
-                        if fid.index() < ir.func_index.len() {
-                            meta.fn_link_sections.insert(fid, sec.to_owned());
+                if let Some(arr) = val.get("fn_link_sections").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let Some(pair) = entry.as_array()
+                            && pair.len() == 2
+                            && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
+                            && let Some(sec) = pair[1].as_str()
+                        {
+                            let fid = FuncId::new(raw);
+                            if fid.index() < ir.func_index.len() {
+                                meta.fn_link_sections.insert(fid, sec.to_owned());
+                            }
                         }
                     }
                 }
-            }
-            if let Some(arr) = val.get("data_link_sections").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let Some(pair) = entry.as_array()
-                        && pair.len() == 2
-                        && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(sec) = pair[1].as_str()
-                    {
-                        let did = DataId::new(raw);
-                        if did.index() < ir.data_objects.len() {
-                            meta.data_link_sections.insert(did, sec.to_owned());
+                if let Some(arr) = val.get("data_link_sections").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let Some(pair) = entry.as_array()
+                            && pair.len() == 2
+                            && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
+                            && let Some(sec) = pair[1].as_str()
+                        {
+                            let did = DataId::new(raw);
+                            if did.index() < ir.data_objects.len() {
+                                meta.data_link_sections.insert(did, sec.to_owned());
+                            }
                         }
                     }
                 }
-            }
-            if let Some(arr) = val.get("fn_aligns").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let Some(pair) = entry.as_array()
-                        && pair.len() == 2
-                        && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(align) = pair[1].as_u64().and_then(|n| u32::try_from(n).ok())
-                    {
-                        let fid = FuncId::new(raw);
-                        if fid.index() < ir.func_index.len() {
-                            meta.fn_aligns.insert(fid, align);
+                if let Some(arr) = val.get("fn_aligns").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let Some(pair) = entry.as_array()
+                            && pair.len() == 2
+                            && let Some(raw) = pair[0].as_u64().and_then(|n| u32::try_from(n).ok())
+                            && let Some(align) = pair[1].as_u64().and_then(|n| u32::try_from(n).ok())
+                        {
+                            let fid = FuncId::new(raw);
+                            if fid.index() < ir.func_index.len() {
+                                meta.fn_aligns.insert(fid, align);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(arr) = val.get("data_aliases").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let Some(quad) = entry.as_array()
-                        && quad.len() == 4
-                        && let Some(a) = quad[0].as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(t) = quad[1].as_u64().and_then(|n| u32::try_from(n).ok())
-                        && let Some(l) = quad[2].as_u64().and_then(linkage_from_tag)
-                        && let Some(v) = quad[3].as_u64().and_then(visibility_from_tag)
-                    {
-                        let ad = DataId::new(a);
-                        let td = DataId::new(t);
-                        if ad.index() < ir.data_objects.len() && td.index() < ir.data_objects.len() {
-                            meta.data_aliases.push((ad, td, l, v));
+                if let Some(arr) = val.get("data_aliases").and_then(|v| v.as_array()) {
+                    for entry in arr {
+                        if let Some(quad) = entry.as_array()
+                            && quad.len() == 4
+                            && let Some(a) = quad[0].as_u64().and_then(|n| u32::try_from(n).ok())
+                            && let Some(t) = quad[1].as_u64().and_then(|n| u32::try_from(n).ok())
+                            && let Some(l) = quad[2].as_u64().and_then(linkage_from_tag)
+                            && let Some(v) = quad[3].as_u64().and_then(visibility_from_tag)
+                        {
+                            let ad = DataId::new(a);
+                            let td = DataId::new(t);
+                            if ad.index() < ir.data_objects.len() && td.index() < ir.data_objects.len() {
+                                meta.data_aliases.push((ad, td, l, v));
+                            }
                         }
                     }
                 }
-            }
-            if let Some(arr) = val.get("used_symbols").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        meta.used_symbols.push(s.to_owned());
+                if let Some(arr) = val.get("used_symbols").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            meta.used_symbols.push(s.to_owned());
+                        }
                     }
                 }
             }
@@ -1556,5 +1786,91 @@ mod tests {
         let wzlt = encode_wzlt_bundle_with_meta(&ir, &meta, true).expect("encode thin WZLT");
         let decoded = decode_wzlt_summary(&wzlt).expect("decode WZLT summary");
         assert_eq!(decoded.nounwind_funcs, summary.nounwind_funcs);
+    }
+
+    #[test]
+    fn target_meta_compact_binary_roundtrips_and_decodes_legacy_json() {
+        let target = sample_target();
+        let mut mb = ModuleBuilder::new(target);
+        let sig_v = Signature::new(vec![], vec![], CallingConv::C);
+        let fid = mb.declare_function_sig("meta_fn", sig_v);
+        {
+            let mut b = mb.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.ret(&[]);
+            b.finish();
+        }
+        let ext_did = mb.add_data("ext_d", 8, DataSection::Rodata, Vec::new());
+        let alias_did = mb.add_data("alias_d", 8, DataSection::Rodata, Vec::new());
+        let target_did = mb.add_data("target_d", 8, DataSection::Rodata, vec![1, 2, 3, 4]);
+        let ir = mb.finish();
+
+        let mut meta = WzModuleMeta {
+            module_name: "meta_mod".to_owned(),
+            used_symbols: vec!["meta_fn".to_owned(), "target_d".to_owned()],
+            pre_lto_optimized: true,
+            ..WzModuleMeta::default()
+        };
+        meta.extern_data.insert(ext_did);
+        meta.fn_link_sections
+            .insert(fid, "__TEXT,__custom".to_owned());
+        meta.data_link_sections
+            .insert(target_did, "__DATA,__const".to_owned());
+        meta.fn_aligns.insert(fid, 64);
+        meta.data_aliases
+            .push((alias_did, target_did, Linkage::External, Visibility::Hidden));
+
+        let encoded = encode_wzlt_bundle_with_meta(&ir, &meta, false).expect("encode");
+        let env = LtoEnvelopeRef::decode(&encoded).expect("decode env");
+        let tm_rec = env.first_of_kind(RecordKind::TargetMeta).expect("TargetMeta");
+        assert_eq!(tm_rec.payload.first(), Some(&TARGET_META_BIN_VERSION));
+        assert!(
+            env.first_of_kind(RecordKind::ModuleSummary).is_none(),
+            "non-thin WZLT must omit redundant JSON ModuleSummary"
+        );
+
+        let (_decoded_ir, decoded_meta) = decode_wzlt_bundle_full(&encoded).expect("decode full");
+        assert_eq!(decoded_meta.module_name, meta.module_name);
+        assert_eq!(decoded_meta.extern_data, meta.extern_data);
+        assert_eq!(decoded_meta.fn_link_sections, meta.fn_link_sections);
+        assert_eq!(decoded_meta.data_link_sections, meta.data_link_sections);
+        assert_eq!(decoded_meta.fn_aligns, meta.fn_aligns);
+        assert_eq!(decoded_meta.data_aliases, meta.data_aliases);
+        assert_eq!(decoded_meta.used_symbols, meta.used_symbols);
+        assert!(decoded_meta.pre_lto_optimized);
+
+        // Truncated binary TargetMeta fails cleanly.
+        let mut trunc_meta = WzModuleMeta::default();
+        assert!(decode_target_meta_binary(&tm_rec.payload[..tm_rec.payload.len() - 1], &ir, &mut trunc_meta).is_err());
+
+        // Legacy JSON TargetMeta starting with `{` still decodes cleanly.
+        let legacy_json = serde_json::json!({
+            "module_name": "legacy_mod",
+            "extern_data": [ext_did.raw()],
+            "fn_link_sections": [[fid.raw(), ".text.legacy"]],
+            "data_link_sections": [[target_did.raw(), ".rodata.legacy"]],
+            "fn_aligns": [[fid.raw(), 32]],
+            "data_aliases": [[alias_did.raw(), target_did.raw(), linkage_to_tag(Linkage::Internal), visibility_to_tag(Visibility::Default)]],
+            "used_symbols": ["legacy_sym"],
+        })
+        .to_string()
+        .into_bytes();
+        let legacy_env = LtoEnvelopeBuilder::new()
+            .add_record(RecordKind::WzirBitcode, 0, encode_module(&ir))
+            .add_record(RecordKind::TargetMeta, 0, legacy_json)
+            .encode()
+            .expect("encode legacy json env");
+        let (_leg_ir, leg_meta) = decode_wzlt_bundle_full(&legacy_env).expect("decode legacy");
+        assert_eq!(leg_meta.module_name, "legacy_mod");
+        assert!(leg_meta.extern_data.contains(&ext_did));
+        assert_eq!(leg_meta.fn_link_sections.get(&fid).map(String::as_str), Some(".text.legacy"));
+        assert_eq!(leg_meta.data_link_sections.get(&target_did).map(String::as_str), Some(".rodata.legacy"));
+        assert_eq!(leg_meta.fn_aligns.get(&fid).copied(), Some(32));
+        assert_eq!(
+            leg_meta.data_aliases,
+            vec![(alias_did, target_did, Linkage::Internal, Visibility::Default)]
+        );
+        assert_eq!(leg_meta.used_symbols, vec!["legacy_sym".to_owned()]);
     }
 }
