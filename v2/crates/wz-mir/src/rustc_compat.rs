@@ -65,12 +65,11 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
 /// Convenience helper extracting [`TargetSpec`] from a `rustc` [`Session`].
 pub fn target_spec_from_sess(sess: &Session) -> TargetSpec {
     let mut spec = target_spec_from_rustc(&sess.target);
-    let sess_feats = cpu_features_from_symbols(
-        spec.arch,
-        sess.internal_target_features.iter().map(|s| s.as_str()),
-    );
-    if let Some(merged) = spec.features.union(&sess_feats) {
-        spec.features = merged;
+    if !sess.internal_target_features.is_empty() {
+        spec.features = cpu_features_from_symbols(
+            spec.arch,
+            sess.internal_target_features.iter().map(Symbol::as_str),
+        );
     }
     spec
 }
@@ -137,15 +136,60 @@ pub fn cpu_features_from_symbols<'a>(
         Arch::AArch64 => {
             let mut f = Arm64Features::default();
             for raw in features {
+                if let Some(neg) = raw.strip_prefix('-') {
+                    match neg {
+                        "neon" | "asimd" | "fp-armv8" => {
+                            f.neon = false;
+                            f.dotprod = false;
+                            f.fp16 = false;
+                            f.sha2 = false;
+                        }
+                        "dotprod" => f.dotprod = false,
+                        "lse" => f.lse = false,
+                        "fp16" | "fullfp16" => f.fp16 = false,
+                        "crc" => f.crc = false,
+                        "sha2" => f.sha2 = false,
+                        "rcpc" => f.rcpc = false,
+                        _ => {}
+                    }
+                    continue;
+                }
                 let name = raw.strip_prefix('+').unwrap_or(raw);
                 match name {
-                    "neon" | "asimd" => f.neon = true,
-                    "dotprod" => f.dotprod = true,
+                    "neon" | "asimd" | "fp-armv8" => f.neon = true,
+                    "dotprod" => {
+                        f.neon = true;
+                        f.dotprod = true;
+                    }
                     "lse" => f.lse = true,
-                    "fp16" | "fullfp16" => f.fp16 = true,
+                    "fp16" | "fullfp16" | "fhm" => {
+                        f.neon = true;
+                        f.fp16 = true;
+                    }
                     "crc" => f.crc = true,
-                    "sha2" => f.sha2 = true,
-                    "rcpc" => f.rcpc = true,
+                    "sha2" | "sha3" => {
+                        f.neon = true;
+                        f.sha2 = true;
+                    }
+                    "rcpc" | "rcpc2" => f.rcpc = true,
+                    "v8.1a" | "v8.2a" => {
+                        f.neon = true;
+                        f.crc = true;
+                        f.lse = true;
+                    }
+                    "v8.3a" => {
+                        f.neon = true;
+                        f.crc = true;
+                        f.lse = true;
+                        f.rcpc = true;
+                    }
+                    "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v9a" => {
+                        f.neon = true;
+                        f.crc = true;
+                        f.lse = true;
+                        f.rcpc = true;
+                        f.dotprod = true;
+                    }
                     _ => {}
                 }
             }
@@ -304,21 +348,22 @@ fn clear_avx512_dependents(f: &mut X86_64Features) {
     f.avx512vpopcntdq = false;
 }
 
-/// Computes effective function [`CpuFeatures`] by unioning baseline target features,
-/// session `-C target-feature` flags, and per-function `#[target_feature]` attributes.
+/// Computes effective function [`CpuFeatures`] from the session's enabled target
+/// features (falling back to `target.features` when `internal_target_features` is
+/// empty) unioned with per-function `#[target_feature]` attributes.
 pub fn effective_fn_features(
     target: &TargetSpec,
     sess: &Session,
     fn_attrs: Option<&CodegenFnAttrs>,
 ) -> CpuFeatures {
-    let sess_feats = cpu_features_from_symbols(
-        target.arch,
-        sess.internal_target_features.iter().map(Symbol::as_str),
-    );
-    let mut merged = target
-        .features
-        .union(&sess_feats)
-        .expect("same-arch session features");
+    let mut merged = if !sess.internal_target_features.is_empty() {
+        cpu_features_from_symbols(
+            target.arch,
+            sess.internal_target_features.iter().map(Symbol::as_str),
+        )
+    } else {
+        target.features
+    };
     if let Some(attrs) = fn_attrs {
         let attr_feats = cpu_features_from_symbols(
             target.arch,
@@ -331,19 +376,13 @@ pub fn effective_fn_features(
     merged
 }
 
-/// Checks whether a rustc feature name is enabled in the target baseline.
+/// Checks whether a rustc feature name is enabled in the architectural target baseline
+/// (before `-C target-cpu` expansion and `-C target-feature` overrides).
 pub fn target_base_has_feature(target: &Target, feature: &str) -> bool {
     let spec = target_spec_from_rustc(target);
     match (spec.arch, feature) {
         (Arch::AArch64, "neon" | "fp-armv8") => true,
-        (Arch::AArch64, "dotprod") => matches!(spec.features, CpuFeatures::AArch64(f) if f.dotprod),
-        (Arch::AArch64, "lse") => matches!(spec.features, CpuFeatures::AArch64(f) if f.lse),
-        (Arch::AArch64, "fp16") => matches!(spec.features, CpuFeatures::AArch64(f) if f.fp16),
-        (Arch::AArch64, "crc") => matches!(spec.features, CpuFeatures::AArch64(f) if f.crc),
-        (Arch::AArch64, "sha2") => matches!(spec.features, CpuFeatures::AArch64(f) if f.sha2),
-        (Arch::AArch64, "rcpc") => matches!(spec.features, CpuFeatures::AArch64(f) if f.rcpc),
-        (Arch::X86_64, "sse" | "sse2" | "fxsr") => true,
-        (Arch::X86_64, "x87") => true,
+        (Arch::X86_64, "sse" | "sse2" | "fxsr" | "x87") => true,
         _ => {
             // Also honor features explicitly listed in `target.options.features` with `+`.
             target
@@ -442,5 +481,68 @@ pub fn atomic_rmw_op_from_rustc(op: AtomicRmwBinOp) -> AtomicRmwOp {
         AtomicRmwBinOp::AtomicMin => AtomicRmwOp::Min,
         AtomicRmwBinOp::AtomicUMax => AtomicRmwOp::UMax,
         AtomicRmwBinOp::AtomicUMin => AtomicRmwOp::UMin,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_features_from_symbols_aarch64_negative_overrides_and_implications() {
+        let CpuFeatures::AArch64(generic) = cpu_features_from_symbols(Arch::AArch64, ["neon"])
+        else {
+            panic!("expected AArch64 features");
+        };
+        assert!(generic.neon);
+        assert!(
+            !generic.dotprod
+                && !generic.lse
+                && !generic.fp16
+                && !generic.crc
+                && !generic.sha2
+                && !generic.rcpc
+        );
+
+        let CpuFeatures::AArch64(disabled) = cpu_features_from_symbols(
+            Arch::AArch64,
+            [
+                "+neon", "+lse", "+dotprod", "+fp16", "+crc", "+sha2", "+rcpc", "-lse", "-dotprod",
+                "-rcpc",
+            ],
+        ) else {
+            panic!("expected AArch64 features");
+        };
+        assert!(disabled.neon && disabled.fp16 && disabled.crc && disabled.sha2);
+        assert!(!disabled.lse && !disabled.dotprod && !disabled.rcpc);
+
+        // Disabling `neon` clears NEON-dependent features (`dotprod`, `fp16`, `sha2`)
+        // while keeping scalar extensions (`lse`, `crc`, `rcpc`).
+        let CpuFeatures::AArch64(no_neon) = cpu_features_from_symbols(
+            Arch::AArch64,
+            [
+                "+neon", "+lse", "+dotprod", "+fp16", "+crc", "+sha2", "+rcpc", "-neon",
+            ],
+        ) else {
+            panic!("expected AArch64 features");
+        };
+        assert!(!no_neon.neon && !no_neon.dotprod && !no_neon.fp16 && !no_neon.sha2);
+        assert!(no_neon.lse && no_neon.crc && no_neon.rcpc);
+
+        // Negative-then-positive ordering obeys strict left-to-right semantics.
+        let CpuFeatures::AArch64(re_enabled) =
+            cpu_features_from_symbols(Arch::AArch64, ["-neon", "+sha3", "+fhm", "+rcpc2"])
+        else {
+            panic!("expected AArch64 features");
+        };
+        assert!(re_enabled.neon && re_enabled.sha2 && re_enabled.fp16 && re_enabled.rcpc);
+        assert!(!re_enabled.lse && !re_enabled.dotprod && !re_enabled.crc);
+
+        let CpuFeatures::AArch64(v84) =
+            cpu_features_from_symbols(Arch::AArch64, ["+v8.4a", "-dotprod"])
+        else {
+            panic!("expected AArch64 features");
+        };
+        assert!(v84.neon && v84.crc && v84.lse && v84.rcpc && !v84.dotprod);
     }
 }

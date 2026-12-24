@@ -2,6 +2,8 @@
 //! (`07-wz-x86_64.md` §2–§4, Gates G2–G3 & G5).
 
 mod asm;
+pub(crate) mod asm_x86_ext;
+mod asm_x86_sys;
 mod scalar;
 mod simd;
 

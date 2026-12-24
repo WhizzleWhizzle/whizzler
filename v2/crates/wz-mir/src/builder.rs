@@ -1071,143 +1071,30 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
     }
 
-    /// Lowers a `Call`, `Invoke`, or `TailCall` uniformly with ABI argument flattening,
-    /// `ReturnSlot::Indirect` / `synthetic_sret` prepending, direct-vs-indirect dispatch,
-    /// and MSVC SEH funclet token propagation.
+    /// Lowers a `#[link_name = "llvm.*"]` direct call/invoke/tail-call before
+    /// external call emission so recognized LLVM intrinsics never leak to the linker.
     #[allow(clippy::too_many_arguments)]
     fn try_lower_llvm_link_name_call(
         &mut self,
         name: &str,
         ir_args: &[ValueId],
+        ret_ty: Option<TypeId>,
         invoke_targets: Option<(WzBasicBlock, WzBasicBlock)>,
         is_tail: bool,
     ) -> Option<WzValue> {
-        let finish_void = |bx: &mut Self| -> WzValue {
-            if is_tail {
-                bx.ret_void();
-            } else if let Some((then_bb, _)) = invoke_targets {
-                bx.br(then_bb);
-            }
-            WzValue::Zst
-        };
         let finish_val = |bx: &mut Self, v: WzValue| -> WzValue {
             if is_tail {
-                bx.ret(v);
+                if v == WzValue::Zst {
+                    bx.ret_void();
+                } else {
+                    bx.ret(v);
+                }
             } else if let Some((then_bb, _)) = invoke_targets {
                 bx.br(then_bb);
             }
             v
         };
-        let emit_bare_asm = |bx: &mut Self, template: &str, nomem: bool| {
-            let _ = bx.emit_inline_asm(
-                TypeId::VOID,
-                AsmData {
-                    template: template.to_owned(),
-                    operands: Vec::new(),
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem,
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
-            );
-        };
         match name {
-            "llvm.x86.sse2.pause" => {
-                emit_bare_asm(self, "pause", true);
-                Some(finish_void(self))
-            }
-            "llvm.x86.sse2.mfence" => {
-                emit_bare_asm(self, "mfence", false);
-                Some(finish_void(self))
-            }
-            "llvm.x86.sse2.lfence" => {
-                emit_bare_asm(self, "lfence", false);
-                Some(finish_void(self))
-            }
-            "llvm.x86.sse2.sfence" => {
-                emit_bare_asm(self, "sfence", false);
-                Some(finish_void(self))
-            }
-            "llvm.x86.avx.vzeroupper" => {
-                emit_bare_asm(self, "vzeroupper", true);
-                Some(finish_void(self))
-            }
-            "llvm.x86.rdtsc" => {
-                let pair_ty = TypeId::pair(TypeId::I32, TypeId::I32)?;
-                let pair = self.emit_inline_asm(
-                    pair_ty,
-                    AsmData {
-                        template: "rdtsc".to_owned(),
-                        operands: vec![
-                            AsmOperandKind::Out {
-                                constraint: "eax".to_owned(),
-                                ty: TypeId::I32,
-                            },
-                            AsmOperandKind::Out {
-                                constraint: "edx".to_owned(),
-                                ty: TypeId::I32,
-                            },
-                        ],
-                        clobbers: Vec::new(),
-                        options: AsmOptions {
-                            nomem: true,
-                            nostack: true,
-                            preserves_flags: true,
-                            ..AsmOptions::default()
-                        },
-                    },
-                )?;
-                let lo32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 0, InstFlags::NONE);
-                let hi32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 1, InstFlags::NONE);
-                let lo64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[lo32.raw()], 0, InstFlags::NONE);
-                let hi64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[hi32.raw()], 0, InstFlags::NONE);
-                let sh32 = self.hoist_const_int(TypeId::I64, 32);
-                let hi_shifted = self.emit_inst(Opcode::Shl, TypeId::I64, &[hi64.raw(), sh32.raw()], 0, InstFlags::NONE);
-                let combined = self.emit_inst(Opcode::Or, TypeId::I64, &[lo64.raw(), hi_shifted.raw()], 0, InstFlags::NONE);
-                Some(finish_val(self, self.ssa(combined, TypeId::I64)))
-            }
-            "llvm.x86.xgetbv" if ir_args.len() == 1 => {
-                let xcr = self.coerce_ir_value(ir_args[0], TypeId::I32);
-                let pair_ty = TypeId::pair(TypeId::I32, TypeId::I32)?;
-                let pair = self.emit_inline_asm(
-                    pair_ty,
-                    AsmData {
-                        template: "xgetbv".to_owned(),
-                        operands: vec![
-                            AsmOperandKind::In {
-                                constraint: "ecx".to_owned(),
-                                value: xcr,
-                            },
-                            AsmOperandKind::Out {
-                                constraint: "eax".to_owned(),
-                                ty: TypeId::I32,
-                            },
-                            AsmOperandKind::Out {
-                                constraint: "edx".to_owned(),
-                                ty: TypeId::I32,
-                            },
-                        ],
-                        clobbers: Vec::new(),
-                        options: AsmOptions {
-                            nomem: true,
-                            nostack: true,
-                            preserves_flags: true,
-                            ..AsmOptions::default()
-                        },
-                    },
-                )?;
-                let lo32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 0, InstFlags::NONE);
-                let hi32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 1, InstFlags::NONE);
-                let lo64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[lo32.raw()], 0, InstFlags::NONE);
-                let hi64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[hi32.raw()], 0, InstFlags::NONE);
-                let sh32 = self.hoist_const_int(TypeId::I64, 32);
-                let hi_shifted = self.emit_inst(Opcode::Shl, TypeId::I64, &[hi64.raw(), sh32.raw()], 0, InstFlags::NONE);
-                let combined = self.emit_inst(Opcode::Or, TypeId::I64, &[lo64.raw(), hi_shifted.raw()], 0, InstFlags::NONE);
-                Some(finish_val(self, self.ssa(combined, TypeId::I64)))
-            }
             "llvm.x86.ssse3.pshuf.b.128" if ir_args.len() == 2 => {
                 let tbl = self.coerce_ir_value(ir_args[0], TypeId::V128_I8);
                 let idx = self.coerce_ir_value(ir_args[1], TypeId::V128_I8);
@@ -1236,7 +1123,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                         },
                     },
                 )?;
-                Some(finish_val(self, self.ssa(res, TypeId::V128_I8)))
+                return Some(finish_val(self, self.ssa(res, TypeId::V128_I8)));
             }
             "llvm.x86.avx2.pshuf.b" if ir_args.len() == 2 => {
                 let tbl = self.coerce_ir_value(ir_args[0], TypeId::V256_I8);
@@ -1269,34 +1156,14 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                         },
                     },
                 )?;
-                Some(finish_val(self, self.ssa(res, TypeId::V256_I8)))
+                return Some(finish_val(self, self.ssa(res, TypeId::V256_I8)));
             }
-            "llvm.assume" | "llvm.prefetch" | "llvm.x86.sse.prefetch" => {
-                Some(finish_void(self))
-            }
-            "llvm.trap" | "llvm.debugtrap" => {
-                self.emit_void(Opcode::Trap, InstFlags::NONE, &[], 0);
-                if name == "llvm.trap" {
-                    self.emit_void(Opcode::Unreachable, InstFlags::NONE, &[], 0);
-                    Some(WzValue::Zst)
-                } else {
-                    Some(finish_void(self))
-                }
-            }
-            "llvm.aarch64.dmb" | "llvm.aarch64.dsb" | "llvm.aarch64.isb" => {
-                self.emit_void(
-                    Opcode::Fence,
-                    InstFlags::NONE,
-                    &[],
-                    AtomicOrder::SeqCst as u16,
-                );
-                Some(finish_void(self))
-            }
-            "llvm.aarch64.hint" => {
-                emit_bare_asm(self, "yield", true);
-                Some(finish_void(self))
-            }
-            _ => None,
+            _ => {}
+        }
+        match crate::llvm_intrinsics::try_lower_common_llvm_intrinsic(self, name, ir_args, ret_ty)?
+        {
+            crate::llvm_intrinsics::CommonLlvmResult::Value(v) => Some(finish_val(self, v)),
+            crate::llvm_intrinsics::CommonLlvmResult::Diverged => Some(WzValue::Zst),
         }
     }
 
@@ -1392,7 +1259,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
 
         // 2b. Intercept `#[link_name = "llvm.*"]` target intrinsics (e.g. `llvm.x86.sse2.pause`
-        // from `core::hint::spin_loop`) before emitting an external call so they never leak to the linker.
+        // from `core::hint::spin_loop`) before emitting an external call so they never leak to
+        // the linker. Unknown `llvm.*` intrinsics fail closed rather than emitting unresolved symbols.
         if let Some(callee_fid) = direct_callee {
             let callee_name = self
                 .cx
@@ -1403,10 +1271,18 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 .map(str::to_owned);
             if let Some(ref name) = callee_name
                 && name.starts_with("llvm.")
-                && let Some(val) =
-                    self.try_lower_llvm_link_name_call(name, &ir_args, invoke_targets, is_tail)
             {
-                return val;
+                let ret_ty = target_sig.returns.first().copied().filter(|t| !t.is_void());
+                if let Some(val) = self.try_lower_llvm_link_name_call(
+                    name,
+                    &ir_args,
+                    ret_ty,
+                    invoke_targets,
+                    is_tail,
+                ) {
+                    return val;
+                }
+                crate::llvm_intrinsics::fail_unsupported_llvm_intrinsic(self, name);
             }
         }
 

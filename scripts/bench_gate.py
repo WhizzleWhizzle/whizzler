@@ -156,6 +156,7 @@ def run_track_b_gate(base_plat: dict, plat: str, tmp_dir: Path) -> tuple[list[st
         [
             sys.executable,
             str(ROOT / "bench" / "runtime_arena.py"),
+            "--allow-old-forge",
             "--platforms",
             plat,
             "--runs",

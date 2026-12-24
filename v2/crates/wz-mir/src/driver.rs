@@ -4644,6 +4644,247 @@ pub fn expand_x86_64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
     }
 }
 
+/// Returns the rustc target-feature names implied by `-C target-cpu` (or the target's
+/// default CPU, such as `"apple-m1"` on `aarch64-apple-darwin`) on AArch64.
+pub fn expand_aarch64_target_cpu(target_cpu: &str) -> Vec<&'static str> {
+    const APPLE_A7: &[&str] = &["aes", "neon", "pmuv3", "sha2"];
+    const APPLE_A10: &[&str] = &[
+        "aes", "crc", "lor", "neon", "pan", "pmuv3", "rdm", "sha2", "vh",
+    ];
+    const APPLE_A11: &[&str] = &[
+        "aes", "crc", "dpb", "fp16", "lor", "lse", "neon", "pan", "pmuv3", "ras", "rdm", "sha2",
+        "v8.1a", "v8.2a", "vh",
+    ];
+    const APPLE_A12: &[&str] = &[
+        "aes", "crc", "dpb", "fcma", "fp16", "jsconv", "lor", "lse", "neon", "paca", "pacg", "pan",
+        "pmuv3", "ras", "rcpc", "rdm", "sha2", "v8.1a", "v8.2a", "v8.3a", "vh",
+    ];
+    const APPLE_A13: &[&str] = &[
+        "aes", "crc", "dit", "dotprod", "dpb", "fcma", "fhm", "flagm", "fp16", "jsconv", "lor",
+        "lse", "lse2", "neon", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm",
+        "sha2", "sha3", "v8.1a", "v8.2a", "v8.3a", "v8.4a", "vh",
+    ];
+    const APPLE_M1: &[&str] = &[
+        "aes", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "flagm2", "fp16",
+        "frintts", "jsconv", "lor", "lse", "lse2", "neon", "paca", "pacg", "pan", "pmuv3", "ras",
+        "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs", "v8.1a", "v8.2a", "v8.3a", "v8.4a",
+        "vh",
+    ];
+    const APPLE_M2_EXTRA: &[&str] = &["bf16", "bti", "ecv", "i8mm", "v8.5a", "v8.6a"];
+    const APPLE_M4_EXTRA: &[&str] = &["sme", "sme-f64f64", "sme-i16i64", "sme2", "v8.7a", "wfxt"];
+    const APPLE_M5_EXTRA: &[&str] = &[
+        "cssc",
+        "hbc",
+        "mte",
+        "sme-b16b16",
+        "sme-f16f16",
+        "sme2p1",
+        "sve-b16b16",
+    ];
+
+    const CORTEX_A53: &[&str] = &["aes", "crc", "neon", "pmuv3", "sha2"];
+    const CORTEX_A55: &[&str] = &[
+        "aes", "crc", "dotprod", "dpb", "fp16", "lor", "lse", "neon", "pan", "pmuv3", "ras",
+        "rcpc", "rdm", "sha2", "v8.1a", "v8.2a", "vh",
+    ];
+    const NEOVERSE_V1: &[&str] = &[
+        "aes", "bf16", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "fp16",
+        "i8mm", "jsconv", "lor", "lse", "lse2", "neon", "paca", "pacg", "pan", "pmuv3", "rand",
+        "ras", "rcpc", "rcpc2", "rdm", "sha2", "sha3", "sm4", "spe", "ssbs", "sve", "v8.1a",
+        "v8.2a", "v8.3a", "v8.4a", "vh",
+    ];
+    const NEOVERSE_N2: &[&str] = &[
+        "bf16", "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "fcma", "fhm", "flagm", "flagm2",
+        "fp16", "frintts", "i8mm", "jsconv", "lor", "lse", "lse2", "mte", "neon", "paca", "pacg",
+        "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "sve", "sve2", "v8.1a",
+        "v8.2a", "v8.3a", "v8.4a", "v8.5a", "v9a", "vh",
+    ];
+
+    match target_cpu {
+        "generic" => Vec::new(),
+        "apple-a7" | "apple-a8" | "apple-a9" => APPLE_A7.to_vec(),
+        "apple-a10" => APPLE_A10.to_vec(),
+        "apple-a11" => APPLE_A11.to_vec(),
+        "apple-a12" => APPLE_A12.to_vec(),
+        "apple-a13" => APPLE_A13.to_vec(),
+        "apple-a14" | "apple-m1" => APPLE_M1.to_vec(),
+        "apple-a15" | "apple-a16" | "apple-a17" | "apple-m2" | "apple-m3" => {
+            let mut v = Vec::with_capacity(APPLE_M1.len() + APPLE_M2_EXTRA.len());
+            v.extend_from_slice(APPLE_M1);
+            v.extend_from_slice(APPLE_M2_EXTRA);
+            v
+        }
+        "apple-m4" => {
+            let mut v =
+                Vec::with_capacity(APPLE_M1.len() + APPLE_M2_EXTRA.len() + APPLE_M4_EXTRA.len());
+            v.extend_from_slice(APPLE_M1);
+            v.extend_from_slice(APPLE_M2_EXTRA);
+            v.extend_from_slice(APPLE_M4_EXTRA);
+            v
+        }
+        "apple-m5" => {
+            let mut v = Vec::with_capacity(
+                APPLE_M1.len() + APPLE_M2_EXTRA.len() + APPLE_M4_EXTRA.len() + APPLE_M5_EXTRA.len(),
+            );
+            v.extend_from_slice(APPLE_M1);
+            v.extend_from_slice(APPLE_M2_EXTRA);
+            v.extend_from_slice(APPLE_M4_EXTRA);
+            v.extend_from_slice(APPLE_M5_EXTRA);
+            v
+        }
+        "cortex-a53" | "cortex-a57" | "cortex-a72" => CORTEX_A53.to_vec(),
+        "cortex-a55" => CORTEX_A55.to_vec(),
+        "cortex-a76" => {
+            let mut v = Vec::with_capacity(CORTEX_A55.len() + 1);
+            v.extend_from_slice(CORTEX_A55);
+            v.push("ssbs");
+            v
+        }
+        "neoverse-n1" => {
+            let mut v = Vec::with_capacity(CORTEX_A55.len() + 2);
+            v.extend_from_slice(CORTEX_A55);
+            v.push("ssbs");
+            v.push("spe");
+            v
+        }
+        "neoverse-v1" => NEOVERSE_V1.to_vec(),
+        "neoverse-n2" => NEOVERSE_N2.to_vec(),
+        "native" => detect_native_aarch64_features(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn detect_native_aarch64_features() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cpu) = detect_macos_apple_silicon_cpu() {
+            return expand_aarch64_target_cpu(cpu);
+        }
+    }
+
+    let mut v = Vec::new();
+    for &(feat, ok) in &[
+        ("neon", std::arch::is_aarch64_feature_detected!("neon")),
+        ("aes", std::arch::is_aarch64_feature_detected!("aes")),
+        ("sha2", std::arch::is_aarch64_feature_detected!("sha2")),
+        ("sha3", std::arch::is_aarch64_feature_detected!("sha3")),
+        ("sm4", std::arch::is_aarch64_feature_detected!("sm4")),
+        ("crc", std::arch::is_aarch64_feature_detected!("crc")),
+        ("lse", std::arch::is_aarch64_feature_detected!("lse")),
+        ("lse2", std::arch::is_aarch64_feature_detected!("lse2")),
+        ("rdm", std::arch::is_aarch64_feature_detected!("rdm")),
+        ("rcpc", std::arch::is_aarch64_feature_detected!("rcpc")),
+        ("rcpc2", std::arch::is_aarch64_feature_detected!("rcpc2")),
+        ("dotprod", std::arch::is_aarch64_feature_detected!("dotprod")),
+        ("fp16", std::arch::is_aarch64_feature_detected!("fp16")),
+        ("fhm", std::arch::is_aarch64_feature_detected!("fhm")),
+        ("dit", std::arch::is_aarch64_feature_detected!("dit")),
+        ("flagm", std::arch::is_aarch64_feature_detected!("flagm")),
+        ("ssbs", std::arch::is_aarch64_feature_detected!("ssbs")),
+        ("sb", std::arch::is_aarch64_feature_detected!("sb")),
+        ("paca", std::arch::is_aarch64_feature_detected!("paca")),
+        ("pacg", std::arch::is_aarch64_feature_detected!("pacg")),
+        ("dpb", std::arch::is_aarch64_feature_detected!("dpb")),
+        ("dpb2", std::arch::is_aarch64_feature_detected!("dpb2")),
+        ("frintts", std::arch::is_aarch64_feature_detected!("frintts")),
+        ("i8mm", std::arch::is_aarch64_feature_detected!("i8mm")),
+        ("f32mm", std::arch::is_aarch64_feature_detected!("f32mm")),
+        ("f64mm", std::arch::is_aarch64_feature_detected!("f64mm")),
+        ("bf16", std::arch::is_aarch64_feature_detected!("bf16")),
+        ("rand", std::arch::is_aarch64_feature_detected!("rand")),
+        ("bti", std::arch::is_aarch64_feature_detected!("bti")),
+        ("mte", std::arch::is_aarch64_feature_detected!("mte")),
+        ("jsconv", std::arch::is_aarch64_feature_detected!("jsconv")),
+        ("fcma", std::arch::is_aarch64_feature_detected!("fcma")),
+        ("sve", std::arch::is_aarch64_feature_detected!("sve")),
+        ("sve2", std::arch::is_aarch64_feature_detected!("sve2")),
+        ("sve2-aes", std::arch::is_aarch64_feature_detected!("sve2-aes")),
+        ("sve2-sm4", std::arch::is_aarch64_feature_detected!("sve2-sm4")),
+        ("sve2-sha3", std::arch::is_aarch64_feature_detected!("sve2-sha3")),
+        (
+            "sve2-bitperm",
+            std::arch::is_aarch64_feature_detected!("sve2-bitperm"),
+        ),
+        ("tme", std::arch::is_aarch64_feature_detected!("tme")),
+    ] {
+        if ok {
+            v.push(feat);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Unknown future Apple Silicon family: ensure at least the matching M-series
+        // baseline ISA features (v8.1a..v8.7a, vh, lor, pan, etc.) are present alongside
+        // dynamically probed features.
+        let fallback_cpu = if sysctl_u32(c"hw.optional.arm.FEAT_SME").unwrap_or(0) != 0 {
+            "apple-m4"
+        } else if std::arch::is_aarch64_feature_detected!("bf16")
+            && std::arch::is_aarch64_feature_detected!("i8mm")
+        {
+            "apple-m2"
+        } else {
+            "apple-m1"
+        };
+        for feat in expand_aarch64_target_cpu(fallback_cpu) {
+            if !v.contains(&feat) {
+                v.push(feat);
+            }
+        }
+    }
+    v
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn detect_native_aarch64_features() -> Vec<&'static str> {
+    Vec::new()
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `name` is a valid NUL-terminated C string and `value`/`size` point to valid stack storage.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut value as *mut u32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && size == std::mem::size_of::<u32>() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn detect_macos_apple_silicon_cpu() -> Option<&'static str> {
+    // Values from Apple XNU <mach/machine.h> (CPUFAMILY_ARM_*), matching LLVM's Host.cpp.
+    match sysctl_u32(c"hw.cpufamily")? {
+        0x37a0_9642 => Some("apple-a7"),  // CPUFAMILY_ARM_CYCLONE
+        0x2c91_a47e => Some("apple-a8"),  // CPUFAMILY_ARM_TYPHOON
+        0x92fb_37c8 => Some("apple-a9"),  // CPUFAMILY_ARM_TWISTER
+        0x67ce_ee93 => Some("apple-a10"), // CPUFAMILY_ARM_HURRICANE
+        0xe81e_7ef6 => Some("apple-a11"), // CPUFAMILY_ARM_MONSOON_MISTRAL
+        0x07d3_4b9f => Some("apple-a12"), // CPUFAMILY_ARM_VORTEX_TEMPEST
+        0x4625_04d2 => Some("apple-a13"), // CPUFAMILY_ARM_LIGHTNING_THUNDER
+        0x1b58_8bb3 => Some("apple-m1"),  // CPUFAMILY_ARM_FIRESTORM_ICESTORM
+        0xda33_d83d => Some("apple-m2"),  // CPUFAMILY_ARM_BLIZZARD_AVALANCHE
+        0x8765_edea => Some("apple-a16"), // CPUFAMILY_ARM_EVEREST_SAWTOOTH
+        0x2876_f5b5 => Some("apple-a17"), // CPUFAMILY_ARM_COLL
+        0xfa33_415e | 0x5f4d_ea93 | 0x7201_5832 => Some("apple-m3"), // IBIZA / LOBOS / PALMA
+        0x6f51_29ac | 0x17d5_b93a | 0x1d5a_87e8 | 0x75d4_acb9 | 0x2045_26d0 => Some("apple-m4"), // DONAN / BRAVA / HIDRA / TAHITI / TUPAI
+        0xf76c_5b1a | 0xab34_5f09 | 0x01d7_a72b | 0x6d0c_cb0c | 0x7db5_6df1 | 0x3765_2b0c => {
+            Some("apple-m5") // SOTRA / THERA / TILOS / KOMODO / BORNEO / NEVIS
+        }
+        _ => None,
+    }
+}
+
 fn remove_feature_and_dependents(enabled: &mut UnordSet<Symbol>, feat: &str) {
     let deps: &[&str] = match feat {
         "sse3" => &[
@@ -4781,12 +5022,14 @@ fn compute_enabled_target_features(sess: &EarlySession) -> UnordSet<Symbol> {
         .target_cpu
         .as_deref()
         .unwrap_or(sess.target.cpu.as_ref());
-    if spec.arch == wz_target::Arch::X86_64 {
-        for feat in expand_x86_64_target_cpu(target_cpu) {
-            if features_map.contains_key(feat) {
-                for implied in sess.target.implied_target_features(feat, &features_map) {
-                    enabled.insert(Symbol::intern(implied));
-                }
+    let cpu_features = match spec.arch {
+        wz_target::Arch::X86_64 => expand_x86_64_target_cpu(target_cpu),
+        wz_target::Arch::AArch64 => expand_aarch64_target_cpu(target_cpu),
+    };
+    for feat in cpu_features {
+        if features_map.contains_key(feat) {
+            for implied in sess.target.implied_target_features(feat, &features_map) {
+                enabled.insert(Symbol::intern(implied));
             }
         }
     }
@@ -4800,6 +5043,21 @@ fn compute_enabled_target_features(sess: &EarlySession) -> UnordSet<Symbol> {
             }
         } else if let Some(feat) = entry.strip_prefix('-') {
             remove_feature_and_dependents(&mut enabled, feat);
+            // Dynamically remove every enabled target feature whose transitive
+            // implications include `feat` (e.g., `-lse` clears `v8.1a`..`v8.4a`,
+            // `-fp16` clears `fhm`, `-sha2` clears `sha3`, `-neon` clears `aes`/`sha2`/`dotprod`/...).
+            for &(candidate, _, _) in sess.target.rust_target_features() {
+                let sym = Symbol::intern(candidate);
+                if enabled.contains(&sym)
+                    && sess
+                        .target
+                        .implied_target_features(candidate, &features_map)
+                        .into_iter()
+                        .any(|implied| implied == feat)
+                {
+                    enabled.remove(&sym);
+                }
+            }
         }
     }
     enabled
@@ -10460,6 +10718,105 @@ mod tests {
             assert!(res.avx && res.xsave_xgetbv && res.sse41 && res.sse42, "seq={seq:?}");
             assert_eq!(res.avx2, expect_avx2, "seq={seq:?}");
             assert_eq!(res.avx512f, expect_avx512f, "seq={seq:?}");
+        }
+    }
+
+    #[test]
+    fn aarch64_target_cpu_expansion_matches_stock_rustc() {
+        assert!(expand_aarch64_target_cpu("generic").is_empty());
+
+        let m1 = expand_aarch64_target_cpu("apple-m1");
+        assert_eq!(m1.len(), 34);
+        for req in [
+            "aes", "crc", "dotprod", "fp16", "lse", "neon", "rcpc", "rcpc2", "rdm", "sha2",
+            "sha3", "v8.1a", "v8.2a", "v8.3a", "v8.4a",
+        ] {
+            assert!(m1.contains(&req), "apple-m1 missing {req}");
+        }
+        assert!(!m1.contains(&"bf16") && !m1.contains(&"i8mm") && !m1.contains(&"sme"));
+        assert_eq!(m1, expand_aarch64_target_cpu("apple-a14"));
+
+        let m2 = expand_aarch64_target_cpu("apple-m2");
+        assert_eq!(m2.len(), 40);
+        for req in ["bf16", "bti", "ecv", "i8mm", "v8.5a", "v8.6a"] {
+            assert!(m2.contains(&req), "apple-m2 missing {req}");
+        }
+        assert!(!m2.contains(&"sme"));
+        assert_eq!(m2, expand_aarch64_target_cpu("apple-m3"));
+        assert_eq!(m2, expand_aarch64_target_cpu("apple-a15"));
+        assert_eq!(m2, expand_aarch64_target_cpu("apple-a16"));
+        assert_eq!(m2, expand_aarch64_target_cpu("apple-a17"));
+
+        let m4 = expand_aarch64_target_cpu("apple-m4");
+        assert_eq!(m4.len(), 46);
+        for req in ["sme", "sme2", "sme-f64f64", "sme-i16i64", "v8.7a", "wfxt"] {
+            assert!(m4.contains(&req), "apple-m4 missing {req}");
+        }
+
+        let a7 = expand_aarch64_target_cpu("apple-a7");
+        assert_eq!(a7, vec!["aes", "neon", "pmuv3", "sha2"]);
+
+        let a72 = expand_aarch64_target_cpu("cortex-a72");
+        assert_eq!(a72, vec!["aes", "crc", "neon", "pmuv3", "sha2"]);
+        assert_eq!(a72, expand_aarch64_target_cpu("cortex-a53"));
+        assert_eq!(a72, expand_aarch64_target_cpu("cortex-a57"));
+
+        let a55 = expand_aarch64_target_cpu("cortex-a55");
+        assert_eq!(a55.len(), 17);
+        assert!(a55.contains(&"lse") && a55.contains(&"dotprod") && a55.contains(&"rcpc"));
+        assert!(!a55.contains(&"ssbs"));
+
+        let a76 = expand_aarch64_target_cpu("cortex-a76");
+        assert_eq!(a76.len(), 18);
+        assert!(a76.contains(&"ssbs") && !a76.contains(&"spe"));
+
+        let n1 = expand_aarch64_target_cpu("neoverse-n1");
+        assert_eq!(n1.len(), 19);
+        assert!(n1.contains(&"spe") && n1.contains(&"ssbs") && n1.contains(&"lse"));
+
+        let v1 = expand_aarch64_target_cpu("neoverse-v1");
+        assert_eq!(v1.len(), 37);
+        assert!(v1.contains(&"sve") && v1.contains(&"i8mm") && v1.contains(&"bf16"));
+
+        let n2 = expand_aarch64_target_cpu("neoverse-n2");
+        assert_eq!(n2.len(), 39);
+        assert!(n2.contains(&"sve2") && n2.contains(&"v9a") && n2.contains(&"mte"));
+        assert!(!n2.contains(&"aes") && !n2.contains(&"sha2"));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let native = expand_aarch64_target_cpu("native");
+            assert!(native.contains(&"neon"));
+            assert_eq!(
+                native.contains(&"aes"),
+                std::arch::is_aarch64_feature_detected!("aes")
+            );
+            assert_eq!(
+                native.contains(&"sha2"),
+                std::arch::is_aarch64_feature_detected!("sha2")
+            );
+            assert_eq!(
+                native.contains(&"sha3"),
+                std::arch::is_aarch64_feature_detected!("sha3")
+            );
+            assert_eq!(
+                native.contains(&"lse"),
+                std::arch::is_aarch64_feature_detected!("lse")
+            );
+            assert_eq!(
+                native.contains(&"dotprod"),
+                std::arch::is_aarch64_feature_detected!("dotprod")
+            );
+            #[cfg(target_os = "macos")]
+            {
+                // Every Apple Silicon Mac supports at least the full M1 (34-feature) set.
+                for req in &m1 {
+                    assert!(
+                        native.contains(req),
+                        "macOS native AArch64 missing M1 feature {req}"
+                    );
+                }
+            }
         }
     }
 

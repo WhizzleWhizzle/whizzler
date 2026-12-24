@@ -20,10 +20,9 @@ use crate::enc::{
 use crate::regs::{VEC_TBL2_HI, VEC_TBL2_LO};
 use crate::vcode::{MKind, OpList, use_fixed};
 
-/// Extracts `(VArr, LaneType, total_lanes, chunk_lanes, chunks)` for a supported NEON
-/// vector type (`V128` = 1 chunk, `V256` = 2 chunks, `V512` = 4 chunks).
-/// Fails closed on `F16` and non-vector types.
-pub(crate) fn vec_neon_info(ty: TypeId) -> Result<(VArr, LaneType, u8, u8, usize), CodegenError> {
+/// Extracts `(VArr, LaneType, total_lanes, chunk_lanes, chunks)` for any
+/// NEON vector storage/data-movement type (including `F16` vectors as `.8h` Q registers).
+pub(crate) fn vec_storage_info(ty: TypeId) -> Result<(VArr, LaneType, u8, u8, usize), CodegenError> {
     let Some((width, lane, lanes)) = ty.vec_info() else {
         return Err(CodegenError::unsupported(&format!("non-vector SIMD type {ty}")));
     };
@@ -34,15 +33,21 @@ pub(crate) fn vec_neon_info(ty: TypeId) -> Result<(VArr, LaneType, u8, u8, usize
     };
     let (arr, chunk_lanes) = match lane {
         LaneType::I8 => (VArr::B16, 16u8),
-        LaneType::I16 => (VArr::H8, 8u8),
+        LaneType::I16 | LaneType::F16 => (VArr::H8, 8u8),
         LaneType::I32 | LaneType::F32 => (VArr::S4, 4u8),
         LaneType::I64 | LaneType::F64 => (VArr::D2, 2u8),
-        LaneType::F16 => {
-            return Err(CodegenError::unsupported(&format!(
-                "FP16 vector type {ty}"
-            )));
-        }
     };
+    Ok((arr, lane, lanes, chunk_lanes, chunks))
+}
+
+/// Extracts `(VArr, LaneType, total_lanes, chunk_lanes, chunks)` for a supported NEON
+/// vector arithmetic type (`V128` = 1 chunk, `V256` = 2 chunks, `V512` = 4 chunks).
+/// Fails closed on `F16` and non-vector types.
+pub(crate) fn vec_neon_info(ty: TypeId) -> Result<(VArr, LaneType, u8, u8, usize), CodegenError> {
+    let (arr, lane, lanes, chunk_lanes, chunks) = vec_storage_info(ty)?;
+    if lane == LaneType::F16 {
+        return Err(CodegenError::unsupported(&format!("FP16 vector type {ty}")));
+    }
     Ok((arr, lane, lanes, chunk_lanes, chunks))
 }
 
@@ -360,7 +365,7 @@ impl Lower<'_> {
     // --------------------------------------------------- constants & lanes
 
     pub(crate) fn lower_const_vec(&mut self, inst: &Inst, res: ValueId) -> Result<(), CodegenError> {
-        let (_, _, _, _, chunks) = vec_neon_info(self.ty(res))?;
+        let (_, _, _, _, chunks) = vec_storage_info(self.ty(res))?;
         let ConstData::Vec { bytes, len } = self.f.aux_consts[inst.ops_start as usize] else {
             return Err(CodegenError::new("wz-arm64: malformed ConstVec".into()));
         };
@@ -384,7 +389,7 @@ impl Lower<'_> {
         scalar: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(res))?;
+        let (arr, lane, _, _, chunks) = vec_storage_info(self.ty(res))?;
         // Avoid GPR<->NEON round-trip when splatting a lane extracted from another vector.
         if let Some(def) = self.def_inst(scalar)
             && def.op == Opcode::VecExtractLane
@@ -392,7 +397,7 @@ impl Lower<'_> {
         {
             let sv = ValueId::new(sv_raw);
             if !self.is_fused(sv)
-                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_neon_info(self.ty(sv))
+                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_storage_info(self.ty(sv))
                 && src_lane.bytes() == lane.bytes()
                 && def.aux < u16::from(src_lanes)
             {
@@ -446,7 +451,7 @@ impl Lower<'_> {
         lane_idx: u16,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (arr, lane, lanes, chunk_lanes, _) = vec_neon_info(self.ty(vec))?;
+        let (arr, lane, lanes, chunk_lanes, _) = vec_storage_info(self.ty(vec))?;
         if lane_idx >= u16::from(lanes) {
             return Err(CodegenError::new(format!(
                 "wz-arm64: vec_extract lane {lane_idx} out of bounds for {lanes} lanes"
@@ -482,7 +487,7 @@ impl Lower<'_> {
         scalar: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (_, lane, lanes, chunk_lanes, _) = vec_neon_info(self.ty(vec))?;
+        let (_, lane, lanes, chunk_lanes, _) = vec_storage_info(self.ty(vec))?;
         if lane_idx >= u16::from(lanes) {
             return Err(CodegenError::new(format!(
                 "wz-arm64: vec_insert lane {lane_idx} out of bounds for {lanes} lanes"
@@ -529,7 +534,7 @@ impl Lower<'_> {
         {
             let sv = ValueId::new(sv_raw);
             if !self.is_fused(sv)
-                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_neon_info(self.ty(sv))
+                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_storage_info(self.ty(sv))
                 && src_lane.bytes() == lane.bytes()
                 && def.aux < u16::from(src_lanes)
             {
@@ -818,6 +823,31 @@ impl Lower<'_> {
                 op.as_str()
             )));
         }
+        if op == Opcode::FCopySign {
+            let sign_bytes = match arr {
+                VArr::S4 => [
+                    0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80, 0x00,
+                    0x00, 0x00, 0x80,
+                ],
+                VArr::D2 => [
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x80,
+                ],
+                _ => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "SIMD fcopysign on {arr:?}"
+                    )));
+                }
+            };
+            let ras = self.regs(a)?;
+            let rbs = self.regs(b)?;
+            let sign_mask = self.vconst(sign_bytes);
+            let out: Vec<VReg> = (0..chunks)
+                .map(|c| self.vbsl(sign_mask, rbs[c], ras[c]))
+                .collect();
+            self.set(res, out);
+            return Ok(());
+        }
         let vop = match op {
             Opcode::FAdd => VecBinOp::Fadd,
             Opcode::FSub => VecBinOp::Fsub,
@@ -913,6 +943,76 @@ impl Lower<'_> {
             );
             out.push(d);
         }
+        self.set(res, out);
+        Ok(())
+    }
+
+    pub(crate) fn lower_vec_fp_to_int(
+        &mut self,
+        signed: bool,
+        a: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        let src_ty = self.ty(a);
+        let dst_ty = self.ty(res);
+        let (src_arr, src_lane, src_lanes, _, src_chunks) = vec_neon_info(src_ty)?;
+        let (dst_arr, dst_lane, dst_lanes, _, dst_chunks) = vec_neon_info(dst_ty)?;
+        if !src_lane.is_float()
+            || !dst_lane.is_int()
+            || src_lanes != dst_lanes
+            || src_chunks != dst_chunks
+            || src_arr != dst_arr
+        {
+            return Err(CodegenError::unsupported(&format!(
+                "SIMD float-to-int {src_ty} -> {dst_ty}"
+            )));
+        }
+        let vop = if signed {
+            VecUnOp::Fcvtzs
+        } else {
+            VecUnOp::Fcvtzu
+        };
+        let ras = self.regs(a)?;
+        let out: Vec<VReg> = ras
+            .into_iter()
+            .take(src_chunks)
+            .map(|ra| self.vun(vop, src_arr, ra))
+            .collect();
+        self.set(res, out);
+        Ok(())
+    }
+
+    pub(crate) fn lower_vec_int_to_fp(
+        &mut self,
+        signed: bool,
+        a: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        let src_ty = self.ty(a);
+        let dst_ty = self.ty(res);
+        let (src_arr, src_lane, src_lanes, _, src_chunks) = vec_neon_info(src_ty)?;
+        let (dst_arr, dst_lane, dst_lanes, _, dst_chunks) = vec_neon_info(dst_ty)?;
+        if !src_lane.is_int()
+            || !dst_lane.is_float()
+            || src_lanes != dst_lanes
+            || src_chunks != dst_chunks
+            || src_arr != dst_arr
+        {
+            return Err(CodegenError::unsupported(&format!(
+                "SIMD int-to-float {src_ty} -> {dst_ty}"
+            )));
+        }
+        let vop = if signed {
+            VecUnOp::Scvtf
+        } else {
+            VecUnOp::Ucvtf
+        };
+        let ras = self.regs(a)?;
+        let out: Vec<VReg> = ras
+            .into_iter()
+            .take(src_chunks)
+            .map(|ra| self.vun(vop, src_arr, ra))
+            .collect();
         self.set(res, out);
         Ok(())
     }
@@ -1180,7 +1280,7 @@ impl Lower<'_> {
         f: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (_, _, _, _, chunks) = vec_neon_info(self.ty(res))?;
+        let (_, _, _, _, chunks) = vec_storage_info(self.ty(res))?;
         if let Some(k) = self.const_int(cond) {
             return self.alias(res, if k & 1 != 0 { t } else { f });
         }
@@ -1212,12 +1312,12 @@ impl Lower<'_> {
         dt: TypeId,
     ) -> Result<(), CodegenError> {
         let s_chunks = if st.is_vec() {
-            Some(vec_neon_info(st)?.4)
+            Some(vec_storage_info(st)?.4)
         } else {
             None
         };
         let d_chunks = if dt.is_vec() {
-            Some(vec_neon_info(dt)?.4)
+            Some(vec_storage_info(dt)?.4)
         } else {
             None
         };
@@ -1343,7 +1443,7 @@ impl Lower<'_> {
         b: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (arr, _, lanes, chunk_lanes, chunks) = vec_neon_info(self.ty(res))?;
+        let (arr, _, lanes, chunk_lanes, chunks) = vec_storage_info(self.ty(res))?;
         let sm = self
             .f
             .aux_shuffles

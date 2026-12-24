@@ -14,7 +14,7 @@
 //!   (returns) according to `zext`/`sext`.
 //! - Up to eight integer and eight FP return parts (`x0..`, `v0..`).
 
-use wz_ir::{LaneType, ParamKind, Signature, TypeId, VecWidth};
+use wz_ir::{ParamKind, Signature, TypeId, VecWidth};
 use wz_regalloc::PReg;
 use wz_target::{CallingConv, Os};
 
@@ -47,15 +47,11 @@ pub fn type_parts(ty: TypeId) -> Result<Vec<Part>, CodegenError> {
                 let mut v = type_parts(a)?;
                 v.extend(type_parts(b)?);
                 v
-            } else if let Some((width, lane, _)) = t.vec_info() {
-                if lane != LaneType::F16 {
-                    match width {
-                        VecWidth::V128 => vec![Part::Vec],
-                        VecWidth::V256 => vec![Part::Vec; 2],
-                        VecWidth::V512 => vec![Part::Vec; 4],
-                    }
-                } else {
-                    return Err(CodegenError::unsupported(&format!("SIMD vector type {t}")));
+            } else if let Some((width, _lane, _)) = t.vec_info() {
+                match width {
+                    VecWidth::V128 => vec![Part::Vec],
+                    VecWidth::V256 => vec![Part::Vec; 2],
+                    VecWidth::V512 => vec![Part::Vec; 4],
                 }
             } else {
                 return Err(CodegenError::unsupported(&format!("type {t}")));

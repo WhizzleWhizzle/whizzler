@@ -544,6 +544,8 @@ pub enum AsmInst {
         src2: AsmVecRegRef,
         src3: AsmVecRegRef,
     },
+    /// Table-driven extended SSE–AVX2, crypto, and scalar/system inline assembly instruction.
+    Ext(crate::isel::asm_x86_ext::ExtAsmInst),
 }
 
 /// Lowered x86-64 inline assembly payload attached to [`MKind::InlineAsm`].

@@ -1,7 +1,7 @@
 //! Memory access lowering: loads/stores, address folding, pointer offsets,
 //! `memcpy`/`memmove`/`memset`, and LSE atomics.
 
-use wz_ir::{AtomicOrder, AtomicRmwOp, Inst, LaneType, Opcode, TypeId, ValueId, VecWidth};
+use wz_ir::{AtomicOrder, AtomicRmwOp, Inst, Opcode, TypeId, ValueId, VecWidth};
 use wz_regalloc::{Constraint, Operand, VReg};
 
 use super::{HelperId, Lower, int_bits};
@@ -42,7 +42,7 @@ fn scalar_memop(ty: TypeId, load: bool) -> Result<MemOp, CodegenError> {
         TypeId::F32 => MemOp::Fp(FpMemSize::S),
         TypeId::F64 => MemOp::Fp(FpMemSize::D),
         t if t.is_vec() => match t.vec_info() {
-            Some((VecWidth::V128, lane, _)) if lane != LaneType::F16 => MemOp::Fp(FpMemSize::Q),
+            Some((VecWidth::V128, _, _)) => MemOp::Fp(FpMemSize::Q),
             _ => return Err(CodegenError::unsupported(&format!("SIMD load/store of {t}"))),
         },
         t => return Err(CodegenError::unsupported(&format!("load/store of {t}"))),
@@ -581,9 +581,8 @@ impl Lower<'_> {
             self.set(res, vec![lo, hi]);
             return Ok(());
         }
-        if let Some((width, lane, _)) = ty.vec_info()
+        if let Some((width, _, _)) = ty.vec_info()
             && matches!(width, VecWidth::V256 | VecWidth::V512)
-            && lane != LaneType::F16
         {
             let addr = self.addr_of(ptr)?;
             let chunks = (width.bytes() / 16) as usize;
@@ -641,9 +640,8 @@ impl Lower<'_> {
             self.mem_with_volatile(false, MemOp::Int(LdStOp::StrX), regs[1], &addr, 8, volatile);
             return Ok(());
         }
-        if let Some((width, lane, _)) = ty.vec_info()
+        if let Some((width, _, _)) = ty.vec_info()
             && matches!(width, VecWidth::V256 | VecWidth::V512)
-            && lane != LaneType::F16
         {
             let regs = self.regs(val)?;
             let addr = self.addr_of(ptr)?;

@@ -17,9 +17,9 @@ use rustc_middle::ty::{self, Instance, Ty};
 use rustc_span::Span;
 
 use wz_ir::{
-    AsmData, AsmOperandKind, AsmOptions, AtomicOrder, CallData, CallTarget, CallingConv,
-    DataReloc, DataRelocKind, DataSection, EhAux, EhClause, GlobalRef, ICmpPred, InstFlags,
-    Linkage, Opcode, Signature, TrapCode, TypeId, ValueFlags, ValueId,
+    CallData, CallTarget, CallingConv, DataReloc, DataRelocKind, DataSection, EhAux, EhClause,
+    GlobalRef, ICmpPred, InstFlags, Linkage, Opcode, Signature, TrapCode, TypeId, ValueFlags,
+    ValueId,
 };
 
 use crate::builder::WzBuilder;
@@ -36,7 +36,7 @@ fn int_width_signed(ty: Ty<'_>, ptr_bits: u64) -> Option<(u64, bool)> {
     }
 }
 
-fn emit_copysign<'a, 'tcx>(
+pub(crate) fn emit_copysign<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     mag: ValueId,
     sgn: ValueId,
@@ -1205,362 +1205,61 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         if let Some(v) = try_lower_vendor_simd_intrinsic(self, &sym_name, args, ret_wz) {
             return v;
         }
+        if crate::llvm_intrinsics::matches_llvm_name(&sym_name, "llvm.expect")
+            && let Some(first) = args.first()
+            && let OperandValue::Immediate(imm) = first.val
+        {
+            return imm;
+        }
 
-        if sym_name == "llvm.trap" || sym_name == "llvm.ubsantrap" {
-            self.abort_immediate();
-            return WzValue::Zst;
+        let mut ir_args = Vec::with_capacity(args.len());
+        let mut all_args_lowered = true;
+        for a in args {
+            match a.val {
+                OperandValue::ZeroSized => {}
+                OperandValue::Immediate(imm) => {
+                    if let WzType::Ir(ir_ty) = self.cx().immediate_backend_type(a.layout)
+                        && !ir_ty.is_void()
+                    {
+                        ir_args.push(self.ensure_scalar(imm, ir_ty));
+                    } else {
+                        all_args_lowered = false;
+                        break;
+                    }
+                }
+                OperandValue::Ref(pv) => {
+                    if let WzType::Ir(ir_ty) = self.cx().immediate_backend_type(a.layout)
+                        && !ir_ty.is_void()
+                    {
+                        let loaded = self.load(WzType::Ir(ir_ty), pv.llval, pv.align);
+                        ir_args.push(self.ensure_scalar(loaded, ir_ty));
+                    } else {
+                        all_args_lowered = false;
+                        break;
+                    }
+                }
+                OperandValue::Pair(_, _) => {
+                    all_args_lowered = false;
+                    break;
+                }
+            }
         }
-        if sym_name == "llvm.x86.sse2.pause" {
-            let _ = self.emit_inline_asm(
-                TypeId::VOID,
-                AsmData {
-                    template: "pause".to_owned(),
-                    operands: Vec::new(),
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem: true,
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
-            );
-            return WzValue::Zst;
-        }
-        if matches!(
-            sym_name.as_str(),
-            "llvm.x86.sse2.mfence"
-                | "llvm.x86.sse2.lfence"
-                | "llvm.x86.sse2.sfence"
-                | "llvm.x86.avx.vzeroupper"
-        ) {
-            let mnemonic = sym_name.rsplit('.').next().unwrap_or("mfence");
-            let _ = self.emit_inline_asm(
-                TypeId::VOID,
-                AsmData {
-                    template: mnemonic.to_owned(),
-                    operands: Vec::new(),
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem: sym_name == "llvm.x86.avx.vzeroupper",
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
-            );
-            return WzValue::Zst;
-        }
-        if sym_name == "llvm.x86.rdtsc"
-            && let Some(pair_ty) = TypeId::pair(TypeId::I32, TypeId::I32)
-            && let Some(pair) = self.emit_inline_asm(
-                pair_ty,
-                AsmData {
-                    template: "rdtsc".to_owned(),
-                    operands: vec![
-                        AsmOperandKind::Out {
-                            constraint: "eax".to_owned(),
-                            ty: TypeId::I32,
-                        },
-                        AsmOperandKind::Out {
-                            constraint: "edx".to_owned(),
-                            ty: TypeId::I32,
-                        },
-                    ],
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem: true,
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
+        let ret_ir = match ret_wz {
+            WzType::Ir(t) if !t.is_void() => Some(t),
+            _ => None,
+        };
+        if all_args_lowered
+            && let Some(res) = crate::llvm_intrinsics::try_lower_common_llvm_intrinsic(
+                self, &sym_name, &ir_args, ret_ir,
             )
         {
-            let lo32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 0, InstFlags::NONE);
-            let hi32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 1, InstFlags::NONE);
-            let lo64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[lo32.raw()], 0, InstFlags::NONE);
-            let hi64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[hi32.raw()], 0, InstFlags::NONE);
-            let sh32 = self.hoist_const_int(TypeId::I64, 32);
-            let hi_sh = self.emit_inst(Opcode::Shl, TypeId::I64, &[hi64.raw(), sh32.raw()], 0, InstFlags::NONE);
-            let combined = self.emit_inst(Opcode::Or, TypeId::I64, &[lo64.raw(), hi_sh.raw()], 0, InstFlags::NONE);
-            return self.ssa(combined, TypeId::I64);
-        }
-        if sym_name == "llvm.x86.xgetbv"
-            && args.len() == 1
-            && let Some(pair_ty) = TypeId::pair(TypeId::I32, TypeId::I32)
-        {
-            let xcr = self.ensure_scalar(args[0].immediate(), TypeId::I32);
-            if let Some(pair) = self.emit_inline_asm(
-                pair_ty,
-                AsmData {
-                    template: "xgetbv".to_owned(),
-                    operands: vec![
-                        AsmOperandKind::In {
-                            constraint: "ecx".to_owned(),
-                            value: xcr,
-                        },
-                        AsmOperandKind::Out {
-                            constraint: "eax".to_owned(),
-                            ty: TypeId::I32,
-                        },
-                        AsmOperandKind::Out {
-                            constraint: "edx".to_owned(),
-                            ty: TypeId::I32,
-                        },
-                    ],
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem: true,
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
-            ) {
-                let lo32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 0, InstFlags::NONE);
-                let hi32 = self.emit_inst(Opcode::ExtractResult, TypeId::I32, &[pair.raw()], 1, InstFlags::NONE);
-                let lo64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[lo32.raw()], 0, InstFlags::NONE);
-                let hi64 = self.emit_inst(Opcode::ZExt, TypeId::I64, &[hi32.raw()], 0, InstFlags::NONE);
-                let sh32 = self.hoist_const_int(TypeId::I64, 32);
-                let hi_sh = self.emit_inst(Opcode::Shl, TypeId::I64, &[hi64.raw(), sh32.raw()], 0, InstFlags::NONE);
-                let combined = self.emit_inst(Opcode::Or, TypeId::I64, &[lo64.raw(), hi_sh.raw()], 0, InstFlags::NONE);
-                return self.ssa(combined, TypeId::I64);
-            }
-        }
-        if matches!(
-            sym_name.as_str(),
-            "llvm.aarch64.dmb" | "llvm.aarch64.dsb" | "llvm.aarch64.isb"
-        ) {
-            self.emit_void(
-                Opcode::Fence,
-                InstFlags::NONE,
-                &[],
-                AtomicOrder::SeqCst as u16,
-            );
-            return WzValue::Zst;
-        }
-        if sym_name == "llvm.aarch64.hint" {
-            let _ = self.emit_inline_asm(
-                TypeId::VOID,
-                AsmData {
-                    template: "yield".to_owned(),
-                    operands: Vec::new(),
-                    clobbers: Vec::new(),
-                    options: AsmOptions {
-                        nomem: true,
-                        nostack: true,
-                        preserves_flags: true,
-                        ..AsmOptions::default()
-                    },
-                },
-            );
-            return WzValue::Zst;
-        }
-        if let Some((nbits, poly)) = match sym_name.as_str() {
-            "llvm.aarch64.crc32b" => Some((8u64, 0xEDB8_8320u64)),
-            "llvm.aarch64.crc32h" => Some((16u64, 0xEDB8_8320u64)),
-            "llvm.aarch64.crc32w" => Some((32u64, 0xEDB8_8320u64)),
-            "llvm.aarch64.crc32x" => Some((64u64, 0xEDB8_8320u64)),
-            "llvm.aarch64.crc32cb" => Some((8u64, 0x82F6_3B78u64)),
-            "llvm.aarch64.crc32ch" => Some((16u64, 0x82F6_3B78u64)),
-            "llvm.aarch64.crc32cw" => Some((32u64, 0x82F6_3B78u64)),
-            "llvm.aarch64.crc32cx" => Some((64u64, 0x82F6_3B78u64)),
-            _ => None,
-        } && args.len() == 2
-        {
-            let crc_init = self.ensure_scalar(args[0].immediate(), TypeId::I32);
-            let data_ty = if nbits == 64 { TypeId::I64 } else { TypeId::I32 };
-            let data_raw = self.ensure_scalar(args[1].immediate(), data_ty);
-            let data_init = if data_ty == TypeId::I64 {
-                data_raw
-            } else {
-                self.emit_inst(Opcode::ZExt, TypeId::I64, &[data_raw.raw()], 0, InstFlags::NONE)
+            return match res {
+                crate::llvm_intrinsics::CommonLlvmResult::Value(v) => v,
+                crate::llvm_intrinsics::CommonLlvmResult::Diverged => WzValue::Zst,
             };
-
-            let c_slot = self.alloca(Size::from_bytes(4), Align::FOUR);
-            let d_slot = self.alloca(Size::from_bytes(8), Align::EIGHT);
-            let i_slot = self.alloca(Size::from_bytes(4), Align::FOUR);
-            self.store(self.ssa(crc_init, TypeId::I32), c_slot, Align::FOUR);
-            self.store(self.ssa(data_init, TypeId::I64), d_slot, Align::EIGHT);
-            let cnt0 = self.const_i32(nbits as i32);
-            self.store(cnt0, i_slot, Align::FOUR);
-
-            let hdr_bb = self.append_sibling_block("crc32_hdr");
-            let body_bb = self.append_sibling_block("crc32_body");
-            let done_bb = self.append_sibling_block("crc32_done");
-            self.br(hdr_bb);
-
-            self.switch_to_block(hdr_bb);
-            let cur_i_w = self.load(WzType::Ir(TypeId::I32), i_slot, Align::FOUR);
-            let cur_i = self.ensure_scalar(cur_i_w, TypeId::I32);
-            let zero32 = self.hoist_const_int(TypeId::I32, 0);
-            let cont = self.emit_inst(
-                Opcode::ICmp,
-                TypeId::I1,
-                &[cur_i.raw(), zero32.raw()],
-                ICmpPred::Ne as u16,
-                InstFlags::NONE,
-            );
-            self.cond_br(self.ssa(cont, TypeId::I1), body_bb, done_bb);
-
-            self.switch_to_block(body_bb);
-            let cur_c_w = self.load(WzType::Ir(TypeId::I32), c_slot, Align::FOUR);
-            let cur_c = self.ensure_scalar(cur_c_w, TypeId::I32);
-            let cur_d_w = self.load(WzType::Ir(TypeId::I64), d_slot, Align::EIGHT);
-            let cur_d = self.ensure_scalar(cur_d_w, TypeId::I64);
-            let d32 = self.emit_inst(Opcode::Trunc, TypeId::I32, &[cur_d.raw()], 0, InstFlags::NONE);
-            let one32 = self.hoist_const_int(TypeId::I32, 1);
-            let one64 = self.hoist_const_int(TypeId::I64, 1);
-            let poly32 = self.hoist_const_int(TypeId::I32, poly);
-            let x = self.emit_inst(Opcode::Xor, TypeId::I32, &[cur_c.raw(), d32.raw()], 0, InstFlags::NONE);
-            let bit = self.emit_inst(Opcode::And, TypeId::I32, &[x.raw(), one32.raw()], 0, InstFlags::NONE);
-            let mask = self.emit_inst(Opcode::Sub, TypeId::I32, &[zero32.raw(), bit.raw()], 0, InstFlags::NONE);
-            let shr_c = self.emit_inst(Opcode::LShr, TypeId::I32, &[cur_c.raw(), one32.raw()], 0, InstFlags::NONE);
-            let masked_poly = self.emit_inst(Opcode::And, TypeId::I32, &[poly32.raw(), mask.raw()], 0, InstFlags::NONE);
-            let next_c = self.emit_inst(Opcode::Xor, TypeId::I32, &[shr_c.raw(), masked_poly.raw()], 0, InstFlags::NONE);
-            let next_d = self.emit_inst(Opcode::LShr, TypeId::I64, &[cur_d.raw(), one64.raw()], 0, InstFlags::NONE);
-            let next_i = self.emit_inst(Opcode::Sub, TypeId::I32, &[cur_i.raw(), one32.raw()], 0, InstFlags::NONE);
-            self.store(self.ssa(next_c, TypeId::I32), c_slot, Align::FOUR);
-            self.store(self.ssa(next_d, TypeId::I64), d_slot, Align::EIGHT);
-            self.store(self.ssa(next_i, TypeId::I32), i_slot, Align::FOUR);
-            self.br(hdr_bb);
-
-            self.switch_to_block(done_bb);
-            return self.load(WzType::Ir(TypeId::I32), c_slot, Align::FOUR);
-        }
-        if (sym_name == "llvm.x86.avx.ldu.dq.256" || sym_name == "llvm.x86.sse3.ldu.dq")
-            && args.len() == 1
-            && let WzType::Ir(vty) = ret_wz
-            && vty.is_vec()
-        {
-            let ptr = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
-            let loaded = self.emit_inst(Opcode::Load, vty, &[ptr.raw(), 1], 0, InstFlags::NONE);
-            return self.ssa(loaded, vty);
-        }
-        if (sym_name == "llvm.x86.avx2.pmovmskb" || sym_name == "llvm.x86.sse2.pmovmskb.128")
-            && args.len() == 1
-        {
-            let vty = if sym_name.contains("avx2") {
-                TypeId::vec(wz_ir::VecWidth::V256, wz_ir::LaneType::I8)
-            } else {
-                TypeId::vec(wz_ir::VecWidth::V128, wz_ir::LaneType::I8)
-            };
-            let vec_val = self.ensure_scalar(args[0].immediate(), vty);
-            let mask = self.emit_inst(
-                Opcode::VecMovemask,
-                TypeId::I32,
-                &[vec_val.raw()],
-                0,
-                InstFlags::NONE,
-            );
-            return self.ssa(mask, TypeId::I32);
-        }
-        if sym_name.starts_with("llvm.prefetch")
-            || sym_name.starts_with("llvm.x86.sse.prefetch")
-            || sym_name.starts_with("llvm.assume")
-        {
-            return WzValue::Zst;
-        }
-        if sym_name.starts_with("llvm.expect") && !args.is_empty() {
-            return args[0].immediate();
-        }
-        if sym_name.starts_with("llvm.bswap")
-            && args.len() == 1
-            && let WzType::Ir(t) = ret_wz
-        {
-            let v = self.ensure_scalar(args[0].immediate(), t);
-            let r = self.emit_inst(Opcode::Bswap, t, &[v.raw()], 0, InstFlags::NONE);
-            return self.ssa(r, t);
-        }
-        if sym_name.starts_with("llvm.ctpop")
-            && args.len() == 1
-            && let WzType::Ir(t) = ret_wz
-        {
-            let v = self.ensure_scalar(args[0].immediate(), t);
-            let r = self.emit_inst(Opcode::Popcnt, t, &[v.raw()], 0, InstFlags::NONE);
-            return self.ssa(r, t);
-        }
-        if sym_name.starts_with("llvm.bitreverse")
-            && args.len() == 1
-            && let WzType::Ir(t) = ret_wz
-        {
-            let v = self.ensure_scalar(args[0].immediate(), t);
-            let r = self.emit_inst(Opcode::BitRev, t, &[v.raw()], 0, InstFlags::NONE);
-            return self.ssa(r, t);
-        }
-        if sym_name.starts_with("llvm.ctlz")
-            && !args.is_empty()
-            && let WzType::Ir(t) = ret_wz
-        {
-            let v = self.ensure_scalar(args[0].immediate(), t);
-            let r = self.emit_inst(Opcode::Clz, t, &[v.raw()], 0, InstFlags::NONE);
-            return self.ssa(r, t);
-        }
-        if sym_name.starts_with("llvm.cttz")
-            && !args.is_empty()
-            && let WzType::Ir(t) = ret_wz
-        {
-            let v = self.ensure_scalar(args[0].immediate(), t);
-            let r = self.emit_inst(Opcode::Ctz, t, &[v.raw()], 0, InstFlags::NONE);
-            return self.ssa(r, t);
-        }
-        if (sym_name.starts_with("llvm.smin")
-            || sym_name.starts_with("llvm.smax")
-            || sym_name.starts_with("llvm.umin")
-            || sym_name.starts_with("llvm.umax"))
-            && args.len() == 2
-            && let WzType::Ir(t) = ret_wz
-            && t.is_int()
-        {
-            let a = self.ensure_scalar(args[0].immediate(), t);
-            let b = self.ensure_scalar(args[1].immediate(), t);
-            let pred = if sym_name.starts_with("llvm.smin") {
-                ICmpPred::Slt
-            } else if sym_name.starts_with("llvm.smax") {
-                ICmpPred::Sgt
-            } else if sym_name.starts_with("llvm.umin") {
-                ICmpPred::Ult
-            } else {
-                ICmpPred::Ugt
-            };
-            let c = self.emit_inst(
-                Opcode::ICmp,
-                TypeId::I1,
-                &[a.raw(), b.raw()],
-                pred as u16,
-                InstFlags::NONE,
-            );
-            let r = self.emit_inst(
-                Opcode::Select,
-                t,
-                &[c.raw(), a.raw(), b.raw()],
-                0,
-                InstFlags::NONE,
-            );
-            return self.ssa(r, t);
         }
 
-        let mut param_tys = Vec::with_capacity(args.len());
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            let ty = self.cx().immediate_backend_type(a.layout);
-            if let WzType::Ir(ir_ty) = ty {
-                param_tys.push(ir_ty);
-                arg_vals.push(self.ensure_scalar(a.immediate(), ir_ty));
-            }
-        }
-        let returns = match ret_wz {
-            WzType::Ir(t) if !t.is_void() => vec![t],
-            _ => Vec::new(),
-        };
-        let sig = Signature::new(param_tys, returns.clone(), CallingConv::C);
-        let callee = self.cx().declare_extern_ir_fn(&sym_name, sig.clone());
-        let v = self.emit_direct_ir_call(callee, sig, &arg_vals);
-        match returns.first().copied() {
-            Some(t) => self.ssa(v, t),
-            None => WzValue::Zst,
-        }
+        crate::llvm_intrinsics::fail_unsupported_llvm_intrinsic(self, &sym_name)
     }
 
     fn abort_immediate(&mut self) {
@@ -1642,7 +1341,7 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
 }
 
 /// Emits IEEE-754-2019 `minimum` / `maximum` (NaN-propagating, `-0.0 < +0.0`).
-fn emit_ieee_min_max<'a, 'tcx>(
+pub(crate) fn emit_ieee_min_max<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     a: ValueId,
     b: ValueId,
@@ -1735,3 +1434,4 @@ fn fallback_or_fail<'a, 'tcx>(
         ),
     )
 }
+

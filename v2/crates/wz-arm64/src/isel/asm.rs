@@ -47,7 +47,7 @@ impl ParsedConstraint {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VecMod {
+pub(super) enum VecMod {
     V,
     Q,
     D,
@@ -57,7 +57,7 @@ enum VecMod {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ArgSlot {
+pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: Size },
     Vec { op_idx: u16, default_mod: VecMod },
     Const(i128),
@@ -830,6 +830,24 @@ fn split_operands(s: &str) -> Vec<&str> {
 }
 
 fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenError> {
+    parse_statement_base(stmt, slots)
+        .and_then(|ps| {
+            if let ParsedStmt::Step(ref step) = ps {
+                validate_asm_step(step, stmt)?;
+            }
+            Ok(ps)
+        })
+        .or_else(|e| {
+            let mut s = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
+            let mn = s.next().unwrap_or("").to_ascii_lowercase();
+            let rest = s.next().unwrap_or("").trim();
+            let ops = if rest.is_empty() { Vec::new() } else { split_operands(rest) };
+            super::asm_neon_ext::try_parse_ext(&mn, &ops, slots)
+                .map_or(Err(e), |r| r.map(ParsedStmt::Step))
+        })
+}
+
+fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenError> {
     let mut split = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
     let mnemonic = split.next().unwrap_or("").to_ascii_lowercase();
     let rest = split.next().unwrap_or("").trim();
@@ -929,6 +947,20 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
             })?;
             Ok(AsmStep::Raw(A64Inst::Brk { imm: imm16 }))
         }
+        "svc" if ops.len() == 1 => {
+            let imm = parse_imm(ops[0], slots)?;
+            let imm16 = u16::try_from(imm).map_err(|_| {
+                CodegenError::unsupported(&format!("inline asm `svc` immediate `{imm}` out of u16 range"))
+            })?;
+            Ok(AsmStep::Raw(A64Inst::Svc { imm: imm16 }))
+        }
+        "udf" if ops.len() == 1 => {
+            let imm = parse_imm(ops[0], slots)?;
+            let imm16 = u16::try_from(imm).map_err(|_| {
+                CodegenError::unsupported(&format!("inline asm `udf` immediate `{imm}` out of u16 range"))
+            })?;
+            Ok(AsmStep::Raw(A64Inst::Udf { imm: imm16 }))
+        }
         "mrs" if ops.len() == 2 => {
             let (rt, sz) = parse_gpr_operand(ops[0], slots)?;
             if sz != Size::X {
@@ -1016,7 +1048,7 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
             };
             Ok(AsmStep::VecBin(op, a0, rd, rn, rm))
         }
-        "xtn" if ops.len() == 2 => {
+        "xtn" | "sqxtn" | "uqxtn" if ops.len() == 2 => {
             let (rd, dst_arr) = parse_vec_arranged_operand(ops[0], slots)?;
             let (rn, src_arr) = parse_vec_arranged_operand(ops[1], slots)?;
             let valid = matches!(
@@ -1024,11 +1056,55 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
                 (VArr::B8, VArr::H8) | (VArr::H4, VArr::S4) | (VArr::S2, VArr::D2)
             );
             if !valid {
-                return Err(CodegenError::unsupported(
-                    "inline asm `xtn` requires (8b, 8h), (4h, 4s), or (2s, 2d) arrangements",
-                ));
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires (8b, 8h), (4h, 4s), or (2s, 2d) arrangements"
+                )));
             }
-            Ok(AsmStep::VecUn(VecUnOp::Xtn, dst_arr, rd, rn))
+            let op = match mnemonic.as_str() {
+                "xtn" => VecUnOp::Xtn,
+                "sqxtn" => VecUnOp::Sqxtn,
+                _ => VecUnOp::Uqxtn,
+            };
+            Ok(AsmStep::VecUn(op, dst_arr, rd, rn))
+        }
+        "xtn2" | "sqxtn2" | "uqxtn2" if ops.len() == 2 => {
+            let (rd, dst_arr) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, src_arr) = parse_vec_arranged_operand(ops[1], slots)?;
+            let valid = matches!(
+                (dst_arr, src_arr),
+                (VArr::B16, VArr::H8) | (VArr::H8, VArr::S4) | (VArr::S4, VArr::D2)
+            );
+            if !valid {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires (16b, 8h), (8h, 4s), or (4s, 2d) arrangements"
+                )));
+            }
+            let op = match mnemonic.as_str() {
+                "xtn2" => VecUnOp::Xtn,
+                "sqxtn2" => VecUnOp::Sqxtn,
+                _ => VecUnOp::Uqxtn,
+            };
+            Ok(AsmStep::VecUn(op, dst_arr, rd, rn))
+        }
+        "sshl" | "ushl" if ops.len() == 3 => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
+            let valid_arr = matches!(
+                a0,
+                VArr::B8 | VArr::B16 | VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2
+            );
+            if a0 != a1 || a0 != a2 || !valid_arr {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires matching 8b/16b/4h/8h/2s/4s/2d arrangements"
+                )));
+            }
+            let op = if mnemonic == "sshl" {
+                VecBinOp::Sshl
+            } else {
+                VecBinOp::Ushl
+            };
+            Ok(AsmStep::VecBin(op, a0, rd, rn, rm))
         }
         "cmeq" if ops.len() == 3 => {
             let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
@@ -1643,9 +1719,57 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
             Ok(AsmStep::FpCvt { from, to, rd, rn })
         }
         "fmov" | "fabs" | "fneg" | "fsqrt" | "frintn" | "frintp" | "frintm" | "frintz"
-        | "frinta" | "frintx" | "frinti"
+        | "frinta" | "frintx" | "frinti" | "fcvtzs" | "fcvtzu" | "fcvtns" | "fcvtnu"
+        | "fcvtas" | "fcvtau" | "fcvtms" | "fcvtmu" | "fcvtps" | "fcvtpu" | "scvtf" | "ucvtf"
+        | "frecpe" | "frsqrte"
             if ops.len() == 2 =>
         {
+            if ops[0].contains('.') {
+                let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+                let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+                if a0 != a1 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm vector `{mnemonic}` requires matching 2s/4s/2d arrangements"
+                    )));
+                }
+                let op = match mnemonic.as_str() {
+                    "fabs" => VecUnOp::Fabs,
+                    "fneg" => VecUnOp::Fneg,
+                    "fsqrt" => VecUnOp::Fsqrt,
+                    "frintn" => VecUnOp::Frintn,
+                    "frintm" => VecUnOp::Frintm,
+                    "frintp" => VecUnOp::Frintp,
+                    "frintz" => VecUnOp::Frintz,
+                    "frinta" => VecUnOp::Frinta,
+                    "frintx" => VecUnOp::Frintx,
+                    "frinti" => VecUnOp::Frinti,
+                    "fcvtzs" => VecUnOp::Fcvtzs,
+                    "fcvtzu" => VecUnOp::Fcvtzu,
+                    "fcvtns" => VecUnOp::Fcvtns,
+                    "fcvtnu" => VecUnOp::Fcvtnu,
+                    "fcvtas" => VecUnOp::Fcvtas,
+                    "fcvtau" => VecUnOp::Fcvtau,
+                    "fcvtms" => VecUnOp::Fcvtms,
+                    "fcvtmu" => VecUnOp::Fcvtmu,
+                    "fcvtps" => VecUnOp::Fcvtps,
+                    "fcvtpu" => VecUnOp::Fcvtpu,
+                    "scvtf" => VecUnOp::Scvtf,
+                    "ucvtf" => VecUnOp::Ucvtf,
+                    "frecpe" => VecUnOp::Frecpe,
+                    "frsqrte" => VecUnOp::Frsqrte,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm vector `{mnemonic}` is not supported"
+                        )));
+                    }
+                };
+                return Ok(ParsedStmt::Step(AsmStep::VecUn(op, a0, rd, rn)));
+            }
+            if matches!(mnemonic.as_str(), "scvtf" | "ucvtf") {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm scalar `{mnemonic}` is not supported"
+                )));
+            }
             let (rd, s0) = parse_scalar_fp_operand(ops[0], slots)?;
             let (rn, s1) = parse_scalar_fp_operand(ops[1], slots)?;
             if s0 != s1 {
@@ -1653,24 +1777,31 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
                     "inline asm `{mnemonic}` operand precision mismatch"
                 )));
             }
-            let op = if let Some(mode) = mnemonic.strip_prefix("frint") {
-                match mode.as_bytes().first().copied() {
-                    Some(b'n') => FpUnaryOp::Frintn,
-                    Some(b'p') => FpUnaryOp::Frintp,
-                    Some(b'm') => FpUnaryOp::Frintm,
-                    Some(b'z') => FpUnaryOp::Frintz,
-                    Some(b'a') => FpUnaryOp::Frinta,
-                    Some(b'x') => FpUnaryOp::Frintx,
-                    _ => FpUnaryOp::Frinti,
-                }
-            } else if mnemonic == "fmov" {
-                FpUnaryOp::Fmov
-            } else if mnemonic == "fabs" {
-                FpUnaryOp::Fabs
-            } else if mnemonic == "fneg" {
-                FpUnaryOp::Fneg
-            } else {
-                FpUnaryOp::Fsqrt
+            let op = match mnemonic.as_str() {
+                "fmov" => FpUnaryOp::Fmov,
+                "fabs" => FpUnaryOp::Fabs,
+                "fneg" => FpUnaryOp::Fneg,
+                "fsqrt" => FpUnaryOp::Fsqrt,
+                "frintn" => FpUnaryOp::Frintn,
+                "frintp" => FpUnaryOp::Frintp,
+                "frintm" => FpUnaryOp::Frintm,
+                "frintz" => FpUnaryOp::Frintz,
+                "frinta" => FpUnaryOp::Frinta,
+                "frintx" => FpUnaryOp::Frintx,
+                "frinti" => FpUnaryOp::Frinti,
+                "frecpe" => FpUnaryOp::Frecpe,
+                "frsqrte" => FpUnaryOp::Frsqrte,
+                "fcvtns" => FpUnaryOp::Fcvtns,
+                "fcvtnu" => FpUnaryOp::Fcvtnu,
+                "fcvtas" => FpUnaryOp::Fcvtas,
+                "fcvtau" => FpUnaryOp::Fcvtau,
+                "fcvtms" => FpUnaryOp::Fcvtms,
+                "fcvtmu" => FpUnaryOp::Fcvtmu,
+                "fcvtps" => FpUnaryOp::Fcvtps,
+                "fcvtpu" => FpUnaryOp::Fcvtpu,
+                "fcvtzs" => FpUnaryOp::Fcvtzs,
+                "fcvtzu" => FpUnaryOp::Fcvtzu,
+                _ => unreachable!(),
             };
             Ok(AsmStep::FpUnary {
                 op,
@@ -1680,8 +1811,50 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
             })
         }
         "fadd" | "fsub" | "fmul" | "fdiv" | "fmax" | "fmin" | "fmaxnm" | "fminnm" | "fnmul"
+        | "frecps" | "frsqrts" | "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp"
             if ops.len() == 3 =>
         {
+            if ops[0].contains('.') {
+                let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+                let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+                let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
+                if a0 != a1 || a0 != a2 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm vector `{mnemonic}` requires matching 2s/4s/2d arrangements"
+                    )));
+                }
+                let op = match mnemonic.as_str() {
+                    "fadd" => VecBinOp::Fadd,
+                    "fsub" => VecBinOp::Fsub,
+                    "fmul" => VecBinOp::Fmul,
+                    "fdiv" => VecBinOp::Fdiv,
+                    "fmax" => VecBinOp::Fmax,
+                    "fmin" => VecBinOp::Fmin,
+                    "fmaxnm" => VecBinOp::Fmaxnm,
+                    "fminnm" => VecBinOp::Fminnm,
+                    "fmaxp" => VecBinOp::Fmaxp,
+                    "fminp" => VecBinOp::Fminp,
+                    "fmaxnmp" => VecBinOp::Fmaxnmp,
+                    "fminnmp" => VecBinOp::Fminnmp,
+                    "faddp" => VecBinOp::Faddp,
+                    "frecps" => VecBinOp::Frecps,
+                    "frsqrts" => VecBinOp::Frsqrts,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm vector `{mnemonic}` is not supported"
+                        )));
+                    }
+                };
+                return Ok(ParsedStmt::Step(AsmStep::VecBin(op, a0, rd, rn, rm)));
+            }
+            if matches!(
+                mnemonic.as_str(),
+                "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp"
+            ) {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm scalar `{mnemonic}` is not supported"
+                )));
+            }
             let (rd, s0) = parse_scalar_fp_operand(ops[0], slots)?;
             let (rn, s1) = parse_scalar_fp_operand(ops[1], slots)?;
             let (rm, s2) = parse_scalar_fp_operand(ops[2], slots)?;
@@ -1699,7 +1872,10 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
                 "fmin" => FpBinOp::Fmin,
                 "fmaxnm" => FpBinOp::Fmaxnm,
                 "fminnm" => FpBinOp::Fminnm,
-                _ => FpBinOp::Fnmul,
+                "fnmul" => FpBinOp::Fnmul,
+                "frecps" => FpBinOp::Frecps,
+                "frsqrts" => FpBinOp::Frsqrts,
+                _ => unreachable!(),
             };
             Ok(AsmStep::FpBinary {
                 op,
@@ -2038,6 +2214,11 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
     Ok(ParsedStmt::Step(step))
 }
 
+#[cfg(test)]
+pub(super) fn parse_template_for_test(template: &str) -> Result<Vec<AsmStep>, CodegenError> {
+    parse_template(template, &[]).map(|(s, _)| s)
+}
+
 fn parse_cond_opt(tok: &str) -> Option<Cond> {
     match tok.trim().to_ascii_lowercase().as_str() {
         "eq" => Some(Cond::Eq),
@@ -2316,7 +2497,7 @@ fn parse_vec_mov_pair(a: &str, b: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, As
     Ok((rd, rn))
 }
 
-fn parse_imm(tok: &str, slots: &[ArgSlot]) -> Result<i128, CodegenError> {
+pub(super) fn parse_imm(tok: &str, slots: &[ArgSlot]) -> Result<i128, CodegenError> {
     let t = tok.trim().strip_prefix('#').unwrap_or(tok.trim());
     if let Some((idx, None)) = parse_placeholder(t) {
         if let Some(ArgSlot::Const(v)) = slots.get(idx) {
@@ -4327,5 +4508,492 @@ mod tests {
             .unwrap();
         bad_b.ret(&[bad_out]);
         assert!(compile_module(&bad_m, &ctx).is_err(), "mla .2d must be rejected");
+    }
+
+    #[test]
+    fn neon_float_fcvt_frecp_frsqrt_sshl_sqxtn_encodings_and_asm() {
+        use crate::enc::{
+            A64Inst, FpBinOp, FpSize, FpUnaryOp, VArr, VReg as PhysVReg, VecBinOp, VecUnOp,
+            encode, try_encode,
+        };
+
+        let (v0, v1, v2) = (PhysVReg::new(0), PhysVReg::new(1), PhysVReg::new(2));
+
+        // Verified bit-for-bit against `clang -target aarch64-apple-darwin` + `objdump -d`.
+        for (op, arr, want) in [
+            (VecUnOp::Fcvtns, VArr::S2, 0x0E21_A820),
+            (VecUnOp::Fcvtns, VArr::S4, 0x4E21_A820),
+            (VecUnOp::Fcvtns, VArr::D2, 0x4E61_A820),
+            (VecUnOp::Fcvtnu, VArr::S2, 0x2E21_A820),
+            (VecUnOp::Fcvtnu, VArr::S4, 0x6E21_A820),
+            (VecUnOp::Fcvtnu, VArr::D2, 0x6E61_A820),
+            (VecUnOp::Fcvtas, VArr::S2, 0x0E21_C820),
+            (VecUnOp::Fcvtas, VArr::S4, 0x4E21_C820),
+            (VecUnOp::Fcvtas, VArr::D2, 0x4E61_C820),
+            (VecUnOp::Fcvtau, VArr::S2, 0x2E21_C820),
+            (VecUnOp::Fcvtau, VArr::S4, 0x6E21_C820),
+            (VecUnOp::Fcvtau, VArr::D2, 0x6E61_C820),
+            (VecUnOp::Fcvtms, VArr::S2, 0x0E21_B820),
+            (VecUnOp::Fcvtms, VArr::S4, 0x4E21_B820),
+            (VecUnOp::Fcvtms, VArr::D2, 0x4E61_B820),
+            (VecUnOp::Fcvtmu, VArr::S2, 0x2E21_B820),
+            (VecUnOp::Fcvtmu, VArr::S4, 0x6E21_B820),
+            (VecUnOp::Fcvtmu, VArr::D2, 0x6E61_B820),
+            (VecUnOp::Fcvtps, VArr::S2, 0x0EA1_A820),
+            (VecUnOp::Fcvtps, VArr::S4, 0x4EA1_A820),
+            (VecUnOp::Fcvtps, VArr::D2, 0x4EE1_A820),
+            (VecUnOp::Fcvtpu, VArr::S2, 0x2EA1_A820),
+            (VecUnOp::Fcvtpu, VArr::S4, 0x6EA1_A820),
+            (VecUnOp::Fcvtpu, VArr::D2, 0x6EE1_A820),
+            (VecUnOp::Fcvtzs, VArr::S2, 0x0EA1_B820),
+            (VecUnOp::Fcvtzs, VArr::S4, 0x4EA1_B820),
+            (VecUnOp::Fcvtzs, VArr::D2, 0x4EE1_B820),
+            (VecUnOp::Fcvtzu, VArr::S2, 0x2EA1_B820),
+            (VecUnOp::Fcvtzu, VArr::S4, 0x6EA1_B820),
+            (VecUnOp::Fcvtzu, VArr::D2, 0x6EE1_B820),
+            (VecUnOp::Frecpe, VArr::S2, 0x0EA1_D820),
+            (VecUnOp::Frecpe, VArr::S4, 0x4EA1_D820),
+            (VecUnOp::Frecpe, VArr::D2, 0x4EE1_D820),
+            (VecUnOp::Frsqrte, VArr::S2, 0x2EA1_D820),
+            (VecUnOp::Frsqrte, VArr::S4, 0x6EA1_D820),
+            (VecUnOp::Frsqrte, VArr::D2, 0x6EE1_D820),
+            (VecUnOp::Frintn, VArr::S2, 0x0E21_8820),
+            (VecUnOp::Frintn, VArr::S4, 0x4E21_8820),
+            (VecUnOp::Frintn, VArr::D2, 0x4E61_8820),
+            (VecUnOp::Sqxtn, VArr::B8, 0x0E21_4820),
+            (VecUnOp::Sqxtn, VArr::B16, 0x4E21_4820),
+            (VecUnOp::Sqxtn, VArr::H4, 0x0E61_4820),
+            (VecUnOp::Sqxtn, VArr::S2, 0x0EA1_4820),
+            (VecUnOp::Uqxtn, VArr::B8, 0x2E21_4820),
+            (VecUnOp::Uqxtn, VArr::H8, 0x6E61_4820),
+            (VecUnOp::Uqxtn, VArr::S4, 0x6EA1_4820),
+        ] {
+            assert_eq!(
+                encode(&A64Inst::vec_un(op, arr, v0, v1)),
+                want,
+                "{op:?}.{arr:?} encoding mismatch"
+            );
+        }
+
+        for (op, arr, want) in [
+            (VecBinOp::Frecps, VArr::S2, 0x0E22_FC20),
+            (VecBinOp::Frecps, VArr::S4, 0x4E22_FC20),
+            (VecBinOp::Frecps, VArr::D2, 0x4E62_FC20),
+            (VecBinOp::Frsqrts, VArr::S2, 0x0EA2_FC20),
+            (VecBinOp::Frsqrts, VArr::S4, 0x4EA2_FC20),
+            (VecBinOp::Frsqrts, VArr::D2, 0x4EE2_FC20),
+            (VecBinOp::Fmax, VArr::S2, 0x0E22_F420),
+            (VecBinOp::Fmax, VArr::S4, 0x4E22_F420),
+            (VecBinOp::Fmax, VArr::D2, 0x4E62_F420),
+            (VecBinOp::Fmin, VArr::S2, 0x0EA2_F420),
+            (VecBinOp::Fmin, VArr::S4, 0x4EA2_F420),
+            (VecBinOp::Fmin, VArr::D2, 0x4EE2_F420),
+            (VecBinOp::Fmaxnm, VArr::S2, 0x0E22_C420),
+            (VecBinOp::Fmaxnm, VArr::S4, 0x4E22_C420),
+            (VecBinOp::Fmaxnm, VArr::D2, 0x4E62_C420),
+            (VecBinOp::Fminnm, VArr::S2, 0x0EA2_C420),
+            (VecBinOp::Fminnm, VArr::S4, 0x4EA2_C420),
+            (VecBinOp::Fminnm, VArr::D2, 0x4EE2_C420),
+            (VecBinOp::Fmaxp, VArr::S2, 0x2E22_F420),
+            (VecBinOp::Fmaxp, VArr::S4, 0x6E22_F420),
+            (VecBinOp::Fmaxp, VArr::D2, 0x6E62_F420),
+            (VecBinOp::Fminp, VArr::S2, 0x2EA2_F420),
+            (VecBinOp::Fminp, VArr::S4, 0x6EA2_F420),
+            (VecBinOp::Fminp, VArr::D2, 0x6EE2_F420),
+            (VecBinOp::Fmaxnmp, VArr::S2, 0x2E22_C420),
+            (VecBinOp::Fmaxnmp, VArr::S4, 0x6E22_C420),
+            (VecBinOp::Fmaxnmp, VArr::D2, 0x6E62_C420),
+            (VecBinOp::Fminnmp, VArr::S2, 0x2EA2_C420),
+            (VecBinOp::Fminnmp, VArr::S4, 0x6EA2_C420),
+            (VecBinOp::Fminnmp, VArr::D2, 0x6EE2_C420),
+            (VecBinOp::Sshl, VArr::B8, 0x0E22_4420),
+            (VecBinOp::Sshl, VArr::B16, 0x4E22_4420),
+            (VecBinOp::Sshl, VArr::H4, 0x0E62_4420),
+            (VecBinOp::Sshl, VArr::H8, 0x4E62_4420),
+            (VecBinOp::Sshl, VArr::S2, 0x0EA2_4420),
+            (VecBinOp::Sshl, VArr::S4, 0x4EA2_4420),
+            (VecBinOp::Sshl, VArr::D2, 0x4EE2_4420),
+            (VecBinOp::Ushl, VArr::B8, 0x2E22_4420),
+            (VecBinOp::Ushl, VArr::B16, 0x6E22_4420),
+            (VecBinOp::Ushl, VArr::D2, 0x6EE2_4420),
+        ] {
+            assert_eq!(
+                encode(&A64Inst::vec(op, arr, v0, v1, v2)),
+                want,
+                "{op:?}.{arr:?} encoding mismatch"
+            );
+        }
+
+        // Scalar Advanced SIMD encodings (`s`/`d`).
+        for (op, sz, want) in [
+            (FpUnaryOp::Frecpe, FpSize::S, 0x5EA1_D820),
+            (FpUnaryOp::Frecpe, FpSize::D, 0x5EE1_D820),
+            (FpUnaryOp::Frsqrte, FpSize::S, 0x7EA1_D820),
+            (FpUnaryOp::Frsqrte, FpSize::D, 0x7EE1_D820),
+            (FpUnaryOp::Fcvtns, FpSize::S, 0x5E21_A820),
+            (FpUnaryOp::Fcvtns, FpSize::D, 0x5E61_A820),
+            (FpUnaryOp::Fcvtnu, FpSize::S, 0x7E21_A820),
+            (FpUnaryOp::Fcvtnu, FpSize::D, 0x7E61_A820),
+            (FpUnaryOp::Fcvtas, FpSize::S, 0x5E21_C820),
+            (FpUnaryOp::Fcvtas, FpSize::D, 0x5E61_C820),
+            (FpUnaryOp::Fcvtau, FpSize::S, 0x7E21_C820),
+            (FpUnaryOp::Fcvtau, FpSize::D, 0x7E61_C820),
+            (FpUnaryOp::Fcvtms, FpSize::S, 0x5E21_B820),
+            (FpUnaryOp::Fcvtms, FpSize::D, 0x5E61_B820),
+            (FpUnaryOp::Fcvtmu, FpSize::S, 0x7E21_B820),
+            (FpUnaryOp::Fcvtmu, FpSize::D, 0x7E61_B820),
+            (FpUnaryOp::Fcvtps, FpSize::S, 0x5EA1_A820),
+            (FpUnaryOp::Fcvtps, FpSize::D, 0x5EE1_A820),
+            (FpUnaryOp::Fcvtpu, FpSize::S, 0x7EA1_A820),
+            (FpUnaryOp::Fcvtpu, FpSize::D, 0x7EE1_A820),
+            (FpUnaryOp::Fcvtzs, FpSize::S, 0x5EA1_B820),
+            (FpUnaryOp::Fcvtzs, FpSize::D, 0x5EE1_B820),
+            (FpUnaryOp::Fcvtzu, FpSize::S, 0x7EA1_B820),
+            (FpUnaryOp::Fcvtzu, FpSize::D, 0x7EE1_B820),
+        ] {
+            assert_eq!(
+                encode(&A64Inst::FpUnary {
+                    op,
+                    size: sz,
+                    rd: v0,
+                    rn: v1,
+                }),
+                want,
+                "scalar {op:?}.{sz:?} encoding mismatch"
+            );
+        }
+        assert_eq!(
+            encode(&A64Inst::FpBinary {
+                op: FpBinOp::Frecps,
+                size: FpSize::S,
+                rd: v0,
+                rn: v1,
+                rm: v2,
+            }),
+            0x5E22_FC20
+        );
+        assert_eq!(
+            encode(&A64Inst::FpBinary {
+                op: FpBinOp::Frecps,
+                size: FpSize::D,
+                rd: v0,
+                rn: v1,
+                rm: v2,
+            }),
+            0x5E62_FC20
+        );
+        assert_eq!(
+            encode(&A64Inst::FpBinary {
+                op: FpBinOp::Frsqrts,
+                size: FpSize::S,
+                rd: v0,
+                rn: v1,
+                rm: v2,
+            }),
+            0x5EA2_FC20
+        );
+        assert_eq!(
+            encode(&A64Inst::FpBinary {
+                op: FpBinOp::Frsqrts,
+                size: FpSize::D,
+                rd: v0,
+                rn: v1,
+                rm: v2,
+            }),
+            0x5EE2_FC20
+        );
+        assert!(
+            try_encode(&A64Inst::FpUnary {
+                op: FpUnaryOp::Frecpe,
+                size: FpSize::H,
+                rd: v0,
+                rn: v1,
+            })
+            .is_err()
+        );
+
+        // End-to-end compile through inline_asm parser + regalloc + emitter for .2s, .4s, .2d & scalar.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![
+                TypeId::V128_F32,
+                TypeId::V128_F32,
+                TypeId::V128_F64,
+                TypeId::I64,
+                TypeId::F32,
+                TypeId::F64,
+            ],
+            vec![TypeId::I64],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("asm_neon_float_suite", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (pa, pb, pd, p64, pf32, pf64) = (
+            f.params[0],
+            f.params[1],
+            f.params[2],
+            f.params[3],
+            f.params[4],
+            f.params[5],
+        );
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let v_4s = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "fmax {0:v}.4s, {1:v}.4s, {2:v}.4s\n",
+                        "fmin {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "fmaxnm {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "fminnm {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "fmaxp {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "fminp {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "frintn {0:v}.4s, {0:v}.4s\n",
+                        "frintm {0:v}.4s, {0:v}.4s\n",
+                        "frintp {0:v}.4s, {0:v}.4s\n",
+                        "frintz {0:v}.4s, {0:v}.4s\n",
+                        "frinta {0:v}.4s, {0:v}.4s\n",
+                        "frecpe {0:v}.4s, {0:v}.4s\n",
+                        "frecps {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "frsqrte {0:v}.4s, {0:v}.4s\n",
+                        "frsqrts {0:v}.4s, {0:v}.4s, {2:v}.4s\n",
+                        "fcvtns {0:v}.4s, {0:v}.4s\n",
+                        "scvtf {0:v}.4s, {0:v}.4s\n",
+                        "fcvtnu {0:v}.4s, {0:v}.4s\n",
+                        "ucvtf {0:v}.4s, {0:v}.4s\n",
+                        "fcvtas {0:v}.4s, {0:v}.4s\n",
+                        "fcvtau {0:v}.4s, {0:v}.4s\n",
+                        "fcvtms {0:v}.4s, {0:v}.4s\n",
+                        "fcvtmu {0:v}.4s, {0:v}.4s\n",
+                        "fcvtps {0:v}.4s, {0:v}.4s\n",
+                        "fcvtpu {0:v}.4s, {0:v}.4s\n",
+                        "fcvtzs {0:v}.4s, {0:v}.4s\n",
+                        "fcvtzu {0:v}.4s, {0:v}.4s\n",
+                        "sshl {0:v}.4s, {0:v}.4s, {0:v}.4s\n",
+                        "ushl {0:v}.4s, {0:v}.4s, {0:v}.4s"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I32,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pa,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pb,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::V128_I32,
+            )
+            .unwrap();
+        let v_2d = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "fmax {0:v}.2d, {1:v}.2d, {1:v}.2d\n",
+                        "fmin {0:v}.2d, {0:v}.2d, {1:v}.2d\n",
+                        "frintn {0:v}.2d, {0:v}.2d\n",
+                        "frecpe {0:v}.2d, {0:v}.2d\n",
+                        "frecps {0:v}.2d, {0:v}.2d, {1:v}.2d\n",
+                        "frsqrte {0:v}.2d, {0:v}.2d\n",
+                        "frsqrts {0:v}.2d, {0:v}.2d, {1:v}.2d\n",
+                        "fcvtns {0:v}.2d, {0:v}.2d\n",
+                        "sshl {0:v}.2d, {0:v}.2d, {0:v}.2d"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pd,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::V128_I64,
+            )
+            .unwrap();
+        let v_2s = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "fmax {0:v}.2s, {1:v}.2s, {1:v}.2s\n",
+                        "fmin {0:v}.2s, {0:v}.2s, {1:v}.2s\n",
+                        "frintn {0:v}.2s, {0:v}.2s\n",
+                        "frecpe {0:v}.2s, {0:v}.2s\n",
+                        "frecps {0:v}.2s, {0:v}.2s, {1:v}.2s\n",
+                        "frsqrte {0:v}.2s, {0:v}.2s\n",
+                        "frsqrts {0:v}.2s, {0:v}.2s, {1:v}.2s\n",
+                        "fcvtns {0:v}.2s, {0:v}.2s\n",
+                        "fcvtzs {0:v}.2s, {0:v}.2s\n",
+                        "sqxtn {0:v}.2s, {2:v}.2d\n",
+                        "uqxtn {0:v}.4h, {3:v}.4s"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: p64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v_2d,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: v_4s,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::I64,
+            )
+            .unwrap();
+        let sc_s = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "frecpe {0:s}, {1:s}\n",
+                        "frecps {0:s}, {0:s}, {1:s}\n",
+                        "frsqrte {0:s}, {0:s}\n",
+                        "frsqrts {0:s}, {0:s}, {1:s}\n",
+                        "fcvtns {0:s}, {0:s}"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I32,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pf32,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::I32,
+            )
+            .unwrap();
+        let sc_d = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "frecpe {0:d}, {1:d}\n",
+                        "frecps {0:d}, {0:d}, {1:d}\n",
+                        "frsqrte {0:d}, {0:d}\n",
+                        "frsqrts {0:d}, {0:d}, {1:d}\n",
+                        "fcvtns {0:d}, {0:d}"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::I64,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: pf64,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::I64,
+            )
+            .unwrap();
+        let sc_s64 = b.cast(Opcode::ZExt, sc_s, TypeId::I64);
+        let sum0 = b.add(v_2s, sc_s64);
+        let sum1 = b.add(sum0, sc_d);
+        b.ret(&[sum1]);
+        verify_module(&m).expect("neon float inline asm module must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled =
+            compile_module(&m, &ctx).expect("wz-arm64 must compile neon float inline asm suite");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Verify key instruction words were emitted (masking rd/rn/rm register fields).
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x4E20_F400), "missing fmax.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x4EA0_F400), "missing fmin.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4E21_8800), "missing frintn.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4E21_A800), "missing fcvtns.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4EA1_B800), "missing fcvtzs.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4EA1_D800), "missing frecpe.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x4E20_FC00), "missing frecps.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x6EA1_D800), "missing frsqrte.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFE0_FC00) == 0x4EA0_FC00), "missing frsqrts.4s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x0E21_A800), "missing fcvtns.2s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x4E61_A800), "missing fcvtns.2d");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5EA1_D800), "missing scalar frecpe s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5EE1_D800), "missing scalar frecpe d");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E21_A800), "missing scalar fcvtns s");
+        assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E61_A800), "missing scalar fcvtns d");
     }
 }

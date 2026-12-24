@@ -275,9 +275,15 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         Fmin => Some((0, 1, 0b11110, 0b110)),
         Fmaxnm => Some((0, 0, 0b11000, 0b000)),
         Fminnm => Some((0, 1, 0b11000, 0b000)),
+        Fmaxp => Some((1, 0, 0b11110, 0b110)),
+        Fminp => Some((1, 1, 0b11110, 0b110)),
+        Fmaxnmp => Some((1, 0, 0b11000, 0b000)),
+        Fminnmp => Some((1, 1, 0b11000, 0b000)),
         Fmla => Some((0, 0, 0b11001, 0b001)),
         Fmls => Some((0, 1, 0b11001, 0b001)),
         Faddp => Some((1, 0, 0b11010, 0b010)),
+        Frecps => Some((0, 0, 0b11111, 0b111)),
+        Frsqrts => Some((0, 1, 0b11111, 0b111)),
         Fcmeq => Some((0, 0, 0b11100, 0b100)),
         Fcmge => Some((1, 0, 0b11100, 0b100)),
         Fcmgt => Some((1, 1, 0b11100, 0b100)),
@@ -385,8 +391,18 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
         Frinti => (1, 1, 0b11001),
         Fcvtzs => (0, 1, 0b11011),
         Fcvtzu => (1, 1, 0b11011),
+        Fcvtns => (0, 0, 0b11010),
+        Fcvtnu => (1, 0, 0b11010),
+        Fcvtas => (0, 0, 0b11100),
+        Fcvtau => (1, 0, 0b11100),
+        Fcvtms => (0, 0, 0b11011),
+        Fcvtmu => (1, 0, 0b11011),
+        Fcvtps => (0, 1, 0b11010),
+        Fcvtpu => (1, 1, 0b11010),
         Scvtf => (0, 0, 0b11101),
         Ucvtf => (1, 0, 0b11101),
+        Frecpe => (0, 1, 0b11101),
+        Frsqrte => (1, 1, 0b11101),
         _ => unreachable!(),
     };
     c.req(matches!(arr, VArr::S2 | VArr::S4 | VArr::D2), "FP vector operation requires 2S/4S/2D");
@@ -957,38 +973,84 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
 
         // ----------------------------------------------------- FP scalar
         FpUnary { op, size, rd, rn } => {
-            let opcode = match op {
-                FpUnaryOp::Fmov => 0b000000,
-                FpUnaryOp::Fabs => 0b000001,
-                FpUnaryOp::Fneg => 0b000010,
-                FpUnaryOp::Fsqrt => 0b000011,
-                FpUnaryOp::Frintn => 0b001000,
-                FpUnaryOp::Frintp => 0b001001,
-                FpUnaryOp::Frintm => 0b001010,
-                FpUnaryOp::Frintz => 0b001011,
-                FpUnaryOp::Frinta => 0b001100,
-                FpUnaryOp::Frintx => 0b001110,
-                FpUnaryOp::Frinti => 0b001111,
+            let simd_scalar = match op {
+                FpUnaryOp::Fcvtns => Some((0, 0, 0b11010)),
+                FpUnaryOp::Fcvtnu => Some((1, 0, 0b11010)),
+                FpUnaryOp::Fcvtas => Some((0, 0, 0b11100)),
+                FpUnaryOp::Fcvtau => Some((1, 0, 0b11100)),
+                FpUnaryOp::Fcvtms => Some((0, 0, 0b11011)),
+                FpUnaryOp::Fcvtmu => Some((1, 0, 0b11011)),
+                FpUnaryOp::Fcvtps => Some((0, 1, 0b11010)),
+                FpUnaryOp::Fcvtpu => Some((1, 1, 0b11010)),
+                FpUnaryOp::Fcvtzs => Some((0, 1, 0b11011)),
+                FpUnaryOp::Fcvtzu => Some((1, 1, 0b11011)),
+                FpUnaryOp::Frecpe => Some((0, 1, 0b11101)),
+                FpUnaryOp::Frsqrte => Some((1, 1, 0b11101)),
+                _ => None,
             };
-            fp1(size.ftype(), opcode, rd, rn)
+            if let Some((u, hi, opcode)) = simd_scalar {
+                c.req(
+                    matches!(size, FpSize::S | FpSize::D),
+                    "scalar SIMD FP op requires S or D",
+                );
+                let sz = u32::from(size == FpSize::D);
+                0x5E20_0800
+                    | (u << 29)
+                    | (((hi << 1) | sz) << 22)
+                    | (opcode << 12)
+                    | (rn.hw() << 5)
+                    | rd.hw()
+            } else {
+                let opcode = match op {
+                    FpUnaryOp::Fmov => 0b000000,
+                    FpUnaryOp::Fabs => 0b000001,
+                    FpUnaryOp::Fneg => 0b000010,
+                    FpUnaryOp::Fsqrt => 0b000011,
+                    FpUnaryOp::Frintn => 0b001000,
+                    FpUnaryOp::Frintp => 0b001001,
+                    FpUnaryOp::Frintm => 0b001010,
+                    FpUnaryOp::Frintz => 0b001011,
+                    FpUnaryOp::Frinta => 0b001100,
+                    FpUnaryOp::Frintx => 0b001110,
+                    FpUnaryOp::Frinti => 0b001111,
+                    _ => unreachable!(),
+                };
+                fp1(size.ftype(), opcode, rd, rn)
+            }
         }
         FpCvt { from, to, rd, rn } => {
             c.req(from != to, "fcvt requires differing precisions");
             fp1(from.ftype(), 0b000100 | to.ftype(), rd, rn)
         }
         FpBinary { op, size, rd, rn, rm } => {
-            let opcode = match op {
-                FpBinOp::Fmul => 0b0000,
-                FpBinOp::Fdiv => 0b0001,
-                FpBinOp::Fadd => 0b0010,
-                FpBinOp::Fsub => 0b0011,
-                FpBinOp::Fmax => 0b0100,
-                FpBinOp::Fmin => 0b0101,
-                FpBinOp::Fmaxnm => 0b0110,
-                FpBinOp::Fminnm => 0b0111,
-                FpBinOp::Fnmul => 0b1000,
-            };
-            0x1E20_0800 | (size.ftype() << 22) | (rm.hw() << 16) | (opcode << 12) | (rn.hw() << 5) | rd.hw()
+            if matches!(op, FpBinOp::Frecps | FpBinOp::Frsqrts) {
+                c.req(
+                    matches!(size, FpSize::S | FpSize::D),
+                    "scalar frecps/frsqrts requires S or D",
+                );
+                let a = u32::from(op == FpBinOp::Frsqrts);
+                let sz = u32::from(size == FpSize::D);
+                0x5E20_0400
+                    | (((a << 1) | sz) << 22)
+                    | (rm.hw() << 16)
+                    | (0b11111 << 11)
+                    | (rn.hw() << 5)
+                    | rd.hw()
+            } else {
+                let opcode = match op {
+                    FpBinOp::Fmul => 0b0000,
+                    FpBinOp::Fdiv => 0b0001,
+                    FpBinOp::Fadd => 0b0010,
+                    FpBinOp::Fsub => 0b0011,
+                    FpBinOp::Fmax => 0b0100,
+                    FpBinOp::Fmin => 0b0101,
+                    FpBinOp::Fmaxnm => 0b0110,
+                    FpBinOp::Fminnm => 0b0111,
+                    FpBinOp::Fnmul => 0b1000,
+                    _ => unreachable!(),
+                };
+                0x1E20_0800 | (size.ftype() << 22) | (rm.hw() << 16) | (opcode << 12) | (rn.hw() << 5) | rd.hw()
+            }
         }
         FpTernary {
             op,
