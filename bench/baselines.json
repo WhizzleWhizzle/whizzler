@@ -29,17 +29,96 @@
     "bfs_maze": {
       "median_ms": 68.3,
       "max_median_ms": 76.0,
-      "min_vs_llvm": 1.40
+      "min_vs_llvm": 1.4
     },
     "levenshtein": {
       "median_ms": 163.62,
       "max_median_ms": 182.0,
-      "min_vs_llvm": 2.40
+      "min_vs_llvm": 2.4
     },
     "helix_cold_release": {
       "elapsed_s": 34.72,
       "max_elapsed_s": 42.0,
       "max_llvm_fallbacks": 0
+    },
+    "flagship_crates": {
+      "commit": "b612093",
+      "host": "Apple M4 Pro (14 cores, 24 GB RAM, macOS 27.2.1, aarch64-apple-darwin)",
+      "total_crates": 501,
+      "total_cargo_release_s": 113.82,
+      "total_whizzler_release_s": 52.76,
+      "total_cargo_debug_s": 41.34,
+      "total_whizzler_debug_s": 37.37,
+      "projects": {
+        "serde_json": {
+          "label": "`serde_json` bench (`serde-rs/json-benchmark`)",
+          "ref": "HEAD",
+          "crates": 51,
+          "cargo_release_s": 16.09,
+          "whizzler_release_s": 15.38,
+          "max_whizzler_release_s": 19.0,
+          "replay_s": 0.01,
+          "replay_speedup": 1935.4,
+          "cargo_debug_s": 12.86,
+          "whizzler_debug_s": 14.71,
+          "cargo_release_mb": 1.54,
+          "whizzler_release_mb": 1.62,
+          "cargo_debug_mb": 4.04,
+          "whizzler_debug_mb": 4.05,
+          "llvm_fallbacks": 0
+        },
+        "ripgrep": {
+          "label": "`ripgrep`",
+          "ref": "16.0.0",
+          "crates": 46,
+          "cargo_release_s": 8.58,
+          "whizzler_release_s": 5.21,
+          "max_whizzler_release_s": 6.5,
+          "replay_s": 0.01,
+          "replay_speedup": 663.6,
+          "cargo_debug_s": 4.28,
+          "whizzler_debug_s": 3.04,
+          "cargo_release_mb": 6.74,
+          "whizzler_release_mb": 6.23,
+          "cargo_debug_mb": 16.12,
+          "whizzler_debug_mb": 15.45,
+          "llvm_fallbacks": 0
+        },
+        "just": {
+          "label": "`just`",
+          "ref": "1.59.0",
+          "crates": 109,
+          "cargo_release_s": 40.79,
+          "whizzler_release_s": 11.3,
+          "max_whizzler_release_s": 14.0,
+          "replay_s": 0.01,
+          "replay_speedup": 3097.6,
+          "cargo_debug_s": 7.91,
+          "whizzler_debug_s": 6.94,
+          "cargo_release_mb": 5.12,
+          "whizzler_release_mb": 7.12,
+          "cargo_debug_mb": 27.01,
+          "whizzler_debug_mb": 27.21,
+          "llvm_fallbacks": 0
+        },
+        "bat": {
+          "label": "`bat`",
+          "ref": "v0.27.0",
+          "crates": 295,
+          "cargo_release_s": 48.36,
+          "whizzler_release_s": 20.87,
+          "max_whizzler_release_s": 25.0,
+          "replay_s": 0.03,
+          "replay_speedup": 1453.3,
+          "cargo_debug_s": 16.29,
+          "whizzler_debug_s": 12.68,
+          "cargo_release_mb": 6.85,
+          "whizzler_release_mb": 9.33,
+          "cargo_debug_mb": 36.99,
+          "whizzler_debug_mb": 37.19,
+          "llvm_fallbacks": 0
+        }
+      }
     }
   }
 }

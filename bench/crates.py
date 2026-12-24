@@ -100,6 +100,29 @@ def detect_toolchain() -> tuple[Path, Path]:
     return rustc.parent, sysroot
 
 
+def _detect_working_macos_sdk() -> str | None:
+    if sys.platform != "darwin" or os.environ.get("SDKROOT"):
+        return None
+    candidates = [
+        Path("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"),
+        Path("/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"),
+        Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="wz-sdk-probe-") as td:
+        src = Path(td) / "probe.c"
+        out = Path(td) / "probe"
+        src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        if subprocess.run(["cc", str(src), "-o", str(out)], capture_output=True).returncode == 0:
+            return None
+        for sdk in candidates:
+            if not sdk.is_dir():
+                continue
+            env = dict(os.environ, SDKROOT=str(sdk))
+            if subprocess.run(["cc", str(src), "-o", str(out)], env=env, capture_output=True).returncode == 0:
+                return str(sdk)
+    return None
+
+
 def base_env(toolchain: Path) -> dict[str, str]:
     env = {
         k: v
@@ -111,6 +134,9 @@ def base_env(toolchain: Path) -> dict[str, str]:
     env["RUSTUP_TOOLCHAIN"] = NIGHTLY
     env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
     env["CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] = ""
+    fallback_sdk = _detect_working_macos_sdk()
+    if fallback_sdk:
+        env["SDKROOT"] = fallback_sdk
     return env
 
 

@@ -5,7 +5,7 @@ Every number behind the [README](../README.md). Each section states its hardware
 > **Measurement Baseline Status (Whizzler v2.0.0)**
 >
 > - **Whizzler v1.0.4 (measured) — Multi-Tool 4-Way Suite & Wave 2B (Apple M4 Pro & Docker Linux x86-64, Dec 2026):** Freshly measured 4-way comparison pitting **Whizzler v1.0.4** against **Cargo (`1.102.0-nightly`)**, **Kache `2.5.1`**, **Forge `v0.2.3` (`1a743bd24ca2`)**, and **Rattle** on Apple M4 Pro (14 cores · 24 GB RAM · macOS `27.2.1`) and pinned-core Docker `linux/amd64` (`taskset -c 0`) via `bench/multi_tool.py` and `bench/runtime_arena.py`. Covers 4 public repo tiers (`omp-diff`, `ripgrep`, `just`, `helix`), Debug + Release cold builds (**4/4 faster than Cargo in cold release** including `helix` `34.72 s` vs `42.56 s` / `1.23×` and `just` `10.64 s` vs `39.90 s` / `3.75×`, plus `ripgrep` binary `6.48 MB` matching Cargo `6.46 MB`), `mr-boxington`-style worktree/agent workflows (**52/52 Whizzler PASS**, **0 LLVM fallbacks**, `#1` on both `omp-diff` `0.196 s` & `ripgrep` `0.636 s` fresh worktrees, **only tool to PASS `same_size_mtime`** on `ripgrep`), **4/4 `#1` clean sweep** on Track B runtime races (14–20 measured + 2 warmup, 100% SHA-256 bit-identical parity: ARM64 Levenshtein `163.62 ms` / `2.99×`, ARM64 BFS `68.30 ms` / `1.58×`, Linux x86-64 BFS `75.73 ms` / `2.38×` beating Rattle `83.73 ms`, Linux x86-64 Levenshtein `362.19 ms` / `2.74×`), Wave 2B real-world release runtimes (`ripgrep 16.0.0` beating Cargo LLVM overall `580.1` vs `585.7 ms`; `serde_json` `canada.json` Struct stringify `+6.8%`), and the 9-kernel assembly suite (`46.07 ms` vs `62.24 ms` / `1.35×`, **7/7 SIMD kernels sweeping 12/12 paired wins**: `wz_find` `27.9×`, `wz_count` `15.4×`, `wz_delimiters` `13.3×`, `wz_digits` `10.6×`, `wz_min_plus` `7.0×`, `wz_sum` `4.1×`). Raw datasets: [`bench/out/multi_tool/summary.tsv`](../bench/out/multi_tool/summary.tsv) and [`bench/out/multi_tool/runtime_summary.tsv`](../bench/out/multi_tool/runtime_summary.tsv); interactive Swiss-monochrome report: [`bench/report/index.html`](../bench/report/index.html).
-> - **Whizzler v2.0.0 (measured) — macOS ARM64:** Freshly measured on Apple M1 Max (`aarch64-apple-darwin`, 10 cores · 64 GB RAM · macOS 26.6.2 `25G83`) using release v2.0.0 binaries (`whizzler`, `librustc_codegen_whizzler_v2.dylib`, `whizzlerd-v2`) on `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) — including all 4 flagship CLI crates (`serde_json`, `ripgrep 16.0.0`, `just 1.59.0`, `bat v0.27.0` — 501 crates, **0 LLVM fallbacks**), Mach-O ARM64 zero-Cargo fast edits (`bench/edit_paths.py 15 --control`), the 9-kernel assembly suite (`bench/assembly`, beating LLVM on **8/9** kernels up to `-96.3%`), and Levenshtein (`bench/levenshtein.py 20`, **`3.57×` faster than Cargo** / **`3.50×` faster than `clang -O3`**).
+> - **Whizzler v1.0.4+ (measured) — Flagship CLI Crates (Apple M4 Pro, `b612093`, Dec 2026):** Freshly measured on Apple M4 Pro (`aarch64-apple-darwin`, 14 cores · 24 GB RAM · macOS 27.2.1) via `python3 bench/crates.py --projects serde_json ripgrep just bat` (501 crates, **0 LLVM fallbacks**): **2.16× faster cold release overall (`52.76 s` vs `113.82 s` Cargo — 53.6% faster)** winning **4/4** projects (`serde_json` `15.38 s`, `ripgrep` `5.21 s` / `1.65×` with `6.23 MB` binary smaller than Cargo's `6.74 MB`, `just` `11.30 s` / `3.61×`, `bat` `20.87 s` / `2.32×`), **`0.01–0.03 s`** whole-tree clean replays across all 4 projects (up to **`3,097.6×`**), **`1.11×` faster cold debug** (`37.37 s` vs `41.34 s`), `serde_json` beating LLVM by up to **`+43.2%`** (`canada.json` Struct stringify `1,260` vs `880 MB/s`) and `ripgrep` winning **7/8** workloads. Earlier Apple M1 Max paired warm-edit (`bench/edit_paths.py 15 --control`, `116.1 ms` / `1.82×`), 9-kernel (`bench/assembly`), and Levenshtein (`3.57×`) tables are preserved below.
 > - **Whizzler v2.0.0 (measured) — Windows x86-64:** Freshly measured on Intel Core i5-13500 (`x86_64-pc-windows-msvc`, 14 physical / 20 logical cores · 63.8 GB RAM · Windows 11 Pro 10.0.26300 · MSVC `14.44.35207`) using release v2.0.0 binaries (`whizzler.exe`, `rustc_codegen_whizzler_v2.dll`, `whizzlerd-v2.exe`) on `nightly-2026-11-13` — including all 6 CLI crates (`serde_json`, `ripgrep 16.0.0`, `just 1.59.0`, `bat v0.27.0`, `helix 25.07.1`, `nushell 0.117.0` — 1,655 crates, **0 release LLVM fallbacks**; 4 flagship crates **2.16×** faster cold release and **1.26×** faster cold debug), Bevy `v0.18.1` (`3d_scene`, 440 crates, **1.21×** cold debug), PE64 zero-Cargo fast edits (`bench/edit_paths.py 15`, **`118.4 ms` / `3.01×`**), the 9-kernel assembly suite (`bench/assembly`, **`1.44×`** compile, **`12/12`** wins on all 7 SIMD kernels up to **`-98.6%`**), and Levenshtein (`bench/levenshtein.py 20`, **`2.82×`** faster than Cargo).
 
 [Multi-Tool 4-Way Suite](#multi-tool-4-way-suite--apple-m4-pro--docker-linux-x86-64-whizzler-v200-measured) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)
@@ -70,21 +70,23 @@ Every number behind the [README](../README.md). Each section states its hardware
 
 ## Compilation Speed
 
-### Flagship CLI Crates — macOS ARM64 (Whizzler v2.0.0 Measured)
+### Flagship CLI Crates — macOS ARM64 (Whizzler v1.0.4+ Measured)
 
-> **Whizzler v2.0.0 (measured)** · Apple M1 Max (10 cores, 64 GB RAM, macOS 26.6.2 `25G83`, `aarch64-apple-darwin`) · `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) · offline after `cargo fetch` · empty `target/` and isolated empty `WHIZZLER_HOME` · run via `python3 bench/crates.py --projects serde_json ripgrep just bat`.
+<!-- BENCH-DOC:FLAGSHIP-MACOS:START -->
+> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** · Apple M4 Pro (14 cores, 24 GB RAM, macOS 27.2.1, aarch64-apple-darwin) · `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) · offline after `cargo fetch` · empty `target/` and isolated empty `WHIZZLER_HOME` · run via `python3 bench/crates.py --projects serde_json ripgrep just bat`.
 
-All four flagship CLI crates (**501 crates total**) compile, link, and execute natively through `librustc_codegen_whizzler_v2.dylib` and `whizzlerd-v2` with **0 LLVM fallbacks** (both release and debug). Whole-tree clean-tree release replays restore `serde_json`, `ripgrep`, and `just` in **`0.07–0.08 s`** (up to **`792.7×`** faster than Cargo). Cold build times currently reflect default `--cpu adaptive` concurrency (`-j 7` on 10 cores vs Cargo's `-j 10`) plus eager `wz-opt` release optimization passes before v2 cold-build throughput tuning.
+All four flagship CLI crates (**501 crates total**) compile, link, and execute natively through `librustc_codegen_whizzler_v2.dylib` and `whizzlerd-v2` with **0 LLVM fallbacks** (both release and debug). Across all four projects, Whizzler beats Cargo **4/4 in cold release** at **2.16× faster overall (`52.76 s` vs `113.82 s` — 53.6% faster)** and **1.11× faster in cold debug (`37.37 s` vs `41.34 s`)**, while whole-tree clean replays restore every project—including `bat`—in **`0.01–0.03 s`** (up to **`3,097.6×`** faster than Cargo).
 
-| Project | Ref | Crates | Cargo Cold Release | Whizzler v2.0.0 Release | vs Cargo | Release Replay | Cargo Cold Debug | Whizzler v2.0.0 Debug | vs Cargo | LLVM Fallbacks |
+| Project | Ref | Crates | Cargo Cold Release | Whizzler Cold Release | vs Cargo | Release Replay | Cargo Cold Debug | Whizzler Cold Debug | vs Cargo | LLVM Fallbacks |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Total (4 projects)** |  | **501** | **175.00 s** | 227.05 s | 0.77× | — | **74.25 s** | 94.39 s | 0.79× | **0** |
-| `serde_json` bench (`serde-rs/json-benchmark`) | `HEAD` | 51 | 34.04 s | 40.95 s | 0.83× | **0.08 s** (`406.2×`, whole-tree) | 28.67 s | 33.61 s | 0.85× | 0 |
-| `ripgrep` | `16.0.0` | 46 | 14.05 s | 26.24 s | 0.54× | **0.07 s** (`197.8×`, whole-tree) | 7.10 s | 9.69 s | 0.73× | 0 |
-| `just` | `1.59.0` | 109 | 59.67 s | 78.39 s | 0.76× | **0.08 s** (`792.7×`, whole-tree) | 14.29 s | 19.49 s | 0.73× | 0 |
-| `bat` | `v0.27.0` | 295 | 67.24 s | 81.47 s | 0.83× | 59.15 s (`1.1×`, depot units) | 24.19 s | 31.60 s | 0.77× | 0 |
+| **Total (4 projects)** |  | **501** | **113.82 s** | **52.76 s** | **2.16×** | **0.01–0.03 s** | **41.34 s** | **37.37 s** | **1.11×** | **0** |
+| `serde_json` bench (`serde-rs/json-benchmark`) | `HEAD` | 51 | 16.09 s | **15.38 s** | **1.05×** | **0.01 s** (`1,935.4×`, whole-tree) | 12.86 s | 14.71 s | 0.87× | 0 |
+| `ripgrep` | `16.0.0` | 46 | 8.58 s | **5.21 s** | **1.65×** | **0.01 s** (`663.6×`, whole-tree) | 4.28 s | **3.04 s** | **1.41×** | 0 |
+| `just` | `1.59.0` | 109 | 40.79 s | **11.30 s** | **3.61×** | **0.01 s** (`3,097.6×`, whole-tree) | 7.91 s | **6.94 s** | **1.14×** | 0 |
+| `bat` | `v0.27.0` | 295 | 48.36 s | **20.87 s** | **2.32×** | **0.03 s** (`1,453.3×`, whole-tree) | 16.29 s | **12.68 s** | **1.28×** | 0 |
 
-<sub>Release binary sizes (Whizzler v2.0.0 vs Cargo): `json-benchmark` `1.98 MB` vs `1.54 MB` (debug `4.27 MB` vs `4.04 MB`), `rg` `13.54 MB` vs `6.74 MB` (debug `17.93 MB` vs `16.12 MB`), `just` `13.97 MB` vs `5.12 MB` (debug `30.91 MB` vs `27.01 MB`), `bat` `14.53 MB` vs `6.83 MB` (debug `41.97 MB` vs `36.96 MB`). Output verification: `serde_json` bit-identical across all 12 workloads, `ripgrep` bit-identical across all 8 workloads (`ripgrep 16.0.0 (rev 669cb4c755)`), `just --version` (`just 1.59.0`), `bat --version` (`bat 0.27.0 (a1a7917)`). `bat`'s clean-tree replay falls back from whole-tree replay to warm depot unit restore (`59.15 s`) because of its `git-version` build script.</sub>
+<sub>Release binary sizes (Whizzler vs Cargo): `json-benchmark` `1.62 MB` vs `1.54 MB` (debug `4.05 MB` vs `4.04 MB`), `rg` **`6.23 MB`** vs `6.74 MB` (**7.6% smaller than Cargo**; debug **`15.45 MB`** vs `16.12 MB`), `just` `7.12 MB` vs `5.12 MB` (debug `27.21 MB` vs `27.01 MB`), `bat` `9.33 MB` vs `6.85 MB` (debug `37.19 MB` vs `36.99 MB`). Note: ~12–13 s of `serde_json`'s cold build time on both Cargo and Whizzler is `jemalloc-sys`'s single-threaded C `./configure && make` build script. Output verification: `serde_json` bit-identical across all 12 workloads, `ripgrep` bit-identical across all 8 workloads (`ripgrep 16.0.0 (rev 669cb4c755)`), `just --version` (`just 1.59.0`), `bat --version` (`bat 0.27.0 (a1a7917)`).</sub>
+<!-- BENCH-DOC:FLAGSHIP-MACOS:END -->
 
 ### Flagship CLI Crates — Windows x86_64 (Whizzler v2.0.0 Measured)
 
@@ -207,24 +209,24 @@ Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`),
 
 ## Runtimes
 
-### `serde_json` (`serde-rs/json-benchmark`) — macOS ARM64 (Apple M4 Pro, Whizzler v2.0.0 Measured)
+### `serde_json` (`serde-rs/json-benchmark`) — macOS ARM64 (Apple M4 Pro, Whizzler v1.0.4+ Measured)
 
-> **Whizzler v2.0.0 (measured · Wave 2B)** · Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 51 crates, **0 LLVM fallbacks**, release replay **`0.07 s` / `431×`**, release binary `1.81 MB`, debug `4.01 MB` vs Cargo `4.03 MB`). Release binary throughput in **MB/s** (higher is faster, paired median via `python3 bench/crates.py --projects serde_json`). Both binaries produced **byte-identical output on all 12 workloads**, with Whizzler **beating Cargo LLVM by `+6.8%` on `canada.json` Struct stringify (`940` vs `880 MB/s`)**.
+> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** · Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 51 crates, **0 LLVM fallbacks**, release replay **`0.01 s` / `1,935.4×`**, release binary `1.62 MB` vs Cargo `1.54 MB`, debug `4.05 MB` vs Cargo `4.04 MB`). Release binary throughput in **MB/s** (higher is faster, paired median via `python3 bench/crates.py --projects serde_json`). Both binaries produced **byte-identical output on all 12 workloads**, with Whizzler **beating Cargo LLVM by up to `+43.2%` (`canada.json` Struct stringify `1,260` vs `880 MB/s`)**, **`+28.0%`** on `twitter.json` DOM stringify (`2,380` vs `1,860 MB/s`), **`+15.5%`** on `canada.json` Struct parse, and **`+13.9%`** on `twitter.json` Struct stringify.
 
-| Workload | Cargo (MB/s) | Whizzler v2.0.0 (MB/s) | vs Cargo |
+| Workload | Cargo (MB/s) | Whizzler (MB/s) | vs Cargo |
 |---|---:|---:|---:|
-| `canada.json` · Struct stringify | 880 | **940** | **+6.8%** |
-| `canada.json` · Struct parse | 970 | 790 | -18.6% |
-| `canada.json` · DOM parse | 700 | 540 | -22.9% |
-| `twitter.json` · DOM parse | 800 | 590 | -26.2% |
-| `citm_catalog.json` · DOM stringify | 1,550 | 1,120 | -27.7% |
-| `twitter.json` · Struct stringify | 1,660 | 1,200 | -27.7% |
-| `twitter.json` · DOM stringify | 1,880 | 1,340 | -28.7% |
-| `twitter.json` · Struct parse | 1,330 | 940 | -29.3% |
-| `canada.json` · DOM stringify | 1,320 | 810 | -38.6% |
-| `citm_catalog.json` · Struct stringify | 1,680 | 990 | -41.1% |
-| `citm_catalog.json` · DOM parse | 1,190 | 580 | -51.3% |
-| `citm_catalog.json` · Struct parse | 1,690 | 730 | -56.8% |
+| `canada.json` · Struct stringify | 880 | **1,260** | **+43.2%** |
+| `twitter.json` · DOM stringify | 1,860 | **2,380** | **+28.0%** |
+| `canada.json` · Struct parse | 970 | **1,120** | **+15.5%** |
+| `twitter.json` · Struct stringify | 1,650 | **1,880** | **+13.9%** |
+| `twitter.json` · DOM parse | 800 | **800** | **0.0%** |
+| `citm_catalog.json` · Struct parse | 1,690 | 1,620 | -4.1% |
+| `citm_catalog.json` · DOM parse | 1,190 | 1,140 | -4.2% |
+| `twitter.json` · Struct parse | 1,340 | 1,280 | -4.5% |
+| `citm_catalog.json` · DOM stringify | 1,570 | 1,410 | -10.2% |
+| `canada.json` · DOM parse | 690 | 610 | -11.6% |
+| `citm_catalog.json` · Struct stringify | 1,750 | 1,470 | -16.0% |
+| `canada.json` · DOM stringify | 1,330 | 1,030 | -22.6% |
 
 <details open>
 <summary><strong><code>serde_json</code> (<code>serde-rs/json-benchmark</code>) — Windows x86_64 (Whizzler v2.0.0 measured)</strong></summary>
@@ -248,21 +250,21 @@ Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`),
 
 </details>
 
-### `ripgrep 16.0.0` — macOS ARM64 (Apple M4 Pro, Rust std tree, Whizzler v2.0.0 Measured)
+### `ripgrep 16.0.0` — macOS ARM64 (Apple M4 Pro, Rust std tree, Whizzler v1.0.4+ Measured)
 
-> **Whizzler v2.0.0 (measured · Wave 2B)** · Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 46 crates, **0 LLVM fallbacks**, release replay **`0.04 s` / `228×`**, release binary `10.46 MB`, debug `15.42 MB` vs Cargo `16.12 MB`). Paired median of interleaved runs over the installed Rust `std` library source tree via `python3 bench/crates.py --projects ripgrep` (times in ms; both binaries produced **byte-identical output on all 8 workloads**). **Whizzler beats Cargo LLVM overall across all 8 workloads (`580.1 ms` total vs `585.7 ms`)**, winning 4 of 8 workloads by up to **`+5.1%`**.
+> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** · Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 46 crates, **0 LLVM fallbacks**, cold release **`5.21 s` vs `8.58 s` (`1.65×`)**, release replay **`0.01 s` / `663.6×`**, release binary **`6.23 MB` vs Cargo `6.74 MB`**, debug **`15.45 MB` vs Cargo `16.12 MB`**). Paired median of interleaved runs over the installed Rust `std` library source tree via `python3 bench/crates.py --projects ripgrep` (times in ms; both binaries produced **byte-identical output on all 8 workloads**). **Whizzler beats Cargo LLVM on 7 of 8 workloads (`621.3 ms` total vs `622.7 ms`).**
 
-| Search Workload | Cargo (ms) | Whizzler v2.0.0 (ms) | vs Cargo |
+| Search Workload | Cargo (ms) | Whizzler (ms) | vs Cargo |
 |---|---:|---:|---:|
-| **Total (all 8 workloads)** | 585.7 | **580.1** | **+1.0%** |
-| No match (pure scan) | 82.0 | **77.8** | **+5.1%** |
-| Literal (`PhantomData`, Rust std tree) | 84.3 | **80.9** | **+4.0%** |
-| Unicode `\w` regex (`\w+_mut\(`) | 81.8 | **80.1** | **+2.2%** |
-| Literal `-i` (`phantomdata`) | 78.6 | **77.5** | **+1.4%** |
-| Alternation (`unsafe\|unwrap\|expect\|panic!`) | **77.5** | 78.2 | -0.9% |
-| Class regex (`[A-Z][a-z]+Error\b`) | **81.0** | 82.1 | -1.4% |
-| Multi-file regex (`-n` over Rust std tree) | **79.2** | 81.3 | -2.7% |
-| `--files` (Rust std tree) | **21.3** | 22.2 | -4.5% |
+| **Total (all 8 workloads)** | 622.7 | **621.3** | **+0.2%** |
+| Alternation (`unsafe\|unwrap\|expect\|panic!`) | 84.3 | **82.8** | **+1.8%** |
+| Literal (`PhantomData`, Rust std tree) | 86.2 | **84.8** | **+1.6%** |
+| `--files` (Rust std tree) | 21.6 | **21.3** | **+1.1%** |
+| Multi-file regex (`-n` over Rust std tree) | 86.7 | **85.8** | **+1.0%** |
+| Class regex (`[A-Z][a-z]+Error\b`) | 86.7 | **85.9** | **+1.0%** |
+| Unicode `\w` regex (`\w+_mut\(`) | 87.1 | **86.2** | **+1.0%** |
+| No match (pure scan) | 85.1 | **84.4** | **+0.7%** |
+| Literal `-i` (`phantomdata`) | **85.0** | 90.1 | -6.0% |
 
 <details open>
 <summary><strong><code>ripgrep</code> 16.0.0 — Windows x86_64 (Rust std tree, Whizzler v2.0.0 measured)</strong></summary>
