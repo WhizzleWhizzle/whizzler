@@ -123,8 +123,12 @@ impl Shelf {
         Shelf { toolchains_dir: rustup_home.map(|h| h.join(RUSTUP_TOOLCHAINS_DIR)), listed: OnceCell::new() }
     }
 
+    fn unpacked(&self, name: &str) -> Option<InstalledToolchain> {
+        self.toolchains_dir.as_deref().and_then(|dir| unpacked_toolchain(dir, name, host_triple()))
+    }
+
     fn holding(&self, name: &str) -> Option<InstalledToolchain> {
-        if let Some(found) = self.toolchains_dir.as_deref().and_then(|dir| unpacked_toolchain(dir, name, host_triple())) {
+        if let Some(found) = self.unpacked(name) {
             return Some(found);
         }
         let listed = self.listed.get_or_init(|| list_toolchains(RUSTUP_ASK_SPAN));
@@ -160,6 +164,33 @@ fn pick_reads_marker(word: Option<&str>, rustup_here: bool) -> bool {
     rustup_here && word.is_none_or(|w| FLOATING_CHANNELS.contains(&w))
 }
 
+/// Fast path when a named toolchain is requested, `rustup` is present on `env`'s
+/// `PATH`, and the toolchain is already unpacked under `$RUSTUP_HOME/toolchains/`,
+/// avoiding a `rustup toolchain list -v` subprocess.
+fn fast_named_pick(
+    wish: Option<&(String, String)>,
+    plugin: Option<&Path>,
+    shelf: &Shelf,
+    env: &ConductorEnv,
+) -> Option<(String, String, InstalledToolchain)> {
+    let (word, source) = wish?;
+    find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT))?;
+    if !FLOATING_CHANNELS.contains(&word.as_str()) {
+        let listed = shelf.unpacked(word)?;
+        return Some((word.clone(), source.clone(), listed));
+    }
+    if let Some(marker) = plugin.and_then(read_vv_marker).map(|m| m.toolchain) {
+        let same_channel = marker.strip_prefix(word.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        let fits = same_channel || (word == "stable" && marker.starts_with(|c: char| c.is_ascii_digit()));
+        if fits {
+            let listed = shelf.unpacked(&marker)?;
+            return Some((marker, format!("{source} via {SOURCE_MARKER}"), listed));
+        }
+    }
+    let listed = shelf.unpacked(word)?;
+    Some((word.clone(), source.clone(), listed))
+}
+
 fn chosen(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, file_want: Option<Want>, remember: Remember) -> Result<ToolchainPick, Said> {
     let wish = match wish_of(ctx, env, file_want) {
         Some(Wish { want: Want::Dir(dir), source }) => return dir_toolchain(ctx, env, &dir, source, remember),
@@ -167,34 +198,39 @@ fn chosen(ctx: &Ctx, env: &ConductorEnv, plugin: Option<&Path>, file_want: Optio
         None => None,
     };
     let shelf = Shelf::of(env);
-    let rustup_here = find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT)).or_else(|| find_program("rustup")).is_some();
-    let installed = |name: &str| rustup_here && shelf.holding(name).is_some();
-    let (name, source) = match wish {
-        Some((word, source)) => {
-            let marker = pick_reads_marker(Some(&word), rustup_here)
-                .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
-                .flatten();
-            match marker_steer(Some(&word), marker.as_deref(), &installed) {
-                Some(pinned) => (pinned, format!("{source} via {SOURCE_MARKER}")),
-                None if !rustup_here && !source.starts_with('+') => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
-                None => (word, source),
+    let (name, source, listed) = if let Some(hit) = fast_named_pick(wish.as_ref(), plugin, &shelf, env) {
+        hit
+    } else {
+        let rustup_here = find_on_path("rustup", env.get(names::PATH), env.get(names::PATHEXT)).or_else(|| find_program("rustup")).is_some();
+        let installed = |name: &str| rustup_here && shelf.holding(name).is_some();
+        let (name, source) = match wish {
+            Some((word, source)) => {
+                let marker = pick_reads_marker(Some(&word), rustup_here)
+                    .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
+                    .flatten();
+                match marker_steer(Some(&word), marker.as_deref(), &installed) {
+                    Some(pinned) => (pinned, format!("{source} via {SOURCE_MARKER}")),
+                    None if !rustup_here && !source.starts_with('+') => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
+                    None => (word, source),
+                }
             }
-        }
-        None => {
-            let marker = pick_reads_marker(None, rustup_here)
-                .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
-                .flatten();
-            match marker_steer(None, marker.as_deref(), &installed) {
-                Some(pinned) => (pinned, SOURCE_MARKER.to_string()),
-                None => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
+            None => {
+                let marker = pick_reads_marker(None, rustup_here)
+                    .then(|| plugin.and_then(read_vv_marker).map(|m| m.toolchain))
+                    .flatten();
+                match marker_steer(None, marker.as_deref(), &installed) {
+                    Some(pinned) => (pinned, SOURCE_MARKER.to_string()),
+                    None => return from_path_rustc(ctx, env, SOURCE_PATH_RUSTC.to_string(), remember),
+                }
             }
+        };
+        if !rustup_here {
+            return Err(lines::toolchain_unusable(&name, "rustup is not installed, so a named toolchain cannot be found"));
         }
-    };
-    if !rustup_here {
-        return Err(lines::toolchain_unusable(&name, "rustup is not installed, so a named toolchain cannot be found"));
-    }
-    let Some(listed) = shelf.holding(&name) else {
-        return Err(lines::toolchain_unusable(&name, &format!("it is not installed (rustup toolchain install {name})")));
+        let Some(listed) = shelf.holding(&name) else {
+            return Err(lines::toolchain_unusable(&name, &format!("it is not installed (rustup toolchain install {name})")));
+        };
+        (name, source, listed)
     };
     let mut named_env = env.clone();
     named_env.set(names::RUSTUP_TOOLCHAIN, &name);
@@ -439,6 +475,57 @@ mod tests {
         std::fs::create_dir_all(real.parent().unwrap()).unwrap();
         std::fs::write(&real, b"").unwrap();
         assert_eq!(resolve_sysroot_rustc(proxy, &sysroot), real);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_named_pick_requires_rustup_on_env_path_and_resolves_unpacked_toolchain() {
+        let dir = scratch("fast-pick");
+        let host = host_triple();
+        let exact = format!("nightly-2026-11-13-{host}");
+        let rustc = sysroot_bin(&dir.join(&exact)).join(exe_leaf("rustc"));
+        std::fs::create_dir_all(rustc.parent().unwrap()).unwrap();
+        std::fs::write(&rustc, b"").unwrap();
+        let shelf = Shelf { toolchains_dir: Some(dir.clone()), listed: OnceCell::new() };
+
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_rustup = bin_dir.join(exe_leaf("rustup"));
+        std::fs::write(&fake_rustup, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env_with_rustup = ConductorEnv::seeded_with([(names::PATH.into(), bin_dir.clone().into_os_string())]);
+        let env_without_rustup = ConductorEnv::seeded_with([(names::PATH.into(), dir.join("empty-bin").into_os_string())]);
+
+        // Without `rustup` on `env`'s `PATH`, fast_named_pick must decline so callers fail
+        // closed on `+toolchain` or stay on hermetic PATH `rustc`.
+        let wish = ("nightly-2026-11-13".to_string(), "+nightly-2026-11-13".to_string());
+        assert!(fast_named_pick(Some(&wish), None, &shelf, &env_without_rustup).is_none());
+
+        // Exact named wish resolves directly from `$RUSTUP_HOME/toolchains` when `rustup` is on PATH.
+        let (name, source, tc) = fast_named_pick(Some(&wish), None, &shelf, &env_with_rustup).expect("fast hit");
+        assert_eq!(name, "nightly-2026-11-13");
+        assert_eq!(source, "+nightly-2026-11-13");
+        assert_eq!(tc.name, exact);
+
+        // Floating wish with matching plugin marker steers directly to the unpacked pinned toolchain.
+        let plugin = dir.join("plugin.dylib");
+        crate::toolfacts::plugin_file::write_vv_marker(&plugin, "rustc 1.99.0-nightly\n", "nightly-2026-11-13").unwrap();
+        let float_wish = ("nightly".to_string(), "rust-toolchain file".to_string());
+        assert!(fast_named_pick(Some(&float_wish), Some(&plugin), &shelf, &env_without_rustup).is_none());
+        let (name, source, tc) = fast_named_pick(Some(&float_wish), Some(&plugin), &shelf, &env_with_rustup).expect("steered hit");
+        assert_eq!(name, "nightly-2026-11-13");
+        assert_eq!(source, "rust-toolchain file via plugin marker");
+        assert_eq!(tc.name, exact);
+
+        // Uninstalled exact name returns None so caller falls back to rustup check.
+        let missing = ("1.70.0".to_string(), "+1.70.0".to_string());
+        assert!(fast_named_pick(Some(&missing), None, &shelf, &env_with_rustup).is_none());
+        // No wish returns None (leaves PATH rustc / marker-only behavior unchanged).
+        assert!(fast_named_pick(None, Some(&plugin), &shelf, &env_with_rustup).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -96,7 +96,8 @@ fn user_ctx(toolchain_arg: Option<String>, knobs: Knobs) -> Ctx {
 
 fn run_user_command(args: Vec<OsString>) -> RunCode {
     // Every knob is read through `Knobs`: empty or whitespace-only means unset (§12.3).
-    let knobs = Knobs::read(&envplan::user_child_env());
+    let env = envplan::user_child_env();
+    let knobs = Knobs::read(&env);
     let line = match read_command_line(&args, knobs.cpu_budget.as_deref()) {
         Ok(line) => line,
         Err(said) => return Voice::for_stderr().usage(&said),
@@ -109,6 +110,6 @@ fn run_user_command(args: Vec<OsString>) -> RunCode {
         Errand::CargoHelp(command) => chores::help_cmd::print_cargo_help(&ctx, &command),
         Errand::Version { detail } => chores::version::print_version(&ctx, detail),
         Errand::Utility(matches) => chores::run_chore(&ctx, &matches),
-        Errand::Cargo(run) => frontdesk::drive(&ctx, run),
+        Errand::Cargo(run) => frontdesk::drive_with_env(&ctx, run, env),
     }
 }

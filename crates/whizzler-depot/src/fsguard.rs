@@ -165,6 +165,35 @@ pub fn open_unfollowed(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Opens a regular file for reading without following a final symlink and without
+/// blocking on a FIFO. Unlike [`open_unfollowed`], skips the two `fcntl(F_GETFL/F_SETFL)`
+/// syscalls on Unix because regular files never return `EAGAIN` and `fstat().is_file()`
+/// rejects FIFOs, devices, sockets, and directories before any read occurs.
+pub(crate) fn open_regular_unfollowed(path: &Path) -> io::Result<(File, Metadata)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok((file, meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = open_unfollowed(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok((file, meta))
+    }
+}
+
 /// True when `meta`'s change time (modification time where change time is
 /// unavailable) plus the settled guard lies strictly before `reference`.
 pub fn has_quiesced(meta: &Metadata, reference: SystemTime) -> bool {

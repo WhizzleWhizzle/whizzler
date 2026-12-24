@@ -139,9 +139,28 @@ fn absolute_from(cwd: &Path, path: &Path) -> PathBuf {
 }
 
 /// Front end only, once per build: `locate_root` + `claim_root_dir` (§12.27) + canonicalise once (§12.25).
+///
+/// Fields are private so callers cannot forge or mutate `real` to bypass `claim_root()`.
 pub struct ClaimedRoot {
-    pub choice: RootChoice,
-    pub real: PathBuf, // `real` is absolute and canonical
+    choice: RootChoice,
+    real: PathBuf, // `real` is absolute and canonical
+}
+
+impl ClaimedRoot {
+    /// How the depot root was chosen.
+    pub fn choice(&self) -> &RootChoice {
+        &self.choice
+    }
+
+    /// The absolute, canonical path of the claimed depot root.
+    pub fn real(&self) -> &Path {
+        &self.real
+    }
+
+    /// Consumes this handle and returns the absolute, canonical depot root path.
+    pub fn into_real(self) -> PathBuf {
+        self.real
+    }
 }
 
 // The error shape is fixed by the design (D2.2); it is returned once per build.
@@ -296,8 +315,10 @@ mod tests {
         let mut guard = EnvGuard::set(ENV_STORE, Some(root.to_str().unwrap()));
         guard.put(ENV_HOME, Some(work.join("home").to_str().unwrap()));
         let claimed = claim_root(&work).map_err(|(_, e)| e).unwrap();
-        assert_eq!(claimed.real, std::fs::canonicalize(&root).unwrap());
-        assert_eq!(claimed.choice.origin, RootOrigin::Env);
+        let expected_real = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(claimed.real(), expected_real.as_path());
+        assert_eq!(claimed.choice().origin, RootOrigin::Env);
+        assert_eq!(claimed.into_real(), expected_real);
         assert_eq!(crate::edition::inspect_root(&root), crate::edition::RootState::Ready);
         let foreign = work.join("foreign");
         std::fs::create_dir_all(&foreign).unwrap();

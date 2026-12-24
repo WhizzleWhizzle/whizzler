@@ -238,9 +238,11 @@ pub enum MKind {
     InlineCopy { len: u32, overlap: bool },
     /// Runtime-length inline small `memcpy` (`<= 32` bytes fast path with NEON `16..=32`
     /// and branchless `1..=3` overlapping loads/stores, `> 32` falls back to `bl sym`).
+    /// When `inline_fast` is `true` (e.g. inside a loop), emits the fast path inline to avoid
+    /// call overhead; otherwise delegates to the shared frameless `__wz_copy_dyn_32` stub.
     /// Operands: fixed uses `ops[0]` = `dst` (`x0`), `ops[1]` = `src` (`x1`), `ops[2]` = `len` (`x2`),
     /// plus `CallClobberSet` (clobbers caller-saved GPR/FP regs and `x30` on slow path).
-    InlineCopyDyn { sym: SymRef },
+    InlineCopyDyn { sym: SymRef, inline_fast: bool },
     /// Inline fill of `len` bytes at `ops[0]` with the byte in `ops[1]` (or `byte`).
     InlineFill { len: u32, byte: Option<u8> },
     /// Runtime-length inline NEON fill of `ops[1]` bytes at `ops[0]` using scratch

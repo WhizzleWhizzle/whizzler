@@ -6,21 +6,46 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use super::aliases::cargo_home_of;
+#[cfg(test)]
 use crate::envplan::child::ConductorEnv;
+use crate::toolfacts::cargo_layout::DiscoveredConfigs;
 
 /// Answers from Cargo configuration files and the workspace root the front end found.
 pub struct ProjectFacts {
     cargo_home: Option<PathBuf>,
     tree_top: Option<PathBuf>,
+    discovered: Option<DiscoveredConfigs>,
 }
 
 impl ProjectFacts {
     /// `env` is the environment Cargo receives (for `CARGO_HOME`); `tree_top` the workspace root.
+    #[cfg(test)]
     pub fn new(env: &ConductorEnv, tree_top: Option<PathBuf>) -> ProjectFacts {
         ProjectFacts {
             cargo_home: cargo_home_of(env),
             tree_top: tree_top.map(|top| std::fs::canonicalize(&top).unwrap_or(top)),
+            discovered: None,
+        }
+    }
+
+    /// Reuses an already-resolved `cargo_home`, canonical `tree_top`, and
+    /// [`DiscoveredConfigs`] so `config_moves_yard` and `tree_top` skip redundant
+    /// ancestor walks and `canonicalize` calls.
+    pub(crate) fn with_configs(
+        cargo_home: Option<PathBuf>,
+        canonical_tree_top: Option<PathBuf>,
+        discovered: Option<DiscoveredConfigs>,
+    ) -> ProjectFacts {
+        #[cfg(windows)]
+        let tree_top = canonical_tree_top.map(|top| std::fs::canonicalize(&top).unwrap_or(top));
+        #[cfg(not(windows))]
+        let tree_top = canonical_tree_top;
+        ProjectFacts {
+            cargo_home,
+            tree_top,
+            discovered,
         }
     }
 }
@@ -54,6 +79,11 @@ fn yard_setting_of_text(text: &str) -> YardSetting {
 
 impl whizzler_depot::CargoFacts for ProjectFacts {
     fn config_moves_yard(&self, dir: &Path) -> bool {
+        if let Some(discovered) = &self.discovered
+            && dir == discovered.canon_cwd
+        {
+            return discovered.all_files.iter().any(|file| yard_setting_in(file) != YardSetting::Absent);
+        }
         let mut files = Vec::new();
         for ancestor in dir.ancestors() {
             files.push(ancestor.join(".cargo").join("config.toml"));
@@ -67,9 +97,13 @@ impl whizzler_depot::CargoFacts for ProjectFacts {
     }
 
     fn tree_top(&self, dir: &Path) -> Option<PathBuf> {
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dir = if self.discovered.as_ref().is_some_and(|d| d.canon_cwd == dir) {
+            dir.to_path_buf()
+        } else {
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+        };
         if let Some(top) = &self.tree_top
-            && dir.starts_with(top)
+            && crate::toolfacts::cargo_layout::path_starts_with(&dir, top)
         {
             return Some(top.clone());
         }
@@ -145,5 +179,33 @@ mod tests {
         assert_eq!(given.tree_top(&member.join("src")), Some(member.clone()), "inside the given root");
         assert_eq!(given.tree_top(&lone), Some(lone), "outside it, found by walking");
         assert_eq!(facts.tree_top(&root), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_configs_walks_lexical_cwd_when_symlinked_and_matches_tree_top() {
+        let root = scratch("symlink-configs");
+        let real_ws = root.join("real/ws");
+        let real_sub = real_ws.join("sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::write(real_ws.join("Cargo.toml"), "[package]\nname = \"ws\"\n").unwrap();
+        let lex_parent = root.join("lex");
+        std::fs::create_dir_all(lex_parent.join(".cargo")).unwrap();
+        std::fs::write(lex_parent.join(".cargo/config.toml"), "[build]\ntarget-dir = \"moved\"\n").unwrap();
+        let link_ws = lex_parent.join("ws");
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+
+        let canon_sub = std::fs::canonicalize(&real_sub).unwrap();
+        let discovered = DiscoveredConfigs::gather(&canon_sub, None);
+        let facts = ProjectFacts::with_configs(None, Some(std::fs::canonicalize(&real_ws).unwrap()), Some(discovered));
+
+        // Canonical path sees no `.cargo/config.toml` moving target-dir.
+        assert!(!facts.config_moves_yard(&canon_sub));
+        // Lexical path through symlink MUST NOT reuse canonical `discovered.all_files`;
+        // it walks lexical ancestors and catches `lex/.cargo/config.toml`.
+        let lex_sub = link_ws.join("sub");
+        assert!(facts.config_moves_yard(&lex_sub));
+        // `tree_top` resolves through symlinked `dir` via `path_starts_with`.
+        assert_eq!(facts.tree_top(&lex_sub), Some(std::fs::canonicalize(&real_ws).unwrap()));
     }
 }

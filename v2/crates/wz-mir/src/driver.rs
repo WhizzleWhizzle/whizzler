@@ -93,7 +93,8 @@ use crate::debuginfo::{COVERAGE_UNSUPPORTED_MSG, DebugUnitInfo};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
     LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
-    dedup_identical_functions, dedup_identical_partition_functions, gc_dead_module_items,
+    dedup_identical_functions, dedup_identical_partition_functions,
+    gc_and_reinternalize_partitions, gc_dead_module_items,
     import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
     internalize_thin_module_with_keep, is_object_member_name,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
@@ -1528,7 +1529,9 @@ fn build_object_module_with_meta(
                     || d.name.starts_with("__wz_lut_")
                     || d.name.starts_with("__wz_typeid_")
                     || d.name.starts_with("__wz_vtable_")
-                    || d.name.starts_with("__wz_thin_ro_"));
+                    || d.name.starts_with("__wz_thin_ro_")
+                    || d.name.starts_with("__wz_sro_")
+                    || d.name.starts_with("__wz_shrod_"));
         if used_set.contains(d.name.as_str()) {
             obj.retained_symbols.push(id);
         }
@@ -3436,11 +3439,17 @@ impl WzMonoBodyHook<'_> {
                     sym_ctx.data_syms.get(did.index()).map(|s| ObjSymbolId(s.0))
                 }
             },
-            RelocTarget::RuntimeHelper(name) => sym_ctx
-                .helpers
-                .iter()
-                .find(|h| h.name == name.as_str())
-                .map(|h| ObjSymbolId(h.sym.0)),
+            RelocTarget::RuntimeHelper(name) => {
+                if name.as_str() == "__wz_copy_dyn_32" {
+                    sym_ctx.copy_dyn_32_sym.map(|s| ObjSymbolId(s.0))
+                } else {
+                    sym_ctx
+                        .helpers
+                        .iter()
+                        .find(|h| h.name == name.as_str())
+                        .map(|h| ObjSymbolId(h.sym.0))
+                }
+            }
         }
     }
 }
@@ -3535,6 +3544,11 @@ impl wz_arm64::MonoBodyHook for WzMonoBodyHook<'_> {
         let mut helper_sym_to_name: FxHashMap<u32, &'static str> = FxHashMap::default();
         for h in sym_ctx.helpers {
             helper_sym_to_name.entry(h.sym.0).or_insert(h.name);
+        }
+        if let Some(copy_sym) = sym_ctx.copy_dyn_32_sym {
+            helper_sym_to_name
+                .entry(copy_sym.0)
+                .or_insert("__wz_copy_dyn_32");
         }
 
         let classify_parent = |sym: ObjSymbolId| {
@@ -4938,6 +4952,7 @@ fn hash_emit_options(h: &mut blake3::Hasher, opts: &EmitOptions) {
         u8::from(opts.object_options.cold_section_split),
         u8::from(opts.object_options.emit_addrsig),
         u8::from(opts.object_options.emit_per_symbol_comdats),
+        u8::from(opts.object_options.strip_local_symbols),
         dbg_fmt_byte,
     ]);
     hash_opt_os_version(h, opts.object_options.macho_min_os);
@@ -5394,6 +5409,8 @@ pub struct WzTargetMachine {
     pub pic: bool,
     /// `-C debuginfo` != `0`.
     pub emit_debug: bool,
+    /// `-C strip=symbols`.
+    pub strip_local_symbols: bool,
     /// `sess.lto() != Lto::No` (ThinLocal, Thin, or Fat LTO active).
     pub is_lto: bool,
     /// Configured `-C codegen-units` count (`1` for solo CGUs, defaulting to `16`).
@@ -5418,6 +5435,7 @@ impl fmt::Debug for WzTargetMachine {
             .field("opt_level", &self.opt_level)
             .field("pic", &self.pic)
             .field("emit_debug", &self.emit_debug)
+            .field("strip_local_symbols", &self.strip_local_symbols)
             .field("lto_mode", &self.lto_mode)
             .field("lazy_rlib", &self.lazy_rlib)
             .field("embed_wzir", &self.embed_wzir)
@@ -5442,6 +5460,7 @@ impl WzTargetMachine {
             opt_level: opt_level_from_sess(sess),
             pic: sess.relocation_model() != RelocModel::Static,
             emit_debug: sess.opts.debuginfo != DebugInfo::None,
+            strip_local_symbols: sess.opts.cg.strip == rustc_session::config::Strip::Symbols,
             is_lto: sess.lto() != rustc_session::config::Lto::No,
             codegen_units: sess.opts.cg.codegen_units.unwrap_or(16).max(1),
             lto_mode: None,
@@ -5502,12 +5521,13 @@ impl WzTargetMachine {
     pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
         let object_options = ObjectOptions {
             fold_identical: opt_level != OptLevel::None,
-            fold_rodata: opt_level.is_optimized(),
+            fold_rodata: true,
             cold_section_split: matches!(
                 opt_level,
                 OptLevel::Default | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
             ),
             emit_per_symbol_comdats: true,
+            strip_local_symbols: self.strip_local_symbols,
             debug_format: if self.emit_debug {
                 DebugFormat::Auto
             } else {
@@ -6562,11 +6582,8 @@ fn rlib_contains_lazy_stub(path: &std::path::Path) -> bool {
     };
     members.into_iter().any(|m| {
         is_object_member_name(&m.name)
-            && wz_obj::read_embedded_wzir(m.bytes).is_some()
-            && wz_runtime::find_deferred_native_code_symbol(m.bytes)
-                .ok()
-                .flatten()
-                .is_some()
+            && wz_obj::inspect_wzir_member(m.bytes)
+                .is_ok_and(|info| info.wzir.is_some() && info.is_deferred)
     })
 }
 
@@ -6628,31 +6645,33 @@ fn scan_rlib_archive_lazy(
         if lower_name == "lib.rmeta" || lower_name.ends_with(".rmeta") {
             continue;
         }
-        if is_object_member_name(&member.name)
-            && let Some(wzir_bytes) = wz_obj::read_embedded_wzir(member.bytes)
-        {
-            has_wzir = true;
-            let is_lazy = wz_runtime::find_deferred_native_code_symbol(member.bytes)
-                .ok()
-                .flatten()
-                .is_some();
-            if !is_lazy {
-                all_wzir_lazy = false;
-                if !parse_wzir {
-                    // Mixed `[lazy, eager, ...]` archive under lazy-only mode: discard
-                    // earlier lazy payloads immediately since this archive will not be absorbed.
-                    raw_wzir_members.clear();
+        if is_object_member_name(&member.name) {
+            match wz_obj::inspect_wzir_member(member.bytes) {
+                Ok(info) => {
+                    if let Some(wzir_bytes) = info.wzir {
+                        has_wzir = true;
+                        let is_lazy = info.is_deferred;
+                        if !is_lazy {
+                            all_wzir_lazy = false;
+                            if !parse_wzir {
+                                // Mixed `[lazy, eager, ...]` archive under lazy-only mode: discard
+                                // earlier lazy payloads immediately since this archive will not be absorbed.
+                                raw_wzir_members.clear();
+                            }
+                        }
+                        if parse_wzir || all_wzir_lazy {
+                            raw_wzir_members.push((member.name, wzir_bytes));
+                        }
+                    } else {
+                        native_undefs.extend(info.undefined_symbols);
+                        native_slices.push((member.name, member.bytes));
+                    }
+                }
+                Err(_) => {
+                    native_slices.push((member.name, member.bytes));
                 }
             }
-            if parse_wzir || all_wzir_lazy {
-                raw_wzir_members.push((member.name, wzir_bytes));
-            }
         } else {
-            if is_object_member_name(&member.name)
-                && let Some(undefs) = wz_obj::read_undefined_symbols(member.bytes)
-            {
-                native_undefs.extend(undefs);
-            }
             native_slices.push((member.name, member.bytes));
         }
     }
@@ -7018,10 +7037,10 @@ fn materialize_cross_crate_lto(
     );
     let krate = crate_info.local_crate_name.as_str().to_owned();
 
-    // 1. Inspect local regular `.rcgu.o` objects for embedded `.wzir` / lazy stubs.
+    // 1. Inspect local regular `.rcgu.o` objects for embedded `.wzir` / lazy stubs in one pass.
     let mut local_lazy_indices: Vec<usize> = Vec::new();
     let mut local_has_wzir = false;
-    let mut local_objs: Vec<(usize, Vec<u8>, Option<Vec<u8>>, bool)> = Vec::new();
+    let mut local_objs: Vec<(usize, Option<Vec<u8>>, bool, Vec<String>)> = Vec::new();
     for (idx, cm) in compiled_modules.modules.iter().enumerate() {
         if cm.kind != ModuleKind::Regular {
             continue;
@@ -7031,19 +7050,20 @@ fn materialize_cross_crate_lto(
         };
         let bytes = fs::read(path)
             .map_err(|e| format!("failed to read local object `{}`: {e}", path.display()))?;
-        let wzir = wz_obj::read_embedded_wzir(&bytes);
-        let is_lazy = wzir.is_some()
-            && wz_runtime::find_deferred_native_code_symbol(&bytes)
-                .ok()
-                .flatten()
-                .is_some();
+        let (wzir, is_lazy, undefs) = match wz_obj::inspect_wzir_member(&bytes) {
+            Ok(info) => {
+                let lazy = info.wzir.is_some() && info.is_deferred;
+                (info.wzir, lazy, info.undefined_symbols)
+            }
+            Err(_) => (None, false, Vec::new()),
+        };
         if wzir.is_some() {
             local_has_wzir = true;
         }
         if is_lazy {
             local_lazy_indices.push(idx);
         }
-        local_objs.push((idx, bytes, wzir, is_lazy));
+        local_objs.push((idx, wzir, is_lazy, undefs));
     }
 
     // 2. Scan linked non-sysroot `.rlib` archives in parallel (prebuilt sysroot `.rlib`s
@@ -7144,7 +7164,7 @@ fn materialize_cross_crate_lto(
     let mut lto_inputs: Vec<LtoInputModule> = Vec::new();
     let mut replaced_local_indices: HashSet<usize> = HashSet::new();
 
-    for (idx, bytes, wzir_opt, is_lazy) in local_objs {
+    for (idx, wzir_opt, is_lazy, undefs) in local_objs {
         if is_lazy {
             let wzir_bytes = wzir_opt.expect("lazy local object must carry .wzir");
             let (ir, mut meta) = decode_wzlt_bundle_full(&wzir_bytes)?;
@@ -7158,7 +7178,7 @@ fn materialize_cross_crate_lto(
                 meta,
             });
             replaced_local_indices.insert(idx);
-        } else if let Some(undefs) = wz_obj::read_undefined_symbols(&bytes) {
+        } else {
             external_roots.extend(undefs);
         }
     }
@@ -7576,17 +7596,48 @@ fn materialize_cross_crate_lto(
         let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();
         let cross_refs = compute_cross_partition_refs(&partitions);
-        let summaries: Vec<ModuleSymbolSummary> = partitions
-            .iter()
-            .enumerate()
-            .map(|(i, (ir, meta))| {
-                ModuleSymbolSummary::from_ir_with_used(
-                    &format!("{krate}.wz_lto_p{i}"),
-                    ir,
-                    &meta.used_symbols,
-                )
+        let summaries: Vec<ModuleSymbolSummary> = if partitions.len() >= 4 {
+            let part_refs = &partitions;
+            let krate_ref = krate.as_str();
+            let workers = num_cpus.min(part_refs.len()).clamp(1, 16);
+            let chunk_size = part_refs.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (chunk_idx, chunk) in part_refs.chunks(chunk_size).enumerate() {
+                    let base = chunk_idx * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, (ir, meta))| {
+                                ModuleSymbolSummary::from_ir_with_used(
+                                    &format!("{krate_ref}.wz_lto_p{}", base + offset),
+                                    ir,
+                                    &meta.used_symbols,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut out = Vec::with_capacity(part_refs.len());
+                for h in handles {
+                    out.extend(h.join().expect("summary build worker panicked"));
+                }
+                out
             })
-            .collect();
+        } else {
+            partitions
+                .iter()
+                .enumerate()
+                .map(|(i, (ir, meta))| {
+                    ModuleSymbolSummary::from_ir_with_used(
+                        &format!("{krate}.wz_lto_p{i}"),
+                        ir,
+                        &meta.used_symbols,
+                    )
+                })
+                .collect()
+        };
         let roots_vec: Vec<String> = external_roots.iter().cloned().collect();
         let thin_data = WzThinData::build_with_imports(
             &roots_vec,
@@ -8435,16 +8486,20 @@ fn emit_partitions_parallel(
             if let Some(ref ext_roots_fx) = post_early_ext_roots {
                 mark_partition_non_addr_taken_unnamed_addr(&mut post_early, ext_roots_fx);
             }
-            post_early_nounwind = if post_early_ext_roots.is_some() && n >= 2 {
-                let dedup_f = dedup_identical_partition_functions(&mut post_early);
-                let dedup_d = dedup_cross_partition_rodata(&mut post_early);
-                if (dedup_f > 0 || dedup_d > 0)
-                    && let Some(ref mut roots_set) = post_early_roots_owned
-                {
+            post_early_nounwind = if let Some(ref ext_roots_fx) = post_early_ext_roots
+                && n >= 2
+            {
+                let _dedup_f = dedup_identical_partition_functions(&mut post_early);
+                let _dedup_d = dedup_cross_partition_rodata(&mut post_early);
+                let (_gc_dropped, _gc_reint) =
+                    gc_and_reinternalize_partitions(&mut post_early, ext_roots_fx);
+                if let Some(ref mut roots_set) = post_early_roots_owned {
                     for (ir, meta) in &post_early {
                         for f in &ir.functions {
                             if f.meta.linkage == IrLinkage::External
-                                && f.name.contains("__wzdedup")
+                                && (f.name.starts_with("__wzdedup_")
+                                    || f.name.starts_with("__wz_sfn_")
+                                    || f.name.starts_with("__wzs_"))
                             {
                                 roots_set.insert(f.name.clone());
                             }
@@ -8452,7 +8507,9 @@ fn emit_partitions_parallel(
                         for (di, d) in ir.data_objects.iter().enumerate() {
                             if d.linkage == IrLinkage::External
                                 && !meta.extern_data.contains(&wz_ir::DataId::from_usize(di))
-                                && d.name.starts_with("__wz_shrod_")
+                                && (d.name.starts_with("__wz_shrod_")
+                                    || d.name.starts_with("__wz_sro_")
+                                    || d.name.starts_with("__wzs_"))
                             {
                                 roots_set.insert(d.name.clone());
                             }
@@ -10813,5 +10870,32 @@ mod tests {
         taken.apply_to(&mut wz_mod);
         assert!(wz_mod.extern_data.contains(&esc_did));
         assert_eq!(wz_mod.used_symbols, vec!["entry".to_owned()]);
+    }
+
+    #[test]
+    fn emit_options_enables_fold_rodata_at_o0_and_keeps_icf_opt_only() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let tm = WzTargetMachine {
+            target,
+            opt_level: OptLevel::None,
+            pic: true,
+            emit_debug: true,
+            strip_local_symbols: false,
+            is_lto: false,
+            codegen_units: 16,
+            lto_mode: None,
+            lazy_rlib: false,
+            embed_wzir: false,
+            defer_local_codegen: false,
+            optimizer: Arc::new(NoopOptimizer),
+            emitter: Arc::new(WzIrObjectEmitter),
+            settings: settings(),
+        };
+        let o0 = tm.emit_options(OptLevel::None);
+        assert!(o0.object_options.fold_rodata);
+        assert!(!o0.object_options.fold_identical);
+        let o2 = tm.emit_options(OptLevel::Default);
+        assert!(o2.object_options.fold_rodata);
+        assert!(o2.object_options.fold_identical);
     }
 }

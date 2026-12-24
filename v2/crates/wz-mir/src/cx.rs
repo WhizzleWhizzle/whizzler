@@ -136,14 +136,24 @@ pub struct FuncBuildState {
     pub branch_hints: FxHashMap<ValueId, bool>,
 }
 
-/// Returns `true` when IR-interpreter / IR-dump testing is active and stack slots must
-/// be defensively zero-initialized so `wz_ir::Interpreter` never traps on uninitialized
-/// Rust struct/enum padding reads. Native machine targets match LLVM and leave stack
-/// slots uninitialized unless explicitly written.
+fn zero_init_stack_slots_for_env(
+    emitter: Option<&std::ffi::OsStr>,
+    explicit: Option<&std::ffi::OsStr>,
+) -> bool {
+    emitter.is_some_and(|v| v == "ir-only") || explicit.is_some_and(|v| v == "1")
+}
+
+/// Returns `true` when IR-interpreter testing (`WHIZZLER_V2_EMITTER=ir-only`) or explicit
+/// opt-in (`WHIZZLER_ZERO_INIT_SLOTS=1`) requires defensive stack-slot zero-initialization
+/// so `wz_ir::Interpreter` never traps on uninitialized Rust struct/enum padding reads.
+/// Native machine targets and `WZ_MIR_DUMP_IR_DIR` dumps match production IR and leave
+/// stack slots uninitialized unless explicitly written.
 #[inline]
 pub fn zero_init_stack_slots_enabled() -> bool {
-    std::env::var_os("WHIZZLER_V2_EMITTER").is_some_and(|v| v == "ir-only")
-        || std::env::var_os("WZ_MIR_DUMP_IR_DIR").is_some()
+    zero_init_stack_slots_for_env(
+        std::env::var_os("WHIZZLER_V2_EMITTER").as_deref(),
+        std::env::var_os("WHIZZLER_ZERO_INIT_SLOTS").as_deref(),
+    )
 }
 
 /// Mutable CGU state protected by `RefCell` inside [`WzCodegenCx`].
@@ -1786,4 +1796,35 @@ fn sanitize_symbol(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zero_init_stack_slots_for_env;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn zero_init_stack_slots_ignores_dump_dir_and_honors_explicit_flags() {
+        assert!(!zero_init_stack_slots_for_env(None, None));
+        assert!(!zero_init_stack_slots_for_env(
+            Some(OsStr::new("arm64")),
+            None
+        ));
+        assert!(!zero_init_stack_slots_for_env(
+            Some(OsStr::new("arm64")),
+            Some(OsStr::new("0"))
+        ));
+        assert!(zero_init_stack_slots_for_env(
+            Some(OsStr::new("ir-only")),
+            None
+        ));
+        assert!(zero_init_stack_slots_for_env(
+            None,
+            Some(OsStr::new("1"))
+        ));
+        assert!(zero_init_stack_slots_for_env(
+            Some(OsStr::new("arm64")),
+            Some(OsStr::new("1"))
+        ));
+    }
 }

@@ -129,6 +129,7 @@ fn main() {
             .arg("-o")
             .arg(out)
             .env("WHIZZLER_CACHE_DIR", &mono_store)
+            .env("WHIZZLER_ENABLE_MONO_CACHE", "1")
             .env("WHIZZLER_MONO_STATS", "1")
             .env("WHIZZLER_STRICT", "1")
             .output()

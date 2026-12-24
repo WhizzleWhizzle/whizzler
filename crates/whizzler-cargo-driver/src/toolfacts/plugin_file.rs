@@ -304,21 +304,29 @@ pub(crate) fn search_paths(explicit: Option<&Path>, self_exe: &Path, home: &Path
         return PluginSearch { found, searched };
     }
     let leaf = v2_dylib_leaf();
-    let mut candidates = Vec::new();
     if let Some(dir) = self_exe.parent() {
-        candidates.push((dir.join(leaf), EngineOrigin::BesideBinary));
+        let beside = dir.join(leaf);
+        searched.push(beside.clone());
+        if beside.is_file() {
+            return PluginSearch { found: Some((beside, EngineOrigin::BesideBinary)), searched };
+        }
         if let Some(prefix) = dir.parent() {
-            candidates.push((prefix.join("lib").join(leaf), EngineOrigin::SiblingLib));
+            let sibling_lib = prefix.join("lib").join(leaf);
+            searched.push(sibling_lib.clone());
+            if sibling_lib.is_file() {
+                return PluginSearch { found: Some((sibling_lib, EngineOrigin::SiblingLib)), searched };
+            }
         }
     }
-    candidates.push((home.join(BACKEND_DIR).join(leaf), EngineOrigin::HomeDefault));
-    for (slot, path) in slots_for(home, leaf).into_iter().filter(|(slot, _)| slot != DEFAULT_SLOT) {
-        candidates.push((path, EngineOrigin::HomeSlot(slot)));
+    let home_default = home.join(BACKEND_DIR).join(leaf);
+    searched.push(home_default.clone());
+    if home_default.is_file() {
+        return PluginSearch { found: Some((home_default, EngineOrigin::HomeDefault)), searched };
     }
-    for (path, source) in candidates {
+    for (slot, path) in named_slots_for(home, leaf) {
         searched.push(path.clone());
         if path.is_file() {
-            return PluginSearch { found: Some((path, source)), searched };
+            return PluginSearch { found: Some((path, EngineOrigin::HomeSlot(slot))), searched };
         }
     }
     // No named slot was found: say that every slot directory was looked at too.
@@ -334,12 +342,8 @@ pub fn home_plugin_slots(home: &Path) -> Vec<(String, PathBuf)> {
     slots_for(home, v2_dylib_leaf())
 }
 
-fn slots_for(home: &Path, leaf: &str) -> Vec<(String, PathBuf)> {
+fn named_slots_for(home: &Path, leaf: &str) -> Vec<(String, PathBuf)> {
     let backend = home.join(BACKEND_DIR);
-    let mut slots = Vec::new();
-    if backend.join(leaf).is_file() {
-        slots.push((DEFAULT_SLOT.to_string(), backend.join(leaf)));
-    }
     let mut named: Vec<(String, PathBuf)> = std::fs::read_dir(&backend)
         .into_iter()
         .flatten()
@@ -351,7 +355,16 @@ fn slots_for(home: &Path, leaf: &str) -> Vec<(String, PathBuf)> {
         })
         .collect();
     named.sort();
-    slots.extend(named);
+    named
+}
+
+fn slots_for(home: &Path, leaf: &str) -> Vec<(String, PathBuf)> {
+    let backend = home.join(BACKEND_DIR);
+    let mut slots = Vec::new();
+    if backend.join(leaf).is_file() {
+        slots.push((DEFAULT_SLOT.to_string(), backend.join(leaf)));
+    }
+    slots.extend(named_slots_for(home, leaf));
     slots
 }
 
@@ -512,6 +525,51 @@ mod tests {
         assert!(search.found.is_none(), "an explicit path must be a file");
         assert_eq!(search.searched, vec![explicit]);
         assert_eq!(home_plugin_slots(&home).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_file_fast_paths_skip_slot_enumeration_when_direct_candidate_exists() {
+        let dir = scratch("seek-fast");
+        let home = dir.join("home");
+        let bin = dir.join("bin");
+        let lib = dir.join("lib");
+        let backend = home.join(BACKEND_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(backend.join("slot-a")).unwrap();
+        let exe = bin.join("whizzler");
+        let leaf = v2_dylib_leaf();
+
+        // Direct `home/backend/<leaf>` succeeds even if `home/backend` is non-listable (mode 0o111 on Unix).
+        let home_default = backend.join(leaf);
+        std::fs::write(&home_default, b"d").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o111));
+        }
+        let search = seek_plugin(None, &exe, &home);
+        assert_eq!(search.found.as_ref().map(|f| (&f.0, &f.1)), Some((&home_default, &EngineOrigin::HomeDefault)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o700));
+        }
+
+        // Direct `lib/<leaf>` stops before touching `home/backend`.
+        let lib_plugin = lib.join(leaf);
+        std::fs::write(&lib_plugin, b"l").unwrap();
+        let search = seek_plugin(None, &exe, &home);
+        assert_eq!(search.found.as_ref().map(|f| (&f.0, &f.1)), Some((&lib_plugin, &EngineOrigin::SiblingLib)));
+        assert_eq!(search.searched, vec![bin.join(leaf), lib_plugin.clone()]);
+
+        // Direct `bin/<leaf>` stops immediately on the very first probe.
+        let bin_plugin = bin.join(leaf);
+        std::fs::write(&bin_plugin, b"b").unwrap();
+        let search = seek_plugin(None, &exe, &home);
+        assert_eq!(search.found.as_ref().map(|f| (&f.0, &f.1)), Some((&bin_plugin, &EngineOrigin::BesideBinary)));
+        assert_eq!(search.searched, vec![bin_plugin]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

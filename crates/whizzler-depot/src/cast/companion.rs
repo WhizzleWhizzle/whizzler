@@ -1847,13 +1847,280 @@ impl Depot {
     /// mtime to `now` so Cargo treats all unchanged clean-HEAD crates as fresh while any
     /// subsequent edit has `mtime > invoked.timestamp`.
     fn restore_companion_trees(&self, cast_key: &HexKey, plan: &CastPlan) -> usize {
-        if clones_switched_off() {
-            return 0;
+        self.restore_companion_trees_into(cast_key, plan, &plan.shelf).0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn companion_trees_present(&self, cast_key: &HexKey) -> bool {
+        std::fs::symlink_metadata(self.companion_tree_dir(cast_key)).is_ok_and(|m| m.is_dir())
+    }
+
+    /// Computes a content digest over the cast's companion manifest bytes (if present) and
+    /// `cast-companions/trees/<shard>/<cast_key>/tree-mtimes.bin` bytes (if present), plus
+    /// whether the companion state is eligible for whole-`<shelf>` snapshots (no
+    /// `.whizzler-delta/`, `.wz-splice/`, blobs, or non-trim-paths entries).
+    /// Returns `None` on unexpected I/O errors, symlinks, or corrupt companion manifests
+    /// so snapshot callers fail closed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn snapshot_companion_state_digest(&self, cast_key: &HexKey) -> Option<(HexKey, bool)> {
+        let mut h = Sha256::new();
+        h.field("whizzler-cast-companion-state/k1");
+
+        let manifest_path = self.companion_manifest_path(cast_key);
+        let mut snapshot_safe = true;
+        match open_unfollowed(&manifest_path) {
+            Ok(mut file) => {
+                if !file.metadata().ok()?.is_file() {
+                    return None;
+                }
+                let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).ok()?;
+                let bundle = CompanionBundle::decode(&bytes)?;
+                if !bundle.splices.is_empty()
+                    || !bundle.blobs.is_empty()
+                    || bundle.texts.iter().any(|text| {
+                        let leaf = text.rel.rsplit('/').next().unwrap_or(&text.rel);
+                        !companion_rel_is_safe(&text.rel)
+                            || text.rel.starts_with(&format!("{DELTA_DIR}/"))
+                            || text.rel.starts_with(&format!("{SPLICE_DIR}/"))
+                            || text.rel == DELTA_DIR
+                            || text.rel == SPLICE_DIR
+                            || !is_trim_paths_sidecar(leaf)
+                    })
+                {
+                    snapshot_safe = false;
+                }
+                h.field("manifest-present");
+                h.field(&bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                h.field("manifest-absent");
+            }
+            Err(_) => return None,
         }
-        let shelf = &plan.shelf;
+
+        let tree_dir = self.companion_tree_dir(cast_key);
+        match std::fs::symlink_metadata(&tree_dir) {
+            Ok(meta) if meta.is_dir() => {
+                h.field("tree-dir-present");
+                let mtimes_path = tree_dir.join(TREE_MTIMES_LEAF);
+                match open_unfollowed(&mtimes_path) {
+                    Ok(mut file) => {
+                        if !file.metadata().ok()?.is_file() {
+                            return None;
+                        }
+                        let bytes = read_capped(&mut file, TREE_MTIMES_LIMIT_BYTES).ok()?;
+                        h.field("tree-mtimes-present");
+                        h.field(&bytes);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        h.field("tree-mtimes-absent");
+                    }
+                    Err(_) => return None,
+                }
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                h.field("tree-dir-absent");
+                h.field("tree-mtimes-absent");
+            }
+            Err(_) => return None,
+        }
+
+        Some((HexKey::from_digest(&h.finish()), snapshot_safe))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restore_companion_trees_for_snapshot(
+        &self,
+        cast_key: &HexKey,
+        plan: &CastPlan,
+        dst_shelf: &Path,
+    ) -> (usize, SystemTime) {
+        self.restore_companion_trees_into(cast_key, plan, dst_shelf)
+    }
+
+    /// Returns expanded `(rel, body)` for `*.trim-paths.json` companions when the cast
+    /// has NO `.whizzler-delta/`, NO `.wz-splice/`, and NO companion blobs (safe for
+    /// whole-`<shelf>` APFS snapshot assembly). Returns `None` if unsafe or unreadable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn snapshot_companion_trim_paths(&self, cast_key: &HexKey, plan: &CastPlan) -> Option<Vec<(String, String)>> {
+        let manifest_path = self.companion_manifest_path(cast_key);
+        let mut file = match open_unfollowed(&manifest_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let bytes = read_capped(&mut file, COMPANION_LIMIT_BYTES).ok()?;
+        let bundle = CompanionBundle::decode(&bytes)?;
+        if !bundle.splices.is_empty() || !bundle.blobs.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bundle.texts.len());
+        for text in &bundle.texts {
+            if !companion_rel_is_safe(&text.rel)
+                || text.rel.starts_with(&format!("{DELTA_DIR}/"))
+                || text.rel.starts_with(&format!("{SPLICE_DIR}/"))
+                || text.rel == DELTA_DIR
+                || text.rel == SPLICE_DIR
+            {
+                return None;
+            }
+            let leaf = text.rel.rsplit('/').next().unwrap_or(&text.rel);
+            if !is_trim_paths_sidecar(leaf) {
+                return None;
+            }
+            let rendered = expand_json_value(&text.body, plan)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| expand_text(&text.body, plan));
+            out.push((text.rel.clone(), rendered));
+        }
+        Some(out)
+    }
+
+    /// Refreshes mtimes of restored companion tree files (`build_script_build` outputs to
+    /// `now - 1s`, `invoked.timestamp` and fingerprint files to `now`) when an input file
+    /// has `mtime >= snapshot_stamp_ns` after a whole-`<shelf>` APFS `clonefile(2)`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn refresh_companion_tree_mtimes(&self, cast_key: &HexKey, shelf: &Path) {
         let tree_dir = self.companion_tree_dir(cast_key);
         if !std::fs::symlink_metadata(&tree_dir).is_ok_and(|m| m.is_dir()) {
-            return 0;
+            return;
+        }
+        let mut script_out_files: Vec<PathBuf> = Vec::new();
+        let mut mtime_targets: Vec<PathBuf> = Vec::new();
+        let mut unchecked_mtime_targets: Vec<PathBuf> = Vec::new();
+        if let Some(manifest) = load_tree_mtimes_manifest(&tree_dir) {
+            if manifest.has_fp {
+                let fp_dst = shelf.join(".fingerprint");
+                if let Some(entries) = manifest.top_fp_entries {
+                    for (dir_name, leaves) in entries {
+                        let sub_dir = fp_dst.join(dir_name);
+                        mtime_targets.reserve(leaves.len());
+                        for leaf in leaves {
+                            mtime_targets.push(sub_dir.join(leaf));
+                        }
+                    }
+                } else if let Ok(entries) = std::fs::read_dir(&fp_dst) {
+                    for entry in entries.flatten() {
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            push_regular_files_known_dir(&entry.path(), &mut mtime_targets);
+                        }
+                    }
+                }
+            }
+            for unit in manifest.units {
+                let dst_unit = shelf.join(BUILD_DIR).join(&unit.pkg).join(&unit.hash);
+                let dst_fp = dst_unit.join("fingerprint");
+                let dst_out = dst_unit.join(OUT_DIR);
+                if let Some(leaves) = unit.fp_leaves {
+                    mtime_targets.reserve(leaves.len());
+                    for leaf in leaves {
+                        mtime_targets.push(dst_fp.join(leaf));
+                    }
+                } else {
+                    push_regular_files(&dst_fp, &mut mtime_targets);
+                }
+                if let Some(leaves) = unit.out_leaves {
+                    if !leaves.is_empty() && std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
+                        script_out_files.reserve(leaves.len());
+                        for leaf in leaves {
+                            script_out_files.push(dst_out.join(leaf));
+                        }
+                    }
+                } else {
+                    push_regular_files(&dst_out, &mut script_out_files);
+                }
+                if unit.kind == 1 && unit.flags & UNIT_FLAG_HAS_OUT_TMPL != 0 {
+                    let src_tmpl_dir = tree_dir
+                        .join(BUILD_SCRIPTS_SUBDIR)
+                        .join(&unit.pkg)
+                        .join(&unit.hash)
+                        .join("out-tmpl");
+                    if let Ok(entries) = std::fs::read_dir(&src_tmpl_dir) {
+                        for entry in entries.flatten() {
+                            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                                continue;
+                            }
+                            if let Some(name) = entry.file_name().to_str()
+                                && let Some(leaf) = name.strip_suffix(".tmpl")
+                                && leaf_is_safe(leaf)
+                            {
+                                script_out_files.push(dst_out.join(leaf));
+                            }
+                        }
+                    }
+                } else if unit.kind == 2 {
+                    if unit.flags & UNIT_FLAG_RUN_DIR != 0 {
+                        let dst_run = dst_unit.join("run");
+                        mtime_targets.push(dst_run.join("stdout"));
+                        mtime_targets.push(dst_run.join("root-output"));
+                        mtime_targets.push(dst_run.join("invoked.timestamp"));
+                    } else {
+                        mtime_targets.push(dst_unit.join("output"));
+                        mtime_targets.push(dst_unit.join("root-output"));
+                        unchecked_mtime_targets.push(dst_unit.join("invoked.timestamp"));
+                    }
+                }
+            }
+        } else {
+            let fp_dst = shelf.join(".fingerprint");
+            if std::fs::symlink_metadata(&fp_dst).is_ok_and(|m| m.is_dir())
+                && let Ok(entries) = std::fs::read_dir(&fp_dst)
+            {
+                for entry in entries.flatten() {
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        push_regular_files_known_dir(&entry.path(), &mut mtime_targets);
+                    }
+                }
+            }
+            let build_dst = shelf.join(BUILD_DIR);
+            if std::fs::symlink_metadata(&build_dst).is_ok_and(|m| m.is_dir())
+                && let Ok(pkgs) = std::fs::read_dir(&build_dst)
+            {
+                for pkg in pkgs.flatten() {
+                    if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
+                    for hash in hashes.flatten() {
+                        if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let dst_unit = hash.path();
+                        push_regular_files(&dst_unit.join("fingerprint"), &mut mtime_targets);
+                        push_regular_files(&dst_unit.join(OUT_DIR), &mut script_out_files);
+                        let dst_run = dst_unit.join("run");
+                        if std::fs::symlink_metadata(&dst_run).is_ok_and(|m| m.is_dir()) {
+                            unchecked_mtime_targets.push(dst_run.join("stdout"));
+                            unchecked_mtime_targets.push(dst_run.join("root-output"));
+                            unchecked_mtime_targets.push(dst_run.join("invoked.timestamp"));
+                        } else {
+                            unchecked_mtime_targets.push(dst_unit.join("output"));
+                            unchecked_mtime_targets.push(dst_unit.join("root-output"));
+                            unchecked_mtime_targets.push(dst_unit.join("invoked.timestamp"));
+                        }
+                    }
+                }
+            }
+        }
+        let stamp_now = SystemTime::now();
+        let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
+        apply_restored_mtimes(&script_out_files, script_time, &mtime_targets, &unchecked_mtime_targets, stamp_now);
+    }
+
+    fn restore_companion_trees_into(
+        &self,
+        cast_key: &HexKey,
+        plan: &CastPlan,
+        dst_shelf: &Path,
+    ) -> (usize, SystemTime) {
+        if clones_switched_off() {
+            return (0, SystemTime::now());
+        }
+        let shelf = dst_shelf;
+        let tree_dir = self.companion_tree_dir(cast_key);
+        if !std::fs::symlink_metadata(&tree_dir).is_ok_and(|m| m.is_dir()) {
+            return (0, SystemTime::now());
         }
         enum TreeRestoreJob {
             TopLevel {
@@ -2148,7 +2415,7 @@ impl Depot {
             let mut root_set = HashSet::new();
             match ensure_safe_dir_cached(shelf, BUILD_DIR, &mut root_set) {
                 Ok(dir) => Some(dir),
-                Err(_) => return 0,
+                Err(_) => return (0, SystemTime::now()),
             }
         } else {
             None
@@ -2504,7 +2771,7 @@ impl Depot {
         let stamp_now = SystemTime::now();
         let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
         apply_restored_mtimes(&script_out_files, script_time, &mtime_targets, &unchecked_mtime_targets, stamp_now);
-        restored
+        (restored, stamp_now)
     }
 
     /// Stores a companion binary blob under `cast-companions/blobs/<shard>/<sha256>` using
@@ -3457,13 +3724,13 @@ fn build_unit_out_covered(
 
 /// Atomically replaces `dst` with `temp` via rename-aside + rollback so `dst` is never
 /// lost if the final rename fails.
-fn swap_dir_into_place(temp: &Path, dst: &Path) -> std::io::Result<()> {
+pub(super) fn swap_dir_into_place(temp: &Path, dst: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(dst).is_err() {
         return std::fs::rename(temp, dst);
     }
     let parent = dst.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
     let leaf = dst.file_name().and_then(|l| l.to_str()).unwrap_or("dir");
-    let old_tmp = parent.join(format!(".{leaf}.old.wz~{}.{}", std::process::id(), next_seq()));
+    let old_tmp = parent.join(format!(".wz~{leaf}.old.{}.{}", std::process::id(), next_seq()));
     std::fs::rename(dst, &old_tmp)?;
     match std::fs::rename(temp, dst) {
         Ok(()) => {

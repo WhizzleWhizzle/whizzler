@@ -21,10 +21,10 @@ use crate::passes::util::{
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
 /// Hard per-caller instruction growth cap preventing exponential blowup on diamond call graphs.
-const MAX_CALLER_INLINED_INSTS_OPT: usize = 2048;
+const MAX_CALLER_INLINED_INSTS_OPT: usize = 1600;
 const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
 /// Soft total-size cap on `Tier::Default` call sites when inlining callees with `> 60` live insts.
-const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 800;
+const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 640;
 /// Soft total-size cap on `Tier::Hot` (non-leaf) and small (`<= 320`-inst) single-caller
 /// internal call sites when inlining callees with `> 60` live insts.
 const MAX_CALLER_TOTAL_INSTS_OPT: usize = 1600;
@@ -124,6 +124,9 @@ struct CalleeSummary {
     has_itanium_eh: bool,
     has_resume: bool,
     has_seh: bool,
+    has_switch: bool,
+    max_switch_cases: u16,
+    cold_panic_blocks: u16,
     live_insts: usize,
     /// Lazily populated `(non_cold_insts, cold_insts, has_non_cold_calls)` (`ColdTierMap`-aware).
     cost_counts: Option<(usize, usize, bool)>,
@@ -245,6 +248,9 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
         has_itanium_eh: false,
         has_resume: false,
         has_seh: false,
+        has_switch: false,
+        max_switch_cases: 0,
+        cold_panic_blocks: 0,
         live_insts: 0,
         cost_counts: None,
     };
@@ -277,13 +283,26 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
     let mut has_itanium_eh = false;
     let mut has_resume = false;
     let mut has_seh = false;
+    let mut has_switch = false;
+    let mut max_switch_cases = 0u16;
+    let mut cold_panic_blocks = 0u16;
     let mut live_insts = 0usize;
 
     for bi in 0..callee.blocks.len() {
+        let blk = &callee.blocks[bi];
+        let mut block_has_call = false;
         for iid in callee.block_insts(BlockId::from_usize(bi)) {
             live_insts += 1;
             let inst = callee.insts[iid.index()];
             match inst.op {
+                Opcode::Switch => {
+                    has_switch = true;
+                    let cases = callee
+                        .aux_switches
+                        .get(inst.aux as usize)
+                        .map_or(0, |sw| sw.cases.len());
+                    max_switch_cases = max_switch_cases.max(cases.min(u16::MAX as usize) as u16);
+                }
                 Opcode::CatchSwitch
                 | Opcode::CatchPad
                 | Opcode::CleanupPad
@@ -296,6 +315,7 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
                 }
                 Opcode::Invoke | Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
                     has_calls = true;
+                    block_has_call = true;
                     if inst.op == Opcode::Invoke {
                         has_invoke_or_dealloc = true;
                     }
@@ -340,6 +360,15 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
                 _ => {}
             }
         }
+        let last_iid = blk.last_inst;
+        let is_trap_exit = last_iid.is_valid()
+            && matches!(
+                callee.insts[last_iid.index()].op,
+                Opcode::Unreachable | Opcode::Trap
+            );
+        if is_trap_exit || (blk.cold && block_has_call) {
+            cold_panic_blocks = cold_panic_blocks.saturating_add(1);
+        }
     }
 
     CalleeSummary {
@@ -352,6 +381,9 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
         has_itanium_eh,
         has_resume,
         has_seh,
+        has_switch,
+        max_switch_cases,
+        cold_panic_blocks,
         live_insts,
         cost_counts: None,
     }
@@ -605,7 +637,7 @@ fn inline_into_caller(
                     && callee.meta.inline_hint
                     && non_cold_insts <= 140
                     && callee_inst_count <= 260;
-                // Caller total-size cap: `800` on general `Tier::Default` sites, `1600` on
+                // Caller total-size cap: `640` on general `Tier::Default` sites, `1600` on
                 // `Tier::Hot` (non-leaf), small (`<= 320` inst) single-caller internal helpers,
                 // and small `inline_hint` non-cold helpers inside recursive non-cold callers
                 // (`<= 1200` insts, e.g. `Number::serialize` into `Value::serialize`), while
@@ -654,10 +686,24 @@ fn inline_into_caller(
                     && non_cold_insts <= 80
                     && caller_site_count <= 4
                     && callee_inst_count <= 450;
+                // Penalize switch/jump-table and panic-dense callees at multi-caller non-hot sites
+                // without affecting `Hot`-tier loops or `is_rec_hint_helper` (`Number::serialize`).
+                let is_large_switch_callee = caller_site_count >= 2
+                    && call_site_tier != Tier::Hot
+                    && !is_rec_hint_helper
+                    && (summary.max_switch_cases >= 6
+                        || (summary.has_switch && callee_inst_count > 120));
+                let is_panic_dense_callee = caller_site_count >= 2
+                    && call_site_tier == Tier::Default
+                    && !is_rec_hint_helper
+                    && summary.cold_panic_blocks >= 3
+                    && callee_inst_count > 100;
+                let is_bloat_callee = is_large_switch_callee || is_panic_dense_callee;
                 let allow_rec_hint_discount = cfg.level == OptLevel::Aggressive
                     && is_rec_hint_helper
                     && invoke_targets.is_none();
-                let no_cold_discount = crate::optimize_for_size(cfg.level)
+                let no_cold_discount = is_bloat_callee
+                    || crate::optimize_for_size(cfg.level)
                     || invoke_targets.is_some()
                     || (!allow_rec_hint_discount
                         && ((callee_inst_count > 200 && call_site_tier != Tier::Hot)
@@ -717,6 +763,7 @@ fn inline_into_caller(
                     threshold = threshold.max(380);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
+                    && !is_bloat_callee
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && ((!summary.has_calls
                         && !summary.is_drop_glue
@@ -749,10 +796,11 @@ fn inline_into_caller(
                     // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
-                let allow_hint_bonus = !(call_site_tier != Tier::Hot
-                    && caller_site_count >= 3
-                    && callee_inst_count > 80
-                    && is_cold_heavy);
+                let allow_hint_bonus = !is_bloat_callee
+                    && !(call_site_tier != Tier::Hot
+                        && caller_site_count >= 3
+                        && callee_inst_count > 80
+                        && is_cold_heavy);
                 let extra_hint_bonus: u32 =
                     if cfg.level == OptLevel::Aggressive && is_rec_hint_helper {
                         75
@@ -762,6 +810,7 @@ fn inline_into_caller(
                 let apply_multi_caller_penalty = caller_site_count >= 3
                     && cost_insts > 80
                     && (is_cold_heavy || cost_insts > 180);
+                let bloat_penalty: u32 = if is_bloat_callee { 240 } else { 0 };
                 let cost = compute_inline_cost(
                     caller,
                     callee,
@@ -772,7 +821,8 @@ fn inline_into_caller(
                     allow_hint_bonus,
                     extra_hint_bonus,
                     apply_multi_caller_penalty,
-                );
+                )
+                .saturating_add(bloat_penalty);
                 if cost > threshold {
                     continue;
                 }
@@ -5646,6 +5696,168 @@ mod tests {
             count_calls(hot_caller, big_hint_190),
             4,
             "multi-caller helper > 180 insts must retain multi-caller penalty and stay outlined"
+        );
+    }
+
+    #[test]
+    fn inline_penalizes_multi_caller_switch_and_panic_dense_callees() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+
+        let mut sw_meta = FunctionMeta::new(target.features);
+        sw_meta.inline_hint = true;
+        sw_meta.linkage = Linkage::LinkOnceOdr;
+        let sw_callee = mb.declare_function_with_meta(
+            "switch_6_cases",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            sw_meta,
+        );
+        {
+            let mut fb = mb.build_function(sw_callee);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            let def_bb = fb.create_block();
+            let mut cases = Vec::new();
+            for k in 0u128..6 {
+                let cbb = fb.create_block();
+                cases.push((k, cbb));
+            }
+            fb.switch_to_block(entry);
+            fb.switch(x, def_bb, cases.clone());
+            for (idx, (_, cbb)) in cases.iter().enumerate() {
+                fb.switch_to_block(*cbb);
+                let c = fb.const_int(TypeId::I64, (idx + 10) as u128);
+                let v = fb.add(x, c);
+                fb.ret(&[v]);
+            }
+            fb.switch_to_block(def_bb);
+            let z = fb.const_zero(TypeId::I64);
+            fb.ret(&[z]);
+            fb.finish();
+        }
+
+        let mut pd_meta = FunctionMeta::new(target.features);
+        pd_meta.inline_hint = true;
+        pd_meta.linkage = Linkage::LinkOnceOdr;
+        let panic_callee = mb.declare_function_with_meta(
+            "panic_dense_105",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            pd_meta,
+        );
+        {
+            let mut fb = mb.build_function(panic_callee);
+            let x = fb.param(0);
+            let cur = fb.create_block();
+            fb.switch_to_block(cur);
+            let mut acc = x;
+            let one = fb.const_int(TypeId::I64, 1);
+            for i in 0u128..3 {
+                let pbb = fb.create_block();
+                let next = fb.create_block();
+                let lim = fb.const_int(TypeId::I64, i + 100);
+                let bad = fb.icmp(wz_ir::ICmpPred::Eq, acc, lim);
+                fb.branch(bad, pbb, next);
+                fb.switch_to_block(pbb);
+                fb.unreachable();
+                fb.switch_to_block(next);
+            }
+            for _ in 0..95 {
+                acc = fb.add(acc, one);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let make_default_caller = |mb: &mut wz_ir::ModuleBuilder, name: &str| -> FuncId {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let a = fb.call(sw_callee, &[x], TypeId::I64, None, None).unwrap();
+            let b = fb.call(panic_callee, &[a], TypeId::I64, None, None).unwrap();
+            fb.ret(&[b]);
+            fb.finish();
+            fid
+        };
+        let c1 = make_default_caller(&mut mb, "default_caller_1");
+        let c2 = make_default_caller(&mut mb, "default_caller_2");
+
+        // Hot-loop caller calling `switch_6_cases` should still inline it.
+        let hot_caller = mb.declare_function(
+            "hot_switch_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(hot_caller);
+            let n = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let next_acc = fb.call(sw_callee, &[acc], TypeId::I64, None, None).unwrap();
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, next_acc);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        for c in [c1, c2] {
+            assert_eq!(
+                count_calls(c, sw_callee),
+                1,
+                "multi-caller switch(6) callee must stay outlined at Tier::Default"
+            );
+            assert_eq!(
+                count_calls(c, panic_callee),
+                1,
+                "multi-caller panic-dense callee must stay outlined at Tier::Default"
+            );
+        }
+        assert_eq!(
+            count_calls(hot_caller, sw_callee),
+            0,
+            "Tier::Hot loop caller must still inline small switch callee"
         );
     }
 }

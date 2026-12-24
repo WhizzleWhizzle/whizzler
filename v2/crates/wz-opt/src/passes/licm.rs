@@ -102,7 +102,7 @@ impl FunctionPass for LicmPass {
                                     && (guaranteed
                                         || load_provably_safe_at_preheader(
                                             func, module, &cfg_info, &dom, ph, inst_id, ptr_bytes,
-                                            effects,
+                                            effects, &escapes,
                                         ))
                                     && load_is_loop_memory_invariant(
                                         func,
@@ -2201,15 +2201,92 @@ fn strip_ptr_const_offset(func: &Function, mut ptr: ValueId) -> (DerefBase, i128
     (DerefBase::Val(ptr), off)
 }
 
+fn base_disjoint_from_slot(
+    func: &Function,
+    escapes: &[EscapeKind],
+    base: DerefBase,
+    slot_s: SlotId,
+) -> bool {
+    match base {
+        DerefBase::Slot(ls) => ls != slot_s,
+        DerefBase::Global(_) => true,
+        DerefBase::Val(v) => {
+            if func
+                .value_meta(v)
+                .is_some_and(|m| m.flags.contains(ValueFlags::IS_PARAM))
+            {
+                return true;
+            }
+            escapes
+                .get(slot_s.index())
+                .is_some_and(|&e| e != EscapeKind::GlobalEscape)
+                && def_inst_of(func, v).is_some_and(|d| {
+                    matches!(func.insts[d.index()].op, Opcode::Load | Opcode::AtomicLoad)
+                })
+        }
+    }
+}
+
+fn load_disjoint_from_slot(
+    func: &Function,
+    escapes: &[EscapeKind],
+    load_ptr: ValueId,
+    slot_s: SlotId,
+) -> bool {
+    let (base, _) = strip_ptr_const_offset(func, load_ptr);
+    base_disjoint_from_slot(func, escapes, base, slot_s)
+}
+
+fn is_in_bounds_immutable_rodata(
+    func: &Function,
+    module: Option<&Module>,
+    ptr: ValueId,
+    size: u64,
+) -> bool {
+    let Some(m) = module else {
+        return false;
+    };
+    let (DerefBase::Global(did), off) = strip_ptr_const_offset(func, ptr) else {
+        return false;
+    };
+    let Some(obj) = m.data_objects.get(did.index()) else {
+        return false;
+    };
+    let Some(end) = off.checked_add(i128::from(size)) else {
+        return false;
+    };
+    obj.section == DataSection::Rodata
+        && !obj.writable
+        && matches!(
+            obj.linkage,
+            wz_ir::Linkage::Internal
+                | wz_ir::Linkage::Private
+                | wz_ir::Linkage::External
+                | wz_ir::Linkage::LinkOnceOdr
+                | wz_ir::Linkage::WeakOdr
+                | wz_ir::Linkage::AvailableExternally
+        )
+        && off >= 0
+        && end <= obj.bytes.len() as i128
+}
+
 fn inst_may_invalidate_deref(
     func: &Function,
     inst: &Inst,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    target: Option<(&[EscapeKind], DerefBase)>,
 ) -> bool {
     match inst.op {
-        Opcode::LifetimeStart
-        | Opcode::LifetimeEnd
-        | Opcode::IndirectCall
+        Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+            let Some((escapes, base)) = target else {
+                return true;
+            };
+            let Some(&slot_raw) = func.inst_raw_operands(inst).first() else {
+                return true;
+            };
+            !base_disjoint_from_slot(func, escapes, base, SlotId::new(slot_raw))
+        }
+        Opcode::IndirectCall
         | Opcode::AtomicStore
         | Opcode::AtomicRmw
         | Opcode::AtomicCmpXchg
@@ -2247,6 +2324,7 @@ fn no_deref_invalidation_from_entry(
     cfg_info: &CfgInfo,
     ph: BlockId,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    target: Option<(&[EscapeKind], DerefBase)>,
 ) -> bool {
     if !cfg_info.is_reachable(ph) {
         return false;
@@ -2256,7 +2334,7 @@ fn no_deref_invalidation_from_entry(
     visited.insert(ph);
     while let Some(bb) = worklist.pop() {
         for iid in func.block_insts(bb) {
-            if inst_may_invalidate_deref(func, &func.insts[iid.index()], effects) {
+            if inst_may_invalidate_deref(func, &func.insts[iid.index()], effects, target) {
                 return false;
             }
         }
@@ -2277,7 +2355,7 @@ fn no_deref_invalidation_from_entry(
 /// - it reads an in-bounds immutable `.rodata` global, or
 /// - a dominating non-volatile `Load`/`Store` covering the same `(base, off, size)` with
 ///   compatible alignment executed in `load_bb` with no intervening invalidating instruction
-///   (`Call`/`Invoke` not proven `readonly`, `IndirectCall`, `LifetimeStart`/`LifetimeEnd`,
+///   (`Call`/`Invoke` not proven `readonly`, `IndirectCall`, aliasing `LifetimeStart`/`LifetimeEnd`,
 ///   or memory-affecting `InlineAsm`).
 #[allow(clippy::too_many_arguments)]
 fn load_provably_safe_at_preheader(
@@ -2289,6 +2367,7 @@ fn load_provably_safe_at_preheader(
     load_id: InstId,
     ptr_bytes: u32,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    escapes: &[EscapeKind],
 ) -> bool {
     let inst = func.insts[load_id.index()];
     let ops = func.inst_raw_operands(&inst);
@@ -2312,6 +2391,15 @@ fn load_provably_safe_at_preheader(
         && let Some(obj) = m.data_objects.get(did.index())
         && obj.section == DataSection::Rodata
         && !obj.writable
+        && matches!(
+            obj.linkage,
+            wz_ir::Linkage::Internal
+                | wz_ir::Linkage::Private
+                | wz_ir::Linkage::External
+                | wz_ir::Linkage::LinkOnceOdr
+                | wz_ir::Linkage::WeakOdr
+                | wz_ir::Linkage::AvailableExternally
+        )
         && target_off >= 0
         && target_end <= obj.bytes.len() as i128
         && align <= obj.align.max(1)
@@ -2332,7 +2420,13 @@ fn load_provably_safe_at_preheader(
         && align <= deref_align.max(1)
         && deref_align.max(1) % align == 0
         && target_off % i128::from(align) == 0
-        && no_deref_invalidation_from_entry(func, cfg_info, ph, effects)
+        && no_deref_invalidation_from_entry(
+            func,
+            cfg_info,
+            ph,
+            effects,
+            Some((escapes, target_base)),
+        )
     {
         return true;
     }
@@ -2384,7 +2478,12 @@ fn load_provably_safe_at_preheader(
             let i = func.insts[iid.index()];
             if inst_proves_deref(&i) {
                 proven_here = true;
-            } else if inst_may_invalidate_deref(func, &i, effects) {
+            } else if inst_may_invalidate_deref(
+                func,
+                &i,
+                effects,
+                Some((escapes, target_base)),
+            ) {
                 proven_here = false;
                 invalidated_here = true;
             }
@@ -2427,7 +2526,12 @@ fn load_provably_safe_at_preheader(
     }
     while let Some(bb) = worklist.pop() {
         for iid in func.block_insts(bb) {
-            if inst_may_invalidate_deref(func, &func.insts[iid.index()], effects) {
+            if inst_may_invalidate_deref(
+                func,
+                &func.insts[iid.index()],
+                effects,
+                Some((escapes, target_base)),
+            ) {
                 return false;
             }
         }
@@ -2469,6 +2573,9 @@ fn load_is_loop_memory_invariant(
         return false;
     };
     let load_size = u64::from(load_size_u32);
+    if is_in_bounds_immutable_rodata(func, module, load_ptr, load_size) {
+        return true;
+    }
     let load_noescape_slot = ptr_base_noescape_slot(func, escapes, load_ptr).is_some();
     let load_argescape_slot = ptr_base_slot(func, load_ptr)
         .filter(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape));
@@ -2600,9 +2707,7 @@ fn load_is_loop_memory_invariant(
                         }
                         return false;
                     }
-                    if other.op == Opcode::Call
-                        && direct_call_is_readonly(func, module, readonly_funcs, &other)
-                    {
+                    if direct_call_is_readonly(func, module, readonly_funcs, &other) {
                         continue;
                     }
                     return false;
@@ -2632,10 +2737,16 @@ fn load_is_loop_memory_invariant(
                 | Opcode::AtomicRmw
                 | Opcode::AtomicCmpXchg
                 | Opcode::Fence
-                | Opcode::VecMaskedStore
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd => {
+                | Opcode::VecMaskedStore => {
                     return false;
+                }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    let Some(&slot_raw) = func.inst_raw_operands(&other).first() else {
+                        return false;
+                    };
+                    if !load_disjoint_from_slot(func, escapes, load_ptr, SlotId::new(slot_raw)) {
+                        return false;
+                    }
                 }
                 Opcode::InlineAsm => {
                     let is_readonly_asm = func
@@ -2658,7 +2769,12 @@ fn load_is_loop_memory_invariant(
 pub(crate) fn compute_readonly_funcs(module: &Module) -> FxHashSet<FuncId> {
     let mut out = FxHashSet::default();
     for callee in &module.functions {
-        if callee.blocks.is_empty() {
+        if callee.blocks.is_empty()
+            || matches!(
+                callee.meta.linkage,
+                wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny
+            )
+        {
             continue;
         }
         let mut is_ro = true;
@@ -2701,7 +2817,12 @@ fn direct_call_is_readonly(
     let Some(callee) = m.defined_func(callee_id) else {
         return false;
     };
-    if callee.blocks.is_empty() {
+    if callee.blocks.is_empty()
+        || matches!(
+            callee.meta.linkage,
+            wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny
+        )
+    {
         return false;
     }
     for bi in 0..callee.blocks.len() {
@@ -5327,5 +5448,250 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn licm_hoists_chained_invariant_loads_and_rodata_past_unrelated_lifetime_markers() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ro_id = mb.add_data(
+            "DFA_MASK",
+            8,
+            wz_ir::DataSection::Rodata,
+            42i64.to_le_bytes().to_vec(),
+        );
+        let side_effect = mb.declare_extern(
+            "side_effect_fn",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::C),
+        );
+        // 1. Positive: header loads `x10 = [p]`, `x11 = [x10 + 0x1b0]`, `x12 = [p + 8]` across
+        //    `LifetimeStart/End` of an unrelated `NoEscape` scratch slot.
+        let fid_chain = mb.declare_function(
+            "hoist_chained_past_lifetime",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph_c, hdr_c, body_c);
+        {
+            let mut fb = mb.build_function(fid_chain);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let tmp_slot = fb.create_slot(8, 8);
+            let entry = fb.create_block();
+            ph_c = fb.create_block();
+            hdr_c = fb.create_block();
+            body_c = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c1b0 = fb.const_int(TypeId::I64, 0x1b0);
+            let has_trip = fb.icmp(ICmpPred::Ugt, n, zero);
+            fb.branch(has_trip, ph_c, exit);
+
+            fb.switch_to_block(ph_c);
+            fb.jump(hdr_c);
+
+            fb.switch_to_block(hdr_c);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph_c, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph_c, zero)]);
+            let x10 = fb.load(p, TypeId::PTR, 8);
+            let p1b0 = fb.ptr_offset(x10, c1b0);
+            let x11 = fb.load(p1b0, TypeId::I64, 8);
+            let p8 = fb.ptr_offset(p, c8);
+            let x12 = fb.load(p8, TypeId::I64, 8);
+            let sum_inv = fb.add(x11, x12);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body_c, exit);
+
+            fb.switch_to_block(body_c);
+            fb.lifetime_start(tmp_slot);
+            let tp = fb.addr_of_slot(tmp_slot);
+            fb.store(tp, sum_inv, 8);
+            let tv = fb.load(tp, TypeId::I64, 8);
+            fb.lifetime_end(tmp_slot);
+            let next_acc = fb.add(acc, tv);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body_c, next_i);
+            fb.add_phi_incoming(acc_phi, body_c, next_acc);
+            fb.jump(hdr_c);
+
+            fb.switch_to_block(exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(entry, zero), (hdr_c, acc)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        // 2. Positive: immutable `.rodata` load hoists past a non-readonly call.
+        let fid_ro = mb.declare_function(
+            "hoist_rodata_past_call",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph_r, hdr_r);
+        {
+            let mut fb = mb.build_function(fid_ro);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            ph_r = fb.create_block();
+            hdr_r = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let ro_p = fb.addr_of_data(ro_id);
+            fb.jump(ph_r);
+
+            fb.switch_to_block(ph_r);
+            fb.jump(hdr_r);
+
+            fb.switch_to_block(hdr_r);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph_r, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph_r, zero)]);
+            let ro_v = fb.load(ro_p, TypeId::I64, 8);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            fb.call(side_effect, &[ro_v], TypeId::VOID, None, None);
+            let next_acc = fb.add(acc, ro_v);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, next_acc);
+            fb.jump(hdr_r);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        // 3. Negative: Load from loaded ptr past `LifetimeStart(esc_slot)` where `esc_slot`
+        //    is `GlobalEscape` must NOT hoist.
+        let fid_neg = mb.declare_function(
+            "no_hoist_past_escaped_lifetime",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph_n, hdr_n);
+        {
+            let mut fb = mb.build_function(fid_neg);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let esc_slot = fb.create_slot(8, 8);
+            let entry = fb.create_block();
+            ph_n = fb.create_block();
+            hdr_n = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let ep = fb.addr_of_slot(esc_slot);
+            // Escape `esc_slot` via `PtrToInt` into `side_effect_fn`.
+            let ep_int = fb.cast(Opcode::PtrToInt, ep, TypeId::I64);
+            fb.call(side_effect, &[ep_int], TypeId::VOID, None, None);
+            fb.jump(ph_n);
+
+            fb.switch_to_block(ph_n);
+            fb.jump(hdr_n);
+
+            fb.switch_to_block(hdr_n);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph_n, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph_n, zero)]);
+            let x10 = fb.load(p, TypeId::PTR, 8);
+            let loaded = fb.load(x10, TypeId::I64, 8);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            fb.lifetime_start(esc_slot);
+            fb.lifetime_end(esc_slot);
+            let next_acc = fb.add(acc, loaded);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, next_acc);
+            fb.jump(hdr_n);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let snap = module.clone();
+        for fid in [fid_chain, fid_ro, fid_neg] {
+            let mut fc = FunctionAnalysisCache::new();
+            LicmPass
+                .run(module.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut fc)
+                .unwrap();
+        }
+        wz_ir::verify_module(&module).unwrap();
+
+        let fc_fn = module.defined_func(fid_chain).unwrap();
+        assert_eq!(
+            fc_fn
+                .block_insts(ph_c)
+                .filter(|&iid| fc_fn.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            3,
+            "x10, x11=[x10+0x1b0], and x12=[p+8] must all hoist past unrelated NoEscape lifetime markers"
+        );
+        assert_eq!(
+            fc_fn
+                .block_insts(hdr_c)
+                .filter(|&iid| fc_fn.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0
+        );
+        assert_eq!(
+            fc_fn
+                .block_insts(body_c)
+                .filter(|&iid| fc_fn.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1
+        );
+
+        let fr_fn = module.defined_func(fid_ro).unwrap();
+        assert_eq!(
+            fr_fn
+                .block_insts(ph_r)
+                .filter(|&iid| fr_fn.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "immutable .rodata load must hoist past non-readonly call"
+        );
+        assert_eq!(
+            fr_fn
+                .block_insts(hdr_r)
+                .filter(|&iid| fr_fn.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0
+        );
+
+        let fn_neg = module.defined_func(fid_neg).unwrap();
+        assert_eq!(
+            fn_neg
+                .block_insts(ph_n)
+                .filter(|&iid| fn_neg.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "param load x10 may hoist, but load from loaded ptr x10 must NOT hoist past GlobalEscape slot lifetime marker"
+        );
+        assert_eq!(
+            fn_neg
+                .block_insts(hdr_n)
+                .filter(|&iid| fn_neg.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1
+        );
     }
 }

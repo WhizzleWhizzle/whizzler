@@ -55,6 +55,38 @@ fn elem_size(lane: LaneType) -> ElemSize {
     }
 }
 
+/// Matches a splatted `i16`/`i32` integer constant encodable as a single NEON
+/// `movi`/`mvni` instruction (avoids `mov w, #k; dup v.arr, w` GPR<->NEON bounce).
+fn match_vec_movi_imm(lane: LaneType, bits: u64) -> Option<(VArr, u8, u8, bool)> {
+    match lane {
+        LaneType::I16 => {
+            let h = bits as u16;
+            for (val, invert) in [(h, false), (!h, true)] {
+                if (val & 0x00FF) == val {
+                    return Some((VArr::H8, val as u8, 0, invert));
+                }
+                if (val & 0xFF00) == val {
+                    return Some((VArr::H8, (val >> 8) as u8, 8, invert));
+                }
+            }
+            None
+        }
+        LaneType::I32 => {
+            let w = bits as u32;
+            for (val, invert) in [(w, false), (!w, true)] {
+                for shift in [0u8, 8, 16, 24] {
+                    let mask = 0xFFu32 << shift;
+                    if (val & mask) == val {
+                        return Some((VArr::S4, (val >> shift) as u8, shift, invert));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` if `v` is guaranteed to hold all-zeros (`0x00..00`) or
 /// all-ones (`0xFF..FF`) in every vector lane (`ICmp`/`FCmp` and bitwise
 /// combinations thereof).
@@ -284,6 +316,55 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(res))?;
+        // Avoid GPR<->NEON round-trip when splatting a lane extracted from another vector.
+        if let Some(def) = self.def_inst(scalar)
+            && def.op == Opcode::VecExtractLane
+            && let Some(&sv_raw) = self.f.inst_raw_operands(def).first()
+        {
+            let sv = ValueId::new(sv_raw);
+            if !self.is_fused(sv)
+                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_neon_info(self.ty(sv))
+                && src_lane.bytes() == lane.bytes()
+                && def.aux < u16::from(src_lanes)
+            {
+                let chunk = (def.aux / u16::from(src_cl)) as usize;
+                let idx = (def.aux % u16::from(src_cl)) as u8;
+                let rv = self.regs(sv)?[chunk];
+                let d = self.new_f();
+                self.real(|o| A64Inst::VecDupElement {
+                    arr,
+                    rd: o.dv(d),
+                    rn: o.uv(rv),
+                    index: idx,
+                });
+                self.set(res, vec![d; chunks]);
+                return Ok(());
+            }
+        }
+        // Avoid `mov w/x, #imm; dup` for byte-repeated and `movi`/`mvni`-encodable constants.
+        if lane.is_int()
+            && let Some(c) = self.const_int(scalar)
+        {
+            let lb = lane.bytes() as usize;
+            let le = (c as u64).to_le_bytes();
+            if le[..lb].iter().all(|&b| b == le[0]) {
+                let d = self.vconst([le[0]; 16]);
+                self.set(res, vec![d; chunks]);
+                return Ok(());
+            }
+            if let Some((m_arr, imm8, shift, invert)) = match_vec_movi_imm(lane, c as u64) {
+                let d = self.new_f();
+                self.real(|o| A64Inst::VecMovi {
+                    arr: m_arr,
+                    rd: o.dv(d),
+                    imm8,
+                    shift,
+                    invert,
+                });
+                self.set(res, vec![d; chunks]);
+                return Ok(());
+            }
+        }
         let rs = self.reg(scalar)?;
         let d = self.new_f();
         if lane.is_int() {
@@ -354,10 +435,73 @@ impl Lower<'_> {
         }
         let chunk = (lane_idx / u16::from(chunk_lanes)) as usize;
         let idx = (lane_idx % u16::from(chunk_lanes)) as u8;
+        let chunks = (lanes / chunk_lanes) as usize;
+        let elem = elem_size(lane);
+        // Inserting into lane 0 of a zero vector for i32/i64 is a single zero-extending `fmov`
+        // (checked before `self.regs(vec)` so 128-bit zero vectors avoid materializing a dead `vzero`).
+        if idx == 0 && self.is_vec_const_zero(vec) && matches!(lane, LaneType::I32 | LaneType::I64) {
+            if self.const_int(scalar) == Some(0) {
+                return self.alias(res, vec);
+            }
+            let rs = self.reg(scalar)?;
+            let d = self.new_f();
+            let (fp_size, int_size) = if lane == LaneType::I32 {
+                (FpSize::S, Size::W)
+            } else {
+                (FpSize::D, Size::X)
+            };
+            self.real(|o| A64Inst::FmovFromGpr {
+                size: fp_size,
+                int_size,
+                rd: o.dv(d),
+                rn: o.ug(rs),
+            });
+            if chunks == 1 {
+                self.set1(res, d);
+            } else {
+                let mut rvs = self.regs(vec)?;
+                rvs[chunk] = d;
+                self.set(res, rvs);
+            }
+            return Ok(());
+        }
         let mut rvs = self.regs(vec)?;
         let rv = rvs[chunk];
+        // Avoid GPR<->NEON bounce when inserting a lane extracted from a vector of equal lane width.
+        if let Some(def) = self.def_inst(scalar)
+            && def.op == Opcode::VecExtractLane
+            && let Some(&sv_raw) = self.f.inst_raw_operands(def).first()
+        {
+            let sv = ValueId::new(sv_raw);
+            if !self.is_fused(sv)
+                && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_neon_info(self.ty(sv))
+                && src_lane.bytes() == lane.bytes()
+                && def.aux < u16::from(src_lanes)
+            {
+                let s_chunk = (def.aux / u16::from(src_cl)) as usize;
+                let s_idx = (def.aux % u16::from(src_cl)) as u8;
+                let src_rv = self.regs(sv)?[s_chunk];
+                let d = self.new_f();
+                let mut o = OpList::default();
+                let kv = o.raw(Operand::Use(rv, Constraint::AnyReg));
+                let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kv))));
+                let rn = o.uv(src_rv);
+                self.emit(
+                    MKind::Real(A64Inst::VecInsElement {
+                        elem,
+                        rd: PhysVReg::new(kd),
+                        dst_index: idx,
+                        rn,
+                        src_index: s_idx,
+                    }),
+                    o,
+                );
+                rvs[chunk] = d;
+                self.set(res, rvs);
+                return Ok(());
+            }
+        }
         let rs = self.reg(scalar)?;
-        let elem = elem_size(lane);
         let d = self.new_f();
         let mut o = OpList::default();
         let kv = o.raw(Operand::Use(rv, Constraint::AnyReg));
@@ -1072,6 +1216,71 @@ impl Lower<'_> {
 
     // --------------------------------------------------- shuffle & swizzle
 
+    /// Emits native single-register NEON permutes (`rev64`, `rev32`, `rev16`,
+    /// cyclic `ext` including 64-bit half swaps, and full 128-bit `rev64 + ext #8`)
+    /// before falling back to `tbl` + literal-pool mask indices.
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_single_reg_perm(
+        &mut self,
+        arr: VArr,
+        cl: usize,
+        slice: &[u8],
+        base: usize,
+        src_len: usize,
+        same_ab: bool,
+        src: VReg,
+    ) -> Option<VReg> {
+        if slice.len() != cl || cl == 0 || cl > 16 {
+            return None;
+        }
+        let mut norm = [0usize; 16];
+        for (i, &m) in slice.iter().enumerate() {
+            let raw = usize::from(m);
+            norm[i] = if same_ab {
+                if raw >= 2 * src_len {
+                    return None;
+                }
+                raw % src_len
+            } else {
+                if raw < base || raw >= base + src_len {
+                    return None;
+                }
+                raw - base
+            };
+        }
+        let ns = &norm[..cl];
+        if (0..cl).all(|i| ns[i] == i) {
+            return Some(src);
+        }
+        let lane_bytes = 16 / cl;
+        let is_rev_group = |g: usize| -> bool {
+            cl >= g
+                && cl.is_multiple_of(g)
+                && ns
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &s)| s == (i / g) * g + (g - 1 - (i % g)))
+        };
+        if lane_bytes < 8 && is_rev_group(8 / lane_bytes) {
+            return Some(self.vun(VecUnOp::Rev64, arr, src));
+        }
+        if lane_bytes < 4 && is_rev_group(4 / lane_bytes) {
+            return Some(self.vun(VecUnOp::Rev32, arr, src));
+        }
+        if lane_bytes == 1 && is_rev_group(2) {
+            return Some(self.vun(VecUnOp::Rev16, arr, src));
+        }
+        let rot = ns[0];
+        if rot > 0 && rot < cl && (0..cl).all(|i| ns[i] == (rot + i) % cl) {
+            return Some(self.vext(src, src, (rot * lane_bytes) as u8));
+        }
+        if lane_bytes < 8 && (0..cl).all(|i| ns[i] == cl - 1 - i) {
+            let r = self.vun(VecUnOp::Rev64, arr, src);
+            return Some(self.vext(r, r, 8));
+        }
+        None
+    }
+
     pub(crate) fn lower_vec_shuffle(
         &mut self,
         inst: &Inst,
@@ -1142,6 +1351,15 @@ impl Lower<'_> {
                 {
                     out.push(srcs[first_src / cl]);
                     continue;
+                }
+                if first_src < 2 * n {
+                    let sc = first_src / cl;
+                    if let Some(perm) =
+                        self.try_emit_single_reg_perm(arr, cl, slice, sc * cl, cl, false, srcs[sc])
+                    {
+                        out.push(perm);
+                        continue;
+                    }
                 }
                 let mut acc: Option<VReg> = None;
                 for (sc, &src_reg) in srcs.iter().enumerate() {
@@ -1252,11 +1470,16 @@ impl Lower<'_> {
             return Ok(());
         }
 
-        // General fallback: 1-register or 2-register `tbl`.
+        // General fallback: native single-register `rev`/`ext`, else 1- or 2-register `tbl`.
         let uses_a = mask.iter().any(|&m| usize::from(m) < n);
         let uses_b = mask.iter().any(|&m| usize::from(m) >= n && usize::from(m) < 2 * n);
         let mut idx_bytes = [0xFFu8; 16];
         let d = if uses_a && !uses_b {
+            let ra = self.reg(a)?;
+            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, 0, n, false, ra) {
+                self.set1(res, perm);
+                return Ok(());
+            }
             for (i, &m) in mask.iter().enumerate() {
                 let src = usize::from(m);
                 if src < n {
@@ -1265,10 +1488,14 @@ impl Lower<'_> {
                     }
                 }
             }
-            let ra = self.reg(a)?;
             let idx = self.vconst(idx_bytes);
             self.vtbl1(ra, idx)
         } else if uses_b && !uses_a {
+            let rb = self.reg(b)?;
+            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, n, n, false, rb) {
+                self.set1(res, perm);
+                return Ok(());
+            }
             for (i, &m) in mask.iter().enumerate() {
                 let src = usize::from(m);
                 if src >= n && src < 2 * n {
@@ -1278,11 +1505,15 @@ impl Lower<'_> {
                     }
                 }
             }
-            let rb = self.reg(b)?;
             let idx = self.vconst(idx_bytes);
             self.vtbl1(rb, idx)
         } else if a == b {
-            // Same input value for both halves -> single-reg `tbl`!
+            // Same input value for both halves -> native permute or single-reg `tbl`!
+            let ra = self.reg(a)?;
+            if let Some(perm) = self.try_emit_single_reg_perm(arr, n, mask, 0, n, true, ra) {
+                self.set1(res, perm);
+                return Ok(());
+            }
             for (i, &m) in mask.iter().enumerate() {
                 let src = usize::from(m);
                 if src < 2 * n {
@@ -1292,7 +1523,6 @@ impl Lower<'_> {
                     }
                 }
             }
-            let ra = self.reg(a)?;
             let idx = self.vconst(idx_bytes);
             self.vtbl1(ra, idx)
         } else {

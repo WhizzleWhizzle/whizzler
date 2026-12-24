@@ -58,6 +58,46 @@ pub(crate) fn validate_module(
     let mut defined_funcs: FxHashMap<ObjSymbolId, &DefinedFunction> = FxHashMap::default();
     let mut seen_names: FxHashSet<(u8, &str)> = FxHashSet::default();
     let retained_set: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
+    let emit_debug = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
+    let strip_local_symbols = options.strip_local_symbols;
+    let mut reserved_l_names: FxHashSet<&str> = FxHashSet::default();
+    if format == ObjectFormat::MachO {
+        for func in &module.functions {
+            crate::macho::record_macho_reserved_l_name(
+                &func.symbol,
+                false,
+                retained_set.contains(&func.symbol.id),
+                &mut reserved_l_names,
+            );
+        }
+        for alias in &module.function_aliases {
+            crate::macho::record_macho_reserved_l_name(
+                &alias.symbol,
+                false,
+                retained_set.contains(&alias.symbol.id),
+                &mut reserved_l_names,
+            );
+        }
+        for data in &module.data {
+            crate::macho::record_macho_reserved_l_name(
+                &data.symbol,
+                false,
+                retained_set.contains(&data.symbol.id),
+                &mut reserved_l_names,
+            );
+        }
+        for alias in &module.data_aliases {
+            crate::macho::record_macho_reserved_l_name(
+                &alias.symbol,
+                false,
+                retained_set.contains(&alias.symbol.id),
+                &mut reserved_l_names,
+            );
+        }
+        for ext in &module.extern_symbols {
+            crate::macho::record_macho_reserved_l_name(ext, true, false, &mut reserved_l_names);
+        }
+    }
 
     for func in &module.functions {
         validate_symbol_common(
@@ -65,6 +105,10 @@ pub(crate) fn validate_module(
             format,
             false,
             retained_set.contains(&func.symbol.id),
+            emit_debug,
+            strip_local_symbols,
+            func.address_significant,
+            &reserved_l_names,
             &mut declared_ids,
             &mut seen_names,
         )?;
@@ -98,6 +142,10 @@ pub(crate) fn validate_module(
             format,
             false,
             retained_set.contains(&alias.symbol.id),
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
             &mut declared_ids,
             &mut seen_names,
         )?;
@@ -133,6 +181,10 @@ pub(crate) fn validate_module(
             format,
             false,
             retained_set.contains(&data.symbol.id),
+            emit_debug,
+            strip_local_symbols,
+            data.address_significant,
+            &reserved_l_names,
             &mut declared_ids,
             &mut seen_names,
         )?;
@@ -146,6 +198,10 @@ pub(crate) fn validate_module(
             format,
             false,
             retained_set.contains(&alias.symbol.id),
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
             &mut declared_ids,
             &mut seen_names,
         )?;
@@ -175,7 +231,18 @@ pub(crate) fn validate_module(
     }
 
     for ext in &module.extern_symbols {
-        validate_symbol_common(ext, format, true, false, &mut declared_ids, &mut seen_names)?;
+        validate_symbol_common(
+            ext,
+            format,
+            true,
+            false,
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
+            &mut declared_ids,
+            &mut seen_names,
+        )?;
         match ext.linkage {
             Linkage::External | Linkage::ExternalWeak => {}
             other => {
@@ -494,11 +561,16 @@ pub(crate) fn validate_module(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_symbol_common<'a>(
     sym: &'a SymbolDecl,
     format: ObjectFormat,
     is_extern: bool,
     retained: bool,
+    emit_debug: bool,
+    strip_local_symbols: bool,
+    address_significant: bool,
+    reserved_l_names: &FxHashSet<&str>,
     declared_ids: &mut FxHashSet<ObjSymbolId>,
     seen_names: &mut FxHashSet<(u8, &'a str)>,
 ) -> Result<(), ObjectError> {
@@ -514,21 +586,27 @@ fn validate_symbol_common<'a>(
         });
     }
 
-    let (raw, verbatim) = sym.raw_name_and_verbatim();
+    let (raw, _) = sym.raw_name_and_verbatim();
     if raw.is_empty() {
         return Err(ObjectError::EmptySymbolName { symbol: sym.id });
     }
 
     let name_key = if format == ObjectFormat::MachO {
-        crate::macho::macho_emitted_name_key(sym, is_extern, retained)
+        crate::macho::macho_emitted_name_key(
+            sym,
+            is_extern,
+            retained,
+            emit_debug,
+            strip_local_symbols,
+            address_significant,
+            reserved_l_names,
+        )
     } else {
         (0, raw)
     };
     if !seen_names.insert(name_key) {
         let emitted = if format == ObjectFormat::MachO {
-            crate::macho::macho_local_private_name(sym, is_extern, retained, raw, verbatim)
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| sym.linker_name(format))
+            crate::macho::macho_emitted_name_from_key(name_key)
         } else {
             sym.linker_name(format)
         };
@@ -1998,21 +2076,49 @@ mod tests {
             "expected DuplicateSymbolName(l_foo), got {err2:?}"
         );
 
-        // 3. User-defined static `alloc_count` is NOT rewritten to `l_alloc_count`,
-        //    whereas `alloc42` and `alloc_deadbeef` ARE rewritten.
-        let user_alloc = ro_data(1, "alloc_count", Linkage::Local, false);
+        // 3. User-defined static `alloc_count` (address_significant = true) is NOT rewritten
+        //    to `l_alloc_count`, whereas `alloc42` and `alloc_deadbeef` ARE rewritten.
+        let empty_reserved: FxHashSet<&str> = FxHashSet::default();
+        let mut user_alloc = ro_data(1, "alloc_count", Linkage::Local, false);
+        user_alloc.address_significant = true;
         assert_eq!(
-            crate::macho::macho_emitted_name_key(&user_alloc.symbol, false, false),
+            crate::macho::macho_emitted_name_key(
+                &user_alloc.symbol,
+                false,
+                false,
+                true,
+                false,
+                user_alloc.address_significant,
+                &empty_reserved,
+            ),
             (1, "alloc_count")
         );
-        let comp_alloc1 = ro_data(2, "alloc42", Linkage::Local, false);
+        let mut comp_alloc1 = ro_data(2, "alloc42", Linkage::Local, false);
+        comp_alloc1.address_significant = true;
         assert_eq!(
-            crate::macho::macho_emitted_name_key(&comp_alloc1.symbol, false, false),
+            crate::macho::macho_emitted_name_key(
+                &comp_alloc1.symbol,
+                false,
+                false,
+                true,
+                false,
+                comp_alloc1.address_significant,
+                &empty_reserved,
+            ),
             (2, "alloc42")
         );
-        let comp_alloc2 = ro_data(3, "alloc_deadbeef", Linkage::Local, false);
+        let mut comp_alloc2 = ro_data(3, "alloc_deadbeef", Linkage::Local, false);
+        comp_alloc2.address_significant = true;
         assert_eq!(
-            crate::macho::macho_emitted_name_key(&comp_alloc2.symbol, false, false),
+            crate::macho::macho_emitted_name_key(
+                &comp_alloc2.symbol,
+                false,
+                false,
+                true,
+                false,
+                comp_alloc2.address_significant,
+                &empty_reserved,
+            ),
             (2, "alloc_deadbeef")
         );
     }

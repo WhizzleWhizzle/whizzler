@@ -78,6 +78,40 @@ pub(crate) fn emit_macho(
     let mut fini_sec: Option<SectionId> = None;
 
     let retained_set: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
+    let emit_debug = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
+    let strip_local_symbols = options.strip_local_symbols;
+    let mut reserved_l_names: FxHashSet<&str> = FxHashSet::default();
+    let mut emitted_l_names: FxHashSet<String> = FxHashSet::default();
+    let mut seed_decl = |decl: &SymbolDecl| {
+        let (raw, verbatim) = decl.raw_name_and_verbatim();
+        if verbatim && let Some(rest) = raw.strip_prefix("l_") {
+            emitted_l_names.insert(rest.to_owned());
+        }
+    };
+    for func in module.functions.iter() {
+        let retained = retained_set.contains(&func.symbol.id);
+        record_macho_reserved_l_name(&func.symbol, false, retained, &mut reserved_l_names);
+        seed_decl(&func.symbol);
+    }
+    for alias in module.function_aliases.iter() {
+        let retained = retained_set.contains(&alias.symbol.id);
+        record_macho_reserved_l_name(&alias.symbol, false, retained, &mut reserved_l_names);
+        seed_decl(&alias.symbol);
+    }
+    for data in module.data.iter() {
+        let retained = retained_set.contains(&data.symbol.id);
+        record_macho_reserved_l_name(&data.symbol, false, retained, &mut reserved_l_names);
+        seed_decl(&data.symbol);
+    }
+    for alias in module.data_aliases.iter() {
+        let retained = retained_set.contains(&alias.symbol.id);
+        record_macho_reserved_l_name(&alias.symbol, false, retained, &mut reserved_l_names);
+        seed_decl(&alias.symbol);
+    }
+    for ext in module.extern_symbols.iter() {
+        record_macho_reserved_l_name(ext, true, false, &mut reserved_l_names);
+        seed_decl(ext);
+    }
 
     // 1. Emit defined functions.
     let mut func_placements: FxHashMap<ObjSymbolId, (SectionId, u64, u64)> = FxHashMap::default();
@@ -108,7 +142,17 @@ pub(crate) fn emit_macho(
             obj.section_id(StandardSection::Text)
         };
 
-        let sym_id = add_macho_symbol(&mut obj, &func.symbol, false, retained);
+        let sym_id = add_macho_symbol(
+            &mut obj,
+            &func.symbol,
+            false,
+            retained,
+            emit_debug,
+            strip_local_symbols,
+            func.address_significant,
+            &reserved_l_names,
+            &mut emitted_l_names,
+        );
         let offset = obj.add_symbol_data(sym_id, sec_id, &func.bytes, u64::from(func.align));
         let size = obj.symbol(sym_id).size;
         sym_map.insert(func.symbol.id, sym_id);
@@ -124,7 +168,17 @@ pub(crate) fn emit_macho(
             ))
         })?;
         let retained = retained_set.contains(&alias.symbol.id);
-        let sym_id = add_macho_symbol(&mut obj, &alias.symbol, false, retained);
+        let sym_id = add_macho_symbol(
+            &mut obj,
+            &alias.symbol,
+            false,
+            retained,
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
+            &mut emitted_l_names,
+        );
         obj.set_symbol_data(sym_id, sec_id, offset, size);
         sym_map.insert(alias.symbol.id, sym_id);
     }
@@ -246,7 +300,17 @@ pub(crate) fn emit_macho(
             }
         };
 
-        let sym_id = add_macho_symbol(&mut obj, &data.symbol, false, retained);
+        let sym_id = add_macho_symbol(
+            &mut obj,
+            &data.symbol,
+            false,
+            retained,
+            emit_debug,
+            strip_local_symbols,
+            data.address_significant,
+            &reserved_l_names,
+            &mut emitted_l_names,
+        );
         let offset = if data.section.is_bss() {
             let effective_len = if data.zero_fill_len == 0 {
                 1
@@ -284,14 +348,34 @@ pub(crate) fn emit_macho(
             ))
         })?;
         let retained = retained_set.contains(&alias.symbol.id);
-        let sym_id = add_macho_symbol(&mut obj, &alias.symbol, false, retained);
+        let sym_id = add_macho_symbol(
+            &mut obj,
+            &alias.symbol,
+            false,
+            retained,
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
+            &mut emitted_l_names,
+        );
         obj.set_symbol_data(sym_id, sec_id, offset, size);
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
     // 3. Emit external symbol declarations.
     for ext in module.extern_symbols.iter() {
-        let sym_id = add_macho_symbol(&mut obj, ext, true, false);
+        let sym_id = add_macho_symbol(
+            &mut obj,
+            ext,
+            true,
+            false,
+            emit_debug,
+            strip_local_symbols,
+            true,
+            &reserved_l_names,
+            &mut emitted_l_names,
+        );
         sym_map.insert(ext.id, sym_id);
     }
 
@@ -356,12 +440,18 @@ pub(crate) fn emit_macho(
     // 5. Emit Mach-O unwind tables (`__LD,__compact_unwind` + DWARF `__TEXT,__eh_frame` fallback
     //    + `__TEXT,__gcc_except_tab` LSDAs).
     if options.unwind_info {
-        emit_macho_unwind(arch, module, &mut obj, &sym_map, &mut pending_relocs)?;
+        emit_macho_unwind(
+            arch,
+            module,
+            &mut obj,
+            &sym_map,
+            &mut pending_relocs,
+            &mut emitted_l_names,
+        )?;
     }
 
     // 6. Emit `__DWARF` debug sections if enabled.
-    let emit_dwarf = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
-    if emit_dwarf && let Some(debug_info) = module.debug_info {
+    if emit_debug && let Some(debug_info) = module.debug_info {
         let single_text_range = compute_single_text_range(&module.functions, &func_placements);
         let built_dwarf = build_dwarf(
             arch,
@@ -460,6 +550,7 @@ fn emit_macho_unwind(
     obj: &mut Object<'_>,
     sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
     pending_relocs: &mut FxHashMap<SectionId, Vec<PendingMachoReloc>>,
+    emitted_l_names: &mut FxHashSet<String>,
 ) -> Result<(), ObjectError> {
     let (dwarf_mode, mode_mask) = match arch {
         Arch::AArch64 => (UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_MASK),
@@ -546,7 +637,13 @@ fn emit_macho_unwind(
                 )
             });
             let built = build_itanium_lsda(lsda_data, ObjectFormat::MachO);
-            let label_name = format!("l_wz_lsda_{func_idx}");
+            let mut lsda_suffix = format!("wz_lsda_{func_idx}");
+            let mut disambig = 0u32;
+            while !emitted_l_names.insert(lsda_suffix.clone()) {
+                disambig += 1;
+                lsda_suffix = format!("wz_lsda_{func_idx}_{disambig}");
+            }
+            let label_name = format!("l_{lsda_suffix}");
             let lsym = add_macho_local_label(obj, &label_name);
             let lsda_align = if built.relocs.is_empty()
                 && lsda_data.type_table.is_empty()
@@ -633,7 +730,14 @@ fn emit_macho_unwind(
             b"__eh_frame".to_vec(),
             ObjSectionKind::ReadOnlyData,
         );
-        let eh_anchor = add_macho_local_label(obj, "l_wz_eh_frame_begin");
+        let mut eh_suffix = "wz_eh_frame_begin".to_owned();
+        let mut disambig = 0u32;
+        while !emitted_l_names.insert(eh_suffix.clone()) {
+            disambig += 1;
+            eh_suffix = format!("wz_eh_frame_begin_{disambig}");
+        }
+        let eh_label = format!("l_{eh_suffix}");
+        let eh_anchor = add_macho_local_label(obj, &eh_label);
         obj.add_symbol_data(eh_anchor, eh_sec, &built_eh.bytes, 8);
 
         for r in built_eh.relocs {
@@ -788,11 +892,17 @@ fn emit_macho_unwind(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_macho_symbol(
     obj: &mut Object<'_>,
     decl: &SymbolDecl,
     is_extern: bool,
     retained: bool,
+    emit_debug: bool,
+    strip_local_symbols: bool,
+    address_significant: bool,
+    reserved_l_names: &FxHashSet<&str>,
+    emitted_l_names: &mut FxHashSet<String>,
 ) -> SymbolId {
     let (raw, verbatim) = decl.raw_name_and_verbatim();
     let kind = match decl.kind {
@@ -825,7 +935,18 @@ fn add_macho_symbol(
     };
 
     let (emitted_name, suppress_mangling) = if let Some(private_name) =
-        macho_local_private_name(decl, is_extern, retained, raw, verbatim)
+        macho_local_private_name_for_emit(
+            decl,
+            is_extern,
+            retained,
+            raw,
+            verbatim,
+            emit_debug,
+            strip_local_symbols,
+            address_significant,
+            reserved_l_names,
+            emitted_l_names,
+        )
     {
         (private_name, true)
     } else {
@@ -868,41 +989,178 @@ fn is_compiler_alloc_name(raw: &str) -> bool {
         .is_some_and(|hex| hex.len() >= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// For compiler-internal / anonymous `Linkage::Local` data symbols on Mach-O,
-/// emit a linker-private `l_`-prefixed name without leading `_` so `ld64` splits
-/// atoms under `MH_SUBSECTIONS_VIA_SYMBOLS` while stripping the symbol from the
-/// final binary's `__LINKEDIT` symbol table.
-pub(crate) fn macho_local_private_name(
+#[inline]
+fn is_unwind_reserved_l_suffix(suffix: &str) -> bool {
+    suffix == "wz_eh_frame_begin" || suffix.starts_with("wz_lsda_")
+}
+
+fn format_l_prefixed(raw: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + raw.len());
+    out.extend_from_slice(b"l_");
+    out.extend_from_slice(raw.as_bytes());
+    out
+}
+
+/// Backend-synthesized helper/stub functions with no user DWARF subprogram.
+/// Always eligible for Mach-O linker-private `l_` naming regardless of `emit_debug`.
+#[inline]
+fn is_always_private_internal_func_name(raw: &str) -> bool {
+    raw.starts_with("__wz_out_")
+        || raw.starts_with("__wz_copy_dyn_")
+        || raw.starts_with("__wz_thin_fn_")
+        || raw.starts_with(".L")
+}
+
+/// Compiler-renamed LTO/dedup functions (`__wz_sfn_`, `__wzs_`, `__wzdedup_`).
+/// Kept `_`-prefixed when `emit_debug == true` so `dsymutil` retains `N_FUN`
+/// debug-map entries, and rewritten to `l_` when `!emit_debug`.
+#[inline]
+fn is_lto_renamed_func_name(raw: &str) -> bool {
+    raw.starts_with("__wz_sfn_")
+        || raw.starts_with("__wzs_")
+        || raw.starts_with("__wzdedup_")
+        || raw.starts_with("__wz_sro_")
+        || raw.starts_with("__wz_shrod_")
+}
+
+/// Intrinsic linker-private `l_` suffix for compiler-internal / anonymous
+/// `Linkage::Local` data symbols on Mach-O (independent of `reserved_l_names`).
+fn macho_intrinsic_private_l_suffix<'a>(
+    decl: &SymbolDecl,
+    is_extern: bool,
+    retained: bool,
+    raw: &'a str,
+    verbatim: bool,
+) -> Option<&'a str> {
+    if is_extern
+        || retained
+        || verbatim
+        || decl.linkage != Linkage::Local
+        || decl.kind != SymbolKind::Data
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("l_") {
+        return (!is_unwind_reserved_l_suffix(rest)).then_some(rest);
+    }
+    if let Some(rest) = raw.strip_prefix("L_") {
+        return (!is_unwind_reserved_l_suffix(rest)).then_some(rest);
+    }
+    if (raw.starts_with("__wz_")
+        || raw.starts_with("__wzs_")
+        || raw.starts_with("anon.")
+        || raw.starts_with(".L")
+        || raw.starts_with(".str")
+        || is_compiler_alloc_name(raw))
+        && !is_unwind_reserved_l_suffix(raw)
+    {
+        return Some(raw);
+    }
+    None
+}
+
+/// Records any `l_`/`L_` suffix or intrinsic `l_` rewrite target claimed by `decl`
+/// so opportunistic `l_` rewrites (`!address_significant` data, `strip_local_symbols`,
+/// or compiler-internal function prefixes) avoid colliding with it.
+pub(crate) fn record_macho_reserved_l_name<'a>(
+    decl: &'a SymbolDecl,
+    is_extern: bool,
+    retained: bool,
+    reserved: &mut FxHashSet<&'a str>,
+) {
+    let (raw, verbatim) = decl.raw_name_and_verbatim();
+    if let Some(rest) = raw.strip_prefix("l_").or_else(|| raw.strip_prefix("L_")) {
+        reserved.insert(rest);
+    } else if let Some(suffix) =
+        macho_intrinsic_private_l_suffix(decl, is_extern, retained, raw, verbatim)
+    {
+        reserved.insert(suffix);
+    }
+}
+
+/// Computes the planned Mach-O linker-private `l_` suffix (the part after `l_`)
+/// shared verbatim between `validate.rs` and `emit_macho`.
+#[allow(clippy::too_many_arguments)]
+fn macho_planned_private_l_suffix<'a>(
+    decl: &SymbolDecl,
+    is_extern: bool,
+    retained: bool,
+    raw: &'a str,
+    verbatim: bool,
+    emit_debug: bool,
+    strip_local_symbols: bool,
+    address_significant: bool,
+    reserved_l_names: &FxHashSet<&str>,
+) -> Option<&'a str> {
+    if let Some(suffix) = macho_intrinsic_private_l_suffix(decl, is_extern, retained, raw, verbatim)
+    {
+        return Some(suffix);
+    }
+    if is_extern || retained || verbatim || decl.linkage != Linkage::Local {
+        return None;
+    }
+    match decl.kind {
+        SymbolKind::Data if !address_significant => {
+            if raw.starts_with("l_")
+                || raw.starts_with("L_")
+                || is_unwind_reserved_l_suffix(raw)
+                || reserved_l_names.contains(raw)
+            {
+                None
+            } else {
+                Some(raw)
+            }
+        }
+        SymbolKind::Function
+            if is_always_private_internal_func_name(raw)
+                || (!emit_debug
+                    && (strip_local_symbols || is_lto_renamed_func_name(raw))) =>
+        {
+            if let Some(rest) = raw.strip_prefix("l_") {
+                (!is_unwind_reserved_l_suffix(rest)).then_some(rest)
+            } else if let Some(rest) = raw.strip_prefix("L_") {
+                (!is_unwind_reserved_l_suffix(rest)).then_some(rest)
+            } else if is_unwind_reserved_l_suffix(raw) || reserved_l_names.contains(raw) {
+                None
+            } else {
+                Some(raw)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn macho_local_private_name_for_emit(
     decl: &SymbolDecl,
     is_extern: bool,
     retained: bool,
     raw: &str,
     verbatim: bool,
+    emit_debug: bool,
+    strip_local_symbols: bool,
+    address_significant: bool,
+    reserved_l_names: &FxHashSet<&str>,
+    emitted_l_names: &mut FxHashSet<String>,
 ) -> Option<Vec<u8>> {
-    if is_extern || retained || verbatim || decl.linkage != Linkage::Local || decl.kind != SymbolKind::Data {
+    let suffix = macho_planned_private_l_suffix(
+        decl,
+        is_extern,
+        retained,
+        raw,
+        verbatim,
+        emit_debug,
+        strip_local_symbols,
+        address_significant,
+        reserved_l_names,
+    )?;
+    // Guard EVERY `l_` emission (including `l_`/`L_` and intrinsic rewrites) against
+    // `emitted_l_names`, falling back to `_`-prefixed if already claimed so `emit_macho`
+    // can never emit duplicate Mach-O symbols even when validation is skipped.
+    if !emitted_l_names.insert(suffix.to_owned()) {
         return None;
     }
-    if raw.starts_with("l_") {
-        return Some(raw.as_bytes().to_vec());
-    }
-    if let Some(rest) = raw.strip_prefix("L_") {
-        let mut out = Vec::with_capacity(2 + rest.len());
-        out.extend_from_slice(b"l_");
-        out.extend_from_slice(rest.as_bytes());
-        return Some(out);
-    }
-    if raw.starts_with("__wz_")
-        || raw.starts_with("anon.")
-        || raw.starts_with(".L")
-        || raw.starts_with(".str")
-        || is_compiler_alloc_name(raw)
-    {
-        let mut out = Vec::with_capacity(2 + raw.len());
-        out.extend_from_slice(b"l_");
-        out.extend_from_slice(raw.as_bytes());
-        return Some(out);
-    }
-    None
+    Some(format_l_prefixed(suffix))
 }
 
 /// Zero-allocation canonical key `(prefix_tag, suffix)` for the exact Mach-O
@@ -910,27 +1168,29 @@ pub(crate) fn macho_local_private_name(
 /// collisions with linker-private `l_` rewrites are rejected cleanly.
 ///
 /// Prefix tags: `0` = raw, `1` = leading `_` stripped, `2` = leading `l_` stripped.
-pub(crate) fn macho_emitted_name_key(
-    decl: &SymbolDecl,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn macho_emitted_name_key<'a>(
+    decl: &'a SymbolDecl,
     is_extern: bool,
     retained: bool,
-) -> (u8, &str) {
+    emit_debug: bool,
+    strip_local_symbols: bool,
+    address_significant: bool,
+    reserved_l_names: &FxHashSet<&str>,
+) -> (u8, &'a str) {
     let (raw, verbatim) = decl.raw_name_and_verbatim();
-    if !is_extern && !retained && !verbatim && decl.linkage == Linkage::Local && decl.kind == SymbolKind::Data {
-        if let Some(rest) = raw.strip_prefix("l_") {
-            return (2, rest);
-        }
-        if let Some(rest) = raw.strip_prefix("L_") {
-            return (2, rest);
-        }
-        if raw.starts_with("__wz_")
-            || raw.starts_with("anon.")
-            || raw.starts_with(".L")
-            || raw.starts_with(".str")
-            || is_compiler_alloc_name(raw)
-        {
-            return (2, raw);
-        }
+    if let Some(suffix) = macho_planned_private_l_suffix(
+        decl,
+        is_extern,
+        retained,
+        raw,
+        verbatim,
+        emit_debug,
+        strip_local_symbols,
+        address_significant,
+        reserved_l_names,
+    ) {
+        return (2, suffix);
     }
     if !verbatim {
         (1, raw)
@@ -940,6 +1200,16 @@ pub(crate) fn macho_emitted_name_key(
         (2, rest)
     } else {
         (0, raw)
+    }
+}
+
+/// Formats a canonical key returned by [`macho_emitted_name_key`] back into the
+/// exact Mach-O symbol name string for diagnostics.
+pub(crate) fn macho_emitted_name_from_key(key: (u8, &str)) -> String {
+    match key {
+        (1, s) => format!("_{s}"),
+        (2, s) => format!("l_{s}"),
+        (_, s) => s.to_owned(),
     }
 }
 
@@ -1671,5 +1941,416 @@ mod tests {
         assert!(tt_syms.contains(&"l_wz_eh_frame_begin"), "missing l_wz_eh_frame_begin: {tt_syms:?}");
         assert!(!tt_syms.contains(&"L_wz_eh_frame_begin"));
         assert!(!tt_syms.contains(&"_l_wz_eh_frame_begin"));
+    }
+
+    #[test]
+    fn macho_local_private_prefix_strips_locals_without_breaking_debug_or_unwind() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let build_module = |with_debug: bool, strip_local_symbols: bool| {
+            let mut m = ObjectModule::new(target);
+            // Local user function: `_user_local_fn` by default (for backtraces/patching),
+            // `l_user_local_fn` ONLY when `strip_local_symbols && !with_debug`.
+            m.functions.push(DefinedFunction {
+                symbol: decl(1, "user_local_fn", Linkage::Local, SymbolKind::Function),
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: Some(UnwindRecord::MachoCompact {
+                    encoding: UNWIND_ARM64_MODE_FRAME,
+                    fallback_cfi: None,
+                    lsda: None,
+                    personality: None,
+                }),
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            // LTO/dedup renamed functions (`__wz_sfn_`/`__wzs_`/`__wzdedup_`): `l_` when `!with_debug`,
+            // kept `_`-prefixed when `with_debug` so `dsymutil` retains `N_FUN` debug-map entries.
+            // Backend-synthesized stubs (`__wz_out_`/`__wz_copy_dyn_`/`__wz_thin_fn_`/`.L`): always `l_`.
+            // User function merely *containing* `__wzs` / `__wzdedup`: treated as a normal user function.
+            for (id, name) in [
+                (2, "__wz_sfn_0_0123456789abcdef"),
+                (3, "__wzs_0_0123456789abcdef"),
+                (4, "__wzdedup_fedcba9876543210"),
+                (5, "__wz_out_0"),
+                (6, "__wz_copy_dyn_32"),
+                (7, "__wz_thin_fn_helper"),
+                (8, "my_user_fn___wzs_contains"),
+            ] {
+                m.functions.push(DefinedFunction {
+                    symbol: decl(id, name, Linkage::Local, SymbolKind::Function),
+                    bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                    align: 4,
+                    relocs: Vec::new(),
+                    unwind: None,
+                    cold: false,
+                    address_significant: false,
+                    comdat: None,
+                    section_override: None,
+                    line_entries: Vec::new(),
+                    local_vars: Vec::new(),
+                });
+            }
+            // Global, Weak, and retained Local functions: never `l_`.
+            m.functions.push(DefinedFunction {
+                symbol: decl(9, "global_fn", Linkage::Global, SymbolKind::Function),
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: true,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            m.functions.push(DefinedFunction {
+                symbol: decl(10, "weak_fn", Linkage::Weak, SymbolKind::Function),
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: true,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            m.functions.push(DefinedFunction {
+                symbol: decl(11, "retained_local_fn", Linkage::Local, SymbolKind::Function),
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            m.retained_symbols.push(ObjSymbolId(11));
+
+            // Collision guard: existing explicit `l_clash` prevents rewriting `clash` to `l_clash`.
+            m.functions.push(DefinedFunction {
+                symbol: decl(12, "clash", Linkage::Local, SymbolKind::Function),
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+            m.functions.push(DefinedFunction {
+                symbol: SymbolDecl {
+                    id: ObjSymbolId(13),
+                    name: "l_clash".to_owned(),
+                    linkage: Linkage::Local,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: true,
+                },
+                bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+                align: 4,
+                relocs: Vec::new(),
+                unwind: None,
+                cold: false,
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+                line_entries: Vec::new(),
+                local_vars: Vec::new(),
+            });
+
+            // Non-address-significant Local data gets `l_` even with debug enabled;
+            // address-significant non-prefixed Local data stays `_user_static_data`.
+            m.data.push(DataObject {
+                symbol: decl(20, "ro_anon_table", Linkage::Local, SymbolKind::Data),
+                section: SectionKind::Rodata,
+                bytes: vec![1, 2, 3, 4],
+                zero_fill_len: 0,
+                align: 4,
+                relocs: Vec::new(),
+                address_significant: false,
+                comdat: None,
+                section_override: None,
+            });
+            m.data.push(DataObject {
+                symbol: decl(21, "user_static_data", Linkage::Local, SymbolKind::Data),
+                section: SectionKind::Rodata,
+                bytes: vec![5, 6, 7, 8],
+                zero_fill_len: 0,
+                align: 4,
+                relocs: Vec::new(),
+                address_significant: true,
+                comdat: None,
+                section_override: None,
+            });
+            if with_debug {
+                m.debug_info = Some(DebugInfo {
+                    producer: "wz-test".to_owned(),
+                    comp_dir: "/tmp".to_owned(),
+                    main_file: "t.rs".to_owned(),
+                    files: vec![DebugFile {
+                        path: "t.rs".to_owned(),
+                        directory: Some("/tmp".to_owned()),
+                        md5: None,
+                    }],
+                    dwarf_version: DwarfVersion::V4,
+                    emit_codeview: false,
+                    types: Vec::new(),
+                });
+            }
+            let opts = ObjectOptions {
+                unwind_info: true,
+                fold_identical: false,
+                fold_rodata: false,
+                strip_local_symbols,
+                debug_format: if with_debug {
+                    DebugFormat::Dwarf
+                } else {
+                    DebugFormat::None
+                },
+                ..ObjectOptions::default()
+            };
+            write_object(&target, &m, &opts).expect("Mach-O emit failed")
+        };
+
+        // 1. Default release (`DebugFormat::None`, `strip_local_symbols: false`):
+        //    user local funcs keep `_` for `RUST_BACKTRACE=1` & delta patching;
+        //    only compiler-internal funcs and anonymous non-addr-sig data get `l_`.
+        let unstripped_bytes = build_module(false, false);
+        let unstripped_parsed = object::File::parse(unstripped_bytes.as_slice()).unwrap();
+        let unstripped_syms: Vec<&str> = unstripped_parsed
+            .symbols()
+            .filter_map(|s| s.name().ok())
+            .collect();
+        assert!(unstripped_syms.contains(&"_user_local_fn"), "{unstripped_syms:?}");
+        assert!(!unstripped_syms.contains(&"l_user_local_fn"));
+        assert!(unstripped_syms.contains(&"_my_user_fn___wzs_contains"), "{unstripped_syms:?}");
+        assert!(!unstripped_syms.contains(&"l_my_user_fn___wzs_contains"));
+        assert!(unstripped_syms.contains(&"l___wz_sfn_0_0123456789abcdef"));
+        assert!(unstripped_syms.contains(&"l___wzs_0_0123456789abcdef"));
+        assert!(unstripped_syms.contains(&"l___wzdedup_fedcba9876543210"));
+        assert!(unstripped_syms.contains(&"l___wz_out_0"));
+        assert!(unstripped_syms.contains(&"l___wz_copy_dyn_32"));
+        assert!(unstripped_syms.contains(&"l___wz_thin_fn_helper"));
+        assert!(unstripped_syms.contains(&"l_ro_anon_table"));
+        assert!(unstripped_syms.contains(&"_user_static_data"));
+
+        // 2. Stripped release (`DebugFormat::None`, `strip_local_symbols: true`):
+        //    user local func gets `l_` and compact unwind resolves it.
+        let rel_bytes = build_module(false, true);
+        let rel_parsed = object::File::parse(rel_bytes.as_slice()).unwrap();
+        let rel_syms: Vec<&str> = rel_parsed.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(rel_syms.contains(&"l_user_local_fn"), "{rel_syms:?}");
+        assert!(!rel_syms.contains(&"_user_local_fn"));
+        assert!(rel_syms.contains(&"l_my_user_fn___wzs_contains"));
+        assert!(rel_syms.contains(&"l___wz_sfn_0_0123456789abcdef"));
+        assert!(rel_syms.contains(&"l___wzs_0_0123456789abcdef"));
+        assert!(rel_syms.contains(&"l___wzdedup_fedcba9876543210"));
+        assert!(rel_syms.contains(&"l___wz_out_0"));
+        assert!(rel_syms.contains(&"l___wz_copy_dyn_32"));
+        assert!(rel_syms.contains(&"l___wz_thin_fn_helper"));
+        assert!(rel_syms.contains(&"_global_fn"));
+        assert!(rel_syms.contains(&"_weak_fn"));
+        assert!(rel_syms.contains(&"_retained_local_fn"));
+        assert!(rel_syms.contains(&"_clash"), "collision guard must keep _clash: {rel_syms:?}");
+        assert!(rel_syms.contains(&"l_clash"));
+        assert!(rel_syms.contains(&"l_ro_anon_table"));
+        assert!(rel_syms.contains(&"_user_static_data"));
+        let cu = rel_parsed.section_by_name("__compact_unwind").expect("missing __compact_unwind");
+        assert_eq!(cu.data().unwrap().len(), 32);
+        let cu_target = cu
+            .relocations()
+            .find(|(off, _)| *off == 0)
+            .expect("missing compact unwind start reloc")
+            .1
+            .target();
+        match cu_target {
+            object::RelocationTarget::Symbol(sym_idx) => {
+                let target_sym = rel_parsed.symbol_by_index(sym_idx).unwrap();
+                assert_eq!(target_sym.name().ok(), Some("l_user_local_fn"));
+            }
+            other => panic!("expected symbol reloc in __compact_unwind, got {other:?}"),
+        }
+
+        // 3. Debug (`DebugFormat::Dwarf`): user local funcs AND LTO/dedup-renamed funcs
+        //    keep `_` so `dsymutil` retains `N_FUN` debug-map entries, while backend stubs
+        //    and anonymous non-addr-sig data still get `l_`.
+        for strip_flag in [false, true] {
+            let dbg_bytes = build_module(true, strip_flag);
+            let dbg_parsed = object::File::parse(dbg_bytes.as_slice()).unwrap();
+            let dbg_syms: Vec<&str> = dbg_parsed.symbols().filter_map(|s| s.name().ok()).collect();
+            assert!(dbg_syms.contains(&"_user_local_fn"), "{dbg_syms:?}");
+            assert!(!dbg_syms.contains(&"l_user_local_fn"));
+            assert!(dbg_syms.contains(&"___wz_sfn_0_0123456789abcdef"), "{dbg_syms:?}");
+            assert!(dbg_syms.contains(&"___wzs_0_0123456789abcdef"), "{dbg_syms:?}");
+            assert!(dbg_syms.contains(&"___wzdedup_fedcba9876543210"), "{dbg_syms:?}");
+            assert!(dbg_syms.contains(&"l___wz_out_0"));
+            assert!(dbg_syms.contains(&"l___wz_copy_dyn_32"));
+            assert!(dbg_syms.contains(&"l___wz_thin_fn_helper"));
+            assert!(dbg_syms.contains(&"l_ro_anon_table"));
+            assert!(dbg_syms.contains(&"_user_static_data"));
+        }
+    }
+
+    #[test]
+    fn macho_never_emits_duplicate_l_symbols_and_reserves_unwind_labels() {
+        use rustc_hash::FxHashSet;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let strip_opts = ObjectOptions {
+            unwind_info: true,
+            fold_identical: false,
+            fold_rodata: false,
+            strip_local_symbols: true,
+            debug_format: DebugFormat::None,
+            ..ObjectOptions::default()
+        };
+
+        // 1. User symbols named `wz_eh_frame_begin` / `wz_lsda_0` / `L_wz_lsda_0` must not
+        //    collide with synthetic Mach-O unwind labels emitted by `emit_macho_unwind`.
+        let mut unwind_mod = ObjectModule::new(target);
+        unwind_mod.extern_symbols.push(decl(
+            100,
+            "rust_eh_personality",
+            Linkage::External,
+            SymbolKind::Function,
+        ));
+        unwind_mod.functions.push(DefinedFunction {
+            symbol: decl(1, "wz_eh_frame_begin", Linkage::Local, SymbolKind::Function),
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6, 0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: Vec::new(),
+            unwind: Some(UnwindRecord::DwarfCfi {
+                cfi_ops: Vec::new(),
+                lsda: Some(ItaniumLsda {
+                    call_sites: vec![ItaniumCallSite {
+                        start: 0,
+                        length: 4,
+                        landing_pad: 4,
+                        action: 0,
+                    }],
+                    actions: Vec::new(),
+                    type_table: Vec::new(),
+                    filter_table: Vec::new(),
+                }),
+                personality: Some(ObjSymbolId(100)),
+            }),
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+        unwind_mod.data.push(DataObject {
+            symbol: decl(2, "wz_lsda_0", Linkage::Local, SymbolKind::Data),
+            section: SectionKind::Rodata,
+            bytes: vec![1, 2, 3, 4],
+            zero_fill_len: 0,
+            align: 4,
+            relocs: Vec::new(),
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        });
+        unwind_mod.data.push(DataObject {
+            symbol: decl(3, "L_wz_lsda_0", Linkage::Local, SymbolKind::Data),
+            section: SectionKind::Rodata,
+            bytes: vec![5, 6, 7, 8],
+            zero_fill_len: 0,
+            align: 4,
+            relocs: Vec::new(),
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+        });
+
+        let unwind_bytes = write_object(&target, &unwind_mod, &strip_opts)
+            .expect("reserved unwind labels must not collide with user symbols");
+        let unwind_parsed = object::File::parse(unwind_bytes.as_slice()).unwrap();
+        let unwind_syms: Vec<&str> = unwind_parsed.symbols().filter_map(|s| s.name().ok()).collect();
+        let unwind_unique: FxHashSet<&str> = unwind_syms.iter().copied().collect();
+        assert_eq!(
+            unwind_syms.len(),
+            unwind_unique.len(),
+            "duplicate Mach-O symbols emitted: {unwind_syms:?}"
+        );
+        assert!(unwind_syms.contains(&"_wz_eh_frame_begin"));
+        assert!(unwind_syms.contains(&"_wz_lsda_0"));
+        assert!(unwind_syms.contains(&"_L_wz_lsda_0"));
+        assert!(unwind_syms.contains(&"l_wz_eh_frame_begin"));
+        assert!(unwind_syms.contains(&"l_wz_lsda_0"));
+
+        // 2. Colliding `L_dup` + `l_dup` local functions under `strip_local_symbols`:
+        //    `write_object` rejects via `validate_module`, AND direct `emit_macho`
+        //    (e.g. `write_object_unchecked` in release mode) falls back so zero duplicate
+        //    Mach-O symbol names are ever emitted.
+        let mut dup_mod = ObjectModule::new(target);
+        dup_mod.functions.push(DefinedFunction {
+            symbol: decl(1, "L_dup", Linkage::Local, SymbolKind::Function),
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: Vec::new(),
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+        dup_mod.functions.push(DefinedFunction {
+            symbol: decl(2, "l_dup", Linkage::Local, SymbolKind::Function),
+            bytes: vec![0xc0, 0x03, 0x5f, 0xd6],
+            align: 4,
+            relocs: Vec::new(),
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+        // Without strip, `_L_dup` and `_l_dup` are distinct and valid.
+        let no_strip_opts = ObjectOptions {
+            strip_local_symbols: false,
+            debug_format: DebugFormat::None,
+            ..ObjectOptions::default()
+        };
+        assert!(write_object(&target, &dup_mod, &no_strip_opts).is_ok());
+        // With strip, `validate_module` catches the collision cleanly.
+        assert!(matches!(
+            write_object(&target, &dup_mod, &strip_opts),
+            Err(crate::model::ObjectError::DuplicateSymbolName { ref name }) if name == "l_dup"
+        ));
+        // Even bypassing validation via `emit_macho`, `emitted_l_names` guarantees uniqueness.
+        let prepared = crate::fold::prepare_module(&target, &dup_mod, &strip_opts);
+        let raw_bytes =
+            super::emit_macho(&target, &prepared, &strip_opts).expect("emit_macho fallback");
+        let raw_parsed = object::File::parse(raw_bytes.as_slice()).unwrap();
+        let raw_syms: Vec<&str> = raw_parsed.symbols().filter_map(|s| s.name().ok()).collect();
+        let raw_unique: FxHashSet<&str> = raw_syms.iter().copied().collect();
+        assert_eq!(
+            raw_syms.len(),
+            raw_unique.len(),
+            "emit_macho must never emit duplicate Mach-O symbols: {raw_syms:?}"
+        );
+        assert!(raw_syms.contains(&"l_dup"));
+        assert!(raw_syms.contains(&"_l_dup") || raw_syms.contains(&"_L_dup"));
     }
 }

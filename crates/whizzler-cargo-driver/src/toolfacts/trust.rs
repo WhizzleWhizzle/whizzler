@@ -29,7 +29,7 @@ pub fn trust_verdict(path: &Path) -> Trust {
 
 #[cfg(unix)]
 mod unix {
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::ffi::OsString;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
@@ -49,9 +49,11 @@ mod unix {
         };
         let mut pending: VecDeque<OsString> = VecDeque::new();
         let mut current = PathBuf::from("/");
+        let mut checked: HashSet<PathBuf> = HashSet::new();
         if let Err(why) = inspect(&current, euid) {
             return Trust::Untrusted(why);
         }
+        checked.insert(current.clone());
         queue_components(&absolute, &mut pending, &mut current);
         let mut hops = 0;
         while let Some(part) = pending.pop_front() {
@@ -60,6 +62,10 @@ mod unix {
                 continue;
             }
             let next = current.join(&part);
+            if checked.contains(&next) {
+                current = next;
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&next) {
                 Ok(meta) => meta,
                 Err(e) => return Trust::Untrusted(format!("{} cannot be inspected ({e})", next.display())),
@@ -80,6 +86,9 @@ mod unix {
                 queue_components(&target, &mut pending, &mut current);
                 pending.extend(rest);
             } else {
+                if meta.is_dir() {
+                    checked.insert(next.clone());
+                }
                 current = next;
             }
         }
@@ -130,8 +139,8 @@ mod tests {
     use super::*;
     use crate::chores::burrow::{chmod, plant_files, scratch_den};
 
-    fn scratch() -> std::path::PathBuf {
-        let dir = scratch_den("trust");
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = scratch_den(tag);
         chmod(&dir, 0o700);
         dir.canonicalize().unwrap()
     }
@@ -160,7 +169,7 @@ mod tests {
 
     #[test]
     fn trust_walk_accepts_private_files_and_refuses_writable_ones() {
-        let dir = scratch();
+        let dir = scratch("trust-walk");
         let plugin = dir.join("plugin.so");
         plant_files(&dir, &[("plugin.so", b"p")]);
         chmod(&plugin, 0o644);
@@ -196,5 +205,33 @@ mod tests {
     fn trust_walk_reports_missing_files() {
         let Trust::Untrusted(why) = trust_verdict(std::path::Path::new("/nonexistent-wz/plugin.so")) else { panic!() };
         assert!(why.contains("cannot be inspected"), "{why}");
+    }
+
+    #[test]
+    fn trust_walk_handles_repeated_symlink_prefixes_and_loops() {
+        let dir = scratch("trust-symlinks");
+        if trust_verdict(&dir) != Trust::Trusted {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let real = dir.join("real/nested");
+        std::fs::create_dir_all(&real).unwrap();
+        let plugin = real.join("plugin.so");
+        std::fs::write(&plugin, b"p").unwrap();
+        chmod(&plugin, 0o644);
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let link2 = dir.join("link2.so");
+        std::os::unix::fs::symlink(alias.join("plugin.so"), &link2).unwrap();
+        assert_eq!(trust_verdict(&link2), Trust::Trusted);
+
+        // Symlink loop still fails closed with "too many symbolic links".
+        let a = dir.join("loop-a");
+        let b = dir.join("loop-b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let Trust::Untrusted(why) = trust_verdict(&a) else { panic!("loop must be untrusted") };
+        assert!(why.contains("too many symbolic links"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -212,6 +212,9 @@ fn read_cached_layout(input: &LayoutCacheInput) -> Option<CargoLayout> {
     if !tree_top.is_dir() {
         return None;
     }
+    let tree_top = std::fs::canonicalize(&tree_top)
+        .map(strip_verbatim_prefix)
+        .unwrap_or(tree_top);
     Some(CargoLayout { yard, tree_top })
 }
 
@@ -300,23 +303,84 @@ pub fn cargo_layout_for_build(
     toolchain: Option<&str>,
     timeout: Duration,
 ) -> Option<CargoLayout> {
-    cargo_layout_for_build_with_manifest(dir, cwd, words, env, toolchain, timeout).0
+    let cargo_home = cargo_home_of(env);
+    cargo_layout_for_build_full(dir, cwd, words, env, cargo_home.as_deref(), toolchain, timeout).0
+}
+
+/// Existing Cargo config files discovered once from `canon_cwd` ancestors and
+/// `CARGO_HOME`, in Cargo's precedence order (nearest ancestor first, `config.toml`
+/// before `config`, then `CARGO_HOME`).
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveredConfigs {
+    pub canon_cwd: PathBuf,
+    /// `(config_path, owning_ancestor_dir)` for `.cargo/config{,.toml}` entries.
+    /// Non-`NotFound` stat errors are retained so `config_moves_yard` stays fail-closed.
+    pub ancestor_files: Vec<(PathBuf, PathBuf)>,
+    /// `$CARGO_HOME/config{,.toml}` entries (same fail-closed rule).
+    pub home_files: Vec<PathBuf>,
+    /// Combined paths in Cargo's exact precedence order for `ConfigLayers` / `CastRequest`.
+    pub all_files: Vec<PathBuf>,
+}
+
+impl DiscoveredConfigs {
+    pub(crate) fn gather(canon_cwd: &Path, cargo_home: Option<&Path>) -> Self {
+        let mut ancestor_files = Vec::new();
+        let mut home_files = Vec::new();
+        let mut all_files = Vec::new();
+        for anc in canon_cwd.ancestors() {
+            let dot_cargo = anc.join(".cargo");
+            match std::fs::symlink_metadata(&dot_cargo) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            for leaf in CONFIG_LEAVES {
+                let cfg = dot_cargo.join(leaf);
+                match std::fs::symlink_metadata(&cfg) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => {
+                        ancestor_files.push((cfg.clone(), anc.to_path_buf()));
+                        all_files.push(cfg);
+                    }
+                }
+            }
+        }
+        if let Some(home) = cargo_home {
+            for leaf in CONFIG_LEAVES {
+                let cfg = home.join(leaf);
+                match std::fs::symlink_metadata(&cfg) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => {
+                        home_files.push(cfg.clone());
+                        all_files.push(cfg);
+                    }
+                }
+            }
+        }
+        Self {
+            canon_cwd: canon_cwd.to_path_buf(),
+            ancestor_files,
+            home_files,
+            all_files,
+        }
+    }
 }
 
 /// Like [`cargo_layout_for_build`], also returning the parsed `<tree_top>/Cargo.toml`
-/// when resolved directly so callers can reuse it without re-reading the manifest.
-pub(crate) fn cargo_layout_for_build_with_manifest(
+/// and any [`DiscoveredConfigs`] gathered while resolving `target-dir`, so downstream
+/// `ConfigLayers`, `ProjectFacts`, and `CastRequest` skip duplicate ancestor walks.
+pub(crate) fn cargo_layout_for_build_full(
     dir: &Path,
     cwd: &Path,
     words: &[OsString],
     env: &ConductorEnv,
+    cargo_home: Option<&Path>,
     toolchain: Option<&str>,
     timeout: Duration,
-) -> (Option<CargoLayout>, Option<DocumentMut>) {
-    let (fast, manifest) = fast_cargo_layout_with_manifest(dir, cwd, words, env);
+) -> (Option<CargoLayout>, Option<DocumentMut>, Option<DiscoveredConfigs>) {
+    let (fast, manifest, discovered) = fast_cargo_layout_with_manifest(dir, cwd, words, env, cargo_home);
     match fast {
-        FastLayout::Resolved(layout) => (Some(layout), manifest),
-        FastLayout::NotAProject => (None, None),
+        FastLayout::Resolved(layout) => (Some(layout), manifest, discovered),
+        FastLayout::NotAProject => (None, None, discovered),
         FastLayout::Ambiguous => {
             let home = env
                 .present_value(names::HOME)
@@ -326,7 +390,7 @@ pub(crate) fn cargo_layout_for_build_with_manifest(
                 let meta = cargo_metadata(dir, toolchain, timeout)?;
                 layout_from_metadata(&meta)
             });
-            (layout, None)
+            (layout, None, discovered)
         }
     }
 }
@@ -406,40 +470,54 @@ pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
 
 #[cfg(test)]
 fn fast_cargo_layout(dir: &Path, cwd: &Path, words: &[OsString], env: &ConductorEnv) -> FastLayout {
-    fast_cargo_layout_with_manifest(dir, cwd, words, env).0
+    let cargo_home = cargo_home_of(env);
+    fast_cargo_layout_with_manifest(dir, cwd, words, env, cargo_home.as_deref()).0
 }
 
-fn fast_cargo_layout_with_manifest(dir: &Path, cwd: &Path, words: &[OsString], env: &ConductorEnv) -> (FastLayout, Option<DocumentMut>) {
+fn fast_cargo_layout_with_manifest(
+    dir: &Path,
+    cwd: &Path,
+    words: &[OsString],
+    env: &ConductorEnv,
+    cargo_home: Option<&Path>,
+) -> (FastLayout, Option<DocumentMut>, Option<DiscoveredConfigs>) {
     // Custom manifest filenames (anything other than Cargo.toml) defer to `cargo metadata`.
     if let Some(mp) = option_values(words, "--manifest-path", None).pop()
         && Path::new(&mp).file_name().and_then(|n| n.to_str()) != Some("Cargo.toml")
     {
-        return (FastLayout::Ambiguous, None);
+        return (FastLayout::Ambiguous, None, None);
     }
 
     let Ok(start_dir) = std::fs::canonicalize(dir).map(strip_verbatim_prefix) else {
-        return (FastLayout::NotAProject, None);
+        return (FastLayout::NotAProject, None, None);
     };
     if !start_dir.is_dir() {
-        return (FastLayout::NotAProject, None);
+        return (FastLayout::NotAProject, None, None);
     }
 
     let Some(manifest_dir) = start_dir.ancestors().find(|a| a.join("Cargo.toml").is_file()).map(Path::to_path_buf) else {
-        return (FastLayout::NotAProject, None);
+        return (FastLayout::NotAProject, None, None);
     };
 
     let (tree_top, root_doc) = match locate_tree_top(&manifest_dir) {
         Some((root, doc)) => (strip_verbatim_prefix(root), doc),
-        None => return (FastLayout::Ambiguous, None),
+        None => return (FastLayout::Ambiguous, None, None),
     };
 
-    let canon_cwd = std::fs::canonicalize(cwd).map(strip_verbatim_prefix).unwrap_or_else(|_| strip_verbatim_prefix(cwd.to_path_buf()));
-    let yard = match resolve_target_dir(&tree_top, &canon_cwd, words, env) {
+    let canon_cwd = if cwd == dir {
+        start_dir
+    } else {
+        std::fs::canonicalize(cwd)
+            .map(strip_verbatim_prefix)
+            .unwrap_or_else(|_| strip_verbatim_prefix(cwd.to_path_buf()))
+    };
+    let (yard_opt, discovered) = resolve_target_dir(&tree_top, &canon_cwd, words, env, cargo_home);
+    let yard = match yard_opt {
         Some(yard) => strip_verbatim_prefix(yard),
-        None => return (FastLayout::Ambiguous, None),
+        None => return (FastLayout::Ambiguous, None, discovered),
     };
 
-    (FastLayout::Resolved(CargoLayout { yard, tree_top }), Some(root_doc))
+    (FastLayout::Resolved(CargoLayout { yard, tree_top }), Some(root_doc), discovered)
 }
 
 fn load_toml_doc(file: &Path) -> Option<DocumentMut> {
@@ -602,83 +680,117 @@ fn target_dir_in(doc: &DocumentMut) -> TargetDirEntry<'_> {
     }
 }
 
-fn resolve_target_dir(tree_top: &Path, canon_cwd: &Path, words: &[OsString], env: &ConductorEnv) -> Option<PathBuf> {
+enum ConfigFileKind {
+    Skip,
+    File,
+    Unreadable,
+}
+
+fn inspect_config_file(cfg: &Path) -> ConfigFileKind {
+    match std::fs::symlink_metadata(cfg) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigFileKind::Skip,
+        Err(_) => ConfigFileKind::Unreadable,
+        Ok(meta) if meta.is_file() => ConfigFileKind::File,
+        Ok(meta) if meta.is_dir() => ConfigFileKind::Skip,
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::metadata(cfg) {
+            Ok(target) if target.is_file() => ConfigFileKind::File,
+            Ok(target) if target.is_dir() => ConfigFileKind::Skip,
+            _ => ConfigFileKind::Unreadable,
+        },
+        Ok(_) => ConfigFileKind::Unreadable,
+    }
+}
+
+fn resolve_target_dir(
+    tree_top: &Path,
+    canon_cwd: &Path,
+    words: &[OsString],
+    env: &ConductorEnv,
+    cargo_home: Option<&Path>,
+) -> (Option<PathBuf>, Option<DiscoveredConfigs>) {
     // 1. CLI `--target-dir`
     if let Some(td) = option_values(words, "--target-dir", None).pop() {
-        return Some(resolve_path_against(canon_cwd, Path::new(&td)));
+        return (Some(resolve_path_against(canon_cwd, Path::new(&td))), None);
     }
     // 2. `CARGO_TARGET_DIR`
     if let Some(td) = env.present_value(names::CARGO_TARGET_DIR) {
-        return Some(resolve_path_against(canon_cwd, Path::new(td)));
+        return (Some(resolve_path_against(canon_cwd, Path::new(td))), None);
     }
     // 3. `--config` CLI flags (higher priority than `CARGO_BUILD_TARGET_DIR`; later overrides earlier)
     let config_args = option_values(words, "--config", None);
     for value in config_args.into_iter().rev() {
         let file = resolve_path_against(canon_cwd, Path::new(&value));
         let (doc, base_dir) = if file.is_file() {
-            let doc = load_toml_doc(&file)?;
+            let Some(doc) = load_toml_doc(&file) else { return (None, None) };
             // Cargo `ConfigRelativePath` for a config file resolves relative to its
             // grandparent directory (the parent of `.cargo/config.toml`).
             let grandparent = file.parent().and_then(Path::parent);
             (doc, grandparent)
         } else {
-            let doc = value.parse::<DocumentMut>().ok()?;
+            let Ok(doc) = value.parse::<DocumentMut>() else { return (None, None) };
             (doc, Some(canon_cwd))
         };
         match target_dir_in(&doc) {
             TargetDirEntry::Value(td) => {
                 let td_path = Path::new(td);
                 if td_path.is_absolute() {
-                    return Some(normalize_abs_or_rel(td_path));
+                    return (Some(normalize_abs_or_rel(td_path)), None);
                 }
-                let base = base_dir?;
-                return Some(resolve_path_against(base, td_path));
+                let Some(base) = base_dir else { return (None, None) };
+                return (Some(resolve_path_against(base, td_path)), None);
             }
-            TargetDirEntry::Invalid => return None,
+            TargetDirEntry::Invalid => return (None, None),
             TargetDirEntry::Absent => {}
         }
     }
     // 4. `CARGO_BUILD_TARGET_DIR`
     if let Some(td) = env.present_value(names::CARGO_BUILD_TARGET_DIR) {
-        return Some(resolve_path_against(canon_cwd, Path::new(td)));
+        return (Some(resolve_path_against(canon_cwd, Path::new(td))), None);
     }
+    let configs = DiscoveredConfigs::gather(canon_cwd, cargo_home);
     // 5. `.cargo/config.toml` / `.cargo/config` walking up from `cwd`
-    for anc in canon_cwd.ancestors() {
-        for leaf in CONFIG_LEAVES {
-            let cfg = anc.join(".cargo").join(leaf);
-            if cfg.is_file() {
-                let doc = load_toml_doc(&cfg)?;
+    for (cfg, anc) in &configs.ancestor_files {
+        match inspect_config_file(cfg) {
+            ConfigFileKind::Skip => continue,
+            ConfigFileKind::Unreadable => return (None, Some(configs)),
+            ConfigFileKind::File => {
+                let Some(doc) = load_toml_doc(cfg) else { return (None, Some(configs)) };
                 match target_dir_in(&doc) {
-                    TargetDirEntry::Value(td) => return Some(resolve_path_against(anc, Path::new(td))),
-                    TargetDirEntry::Invalid => return None,
+                    TargetDirEntry::Value(td) => {
+                        return (Some(resolve_path_against(anc, Path::new(td))), Some(configs));
+                    }
+                    TargetDirEntry::Invalid => return (None, Some(configs)),
                     TargetDirEntry::Absent => {}
                 }
             }
         }
     }
     // 6. `$CARGO_HOME/config.toml` / `$CARGO_HOME/config`
-    if let Some(home) = cargo_home_of(env) {
-        for leaf in CONFIG_LEAVES {
-            let cfg = home.join(leaf);
-            if cfg.is_file() {
-                let doc = load_toml_doc(&cfg)?;
-                match target_dir_in(&doc) {
-                    TargetDirEntry::Value(td) => {
-                        let td_path = Path::new(td);
-                        if td_path.is_absolute() {
-                            return Some(normalize_abs_or_rel(td_path));
+    if let Some(home) = cargo_home {
+        for cfg in &configs.home_files {
+            match inspect_config_file(cfg) {
+                ConfigFileKind::Skip => continue,
+                ConfigFileKind::Unreadable => return (None, Some(configs)),
+                ConfigFileKind::File => {
+                    let Some(doc) = load_toml_doc(cfg) else { return (None, Some(configs)) };
+                    match target_dir_in(&doc) {
+                        TargetDirEntry::Value(td) => {
+                            let td_path = Path::new(td);
+                            if td_path.is_absolute() {
+                                return (Some(normalize_abs_or_rel(td_path)), Some(configs));
+                            }
+                            let Some(base) = home.parent() else { return (None, Some(configs)) };
+                            return (Some(resolve_path_against(base, td_path)), Some(configs));
                         }
-                        let base = home.parent()?;
-                        return Some(resolve_path_against(base, td_path));
+                        TargetDirEntry::Invalid => return (None, Some(configs)),
+                        TargetDirEntry::Absent => {}
                     }
-                    TargetDirEntry::Invalid => return None,
-                    TargetDirEntry::Absent => {}
                 }
             }
         }
     }
     // 7. Default `<workspace_root>/target`
-    Some(tree_top.join("target"))
+    (Some(tree_top.join("target")), Some(configs))
 }
 
 fn resolve_path_against(base: &Path, path: &Path) -> PathBuf {
@@ -726,11 +838,15 @@ pub fn cargo_metadata(dir: &Path, toolchain: Option<&str>, timeout: Duration) ->
     serde_json::from_slice(&out.stdout).ok()
 }
 
-/// `target_directory` and `workspace_root` of a metadata document.
+/// `target_directory` and `workspace_root` of a metadata document (canonicalizing
+/// `workspace_root` when it exists on disk so downstream prefix checks stay consistent).
 pub fn layout_from_metadata(meta: &serde_json::Value) -> Option<CargoLayout> {
     let yard = meta.get("target_directory")?.as_str()?;
     let tree_top = meta.get("workspace_root")?.as_str()?;
-    Some(CargoLayout { yard: PathBuf::from(yard), tree_top: PathBuf::from(tree_top) })
+    let tree_top = std::fs::canonicalize(tree_top)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| PathBuf::from(tree_top));
+    Some(CargoLayout { yard: PathBuf::from(yard), tree_top })
 }
 
 /// The manifest directories of the workspace members (for `live`'s watcher).
@@ -1041,6 +1157,44 @@ mod tests {
         assert_eq!(fifth.as_ref(), Some(&expected));
         assert_eq!(calls.get(), 4);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_from_metadata_canonicalizes_symlinked_workspace_root_and_unreadable_dot_cargo_is_ambiguous() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = crate::chores::burrow::scratch_den("layout-canon-eacces");
+        let real = base.join("real/ws");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("Cargo.toml"), b"[package]\nname = \"ws\"\nversion = \"0.1.0\"\n").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(base.join("real"), &link).unwrap();
+
+        let linked_ws = link.join("ws");
+        let meta = serde_json::json!({
+            "target_directory": linked_ws.join("target").to_str().unwrap(),
+            "workspace_root": linked_ws.to_str().unwrap(),
+        });
+        let layout = layout_from_metadata(&meta).unwrap();
+        assert_eq!(layout.tree_top, std::fs::canonicalize(&real).unwrap());
+
+        // Unreadable `.cargo/` dir must fail closed into `FastLayout::Ambiguous`.
+        let dot_cargo = real.join(".cargo");
+        std::fs::create_dir_all(&dot_cargo).unwrap();
+        std::fs::write(dot_cargo.join("config.toml"), b"[build]\ntarget-dir = \"hidden\"\n").unwrap();
+        std::fs::set_permissions(&dot_cargo, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_out = std::fs::symlink_metadata(dot_cargo.join("config.toml")).is_err();
+        if locked_out {
+            let empty_env = ConductorEnv::seeded_with([]);
+            assert_eq!(
+                fast_cargo_layout(&real, &real, &[], &empty_env),
+                FastLayout::Ambiguous,
+                "unreadable .cargo must fail closed into Ambiguous"
+            );
+        }
+        std::fs::set_permissions(&dot_cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

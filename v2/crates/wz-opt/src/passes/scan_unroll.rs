@@ -39,7 +39,7 @@ pub(crate) fn can_vectorize_scan_unroll(
     cfg: &OptPipelineConfig,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
-    if func.blocks.is_empty() || analyses.loop_forest(func).loops.is_empty() {
+    if func.blocks.len() < 3 || analyses.loop_forest(func).loops.is_empty() {
         return false;
     }
     let cfg_info = analyses.cfg(func).clone();
@@ -74,7 +74,7 @@ impl FunctionPass for ScanUnrollPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.is_empty() || func.name.ends_with(".__wz_v3") {
+        if func.blocks.len() < 3 || func.name.ends_with(".__wz_v3") {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -83,12 +83,12 @@ impl FunctionPass for ScanUnrollPass {
         let mut claimed: FxHashSet<BlockId> = FxHashSet::default();
 
         for _ in 0..orig_blocks {
+            if analyses.loop_forest(func).loops.is_empty() {
+                break;
+            }
             let cfg_info = analyses.cfg(func).clone();
             let dom = analyses.dom_tree(func).clone();
             let loops = analyses.loop_forest(func).clone();
-            if loops.loops.is_empty() {
-                break;
-            }
             let cold_tiers = analyses.cold_tiers(func, module).clone();
 
             let mut next_plan: Option<LoopTransformPlan> = None;
@@ -5453,5 +5453,41 @@ mod tests {
                 "LUT with {label} must NOT vectorize"
             );
         }
+    }
+
+    #[test]
+    fn scan_unroll_fast_skips_two_block_function() {
+        let target = wz_ir::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "two_block",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            wz_ir::CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b1 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.jump(b1);
+            fb.switch_to_block(b1);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let preserved = ScanUnrollPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut cache)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::ALL);
+        assert!(!can_vectorize_scan_unroll(
+            module.defined_func(fid).unwrap(),
+            None,
+            &cfg,
+            &mut cache,
+        ));
     }
 }

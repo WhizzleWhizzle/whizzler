@@ -93,8 +93,28 @@ impl FunctionPass for TailRecPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_changed = convert_self_recursion_to_loop(func);
-        let marked_tail = mark_tail_calls(func, module, analyses.func_sigs());
+        let has_self_call = func
+            .aux_calls
+            .iter()
+            .any(|cd| cd.funclet.is_none() && cd.target == CallTarget::Direct(func.id));
+        let has_tail_call_candidate = (0..func.blocks.len()).any(|bi| {
+            let ret_id = func.blocks[bi].last_inst;
+            if ret_id.is_invalid() || func.insts[ret_id.index()].op != Opcode::Return {
+                return false;
+            }
+            let mut cur = func.inst_links[ret_id.index()].prev;
+            while cur.is_valid() && func.insts[cur.index()].op == Opcode::LifetimeEnd {
+                cur = func.inst_links[cur.index()].prev;
+            }
+            cur.is_valid() && func.insts[cur.index()].op == Opcode::Call
+        });
+        if !has_self_call && !has_tail_call_candidate {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
+        let cfg_changed = has_self_call && convert_self_recursion_to_loop(func);
+        let marked_tail =
+            has_tail_call_candidate && mark_tail_calls(func, module, analyses.func_sigs());
 
         if cfg_changed {
             Ok(PreservedAnalyses::NONE)
@@ -1726,5 +1746,50 @@ mod tests {
             Opcode::Return,
             "escaping local slot reaching tail call must block TailCall even without EH"
         );
+    }
+
+    #[test]
+    fn tail_rec_fast_skips_when_no_self_or_tail_call_candidate() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let helper = mb.declare_function(
+            "helper",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.ret(&[x]);
+            fb.finish();
+        }
+        let caller = mb.declare_function(
+            "non_tail_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb.call(helper, &[x], TypeId::I64, None, None).unwrap();
+            let one = fb.const_int(TypeId::I64, 1);
+            let sum = fb.add(r, one);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let snap = module.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut fcache = FunctionAnalysisCache::new();
+        let preserved = TailRecPass
+            .run(module.defined_func_mut(caller).unwrap(), Some(&snap), &cfg, &mut fcache)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::ALL);
     }
 }

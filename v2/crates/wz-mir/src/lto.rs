@@ -381,9 +381,18 @@ impl WzThinData {
         if !opt_level.is_optimized() || opt_level == OptLevel::MinSize || data.summaries.len() < 2 {
             return data;
         }
+        let n = data.summaries.len();
+        let mods: Vec<
+            Option<(
+                &'a Module,
+                &'a FxHashSet<DataId>,
+                &'a FxHashMap<FuncId, String>,
+                &'a FxHashMap<DataId, String>,
+            )>,
+        > = (0..n).map(&get_mod).collect();
         let ext_nw = compute_global_extern_nounwind_fixed_point(
             &data.summaries,
-            |idx| get_mod(idx).map(|(ir, _, _, _)| ir),
+            |idx| mods.get(idx).copied().flatten().map(|(ir, _, _, _)| ir),
             8,
         );
         data.extern_nounwind = (!ext_nw.is_empty()).then(|| Arc::new(ext_nw));
@@ -401,10 +410,9 @@ impl WzThinData {
             };
 
         // Pre-index defined functions by name for every in-memory CGU so planning is O(1)/lookup.
-        let mut func_indices: Vec<Option<HashMap<&'a str, usize>>> =
-            Vec::with_capacity(data.summaries.len());
-        for idx in 0..data.summaries.len() {
-            let map = get_mod(idx).map(|(ir, _, _, _)| {
+        let mut func_indices: Vec<Option<HashMap<&'a str, usize>>> = Vec::with_capacity(n);
+        for mod_opt in &mods {
+            let map = mod_opt.map(|(ir, _, _, _)| {
                 ir.functions
                     .iter()
                     .enumerate()
@@ -419,11 +427,16 @@ impl WzThinData {
         } else {
             3usize
         };
-        for dst_idx in 0..data.summaries.len() {
+        let mods_ref = &mods;
+        let summaries_ref = &data.summaries;
+        let symbol_owners_ref = &data.symbol_owners;
+        let func_indices_ref = &func_indices;
+
+        let plan_one_dst = |dst_idx: usize| -> (Vec<(usize, String)>, Vec<String>) {
             // Count direct call sites in `dst_idx` so heavily called cross-CGU helpers
             // (e.g. `Vec::extend_from_slice`, `parse_whitespace`) are imported first.
             let mut call_counts: HashMap<String, usize> = HashMap::new();
-            if let Some((dst_ir, _, _, _)) = get_mod(dst_idx) {
+            if let Some((dst_ir, _, _, _)) = mods_ref[dst_idx] {
                 for f in &dst_ir.functions {
                     for call in &f.aux_calls {
                         if let CallTarget::Direct(fid) = call.target
@@ -438,14 +451,17 @@ impl WzThinData {
             }
 
             let mut initial: Vec<(usize, bool, usize, String)> = Vec::new();
-            for ext_sym in &data.summaries[dst_idx].extern_funcs {
-                if let Some(&owner) = data.symbol_owners.get(ext_sym)
+            for ext_sym in &summaries_ref[dst_idx].extern_funcs {
+                if let Some(&owner) = symbol_owners_ref.get(ext_sym)
                     && owner != dst_idx
                 {
                     let freq = call_counts.get(ext_sym).copied().unwrap_or(0);
-                    let (hinted, eff_sz) = get_mod(owner)
+                    let (hinted, eff_sz) = mods_ref[owner]
                         .and_then(|(sir, _, _, _)| {
-                            let fi = func_indices[owner].as_ref()?.get(ext_sym.as_str()).copied()?;
+                            let fi = func_indices_ref[owner]
+                                .as_ref()?
+                                .get(ext_sym.as_str())
+                                .copied()?;
                             let sf = &sir.functions[fi];
                             Some((
                                 sf.meta.always_inline || sf.meta.inline_hint,
@@ -468,6 +484,7 @@ impl WzThinData {
 
             let mut visited: HashSet<String> = HashSet::new();
             let mut plan: Vec<(usize, String)> = Vec::new();
+            let mut local_keeps: Vec<String> = Vec::new();
             let mut budget_insts = 0usize;
 
             while let Some((sym_name, depth)) = queue.pop_front() {
@@ -477,17 +494,17 @@ impl WzThinData {
                 if !visited.insert(sym_name.clone()) {
                     continue;
                 }
-                let Some(&owner_idx) = data.symbol_owners.get(&sym_name) else {
+                let Some(&owner_idx) = symbol_owners_ref.get(&sym_name) else {
                     continue;
                 };
                 if owner_idx == dst_idx {
                     continue;
                 }
-                let Some((src_ir, src_ext_data, src_fn_secs, src_data_secs)) = get_mod(owner_idx)
+                let Some((src_ir, src_ext_data, src_fn_secs, src_data_secs)) = mods_ref[owner_idx]
                 else {
                     continue;
                 };
-                let Some(fi) = func_indices[owner_idx]
+                let Some(fi) = func_indices_ref[owner_idx]
                     .as_ref()
                     .and_then(|m| m.get(sym_name.as_str()).copied())
                 else {
@@ -550,12 +567,10 @@ impl WzThinData {
                     continue;
                 }
 
-                data.keep_external.insert(sym_name.clone());
-                for ks in keep_syms {
-                    data.keep_external.insert(ks);
-                }
+                local_keeps.push(sym_name.clone());
+                local_keeps.extend(keep_syms);
                 for callee in transitive_callees {
-                    if let Some(&callee_owner) = data.symbol_owners.get(&callee)
+                    if let Some(&callee_owner) = symbol_owners_ref.get(&callee)
                         && callee_owner != dst_idx
                     {
                         queue.push_back((callee, depth + 1));
@@ -565,7 +580,69 @@ impl WzThinData {
                 plan.push((owner_idx, sym_name));
             }
 
-            data.import_plans[dst_idx] = plan;
+            (plan, local_keeps)
+        };
+
+        if n >= 4 {
+            let workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(n)
+                .max(1);
+            let next_idx = AtomicUsize::new(0);
+            let batches: Vec<Vec<(usize, Vec<(usize, String)>, Vec<String>)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                    for _ in 0..workers.saturating_sub(1) {
+                        handles.push(scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= n {
+                                    break;
+                                }
+                                let (plan, keeps) = plan_one_dst(idx);
+                                local.push((idx, plan, keeps));
+                            }
+                            local
+                        }));
+                    }
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        let (plan, keeps) = plan_one_dst(idx);
+                        local.push((idx, plan, keeps));
+                    }
+                    let mut out = Vec::with_capacity(workers);
+                    out.push(local);
+                    for h in handles {
+                        out.push(h.join().expect("ThinLTO import planning worker panicked"));
+                    }
+                    out
+                });
+            let mut ordered: Vec<Option<(Vec<(usize, String)>, Vec<String>)>> =
+                (0..n).map(|_| None).collect();
+            for batch in batches {
+                for (idx, plan, keeps) in batch {
+                    ordered[idx] = Some((plan, keeps));
+                }
+            }
+            for (dst_idx, entry) in ordered.into_iter().enumerate() {
+                if let Some((plan, keeps)) = entry {
+                    data.import_plans[dst_idx] = plan;
+                    data.keep_external.extend(keeps);
+                }
+            }
+        } else {
+            for dst_idx in 0..n {
+                let (plan, keeps) = plan_one_dst(dst_idx);
+                data.import_plans[dst_idx] = plan;
+                data.keep_external.extend(keeps);
+            }
         }
 
         data
@@ -2130,6 +2207,11 @@ fn is_rust_mangled(name: &str) -> bool {
 }
 
 #[inline]
+fn is_rust_or_promoted_mangled(name: &str) -> bool {
+    is_rust_mangled(name) || name.starts_with("__wz_sfn_") || name.starts_with("__wzdedup_")
+}
+
+#[inline]
 fn mask_int_bits(v: u128, bits: u8) -> u128 {
     if bits >= 128 {
         v
@@ -2397,6 +2479,8 @@ fn is_unnamed_dedup_rodata_name(name: &str) -> bool {
         || name.starts_with("__wz_typeid_")
         || name.starts_with("__wz_vtable_")
         || name.starts_with("__wz_thin_ro_")
+        || name.starts_with("__wz_sro_")
+        || name.starts_with("__wz_shrod_")
         || name.starts_with("anon.")
         || name.starts_with(".L")
 }
@@ -3167,7 +3251,7 @@ fn collect_pinned_func_names<'a>(
             pin_fid(ir, a.target, &mut pinned);
         }
         for f in &ir.functions {
-            if f.meta.pin_identity || !is_rust_mangled(&f.name) {
+            if f.meta.pin_identity || !is_rust_or_promoted_mangled(&f.name) {
                 pinned.insert(f.name.clone());
             }
             if let Some(pers) = f.meta.personality {
@@ -3236,7 +3320,7 @@ fn apply_non_addr_taken_unnamed_addr(ir: &mut Module, pinned: &FxHashSet<String>
     let mut changed = 0usize;
     for f in &mut ir.functions {
         if f.meta.address_significant
-            && is_rust_mangled(&f.name)
+            && is_rust_or_promoted_mangled(&f.name)
             && !f.meta.pin_identity
             && !matches!(
                 f.meta.linkage,
@@ -3478,10 +3562,10 @@ pub fn dedup_identical_functions(inputs: &mut [LtoInputModule]) -> usize {
 /// Deduplicates structurally identical `Internal`/`Private` Rust-mangled monomorphizations
 /// across `inputs` before remaining non-identical collisions are disambiguated.
 ///
-/// The canonical copy is promoted to `Linkage::External` under a globally unique
-/// `{base}__wzdedup{m_can}_f{fi_can}` symbol name, and each identical duplicate is
-/// rewritten in place into an `ExternFunc` referencing that symbol (keeping its `FuncId`
-/// slot stable so intra-module references require no rewriting).
+/// The canonical copy is promoted to hidden `Linkage::External` under a compact
+/// `__wzdedup_<hash16>` symbol name, and each identical duplicate is rewritten in place
+/// into an `ExternFunc` referencing that symbol (keeping its `FuncId` slot stable so
+/// intra-module references require no rewriting).
 fn dedup_internal_rust_symbols(
     inputs: &mut [LtoInputModule],
     reserved_names: &mut FxHashSet<String>,
@@ -3534,6 +3618,26 @@ fn dedup_rust_locals_inner(
         mod_alias_fn_targets.push(alias_fn_targets);
     }
 
+    let mut mod_local_func_names: Vec<FxHashSet<String>> = Vec::with_capacity(inputs.len());
+    let mut mod_local_func_counts: Vec<FxHashMap<String, usize>> =
+        Vec::with_capacity(inputs.len());
+    let mut rust_local_counts: FxHashMap<String, usize> = FxHashMap::default();
+    for m in inputs.iter() {
+        let mut local_func_names: FxHashSet<String> = FxHashSet::default();
+        let mut local_func_counts: FxHashMap<String, usize> = FxHashMap::default();
+        for f in &m.ir.functions {
+            if is_local_linkage(f.meta.linkage) {
+                local_func_names.insert(f.name.clone());
+                *local_func_counts.entry(f.name.clone()).or_insert(0) += 1;
+                if !post_opt_mode && is_rust_or_promoted_mangled(&f.name) {
+                    *rust_local_counts.entry(f.name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        mod_local_func_names.push(local_func_names);
+        mod_local_func_counts.push(local_func_counts);
+    }
+
     let mut total_removed = 0usize;
 
     // Run up to 6 bottom-up fixpoint rounds so promoting leaf helpers in earlier rounds
@@ -3542,21 +3646,6 @@ fn dedup_rust_locals_inner(
         let mut promoted: Vec<((usize, usize), String)> = Vec::new();
         let mut removed: FxHashMap<usize, FxHashMap<usize, String>> = FxHashMap::default();
         {
-            let mut mod_local_func_names: Vec<FxHashSet<String>> = Vec::with_capacity(inputs.len());
-            let mut rust_local_counts: FxHashMap<&str, usize> = FxHashMap::default();
-            for m in inputs.iter() {
-                let mut local_func_names: FxHashSet<String> = FxHashSet::default();
-                for f in &m.ir.functions {
-                    if is_local_linkage(f.meta.linkage) {
-                        local_func_names.insert(f.name.clone());
-                        if !post_opt_mode && is_rust_mangled(&f.name) {
-                            *rust_local_counts.entry(f.name.as_str()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                mod_local_func_names.push(local_func_names);
-            }
-
             if !post_opt_mode && !rust_local_counts.values().any(|&c| c >= 2) {
                 break;
             }
@@ -3571,7 +3660,7 @@ fn dedup_rust_locals_inner(
                 let has_global_asm = !m.ir.global_asm.is_empty();
                 for (fi, f) in m.ir.functions.iter().enumerate() {
                     if !is_local_linkage(f.meta.linkage)
-                        || !is_rust_mangled(&f.name)
+                        || !is_rust_or_promoted_mangled(&f.name)
                         || (!post_opt_mode
                             && rust_local_counts.get(f.name.as_str()).copied().unwrap_or(0) < 2)
                         || f.blocks.is_empty()
@@ -3749,10 +3838,16 @@ fn dedup_rust_locals_inner(
                                     } else {
                                         raw_name.as_str()
                                     };
-                                    let mut cand = format!("{base}__wzdedup{m_can}_f{fi_can}");
+                                    let mut hasher = blake3::Hasher::new();
+                                    hasher.update(base.as_bytes());
+                                    hasher.update(&(*m_can as u64).to_le_bytes());
+                                    hasher.update(&(*fi_can as u64).to_le_bytes());
+                                    let hex = hasher.finalize().to_hex();
+                                    let hash16 = &hex[..16];
+                                    let mut cand = format!("__wzdedup_{hash16}");
                                     let mut n = 1u32;
                                     while !reserved_names.insert(cand.clone()) {
-                                        cand = format!("{base}__wzdedup{m_can}_f{fi_can}_{n}");
+                                        cand = format!("__wzdedup_{hash16}_{n}");
                                         n += 1;
                                     }
                                     promoted.push(((*m_can, *fi_can), cand.clone()));
@@ -3771,8 +3866,30 @@ fn dedup_rust_locals_inner(
             break;
         }
 
+        let mut dec_local = |m_idx: usize, name: &str| {
+            if let Some(c) = mod_local_func_counts[m_idx].get_mut(name) {
+                if *c <= 1 {
+                    mod_local_func_counts[m_idx].remove(name);
+                    mod_local_func_names[m_idx].remove(name);
+                } else {
+                    *c -= 1;
+                }
+            }
+            if !post_opt_mode
+                && is_rust_or_promoted_mangled(name)
+                && let Some(c) = rust_local_counts.get_mut(name)
+            {
+                if *c <= 1 {
+                    rust_local_counts.remove(name);
+                } else {
+                    *c -= 1;
+                }
+            }
+        };
+
         for ((m_can, fi_can), canon_name) in promoted {
             let f = &mut inputs[m_can].ir.functions[fi_can];
+            dec_local(m_can, &f.name);
             f.name = canon_name;
             f.meta.linkage = Linkage::External;
             f.meta.visibility = wz_ir::Visibility::Hidden;
@@ -3786,6 +3903,7 @@ fn dedup_rust_locals_inner(
             let mut fi_remap: Vec<Option<u32>> = vec![None; old_functions.len()];
             for (fi, func) in old_functions.into_iter().enumerate() {
                 if let Some(canon_name) = removed_map.remove(&fi) {
+                    dec_local(m_idx, &func.name);
                     let old_fid = func.id;
                     let ei = m.ir.extern_funcs.len() as u32;
                     m.ir.extern_funcs.push(ExternFunc {
@@ -5121,6 +5239,507 @@ pub fn gc_dead_module_items(
     compact_single_module(ir, meta, &live_fns, &live_aliases, &live_data);
 }
 
+/// Whole-program post-early reachability GC and re-internalization across `partitions`.
+///
+/// Drops any defined function, alias, or data object no longer reachable across all
+/// partitions from `external_roots`, `used_symbols`, `fn_link_sections`,
+/// `data_link_sections`, `global_asm`, and aliases, and re-internalizes
+/// (`Linkage::External -> Linkage::Internal`) any promoted `__wz_sfn_`/`__wzs_`/
+/// `__wzdedup_` function or `__wz_sro_`/`__wzs_`/`__wz_shrod_` data object that is
+/// now referenced only inside its own defining partition.
+///
+/// Returns `(dropped_defs, reinternalized_defs)`.
+pub fn gc_and_reinternalize_partitions(
+    partitions: &mut [(Module, WzModuleMeta)],
+    external_roots: &FxHashSet<String>,
+) -> (usize, usize) {
+    if partitions.is_empty() {
+        return (0, 0);
+    }
+    let n = partitions.len();
+    let mut exp_roots: FxHashSet<String> = FxHashSet::default();
+    for r in external_roots {
+        for v in root_name_variants(r) {
+            exp_roots.insert(v.to_owned());
+        }
+    }
+
+    let mut live_fns: Vec<FxHashSet<usize>> = (0..n).map(|_| FxHashSet::default()).collect();
+    let mut live_aliases: Vec<FxHashSet<usize>> = (0..n).map(|_| FxHashSet::default()).collect();
+    let mut live_data: Vec<FxHashSet<usize>> = (0..n).map(|_| FxHashSet::default()).collect();
+    let mut reint_fns: Vec<(usize, usize)> = Vec::new();
+    let mut reint_data: Vec<(usize, usize)> = Vec::new();
+
+    {
+        let mut all_global_asm: Vec<&str> = Vec::new();
+        for (ir, _) in partitions.iter() {
+            for asm in &ir.global_asm {
+                all_global_asm.push(asm.as_str());
+            }
+        }
+        let in_global_asm = |name: &str| -> bool {
+            !all_global_asm.is_empty()
+                && root_name_variants(name)
+                    .any(|v| !v.is_empty() && all_global_asm.iter().any(|asm| asm.contains(v)))
+        };
+
+        let mut data_alias_targets: Vec<FxHashMap<DataId, DataId>> = Vec::with_capacity(n);
+        let mut data_alias_links: Vec<FxHashMap<DataId, Linkage>> = Vec::with_capacity(n);
+        let mut data_alias_target_ids: Vec<FxHashSet<DataId>> = Vec::with_capacity(n);
+        let mut fn_alias_target_ids: Vec<FxHashSet<FuncId>> = Vec::with_capacity(n);
+        let mut fn_owners: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+        let mut fn_owners_variant: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+        let mut data_owners: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+        let mut data_owners_variant: FxHashMap<&str, Vec<(usize, usize)>> = FxHashMap::default();
+
+        for (pi, (ir, meta)) in partitions.iter().enumerate() {
+            let mut at = FxHashMap::default();
+            let mut al = FxHashMap::default();
+            let mut at_ids = FxHashSet::default();
+            for &(aid, tid, l, _) in &meta.data_aliases {
+                at.insert(aid, tid);
+                al.insert(aid, l);
+                at_ids.insert(tid);
+            }
+            let fa_ids: FxHashSet<FuncId> = ir.aliases.iter().map(|a| a.target).collect();
+
+            for (fi, f) in ir.functions.iter().enumerate() {
+                if !is_local_linkage(f.meta.linkage)
+                    && f.meta.linkage != Linkage::AvailableExternally
+                {
+                    fn_owners.entry(f.name.as_str()).or_default().push((pi, fi));
+                    for v in root_name_variants(f.name.as_str()) {
+                        let list = fn_owners_variant.entry(v).or_default();
+                        if list.last() != Some(&(pi, fi)) {
+                            list.push((pi, fi));
+                        }
+                    }
+                }
+            }
+            for (di, d) in ir.data_objects.iter().enumerate() {
+                let did = DataId::from_usize(di);
+                let is_alias = al.contains_key(&did);
+                let eff_link = al.get(&did).copied().unwrap_or(d.linkage);
+                if (meta.extern_data.contains(&did) && !is_alias)
+                    || d.linkage == Linkage::AvailableExternally
+                    || eff_link == Linkage::AvailableExternally
+                {
+                    continue;
+                }
+                if !is_local_linkage(eff_link) {
+                    data_owners
+                        .entry(d.name.as_str())
+                        .or_default()
+                        .push((pi, di));
+                    for v in root_name_variants(d.name.as_str()) {
+                        let list = data_owners_variant.entry(v).or_default();
+                        if list.last() != Some(&(pi, di)) {
+                            list.push((pi, di));
+                        }
+                    }
+                }
+            }
+
+            data_alias_targets.push(at);
+            data_alias_links.push(al);
+            data_alias_target_ids.push(at_ids);
+            fn_alias_target_ids.push(fa_ids);
+        }
+
+        let mut cross_used_fns: Vec<FxHashSet<usize>> =
+            (0..n).map(|_| FxHashSet::default()).collect();
+        let mut cross_used_data: Vec<FxHashSet<usize>> =
+            (0..n).map(|_| FxHashSet::default()).collect();
+        let mut pinned_fns: Vec<FxHashSet<usize>> = (0..n).map(|_| FxHashSet::default()).collect();
+        let mut pinned_data: Vec<FxHashSet<usize>> =
+            (0..n).map(|_| FxHashSet::default()).collect();
+        let mut queue: VecDeque<ReachItem> = VecDeque::new();
+
+        let enqueue_fn = |pi: usize,
+                          fi: usize,
+                          live_fns: &mut [FxHashSet<usize>],
+                          queue: &mut VecDeque<ReachItem>| {
+            if live_fns[pi].insert(fi) {
+                queue.push_back(ReachItem::Func(pi, fi));
+            }
+        };
+        let enqueue_data = |pi: usize,
+                            di: usize,
+                            live_data: &mut [FxHashSet<usize>],
+                            queue: &mut VecDeque<ReachItem>| {
+            if live_data[pi].insert(di) {
+                queue.push_back(ReachItem::Data(pi, di));
+            }
+        };
+
+        let resolve_fn_by_name = |src_pi: usize,
+                                  name: &str,
+                                  mark_cross: bool,
+                                  live_fns: &mut [FxHashSet<usize>],
+                                  cross_used_fns: &mut [FxHashSet<usize>],
+                                  queue: &mut VecDeque<ReachItem>| {
+            if let Some(owners) = fn_owners.get(name) {
+                for &(dst_pi, dst_fi) in owners {
+                    if mark_cross && dst_pi != src_pi {
+                        cross_used_fns[dst_pi].insert(dst_fi);
+                    }
+                    enqueue_fn(dst_pi, dst_fi, live_fns, queue);
+                }
+                return;
+            }
+            for v in root_name_variants(name) {
+                if let Some(owners) = fn_owners_variant.get(v) {
+                    for &(dst_pi, dst_fi) in owners {
+                        if mark_cross && dst_pi != src_pi {
+                            cross_used_fns[dst_pi].insert(dst_fi);
+                        }
+                        enqueue_fn(dst_pi, dst_fi, live_fns, queue);
+                    }
+                }
+            }
+        };
+
+        let resolve_fn = |src_pi: usize,
+                          fid: FuncId,
+                          mark_cross: bool,
+                          live_fns: &mut [FxHashSet<usize>],
+                          cross_used_fns: &mut [FxHashSet<usize>],
+                          queue: &mut VecDeque<ReachItem>| {
+            let Some(entry) = partitions[src_pi].0.func_index.get(fid.index()).copied() else {
+                return;
+            };
+            match entry {
+                FuncEntry::Defined(tfi) => {
+                    let tf = &partitions[src_pi].0.functions[tfi as usize];
+                    if tf.meta.linkage == Linkage::AvailableExternally {
+                        resolve_fn_by_name(
+                            src_pi,
+                            tf.name.as_str(),
+                            mark_cross,
+                            live_fns,
+                            cross_used_fns,
+                            queue,
+                        );
+                    } else {
+                        enqueue_fn(src_pi, tfi as usize, live_fns, queue);
+                    }
+                }
+                FuncEntry::Extern(ei) => {
+                    let ext_name = partitions[src_pi].0.extern_funcs[ei as usize].name.as_str();
+                    resolve_fn_by_name(
+                        src_pi,
+                        ext_name,
+                        mark_cross,
+                        live_fns,
+                        cross_used_fns,
+                        queue,
+                    );
+                }
+            }
+        };
+
+        let resolve_data_by_name = |src_pi: usize,
+                                    name: &str,
+                                    mark_cross: bool,
+                                    live_data: &mut [FxHashSet<usize>],
+                                    cross_used_data: &mut [FxHashSet<usize>],
+                                    queue: &mut VecDeque<ReachItem>| {
+            if let Some(owners) = data_owners.get(name) {
+                for &(dst_pi, dst_di) in owners {
+                    if mark_cross && dst_pi != src_pi {
+                        cross_used_data[dst_pi].insert(dst_di);
+                    }
+                    enqueue_data(dst_pi, dst_di, live_data, queue);
+                }
+                return;
+            }
+            for v in root_name_variants(name) {
+                if let Some(owners) = data_owners_variant.get(v) {
+                    for &(dst_pi, dst_di) in owners {
+                        if mark_cross && dst_pi != src_pi {
+                            cross_used_data[dst_pi].insert(dst_di);
+                        }
+                        enqueue_data(dst_pi, dst_di, live_data, queue);
+                    }
+                }
+            }
+        };
+
+        let resolve_data = |src_pi: usize,
+                            did: DataId,
+                            mark_cross: bool,
+                            live_data: &mut [FxHashSet<usize>],
+                            cross_used_data: &mut [FxHashSet<usize>],
+                            queue: &mut VecDeque<ReachItem>| {
+            if did.index() >= partitions[src_pi].0.data_objects.len() {
+                return;
+            }
+            let is_alias = data_alias_links[src_pi].contains_key(&did);
+            let d = &partitions[src_pi].0.data_objects[did.index()];
+            let eff_link = data_alias_links[src_pi]
+                .get(&did)
+                .copied()
+                .unwrap_or(d.linkage);
+            let is_ext = (partitions[src_pi].1.extern_data.contains(&did) && !is_alias)
+                || d.linkage == Linkage::AvailableExternally
+                || eff_link == Linkage::AvailableExternally;
+            if !is_ext {
+                enqueue_data(src_pi, did.index(), live_data, queue);
+                return;
+            }
+            resolve_data_by_name(
+                src_pi,
+                d.name.as_str(),
+                mark_cross,
+                live_data,
+                cross_used_data,
+                queue,
+            );
+        };
+
+        // 1. Seed BFS from roots, used_symbols, link_sections, global_asm, and aliases.
+        for (pi, (ir, meta)) in partitions.iter().enumerate() {
+            let mut used_set: FxHashSet<&str> = FxHashSet::default();
+            for sym in &meta.used_symbols {
+                for v in root_name_variants(sym) {
+                    used_set.insert(v);
+                    if let Some(owners) = fn_owners_variant.get(v) {
+                        for &(opi, ofi) in owners {
+                            pinned_fns[opi].insert(ofi);
+                            enqueue_fn(opi, ofi, &mut live_fns, &mut queue);
+                        }
+                    }
+                    if let Some(owners) = data_owners_variant.get(v) {
+                        for &(opi, odi) in owners {
+                            pinned_data[opi].insert(odi);
+                            enqueue_data(opi, odi, &mut live_data, &mut queue);
+                        }
+                    }
+                }
+            }
+            for (fi, f) in ir.functions.iter().enumerate() {
+                if f.meta.linkage == Linkage::AvailableExternally {
+                    continue;
+                }
+                if root_name_variants(&f.name)
+                    .any(|v| exp_roots.contains(v) || used_set.contains(v))
+                    || meta.fn_link_sections.contains_key(&f.id)
+                    || in_global_asm(&f.name)
+                    || fn_alias_target_ids[pi].contains(&f.id)
+                {
+                    pinned_fns[pi].insert(fi);
+                    enqueue_fn(pi, fi, &mut live_fns, &mut queue);
+                }
+            }
+            for (ai, a) in ir.aliases.iter().enumerate() {
+                if a.linkage != Linkage::AvailableExternally && live_aliases[pi].insert(ai) {
+                    queue.push_back(ReachItem::FnAlias(pi, ai));
+                }
+            }
+            for (di, d) in ir.data_objects.iter().enumerate() {
+                let did = DataId::from_usize(di);
+                let is_alias = data_alias_links[pi].contains_key(&did);
+                let eff_link = data_alias_links[pi]
+                    .get(&did)
+                    .copied()
+                    .unwrap_or(d.linkage);
+                if (meta.extern_data.contains(&did) && !is_alias)
+                    || d.linkage == Linkage::AvailableExternally
+                    || eff_link == Linkage::AvailableExternally
+                {
+                    continue;
+                }
+                if root_name_variants(&d.name)
+                    .any(|v| exp_roots.contains(v) || used_set.contains(v))
+                    || meta.data_link_sections.contains_key(&did)
+                    || in_global_asm(&d.name)
+                    || is_alias
+                    || data_alias_target_ids[pi].contains(&did)
+                {
+                    pinned_data[pi].insert(di);
+                    enqueue_data(pi, di, &mut live_data, &mut queue);
+                }
+            }
+        }
+
+        // 2. Traverse full call / addr / reloc / EH / inline-asm reachability graph.
+        while let Some(item) = queue.pop_front() {
+            match item {
+                ReachItem::Func(src_pi, src_fi) => {
+                    let (direct_fids, addr_fids, ref_dids) =
+                        collect_function_global_refs(&partitions[src_pi].0.functions[src_fi]);
+                    for fid in direct_fids.into_iter().chain(addr_fids) {
+                        resolve_fn(
+                            src_pi,
+                            fid,
+                            true,
+                            &mut live_fns,
+                            &mut cross_used_fns,
+                            &mut queue,
+                        );
+                    }
+                    for did in ref_dids {
+                        resolve_data(
+                            src_pi,
+                            did,
+                            true,
+                            &mut live_data,
+                            &mut cross_used_data,
+                            &mut queue,
+                        );
+                    }
+                }
+                ReachItem::FnAlias(src_pi, ai) => {
+                    let target_fid = partitions[src_pi].0.aliases[ai].target;
+                    resolve_fn(
+                        src_pi,
+                        target_fid,
+                        true,
+                        &mut live_fns,
+                        &mut cross_used_fns,
+                        &mut queue,
+                    );
+                }
+                ReachItem::Data(src_pi, src_di) => {
+                    let did = DataId::from_usize(src_di);
+                    if let Some(&tid) = data_alias_targets[src_pi].get(&did) {
+                        resolve_data(
+                            src_pi,
+                            tid,
+                            true,
+                            &mut live_data,
+                            &mut cross_used_data,
+                            &mut queue,
+                        );
+                    }
+                    for r in &partitions[src_pi].0.data_objects[src_di].relocs {
+                        match r.target {
+                            GlobalRef::Func(fid) => {
+                                resolve_fn(
+                                    src_pi,
+                                    fid,
+                                    true,
+                                    &mut live_fns,
+                                    &mut cross_used_fns,
+                                    &mut queue,
+                                );
+                            }
+                            GlobalRef::Data(tdid) => {
+                                resolve_data(
+                                    src_pi,
+                                    tdid,
+                                    true,
+                                    &mut live_data,
+                                    &mut cross_used_data,
+                                    &mut queue,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Identify promoted symbols referenced strictly within their defining partition.
+        for (pi, (ir, meta)) in partitions.iter().enumerate() {
+            for &fi in &live_fns[pi] {
+                let f = &ir.functions[fi];
+                if f.meta.linkage == Linkage::External
+                    && (f.name.starts_with("__wz_sfn_")
+                        || f.name.starts_with("__wzs_")
+                        || f.name.starts_with("__wzdedup_"))
+                    && !cross_used_fns[pi].contains(&fi)
+                    && !pinned_fns[pi].contains(&fi)
+                    && fn_owners.get(f.name.as_str()).is_none_or(|v| v.len() == 1)
+                {
+                    reint_fns.push((pi, fi));
+                }
+            }
+            for &di in &live_data[pi] {
+                let did = DataId::from_usize(di);
+                let d = &ir.data_objects[di];
+                if d.linkage == Linkage::External
+                    && !meta.extern_data.contains(&did)
+                    && (d.name.starts_with("__wz_sro_")
+                        || d.name.starts_with("__wzs_")
+                        || d.name.starts_with("__wz_shrod_"))
+                    && !cross_used_data[pi].contains(&di)
+                    && !pinned_data[pi].contains(&di)
+                    && data_owners.get(d.name.as_str()).is_none_or(|v| v.len() == 1)
+                {
+                    reint_data.push((pi, di));
+                }
+            }
+        }
+    }
+
+    let mut reint_fn_names: FxHashSet<String> = FxHashSet::default();
+    let mut reint_data_names: FxHashSet<String> = FxHashSet::default();
+    for &(pi, fi) in &reint_fns {
+        reint_fn_names.insert(partitions[pi].0.functions[fi].name.clone());
+    }
+    for &(pi, di) in &reint_data {
+        reint_data_names.insert(partitions[pi].0.data_objects[di].name.clone());
+    }
+
+    let reinternalized = reint_fns.len() + reint_data.len();
+    for (pi, fi) in reint_fns {
+        partitions[pi].0.functions[fi].meta.linkage = Linkage::Internal;
+    }
+    for (pi, di) in reint_data {
+        partitions[pi].0.data_objects[di].linkage = Linkage::Internal;
+    }
+
+    let mut dropped = 0usize;
+    for (pi, (ir, meta)) in partitions.iter_mut().enumerate() {
+        let alias_ids: FxHashSet<DataId> =
+            meta.data_aliases.iter().map(|&(aid, _, _, _)| aid).collect();
+        let before_fns = ir.functions.len();
+        let before_aliases = ir.aliases.len();
+        let before_data = (0..ir.data_objects.len())
+            .filter(|&i| {
+                let did = DataId::from_usize(i);
+                !meta.extern_data.contains(&did) || alias_ids.contains(&did)
+            })
+            .count();
+        let has_reint_extern_fn = !reint_fn_names.is_empty()
+            && ir
+                .extern_funcs
+                .iter()
+                .any(|e| reint_fn_names.contains(&e.name));
+        let has_reint_extern_data = !reint_data_names.is_empty()
+            && (meta.extern_data.iter().any(|did| {
+                ir.data_objects
+                    .get(did.index())
+                    .is_some_and(|d| reint_data_names.contains(&d.name))
+            }) || ir.data_objects.iter().any(|d| {
+                d.linkage == Linkage::AvailableExternally && reint_data_names.contains(&d.name)
+            }));
+        if live_fns[pi].len() == before_fns
+            && live_aliases[pi].len() == before_aliases
+            && live_data[pi].len() == before_data
+            && !has_reint_extern_fn
+            && !has_reint_extern_data
+        {
+            continue;
+        }
+        compact_single_module(ir, meta, &live_fns[pi], &live_aliases[pi], &live_data[pi]);
+        let after_alias_ids: FxHashSet<DataId> =
+            meta.data_aliases.iter().map(|&(aid, _, _, _)| aid).collect();
+        let after_data = (0..ir.data_objects.len())
+            .filter(|&i| {
+                let did = DataId::from_usize(i);
+                !meta.extern_data.contains(&did) || after_alias_ids.contains(&did)
+            })
+            .count();
+        dropped += before_fns.saturating_sub(ir.functions.len())
+            + before_aliases.saturating_sub(ir.aliases.len())
+            + before_data.saturating_sub(after_data);
+    }
+
+    (dropped, reinternalized)
+}
+
 /// Compacts a single `(Module, WzModuleMeta)` in place to retain ONLY `keep_fns`,
 /// `keep_aliases`, and `keep_data` as definitions; any still-referenced non-kept function
 /// or data object is preserved as an external declaration so IR verification stays clean.
@@ -5411,8 +6030,9 @@ pub(crate) fn module_inst_weight(ir: &Module) -> usize {
 /// fan out evenly across all CPU cores in parallel partitioned ThinLTO.
 ///
 /// Cross-chunk-referenced `Internal`/`Private` functions and data objects are renamed with
-/// a globally unique `__wzs` suffix and promoted to `Linkage::External` before calling
-/// `compact_single_module`, while function/data aliases stay co-located with their targets.
+/// a compact hidden `__wzs_<m_idx>_<hash16>` symbol and promoted to `Linkage::External`
+/// with `Visibility::Hidden` before calling `compact_single_module`, while function/data
+/// aliases stay co-located with their targets.
 pub fn split_oversized_modules(
     inputs: Vec<LtoInputModule>,
     max_funcs: usize,
@@ -5539,14 +6159,29 @@ fn split_single_module(
         return vec![im];
     }
 
-    // Per-module fresh names always end in `__wzs{m_idx}_{tag}{item_idx}(_{n})?`, so
-    // distinct `m_idx` values are disjoint across threads while avoiding all `base_reserved`.
+    // Per-module fresh names use compact semantic tokens (`__wz_sro_` for anonymous rodata,
+    // `__wz_sfn_` for Rust-mangled functions, and `__wzs_` otherwise), so distinct `m_idx`
+    // values are disjoint across threads while preserving rodata/mangling classification.
     let mut local_reserved: FxHashSet<String> = FxHashSet::default();
     let mut fresh_name = |base: &str, tag: char, item_idx: usize| {
-        let mut cand = format!("{base}__wzs{m_idx}_{tag}{item_idx}");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(base.as_bytes());
+        hasher.update(&[tag as u8]);
+        hasher.update(&(m_idx as u64).to_le_bytes());
+        hasher.update(&(item_idx as u64).to_le_bytes());
+        let hex = hasher.finalize().to_hex();
+        let hash16 = &hex[..16];
+        let prefix = if tag == 'd' && is_unnamed_dedup_rodata_name(base) {
+            "__wz_sro_"
+        } else if tag == 'f' && is_rust_or_promoted_mangled(base) {
+            "__wz_sfn_"
+        } else {
+            "__wzs_"
+        };
+        let mut cand = format!("{prefix}{m_idx:x}_{hash16}");
         let mut n = 1u32;
         while base_reserved.contains(&cand) || !local_reserved.insert(cand.clone()) {
-            cand = format!("{base}__wzs{m_idx}_{tag}{item_idx}_{n}");
+            cand = format!("{prefix}{m_idx:x}_{hash16}_{n}");
             n += 1;
         }
         cand
@@ -5710,6 +6345,7 @@ fn split_single_module(
                 }
                 f.name = new_name;
                 f.meta.linkage = Linkage::External;
+                f.meta.visibility = Visibility::Hidden;
             }
         }
         for (di, d) in im.ir.data_objects.iter_mut().enumerate() {
@@ -5731,8 +6367,10 @@ fn split_single_module(
                 }
                 d.name = new_name;
                 d.linkage = Linkage::External;
+                d.visibility = Visibility::Hidden;
                 if let Some(&idx) = data_alias_idx.get(&did) {
                     im.meta.data_aliases[idx].2 = Linkage::External;
+                    im.meta.data_aliases[idx].3 = Visibility::Hidden;
                 }
             }
         }
@@ -6787,13 +7425,13 @@ mod tests {
         }
         let (remerged, remerged_meta) = merge_lto_modules(chunks, None).unwrap();
         verify_module(&remerged).expect("re-merged split module must verify");
-        assert!(remerged.functions.iter().any(|f| f.name.starts_with("priv_helper")));
+        assert!(remerged.functions.iter().any(|f| f.name.starts_with("__wzs_")));
         assert!(remerged.aliases.iter().any(|a| a.name == "priv_helper_alias"));
         assert!(
             remerged_meta
                 .used_symbols
                 .iter()
-                .any(|s| s.starts_with("priv_tbl")),
+                .any(|s| s.starts_with("__wzs_")),
             "used_symbols entry must follow renamed promoted data symbol: {:?}",
             remerged_meta.used_symbols
         );
@@ -7085,10 +7723,12 @@ mod tests {
             .ir
             .functions
             .iter()
-            .find(|f| f.name.starts_with(&format!("{sym}__wzdedup0_f")))
-            .expect("canonical copy must be promoted with __wzdedup suffix");
+            .find(|f| f.name.starts_with("__wzdedup_"))
+            .expect("canonical copy must be promoted with compact __wzdedup_ name");
         assert_eq!(def_m0.meta.linkage, Linkage::External);
+        assert_eq!(def_m0.meta.visibility, Visibility::Hidden);
         let canon_name = def_m0.name.clone();
+        assert_eq!(canon_name.len(), "__wzdedup_".len() + 16);
         assert!(
             disambig[1].ir.functions.iter().all(|f| f.name != sym && f.name != canon_name),
             "duplicate body must be removed from m1"
@@ -7112,11 +7752,12 @@ mod tests {
             merged
                 .functions
                 .iter()
-                .filter(|f| f.name.contains(sym))
+                .filter(|f| f.name.starts_with("__wzdedup_"))
                 .count(),
             1,
             "merged LTO module must contain exactly one copy of deduplicated symbol"
         );
+        assert!(merged.functions.iter().all(|f| !f.name.contains(sym)));
         assert!(merged.extern_funcs.is_empty());
 
         // 3. Survives split_oversized_modules and merge_ir_modules cleanly.
@@ -7130,7 +7771,7 @@ mod tests {
             ir_merged
                 .functions
                 .iter()
-                .filter(|f| f.name.contains(sym))
+                .filter(|f| f.name.starts_with("__wzdedup_"))
                 .count(),
             1
         );
@@ -7200,7 +7841,8 @@ mod tests {
         assert_eq!(inputs[0].ir.functions.len(), 2);
         assert_eq!(inputs[1].ir.functions.len(), 1);
         assert_eq!(inputs[1].ir.extern_funcs.len(), 1);
-        assert!(inputs[0].ir.functions[0].name.starts_with(&format!("{sym}__wzdedup0_f")));
+        assert!(inputs[0].ir.functions[0].name.starts_with("__wzdedup_"));
+        assert_eq!(inputs[0].ir.functions[0].meta.visibility, Visibility::Hidden);
         assert_eq!(inputs[1].ir.extern_funcs[0].name, inputs[0].ir.functions[0].name);
         let merged = merge_ir_modules(&[inputs[0].ir.clone(), inputs[1].ir.clone()], &HashSet::new()).unwrap();
         verify_module(&merged).unwrap();
@@ -7968,7 +8610,7 @@ mod tests {
         let ext_nw = recompute_partitions_extern_nounwind(&parts, &[], 8)
             .expect("post-promotion extern_nounwind must be populated");
         assert!(
-            ext_nw.iter().any(|s| s.contains("raw_vec4drop")),
+            ext_nw.iter().any(|s| s.starts_with("__wz_sfn_")),
             "promoted RawVec::drop must appear in post-promotion extern_nounwind: {ext_nw:?}"
         );
         for i in 0..4 {
@@ -8150,21 +8792,16 @@ mod tests {
                 );
             }
         }
-        assert!(
+        assert_eq!(
             reachable[0]
                 .ir
                 .functions
                 .iter()
-                .any(|f| f.name.starts_with("_RNvCs1_test9drop_same__wzdedup")
-                    && f.meta.linkage == Linkage::External)
-        );
-        assert!(
-            reachable[0]
-                .ir
-                .functions
-                .iter()
-                .any(|f| f.name.starts_with("_RNvCs1_test6drop_a__wzdedup")
-                    && f.meta.linkage == Linkage::External)
+                .filter(|f| f.name.starts_with("__wzdedup_")
+                    && f.meta.linkage == Linkage::External
+                    && f.meta.visibility == Visibility::Hidden)
+                .count(),
+            2
         );
         assert!(
             reachable[0]
@@ -8503,5 +9140,629 @@ mod tests {
             "expected balanced function counts across partitions, got max_fns={max_fns} (counts={:?})",
             parts.iter().map(|(ir, _)| ir.functions.len()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn split_single_module_uses_compact_hidden_names_for_cross_chunk_locals() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            target.default_c_call_conv(),
+        );
+        let long_fn = format!("_RNvCs1234567890_very_long_crate_{}", "segment_".repeat(16));
+        let long_data = format!("__wz_rodata_{}", "payload_".repeat(16));
+
+        let mut ir = Module::new(target);
+        let d_shared = ir.add_data_object(&long_data, 8, DataSection::Rodata, vec![7u8; 16]);
+        ir.data_objects[d_shared.index()].linkage = Linkage::Internal;
+
+        let f_helper = ir.define_function(&long_fn, sig.clone(), None);
+        ir.defined_func_mut(f_helper).unwrap().meta.linkage = Linkage::Internal;
+        {
+            let f = ir.defined_func_mut(f_helper).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let ptr = b.addr_of_data(d_shared);
+            let v = b.load(ptr, TypeId::I64, 8);
+            let sum = b.add(p0, v);
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let f_a = ir.define_function("entry_a", sig.clone(), None);
+        {
+            let f = ir.defined_func_mut(f_a).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let r = b.call(f_helper, &[p0], TypeId::I64, None, None).unwrap();
+            b.ret(&[r]);
+            b.finish();
+        }
+        let f_b = ir.define_function("entry_b", sig.clone(), None);
+        {
+            let f = ir.defined_func_mut(f_b).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p0 = b.param(0);
+            let ptr = b.addr_of_data(d_shared);
+            let v = b.load(ptr, TypeId::I64, 8);
+            let r = b.call(f_helper, &[v], TypeId::I64, None, None).unwrap();
+            let out = b.add(p0, r);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let im = LtoInputModule {
+            crate_name: "big".to_owned(),
+            is_local: true,
+            ir,
+            meta: WzModuleMeta {
+                module_name: "big.cgu0".to_owned(),
+                ..WzModuleMeta::default()
+            },
+        };
+        let chunks = split_oversized_modules(vec![im], 1, 100_000);
+        assert!(chunks.len() >= 2);
+        let mut saw_compact_fn = false;
+        let mut saw_compact_data = false;
+        for ch in &chunks {
+            verify_module(&ch.ir).expect("split chunk must verify");
+            for f in &ch.ir.functions {
+                if f.name.starts_with("__wz_sfn_") {
+                    assert!(f.name.len() < 40, "expected compact name, got {}", f.name);
+                    assert_eq!(f.meta.linkage, Linkage::External);
+                    assert_eq!(f.meta.visibility, Visibility::Hidden);
+                    saw_compact_fn = true;
+                }
+            }
+            for (di, d) in ch.ir.data_objects.iter().enumerate() {
+                if !ch.meta.extern_data.contains(&DataId::from_usize(di))
+                    && d.name.starts_with("__wz_sro_")
+                {
+                    assert!(d.name.len() < 40, "expected compact name, got {}", d.name);
+                    assert_eq!(d.linkage, Linkage::External);
+                    assert_eq!(d.visibility, Visibility::Hidden);
+                    saw_compact_data = true;
+                }
+            }
+        }
+        assert!(saw_compact_fn, "expected promoted compact __wz_sfn_ function");
+        assert!(saw_compact_data, "expected promoted compact __wz_sro_ data");
+    }
+
+    #[test]
+    fn gc_and_reinternalize_partitions_drops_dead_and_internalizes_single_part_symbols() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], target.default_c_call_conv());
+        let void_sig = Signature::new(vec![], vec![], target.default_c_call_conv());
+
+        // Partition 0 defines:
+        // - `main` (root): calls `local_only_wzs`, `shared_wzdedup`, reads `local_shrod`
+        //   and `shared_shrod`, references `asm_target` via inline asm sym, and has `pers_fn`.
+        // - `dead_helper`: unreferenced anywhere -> must be dropped.
+        // - `dead_data`: unreferenced anywhere -> must be dropped.
+        // - `__wzs_0_aaaaaaaaaaaaaaaa`: only used in p0 -> re-internalized.
+        // - `__wzdedup_bbbbbbbbbbbbbbbb`: also used by p1 -> stays External.
+        // - `__wz_shrod_1111111111111111`: only used in p0 -> re-internalized.
+        // - `__wz_shrod_2222222222222222`: also used by p1 (AvailableExternally) -> stays External.
+        // - `linked_sec_fn`: in `fn_link_sections` -> preserved.
+        // - `used_fn`: in `meta.used_symbols` -> preserved.
+        // - `asm_target`: referenced via `InlineAsm::Sym` -> preserved.
+        // - `pers_fn`: referenced via `f.meta.personality` -> preserved.
+        let mut ir0 = Module::new(target);
+        let d_dead = ir0.add_data_object("dead_data", 8, DataSection::Rodata, vec![9u8; 16]);
+        ir0.data_objects[d_dead.index()].linkage = Linkage::External;
+        let d_local_shrod = ir0.add_data_object(
+            "__wz_shrod_1111111111111111",
+            8,
+            DataSection::Rodata,
+            vec![1u8; 16],
+        );
+        ir0.data_objects[d_local_shrod.index()].linkage = Linkage::External;
+        ir0.data_objects[d_local_shrod.index()].visibility = Visibility::Hidden;
+        let d_shared_shrod = ir0.add_data_object(
+            "__wz_shrod_2222222222222222",
+            8,
+            DataSection::Rodata,
+            vec![2u8; 16],
+        );
+        ir0.data_objects[d_shared_shrod.index()].linkage = Linkage::External;
+        ir0.data_objects[d_shared_shrod.index()].visibility = Visibility::Hidden;
+
+        let make_const_fn = |ir: &mut Module, name: &str, val: u128, linkage: Linkage| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = linkage;
+            f.meta.visibility = Visibility::Hidden;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let c = b.const_int(TypeId::I64, val);
+            b.ret(&[c]);
+            b.finish();
+            fid
+        };
+        let _f_dead = make_const_fn(&mut ir0, "dead_helper", 0, Linkage::External);
+        let f_local_wzs =
+            make_const_fn(&mut ir0, "__wzs_0_aaaaaaaaaaaaaaaa", 10, Linkage::External);
+        let f_shared_dedup =
+            make_const_fn(&mut ir0, "__wzdedup_bbbbbbbbbbbbbbbb", 20, Linkage::External);
+        let f_sec = make_const_fn(&mut ir0, "linked_sec_fn", 30, Linkage::External);
+        let _f_used = make_const_fn(&mut ir0, "used_fn", 40, Linkage::External);
+        let f_asm = make_const_fn(&mut ir0, "asm_target", 50, Linkage::Internal);
+        let f_pers = make_const_fn(&mut ir0, "pers_fn", 60, Linkage::Internal);
+
+        let f_main = ir0.define_function("main", sig.clone(), None);
+        {
+            let f = ir0.defined_func_mut(f_main).unwrap();
+            f.meta.personality = Some(f_pers);
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let r1 = b.call(f_local_wzs, &[], TypeId::I64, None, None).unwrap();
+            let r2 = b
+                .call(f_shared_dedup, &[], TypeId::I64, None, None)
+                .unwrap();
+            let p1 = b.addr_of_data(d_local_shrod);
+            let p2 = b.addr_of_data(d_shared_shrod);
+            let v1 = b.load(p1, TypeId::I64, 8);
+            let v2 = b.load(p2, TypeId::I64, 8);
+            let s1 = b.add(r1, r2);
+            let s2 = b.add(v1, v2);
+            let sum = b.add(s1, s2);
+            b.inline_asm(
+                wz_ir::AsmData {
+                    template: "nop".to_owned(),
+                    operands: vec![AsmOperandKind::Sym(GlobalRef::Func(f_asm))],
+                    clobbers: Vec::new(),
+                    options: wz_ir::AsmOptions::default(),
+                },
+                TypeId::VOID,
+            );
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let mut meta0 = WzModuleMeta {
+            module_name: "p0".to_owned(),
+            used_symbols: vec!["used_fn".to_owned()],
+            ..WzModuleMeta::default()
+        };
+        meta0
+            .fn_link_sections
+            .insert(f_sec, "__TEXT,__custom_init".to_owned());
+
+        // Partition 1 has rooted `entry1` calling `__wzdedup_bbbbbbbbbbbbbbbb` and reading
+        // `AvailableExternally` `__wz_shrod_2222222222222222`, plus a dead caller of
+        // `__wzs_0_aaaaaaaaaaaaaaaa` (so p0's `__wzs_0_aaaaaaaaaaaaaaaa` MUST re-internalize!).
+        let mut ir1 = Module::new(target);
+        let d_p1_shared = ir1.add_data_object(
+            "__wz_shrod_2222222222222222",
+            8,
+            DataSection::Rodata,
+            vec![2u8; 16],
+        );
+        ir1.data_objects[d_p1_shared.index()].linkage = Linkage::AvailableExternally;
+        ir1.data_objects[d_p1_shared.index()].visibility = Visibility::Hidden;
+        let ext_dedup = ir1.declare_extern_func("__wzdedup_bbbbbbbbbbbbbbbb", sig.clone());
+        let ext_wzs = ir1.declare_extern_func("__wzs_0_aaaaaaaaaaaaaaaa", sig.clone());
+        let f_dead_caller = ir1.define_function("dead_p1_caller", void_sig, None);
+        {
+            let f = ir1.defined_func_mut(f_dead_caller).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let _ = b.call(ext_wzs, &[], TypeId::I64, None, None).unwrap();
+            b.ret(&[]);
+            b.finish();
+        }
+        let f_e1 = ir1.define_function("entry1", sig.clone(), None);
+        {
+            let f = ir1.defined_func_mut(f_e1).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let r = b.call(ext_dedup, &[], TypeId::I64, None, None).unwrap();
+            let p = b.addr_of_data(d_p1_shared);
+            let v = b.load(p, TypeId::I64, 8);
+            let sum = b.add(r, v);
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let mut meta1 = WzModuleMeta {
+            module_name: "p1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        meta1.extern_data.insert(d_p1_shared);
+
+        let mut partitions = vec![(ir0, meta0), (ir1, meta1)];
+        let roots: FxHashSet<String> = ["main".to_owned(), "entry1".to_owned()]
+            .into_iter()
+            .collect();
+        let (dropped, reint) = gc_and_reinternalize_partitions(&mut partitions, &roots);
+        assert_eq!(dropped, 3, "expected dead_helper, dead_data, dead_p1_caller dropped");
+        assert_eq!(
+            reint, 2,
+            "expected __wzs_0_aaaaaaaaaaaaaaaa and __wz_shrod_1111111111111111 re-internalized"
+        );
+        verify_module(&partitions[0].0).expect("p0 must verify after GC");
+        verify_module(&partitions[1].0).expect("p1 must verify after GC");
+
+        let find_fn = |pi: usize, name: &str| {
+            partitions[pi].0.functions.iter().find(|f| f.name == name)
+        };
+        assert!(find_fn(0, "dead_helper").is_none());
+        assert!(find_fn(1, "dead_p1_caller").is_none());
+        assert!(find_fn(0, "linked_sec_fn").is_some());
+        assert!(find_fn(0, "used_fn").is_some());
+        assert!(find_fn(0, "asm_target").is_some());
+        assert!(find_fn(0, "pers_fn").is_some());
+        assert_eq!(
+            find_fn(0, "__wzs_0_aaaaaaaaaaaaaaaa").unwrap().meta.linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            find_fn(0, "__wzdedup_bbbbbbbbbbbbbbbb")
+                .unwrap()
+                .meta
+                .linkage,
+            Linkage::External
+        );
+        assert!(
+            partitions[0]
+                .0
+                .data_objects
+                .iter()
+                .all(|d| d.name != "dead_data")
+        );
+        assert_eq!(
+            partitions[0]
+                .0
+                .data_objects
+                .iter()
+                .find(|d| d.name == "__wz_shrod_1111111111111111")
+                .unwrap()
+                .linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[0]
+                .0
+                .data_objects
+                .iter()
+                .find(|d| d.name == "__wz_shrod_2222222222222222")
+                .unwrap()
+                .linkage,
+            Linkage::External
+        );
+        assert!(
+            partitions[1]
+                .0
+                .extern_funcs
+                .iter()
+                .all(|e| e.name != "__wzs_0_aaaaaaaaaaaaaaaa"),
+            "dead extern ref to re-internalized __wzs_ must be pruned from p1"
+        );
+    }
+
+    #[test]
+    fn gc_and_reinternalize_prunes_stale_externs_in_all_live_sibling_and_handles_avail_ext() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], target.default_c_call_conv());
+
+        // Partition 0 defines:
+        // - `main` (root): calls `__wz_sfn_0_1111111111111111`, `__wz_sfn_0_2222222222222222`,
+        //   reads `__wz_sro_0_3333333333333333` and `__wz_shrod_4444444444444444`.
+        // - `dead_with_pers`: dead function with personality `dead_pers` (must both be dropped!).
+        // - `\x01_asm_root`: External function whose undecorated variant `asm_root` is in roots.
+        let mut ir0 = Module::new(target);
+        let d_reint_sro = ir0.add_data_object(
+            "__wz_sro_0_3333333333333333",
+            8,
+            DataSection::Rodata,
+            vec![3u8; 16],
+        );
+        ir0.data_objects[d_reint_sro.index()].linkage = Linkage::External;
+        ir0.data_objects[d_reint_sro.index()].visibility = Visibility::Hidden;
+
+        let d_shared_shrod = ir0.add_data_object(
+            "__wz_shrod_4444444444444444",
+            8,
+            DataSection::Rodata,
+            vec![4u8; 16],
+        );
+        ir0.data_objects[d_shared_shrod.index()].linkage = Linkage::External;
+        ir0.data_objects[d_shared_shrod.index()].visibility = Visibility::Hidden;
+
+        let make_const_fn = |ir: &mut Module, name: &str, val: u128, linkage: Linkage| -> FuncId {
+            let fid = ir.define_function(name, sig.clone(), None);
+            let f = ir.defined_func_mut(fid).unwrap();
+            f.meta.linkage = linkage;
+            f.meta.visibility = Visibility::Hidden;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let c = b.const_int(TypeId::I64, val);
+            b.ret(&[c]);
+            b.finish();
+            fid
+        };
+        let f_reint_sfn =
+            make_const_fn(&mut ir0, "__wz_sfn_0_1111111111111111", 11, Linkage::External);
+        let f_avail_sfn =
+            make_const_fn(&mut ir0, "__wz_sfn_0_2222222222222222", 22, Linkage::External);
+        let f_dead_pers = make_const_fn(&mut ir0, "dead_pers", 99, Linkage::Internal);
+        let f_dead_owner = make_const_fn(&mut ir0, "dead_with_pers", 0, Linkage::External);
+        ir0.defined_func_mut(f_dead_owner).unwrap().meta.personality = Some(f_dead_pers);
+        let _f_asm_root = make_const_fn(&mut ir0, "\x01_asm_root", 77, Linkage::External);
+
+        let f_main = ir0.define_function("main", sig.clone(), None);
+        {
+            let f = ir0.defined_func_mut(f_main).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let a = b.call(f_reint_sfn, &[], TypeId::I64, None, None).unwrap();
+            let c = b.call(f_avail_sfn, &[], TypeId::I64, None, None).unwrap();
+            let p1 = b.addr_of_data(d_reint_sro);
+            let p2 = b.addr_of_data(d_shared_shrod);
+            let v1 = b.load(p1, TypeId::I64, 8);
+            let v2 = b.load(p2, TypeId::I64, 8);
+            let s1 = b.add(a, c);
+            let s2 = b.add(v1, v2);
+            let sum = b.add(s1, s2);
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let meta0 = WzModuleMeta {
+            module_name: "p0".to_owned(),
+            ..WzModuleMeta::default()
+        };
+
+        // Partition 1 has ONLY LIVE definitions (`entry1`), PLUS:
+        // - a stale unused `ExternFunc` for `__wz_sfn_0_1111111111111111` (B2!),
+        // - a stale unused `extern_data` decl for `__wz_sro_0_3333333333333333` (B2!),
+        // - an `AvailableExternally` copy of `__wz_sfn_0_2222222222222222` called by `entry1` (B3!),
+        // - an `AvailableExternally` copy of `__wz_shrod_4444444444444444` (NOT in `extern_data`!)
+        //   loaded by `entry1` (B3!).
+        let mut ir1 = Module::new(target);
+        let _stale_ext_fn = ir1.declare_extern_func("__wz_sfn_0_1111111111111111", sig.clone());
+        let stale_ext_data = ir1.add_data_object(
+            "__wz_sro_0_3333333333333333",
+            8,
+            DataSection::Rodata,
+            Vec::new(),
+        );
+        ir1.data_objects[stale_ext_data.index()].linkage = Linkage::External;
+
+        let avail_fn = make_const_fn(
+            &mut ir1,
+            "__wz_sfn_0_2222222222222222",
+            22,
+            Linkage::AvailableExternally,
+        );
+        let avail_data = ir1.add_data_object(
+            "__wz_shrod_4444444444444444",
+            8,
+            DataSection::Rodata,
+            vec![4u8; 16],
+        );
+        ir1.data_objects[avail_data.index()].linkage = Linkage::AvailableExternally;
+
+        let f_entry1 = ir1.define_function("entry1", sig.clone(), None);
+        {
+            let f = ir1.defined_func_mut(f_entry1).unwrap();
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let r = b.call(avail_fn, &[], TypeId::I64, None, None).unwrap();
+            let p = b.addr_of_data(avail_data);
+            let v = b.load(p, TypeId::I64, 8);
+            let sum = b.add(r, v);
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let mut meta1 = WzModuleMeta {
+            module_name: "p1".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        meta1.extern_data.insert(stale_ext_data);
+
+        // Partition 2 has ONLY LIVE `entry2` (ZERO dead defs!) plus a stale unused `ExternFunc`
+        // for `__wz_sfn_0_1111111111111111` and stale unused `extern_data` for
+        // `__wz_sro_0_3333333333333333`, directly testing the B2 compaction fast-path bypass.
+        let mut ir2 = Module::new(target);
+        let _stale_p2_fn = ir2.declare_extern_func("__wz_sfn_0_1111111111111111", sig.clone());
+        let stale_p2_data = ir2.add_data_object(
+            "__wz_sro_0_3333333333333333",
+            8,
+            DataSection::Rodata,
+            Vec::new(),
+        );
+        ir2.data_objects[stale_p2_data.index()].linkage = Linkage::External;
+        let _f_entry2 = make_const_fn(&mut ir2, "entry2", 5, Linkage::External);
+        let mut meta2 = WzModuleMeta {
+            module_name: "p2".to_owned(),
+            ..WzModuleMeta::default()
+        };
+        meta2.extern_data.insert(stale_p2_data);
+
+        let mut partitions = vec![(ir0, meta0), (ir1, meta1), (ir2, meta2)];
+        let roots: FxHashSet<String> = [
+            "main".to_owned(),
+            "entry1".to_owned(),
+            "entry2".to_owned(),
+            "asm_root".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        let (_dropped, reint) = gc_and_reinternalize_partitions(&mut partitions, &roots);
+        assert_eq!(reint, 2, "only __wz_sfn_0_1111... and __wz_sro_0_3333... should re-internalize");
+        for (i, (ir, _)) in partitions.iter().enumerate() {
+            verify_module(ir).unwrap_or_else(|e| panic!("p{i} failed verify: {e:?}"));
+        }
+
+        // B2: Partition 2 had zero dead defs, yet MUST have compacted away BOTH stale externs!
+        assert!(
+            partitions[2]
+                .0
+                .extern_funcs
+                .iter()
+                .all(|e| e.name != "__wz_sfn_0_1111111111111111"),
+            "all-live sibling p2 must prune stale extern decl of re-internalized __wz_sfn_"
+        );
+        assert!(
+            partitions[2]
+                .0
+                .data_objects
+                .iter()
+                .all(|d| d.name != "__wz_sro_0_3333333333333333"),
+            "all-live sibling p2 must prune stale extern_data decl of re-internalized __wz_sro_"
+        );
+        // Same for Partition 1's stale externs.
+        assert!(
+            partitions[1]
+                .0
+                .extern_funcs
+                .iter()
+                .all(|e| e.name != "__wz_sfn_0_1111111111111111")
+        );
+        assert!(
+            partitions[1]
+                .0
+                .data_objects
+                .iter()
+                .all(|d| d.name != "__wz_sro_0_3333333333333333")
+        );
+
+        // B3: AvailableExternally uses in p1 kept p0's `__wz_sfn_0_2222...` and `__wz_shrod_4444...` External.
+        assert_eq!(
+            partitions[0]
+                .0
+                .functions
+                .iter()
+                .find(|f| f.name == "__wz_sfn_0_1111111111111111")
+                .unwrap()
+                .meta
+                .linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[0]
+                .0
+                .functions
+                .iter()
+                .find(|f| f.name == "__wz_sfn_0_2222222222222222")
+                .unwrap()
+                .meta
+                .linkage,
+            Linkage::External
+        );
+        assert_eq!(
+            partitions[0]
+                .0
+                .data_objects
+                .iter()
+                .find(|d| d.name == "__wz_sro_0_3333333333333333")
+                .unwrap()
+                .linkage,
+            Linkage::Internal
+        );
+        assert_eq!(
+            partitions[0]
+                .0
+                .data_objects
+                .iter()
+                .find(|d| d.name == "__wz_shrod_4444444444444444")
+                .unwrap()
+                .linkage,
+            Linkage::External
+        );
+        // B3: `\x01_asm_root` matched root `asm_root` via definition-side `root_name_variants`.
+        assert!(
+            partitions[0].0.functions.iter().any(|f| f.name == "\x01_asm_root"),
+            "definition-side root_name_variants must keep \\x01_asm_root alive"
+        );
+        // m2: dead function's personality must NOT be kept alive unconditionally.
+        assert!(partitions[0].0.functions.iter().all(|f| f.name != "dead_with_pers"));
+        assert!(
+            partitions[0].0.functions.iter().all(|f| f.name != "dead_pers"),
+            "dead function personality must not be unconditionally seeded"
+        );
+    }
+
+    #[test]
+    fn thin_data_build_with_imports_parallel_matches_deterministic_plan() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], target.default_c_call_conv());
+        let mut mods: Vec<(Module, WzModuleMeta)> = Vec::new();
+        for i in 0..5 {
+            let mut ir = Module::new(target);
+            let helper_name = format!("helper_{i}");
+            let h = ir.define_function(&helper_name, sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(h).unwrap();
+                f.meta.inline_hint = true;
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p = b.param(0);
+                let c = b.const_int(TypeId::I64, i as u128 + 1);
+                let s = b.add(p, c);
+                b.ret(&[s]);
+                b.finish();
+            }
+            let next_helper = format!("helper_{}", (i + 1) % 5);
+            let ext = ir.declare_extern_func(&next_helper, sig.clone());
+            let caller = ir.define_function(&format!("entry_{i}"), sig.clone(), None);
+            {
+                let f = ir.defined_func_mut(caller).unwrap();
+                let mut b = FunctionBuilder::new(f);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let p = b.param(0);
+                let r = b.call(ext, &[p], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            mods.push((
+                ir,
+                WzModuleMeta {
+                    module_name: format!("m{i}"),
+                    ..WzModuleMeta::default()
+                },
+            ));
+        }
+        let summaries: Vec<ModuleSymbolSummary> = mods
+            .iter()
+            .enumerate()
+            .map(|(i, (ir, meta))| {
+                ModuleSymbolSummary::from_ir_with_used(&format!("m{i}"), ir, &meta.used_symbols)
+            })
+            .collect();
+        let roots: Vec<String> = (0..5).map(|i| format!("entry_{i}")).collect();
+        let thin = WzThinData::build_with_imports(
+            &roots,
+            summaries,
+            |idx| {
+                mods.get(idx).map(|(ir, meta)| {
+                    (ir, &meta.extern_data, &meta.fn_link_sections, &meta.data_link_sections)
+                })
+            },
+            OptLevel::Default,
+        );
+        for i in 0..5 {
+            let expected_owner = (i + 1) % 5;
+            let expected_name = format!("helper_{expected_owner}");
+            assert_eq!(
+                thin.import_plans[i],
+                vec![(expected_owner, expected_name.clone())],
+                "unexpected import plan for m{i}"
+            );
+            assert!(thin.keep_external.contains(&expected_name));
+        }
     }
 }

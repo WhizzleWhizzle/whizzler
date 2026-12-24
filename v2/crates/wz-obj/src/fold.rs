@@ -425,12 +425,16 @@ fn fold_data_pass(
         } else {
             obj.section.is_foldable_rodata() && obj.section != SectionKind::DataRelRo
         };
+        let elf_preemptible = format == ObjectFormat::Elf
+            && obj.symbol.linkage == Linkage::Global
+            && obj.symbol.visibility == crate::model::Visibility::Default;
         if sec_match
             && obj.section_override.is_none()
             && obj.comdat.is_none()
             && obj.zero_fill_len == 0
             && obj.symbol.linkage != Linkage::Common
             && obj.symbol.linkage != Linkage::Weak
+            && !elf_preemptible
         {
             let fp = fingerprint_data(obj, canon_target_map);
             groups.entry(fp).or_default().push(idx);
@@ -1418,5 +1422,112 @@ mod tests {
         for cyc_id in [8, 9, 10, 11] {
             assert!(kept_ids.contains(&cyc_id), "cyclic DataRelRo {cyc_id} must not be folded");
         }
+    }
+
+    #[test]
+    fn fold_rodata_elf_keeps_local_separate_from_global_default_preemptible() {
+        use crate::model::{RelocKind, Relocation, SymbolKind, Visibility};
+
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut module = ObjectModule::new(target);
+
+        let mk_data = |id: u32,
+                       name: &str,
+                       linkage: Linkage,
+                       visibility: Visibility,
+                       bytes: Vec<u8>,
+                       address_significant: bool| DataObject {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(id),
+                name: name.to_owned(),
+                linkage,
+                visibility,
+                kind: SymbolKind::Data,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            section: SectionKind::Rodata,
+            bytes,
+            zero_fill_len: 0,
+            align: 8,
+            relocs: Vec::new(),
+            address_significant,
+            comdat: None,
+            section_override: None,
+        };
+
+        let payload = b"shared-elf-rodata-payload".to_vec();
+        // Global + Default static sorts first alphabetically; must NOT absorb Local rodata on ELF.
+        module.data.push(mk_data(
+            1,
+            "aaa_global_default_static",
+            Linkage::Global,
+            Visibility::Default,
+            payload.clone(),
+            false,
+        ));
+        module.data.push(mk_data(
+            2,
+            "local_ro_a",
+            Linkage::Local,
+            Visibility::Default,
+            payload.clone(),
+            false,
+        ));
+        module.data.push(mk_data(
+            3,
+            "local_ro_b",
+            Linkage::Local,
+            Visibility::Default,
+            payload,
+            false,
+        ));
+
+        // Function with a local PC-relative relocation to `local_ro_b` (3).
+        module.functions.push(DefinedFunction {
+            symbol: SymbolDecl {
+                id: ObjSymbolId(10),
+                name: "reader".to_owned(),
+                linkage: Linkage::Global,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Function,
+                weak_import: false,
+                verbatim_name: false,
+            },
+            bytes: vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3],
+            align: 4,
+            relocs: vec![Relocation {
+                offset: 3,
+                symbol: ObjSymbolId(3),
+                kind: RelocKind::PcRel32,
+                addend: 0,
+            }],
+            unwind: None,
+            cold: false,
+            address_significant: false,
+            comdat: None,
+            section_override: None,
+            line_entries: Vec::new(),
+            local_vars: Vec::new(),
+        });
+
+        let opts = ObjectOptions {
+            fold_rodata: true,
+            fold_identical: false,
+            ..ObjectOptions::default()
+        };
+        let prepared = prepare_module(&target, &module, &opts);
+        let kept_ids: FxHashSet<u32> = prepared.data.iter().map(|d| d.symbol.id.0).collect();
+
+        // Global + Default static stays untouched and separate from Local rodata.
+        assert!(kept_ids.contains(&1));
+        assert!(kept_ids.contains(&2));
+        // The two Local rodata objects still fold with each other (`local_ro_b -> local_ro_a`).
+        assert!(!kept_ids.contains(&3));
+        assert_eq!(
+            prepared.functions[0].relocs[0].symbol,
+            ObjSymbolId(2),
+            "ELF local PC-relative reloc must stay on local_ro_a, never preemptible Global+Default"
+        );
     }
 }

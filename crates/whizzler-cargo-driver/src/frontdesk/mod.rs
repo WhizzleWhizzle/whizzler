@@ -376,9 +376,37 @@ fn maybe_adopt_restored_hot_shape(
     crate::hotedit::adopt_restored_hot_shape(shelf, &shape);
 }
 
+/// Computes optional config-path and canonical-cwd overrides from pre-discovered
+/// [`crate::toolfacts::cargo_layout::DiscoveredConfigs`].
+///
+/// - Only reuses `discovered.all_files` when `cwd == discovered.canon_cwd` so symlinked
+///   lexical `cwd`s fall back to walking lexical ancestors.
+/// - On Windows, returns `None` for both `CastRequest` overrides so `CastPlan` uses raw
+///   `std::fs::canonicalize` (`\\?\`) paths consistently across `cwd`, `checkout_top`,
+///   `yard`, and `cargo_config_paths`.
+fn cast_request_config_overrides(
+    cwd: &Path,
+    ctx_configs: Option<&crate::toolfacts::cargo_layout::DiscoveredConfigs>,
+) -> (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>, Option<PathBuf>) {
+    let lexical_config_paths = ctx_configs.filter(|d| cwd == d.canon_cwd).map(|d| d.all_files.clone());
+    #[cfg(windows)]
+    let (config_paths_for_cast, canon_cwd_for_cast) = (None, None);
+    #[cfg(not(windows))]
+    let (config_paths_for_cast, canon_cwd_for_cast) = (
+        lexical_config_paths.clone(),
+        ctx_configs.map(|d| d.canon_cwd.clone()),
+    );
+    (lexical_config_paths, config_paths_for_cast, canon_cwd_for_cast)
+}
+
 /// Runs a Cargo-driving command end to end.
 pub fn drive(ctx: &Ctx, run: CargoRun) -> RunCode {
-    let base = crate::envplan::user_child_env();
+    drive_with_env(ctx, run, crate::envplan::user_child_env())
+}
+
+/// Like [`drive`], reusing the `ConductorEnv` already collected by `run_user_command`
+/// so the process environment is not cloned twice.
+pub(crate) fn drive_with_env(ctx: &Ctx, run: CargoRun, base: ConductorEnv) -> RunCode {
     let resolved = resolve_subcommand(&run.subcommand, &run.args, &ctx.cwd, &base);
     let class = classify_subcommand(&resolved.subcommand);
     let v2 = run.flags.codegen == Some(Backend::WhizzlerV2);
@@ -572,7 +600,7 @@ impl BuildErrand<'_> {
             env.set(names::CACHE_BYPASS, "1");
         } else {
             match whizzler_depot::claim_root(&ctx.cwd) {
-                Ok(claimed) => depot = Some(Depot::at(claimed.real)),
+                Ok(claimed) => depot = Some(Depot::from_claimed(claimed)),
                 Err((_, DepotError::NotADepot { root, why })) => {
                     if voice.once("not-a-depot") {
                         voice.say_warn(&lines::build_without_depot(&root, &why));
@@ -597,15 +625,20 @@ impl BuildErrand<'_> {
             None => ctx.cwd.clone(),
         };
         let project = manifest_home(&words, &ctx.cwd);
-        let (layout, mut root_manifest) = crate::toolfacts::cargo_layout::cargo_layout_for_build_with_manifest(
-            &project,
-            &effective_cwd,
-            &words,
-            &env,
-            self.pick.name.as_deref(),
-            LAYOUT_WAIT,
-        );
+        let cargo_home = cargo_home_of(&env);
+        let (layout, mut root_manifest, layout_configs) =
+            crate::toolfacts::cargo_layout::cargo_layout_for_build_full(
+                &project,
+                &effective_cwd,
+                &words,
+                &env,
+                cargo_home.as_deref(),
+                self.pick.name.as_deref(),
+                LAYOUT_WAIT,
+            );
         let tree_top = layout.as_ref().map(|l| l.tree_top.clone());
+        let same_cwd = effective_cwd == ctx.cwd;
+        let mut ctx_configs = layout_configs.filter(|_| same_cwd);
         let targets = targets_of(&words);
         let profile = profile_of(&sub, &words);
         let explicit_yard = option_values(&words, "--target-dir", None).pop().map(|d| effective_cwd.join(d));
@@ -715,8 +748,19 @@ impl BuildErrand<'_> {
         env.set(names::TREE_YARD, &yard);
         let cast_eligible = self.class == ErrandKind::Codegen
             || (self.class == ErrandKind::Tests && is_no_run_test_build(&words));
-        let mut layers = (cast_eligible && depot.is_some())
-            .then(|| ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words));
+        let mut layers = if cast_eligible && depot.is_some() {
+            let discovered = ctx_configs.get_or_insert_with(|| {
+                let canon_cwd = crate::toolfacts::cargo_layout::canonical_clean(&ctx.cwd);
+                crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon_cwd, cargo_home.as_deref())
+            });
+            if ctx.cwd == discovered.canon_cwd {
+                Some(ConfigLayers::from_config_paths(&ctx.cwd, &discovered.all_files, &words))
+            } else {
+                Some(ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words))
+            }
+        } else {
+            None
+        };
 
         let is_v2_engine = v2 || engine_id.starts_with(crate::toolchain::V2_PREFIX);
 
@@ -810,7 +854,13 @@ impl BuildErrand<'_> {
         refresh_setup(&mut plan, &policy);
 
         let quiet = quiet_of(&words);
-        let raw_facts = cargo_facts::ProjectFacts::new(&plan.env, tree_top.clone());
+        let (lexical_config_paths, config_paths_for_cast, canon_cwd_for_cast) =
+            cast_request_config_overrides(&ctx.cwd, ctx_configs.as_ref());
+        let raw_facts = cargo_facts::ProjectFacts::with_configs(
+            cargo_home.clone(),
+            tree_top.clone(),
+            ctx_configs.take(),
+        );
         let facts = CachedCargoFacts::new(&raw_facts);
         let mut cast = None;
         // Files named by the build's flags are keyed by content; one that cannot be read
@@ -887,6 +937,8 @@ impl BuildErrand<'_> {
                 flag_files,
                 cwd: &ctx.cwd,
                 facts: &facts,
+                cargo_config_paths: config_paths_for_cast.as_deref(),
+                canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
             cast = depot.plan_cast(&request);
             early_cast_planned = true;
@@ -913,7 +965,10 @@ impl BuildErrand<'_> {
             && plan.env.get(names::CARGO_INCREMENTAL).is_none()
             && plan.env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
         if need_incremental_check && layers.is_none() {
-            layers = Some(ConfigLayers::gather(&ctx.cwd, cargo_home_of(&plan.env).as_deref(), &words));
+            layers = Some(match lexical_config_paths.as_deref() {
+                Some(paths) => ConfigLayers::from_config_paths(&ctx.cwd, paths, &words),
+                None => ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words),
+            });
         }
         let config_chooses = need_incremental_check
             && layers.as_ref().is_some_and(|layers| {
@@ -1043,6 +1098,8 @@ impl BuildErrand<'_> {
                 flag_files,
                 cwd: &ctx.cwd,
                 facts: &facts,
+                cargo_config_paths: config_paths_for_cast.as_deref(),
+                canonical_cwd: canon_cwd_for_cast.as_deref(),
             };
             cast = depot.plan_cast(&request);
             if (path_changed || ccache_active)
@@ -1704,6 +1761,31 @@ mod tests {
         let canon = std::fs::canonicalize(&project).unwrap();
         assert_eq!(cached.tree_top(&project), Some(canon.clone()));
         assert_eq!(cached.tree_top(&project), Some(canon));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cast_request_config_overrides_guards_lexical_cwd_and_windows_verbatim_paths() {
+        let base = crate::chores::burrow::scratch_den("cast-req-overrides");
+        let canon = crate::toolfacts::cargo_layout::canonical_clean(&base);
+        let discovered = crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon, None);
+
+        // Matching canonical cwd reuses lexical config paths (and cast overrides off Windows).
+        let (lex, cast_cfg, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
+        assert!(lex.is_some());
+        if cfg!(windows) {
+            assert!(cast_cfg.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_paths");
+            assert!(cast_cwd.is_none(), "Windows must not pass stripped paths into CastRequest::canonical_cwd");
+        } else {
+            assert!(cast_cfg.is_some());
+            assert_eq!(cast_cwd.as_deref(), Some(canon.as_path()));
+        }
+
+        // Lexical cwd differing from canonical cwd must not reuse `discovered.all_files`.
+        let non_canon = base.join("other");
+        let (lex2, cast_cfg2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
+        assert!(lex2.is_none());
+        assert!(cast_cfg2.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

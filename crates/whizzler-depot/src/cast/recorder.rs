@@ -1193,6 +1193,22 @@ impl Depot {
         allow_index_refresh: bool,
         lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
     ) -> Result<usize, CaptureStop> {
+        self.record_listed_job_at(scene, seen, done_ns, listing, span, allow_index_refresh, lookup, SystemTime::now())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_listed_job_at(
+        &self,
+        scene: &CaptureScene,
+        seen: &[ShelfFile],
+        done_ns: u64,
+        listing: &[u8],
+        span: ListingSpan,
+        allow_index_refresh: bool,
+        lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        blob_cache_now: SystemTime,
+    ) -> Result<usize, CaptureStop> {
         if !allow_index_refresh && !listing_is_fresh(listing) {
             return Err(CaptureStop::Aborted("outputs"));
         }
@@ -1209,7 +1225,14 @@ impl Depot {
         if !outputs_still(&listed, &stamps) {
             return Err(CaptureStop::Aborted("outputs"));
         }
-        self.publish_cast(scene, gathered, stored)
+        let artifacts = self.publish_cast(scene, gathered, stored)?;
+        #[cfg(unix)]
+        if !self.verify_reads()
+            && let Some(place) = discover(&scene.checkout_top)
+        {
+            super::index::prepopulate_blob_cache(&self.base(), &place, blob_cache_now);
+        }
+        Ok(artifacts)
     }
 
     /// Each stored artifact's source still carries its post-listing stamp, and the
@@ -1483,6 +1506,32 @@ mod tests {
             s.depot.record_listed_job(&scene, &seen, done_ns, &stale_listing, span, true, &|_| None),
             Err(CaptureStop::Aborted("tree"))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_listed_job_prepopulates_index_blob_cache() {
+        let s = scene("cast-async-prepop");
+        let plan = s.plan().expect("plans");
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF async prepop");
+        let seen = snapshot_shelf(plan.shelf(), false);
+        let now_ns = ListingSpan::begin_ns();
+        let span = ListingSpan { began_ns: now_ns, ended_ns: now_ns };
+        let capture = plan.capture_scene();
+        let done_ns = system_time_to_ns(SystemTime::now());
+        let later = SystemTime::now() + Duration::from_secs(10);
+        let stat_dir = s.depot.base().join(crate::layout::AREA_WZ).join("git-index-stat");
+        assert!(!stat_dir.exists());
+
+        assert_eq!(
+            s.depot.record_listed_job_at(&capture, &seen, done_ns, &listing, span, false, &|_| None, later).ok(),
+            Some(1)
+        );
+        let has_blobs = std::fs::read_dir(&stat_dir)
+            .expect("git-index-stat dir")
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "blobs"));
+        assert!(has_blobs, "async recorder must prepopulate .blobs sidecar after publishing cast");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::tally::{
 use super::{Survey, TrimPlan, TrimReport};
 use crate::cast::codec::{unescape_text, CastRecord, CAST_RECORD_LIMIT_BYTES};
 use crate::cast::companion::companion_blob_refs;
+use crate::cast::{cast_snapshot_meta_owner, CAST_SNAPSHOTS_DIR, CAST_SNAPSHOT_META_BYTES};
 use crate::edition::EDITION_MARKER;
 use crate::fault::DepotResult;
 use crate::fsguard::open_unfollowed;
@@ -52,6 +53,7 @@ struct Kept {
     meta: std::fs::Metadata,
     refs: Vec<HexKey>,
     is_cast: bool,
+    cast_digest: Option<HexKey>,
 }
 
 struct TrimJob<'a> {
@@ -279,6 +281,28 @@ impl TrimJob<'_> {
         }
     }
 
+    /// Atomically moves an orphaned snapshot entry to a `.wz~trim.*` sibling before
+    /// erasing it so a racing `clonefile(2)` never clones a half-deleted directory.
+    fn drop_snapshot_dir(&mut self, shard: &Path, stem: &str, path: &Path) -> bool {
+        let trash = shard.join(format!(
+            "{TEMP_PREFIX}trim.{stem}.{}.{}",
+            std::process::id(),
+            crate::fsguard::next_seq(),
+        ));
+        if std::fs::rename(path, &trash).is_err() {
+            return false;
+        }
+        self.gone.insert(path.to_path_buf());
+        match remove_counted(&trash) {
+            Some(freed) => {
+                self.report.bytes_freed += freed;
+                self.gone.insert(trash);
+                true
+            }
+            None => false,
+        }
+    }
+
     // ----- phase 1: age / --all expiry ------------------------------------------------
 
     fn expire(&mut self) {
@@ -296,7 +320,14 @@ impl TrimJob<'_> {
                             self.spare(&file.entry.path);
                         }
                         let refs = record.object_refs().into_iter().map(|(k, _)| k).collect();
-                        self.kept.push(Kept { inst, path: file.entry.path, meta: file.entry.meta, refs, is_cast: false });
+                        self.kept.push(Kept {
+                            inst,
+                            path: file.entry.path,
+                            meta: file.entry.meta,
+                            refs,
+                            is_cast: false,
+                            cast_digest: None,
+                        });
                     }
                     Ok(_) => {
                         if self.drop_path(&file.entry.path) {
@@ -316,14 +347,26 @@ impl TrimJob<'_> {
                 if !keyed.entry.meta.is_file() {
                     continue;
                 }
-                let record = weigh_small(&keyed.entry.path, CAST_RECORD_LIMIT_BYTES).map(|b| b.and_then(|b| CastRecord::decode(&b)));
+                let record = weigh_small(&keyed.entry.path, CAST_RECORD_LIMIT_BYTES).map(|b| {
+                    b.and_then(|b| {
+                        let digest = crate::hexkey::hash_of_bytes(&b);
+                        CastRecord::decode(&b).map(|r| (r, digest))
+                    })
+                });
                 match record {
-                    Ok(Some(record)) if !self.expired(&keyed.entry.meta) => {
+                    Ok(Some((record, digest))) if !self.expired(&keyed.entry.meta) => {
                         if self.selected_but_young(&keyed.entry.meta) {
                             self.spare(&keyed.entry.path);
                         }
                         let refs = record.object_refs().into_iter().map(|(k, _)| k).collect();
-                        self.kept.push(Kept { inst, path: keyed.entry.path, meta: keyed.entry.meta, refs, is_cast: true });
+                        self.kept.push(Kept {
+                            inst,
+                            path: keyed.entry.path,
+                            meta: keyed.entry.meta,
+                            refs,
+                            is_cast: true,
+                            cast_digest: Some(digest),
+                        });
                     }
                     Ok(_) => {
                         if self.drop_path(&keyed.entry.path) {
@@ -578,18 +621,22 @@ impl TrimJob<'_> {
     }
 
     fn sweep_cast_companions(&mut self, inst: usize, depot: &Depot) {
-        let kept_casts: HashSet<HexKey> = self
+        let kept_casts: HashMap<HexKey, HexKey> = self
             .kept
             .iter()
             .filter(|k| k.inst == inst && k.is_cast)
-            .filter_map(|k| k.path.file_name().and_then(|n| n.to_str()).and_then(HexKey::parse))
+            .filter_map(|k| {
+                let key = k.path.file_name().and_then(|n| n.to_str()).and_then(HexKey::parse)?;
+                let digest = k.cast_digest?;
+                Some((key, digest))
+            })
             .collect();
         let mut kept_blobs: HashSet<HexKey> = HashSet::new();
         for keyed in keyed_entries(depot, AREA_CAST_COMPANIONS) {
             if !keyed.entry.meta.is_file() {
                 continue;
             }
-            if kept_casts.contains(&keyed.key) {
+            if kept_casts.contains_key(&keyed.key) {
                 if let Ok(Some(bytes)) = weigh_small(&keyed.entry.path, CAST_RECORD_LIMIT_BYTES)
                     && let Some(refs) = companion_blob_refs(&bytes)
                 {
@@ -633,10 +680,101 @@ impl TrimJob<'_> {
                     continue;
                 }
                 for entry in list_entries(&shard.path).unwrap_or_default() {
-                    let kept = HexKey::parse(entry.text()).is_some_and(|k| kept_casts.contains(&k));
+                    let kept = HexKey::parse(entry.text()).is_some_and(|k| kept_casts.contains_key(&k));
                     if kept {
                         continue;
                     }
+                    if !self.graced(&entry.meta) {
+                        self.spare(&entry.path);
+                    } else if self.drop_path(&entry.path) {
+                        self.report.objects_removed += 1;
+                    }
+                }
+            }
+        }
+        if let Some(snaps_dir) = area_dir(depot, &[AREA_WZ, CAST_SNAPSHOTS_DIR]) {
+            #[derive(Default)]
+            struct SnapPair {
+                dir: Option<Entry>,
+                meta: Option<Entry>,
+            }
+            for shard in list_entries(&snaps_dir).unwrap_or_default() {
+                if !shard.names_plain_dir() {
+                    continue;
+                }
+                let mut pairs: HashMap<String, SnapPair> = HashMap::new();
+                let mut extras: Vec<Entry> = Vec::new();
+                for entry in list_entries(&shard.path).unwrap_or_default() {
+                    let name = entry.text().to_string();
+                    // Temp staging/trash/swap entries belong to `housekeep()` after `LEFTOVER_AGE_SECS`.
+                    if name.starts_with(TEMP_PREFIX) || name.contains(".old.wz~") {
+                        continue;
+                    }
+                    if let Some(stem) = name.strip_suffix(".meta")
+                        && HexKey::parse(stem).is_some()
+                    {
+                        pairs.entry(stem.to_string()).or_default().meta = Some(entry);
+                    } else if HexKey::parse(&name).is_some() {
+                        pairs.entry(name).or_default().dir = Some(entry);
+                    } else {
+                        extras.push(entry);
+                    }
+                }
+                for (stem, pair) in pairs {
+                    match (pair.meta, pair.dir) {
+                        (Some(meta_entry), dir_entry) => {
+                            let kept = if !meta_entry.meta.is_file() {
+                                false
+                            } else {
+                                match weigh_small(&meta_entry.path, CAST_SNAPSHOT_META_BYTES as u64) {
+                                    Ok(Some(bytes)) => cast_snapshot_meta_owner(&bytes)
+                                        .is_some_and(|(cast_key, digest)| kept_casts.get(&cast_key) == Some(&digest)),
+                                    Ok(None) => false,
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                                    Err(_) => {
+                                        // Load errors are never a reason to delete a snapshot.
+                                        true
+                                    }
+                                }
+                            };
+                            if kept {
+                                continue;
+                            }
+                            let graced = self.graced(&meta_entry.meta)
+                                && dir_entry.as_ref().is_none_or(|d| self.graced(&d.meta));
+                            if !graced {
+                                self.spare(&meta_entry.path);
+                                if let Some(d) = &dir_entry {
+                                    self.spare(&d.path);
+                                }
+                                continue;
+                            }
+                            // Unlink `.meta` first, then rename `<stem>` to a temp trash name
+                            // before erasing so a racing `clonefile(2)` never clones partial state.
+                            let meta_dropped = self.drop_path(&meta_entry.path);
+                            if meta_dropped {
+                                self.report.objects_removed += 1;
+                            }
+                            if (meta_dropped || std::fs::symlink_metadata(&meta_entry.path).is_err())
+                                && let Some(d) = dir_entry
+                                && self.drop_snapshot_dir(&shard.path, &stem, &d.path)
+                            {
+                                self.report.objects_removed += 1;
+                            }
+                        }
+                        (None, Some(dir_entry)) => {
+                            // Bare `<stem>` dir without `.meta` may be mid-publish; require
+                            // `LEFTOVER_AGE_SECS` instead of `plan.grace`.
+                            if self.old_leftover(&dir_entry.meta)
+                                && self.drop_snapshot_dir(&shard.path, &stem, &dir_entry.path)
+                            {
+                                self.report.objects_removed += 1;
+                            }
+                        }
+                        (None, None) => {}
+                    }
+                }
+                for entry in extras {
                     if !self.graced(&entry.meta) {
                         self.spare(&entry.path);
                     } else if self.drop_path(&entry.path) {
@@ -656,7 +794,9 @@ impl TrimJob<'_> {
         let mut temps: Vec<(PathBuf, std::fs::Metadata)> = Vec::new();
         walk_tree(&root, &mut |entry| {
             let name = entry.text();
-            if (name.starts_with(TEMP_PREFIX) || name.starts_with(&marker_temp)) && !temps.iter().any(|(t, _)| entry.path.starts_with(t)) {
+            if (name.starts_with(TEMP_PREFIX) || name.starts_with(&marker_temp) || name.contains(".old.wz~"))
+                && !temps.iter().any(|(t, _)| entry.path.starts_with(t))
+            {
                 temps.push((entry.path.clone(), entry.meta.clone()));
             }
             true
@@ -701,6 +841,15 @@ impl TrimJob<'_> {
                 && let Some(comp_trees) = area_dir(&depot, &[AREA_CAST_COMPANIONS, "trees"])
             {
                 self.prune_empty_dirs(&comp_trees);
+            }
+            if !depot.is_natives()
+                && let Some(snaps_dir) = area_dir(&depot, &[AREA_WZ, CAST_SNAPSHOTS_DIR])
+            {
+                for shard in list_entries(&snaps_dir).unwrap_or_default() {
+                    if shard.names_plain_dir() && self.settled(&shard.path, &shard.meta) {
+                        self.drop_empty_dir(&shard.path);
+                    }
+                }
             }
             if let Some(ward) = area_dir(&depot, &[AREA_SICKBAY]) {
                 for entry in list_entries(&ward).unwrap_or_default() {
@@ -767,6 +916,10 @@ impl TrimJob<'_> {
         });
         dirs.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
         for (dir, meta) in dirs {
+            let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(TEMP_PREFIX) || name.contains(".old.wz~") {
+                continue;
+            }
             if self.settled(&dir, &meta) {
                 self.drop_empty_dir(&dir);
             }
@@ -1227,5 +1380,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::write(dir.join("stray"), b"x").unwrap();
         assert!(matches!(Depot::at(&dir).trim(&p), Err(DepotError::NotADepot { .. })));
+    }
+
+    #[test]
+    fn upkeep_trim_sweeps_orphan_cast_snapshots_and_keeps_live_ones() {
+        let (_root, depot) = scratch_depot("upkeep-trim-snapshots");
+        let obj = depot.put_bytes(b"bin").unwrap();
+        let kept_cast_path = write_cast(&depot, "kept", obj, 3);
+        let kept_key = HexKey::parse(kept_cast_path.file_name().unwrap().to_str().unwrap()).unwrap();
+        let kept_digest = hash_of_bytes(&std::fs::read(&kept_cast_path).unwrap());
+        let dead_key = hash_of_bytes(b"dead");
+        let stale_digest = hash_of_bytes(b"stale-digest");
+
+        let make_meta = |cast_key: &HexKey, record_digest: &HexKey| -> Vec<u8> {
+            let mut out = vec![0u8; CAST_SNAPSHOT_META_BYTES];
+            out[..8].copy_from_slice(b"WZSS\x01\0\0\0");
+            out[8..40].copy_from_slice(&cast_key.digest());
+            out[40..72].copy_from_slice(&record_digest.digest());
+            out
+        };
+        let live_snap = hash_of_bytes(b"live-snap");
+        let dead_snap = hash_of_bytes(b"dead-snap");
+        let stale_snap = hash_of_bytes(b"stale-digest-snap");
+        let young_dir_snap = hash_of_bytes(b"young-dir-snap");
+        let bare_young_snap = hash_of_bytes(b"bare-young-snap");
+        let bare_old_snap = hash_of_bytes(b"bare-old-snap");
+
+        let mk_snap = |snap: &HexKey| {
+            let shard = depot.ready_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap.shard()]).unwrap();
+            let dir = shard.join(snap.as_str());
+            let meta = shard.join(format!("{}.meta", snap.as_str()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("app"), b"bin").unwrap();
+            (shard, dir, meta)
+        };
+        let (live_shard, live_snap_dir, live_snap_meta) = mk_snap(&live_snap);
+        std::fs::write(&live_snap_meta, make_meta(&kept_key, &kept_digest)).unwrap();
+        let (_, dead_snap_dir, dead_snap_meta) = mk_snap(&dead_snap);
+        std::fs::write(&dead_snap_meta, make_meta(&dead_key, &kept_digest)).unwrap();
+        let (_, stale_snap_dir, stale_snap_meta) = mk_snap(&stale_snap);
+        std::fs::write(&stale_snap_meta, make_meta(&kept_key, &stale_digest)).unwrap();
+        let (_, young_dir_dir, young_dir_meta) = mk_snap(&young_dir_snap);
+        std::fs::write(&young_dir_meta, make_meta(&dead_key, &stale_digest)).unwrap();
+        let (_, bare_young_dir, _) = mk_snap(&bare_young_snap);
+        let (_, bare_old_dir, _) = mk_snap(&bare_old_snap);
+
+        // Temp staging & legacy `.old.wz~` leftovers younger than LEFTOVER_AGE_SECS must be skipped.
+        let young_temp = live_shard.join(format!("{TEMP_PREFIX}staging.1.1"));
+        std::fs::create_dir_all(&young_temp).unwrap();
+        let old_temp = live_shard.join(format!("{TEMP_PREFIX}staging.old.1.2"));
+        std::fs::create_dir_all(&old_temp).unwrap();
+        let young_legacy = live_shard.join(".snap.old.wz~1.1");
+        std::fs::create_dir_all(&young_legacy).unwrap();
+
+        for p in [
+            &live_snap_dir,
+            &live_snap_meta,
+            &dead_snap_dir,
+            &dead_snap_meta,
+            &stale_snap_dir,
+            &stale_snap_meta,
+            &young_dir_meta,
+            &bare_old_dir,
+            &old_temp,
+        ] {
+            age(p, 10 * DAY);
+        }
+        // Young bare dir (10 min old) and young temp (10 min old) are older than a 5 min grace,
+        // yet younger than LEFTOVER_AGE_SECS (3600s), so both must survive!
+        for p in [&bare_young_dir, &young_temp, &young_legacy] {
+            age(p, Duration::from_secs(600));
+        }
+
+        report(&depot, &TrimPlan { unused_for: Some(7 * DAY), grace: Duration::from_secs(300), ..plan() });
+        assert!(live_snap_dir.exists() && live_snap_meta.exists(), "snapshot owned by kept cast with matching digest must survive");
+        assert!(!dead_snap_dir.exists() && !dead_snap_meta.exists(), "orphaned snapshot must be removed");
+        assert!(!stale_snap_dir.exists() && !stale_snap_meta.exists(), "snapshot with mismatched record_digest must be swept");
+        assert!(young_dir_dir.exists() && young_dir_meta.exists(), "young snapshot dir must protect paired old .meta");
+        assert!(bare_young_dir.exists(), "bare snapshot dir younger than LEFTOVER_AGE_SECS must survive");
+        assert!(!bare_old_dir.exists(), "bare snapshot dir older than LEFTOVER_AGE_SECS must be removed");
+        assert!(young_temp.exists() && young_legacy.exists(), "young temp entries must not be swept before LEFTOVER_AGE_SECS");
+        assert!(!old_temp.exists(), "old temp entries must be cleaned by housekeep");
     }
 }

@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, ValueFlags, ValueId};
 use wz_target::OptLevel;
 
-use crate::analysis::{CfgInfo, DomTree, LoopForest};
+use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{for_each_inst_value_use, replace_use_in_inst, unlink_inst_clean};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
@@ -36,7 +36,7 @@ impl FunctionPass for LoopRotatePass {
         func: &mut Function,
         _module: Option<&Module>,
         cfg_opt: &OptPipelineConfig,
-        _analyses: &mut FunctionAnalysisCache,
+        analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if !matches!(cfg_opt.level, OptLevel::Default | OptLevel::Aggressive)
             || func.blocks.len() < 3
@@ -44,21 +44,32 @@ impl FunctionPass for LoopRotatePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Every rotatable loop requires a latch block ending in an unconditional `Jump`.
+        let has_jump = (0..func.blocks.len()).any(|bi| {
+            let last = func.blocks[bi].last_inst;
+            last.is_valid() && func.insts[last.index()].op == Opcode::Jump
+        });
+        if !has_jump {
+            return Ok(PreservedAnalyses::ALL);
+        }
+
         let mut any_changed = false;
         // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
         for _ in 0..8 {
-            let cfg = CfgInfo::compute(func);
-            let dom = DomTree::compute(func, &cfg);
-            let loops = LoopForest::compute(func, &cfg, &dom);
-            if loops.loops.is_empty() {
+            if analyses.loop_forest(func).loops.is_empty() {
                 break;
             }
+            let cfg = analyses.cfg(func).clone();
+            let dom = analyses.dom_tree(func).clone();
+            let loops = analyses.loop_forest(func).clone();
 
             let mut rotated_one = false;
             for lp in &loops.loops {
                 if try_rotate_loop(func, &cfg, &dom, &lp.blocks, lp.header) {
                     rotated_one = true;
                     any_changed = true;
+                    func.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
                     break;
                 }
             }
@@ -1324,5 +1335,40 @@ mod tests {
             let got = eval_i64(&module, fid, &[o, i]);
             assert_eq!(got, expected[idx], "mismatch for o={o}, i={i}");
         }
+    }
+
+    #[test]
+    fn loop_rotate_fast_skips_function_without_jump_latch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "no_jump_diamond",
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let cond = fb.param(0);
+            let x = fb.param(1);
+            let entry = fb.create_block();
+            let t_bb = fb.create_block();
+            let f_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.branch(cond, t_bb, f_bb);
+            fb.switch_to_block(t_bb);
+            fb.ret(&[x]);
+            fb.switch_to_block(f_bb);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::ALL);
     }
 }

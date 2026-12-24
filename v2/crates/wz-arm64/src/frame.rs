@@ -217,6 +217,17 @@ impl FrameLayout {
             && self.os != Os::Linux
             && self.locals_size.saturating_add(u64::from(self.realign)) >= PROBE_THRESHOLD
     }
+
+    /// Whether the epilogue can safely omit `mov sp, x29` on non-Windows targets
+    /// (requires no locals, no callee-saved pushes, and no dynamic realignment so
+    /// `sp == x29` already holds whenever the function body has no inline asm).
+    pub fn can_elide_epilogue_mov_sp_fp(&self) -> bool {
+        self.os != Os::Windows
+            && !self.frameless
+            && self.csr_size == 0
+            && self.locals_size == 0
+            && self.realign == 0
+    }
 }
 
 fn compute_shrink_wrap(vc: &VCode, alloc: &AllocOutput) -> Option<ShrinkWrapPlan> {
