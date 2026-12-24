@@ -1264,13 +1264,23 @@ impl Assembler {
         self.items = new_items;
     }
 
-    /// Eliminates redundant `tst xN, #0x8888_8888_8888_8888` before `b.eq`/`b.ne` when `xN`
-    /// came from `fmov xN, dT` of `shrn vT.8b, vM.8h, #4` narrowing a known `0x00`/`0xFF`
-    /// vector comparison mask (every nibble is guaranteed `0x0` or `0xF`, so `cbz`/`cbnz xN`
-    /// is exact). Only rewrites `Item::Word` + `Item::Branch(BCond(Eq|Ne))` when fallthrough
-    /// is immediately a block boundary (`Item::Bind`) or unconditional `Item::Branch(B)`.
+    /// Eliminates redundant `tst`/`ands`/`and x, #0x8888_8888_8888_8888` when `xN` came from
+    /// `fmov xN, dT` of `shrn vT.8b, vM.8h, #4` narrowing a known `0x00`/`0xFF` vector
+    /// comparison mask (every nibble is guaranteed `0x0` or `0xF`).
+    ///
+    /// - `tst xN, #0x8888...; b.eq/b.ne target` -> `cbz/cbnz xN, target` whenever NZCV flags
+    ///   are dead on fallthrough (either immediately at a block boundary / `b` or before any
+    ///   flag reader prior to a flag writer / call / return).
+    /// - `ands xD, xN, #0x8888...; b.eq/b.ne target` -> `cbz/cbnz xN, target` when flags are
+    ///   dead on fallthrough, `xD` is dead (or equals `xN`) on the zero path, and `xD` is
+    ///   either dead or consumed solely by `rbit xM, xD; clz xK, xM; lsr xK, xK, #2` on the
+    ///   non-zero path (since `(ctz(x) >> 2) == (ctz(x & 0x8888...) >> 2)` for `0x0`/`0xF`
+    ///   nibbles).
+    /// - Standalone `and`/`ands xD, xN, #0x8888...` immediately followed by
+    ///   `rbit xM, xD; clz xK, xM; lsr xK, xK, #2` (with flags dead for `ands` and `xD`
+    ///   overwritten/dead after `rbit`/`clz`/`lsr`) drops the mask and reads `xN` directly.
     pub fn peephole_elide_shrn_tst_0x8888(&mut self) {
-        use super::inst::{LogicImmOp, LogicOp, VecShiftOp};
+        use super::inst::{DataProc1Op, LogicImmOp, LogicOp, VecShiftOp};
         use super::regs::FpSize;
         if self.items.len() < 3 {
             return;
@@ -1298,6 +1308,30 @@ impl Assembler {
             )
             .expect("0x8888_8888_8888_8888 is a valid bitmask"),
         );
+        let ands_8888_base = tst_8888_base & !0x1F;
+        let and_8888_base = encode(
+            &A64Inst::logic_imm(
+                LogicImmOp::And,
+                Size::X,
+                Gpr::new(0),
+                Gpr::new(0),
+                0x8888_8888_8888_8888,
+            )
+            .expect("0x8888_8888_8888_8888 is a valid bitmask"),
+        );
+        let rbit_x_base = encode(&A64Inst::DataProc1 {
+            op: DataProc1Op::Rbit,
+            size: Size::X,
+            rd: Gpr::new(0),
+            rn: Gpr::new(0),
+        });
+        let clz_x_base = encode(&A64Inst::DataProc1 {
+            op: DataProc1Op::Clz,
+            size: Size::X,
+            rd: Gpr::new(0),
+            rn: Gpr::new(0),
+        });
+        let lsr_x_2_base = encode(&A64Inst::lsr_imm(Size::X, Gpr::new(0), Gpr::new(0), 2));
         let and_x_base = encode(&A64Inst::logic(
             LogicOp::And,
             Size::X,
@@ -1503,10 +1537,79 @@ impl Assembler {
             clear_dst_word(w, pure_v, nib_v, nib_g);
         };
 
+        // Precompute label target indices and reference counts only if we actually see a
+        // candidate `#0x8888...` mask instruction (zero overhead in the common case).
+        let has_cand = self.items.iter().any(|it| match *it {
+            Item::Word(w) => {
+                (w & 0xFFFF_FC1F) == tst_8888_base
+                    || (w & 0xFFFF_FC00) == ands_8888_base
+                    || (w & 0xFFFF_FC00) == and_8888_base
+            }
+            _ => false,
+        });
+        if !has_cand {
+            return;
+        }
+        let lbl_idx = build_label_target_idx(&self.items, self.labels as usize);
+        let lbl_refs = build_label_ref_counts(&self.items, self.labels as usize);
+
+        // Checks whether `start` reaches only dead uses of `rd` OR a `rbit xM, xD; clz xK, xM;
+        // lsr xK, xK, #2` sequence (optionally after up to 4 unrelated instructions).
+        // Returns `Ok(Some(rbit_item_idx))` when `rd != rn` needs `rbit` patched to read `rn`,
+        // `Ok(None)` when no rewrite is needed, or `Err(())` when unsafe.
+        let check_nonzero_consumer = |items: &[Item],
+                                      start: usize,
+                                      rd: usize,
+                                      rn: usize,
+                                      can_patch: bool|
+         -> Result<Option<usize>, ()> {
+            let mut k = start;
+            let mut steps = 0usize;
+            while k < items.len() && steps < 4 {
+                if let Some((m, k_reg)) =
+                    match_rbit_clz_lsr2(items, k, rd, rbit_x_base, clz_x_base, lsr_x_2_base)
+                {
+                    let m_dead_after = m == k_reg || reg_dead_at(items, k + 3, m, 12);
+                    let rd_dead_after =
+                        rd == k_reg || rd == m || reg_dead_at(items, k + 3, rd, 12);
+                    if !(m_dead_after && rd_dead_after) {
+                        return Err(());
+                    }
+                    if rd == rn {
+                        return Ok(None);
+                    }
+                    if can_patch {
+                        return Ok(Some(k));
+                    }
+                    return Err(());
+                }
+                match items[k] {
+                    Item::Word(w) => {
+                        match word_gpr_effect(w, rd) {
+                            RegEffect::Kill => return Ok(None),
+                            RegEffect::None => {}
+                            RegEffect::Read | RegEffect::Unknown => return Err(()),
+                        }
+                        if rd != rn && !matches!(word_gpr_effect(w, rn), RegEffect::None) {
+                            return Err(());
+                        }
+                        k += 1;
+                        steps += 1;
+                    }
+                    _ => return Err(()),
+                }
+            }
+            if reg_dead_at(items, k, rd, 12) {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        };
+
         let n = self.items.len();
-        let mut new_items: Vec<Item> = Vec::with_capacity(n);
-        let has_anchors = !self.debug_anchors.is_empty();
-        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut rbit_patches: Vec<(usize, u32)> = Vec::new();
+        let mut drop_mask = vec![false; n];
+        let mut replace_item: Vec<Option<Item>> = vec![None; n];
         let mut pure_v = 0u32;
         let mut nib_v = 0u32;
         let mut nib_g = 0u32;
@@ -1514,27 +1617,18 @@ impl Assembler {
         let mut changed = false;
 
         while i < n {
-            if has_anchors {
-                idx_map[i] = new_items.len() as u32;
-            }
-            if i + 2 < n
+            if i + 1 < n
                 && let Item::Word(w_tst) = self.items[i]
                 && (w_tst & 0xFFFF_FC1F) == tst_8888_base
                 && let Item::Branch {
                     kind: BranchKind::BCond(cond @ (Cond::Eq | Cond::Ne)),
                     target,
                 } = self.items[i + 1]
-                && matches!(
-                    self.items[i + 2],
-                    Item::Bind(_) | Item::Branch { kind: BranchKind::B, .. }
-                )
+                && flags_dead_at(&self.items, i + 2, 16)
             {
                 let rn = ((w_tst >> 5) & 0x1F) as usize;
                 if rn < 31 && ((nib_g >> rn) & 1) != 0 {
-                    if has_anchors {
-                        idx_map[i + 1] = new_items.len() as u32;
-                    }
-                    new_items.push(Item::Branch {
+                    replace_item[i] = Some(Item::Branch {
                         kind: BranchKind::Cbz {
                             nonzero: cond == Cond::Ne,
                             size: Size::X,
@@ -1542,8 +1636,122 @@ impl Assembler {
                         },
                         target,
                     });
+                    drop_mask[i + 1] = true;
                     changed = true;
                     i += 2;
+                    continue;
+                }
+            }
+            if i + 1 < n
+                && let Item::Word(w_ands) = self.items[i]
+                && (w_ands & 0xFFFF_FC00) == ands_8888_base
+                && let Item::Branch {
+                    kind: BranchKind::BCond(cond @ (Cond::Eq | Cond::Ne)),
+                    target,
+                } = self.items[i + 1]
+                && flags_dead_at(&self.items, i + 2, 16)
+            {
+                let rd = (w_ands & 0x1F) as usize;
+                let rn = ((w_ands >> 5) & 0x1F) as usize;
+                if rd < 31 && rn < 31 && ((nib_g >> rn) & 1) != 0 {
+                    let target_idx = lbl_idx.get(target.0 as usize).copied().flatten();
+                    let target_single_entry = target_idx.is_some_and(|tidx| {
+                        let mut bind_start = tidx;
+                        let mut total_refs = 0u32;
+                        while bind_start > 0
+                            && let Item::Bind(lbl) = self.items[bind_start - 1]
+                        {
+                            total_refs = total_refs
+                                .saturating_add(lbl_refs.get(lbl.0 as usize).copied().unwrap_or(0));
+                            bind_start -= 1;
+                        }
+                        if total_refs != 1 || bind_start == 0 {
+                            return false;
+                        }
+                        matches!(
+                            self.items[bind_start - 1],
+                            Item::Branch {
+                                kind: BranchKind::B,
+                                ..
+                            } | Item::Reloc {
+                                kind: RelocKind::Branch26,
+                                ..
+                            }
+                        ) || matches!(
+                            self.items[bind_start - 1],
+                            Item::Word(w)
+                                if w == RET_WORD
+                                    || is_brk_word(w)
+                                    || is_udf_word(w)
+                                    || (w & 0xFFFF_FC1F) == 0xD61F_0000
+                        )
+                    });
+                    let ft_single_entry = !matches!(self.items.get(i + 2), Some(Item::Bind(_)));
+                    let (zero_ok, nz_res) = if cond == Cond::Ne {
+                        let z_ok = rd == rn || reg_dead_at(&self.items, i + 2, rd, 12);
+                        let nz = match target_idx {
+                            Some(tidx) => check_nonzero_consumer(
+                                &self.items,
+                                tidx,
+                                rd,
+                                rn,
+                                target_single_entry,
+                            ),
+                            None => Err(()),
+                        };
+                        (z_ok, nz)
+                    } else {
+                        let z_ok = rd == rn
+                            || target_idx.is_some_and(|tidx| reg_dead_at(&self.items, tidx, rd, 12));
+                        let nz = check_nonzero_consumer(&self.items, i + 2, rd, rn, ft_single_entry);
+                        (z_ok, nz)
+                    };
+                    if zero_ok
+                        && let Ok(patch_opt) = nz_res
+                    {
+                        if let Some(pidx) = patch_opt {
+                            let new_rbit = rbit_x_base | ((rn as u32) << 5) | match self.items[pidx] {
+                                Item::Word(w) => w & 0x1F,
+                                _ => unreachable!(),
+                            };
+                            rbit_patches.push((pidx, new_rbit));
+                        }
+                        replace_item[i] = Some(Item::Branch {
+                            kind: BranchKind::Cbz {
+                                nonzero: cond == Cond::Ne,
+                                size: Size::X,
+                                rt: Gpr::new(rn as u8),
+                            },
+                            target,
+                        });
+                        drop_mask[i + 1] = true;
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            if i + 3 < n
+                && let Item::Word(w_and) = self.items[i]
+                && ((w_and & 0xFFFF_FC00) == and_8888_base
+                    || ((w_and & 0xFFFF_FC00) == ands_8888_base
+                        && flags_dead_at(&self.items, i + 4, 16)))
+            {
+                let rd = (w_and & 0x1F) as usize;
+                let rn = ((w_and >> 5) & 0x1F) as usize;
+                if rd < 31
+                    && rn < 31
+                    && ((nib_g >> rn) & 1) != 0
+                    && let Some((m, k_reg)) =
+                        match_rbit_clz_lsr2(&self.items, i + 1, rd, rbit_x_base, clz_x_base, lsr_x_2_base)
+                    && (m == k_reg || reg_dead_at(&self.items, i + 4, m, 12))
+                    && (rd == k_reg || rd == m || reg_dead_at(&self.items, i + 4, rd, 12))
+                {
+                    let new_rbit = rbit_x_base | ((rn as u32) << 5) | (m as u32);
+                    rbit_patches.push((i + 1, new_rbit));
+                    drop_mask[i] = true;
+                    changed = true;
+                    i += 1;
                     continue;
                 }
             }
@@ -1571,6 +1779,508 @@ impl Assembler {
                     pure_v = 0;
                     nib_v = 0;
                     nib_g = 0;
+                }
+            }
+            i += 1;
+        }
+        if !changed {
+            return;
+        }
+        for (pidx, new_word) in rbit_patches {
+            self.items[pidx] = Item::Word(new_word);
+        }
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let mut prev_replaced = false;
+        for (idx, item) in self.items.iter().enumerate() {
+            if has_anchors {
+                idx_map[idx] = if drop_mask[idx] && prev_replaced {
+                    new_items.len().saturating_sub(1) as u32
+                } else {
+                    new_items.len() as u32
+                };
+            }
+            if drop_mask[idx] {
+                prev_replaced = false;
+                continue;
+            }
+            if let Some(repl) = replace_item[idx].take() {
+                new_items.push(repl);
+                prev_replaced = true;
+            } else {
+                new_items.push(item.clone());
+                prev_replaced = false;
+            }
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
+    /// Post-regalloc branch folding:
+    /// - Threads `b L1` through chains of `b L2` (up to 16 hops, cycle-safe).
+    /// - Threads `b.cond`/`cbz`/`cbnz`/`tbz`/`tbnz L1` to `L2` when `L1` starts with `b L2`
+    ///   and `L2` stays conservatively within the conditional branch's displacement range.
+    /// - Replaces `b L` where `L` starts with `Item::Word(brk #imm)` directly with `brk #imm`
+    ///   (eliminating dead `b -> brk` hops and exposing `bl panic; brk` for cold outlining).
+    /// - When `allow_b_to_ret` is true, replaces `b L` where `L` starts with `Item::Word(ret)`
+    ///   directly with `ret`.
+    /// - Drops redundant `b L_next` when only `Item::Bind(_)` items intervene before `L_next`.
+    pub fn peephole_branch_folding(&mut self, allow_b_to_ret: bool) {
+        let n = self.items.len();
+        if n < 2 {
+            return;
+        }
+        let has_branch = self.items.iter().any(|it| {
+            matches!(
+                it,
+                Item::Branch {
+                    kind: BranchKind::B
+                        | BranchKind::BCond(_)
+                        | BranchKind::Cbz { .. }
+                        | BranchKind::Tbz { .. },
+                    ..
+                }
+            )
+        });
+        if !has_branch {
+            return;
+        }
+        let lbl_idx = build_label_target_idx(&self.items, self.labels as usize);
+        let resolve_b_chain = |items: &[Item], mut tgt: Label| -> Label {
+            for _ in 0..16 {
+                let Some(idx) = lbl_idx.get(tgt.0 as usize).copied().flatten() else {
+                    break;
+                };
+                if let Some(Item::Branch {
+                    kind: BranchKind::B,
+                    target: next,
+                }) = items.get(idx)
+                    && *next != tgt
+                {
+                    tgt = *next;
+                } else {
+                    break;
+                }
+            }
+            tgt
+        };
+        let nom_offs = build_nominal_offsets(&self.items, &self.entries);
+        let mut changed = false;
+        let mut drop_flags = vec![false; n];
+        for i in 0..n {
+            let Item::Branch { kind, target } = self.items[i] else {
+                continue;
+            };
+            match kind {
+                BranchKind::Bl => continue,
+                BranchKind::B => {
+                    let final_tgt = resolve_b_chain(&self.items, target);
+                    // Drop fallthrough `b L_next` first when only `Bind` items intervene before
+                    // `L_next`, so a fallthrough branch to `ret`/`brk` is deleted instead of
+                    // emitting a duplicate 4-byte `ret`/`brk`.
+                    let mut j = i + 1;
+                    let mut falls_through = false;
+                    while j < n {
+                        match self.items[j] {
+                            Item::Bind(lbl) => {
+                                if lbl == final_tgt {
+                                    falls_through = true;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if falls_through {
+                        drop_flags[i] = true;
+                        changed = true;
+                        continue;
+                    }
+                    if let Some(tidx) = lbl_idx.get(final_tgt.0 as usize).copied().flatten()
+                        && tidx != i
+                        && let Item::Word(tw) = self.items[tidx]
+                        && (is_brk_word(tw) || (allow_b_to_ret && tw == RET_WORD))
+                    {
+                        self.items[i] = Item::Word(tw);
+                        changed = true;
+                        continue;
+                    }
+                    if final_tgt != target {
+                        self.items[i] = Item::Branch {
+                            kind: BranchKind::B,
+                            target: final_tgt,
+                        };
+                        changed = true;
+                    }
+                }
+                BranchKind::BCond(_) | BranchKind::Cbz { .. } | BranchKind::Tbz { .. } => {
+                    let final_tgt = resolve_b_chain(&self.items, target);
+                    if final_tgt != target
+                        && let Some(tidx) = lbl_idx.get(final_tgt.0 as usize).copied().flatten()
+                    {
+                        let disp = (nom_offs[tidx] as i64 - nom_offs[i] as i64).abs();
+                        // Conservative margin avoids pushing a 4B branch into an 8B relaxed pair.
+                        let max_disp = match kind {
+                            BranchKind::Tbz { .. } => 28 * 1024,
+                            _ => 512 * 1024,
+                        };
+                        if disp <= max_disp {
+                            self.items[i] = Item::Branch {
+                                kind,
+                                target: final_tgt,
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed || !drop_flags.iter().any(|&d| d) {
+            return;
+        }
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        for (i, item) in self.items.iter().enumerate() {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            if !drop_flags[i] {
+                new_items.push(item.clone());
+            }
+        }
+        if has_anchors {
+            idx_map[n] = new_items.len() as u32;
+            let mut remapped: Vec<(u32, u32)> = Vec::with_capacity(self.debug_anchors.len());
+            for &(old_idx, ir_raw) in &self.debug_anchors {
+                let new_idx = idx_map[(old_idx as usize).min(n)];
+                if let Some(last) = remapped.last_mut()
+                    && last.0 == new_idx
+                {
+                    last.1 = ir_raw;
+                } else {
+                    remapped.push((new_idx, ir_raw));
+                }
+            }
+            self.debug_anchors = remapped;
+        }
+        self.items = new_items;
+    }
+
+    /// Post-regalloc miscellaneous code-size and latency peepholes:
+    /// - `cmp r, #0; b.eq/b.ne L` -> `cbz/cbnz r, L` (when `r != sp` and flags dead after branch).
+    /// - `cset wD/xD, cond; tbz/tbnz wD, #0, L` or `cbz/cbnz wD, L` -> `b.!cond/b.cond L`
+    ///   (and 3-inst `cset; cmp #0|tst #1; b.eq/b.ne L`) when `wD` is dead on both paths.
+    /// - Dead `mov r, #0` immediately before `str zr, [...]` / `stp zr, zr, [...]`.
+    /// - Adjacent same-slot stack `[sp, #off]` store-reload folding:
+    ///   `str xR, [sp, #off]; ldr xR, [sp, #off]` -> drop `ldr` (and `str qR; ldr qR`),
+    ///   `str xR1, [sp, #off]; ldr xR2, [sp, #off]` -> `mov xR2, xR1`,
+    ///   `str xzr/wzr, [sp, #off]; ldr r, [sp, #off]` -> `mov r, zr`.
+    pub fn peephole_misc_cleanup(&mut self) {
+        use super::inst::LogicImmOp;
+        let n = self.items.len();
+        if n < 2 {
+            return;
+        }
+        let tst_1_w = encode(
+            &A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, Gpr::new(0), 1).unwrap(),
+        );
+        let tst_1_x = encode(
+            &A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, Gpr::new(0), 1).unwrap(),
+        );
+        let is_cmp_zero = |w: u32| -> Option<(Size, usize)> {
+            if (w & 0xFFFF_FC1F) == 0x7100_001F {
+                let rn = ((w >> 5) & 0x1F) as usize;
+                (rn < 31).then_some((Size::W, rn))
+            } else if (w & 0xFFFF_FC1F) == 0xF100_001F {
+                let rn = ((w >> 5) & 0x1F) as usize;
+                (rn < 31).then_some((Size::X, rn))
+            } else {
+                None
+            }
+        };
+        let is_tst_one = |w: u32| -> Option<usize> {
+            if (w & 0xFFFF_FC1F) == tst_1_w || (w & 0xFFFF_FC1F) == tst_1_x {
+                let rn = ((w >> 5) & 0x1F) as usize;
+                (rn < 31).then_some(rn)
+            } else {
+                None
+            }
+        };
+        let decode_cset = |w: u32| -> Option<(usize, Cond)> {
+            // `csinc wD/xD, zr, zr, cond.invert()`
+            if (w & 0x7FFF_0FE0) != 0x1A9F_07E0 {
+                return None;
+            }
+            let rd = (w & 0x1F) as usize;
+            let inv = ((w >> 12) & 0xF) as u8;
+            if rd < 31 && inv < 14 {
+                Some((rd, Cond::from_bits(inv ^ 1)))
+            } else {
+                None
+            }
+        };
+        let is_mov_zero = |w: u32| -> Option<usize> {
+            if (w & 0x7FFF_FFE0) == 0x5280_0000 || (w & 0x7FFF_FFE0) == 0x2A1F_03E0 {
+                let rd = (w & 0x1F) as usize;
+                (rd < 31).then_some(rd)
+            } else {
+                None
+            }
+        };
+        let is_store_zr_no_use = |w: u32, r: usize| -> bool {
+            let rn = ((w >> 5) & 0x1F) as usize;
+            if rn == r {
+                return false;
+            }
+            // Unsigned-offset int store `str{b,h,w,x} zr, [rn, #imm]`
+            if (w & 0x3FC0_0000) == 0x3900_0000 && (w & 0x1F) == 31 {
+                return true;
+            }
+            // Unscaled int store `stur{b,h,w,x} zr, [rn, #simm9]`
+            if (w & 0x3FE0_0C00) == 0x3800_0000 && (w & 0x1F) == 31 {
+                return true;
+            }
+            // Offset `stp {w,x} zr, zr, [rn, #imm]`
+            if (w & 0x7FC0_0000) == 0x2900_0000 && (w & 0x1F) == 31 && ((w >> 10) & 0x1F) == 31 {
+                return true;
+            }
+            false
+        };
+
+        // Zero-overhead fast pre-scan.
+        let mut maybe_edit = false;
+        for i in 0..(n - 1) {
+            if let Item::Word(w) = self.items[i]
+                && (decode_cset(w).is_some()
+                    || is_mov_zero(w).is_some()
+                    || (is_cmp_zero(w).is_some()
+                        && matches!(
+                            self.items[i + 1],
+                            Item::Branch {
+                                kind: BranchKind::BCond(Cond::Eq | Cond::Ne),
+                                ..
+                            }
+                        ))
+                    || (matches!(self.items[i + 1], Item::Word(_))
+                        && decode_ldst(w).is_some_and(|(k, _, rn, _)| {
+                            rn == 31
+                                && matches!(k, LdStKind::StrX | LdStKind::StrW | LdStKind::StrQ)
+                        })))
+            {
+                maybe_edit = true;
+                break;
+            }
+        }
+        if !maybe_edit {
+            return;
+        }
+        let lbl_idx = build_label_target_idx(&self.items, self.labels as usize);
+        let has_anchors = !self.debug_anchors.is_empty();
+        let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };
+        let mut new_items: Vec<Item> = Vec::with_capacity(n);
+        let mut i = 0usize;
+        let mut changed = false;
+
+        while i < n {
+            if has_anchors {
+                idx_map[i] = new_items.len() as u32;
+            }
+            // 1. 3-inst `cset rD, cond; cmp rD, #0 | tst rD, #1; b.eq/b.ne L` -> `b.!cond/b.cond L`.
+            if i + 2 < n
+                && let Item::Word(w_cset) = self.items[i]
+                && let Some((rd, cond)) = decode_cset(w_cset)
+                && let Item::Word(w_cmp) = self.items[i + 1]
+                && (is_cmp_zero(w_cmp).is_some_and(|(_, r)| r == rd)
+                    || is_tst_one(w_cmp).is_some_and(|r| r == rd))
+                && let Item::Branch {
+                    kind: BranchKind::BCond(bcond @ (Cond::Eq | Cond::Ne)),
+                    target,
+                } = self.items[i + 2]
+                && flags_dead_at(&self.items, i + 3, 16)
+                && reg_dead_at(&self.items, i + 3, rd, 12)
+                && lbl_idx
+                    .get(target.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|tidx| reg_dead_at(&self.items, tidx, rd, 12))
+            {
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                    idx_map[i + 2] = new_items.len() as u32;
+                }
+                new_items.push(Item::Branch {
+                    kind: BranchKind::BCond(if bcond == Cond::Ne {
+                        cond
+                    } else {
+                        cond.invert()
+                    }),
+                    target,
+                });
+                changed = true;
+                i += 3;
+                continue;
+            }
+            // 2. 2-inst `cset rD, cond; tbz/tbnz rD, #0, L | cbz/cbnz rD, L` -> `b.!cond/b.cond L`.
+            if i + 1 < n
+                && let Item::Word(w_cset) = self.items[i]
+                && let Some((rd, cond)) = decode_cset(w_cset)
+                && let Item::Branch { kind, target } = self.items[i + 1]
+                && let Some(nonzero) = match kind {
+                    BranchKind::Tbz {
+                        nonzero,
+                        rt,
+                        bit: 0,
+                    } if rt.index() as usize == rd => Some(nonzero),
+                    BranchKind::Cbz { nonzero, rt, .. } if rt.index() as usize == rd => {
+                        Some(nonzero)
+                    }
+                    _ => None,
+                }
+                && reg_dead_at(&self.items, i + 2, rd, 12)
+                && lbl_idx
+                    .get(target.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|tidx| reg_dead_at(&self.items, tidx, rd, 12))
+            {
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                }
+                new_items.push(Item::Branch {
+                    kind: BranchKind::BCond(if nonzero { cond } else { cond.invert() }),
+                    target,
+                });
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // 3. `cmp r, #0; b.eq/b.ne L` -> `cbz/cbnz r, L`.
+            if i + 1 < n
+                && let Item::Word(w_cmp) = self.items[i]
+                && let Some((size, rn)) = is_cmp_zero(w_cmp)
+                && let Item::Branch {
+                    kind: BranchKind::BCond(bcond @ (Cond::Eq | Cond::Ne)),
+                    target,
+                } = self.items[i + 1]
+                && flags_dead_at(&self.items, i + 2, 16)
+            {
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                }
+                new_items.push(Item::Branch {
+                    kind: BranchKind::Cbz {
+                        nonzero: bcond == Cond::Ne,
+                        size,
+                        rt: Gpr::new(rn as u8),
+                    },
+                    target,
+                });
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // 4. Dead `mov r, #0` immediately before `str zr, [...]` / `stp zr, zr, [...]`.
+            if i + 1 < n
+                && let Item::Word(w_mov) = self.items[i]
+                && let Some(rd) = is_mov_zero(w_mov)
+                && let Item::Word(w_str) = self.items[i + 1]
+                && is_store_zr_no_use(w_str, rd)
+                && reg_dead_at(&self.items, i + 2, rd, 12)
+            {
+                changed = true;
+                i += 1;
+                continue;
+            }
+            // 5. Same-slot `[sp, #off]` store immediately followed by load.
+            if i + 1 < n
+                && let (&Item::Word(w1), &Item::Word(w2)) = (&self.items[i], &self.items[i + 1])
+                && let Some((k1, rt1, rn1, off1)) = decode_ldst(w1)
+                && let Some((k2, rt2, rn2, off2)) = decode_ldst(w2)
+                && rn1 == 31
+                && rn2 == 31
+                && off1 == off2
+            {
+                match (k1, k2) {
+                    (LdStKind::StrX, LdStKind::LdrX) if rt1 == rt2 && rt1 < 31 => {
+                        new_items.push(Item::Word(w1));
+                        if has_anchors {
+                            idx_map[i + 1] = new_items.len() as u32;
+                        }
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    (LdStKind::StrX, LdStKind::LdrX) if rt1 == 31 && rt2 < 31 => {
+                        new_items.push(Item::Word(w1));
+                        if has_anchors {
+                            idx_map[i + 1] = new_items.len() as u32;
+                        }
+                        new_items.push(Item::Word(encode(&A64Inst::mov(
+                            Size::X,
+                            Gpr::new(rt2),
+                            Gpr::ZR,
+                        ))));
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    (LdStKind::StrX, LdStKind::LdrX) if rt1 < 31 && rt2 < 31 => {
+                        new_items.push(Item::Word(w1));
+                        if has_anchors {
+                            idx_map[i + 1] = new_items.len() as u32;
+                        }
+                        new_items.push(Item::Word(encode(&A64Inst::mov(
+                            Size::X,
+                            Gpr::new(rt2),
+                            Gpr::new(rt1),
+                        ))));
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    (LdStKind::StrX | LdStKind::StrW, LdStKind::LdrW)
+                        if rt1 == 31 && rt2 < 31 =>
+                    {
+                        new_items.push(Item::Word(w1));
+                        if has_anchors {
+                            idx_map[i + 1] = new_items.len() as u32;
+                        }
+                        new_items.push(Item::Word(encode(&A64Inst::mov(
+                            Size::W,
+                            Gpr::new(rt2),
+                            Gpr::ZR,
+                        ))));
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    (LdStKind::StrQ, LdStKind::LdrQ) if rt1 == rt2 => {
+                        new_items.push(Item::Word(w1));
+                        if has_anchors {
+                            idx_map[i + 1] = new_items.len() as u32;
+                        }
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             new_items.push(self.items[i].clone());
@@ -1987,6 +2697,418 @@ impl Assembler {
         }
         self.items = new_items;
     }
+}
+
+const RET_WORD: u32 = 0xD65F_03C0;
+
+#[inline]
+fn is_brk_word(w: u32) -> bool {
+    (w & 0xFFE0_001F) == 0xD420_0000
+}
+
+#[inline]
+fn is_udf_word(w: u32) -> bool {
+    (w & 0xFFFF_0000) == 0
+}
+
+#[inline]
+fn word_reads_nzcv(w: u32) -> bool {
+    // b.cond
+    (w & 0xFF00_0010) == 0x5400_0000
+        // csel / csinc / csinv / csneg
+        || (w & 0x3FE0_0800) == 0x1A80_0000
+        // ccmp / ccmn
+        || (w & 0x3FE0_0410) == 0x3A40_0000
+        // adc / adcs / sbc / sbcs
+        || (w & 0x1FE0_FC00) == 0x1A00_0000
+        // fcsel
+        || (w & 0xFF20_0C00) == 0x1E20_0C00
+        // mrs rt, nzcv
+        || (w & 0xFFFF_FFE0) == 0xD53B_4200
+}
+
+#[inline]
+fn word_writes_nzcv(w: u32) -> bool {
+    // adds/subs imm
+    (w & 0x3F80_0000) == 0x3100_0000
+        // adds/subs shifted
+        || (w & 0x3F20_0000) == 0x2B00_0000
+        // adds/subs extended
+        || (w & 0x3F20_0000) == 0x2B20_0000
+        // ands imm
+        || (w & 0x7F80_0000) == 0x7200_0000
+        // ands/bics shifted
+        || (w & 0x7F00_0000) == 0x6A00_0000
+        // adcs/sbcs
+        || (w & 0x3FE0_FC00) == 0x3A00_0000
+        // ccmp/ccmn
+        || (w & 0x3FE0_0410) == 0x3A40_0000
+        // fcmp/fcmpe
+        || (w & 0xFF20_FC07) == 0x1E20_2000
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegEffect {
+    None,
+    Read,
+    Kill,
+    Unknown,
+}
+
+fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
+    if w == 0xD503_201F {
+        return RegEffect::None;
+    }
+    if is_brk_word(w) || is_udf_word(w) {
+        return RegEffect::Kill;
+    }
+    if w == RET_WORD {
+        return if r <= 7 {
+            RegEffect::Read
+        } else if (9..=17).contains(&r) {
+            RegEffect::Kill
+        } else {
+            RegEffect::Unknown
+        };
+    }
+    let rd = (w & 0x1F) as usize;
+    let rn = ((w >> 5) & 0x1F) as usize;
+    let ra = ((w >> 10) & 0x1F) as usize;
+    let rm = ((w >> 16) & 0x1F) as usize;
+    // Move wide immediate (movn / movz / movk).
+    if (w & 0x1F80_0000) == 0x1280_0000 {
+        let opc = (w >> 29) & 3;
+        return if rd != r {
+            RegEffect::None
+        } else if opc == 3 {
+            RegEffect::Read
+        } else {
+            RegEffect::Kill
+        };
+    }
+    // Add/Sub immediate.
+    if (w & 0x1F80_0000) == 0x1100_0000 {
+        return if rn == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Logical immediate.
+    if (w & 0x1F80_0000) == 0x1200_0000 {
+        return if rn == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Bitfield (sbfm / bfm / ubfm).
+    if (w & 0x1F80_0000) == 0x1300_0000 {
+        let opc = (w >> 29) & 3;
+        return if rn == r || (opc == 1 && rd == r) {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Extract.
+    if (w & 0x1F80_0000) == 0x1380_0000 {
+        return if rn == r || rm == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Conditional compare.
+    if (w & 0x3FE0_0410) == 0x3A40_0000 {
+        let is_imm = ((w >> 11) & 1) != 0;
+        return if rn == r || (!is_imm && rm == r) {
+            RegEffect::Read
+        } else {
+            RegEffect::None
+        };
+    }
+    // Add/Sub shifted/extended, Logical shifted, Add/Sub carry, CondSelect, DP 2-source.
+    if (w & 0x1F00_0000) == 0x0A00_0000
+        || (w & 0x1F20_0000) == 0x0B00_0000
+        || (w & 0x1F20_0000) == 0x0B20_0000
+        || (w & 0x1FE0_FC00) == 0x1A00_0000
+        || (w & 0x3FE0_0800) == 0x1A80_0000
+        || (w & 0x5FE0_0000) == 0x1AC0_0000
+    {
+        return if rn == r || rm == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // DP 3-source (madd/msub/...).
+    if (w & 0x1F00_0000) == 0x1B00_0000 {
+        return if rn == r || rm == r || ra == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // DP 1-source (rbit/rev/clz/cls).
+    if (w & 0x5FE0_0000) == 0x5AC0_0000 {
+        return if rn == r {
+            RegEffect::Read
+        } else if rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Unsigned-offset or unscaled single load/store.
+    if (w & 0x3B00_0000) == 0x3900_0000 || (w & 0x3B20_0C00) == 0x3800_0000 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let opc = (w >> 22) & 3;
+        let size = (w >> 30) & 3;
+        if !is_vec && size == 3 && opc == 2 {
+            return if rn == r {
+                RegEffect::Read
+            } else {
+                RegEffect::None
+            };
+        }
+        let is_store = opc == 0;
+        return if rn == r || (!is_vec && is_store && rd == r) {
+            RegEffect::Read
+        } else if !is_vec && !is_store && rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Register-offset single load/store.
+    if (w & 0x3B20_0C00) == 0x3820_0800 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let opc = (w >> 22) & 3;
+        let size = (w >> 30) & 3;
+        if !is_vec && size == 3 && opc == 2 {
+            return if rn == r || rm == r {
+                RegEffect::Read
+            } else {
+                RegEffect::None
+            };
+        }
+        let is_store = opc == 0;
+        return if rn == r || rm == r || (!is_vec && is_store && rd == r) {
+            RegEffect::Read
+        } else if !is_vec && !is_store && rd == r {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // Offset load/store pair.
+    if (w & 0x3B80_0000) == 0x2900_0000 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let is_load = ((w >> 22) & 1) != 0;
+        return if rn == r || (!is_vec && !is_load && (rd == r || ra == r)) {
+            RegEffect::Read
+        } else if !is_vec && is_load && (rd == r || ra == r) {
+            RegEffect::Kill
+        } else {
+            RegEffect::None
+        };
+    }
+    // FP <-> GPR conversions & moves (`fp_int`).
+    if (w & 0x5F20_FC00) == 0x1E20_0000 {
+        let opcode = (w >> 16) & 7;
+        return match opcode {
+            0b111 | 0b010 | 0b011 => {
+                if rn == r {
+                    RegEffect::Read
+                } else {
+                    RegEffect::None
+                }
+            }
+            0b110 | 0b000 | 0b001 => {
+                if rd == r {
+                    RegEffect::Kill
+                } else {
+                    RegEffect::None
+                }
+            }
+            _ => RegEffect::Unknown,
+        };
+    }
+    // Pure scalar FP arithmetic / compare / select / ternary (`fmadd` etc.).
+    if ((w & 0x1F20_0000) == 0x1E20_0000 && (w & 0x0000_FC00) != 0)
+        || (w & 0x1F00_0000) == 0x1F00_0000
+    {
+        return RegEffect::None;
+    }
+    RegEffect::Unknown
+}
+
+fn flags_dead_at(items: &[Item], start: usize, max_steps: usize) -> bool {
+    let mut i = start;
+    let mut steps = 0usize;
+    while i < items.len() && steps < max_steps {
+        match items[i] {
+            Item::Bind(_) => return true,
+            Item::Branch {
+                kind: BranchKind::B | BranchKind::Bl,
+                ..
+            } => return true,
+            Item::Branch {
+                kind: BranchKind::BCond(_),
+                ..
+            } => return false,
+            Item::Branch {
+                kind: BranchKind::Cbz { .. } | BranchKind::Tbz { .. },
+                ..
+            } => {}
+            Item::Word(w) => {
+                if word_reads_nzcv(w) {
+                    return false;
+                }
+                if word_writes_nzcv(w) || w == RET_WORD || is_brk_word(w) || is_udf_word(w) {
+                    return true;
+                }
+            }
+            Item::Reloc {
+                kind: RelocKind::Call26 | RelocKind::Branch26,
+                ..
+            } => return true,
+            Item::Reloc { .. } | Item::PoolLoad { .. } | Item::Adr { .. } => {}
+            _ => return false,
+        }
+        i += 1;
+        steps += 1;
+    }
+    i >= items.len()
+}
+
+fn reg_dead_at(items: &[Item], start: usize, r: usize, max_steps: usize) -> bool {
+    let mut i = start;
+    let mut steps = 0usize;
+    while i < items.len() && steps < max_steps {
+        match items[i] {
+            Item::Bind(_) => {
+                i += 1;
+                continue;
+            }
+            Item::Word(w) => match word_gpr_effect(w, r) {
+                RegEffect::Kill => return true,
+                RegEffect::None => {}
+                RegEffect::Read | RegEffect::Unknown => return false,
+            },
+            Item::Reloc {
+                kind: RelocKind::Call26,
+                ..
+            } if (9..=17).contains(&r) => return true,
+            Item::PoolLoad {
+                dst: PoolDst::W(g) | PoolDst::X(g),
+                ..
+            } if g.index() as usize == r => return true,
+            Item::PoolLoad { .. } => {}
+            _ => return false,
+        }
+        i += 1;
+        steps += 1;
+    }
+    false
+}
+
+fn build_label_target_idx(items: &[Item], num_labels: usize) -> Vec<Option<usize>> {
+    let mut out = vec![None; num_labels];
+    for (i, item) in items.iter().enumerate() {
+        if let Item::Bind(lbl) = *item {
+            let mut j = i + 1;
+            while j < items.len() && matches!(items[j], Item::Bind(_)) {
+                j += 1;
+            }
+            if j < items.len() {
+                out[lbl.0 as usize] = Some(j);
+            }
+        }
+    }
+    out
+}
+
+fn build_label_ref_counts(items: &[Item], num_labels: usize) -> Vec<u32> {
+    let mut refs = vec![0u32; num_labels];
+    for item in items {
+        match item {
+            Item::Branch { target, .. } | Item::Adr { target, .. } => {
+                if let Some(slot) = refs.get_mut(target.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            Item::JumpTable { base, targets } => {
+                if let Some(slot) = refs.get_mut(base.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+                for t in targets {
+                    if let Some(slot) = refs.get_mut(t.0 as usize) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+fn build_nominal_offsets(items: &[Item], entries: &[PoolEntry]) -> Vec<u32> {
+    let mut offs = Vec::with_capacity(items.len());
+    let mut cur = 0usize;
+    for item in items {
+        offs.push(cur as u32);
+        cur += item_byte_len(cur, item, entries);
+    }
+    offs
+}
+
+fn match_rbit_clz_lsr2(
+    items: &[Item],
+    start: usize,
+    src_reg: usize,
+    rbit_base: u32,
+    clz_base: u32,
+    lsr2_base: u32,
+) -> Option<(usize, usize)> {
+    if start + 2 >= items.len() {
+        return None;
+    }
+    let (&Item::Word(w0), &Item::Word(w1), &Item::Word(w2)) =
+        (&items[start], &items[start + 1], &items[start + 2])
+    else {
+        return None;
+    };
+    if (w0 & 0xFFFF_FC00) != rbit_base || ((w0 >> 5) & 0x1F) as usize != src_reg {
+        return None;
+    }
+    let m = (w0 & 0x1F) as usize;
+    if m >= 31 || (w1 & 0xFFFF_FC00) != clz_base || ((w1 >> 5) & 0x1F) as usize != m {
+        return None;
+    }
+    let k_reg = (w1 & 0x1F) as usize;
+    if k_reg >= 31
+        || (w2 & 0xFFFF_FC00) != lsr2_base
+        || ((w2 >> 5) & 0x1F) as usize != k_reg
+        || (w2 & 0x1F) as usize != k_reg
+    {
+        return None;
+    }
+    Some((m, k_reg))
 }
 
 #[inline]
@@ -2837,5 +3959,230 @@ mod debug_anchor_tests {
                 out_fused.debug_offsets
             );
         }
+    }
+
+    #[test]
+    fn peephole_elide_shrn_tst_0x8888_extended_ands_and_standalone_and() {
+        use crate::enc::inst::{DataProc1Op, LogicImmOp, VecBinOp, VecShiftOp};
+        use crate::enc::regs::FpSize;
+
+        let (v0, v1, v2) = (VReg::new(0), VReg::new(1), VReg::new(2));
+        let (x9, x10) = (Gpr::new(9), Gpr::new(10));
+
+        // 1. `tst x9, #0x8888...; b.ne target; add x10, x10, #1; cmp x10, #0; target: ret`
+        //    (fallthrough is NOT a Bind/B, flags are overwritten before any flag read).
+        let mut a = Assembler::new();
+        let target = a.new_label();
+        a.emit(A64Inst::vec(VecBinOp::Cmeq, VArr::B16, v2, v0, v1));
+        a.emit(A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::B8, rd: v2, rn: v2, shift: 4 });
+        a.emit(A64Inst::FmovToGpr { size: FpSize::D, int_size: Size::X, rd: x9, rn: v2 });
+        a.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, x9, 0x8888_8888_8888_8888).unwrap());
+        a.b_cond(Cond::Ne, target);
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x10, x10, 1));
+        a.emit(A64Inst::cmp_imm(Size::X, x10, 0));
+        a.bind(target);
+        a.emit(A64Inst::ret());
+        a.peephole_elide_shrn_tst_0x8888();
+        let ws_a: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_a.len(), 7, "tst #0x8888 with dead fallthrough flags must fold to cbnz");
+        assert_eq!(
+            ws_a[3],
+            encode(&A64Inst::Cbz { nonzero: true, size: Size::X, rt: x9, offset: 12 })
+        );
+
+        // 2. `ands x10, x9, #0x8888...; b.ne found; mov x10, #0; ret; found: rbit x10, x10; clz x10, x10; lsr x10, x10, #2; mov x0, x10; ret`
+        let mut b = Assembler::new();
+        let found = b.new_label();
+        b.emit(A64Inst::vec(VecBinOp::Cmeq, VArr::B16, v2, v0, v1));
+        b.emit(A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::B8, rd: v2, rn: v2, shift: 4 });
+        b.emit(A64Inst::FmovToGpr { size: FpSize::D, int_size: Size::X, rd: x9, rn: v2 });
+        b.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::X, x10, x9, 0x8888_8888_8888_8888).unwrap());
+        b.b_cond(Cond::Ne, found);
+        b.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x10, imm16: 0, shift: 0 });
+        b.emit(A64Inst::ret());
+        b.bind(found);
+        b.emit(A64Inst::DataProc1 { op: DataProc1Op::Rbit, size: Size::X, rd: x10, rn: x10 });
+        b.emit(A64Inst::DataProc1 { op: DataProc1Op::Clz, size: Size::X, rd: x10, rn: x10 });
+        b.emit(A64Inst::lsr_imm(Size::X, x10, x10, 2));
+        b.emit(A64Inst::mov(Size::X, Gpr::new(0), x10));
+        b.emit(A64Inst::ret());
+        b.peephole_elide_shrn_tst_0x8888();
+        let ws_b: Vec<u32> = b
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_b.len(), 11, "ands #0x8888 + b.ne + rbit/clz/lsr#2 must fold to cbnz x9");
+        assert_eq!(
+            ws_b[3],
+            encode(&A64Inst::Cbz { nonzero: true, size: Size::X, rt: x9, offset: 12 })
+        );
+        assert_eq!(
+            ws_b[6],
+            encode(&A64Inst::DataProc1 { op: DataProc1Op::Rbit, size: Size::X, rd: x10, rn: x9 })
+        );
+
+        // 3. Standalone `and x10, x9, #0x8888...; rbit x10, x10; clz x10, x10; lsr x10, x10, #2`
+        let mut c = Assembler::new();
+        c.emit(A64Inst::vec(VecBinOp::Cmeq, VArr::B16, v2, v0, v1));
+        c.emit(A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::B8, rd: v2, rn: v2, shift: 4 });
+        c.emit(A64Inst::FmovToGpr { size: FpSize::D, int_size: Size::X, rd: x9, rn: v2 });
+        c.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, x10, x9, 0x8888_8888_8888_8888).unwrap());
+        c.emit(A64Inst::DataProc1 { op: DataProc1Op::Rbit, size: Size::X, rd: x10, rn: x10 });
+        c.emit(A64Inst::DataProc1 { op: DataProc1Op::Clz, size: Size::X, rd: x10, rn: x10 });
+        c.emit(A64Inst::lsr_imm(Size::X, x10, x10, 2));
+        c.peephole_elide_shrn_tst_0x8888();
+        let ws_c: Vec<u32> = c
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_c.len(), 6, "standalone and #0x8888 before rbit/clz/lsr#2 must drop");
+        assert_eq!(
+            ws_c[3],
+            encode(&A64Inst::DataProc1 { op: DataProc1Op::Rbit, size: Size::X, rd: x10, rn: x9 })
+        );
+
+        // 4. Negative guard: live NZCV consumer (`cset`) on fallthrough must prevent `tst -> cbnz`.
+        let mut d = Assembler::new();
+        let l = d.new_label();
+        d.emit(A64Inst::vec(VecBinOp::Cmeq, VArr::B16, v2, v0, v1));
+        d.emit(A64Inst::VecShiftImm { op: VecShiftOp::Shrn, arr: VArr::B8, rd: v2, rn: v2, shift: 4 });
+        d.emit(A64Inst::FmovToGpr { size: FpSize::D, int_size: Size::X, rd: x9, rn: v2 });
+        d.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, x9, 0x8888_8888_8888_8888).unwrap());
+        d.b_cond(Cond::Ne, l);
+        d.emit(A64Inst::cset(Size::W, Gpr::new(0), Cond::Eq));
+        d.bind(l);
+        d.emit(A64Inst::ret());
+        d.peephole_elide_shrn_tst_0x8888();
+        assert_eq!(d.finish().unwrap().code.len(), 28, "live cset must block tst -> cbnz");
+    }
+
+    #[test]
+    fn peephole_branch_folding_threads_branches_and_folds_b_to_brk_and_ret() {
+        let mut a = Assembler::new();
+        let l_chain = a.new_label();
+        let l_brk = a.new_label();
+        let l_ret = a.new_label();
+        let l_fall = a.new_label();
+        let x9 = Gpr::new(9);
+
+        a.b_cond(Cond::Eq, l_chain);
+        a.b(l_brk);
+        a.b(l_ret);
+        a.b(l_fall);
+        a.bind(l_fall);
+        a.emit(A64Inst::ret());
+        a.bind(l_chain);
+        a.b(l_ret);
+        a.bind(l_brk);
+        a.emit(A64Inst::Brk { imm: 1 });
+        a.bind(l_ret);
+        a.emit(A64Inst::ret());
+
+        a.peephole_branch_folding(true);
+        let out = a.finish().unwrap();
+        let ws: Vec<u32> = out
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Kept: b.eq l_ret (0), brk #1 (4), ret (8), ret (12), b l_ret (16), brk #1 (20), ret (24)
+        assert_eq!(ws.len(), 7, "fallthrough b must be dropped: {ws:#x?}");
+        assert_eq!(ws[0], encode(&A64Inst::BCond { cond: Cond::Eq, offset: 24 }));
+        assert_eq!(ws[1], encode(&A64Inst::Brk { imm: 1 }));
+        assert_eq!(ws[2], RET_WORD);
+
+        // `allow_b_to_ret = false` leaves `b l_ret` untouched (still folds `b -> brk`).
+        let mut b = Assembler::new();
+        let lb = b.new_label();
+        let lr = b.new_label();
+        b.b(lb);
+        b.b(lr);
+        b.bind(lb);
+        b.emit(A64Inst::Brk { imm: 7 });
+        b.bind(lr);
+        b.emit(A64Inst::ret());
+        b.peephole_branch_folding(false);
+        let ws_b: Vec<u32> = b
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_b[0], encode(&A64Inst::Brk { imm: 7 }));
+        assert_eq!(ws_b[1], encode(&A64Inst::B { offset: 8 }));
+        let _ = x9;
+    }
+
+    #[test]
+    fn peephole_misc_cleanup_folds_cmp_zero_cset_tbz_mov_zero_and_sp_reload() {
+        let mut a = Assembler::new();
+        let l_done = a.new_label();
+        let (x9, x10, x11, x0) = (Gpr::new(9), Gpr::new(10), Gpr::new(11), Gpr::new(0));
+        // 1. `cmp x9, #0; b.eq l_done` -> `cbz x9, l_done` (flags killed by following `cmp x9, #5`)
+        a.emit(A64Inst::cmp_imm(Size::X, x9, 0));
+        a.b_cond(Cond::Eq, l_done);
+        // 2. `cmp x9, #5; cset w10, lt; tbz w10, #0, l_done` -> `cmp x9, #5; b.ge l_done`
+        a.emit(A64Inst::cmp_imm(Size::X, x9, 5));
+        a.emit(A64Inst::cset(Size::W, x10, Cond::Lt));
+        a.tbz(x10, 0, l_done);
+        // 3. Dead `mov x11, #0` before `str xzr, [sp, #16]`
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x11, imm16: 0, shift: 0 });
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::SP, AddrMode::Scaled(16)));
+        // 4. `str x9, [sp, #24]; ldr x9, [sp, #24]` -> drop `ldr`
+        a.emit(A64Inst::ldst(LdStOp::StrX, x9, Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, x9, Gpr::SP, AddrMode::Scaled(24)));
+        // 5. `str xzr, [sp, #32]; ldr x11, [sp, #32]` -> `mov x11, xzr`
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::SP, AddrMode::Scaled(32)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, x11, Gpr::SP, AddrMode::Scaled(32)));
+        // 6. `str x9, [sp, #40]; ldr x0, [sp, #40]` -> `mov x0, x9`
+        a.emit(A64Inst::ldst(LdStOp::StrX, x9, Gpr::SP, AddrMode::Scaled(40)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, x0, Gpr::SP, AddrMode::Scaled(40)));
+        a.bind(l_done);
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x10, imm16: 1, shift: 0 });
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x11, imm16: 2, shift: 0 });
+        a.emit(A64Inst::ret());
+
+        a.peephole_misc_cleanup();
+        let ws: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // 1+2+1+1+2+2+3 = 12 insns (down from 16 insns)
+        assert_eq!(ws.len(), 12, "unexpected insn count after misc cleanup: {ws:#x?}");
+        assert_eq!(ws[0], encode(&A64Inst::Cbz { nonzero: false, size: Size::X, rt: x9, offset: 36 }));
+        assert_eq!(ws[1], encode(&A64Inst::cmp_imm(Size::X, x9, 5)));
+        assert_eq!(ws[2], encode(&A64Inst::BCond { cond: Cond::Ge, offset: 28 }));
+        assert_eq!(ws[3], encode(&A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::SP, AddrMode::Scaled(16))));
+        assert_eq!(ws[4], encode(&A64Inst::ldst(LdStOp::StrX, x9, Gpr::SP, AddrMode::Scaled(24))));
+        assert_eq!(ws[6], encode(&A64Inst::mov(Size::X, x11, Gpr::ZR)));
+        assert_eq!(ws[8], encode(&A64Inst::mov(Size::X, x0, x9)));
     }
 }

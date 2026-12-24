@@ -320,6 +320,8 @@ pub(crate) struct Lower<'a> {
     pub has_v128: bool,
     /// Active backend optimization level.
     pub opt_level: wz_target::OptLevel,
+    /// Count of reachable non-cold, non-volatile dynamic `Opcode::Memcpy` sites.
+    pub(crate) dyn_memcpy_count: u32,
     /// Tracks the most recent scalar `ICmp` in the current basic block whose NZCV flags may
     /// still be live: `(cond_val, cc, vc_insts_len_after_emit)`. Reset to `None` at every
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
@@ -413,6 +415,7 @@ pub fn lower_function_with_opt(
         multi_results: HashMap::new(),
         has_v128: false,
         opt_level,
+        dyn_memcpy_count: 0,
         live_flags_state: None,
     };
     l.has_v128 = function_has_v128(f);
@@ -453,11 +456,21 @@ impl<'a> Lower<'a> {
     fn count_uses(&mut self) {
         let f = self.f;
         for (b, _blk) in f.blocks.iter().enumerate() {
-            if self.cfg.ir_to_m[b].is_none() {
+            let Some(mb) = self.cfg.ir_to_m[b] else {
                 continue;
-            }
+            };
+            let is_cold = self.cfg.blocks[mb as usize].cold;
             for iid in f.block_insts(BlockId::from_usize(b)) {
                 let inst = &f.insts[iid.index()];
+                if !is_cold
+                    && inst.op == Opcode::Memcpy
+                    && !inst.flags.contains(wz_ir::InstFlags::VOLATILE)
+                {
+                    let ops = f.inst_raw_operands(inst);
+                    if ops.len() >= 3 && self.ir_const_int(ValueId::new(ops[2])).is_none() {
+                        self.dyn_memcpy_count = self.dyn_memcpy_count.saturating_add(1);
+                    }
+                }
                 for_each_value_operand(f, inst, |v| {
                     if let Some(c) = self.uses.get_mut(v.index()) {
                         *c += 1;
@@ -935,9 +948,10 @@ impl<'a> Lower<'a> {
         // Hoist non-zero loop-invariant `ConstVec` chunks and `movi`/`mvni`-encodable
         // `VecSplat(const)` patterns out of call-free hot loops with `remat = None` so
         // `wz-regalloc` keeps them pinned in vector registers instead of rematerializing
-        // `movi` inside the loop body.
+        // `movi` inside the loop body. Clobber checks are strictly per-loop via exact
+        // reverse-CFG reachability from `use_blocks` back to the loop preheader `dom`,
+        // allowing call-free inner loops inside call-containing outer loops to hoist.
         let mut block_has_vec_clobber = vec![false; self.cfg.blocks.len()];
-        let mut has_vec_loop_call = false;
         let mut vconst_stats: HashMap<[u8; 16], Vec<MBlock>> = HashMap::new();
         let record_vdef = |def: &Inst, mb: MBlock, stats: &mut HashMap<[u8; 16], Vec<MBlock>>| {
             let mut push = |bytes: [u8; 16]| {
@@ -996,9 +1010,6 @@ impl<'a> Lower<'a> {
                         .is_none_or(|n| n > 128)));
                 if clobbers_vec {
                     block_has_vec_clobber[mb as usize] = true;
-                    if is_hot_loop {
-                        has_vec_loop_call = true;
-                    }
                 }
                 if !is_hot_loop {
                     continue;
@@ -1032,7 +1043,7 @@ impl<'a> Lower<'a> {
                 });
             }
         }
-        if !has_vec_loop_call && !vconst_stats.is_empty() {
+        if !vconst_stats.is_empty() {
             let mut vcands: Vec<(usize, [u8; 16], Vec<MBlock>)> = vconst_stats
                 .into_iter()
                 .map(|(bytes, ubs)| (ubs.len(), bytes, ubs))
@@ -1040,6 +1051,64 @@ impl<'a> Lower<'a> {
             vcands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let v_cap = if has_calls { 4 } else { 6 };
             let mut v_placed = 0usize;
+            let mut seen_stamp = vec![0u32; self.cfg.blocks.len()];
+            let mut cur_stamp = 0u32;
+            let mut stack: Vec<MBlock> = Vec::new();
+            let mut path_has_vec_clobber = |dom: MBlock, ubs: &[MBlock]| -> bool {
+                cur_stamp = cur_stamp.wrapping_add(1);
+                if cur_stamp == 0 {
+                    seen_stamp.fill(0);
+                    cur_stamp = 1;
+                }
+                stack.clear();
+                for &ub in ubs {
+                    if block_has_vec_clobber[ub as usize] {
+                        return true;
+                    }
+                    if ub != dom && seen_stamp[ub as usize] != cur_stamp {
+                        seen_stamp[ub as usize] = cur_stamp;
+                        stack.push(ub);
+                    }
+                }
+                while let Some(cur) = stack.pop() {
+                    for &pred in &self.cfg.blocks[cur as usize].preds {
+                        if pred == dom {
+                            continue;
+                        }
+                        if block_has_vec_clobber[pred as usize] {
+                            return true;
+                        }
+                        if seen_stamp[pred as usize] != cur_stamp {
+                            seen_stamp[pred as usize] = cur_stamp;
+                            stack.push(pred);
+                        }
+                    }
+                }
+                false
+            };
+            let mut try_find_dom = |ubs: &[MBlock]| -> Option<MBlock> {
+                let target_depth = ubs
+                    .iter()
+                    .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                    .min()?;
+                if target_depth == 0 {
+                    return None;
+                }
+                let mut dom = ubs[0];
+                for &ub in &ubs[1..] {
+                    dom = self.cfg.common_dominator(dom, ub);
+                }
+                while dom != 0 && self.cfg.blocks[dom as usize].loop_depth >= target_depth {
+                    dom = self.cfg.idom[dom as usize];
+                }
+                if self.cfg.blocks[dom as usize].cold || block_has_vec_clobber[dom as usize] {
+                    return None;
+                }
+                if path_has_vec_clobber(dom, ubs) {
+                    return None;
+                }
+                Some(dom)
+            };
             for (_nblocks, bytes, use_blocks) in vcands {
                 if v_placed >= v_cap {
                     break;
@@ -1047,31 +1116,30 @@ impl<'a> Lower<'a> {
                 if use_blocks.is_empty() {
                     continue;
                 }
-                let mut dom = use_blocks[0];
-                for &ub in &use_blocks[1..] {
-                    dom = self.cfg.common_dominator(dom, ub);
-                }
-                while dom != 0 && self.cfg.blocks[dom as usize].loop_depth > 0 {
-                    dom = self.cfg.idom[dom as usize];
-                }
-                if self.cfg.blocks[dom as usize].cold || block_has_vec_clobber[dom as usize] {
-                    continue;
-                }
-                let path_has_clobber = use_blocks.iter().any(|&ub| {
-                    let mut cur = ub;
-                    loop {
-                        if block_has_vec_clobber[cur as usize] {
-                            return true;
-                        }
-                        if cur == dom || cur == 0 {
-                            return false;
-                        }
-                        cur = self.cfg.idom[cur as usize];
+                let dom_opt = try_find_dom(&use_blocks).or_else(|| {
+                    let max_depth = use_blocks
+                        .iter()
+                        .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                        .max()
+                        .unwrap_or(0);
+                    let min_depth = use_blocks
+                        .iter()
+                        .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                        .min()
+                        .unwrap_or(0);
+                    if max_depth <= min_depth {
+                        return None;
                     }
+                    let deepest: Vec<MBlock> = use_blocks
+                        .iter()
+                        .copied()
+                        .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
+                        .collect();
+                    try_find_dom(&deepest)
                 });
-                if path_has_clobber {
+                let Some(dom) = dom_opt else {
                     continue;
-                }
+                };
                 self.hoisted_vconsts_plan.entry(dom).or_default().push(bytes);
                 v_placed += 1;
             }
@@ -7918,5 +7986,183 @@ mod tests {
             1,
             "movi.16b #0x5c must appear exactly once (not duplicated or rematted): {ws:#x?}"
         );
+    }
+
+    #[test]
+    fn hoisted_vconsts_hoist_call_free_inner_loop_inside_call_outer_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let ext_fn = m.declare_extern_func("parse_unicode_escape_stub", ext_sig.clone());
+        let fid = m.define_function(
+            "nested_vec_loop_with_outer_call",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let outer_hdr = f.create_block();
+            let inner_pre = f.create_block();
+            let inner_hdr = f.create_block();
+            let inner_call_if = f.create_block();
+            let outer_call = f.create_block();
+            let exit = f.create_block();
+            let (ptr, len) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c0_16 = fb.const_int(TypeId::I16, 0);
+            fb.jump(outer_hdr);
+
+            fb.switch_to_block(outer_hdr);
+            let (phi_o, oi) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let go_inner = fb.icmp(wz_ir::ICmpPred::Ult, oi, len);
+            fb.branch(go_inner, inner_pre, exit);
+
+            fb.switch_to_block(inner_pre);
+            fb.jump(inner_hdr);
+
+            // Call-free inner loop using 0x22 and 0x5c vector splats.
+            fb.switch_to_block(inner_hdr);
+            let (phi_i, i) = fb.phi(TypeId::I64, &[(inner_pre, oi)]);
+            let p = fb.ptr_offset(ptr, i);
+            let v = fb.load(p, TypeId::V128_I8, 1);
+            let cq = fb.const_int(TypeId::I8, 0x22);
+            let cb = fb.const_int(TypeId::I8, 0x5c);
+            let vq = fb.vec_splat(cq, TypeId::V128_I8);
+            let vb = fb.vec_splat(cb, TypeId::V128_I8);
+            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
+            let eq2 = fb.icmp(wz_ir::ICmpPred::Eq, v, vb);
+            let any = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, eq1, eq2);
+            let mm = fb.vec_movemask(any, TypeId::I16);
+            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
+            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
+            let oob = fb.icmp(wz_ir::ICmpPred::Uge, ni, len);
+            let done_inner = fb.binop(Opcode::Or, wz_ir::InstFlags::NONE, mz, oob);
+            fb.branch(done_inner, outer_call, inner_call_if);
+
+            fb.switch_to_block(inner_call_if);
+            fb.add_phi_incoming(phi_i, inner_call_if, ni);
+            fb.jump(inner_hdr);
+
+            // Outer-loop call (must NOT block hoisting out of the call-free inner loop!).
+            fb.switch_to_block(outer_call);
+            let esc_val = fb.call(ext_fn, &[ni], TypeId::I64, None, None).unwrap();
+            fb.add_phi_incoming(phi_o, outer_call, esc_val);
+            fb.jump(outer_hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[oi]);
+        }
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0), SymRef(1)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 2,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower nested_vec_loop_with_outer_call");
+        let inner_hdr_m = lowered
+            .vcode
+            .blocks
+            .iter()
+            .position(|blk| {
+                lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                    .iter()
+                    .any(|vi| {
+                        matches!(
+                            vi.kind,
+                            MKind::Real(A64Inst::VecBinary {
+                                op: crate::enc::VecBinOp::Cmeq,
+                                ..
+                            })
+                        )
+                    })
+            })
+            .expect("inner_hdr block");
+        let inner_hdr_vconsts = lowered.vcode.insts[lowered.vcode.blocks[inner_hdr_m].start as usize
+            ..lowered.vcode.blocks[inner_hdr_m].end as usize]
+            .iter()
+            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16] || bytes == [0x5c; 16]))
+            .count();
+        assert_eq!(
+            inner_hdr_vconsts, 0,
+            "0x22/0x5c must be hoisted out of the call-free inner loop despite the outer call"
+        );
+        let total_vconsts = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16] || bytes == [0x5c; 16]))
+            .count();
+        assert_eq!(total_vconsts, 2, "expected exactly 1 hoisted VConst each for 0x22 and 0x5c");
+
+        // Negative guard: when a call sits INSIDE the inner loop itself (on a backedge path),
+        // neither 0x22 nor 0x5c may be hoisted above the call (kept out of hoisted_vconsts_plan).
+        let mut m_bad = Module::new(target);
+        let ext_bad = m_bad.declare_extern_func("inner_call_stub", ext_sig);
+        let fid_bad = m_bad.define_function(
+            "inner_loop_with_call_backedge",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_bad.defined_func_mut(fid_bad).unwrap();
+            let entry = f.create_block();
+            let hdr = f.create_block();
+            let call_arm = f.create_block();
+            let exit = f.create_block();
+            let (ptr, len) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c0_16 = fb.const_int(TypeId::I16, 0);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (phi_i, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let p = fb.ptr_offset(ptr, i);
+            let v = fb.load(p, TypeId::V128_I8, 1);
+            let cq = fb.const_int(TypeId::I8, 0x22);
+            let vq = fb.vec_splat(cq, TypeId::V128_I8);
+            let eq1 = fb.icmp(wz_ir::ICmpPred::Eq, v, vq);
+            let mm = fb.vec_movemask(eq1, TypeId::I16);
+            let ni = fb.binop(Opcode::Add, wz_ir::InstFlags::NONE, i, c16);
+            let mz = fb.icmp(wz_ir::ICmpPred::Ne, mm, c0_16);
+            fb.branch(mz, call_arm, exit);
+            fb.switch_to_block(call_arm);
+            let rv = fb.call(ext_bad, &[ni], TypeId::I64, None, None).unwrap();
+            fb.add_phi_incoming(phi_i, call_arm, rv);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[ni]);
+            let _ = len;
+        }
+        let mi_bad = ModuleInfo::new(&m_bad, &ctx);
+        let l_bad = lower_function_with_opt(&mi_bad, &m_bad.functions[0], OptLevel::Default)
+            .expect("lower inner_loop_with_call_backedge");
+        let entry_bad = &l_bad.vcode.blocks[0];
+        let hoisted_bad = l_bad.vcode.insts[entry_bad.start as usize..entry_bad.end as usize]
+            .iter()
+            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16]))
+            .count();
+        assert_eq!(hoisted_bad, 0, "call on inner backedge must block VConst hoisting");
     }
 }

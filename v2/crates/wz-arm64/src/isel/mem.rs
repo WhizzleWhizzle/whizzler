@@ -897,7 +897,10 @@ impl Lower<'_> {
             self.emit(
                 MKind::InlineCopyDyn {
                     sym,
-                    inline_fast: in_loop || (aggressive && self.f.insts.len() <= 450),
+                    inline_fast: in_loop
+                        || (aggressive
+                            && self.f.insts.len() <= 120
+                            && self.dyn_memcpy_count == 1),
                 },
                 o,
             );
@@ -1735,6 +1738,143 @@ mod tests {
             )),
             "non-loop -O2 memcpy should keep compact helper call"
         );
+    }
+
+    #[test]
+    fn inline_copy_dyn_limits_non_loop_inline_fast_and_preserves_loops() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let ctx_syms = vec![SymRef(0)];
+        fn mk_ctx<'a>(func_syms: &'a [SymRef]) -> ModuleCtx<'a> {
+            ModuleCtx {
+                func_syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: false,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            }
+        }
+
+        // 1. Two non-loop dynamic memcpys in a small -O3 function must use compact helper stub.
+        let mut mb2 = ModuleBuilder::new(target);
+        let f2 = mb2.declare_function(
+            "two_non_loop_copies",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb2.build_function(f2);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, src, n) = (fb.param(0), fb.param(1), fb.param(2));
+            fb.memcpy(dst, src, n, 1, false);
+            fb.memcpy(dst, src, n, 1, false);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m2 = mb2.finish();
+        m2.defined_func_mut(f2).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let ctx = mk_ctx(&ctx_syms);
+        let mi2 = ModuleInfo::new(&m2, &ctx);
+        let l2 = lower_function_with_opt(&mi2, &m2.functions[0], OptLevel::Aggressive).expect("l2");
+        let flags2: Vec<bool> = l2
+            .vcode
+            .insts
+            .iter()
+            .filter_map(|vi| match vi.kind {
+                MKind::InlineCopyDyn { inline_fast, .. } => Some(inline_fast),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags2, vec![false, false]);
+
+        // 2. Single non-loop dynamic memcpy in a medium (>120 insts) -O3 function must use stub.
+        let mut mb_med = ModuleBuilder::new(target);
+        let f_med = mb_med.declare_function(
+            "med_non_loop_copy",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_med.build_function(f_med);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (dst, src, mut acc) = (fb.param(0), fb.param(1), fb.param(2));
+            let c1 = fb.const_int(TypeId::I64, 1);
+            for _ in 0..130 {
+                acc = fb.add(acc, c1);
+            }
+            fb.memcpy(dst, src, acc, 1, false);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut m_med = mb_med.finish();
+        m_med.defined_func_mut(f_med).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let mi_med = ModuleInfo::new(&m_med, &ctx);
+        let l_med =
+            lower_function_with_opt(&mi_med, &m_med.functions[0], OptLevel::Aggressive).expect("med");
+        assert!(
+            l_med.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::InlineCopyDyn {
+                    inline_fast: false,
+                    ..
+                }
+            )),
+            "non-loop dynamic memcpy in >120 inst function must use compact stub"
+        );
+
+        // 3. Dynamic memcpy inside a loop stays inline_fast even with 2 dynamic memcpys.
+        let mut mb_loop = ModuleBuilder::new(target);
+        let f_loop = mb_loop.declare_function(
+            "loop_copy",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb_loop.build_function(f_loop);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let exit = fb.create_block();
+            let (dst, src, n) = (fb.param(0), fb.param(1), fb.param(2));
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            fb.memcpy(dst, src, n, 1, false);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (phi, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            fb.memcpy(dst, src, n, 1, false);
+            let ni = fb.add(i, c1);
+            let cont = fb.icmp(wz_ir::ICmpPred::Ult, ni, n);
+            fb.branch(cont, hdr, exit);
+            fb.add_phi_incoming(phi, hdr, ni);
+            fb.switch_to_block(exit);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let mut m_loop = mb_loop.finish();
+        m_loop.defined_func_mut(f_loop).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let mi_loop = ModuleInfo::new(&m_loop, &ctx);
+        let l_loop =
+            lower_function_with_opt(&mi_loop, &m_loop.functions[0], OptLevel::Default).expect("lp");
+        let loop_flags: Vec<bool> = l_loop
+            .vcode
+            .insts
+            .iter()
+            .filter_map(|vi| match vi.kind {
+                MKind::InlineCopyDyn { inline_fast, .. } => Some(inline_fast),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loop_flags, vec![false, true]);
     }
 
     #[test]
