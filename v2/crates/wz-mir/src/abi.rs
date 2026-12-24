@@ -11,7 +11,7 @@ use rustc_codegen_ssa::traits::{
     AbiBuilderMethods, ArgAbiBuilderMethods, BaseTypeCodegenMethods, BuilderMethods,
     ConstCodegenMethods, LayoutTypeCodegenMethods,
 };
-use rustc_middle::ty::Ty;
+use rustc_middle::ty::{self, Ty};
 use rustc_middle::ty::layout::LayoutOf;
 use rustc_target::callconv::{
     ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, FnAbi, IndirectMode, PassMode,
@@ -598,4 +598,103 @@ impl<'a, 'tcx> ArgAbiBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
 pub fn to_ir_align(align: Align) -> wz_ir::Align {
     let bytes = (align.bytes() as u32).max(1);
     wz_ir::Align::new(bytes).unwrap_or(wz_ir::Align::ONE)
+}
+
+/// Extracts `(param_idx, deref_bytes, deref_align)` entries for pointer parameters
+/// of `fn_abi`, matching the exact IR parameter layout produced by [`lower_fn_abi`].
+///
+/// Marks `PassMode::Direct` pointers when they are Rust `&T` / `&mut T` with `T: Sized`
+/// or carry `NonNull` + `pointee_size > 0`, and marks `PassMode::Indirect` (`ByVal` or
+/// caller-slot) argument pointers. Never marks `sret` return pointers as readable deref.
+pub fn compute_param_deref<'tcx>(
+    cx: &WzCodegenCx<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    sig_def: &WzFnSigDef,
+) -> Vec<(u32, u32, u32)> {
+    let mut ir_idx: usize = match &fn_abi.ret.mode {
+        PassMode::Ignore | PassMode::Pair(_, _) | PassMode::IndirectUnsized { .. } => 0,
+        PassMode::Indirect { .. } => 1,
+        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
+    };
+    let mut out = Vec::new();
+    let ptr_bytes = cx.target.pointer_bytes() as u32;
+    let record = |out: &mut Vec<(u32, u32, u32)>, idx: usize, size: u64, align: u64| {
+        if idx < sig_def.ir_sig.params.len()
+            && sig_def.ir_sig.params[idx] == TypeId::PTR
+            && !matches!(sig_def.ir_sig.param_attr(idx).kind, wz_ir::ParamKind::SRet)
+            && size > 0
+            && size <= u64::from(u32::MAX)
+            && align <= u64::from(u32::MAX)
+        {
+            let clamped_align = align.max(1);
+            if clamped_align.is_power_of_two() {
+                out.push((idx as u32, size as u32, clamped_align as u32));
+            }
+        }
+    };
+
+    for (arg_i, arg) in fn_abi.args.iter().enumerate() {
+        if fn_abi.c_variadic && arg_i >= fn_abi.fixed_count as usize {
+            break;
+        }
+        match &arg.mode {
+            PassMode::Ignore => {}
+            PassMode::Direct(attrs) => {
+                let wz_ty = cx.immediate_backend_type(arg.layout);
+                match wz_ty {
+                    WzType::Ir(ir_ty) => {
+                        if ir_ty == TypeId::PTR {
+                            let mut best: Option<(u64, u64)> = None;
+                            if attrs.pointee_size.bytes() > 0
+                                && attrs.contains(ArgAttribute::NonNull)
+                            {
+                                let al = attrs.pointee_align.map_or(1, |a| a.bytes()).max(1);
+                                best = Some((attrs.pointee_size.bytes(), al));
+                            }
+                            if let ty::Ref(_, pointee, _) = *arg.layout.ty.kind() {
+                                let pl = cx.layout_of(pointee);
+                                if pl.is_sized() {
+                                    let sz = pl.size.bytes();
+                                    let al = pl.align.bytes().max(1);
+                                    best = Some(match best {
+                                        Some((bs, ba)) if bs >= sz => (bs, ba.max(al)),
+                                        Some((_, ba)) => (sz, ba.max(al)),
+                                        None => (sz, al),
+                                    });
+                                }
+                            }
+                            if let Some((sz, al)) = best {
+                                record(&mut out, ir_idx, sz, al);
+                            }
+                        }
+                        ir_idx += 1;
+                    }
+                    other => {
+                        let (elems, _) = cx.flatten_soft_vec_params(other);
+                        ir_idx += elems.len();
+                    }
+                }
+            }
+            PassMode::Pair(_, _) | PassMode::IndirectUnsized { .. } => {
+                ir_idx += 2;
+            }
+            PassMode::Indirect { attrs, .. } => {
+                let sz = arg.layout.size.bytes();
+                let al = attrs
+                    .pointee_align
+                    .map_or(arg.layout.align.bytes(), |a| a.bytes())
+                    .max(1);
+                record(&mut out, ir_idx, sz, al);
+                ir_idx += 1;
+            }
+            PassMode::Cast {
+                pad_i32_count,
+                cast,
+            } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32_count) + units.len();
+            }
+        }
+    }
+    out
 }

@@ -2572,6 +2572,70 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 return self.ssa(r, d_ir);
             }
         }
+        // Keep 64-bit integer/float SoftVec bitcasts packed in `I64` without stack
+        // temps or unnecessary lane unpack/repack sequences (e.g. NEON `vreinterpret`),
+        // while preserving `ty: dest_ty` so ABI call flattening, `extract_element`,
+        // `select`, and `emit_binop` keep exact `SoftVec` type information.
+        if self.is_packed_64bit_soft_vec(dest_ty) {
+            if src_ty == WzType::Ir(TypeId::I64) {
+                let vid = self.materialize_ir(val);
+                return WzValue::Ssa {
+                    func: self.func,
+                    val: vid,
+                    ty: dest_ty,
+                };
+            }
+            if src_ty == WzType::Ir(TypeId::F64) {
+                let a = self.materialize_ir(val);
+                let (_, r) = self.emit_val(
+                    Opcode::Bitcast,
+                    InstFlags::NONE,
+                    TypeId::I64,
+                    ValueFlags::NONE,
+                    &[a.raw()],
+                    0,
+                );
+                return WzValue::Ssa {
+                    func: self.func,
+                    val: r,
+                    ty: dest_ty,
+                };
+            }
+            if self.is_packed_64bit_soft_vec(src_ty) {
+                if let WzValue::Ssa { val: vid, .. } = val
+                    && self.ir_value_type(vid) == TypeId::I64
+                {
+                    return WzValue::Ssa {
+                        func: self.func,
+                        val: vid,
+                        ty: dest_ty,
+                    };
+                }
+                let packed = self.pack_value_to_ir(val, TypeId::I64);
+                return WzValue::Ssa {
+                    func: self.func,
+                    val: packed,
+                    ty: dest_ty,
+                };
+            }
+        }
+        if self.is_packed_64bit_soft_vec(src_ty)
+            && matches!(dest_ty, WzType::Ir(TypeId::I64 | TypeId::F64))
+        {
+            let packed = self.pack_value_to_ir(val, TypeId::I64);
+            if dest_ty == WzType::Ir(TypeId::I64) {
+                return self.ssa(packed, TypeId::I64);
+            }
+            let (_, r) = self.emit_val(
+                Opcode::Bitcast,
+                InstFlags::NONE,
+                TypeId::F64,
+                ValueFlags::NONE,
+                &[packed.raw()],
+                0,
+            );
+            return self.ssa(r, TypeId::F64);
+        }
         // Fallback through stack temporary for aggregate / SoftVec bitcasts.
         let (src_sz, src_al) = self.cx.state.borrow().type_size_align(src_ty);
         let (dst_sz, dst_al) = self.cx.state.borrow().type_size_align(dest_ty);
@@ -4056,6 +4120,15 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 self.store_value_with_flags(e1, p1, al1, flags);
             }
             WzType::Agg(id) => {
+                if let WzValue::Ssa { val: vid, .. } = val
+                    && self.is_packed_64bit_soft_vec(val_ty)
+                    && self.ir_value_type(vid) == TypeId::I64
+                {
+                    let p = self.materialize_ir(ptr);
+                    let al = to_ir_align(align).bytes();
+                    self.emit_void(Opcode::Store, flags, &[p.raw(), vid.raw(), al], 0);
+                    return;
+                }
                 let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
                 if let Some((_, elems)) = self.unpack_agg_elements(val) {
                     match def {
@@ -4132,6 +4205,23 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             }
             WzType::Ir(_) => {}
         }
+    }
+
+    /// Returns `true` when `ty` is a 64-bit byte-addressed `SoftVec` (`8x8`, `4x16`,
+    /// `2x32`, or `1x64` integer/float lanes) that can live packed in `TypeId::I64`.
+    fn is_packed_64bit_soft_vec(&self, ty: WzType) -> bool {
+        let WzType::Agg(id) = ty else {
+            return false;
+        };
+        let st = self.cx.state.borrow();
+        let Some(AggTypeDef::SoftVec { elem, count }) = st.agg_types.get(id.0 as usize) else {
+            return false;
+        };
+        let ptr_bits = self.cx.target.pointer_bits() as u32;
+        (elem.is_int() || elem.is_float())
+            && elem
+                .bit_width(ptr_bits)
+                .is_some_and(|eb| eb >= 8 && u64::from(eb).saturating_mul(*count) == 64)
     }
 
     /// Packs any `WzValue` (including `SoftVec` / `Agg` / `ConstDef::SoftVec`) into a single

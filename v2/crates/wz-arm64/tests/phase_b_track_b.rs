@@ -736,8 +736,8 @@ fn frameless_leaf_frames_all_platforms() {
             "small-local leaf on {triple} must restore sp with `add sp, sp, #16`"
         );
         assert_eq!(s_ws[s_ws.len() - 1], 0xD65F_03C0);
-        // Must NOT contain `stp x29, x30, [sp, #-16]!` (0xA9BF_7BFD).
-        assert!(!s_ws.contains(&0xA9BF_7BFD));
+        // Must NOT contain `stp x29, x30` (pre-index 0xA9BF_7BFD or signed-offset 0xA900_7BFD).
+        assert!(!s_ws.iter().any(|&w| w == 0xA9BF_7BFD || (w & 0xFFC0_7FFF) == 0xA900_7BFD));
 
         // Verify platform-specific frameless unwind records.
         match triple {
@@ -844,10 +844,10 @@ fn callee_saved_shrink_wrapping_macho_and_elf() {
         assert!(parsed.sections().count() > 0);
 
         let ws = words(&compiled.functions[0].bytes);
-        // `stp x29, x30, [sp, #-16]!` = 0xA9BF_7BFD
+        // `stp x29, x30, [sp, #-16]!` (0xA9BF_7BFD) or parallel `stp x29, x30, [sp, #off]` (0xA900_7BFD mask).
         let first_stp = ws
             .iter()
-            .position(|&w| w == 0xA9BF_7BFD)
+            .position(|&w| w == 0xA9BF_7BFD || (w & 0xFFC0_7FFF) == 0xA900_7BFD)
             .expect("slow path must emit stp x29, x30");
         assert!(
             first_stp > 0,

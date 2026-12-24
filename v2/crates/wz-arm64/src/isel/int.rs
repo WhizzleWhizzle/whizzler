@@ -38,6 +38,14 @@ pub(crate) enum BitfieldMatch {
         width: u8,
         fused: [Option<ValueId>; 3],
     },
+    Bfxil {
+        size: Size,
+        dst: ValueId,
+        src: ValueId,
+        lsb: u8,
+        width: u8,
+        fused: [Option<ValueId>; 3],
+    },
     Extr {
         size: Size,
         hi: ValueId,
@@ -53,7 +61,9 @@ impl BitfieldMatch {
             Self::Ubfx { fused, .. } | Self::Sbfx { fused, .. } => {
                 fused.into_iter().flatten().collect()
             }
-            Self::Bfi { fused, .. } => fused.into_iter().flatten().collect(),
+            Self::Bfi { fused, .. } | Self::Bfxil { fused, .. } => {
+                fused.into_iter().flatten().collect()
+            }
             Self::Extr { fused, .. } => fused.into_iter().flatten().collect(),
         }
     }
@@ -1309,6 +1319,14 @@ impl Lower<'_> {
         } else {
             (pred, a, b)
         };
+        if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+            && matches!(bits, 32 | 64)
+            && !self.is_fused(a)
+            && self.const_int(b) == Some(0)
+            && self.try_upgrade_last_addsub_to_flag_setting(bb, a, bits)
+        {
+            return Ok(pred_cond(pred));
+        }
         let signed = matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge);
         let allow_cmn = signed || (matches!(pred, ICmpPred::Eq | ICmpPred::Ne) && matches!(bits, 32 | 64));
         let widen = signed && bits < 32;
@@ -2697,6 +2715,26 @@ impl Lower<'_> {
                             continue;
                         }
                         if lsb == 0 {
+                            if self.is_single_use_in_block(inner, bb)
+                                && let Some(sdef) = self.def_inst(inner)
+                                && sdef.op == Opcode::LShr
+                            {
+                                let sops = self.f.inst_raw_operands(sdef);
+                                if let Some(sh_raw) = self.ir_const_int(ValueId::new(sops[1]))
+                                    && let Ok(sh_lsb) = u8::try_from(sh_raw)
+                                    && sh_lsb > 0
+                                    && u16::from(sh_lsb) + u16::from(width) <= u16::from(bits)
+                                {
+                                    return Some(BitfieldMatch::Bfxil {
+                                        size,
+                                        dst,
+                                        src: ValueId::new(sops[0]),
+                                        lsb: sh_lsb,
+                                        width,
+                                        fused: [Some(lhs), Some(rhs), Some(inner)],
+                                    });
+                                }
+                            }
                             return Some(BitfieldMatch::Bfi {
                                 size,
                                 dst,
@@ -2721,6 +2759,25 @@ impl Lower<'_> {
                                     fused: [Some(lhs), Some(rhs), Some(inner)],
                                 });
                             }
+                        }
+                    }
+
+                    // Form A2: top-aligned `(dst & ~low_mask) | (src >> sh_lsb)` -> `bfxil`
+                    if lsb == 0 && rdef.op == Opcode::LShr {
+                        let rops = self.f.inst_raw_operands(rdef);
+                        if let Some(sh_raw) = self.ir_const_int(ValueId::new(rops[1]))
+                            && let Ok(sh_lsb) = u8::try_from(sh_raw)
+                            && sh_lsb > 0
+                            && u16::from(sh_lsb) + u16::from(width) == u16::from(bits)
+                        {
+                            return Some(BitfieldMatch::Bfxil {
+                                size,
+                                dst,
+                                src: ValueId::new(rops[0]),
+                                lsb: sh_lsb,
+                                width,
+                                fused: [Some(lhs), Some(rhs), None],
+                            });
                         }
                     }
 
@@ -2812,6 +2869,27 @@ impl Lower<'_> {
                 let rn = o.ug(rsrc);
                 self.emit(
                     MKind::Real(A64Inst::bfi(size, Gpr::new(kout), rn, lsb, width)),
+                    o,
+                );
+                Ok(out)
+            }
+            BitfieldMatch::Bfxil {
+                size,
+                dst,
+                src,
+                lsb,
+                width,
+                ..
+            } => {
+                let rdst = self.reg(dst)?;
+                let rsrc = self.reg(src)?;
+                let out = self.new_g();
+                let mut o = OpList::default();
+                let kdst = o.raw(Operand::Use(rdst, Constraint::AnyReg));
+                let kout = o.raw(Operand::Def(out, Constraint::Tied(usize::from(kdst))));
+                let rn = o.ug(rsrc);
+                self.emit(
+                    MKind::Real(A64Inst::bfxil(size, Gpr::new(kout), rn, lsb, width)),
                     o,
                 );
                 Ok(out)
@@ -3476,6 +3554,123 @@ mod magic_div_tests {
                 assert_eq!(eval_i64(n, d), (n / d, n % d), "i64 {n} / {d}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bitfield_tests {
+    use wz_ir::{FunctionBuilder, FunctionMeta, InstFlags, Module, Opcode, Signature, TypeId, ValueId, verify_module};
+    use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    use crate::ModuleCtx;
+    use crate::enc::{A64Inst, BitfieldOp, Size, SymRef};
+    use crate::isel::{Lowered, ModuleInfo, lower_function_with_opt};
+    use crate::vcode::MKind;
+
+    fn lower_fn(
+        name: &str,
+        params: Vec<TypeId>,
+        ret: TypeId,
+        body: impl FnOnce(&mut FunctionBuilder<'_>, &[ValueId]),
+    ) -> Lowered {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(params, vec![ret], CallingConv::Aapcs64);
+        let fid = m.define_function(name, sig, Some(FunctionMeta::new(target.features)));
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let ps = f.params.clone();
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(bb);
+            body(&mut fb, &ps);
+        }
+        verify_module(&m).expect("test IR must verify");
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default).expect("lower")
+    }
+
+    fn has_bfxil(l: &Lowered, size: Size, lsb: u8, width: u8) -> bool {
+        let immr = lsb;
+        let imms = lsb + width - 1;
+        l.vcode.insts.iter().any(|vi| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::Bitfield {
+                    op: BitfieldOp::Bfm,
+                    size: s,
+                    immr: r,
+                    imms: m,
+                    ..
+                }) if s == size && r == immr && m == imms
+            )
+        })
+    }
+
+    #[test]
+    fn bfxil_matches_masked_commuted_and_top_aligned_and_rejects_overflow() {
+        // Positive: `(dst & ~0xff) | ((src >> 8) & 0xff)` on i64.
+        let l64 = lower_fn("bfxil_i64", vec![TypeId::I64, TypeId::I64], TypeId::I64, |fb, ps| {
+            let low = fb.const_int(TypeId::I64, 0xff);
+            let inv = fb.const_int(TypeId::I64, !0xffu64 as u128);
+            let sh = fb.const_int(TypeId::I64, 8);
+            let d = fb.binop(Opcode::And, InstFlags::NONE, ps[0], inv);
+            let s = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], sh);
+            let sm = fb.binop(Opcode::And, InstFlags::NONE, s, low);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, d, sm);
+            fb.ret(&[out]);
+        });
+        assert!(has_bfxil(&l64, Size::X, 8, 8), "expected bfxil xD, xN, #8, #8");
+
+        // Positive: commuted `((src >> 8) & 0xff) | (dst & ~0xff)` on i32.
+        let l32 = lower_fn("bfxil_i32_comm", vec![TypeId::I32, TypeId::I32], TypeId::I32, |fb, ps| {
+            let low = fb.const_int(TypeId::I32, 0xff);
+            let inv = fb.const_int(TypeId::I32, (!0xffu32) as u128);
+            let sh = fb.const_int(TypeId::I32, 8);
+            let d = fb.binop(Opcode::And, InstFlags::NONE, inv, ps[0]);
+            let s = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], sh);
+            let sm = fb.binop(Opcode::And, InstFlags::NONE, low, s);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, sm, d);
+            fb.ret(&[out]);
+        });
+        assert!(has_bfxil(&l32, Size::W, 8, 8), "expected bfxil wD, wN, #8, #8");
+
+        // Positive: top-aligned `(dst & ~0xffff) | (src >> 48)` on i64.
+        let l_top = lower_fn("bfxil_top", vec![TypeId::I64, TypeId::I64], TypeId::I64, |fb, ps| {
+            let inv = fb.const_int(TypeId::I64, !0xffffu64 as u128);
+            let sh = fb.const_int(TypeId::I64, 48);
+            let d = fb.binop(Opcode::And, InstFlags::NONE, ps[0], inv);
+            let s = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], sh);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, d, s);
+            fb.ret(&[out]);
+        });
+        assert!(has_bfxil(&l_top, Size::X, 48, 16), "expected bfxil xD, xN, #48, #16");
+
+        // Negative: `lsb + width > bits` (`28 + 8 = 36 > 32`) must NOT emit bfxil.
+        let l_oob = lower_fn("bfxil_oob", vec![TypeId::I32, TypeId::I32], TypeId::I32, |fb, ps| {
+            let low = fb.const_int(TypeId::I32, 0xff);
+            let inv = fb.const_int(TypeId::I32, (!0xffu32) as u128);
+            let sh = fb.const_int(TypeId::I32, 28);
+            let d = fb.binop(Opcode::And, InstFlags::NONE, ps[0], inv);
+            let s = fb.binop(Opcode::LShr, InstFlags::NONE, ps[1], sh);
+            let sm = fb.binop(Opcode::And, InstFlags::NONE, s, low);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, d, sm);
+            fb.ret(&[out]);
+        });
+        assert!(!has_bfxil(&l_oob, Size::W, 28, 8), "lsb + width > bits must not emit bfxil");
     }
 }
 

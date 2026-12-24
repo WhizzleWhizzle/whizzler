@@ -1368,6 +1368,69 @@ fn verify_function_metadata(
             );
         }
     }
+
+    let mut seen_pd_params: HashSet<u32> = HashSet::new();
+    for &(param_idx, bytes, align) in &func.param_deref {
+        if (param_idx as usize) >= func.sig.params.len() {
+            push_err(
+                errors,
+                fid,
+                None,
+                None,
+                VerifyErrorKind::OutOfBounds,
+                format!(
+                    "param_deref references out-of-bounds parameter index {param_idx} (len={})",
+                    func.sig.params.len()
+                ),
+            );
+            continue;
+        }
+        if !seen_pd_params.insert(param_idx) {
+            push_err(
+                errors,
+                fid,
+                None,
+                None,
+                VerifyErrorKind::Structure,
+                format!("duplicate param_deref entry for parameter {param_idx}"),
+            );
+        }
+        if func.sig.params[param_idx as usize] != TypeId::PTR {
+            push_err(
+                errors,
+                fid,
+                None,
+                None,
+                VerifyErrorKind::TypeMismatch,
+                format!(
+                    "param_deref for parameter {param_idx} requires ptr type, found {}",
+                    func.sig.params[param_idx as usize]
+                ),
+            );
+        }
+        if bytes == 0 {
+            push_err(
+                errors,
+                fid,
+                None,
+                None,
+                VerifyErrorKind::Structure,
+                format!("param_deref for parameter {param_idx} must have bytes > 0"),
+            );
+        }
+        if align == 0 || !align.is_power_of_two() {
+            push_err(
+                errors,
+                fid,
+                None,
+                None,
+                VerifyErrorKind::InvalidAlignment,
+                format!(
+                    "param_deref for parameter {param_idx} has non-power-of-two align {align}"
+                ),
+            );
+        }
+    }
 }
 
 fn verify_regions(func: &Function, fid: Option<FuncId>, errors: &mut Vec<VerifyError>) {

@@ -3,8 +3,8 @@
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, Function, ICmpPred, Inst, InstFlags,
-    InstId, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
+    InstFlags, InstId, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
@@ -12,9 +12,9 @@ use crate::analysis::alias::{
     ptr_base_safe_noalias_param,
 };
 use crate::analysis::{
-    AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, PtrDecomp,
-    classify_inst_effect, compute_escape_map, decompose_ptr, ptr_base_noescape_slot, ptr_base_slot,
-    ptr_is_heap_alloc,
+    AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, FnEffectSummary,
+    PtrDecomp, classify_callee_allocator, classify_inst_effect, compute_escape_map, decompose_ptr,
+    ptr_base_noescape_slot, ptr_base_slot, ptr_is_heap_alloc,
 };
 use crate::passes::util::{
     batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
@@ -39,6 +39,12 @@ enum KeyOps {
 /// Cap on tracked live memory entries per basic block to prevent O(L·S) quadratic alias
 /// scans in large blocks while preserving full forwarding across recent memory operations.
 const MAX_MEM_STATE: usize = 64;
+/// Cap on entries scanned from the first predecessor when intersecting memory states at a
+/// multi-predecessor merge block.
+const MAX_MERGE_MEM_STATE: usize = 32;
+/// Maximum number of fresh `Alloc`/`AllocZeroed` instructions tracked per function in a `u64`
+/// escape bitmask for GVN call preservation.
+const MAX_TRACKED_HEAP_ALLOCS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ExprKey {
@@ -118,6 +124,7 @@ impl FunctionPass for GvnPass {
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
         let escapes = compute_escape_map(func, effects);
         let param_safe = compute_noalias_param_safe(func, effects);
+        let heap_escapes = compute_heap_alloc_escapes(func, module, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
 
@@ -143,7 +150,7 @@ impl FunctionPass for GvnPass {
         let mut cmp_undo: Vec<(ExprKey, Option<bool>)> = Vec::new();
         let mut cmp_marks: Vec<usize> = Vec::new();
         let mut val_to_cmp_key: FxHashMap<ValueId, ExprKey> = FxHashMap::default();
-        let mut mem_states: Vec<Vec<MemEntry>> = vec![Vec::new(); func.blocks.len()];
+        let mut mem_states: Vec<Option<Vec<MemEntry>>> = vec![None; func.blocks.len()];
         let mut mem_consumers: Vec<u32> = vec![0; func.blocks.len()];
         let mut replacements: Vec<Option<ValueId>> = vec![None; func.values.len()];
         let mut dead_insts: Vec<InstId> = Vec::new();
@@ -242,20 +249,71 @@ impl FunctionPass for GvnPass {
                         Some(EdgeFact::EqConst(..)) | None => {}
                     }
 
-                    // Inherit memory forwarding state from immediate dominator only when
-                    // `idom` is the sole CFG predecessor (no join-point or backedge clobber).
-                    // Move out of `mem_states[idom]` on its final consumer to avoid cloning.
-                    let mut mem_state = match (cfg_info.preds(bb), dom.idom(bb)) {
+                    // Inherit memory forwarding state from immediate dominator when `idom` is the
+                    // sole CFG predecessor, or intersect predecessor exit states at small acyclic
+                    // merge blocks (`2 <= preds.len() <= 4`) whose predecessors have all finished
+                    // (guaranteed for diamonds by visiting domtree children in ascending RPO order).
+                    // Move out of `mem_states[p]` on its final consumer to avoid cloning/retaining.
+                    let preds = cfg_info.preds(bb);
+                    let mut mem_state = match (preds, dom.idom(bb)) {
                         ([single_pred], Some(idom)) if *single_pred == idom => {
                             let idom_idx = idom.index();
                             let rem = &mut mem_consumers[idom_idx];
                             if *rem <= 1 {
                                 *rem = 0;
-                                std::mem::take(&mut mem_states[idom_idx])
+                                mem_states[idom_idx].take().unwrap_or_default()
                             } else {
                                 *rem -= 1;
-                                mem_states[idom_idx].clone()
+                                mem_states[idom_idx].clone().unwrap_or_default()
                             }
+                        }
+                        _ if (2..=4).contains(&preds.len())
+                            && preds.iter().all(|&p| !dom.dominates(bb, p)) =>
+                        {
+                            let intersected = if preds.iter().all(|&p| {
+                                mem_states[p.index()].as_ref().is_some_and(|v| !v.is_empty())
+                            }) {
+                                let first =
+                                    mem_states[preds[0].index()].as_deref().unwrap_or(&[]);
+                                let start = first.len().saturating_sub(MAX_MERGE_MEM_STATE);
+                                let mut common = Vec::new();
+                                for &entry in &first[start..] {
+                                    if !val_dominates_block(func, dom, entry.val, bb)
+                                        || !val_dominates_block(func, dom, entry.ptr, bb)
+                                    {
+                                        continue;
+                                    }
+                                    let in_all = preds[1..].iter().all(|&p| {
+                                        mem_states[p.index()].as_deref().is_some_and(|other| {
+                                            other.iter().any(|o| {
+                                                o.ptr == entry.ptr
+                                                    && o.size == entry.size
+                                                    && o.ty == entry.ty
+                                                    && o.val == entry.val
+                                            })
+                                        })
+                                    });
+                                    if in_all {
+                                        common.push(entry);
+                                    }
+                                }
+                                common
+                            } else {
+                                Vec::new()
+                            };
+                            for &p in preds {
+                                let p_idx = p.index();
+                                if mem_states[p_idx].is_some() {
+                                    let rem = &mut mem_consumers[p_idx];
+                                    if *rem <= 1 {
+                                        *rem = 0;
+                                        mem_states[p_idx] = None;
+                                    } else {
+                                        *rem -= 1;
+                                    }
+                                }
+                            }
+                            intersected
                         }
                         _ => Vec::new(),
                     };
@@ -542,7 +600,13 @@ impl FunctionPass for GvnPass {
                                             }
                                         }
                                         mem_state.retain(|e| {
+                                            let heap_esc = ptr_base_tracked_heap_alloc(
+                                                func,
+                                                &heap_escapes,
+                                                e.ptr,
+                                            );
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                                || heap_esc == Some(EscapeKind::NoEscape)
                                                 || ((ptr_base_slot(func, e.ptr).is_some_and(|s| {
                                                     escapes.get(s.index()).copied()
                                                         == Some(EscapeKind::ArgEscape)
@@ -551,7 +615,8 @@ impl FunctionPass for GvnPass {
                                                     &param_safe,
                                                     e.ptr,
                                                 )
-                                                .is_some())
+                                                .is_some()
+                                                    || heap_esc == Some(EscapeKind::ArgEscape))
                                                     && args.iter().enumerate().all(|(idx, &w)| {
                                                         let av = resolve_val(
                                                             &replacements,
@@ -614,7 +679,13 @@ impl FunctionPass for GvnPass {
                                         }
                                     }
                                     mem_state.retain(|e| {
+                                        let heap_esc = ptr_base_tracked_heap_alloc(
+                                            func,
+                                            &heap_escapes,
+                                            e.ptr,
+                                        );
                                         ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                            || heap_esc == Some(EscapeKind::NoEscape)
                                             || ((ptr_base_slot(func, e.ptr).is_some_and(|s| {
                                                 escapes.get(s.index()).copied()
                                                     == Some(EscapeKind::ArgEscape)
@@ -623,7 +694,8 @@ impl FunctionPass for GvnPass {
                                                 &param_safe,
                                                 e.ptr,
                                             )
-                                            .is_some())
+                                            .is_some()
+                                                || heap_esc == Some(EscapeKind::ArgEscape))
                                                 && args.iter().all(|&w| {
                                                     let av =
                                                         resolve_val(&replacements, ValueId::new(w));
@@ -805,18 +877,32 @@ impl FunctionPass for GvnPass {
 
                     let dom_children = dom.children(bb);
                     if !mem_state.is_empty() {
-                        let consumers = dom_children
+                        let mut consumers = dom_children
                             .iter()
                             .filter(|&&c| cfg_info.preds(c) == [bb])
                             .count() as u32;
+                        for &s in cfg_info.succs(bb) {
+                            let sp = cfg_info.preds(s);
+                            if (2..=4).contains(&sp.len())
+                                && sp.iter().all(|&p| !dom.dominates(s, p))
+                            {
+                                consumers += 1;
+                            }
+                        }
                         if consumers > 0 {
-                            mem_states[bb.index()] = mem_state;
+                            mem_states[bb.index()] = Some(mem_state);
                             mem_consumers[bb.index()] = consumers;
                         }
                     }
 
                     worklist.push(WalkEvent::Leave);
-                    for &child in dom_children.iter().rev() {
+                    let sorted_buf = (dom_children.len() > 1).then(|| {
+                        let mut v = dom_children.to_vec();
+                        v.sort_by_key(|&c| cfg_info.rpo_index(c).unwrap_or(usize::MAX));
+                        v
+                    });
+                    let ordered_children = sorted_buf.as_deref().unwrap_or(dom_children);
+                    for &child in ordered_children.iter().rev() {
                         let child_pred = if let Some((c, then_bb, else_bb)) = outgoing_branch
                             && (child == then_bb || child == else_bb)
                             && !cfg_info.preds(child).is_empty()
@@ -1036,6 +1122,308 @@ fn alias_cached(
         return alias_decomposed_with_param_safe(func, escapes, param_safe, d1, sz1, d2, sz2);
     }
     alias_with_module_and_param_safe(func, module, escapes, param_safe, p1, sz1, p2, sz2)
+}
+
+fn val_dominates_block(func: &Function, dom: &DomTree, v: ValueId, bb: BlockId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return true;
+    }
+    let Some(link) = func.inst_links.get(meta.def as usize) else {
+        return false;
+    };
+    link.block.is_valid() && dom.dominates(link.block, bb)
+}
+
+/// Computes escape states (`NoEscape < ArgEscape < GlobalEscape`) for up to 64 fresh
+/// `Alloc`/`AllocZeroed` call results so GVN only preserves heap-alloc entries across
+/// general calls when the allocation base cannot alias escaped/caller-reachable memory.
+/// `Realloc` is intentionally excluded because it may return an already-escaped pointer.
+fn compute_heap_alloc_escapes(
+    func: &Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+) -> FxHashMap<InstId, EscapeKind> {
+    let Some(module) = module else {
+        return FxHashMap::default();
+    };
+    if func.blocks.is_empty() || func.aux_calls.is_empty() {
+        return FxHashMap::default();
+    }
+
+    let mut allocs: Vec<(InstId, ValueId)> = Vec::new();
+    let mut live_insts: Vec<InstId> = Vec::new();
+    let mut prop_insts: Vec<InstId> = Vec::new();
+
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            live_insts.push(iid);
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::Call | Opcode::Invoke if inst.result.is_valid() => {
+                    if allocs.len() < MAX_TRACKED_HEAP_ALLOCS
+                        && let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                        && let CallTarget::Direct(callee) = cd.target
+                        && matches!(
+                            classify_callee_allocator(module, callee),
+                            Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+                        )
+                    {
+                        allocs.push((iid, inst.result));
+                    }
+                }
+                Opcode::PtrOffset | Opcode::Phi | Opcode::Select => prop_insts.push(iid),
+                Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {
+                    prop_insts.push(iid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if allocs.is_empty() {
+        return FxHashMap::default();
+    }
+
+    let mut flow: Vec<u64> = vec![0; func.values.len()];
+    for (idx, &(_, res)) in allocs.iter().enumerate() {
+        if res.index() < flow.len() {
+            flow[res.index()] |= 1u64 << idx;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for &iid in &prop_insts {
+            let inst = func.insts[iid.index()];
+            if !inst.result.is_valid() || inst.result.index() >= flow.len() {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            let mut bits = 0u64;
+            match inst.op {
+                Opcode::PtrOffset | Opcode::Bitcast => {
+                    if let Some(&src) = ops.first() {
+                        bits |= flow.get(ValueId::new(src).index()).copied().unwrap_or(0);
+                    }
+                }
+                Opcode::Select => {
+                    for &raw in ops.iter().skip(1).take(2) {
+                        bits |= flow.get(ValueId::new(raw).index()).copied().unwrap_or(0);
+                    }
+                }
+                Opcode::Phi => {
+                    let mut i = 1;
+                    while i < ops.len() {
+                        bits |= flow.get(ValueId::new(ops[i]).index()).copied().unwrap_or(0);
+                        i += 2;
+                    }
+                }
+                _ => {}
+            }
+            let dst = &mut flow[inst.result.index()];
+            let merged = *dst | bits;
+            if merged != *dst {
+                *dst = merged;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut esc: Vec<EscapeKind> = vec![EscapeKind::NoEscape; allocs.len()];
+    let mark = |esc: &mut [EscapeKind], flow: &[u64], v: ValueId, level: EscapeKind| {
+        if v.is_invalid() {
+            return;
+        }
+        let Some(&(mut mask)) = flow.get(v.index()) else {
+            return;
+        };
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            if esc[bit] < level {
+                esc[bit] = level;
+            }
+            mask &= mask - 1;
+        }
+    };
+
+    for iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::ConstInt
+            | Opcode::ConstFloat
+            | Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::ConstVec
+            | Opcode::AddrOfSlot
+            | Opcode::AddrOfGlobal
+            | Opcode::Fence
+            | Opcode::LandingPad
+            | Opcode::CatchPad
+            | Opcode::CleanupPad
+            | Opcode::PtrOffset
+            | Opcode::Phi
+            | Opcode::Select
+            | Opcode::Load
+            | Opcode::AtomicLoad
+            | Opcode::VecMaskedLoad
+            | Opcode::Memcpy
+            | Opcode::Memmove
+            | Opcode::Memset
+            | Opcode::ICmp
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd
+            | Opcode::Jump
+            | Opcode::Branch
+            | Opcode::Switch
+            | Opcode::Unreachable
+            | Opcode::Trap
+            | Opcode::CatchSwitch
+            | Opcode::CatchRet
+            | Opcode::CleanupRet => {}
+            Opcode::Bitcast => {
+                if func.value_type(inst.result) != Some(TypeId::PTR)
+                    && let Some(&src_raw) = ops.first()
+                {
+                    mark(&mut esc, &flow, ValueId::new(src_raw), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                if let Some(&val_raw) = ops.get(1) {
+                    mark(&mut esc, &flow, ValueId::new(val_raw), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::VecMaskedStore => {
+                if let Some(&val_raw) = ops.get(2) {
+                    mark(&mut esc, &flow, ValueId::new(val_raw), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::AtomicCmpXchg => {
+                if let Some(&exp_raw) = ops.get(1) {
+                    mark(&mut esc, &flow, ValueId::new(exp_raw), EscapeKind::GlobalEscape);
+                }
+                if let Some(&des_raw) = ops.get(2) {
+                    mark(&mut esc, &flow, ValueId::new(des_raw), EscapeKind::GlobalEscape);
+                }
+            }
+            Opcode::Call | Opcode::Invoke | Opcode::TailCall | Opcode::IndirectCall => {
+                let call_data = func.aux_calls.get(inst.aux as usize);
+                match (inst.op, call_data.map(|c| &c.target)) {
+                    (Opcode::Call, Some(CallTarget::Direct(callee))) => {
+                        let csum = effects.and_then(|m| m.get(callee));
+                        for (arg_idx, &arg_raw) in ops.iter().enumerate() {
+                            let level = if csum.and_then(|s| s.nocapture_params.get(arg_idx))
+                                == Some(&true)
+                            {
+                                EscapeKind::ArgEscape
+                            } else {
+                                EscapeKind::GlobalEscape
+                            };
+                            mark(&mut esc, &flow, ValueId::new(arg_raw), level);
+                        }
+                    }
+                    (Opcode::Invoke, Some(CallTarget::Direct(callee))) => {
+                        let csum = effects.and_then(|m| m.get(callee));
+                        for (arg_idx, &arg_raw) in ops.iter().skip(2).enumerate() {
+                            let level = if csum.and_then(|s| s.nocapture_params.get(arg_idx))
+                                == Some(&true)
+                            {
+                                EscapeKind::ArgEscape
+                            } else {
+                                EscapeKind::GlobalEscape
+                            };
+                            mark(&mut esc, &flow, ValueId::new(arg_raw), level);
+                        }
+                    }
+                    (Opcode::Invoke, _) => {
+                        for &arg_raw in ops.iter().skip(2) {
+                            mark(&mut esc, &flow, ValueId::new(arg_raw), EscapeKind::GlobalEscape);
+                        }
+                    }
+                    _ => {
+                        for &arg_raw in ops {
+                            mark(&mut esc, &flow, ValueId::new(arg_raw), EscapeKind::GlobalEscape);
+                        }
+                    }
+                }
+            }
+            Opcode::InlineAsm => {
+                if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                    for op in &asm.operands {
+                        match *op {
+                            AsmOperandKind::In { value, .. }
+                            | AsmOperandKind::InOut {
+                                in_value: value, ..
+                            }
+                            | AsmOperandKind::InLateOut {
+                                in_value: value, ..
+                            } => mark(&mut esc, &flow, value, EscapeKind::GlobalEscape),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                for &raw in ops {
+                    mark(&mut esc, &flow, ValueId::new(raw), EscapeKind::GlobalEscape);
+                }
+            }
+        }
+    }
+
+    let mut out = FxHashMap::default();
+    for (idx, &(iid, _)) in allocs.iter().enumerate() {
+        out.insert(iid, esc[idx]);
+    }
+    out
+}
+
+fn ptr_base_tracked_heap_alloc(
+    func: &Function,
+    heap_escapes: &FxHashMap<InstId, EscapeKind>,
+    mut ptr: ValueId,
+) -> Option<EscapeKind> {
+    if heap_escapes.is_empty() {
+        return None;
+    }
+    for _ in 0..32 {
+        let meta = func.value_meta(ptr)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let def_iid = InstId::new(meta.def);
+        if let Some(&esc) = heap_escapes.get(&def_iid) {
+            return Some(esc);
+        }
+        let &inst = func.insts.get(def_iid.index())?;
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::PtrOffset => {
+                if ops.len() < 2 {
+                    return None;
+                }
+                ptr = ValueId::new(ops[0]);
+            }
+            Opcode::Bitcast => {
+                let &src_raw = ops.first()?;
+                let src = ValueId::new(src_raw);
+                if func.value_type(src) == Some(TypeId::PTR) {
+                    ptr = src;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn hoist_same_block_div_before_rem(func: &mut Function) -> bool {
@@ -2452,5 +2840,274 @@ mod tests {
             None,
             "default_bb (also reachable from case_8) must NOT replace len with a constant"
         );
+    }
+
+    #[test]
+    fn gvn_intersects_diamond_merge_mem_state_with_rpo_child_ordering() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive: `merge` is created before branch arms so `dom.children(entry)` lists `merge`
+        // first; RPO sorting must visit both arms before `merge`, preserving the `idom` store
+        // across a disjoint stack store and a readonly call.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let ro_fn = mb.declare_function(
+                "ro_inspect",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(ro_fn);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let v = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[v]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(ro_fn)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "diamond_preserve",
+                vec![TypeId::PTR, TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let merge;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let cond = fb.param(1);
+                let other_slot = fb.create_slot(8, 8);
+                let entry = fb.create_block();
+                // Deliberately create `merge` before `then_bb` and `else_bb`.
+                merge = fb.create_block();
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let c42 = fb.const_int(TypeId::I64, 42);
+                fb.store(p, c42, 8);
+                fb.branch(cond, then_bb, else_bb);
+
+                fb.switch_to_block(then_bb);
+                let op = fb.addr_of_slot(other_slot);
+                let c77 = fb.const_int(TypeId::I64, 77);
+                fb.store(op, c77, 8);
+                let _ = fb.call(ro_fn, &[p], TypeId::I64, None, None);
+                fb.jump(merge);
+
+                fb.switch_to_block(else_bb);
+                fb.jump(merge);
+
+                fb.switch_to_block(merge);
+                let out = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(merge)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0,
+                "diamond merge must forward store across disjoint store + readonly call"
+            );
+
+            for cond_b in [false, true] {
+                let mut interp = wz_ir::Interpreter::new(&m, InterpConfig::default());
+                let buf = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+                let res = interp
+                    .run(fid, &[InterpValue::Ptr(buf), InterpValue::bool_val(cond_b)])
+                    .unwrap();
+                assert_eq!(res.status, wz_ir::InterpStatus::Returned(vec![InterpValue::i64(42)]));
+            }
+        }
+
+        // Negative: clobbering store or clobbering call in one branch must invalidate merge load.
+        for use_call in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let clobber = mb.declare_function(
+                "clobber_ptr",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(clobber);
+                let p = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c99 = fb.const_int(TypeId::I64, 99);
+                fb.store(p, c99, 8);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            mb.module_mut()
+                .defined_func_mut(clobber)
+                .unwrap()
+                .meta
+                .linkage = wz_ir::Linkage::Internal;
+
+            let fid = mb.declare_function(
+                "diamond_clobber",
+                vec![TypeId::PTR, TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let merge;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let cond = fb.param(1);
+                let entry = fb.create_block();
+                merge = fb.create_block();
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let c42 = fb.const_int(TypeId::I64, 42);
+                fb.store(p, c42, 8);
+                fb.branch(cond, then_bb, else_bb);
+
+                fb.switch_to_block(then_bb);
+                if use_call {
+                    fb.call(clobber, &[p], TypeId::VOID, None, None);
+                } else {
+                    let c99 = fb.const_int(TypeId::I64, 99);
+                    fb.store(p, c99, 8);
+                }
+                fb.jump(merge);
+
+                fb.switch_to_block(else_bb);
+                fb.jump(merge);
+
+                fb.switch_to_block(merge);
+                let out = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(merge)
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "diamond merge must NOT forward stale value across clobbering branch (use_call={use_call})"
+            );
+
+            for (cond_b, expected) in [(false, 42), (true, 99)] {
+                let mut interp = wz_ir::Interpreter::new(&m, InterpConfig::default());
+                let buf = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+                let res = interp
+                    .run(fid, &[InterpValue::Ptr(buf), InterpValue::bool_val(cond_b)])
+                    .unwrap();
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![InterpValue::i64(expected)])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gvn_preserves_only_nonescaping_heap_alloc_across_general_call() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        let build = |escape_to_sink: bool| -> (Module, wz_ir::FuncId) {
+            let mut mb = ModuleBuilder::new(target);
+            let alloc_fn = mb.declare_extern(
+                "__rust_alloc",
+                wz_ir::Signature::new(
+                    vec![TypeId::I64, TypeId::I64],
+                    vec![TypeId::PTR],
+                    CallingConv::C,
+                ),
+            );
+            let opaque_fn = mb.declare_extern(
+                "opaque_general_call",
+                wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+            );
+            let fid = mb.declare_function(
+                "heap_alloc_call_gvn",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let sink = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sz = fb.const_int(TypeId::I64, 16);
+                let align = fb.const_int(TypeId::I64, 8);
+                let p = fb
+                    .call(alloc_fn, &[sz, align], TypeId::PTR, None, None)
+                    .unwrap();
+                if escape_to_sink {
+                    fb.store(sink, p, 8);
+                }
+                let c42 = fb.const_int(TypeId::I64, 42);
+                fb.store(p, c42, 8);
+                fb.call(opaque_fn, &[], TypeId::VOID, None, None);
+                let v = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[v]);
+                fb.finish();
+            }
+            (mb.finish(), fid)
+        };
+
+        // Positive: non-escaping fresh allocation survives an opaque general call.
+        {
+            let (mut m, fid) = build(false);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                0,
+                "non-escaping heap alloc must forward store across opaque general call"
+            );
+        }
+
+        // Negative: escaped fresh allocation must NOT forward across an opaque general call.
+        {
+            let (mut m, fid) = build(true);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert_eq!(
+                f.block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                    .count(),
+                1,
+                "escaped heap alloc must NOT forward stale store across opaque general call"
+            );
+        }
     }
 }

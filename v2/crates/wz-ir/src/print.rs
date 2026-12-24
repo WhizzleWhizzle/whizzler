@@ -512,6 +512,11 @@ fn write_function(w: &mut String, module: &Module, func: &Function) -> core::fmt
         writeln!(w, "  value_range {vid}: [{}, {}]", range.lo, range.hi)?;
     }
 
+    // Optional parameter dereferenceability metadata
+    for &(param_idx, bytes, align) in &func.param_deref {
+        writeln!(w, "  param_deref {param_idx}: {bytes}, {align}")?;
+    }
+
     // Basic blocks
     for bb_idx in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bb_idx);

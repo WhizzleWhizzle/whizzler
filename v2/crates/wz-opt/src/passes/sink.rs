@@ -8,9 +8,12 @@ use wz_ir::{
     AsmOperandKind, BlockId, EhAux, Function, Inst, InstId, InstLink, Module, Opcode, ValueFlags,
     ValueId,
 };
+use wz_target::OptLevel;
 
 use crate::analysis::{CfgInfo, DomTree, LoopForest};
-use crate::passes::util::const_int_of;
+use crate::passes::util::{
+    const_int_of, for_each_inst_value_use, sign_extend_bits, value_use_counts,
+};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Sinks pure address materializations (`AddrOfGlobal`, `AddrOfSlot`, and constant-offset
@@ -28,10 +31,10 @@ impl FunctionPass for SinkColdDefsPass {
         &self,
         func: &mut Function,
         _module: Option<&Module>,
-        _cfg: &OptPipelineConfig,
+        opt_cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 2 {
+        if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -51,16 +54,24 @@ impl FunctionPass for SinkColdDefsPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
-
         let mut any_changed = false;
 
-        // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
-        // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
-        for _ in 0..4 {
-            if !sink_one_round(func, cfg, dom, loops) {
-                break;
+        if func.blocks.len() >= 2 {
+            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+
+            // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
+            // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
+            for _ in 0..4 {
+                if !sink_one_round(func, cfg, dom, loops) {
+                    break;
+                }
+                any_changed = true;
             }
+        }
+
+        if matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive)
+            && sink_ptr_offsets_past_loads(func)
+        {
             any_changed = true;
         }
 
@@ -69,6 +80,128 @@ impl FunctionPass for SinkColdDefsPass {
         } else {
             Ok(PreservedAnalyses::ALL)
         }
+    }
+}
+
+/// Intra-block sinking of `p_next = PtrOffset(p, imm9)` immediately after the last
+/// `Load(p)` / non-self `Store(p, v)` where `p` dies, enabling post-indexed addressing
+/// modes (`ldrb w, [x], #1`, `ldr x, [x], #8`) without changing the `InstId`/`ValueId`.
+fn sink_ptr_offsets_past_loads(func: &mut Function) -> bool {
+    let use_counts = value_use_counts(func);
+    let mut moved_any = false;
+    let mut candidates: Vec<InstId> = Vec::new();
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        candidates.clear();
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op != Opcode::PtrOffset || !inst.result.is_valid() {
+                continue;
+            }
+            let ops = func.inst_raw_operands(inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let off_val = ValueId::new(ops[1]);
+            let Some((raw, bits)) = const_int_of(func, off_val) else {
+                continue;
+            };
+            let off = sign_extend_bits(raw, bits);
+            if off != 0 && (-256..=255).contains(&off) {
+                candidates.push(iid);
+            }
+        }
+
+        for &p_next_id in &candidates {
+            let p_next_inst = func.insts[p_next_id.index()];
+            let p_next = p_next_inst.result;
+            let p = ValueId::new(func.inst_raw_operands(&p_next_inst)[0]);
+            if p == p_next || p.is_invalid() || p.index() >= use_counts.len() {
+                continue;
+            }
+            let total_uses_of_p = use_counts[p.index()];
+            if total_uses_of_p < 2 || total_uses_of_p == u32::MAX {
+                continue;
+            }
+
+            // Count `p` uses inside `p_next` itself (normally 1, since `ops[1]` is ConstInt).
+            let mut seen_p_uses: u32 = 0;
+            for_each_inst_value_use(func, &p_next_inst, |v| {
+                if v == p {
+                    seen_p_uses = seen_p_uses.saturating_add(1);
+                }
+            });
+            let mut last_load: Option<(InstId, u32)> = None;
+            let mut cur = func.inst_links[p_next_id.index()].next;
+            while cur.is_valid() {
+                let cinst = &func.insts[cur.index()];
+                if cinst.op.is_terminator()
+                    || matches!(
+                        cinst.op,
+                        Opcode::Call
+                            | Opcode::TailCall
+                            | Opcode::IndirectCall
+                            | Opcode::Invoke
+                            | Opcode::InlineAsm
+                            | Opcode::LandingPad
+                            | Opcode::CatchPad
+                            | Opcode::CleanupPad
+                    )
+                {
+                    break;
+                }
+                let mut uses_p_next = false;
+                let mut cur_p_uses: u32 = 0;
+                for_each_inst_value_use(func, cinst, |v| {
+                    if v == p_next {
+                        uses_p_next = true;
+                    }
+                    if v == p {
+                        cur_p_uses = cur_p_uses.saturating_add(1);
+                    }
+                });
+                if uses_p_next {
+                    break;
+                }
+                seen_p_uses = seen_p_uses.saturating_add(cur_p_uses);
+                let cops = func.inst_raw_operands(cinst);
+                let is_mem_on_p = cops.first().copied() == Some(p.raw())
+                    && (cinst.op == Opcode::Load
+                        || (cinst.op == Opcode::Store && cops.get(1).copied() != Some(p.raw())));
+                if is_mem_on_p {
+                    last_load = Some((cur, seen_p_uses));
+                }
+                cur = func.inst_links[cur.index()].next;
+            }
+
+            if let Some((target_load, uses_at_load)) = last_load
+                && uses_at_load == total_uses_of_p
+            {
+                move_inst_after(func, p_next_id, target_load);
+                moved_any = true;
+            }
+        }
+    }
+
+    moved_any
+}
+
+fn move_inst_after(func: &mut Function, inst_id: InstId, after: InstId) {
+    debug_assert_ne!(inst_id, after);
+    func.unlink_inst(inst_id);
+    let bb = func.inst_links[after.index()].block;
+    let next = func.inst_links[after.index()].next;
+    func.inst_links[inst_id.index()] = InstLink {
+        prev: after,
+        next,
+        block: bb,
+    };
+    func.inst_links[after.index()].next = inst_id;
+    if next.is_valid() {
+        func.inst_links[next.index()].prev = inst_id;
+    } else {
+        func.blocks[bb.index()].last_inst = inst_id;
     }
 }
 
@@ -479,7 +612,7 @@ fn for_each_safe_inst_use(func: &Function, inst: &Inst, mut f: impl FnMut(ValueI
 mod tests {
     use super::*;
     use wz_ir::{DataSection, ICmpPred, ModuleBuilder, TypeId, verify_module};
-    use wz_target::{CallingConv, OptLevel, TargetSpec};
+    use wz_target::{CallingConv, TargetSpec};
 
     #[test]
     fn sink_cold_defs_sinks_conditional_branch_addr_but_keeps_loop_spine_hoisted() {
@@ -611,5 +744,289 @@ mod tests {
             .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
             .expect("SinkColdDefsPass must succeed on SEH catchpad");
         verify_module(&module).expect("SEH module after SinkColdDefsPass must verify");
+    }
+
+    fn block_ops(func: &Function, bb: BlockId) -> Vec<Opcode> {
+        func.block_insts(bb)
+            .map(|iid| func.insts[iid.index()].op)
+            .collect()
+    }
+
+    #[test]
+    fn sink_ptr_offset_sinks_past_load_store_and_negative_imm9() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        // Case 1: sinks `p_next = PtrOffset(p, 8)` past `Load(p)`, preserving InstId/ValueId.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "sink_past_load",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let (bb0, p_next_val, load_val);
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let seed = fb.param(1);
+                bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                p_next_val = fb.ptr_offset(p, c8);
+                let _x = fb.add(seed, c8);
+                load_val = fb.load(p, TypeId::I64, 8);
+                let _y = fb.add(load_val, seed);
+                fb.ret(&[p_next_val]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let orig_def = module.defined_func(fid).unwrap().value_meta(p_next_val).unwrap().def;
+            let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            assert_eq!(f.value_meta(p_next_val).unwrap().def, orig_def);
+            let load_id = InstId::new(f.value_meta(load_val).unwrap().def);
+            let p_next_id = InstId::new(orig_def);
+            assert_eq!(
+                f.inst_links[load_id.index()].next,
+                p_next_id,
+                "PtrOffset must sit immediately after Load(p)"
+            );
+        }
+
+        // Case 2: sinks past the last of two Loads on `p`, and supports non-self `Store(p, v)`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "sink_past_two_loads_and_store",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (p_next_val, q_next_val, l2_val);
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let q = fb.param(1);
+                let val = fb.param(2);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let neg8 = fb.const_int(TypeId::I64, (-8i64 as u64) as u128);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                p_next_val = fb.ptr_offset(p, neg8);
+                q_next_val = fb.ptr_offset(q, c1);
+                let l1 = fb.load(p, TypeId::I64, 8);
+                l2_val = fb.load(p, TypeId::I64, 8);
+                fb.store(q, val, 1);
+                let p_i = fb.cast(Opcode::PtrToInt, p_next_val, TypeId::I64);
+                let q_i = fb.cast(Opcode::PtrToInt, q_next_val, TypeId::I64);
+                let s1 = fb.add(l1, l2_val);
+                let s2 = fb.add(p_i, q_i);
+                let out = fb.add(s1, s2);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            let l2_id = InstId::new(f.value_meta(l2_val).unwrap().def);
+            let p_next_id = InstId::new(f.value_meta(p_next_val).unwrap().def);
+            let q_next_id = InstId::new(f.value_meta(q_next_val).unwrap().def);
+            assert_eq!(f.inst_links[l2_id.index()].next, p_next_id);
+            let after_store = f.inst_links[q_next_id.index()].prev;
+            assert_eq!(f.insts[after_store.index()].op, Opcode::Store);
+        }
+    }
+
+    #[test]
+    fn sink_ptr_offset_negative_soundness_cases() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // 1. Base `p` used after `Load(p)` in same block -> must NOT sink.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "no_sink_base_used_after",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb0;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let pn = fb.ptr_offset(p, c8);
+                let v = fb.load(p, TypeId::I64, 8);
+                let pi = fb.cast(Opcode::PtrToInt, p, TypeId::I64);
+                let pni = fb.cast(Opcode::PtrToInt, pn, TypeId::I64);
+                let s = fb.add(v, pi);
+                let out = fb.add(s, pni);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let before = block_ops(module.defined_func(fid).unwrap(), bb0);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            assert_eq!(block_ops(module.defined_func(fid).unwrap(), bb0), before);
+        }
+
+        // 2. Base `p` used in another block's Phi -> must NOT sink.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "no_sink_base_used_in_phi",
+                vec![TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let bb0;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let _pn = fb.ptr_offset(p, c8);
+                let _v = fb.load(p, TypeId::I64, 8);
+                fb.jump(bb1);
+                fb.switch_to_block(bb1);
+                let (_, pv) = fb.phi(TypeId::PTR, &[(bb0, p)]);
+                fb.ret(&[pv]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let before = block_ops(module.defined_func(fid).unwrap(), bb0);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            assert_eq!(block_ops(module.defined_func(fid).unwrap(), bb0), before);
+        }
+
+        // 3. `p_next` is used before `Load(p)` -> must NOT sink past the use of `p_next`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "no_sink_past_p_next_use",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb0;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let pn = fb.ptr_offset(p, c1);
+                let p2 = fb.ptr_offset(pn, c1);
+                let v = fb.load(p, TypeId::I8, 1);
+                let v64 = fb.cast(Opcode::ZExt, v, TypeId::I64);
+                let p2i = fb.cast(Opcode::PtrToInt, p2, TypeId::I64);
+                let out = fb.add(v64, p2i);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let before = block_ops(module.defined_func(fid).unwrap(), bb0);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            assert_eq!(block_ops(module.defined_func(fid).unwrap(), bb0), before);
+        }
+
+        // 4. `Store(p, p)` stores base pointer itself -> must NOT sink.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "no_sink_self_store",
+                vec![TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let bb0;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let pn = fb.ptr_offset(p, c8);
+                fb.store(p, p, 8);
+                fb.ret(&[pn]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let before = block_ops(module.defined_func(fid).unwrap(), bb0);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            assert_eq!(block_ops(module.defined_func(fid).unwrap(), bb0), before);
+        }
+
+        // 5. Out-of-imm9 offset (256), zero offset, and OptLevel::Size -> must NOT sink.
+        for (off_bits, level) in [
+            (256u128, OptLevel::Default),
+            ((-257i64 as u64) as u128, OptLevel::Default),
+            (0u128, OptLevel::Default),
+            (8u128, OptLevel::Size),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "no_sink_offset_or_level",
+                vec![TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let bb0;
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let c = fb.const_int(TypeId::I64, off_bits);
+                let pn = fb.ptr_offset(p, c);
+                let _v = fb.load(p, TypeId::I64, 8);
+                fb.ret(&[pn]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let before = block_ops(module.defined_func(fid).unwrap(), bb0);
+            let level_cfg = OptPipelineConfig::for_level(level, target);
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &level_cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            assert_eq!(
+                block_ops(module.defined_func(fid).unwrap(), bb0),
+                before,
+                "must not sink for off={off_bits}, level={level:?}"
+            );
+        }
     }
 }

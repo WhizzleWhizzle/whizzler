@@ -245,6 +245,7 @@ impl<'a> Allocator<'a> {
                         RematKind::ConstInt(_)
                             | RematKind::ConstF32(_)
                             | RematKind::ConstF64(_)
+                            | RematKind::ConstVecByte(_)
                     )
                 )
             })
@@ -409,7 +410,12 @@ impl<'a> Allocator<'a> {
                     .fold(0u64, u64::saturating_add),
             );
             match vi.remat {
-                Some(RematKind::ConstInt(_) | RematKind::ConstF32(_) | RematKind::ConstF64(_)) => {
+                Some(
+                    RematKind::ConstInt(_)
+                    | RematKind::ConstF32(_)
+                    | RematKind::ConstF64(_)
+                    | RematKind::ConstVecByte(_),
+                ) => {
                     remat_scale = remat_scale.max(16);
                 }
                 Some(RematKind::StackSlotAddr(_)) => {
@@ -673,7 +679,10 @@ impl<'a> Allocator<'a> {
             for r in &b.ranges {
                 match self.a.vregs[r.vreg as usize].remat {
                     Some(
-                        RematKind::ConstInt(_) | RematKind::ConstF32(_) | RematKind::ConstF64(_),
+                        RematKind::ConstInt(_)
+                        | RematKind::ConstF32(_)
+                        | RematKind::ConstF64(_)
+                        | RematKind::ConstVecByte(_),
                     ) => {}
                     Some(_) => c_remat = false,
                     None => {

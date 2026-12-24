@@ -846,11 +846,15 @@ impl OptPipeline {
         if matches!(level, OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(
                 LicmPass,
-                vec![Box::new(InstCombinePass), Box::new(GvnPass)],
+                vec![
+                    Box::new(InstCombinePass),
+                    Box::new(SroaMem2RegPass),
+                    Box::new(GvnPass),
+                ],
             );
         } else {
             pipe.add_function_pass(LicmPass);
-            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass)]);
         }
         pipe.add_function_pass(NarrowCopiesPass);
         pipe.add_function_pass(CarriedValuesPass);
@@ -864,7 +868,10 @@ impl OptPipeline {
         if matches!(level, OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(PrefixScanPass, vec![Box::new(GvnPass)]);
             pipe.add_function_then_cleanup(FillMemsetPass, vec![Box::new(GvnPass)]);
-            pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(GvnPass)]);
+            pipe.add_function_then_cleanup(
+                InstCombinePass,
+                vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)],
+            );
         } else {
             pipe.add_function_pass(PrefixScanPass);
             pipe.add_function_pass(FillMemsetPass);
@@ -903,9 +910,16 @@ impl OptPipeline {
         pipe.add_function_pass(CfgSimplifyPass);
         pipe.add_function_pass(DseAdcePass);
         if level == OptLevel::Aggressive {
-            pipe.add_function_pass(InstCombinePass);
-            pipe.add_function_pass(GvnPass);
+            pipe.add_function_then_cleanup(
+                InstCombinePass,
+                vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)],
+            );
             pipe.add_function_pass(CfgSimplifyPass);
+        }
+        // Re-run TailRecPass after late inlining/CFG/DSE cleanup so newly exposed
+        // `Call (+ LifetimeEnd*); Return` sites become sibling `TailCall`s.
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_pass(TailRecPass);
         }
         if level == OptLevel::Aggressive {
             pipe.add_function_then_cleanup(
@@ -2457,8 +2471,7 @@ mod tests {
         let has_dirty_gated_trailing_gvn = arm_pipe.stages.iter().any(|s| match s {
             PipelineStage::FunctionThenCleanup { pass, cleanup } => {
                 pass.name() == "instcombine"
-                    && cleanup.len() == 1
-                    && cleanup[0].name() == "gvn"
+                    && cleanup.iter().any(|p| p.name() == "gvn")
             }
             _ => false,
         });
@@ -2506,7 +2519,7 @@ mod tests {
         for pass_name in ["prefix-scan", "fill-memset", "instcombine"] {
             let has_gvn_cleanup = post.stages.iter().any(|s| match s {
                 PipelineStage::FunctionThenCleanup { pass, cleanup } => {
-                    pass.name() == pass_name && cleanup.len() == 1 && cleanup[0].name() == "gvn"
+                    pass.name() == pass_name && cleanup.iter().any(|p| p.name() == "gvn")
                 }
                 _ => false,
             });

@@ -261,6 +261,7 @@ pub fn emit_function_with_opt(
 
     if !skip_opts {
         e.a.peephole_redundant_zext_w();
+        e.a.peephole_ushr_xtn_to_shrn();
         e.a.peephole_pair_ldst();
     }
 
@@ -356,62 +357,113 @@ impl Emitter<'_> {
             return 0;
         }
         let a = &mut self.a;
-        let win_pair_order = self.layout.os == Os::Windows;
-        let win_realign_csr = self.layout.os == Os::Windows
-            && self.layout.realign > 0
-            && self.layout.csr_size > 0;
-        a.emit(A64Inst::LoadStorePair {
-            op: PairOp::StpX,
-            rt: Gpr::FP,
-            rt2: Gpr::LR,
-            rn: Gpr::SP,
-            mode: PairMode::PreIndex,
-            offset: -16,
-        });
-        if !win_realign_csr {
-            a.emit(A64Inst::mov(Size::X, Gpr::FP, Gpr::SP));
-        }
-        for &(lo, hi) in &self.layout.gpr_pairs {
-            let (rt, rt2) = if win_pair_order {
-                (Gpr::new(lo), Gpr::new(hi))
-            } else {
-                (Gpr::new(hi), Gpr::new(lo))
-            };
+        if crate::unwind::uses_parallel_frame(self.layout) {
+            let csr = self.layout.csr_size;
+            let frame_rec_and_csr = 16 + csr;
+            a.emit(A64Inst::add_imm(
+                AddSubOp::Sub,
+                Size::X,
+                Gpr::SP,
+                Gpr::SP,
+                frame_rec_and_csr as u16,
+            ));
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::StpX,
-                rt,
-                rt2,
+                rt: Gpr::FP,
+                rt2: Gpr::LR,
                 rn: Gpr::SP,
-                mode: PairMode::PreIndex,
-                offset: -16,
+                mode: PairMode::Offset,
+                offset: csr as i16,
             });
-        }
-        for &(lo, hi) in &self.layout.fpr_pairs {
-            let (rt, rt2) = if win_pair_order {
-                (VReg::new(lo), VReg::new(hi))
-            } else {
-                (VReg::new(hi), VReg::new(lo))
-            };
-            a.emit(A64Inst::LoadStorePairFp {
-                load: false,
-                size: FpMemSize::D,
-                rt,
-                rt2,
-                rn: Gpr::SP,
-                mode: PairMode::PreIndex,
-                offset: -16,
-            });
-        }
-        if win_realign_csr {
-            // Establish `x29 = sp + csr_size` (pointing at `[caller_x29, x30]`) after CSR pushes
-            // so Windows `.xdata` `ADD_FP` restores `sp = x29 - csr_size` before popping CSRs.
             a.emit(A64Inst::add_imm(
                 AddSubOp::Add,
                 Size::X,
                 Gpr::FP,
                 Gpr::SP,
-                self.layout.csr_size as u16,
+                csr as u16,
             ));
+            let n_gpr = self.layout.gpr_pairs.len();
+            for (k, &(lo, hi)) in self.layout.gpr_pairs.iter().enumerate() {
+                let off = csr - 16 * (k as u32 + 1);
+                a.emit(A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::new(hi),
+                    rt2: Gpr::new(lo),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+            }
+            for (m, &(lo, hi)) in self.layout.fpr_pairs.iter().enumerate() {
+                let off = csr - 16 * ((n_gpr + m) as u32 + 1);
+                a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::D,
+                    rt: VReg::new(hi),
+                    rt2: VReg::new(lo),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+            }
+        } else {
+            let win_pair_order = self.layout.os == Os::Windows;
+            let win_realign_csr = self.layout.os == Os::Windows
+                && self.layout.realign > 0
+                && self.layout.csr_size > 0;
+            a.emit(A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: Gpr::FP,
+                rt2: Gpr::LR,
+                rn: Gpr::SP,
+                mode: PairMode::PreIndex,
+                offset: -16,
+            });
+            if !win_realign_csr {
+                a.emit(A64Inst::mov(Size::X, Gpr::FP, Gpr::SP));
+            }
+            for &(lo, hi) in &self.layout.gpr_pairs {
+                let (rt, rt2) = if win_pair_order {
+                    (Gpr::new(lo), Gpr::new(hi))
+                } else {
+                    (Gpr::new(hi), Gpr::new(lo))
+                };
+                a.emit(A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt,
+                    rt2,
+                    rn: Gpr::SP,
+                    mode: PairMode::PreIndex,
+                    offset: -16,
+                });
+            }
+            for &(lo, hi) in &self.layout.fpr_pairs {
+                let (rt, rt2) = if win_pair_order {
+                    (VReg::new(lo), VReg::new(hi))
+                } else {
+                    (VReg::new(hi), VReg::new(lo))
+                };
+                a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::D,
+                    rt,
+                    rt2,
+                    rn: Gpr::SP,
+                    mode: PairMode::PreIndex,
+                    offset: -16,
+                });
+            }
+            if win_realign_csr {
+                // Establish `x29 = sp + csr_size` (pointing at `[caller_x29, x30]`) after CSR pushes
+                // so Windows `.xdata` `ADD_FP` restores `sp = x29 - csr_size` before popping CSRs.
+                a.emit(A64Inst::add_imm(
+                    AddSubOp::Add,
+                    Size::X,
+                    Gpr::FP,
+                    Gpr::SP,
+                    self.layout.csr_size as u16,
+                ));
+            }
         }
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
@@ -517,52 +569,95 @@ impl Emitter<'_> {
             return None;
         }
         let a = &mut self.a;
-        let win_pair_order = self.layout.os == Os::Windows;
         let csr = self.layout.csr_size;
-        if csr == 0 {
-            a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
-        } else {
+        if crate::unwind::uses_parallel_frame(self.layout) {
             a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
-        }
-        for &(lo, hi) in self.layout.fpr_pairs.iter().rev() {
-            let (rt, rt2) = if win_pair_order {
-                (VReg::new(lo), VReg::new(hi))
-            } else {
-                (VReg::new(hi), VReg::new(lo))
-            };
-            a.emit(A64Inst::LoadStorePairFp {
-                load: true,
-                size: FpMemSize::D,
-                rt,
-                rt2,
-                rn: Gpr::SP,
-                mode: PairMode::PostIndex,
-                offset: 16,
-            });
-        }
-        for &(lo, hi) in self.layout.gpr_pairs.iter().rev() {
-            let (rt, rt2) = if win_pair_order {
-                (Gpr::new(lo), Gpr::new(hi))
-            } else {
-                (Gpr::new(hi), Gpr::new(lo))
-            };
+            let n_gpr = self.layout.gpr_pairs.len();
+            for (m, &(lo, hi)) in self.layout.fpr_pairs.iter().enumerate().rev() {
+                let off = csr - 16 * ((n_gpr + m) as u32 + 1);
+                a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::D,
+                    rt: VReg::new(hi),
+                    rt2: VReg::new(lo),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+            }
+            for (k, &(lo, hi)) in self.layout.gpr_pairs.iter().enumerate().rev() {
+                let off = csr - 16 * (k as u32 + 1);
+                a.emit(A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::new(hi),
+                    rt2: Gpr::new(lo),
+                    rn: Gpr::SP,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+            }
             a.emit(A64Inst::LoadStorePair {
                 op: PairOp::LdpX,
-                rt,
-                rt2,
+                rt: Gpr::FP,
+                rt2: Gpr::LR,
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: csr as i16,
+            });
+            a.emit(A64Inst::add_imm(
+                AddSubOp::Add,
+                Size::X,
+                Gpr::SP,
+                Gpr::SP,
+                (16 + csr) as u16,
+            ));
+        } else {
+            let win_pair_order = self.layout.os == Os::Windows;
+            if csr == 0 {
+                a.emit(A64Inst::mov(Size::X, Gpr::SP, Gpr::FP));
+            } else {
+                a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::FP, csr as u16));
+            }
+            for &(lo, hi) in self.layout.fpr_pairs.iter().rev() {
+                let (rt, rt2) = if win_pair_order {
+                    (VReg::new(lo), VReg::new(hi))
+                } else {
+                    (VReg::new(hi), VReg::new(lo))
+                };
+                a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::D,
+                    rt,
+                    rt2,
+                    rn: Gpr::SP,
+                    mode: PairMode::PostIndex,
+                    offset: 16,
+                });
+            }
+            for &(lo, hi) in self.layout.gpr_pairs.iter().rev() {
+                let (rt, rt2) = if win_pair_order {
+                    (Gpr::new(lo), Gpr::new(hi))
+                } else {
+                    (Gpr::new(hi), Gpr::new(lo))
+                };
+                a.emit(A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt,
+                    rt2,
+                    rn: Gpr::SP,
+                    mode: PairMode::PostIndex,
+                    offset: 16,
+                });
+            }
+            a.emit(A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: Gpr::FP,
+                rt2: Gpr::LR,
                 rn: Gpr::SP,
                 mode: PairMode::PostIndex,
                 offset: 16,
             });
         }
-        a.emit(A64Inst::LoadStorePair {
-            op: PairOp::LdpX,
-            rt: Gpr::FP,
-            rt2: Gpr::LR,
-            rn: Gpr::SP,
-            mode: PairMode::PostIndex,
-            offset: 16,
-        });
         if self.layout.shrink_wrap.is_some() {
             Some(ep_lbl)
         } else {
@@ -734,6 +829,26 @@ impl Emitter<'_> {
             RematKind::ConstInt(v) => self.imm(gpr(dst), v),
             RematKind::ConstF32(b) => self.fconst(vreg(dst), FpSize::S, u64::from(b)),
             RematKind::ConstF64(b) => self.fconst(vreg(dst), FpSize::D, b),
+            RematKind::ConstVecByte(b) => {
+                let rd = vreg(dst);
+                if b == 0 {
+                    self.a.emit(A64Inst::VecMovi {
+                        arr: VArr::D2,
+                        rd,
+                        imm8: 0,
+                        shift: 0,
+                        invert: false,
+                    });
+                } else {
+                    self.a.emit(A64Inst::VecMovi {
+                        arr: VArr::B16,
+                        rd,
+                        imm8: b,
+                        shift: 0,
+                        invert: false,
+                    });
+                }
+            }
             RematKind::StackSlotAddr(i) => {
                 let (obj, addend) = self.vc.remat_tables.frame[i as usize];
                 self.frame_addr(gpr(dst), obj, addend);
@@ -3030,30 +3145,81 @@ fn can_cross_for_post_index(vc: &VCode, alloc: &AllocOutput, k: usize, target_rn
     )
 }
 
+fn is_post_index_barrier(kind: &MKind) -> bool {
+    matches!(
+        kind,
+        MKind::Call { .. }
+            | MKind::TailCall { .. }
+            | MKind::Invoke { .. }
+            | MKind::InlineAsm(_)
+            | MKind::Ret
+            | MKind::Jump { .. }
+            | MKind::BrFlags { .. }
+            | MKind::BrZero { .. }
+            | MKind::BrBit { .. }
+            | MKind::SwitchChain { .. }
+            | MKind::JumpTable { .. }
+            | MKind::Trap { .. }
+            | MKind::InlineCopy { .. }
+            | MKind::InlineCopyDyn { .. }
+            | MKind::InlineFill { .. }
+            | MKind::InlineFillDyn { .. }
+            | MKind::Tlv { .. }
+            | MKind::AtomicRmwLlsc { .. }
+            | MKind::AtomicCasLlsc { .. }
+            | MKind::AtomicCas128Lse { .. }
+            | MKind::AtomicCas128Llsc { .. }
+            | MKind::AtomicLoad128Lse2 { .. }
+            | MKind::AtomicLoad128Llsc { .. }
+            | MKind::AtomicStore128Llsc { .. }
+            | MKind::AtomicRmw128Llsc { .. }
+    )
+}
+
 fn compute_post_index_fusion(vc: &VCode, alloc: &AllocOutput) -> PostIndexPlan {
     let n = vc.insts.len();
     let mut post_index = vec![None; n];
     let mut skip_inst = vec![false; n];
 
-    // 1. Intra-block fusion: `ldr/str Rt, [Rn, #0]` immediately followed by `add/sub Rn, Rn, #imm9`.
+    // 1. Intra-block fusion: `ldr/str Rt, [Rn, #0]` followed by `add/sub Rn, Rn, #imm9`
+    //    (allowing intervening instructions that do not touch `Rn` and are not barriers).
     for blk in &vc.blocks {
-        let mut i = blk.start as usize;
+        let start = blk.start as usize;
         let end = blk.end as usize;
-        while i + 1 < end {
-            if let Some(rn) = extract_zero_mem(vc, alloc, i)
-                && let Some((add_rn, delta)) = extract_inplace_addsub(vc, alloc, i + 1)
-                && rn == add_rn
-                && alloc.edits_at(InstPoint::def_pt(Inst(i as u32))).is_empty()
-                && alloc
-                    .edits_at(InstPoint::use_pt(Inst((i + 1) as u32)))
-                    .is_empty()
-            {
-                post_index[i] = Some(delta);
-                skip_inst[i + 1] = true;
-                i += 2;
+        for i in start..end {
+            if post_index[i].is_some() || skip_inst[i] {
                 continue;
             }
-            i += 1;
+            let Some(rn) = extract_zero_mem(vc, alloc, i) else {
+                continue;
+            };
+            let i_inst = Inst(i as u32);
+            if edits_touch_gpr(alloc, InstPoint::def_pt(i_inst), rn) {
+                continue;
+            }
+            let rn_preg = crate::regs::px(rn.index());
+            for j in (i + 1)..end {
+                if post_index[j].is_some() || skip_inst[j] {
+                    break;
+                }
+                let j_inst = Inst(j as u32);
+                if let Some((add_rn, delta)) = extract_inplace_addsub(vc, alloc, j)
+                    && rn == add_rn
+                {
+                    if !edits_touch_gpr(alloc, InstPoint::use_pt(j_inst), rn) {
+                        post_index[i] = Some(delta);
+                        skip_inst[j] = true;
+                    }
+                    break;
+                }
+                if is_post_index_barrier(&vc.insts[j].kind)
+                    || alloc.inst_allocs(j_inst).contains(&rn_preg)
+                    || edits_touch_gpr(alloc, InstPoint::use_pt(j_inst), rn)
+                    || edits_touch_gpr(alloc, InstPoint::def_pt(j_inst), rn)
+                {
+                    break;
+                }
+            }
         }
     }
 
@@ -3380,6 +3546,341 @@ fn try_build_pair(c1: PairCand, c2: PairCand) -> Option<A64Inst> {
     }
 }
 
+const LDP_STP_WINDOW: usize = 6;
+
+#[derive(Default)]
+struct InstEffects {
+    gpr_reads: u32,
+    gpr_writes: u32,
+    fp_reads: u32,
+    fp_writes: u32,
+    reads_mem: bool,
+    writes_mem: bool,
+    /// When the instruction is a non-volatile single-register store with a
+    /// resolved `(base, byte_offset, byte_size)`, records it for disjoint-store checks.
+    store_range: Option<(Gpr, i64, i64)>,
+}
+
+impl InstEffects {
+    fn read_gpr(&mut self, r: Gpr) {
+        if !r.is_zr() {
+            self.gpr_reads |= 1u32 << r.index();
+        }
+    }
+
+    fn write_gpr(&mut self, r: Gpr) {
+        if !r.is_zr() {
+            self.gpr_writes |= 1u32 << r.index();
+        }
+    }
+
+    fn read_fp(&mut self, r: VReg) {
+        self.fp_reads |= 1u32 << r.hw();
+    }
+
+    fn write_fp(&mut self, r: VReg) {
+        self.fp_writes |= 1u32 << r.hw();
+    }
+
+    fn reads_pair_reg(&self, r: PairReg) -> bool {
+        match r {
+            PairReg::Gpr(g) => !g.is_zr() && (self.gpr_reads & (1u32 << g.index())) != 0,
+            PairReg::Fp(v) => (self.fp_reads & (1u32 << v.hw())) != 0,
+        }
+    }
+
+    fn writes_pair_reg(&self, r: PairReg) -> bool {
+        match r {
+            PairReg::Gpr(g) => !g.is_zr() && (self.gpr_writes & (1u32 << g.index())) != 0,
+            PairReg::Fp(v) => (self.fp_writes & (1u32 << v.hw())) != 0,
+        }
+    }
+
+    fn writes_gpr(&self, g: Gpr) -> bool {
+        !g.is_zr() && (self.gpr_writes & (1u32 << g.index())) != 0
+    }
+
+    fn is_disjoint_store_from(&self, base: Gpr, off: i64, size: i64) -> bool {
+        if self.reads_mem || !self.writes_mem {
+            return false;
+        }
+        let Some((sbase, soff, ssize)) = self.store_range else {
+            return false;
+        };
+        if sbase != base || size <= 0 || ssize <= 0 {
+            return false;
+        }
+        let (Some(end1), Some(end2)) = (off.checked_add(size), soff.checked_add(ssize)) else {
+            return false;
+        };
+        end1 <= soff || end2 <= off
+    }
+}
+
+/// Conservatively summarizes register and memory effects of instruction `k`.
+/// Returns `None` for any control-flow, barrier, atomic, call, inline-asm, pair,
+/// or unrecognized instruction so windowed `ldp`/`stp` pairing stops immediately.
+fn extract_inst_effects(
+    vc: &VCode,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    k: usize,
+) -> Option<InstEffects> {
+    let vi = &vc.insts[k];
+    let allocs = alloc.inst_allocs(Inst(k as u32));
+    let mut eff = InstEffects::default();
+    match &vi.kind {
+        MKind::Nop => Some(eff),
+        MKind::Const { .. } => {
+            eff.write_gpr(gpr(allocs[0]));
+            Some(eff)
+        }
+        MKind::FConst { .. } | MKind::VConst { .. } => {
+            eff.write_fp(vreg(allocs[0]));
+            // Literal-pool emission reads read-only memory.
+            eff.reads_mem = true;
+            Some(eff)
+        }
+        MKind::FrameAddr { .. } => {
+            eff.read_gpr(Gpr::SP);
+            eff.write_gpr(gpr(allocs[0]));
+            Some(eff)
+        }
+        MKind::SymAddr { got, .. } => {
+            eff.write_gpr(gpr(allocs[0]));
+            eff.reads_mem = *got;
+            Some(eff)
+        }
+        MKind::Mem {
+            load,
+            op,
+            base,
+            off,
+            volatile,
+            zero,
+        } => {
+            if *volatile {
+                return None;
+            }
+            let reg_rn = (*base == MBase::Reg).then(|| gpr(allocs[usize::from(!*zero)]));
+            let (rn, resolved_off) = resolve_mem_base(layout, *base, *off, reg_rn);
+            eff.read_gpr(rn);
+            eff.reads_mem = *load;
+            eff.writes_mem = !*load;
+            if !*load && !rn.is_zr() {
+                eff.store_range = Some((rn, resolved_off, i64::from(op.bytes())));
+            }
+            if !*zero {
+                match op {
+                    MemOp::Int(_) => {
+                        let rt = gpr(allocs[0]);
+                        if *load {
+                            eff.write_gpr(rt);
+                        } else {
+                            eff.read_gpr(rt);
+                        }
+                    }
+                    MemOp::Fp(_) => {
+                        let rt = vreg(allocs[0]);
+                        if *load {
+                            eff.write_fp(rt);
+                        } else {
+                            eff.read_fp(rt);
+                        }
+                    }
+                }
+            }
+            Some(eff)
+        }
+        MKind::Real(t) => {
+            let g = |r: Gpr| gpr(allocs[r.index() as usize]);
+            let v = |r: VReg| vreg(allocs[r.hw() as usize]);
+            let inst = map_regs(t, &g, &v);
+            use A64Inst as I;
+            match inst {
+                I::Nop | I::Hint { .. } => Some(eff),
+                I::AddSubImm { rd, rn, .. }
+                | I::LogicalImm { rd, rn, .. }
+                | I::DataProc1 { rd, rn, .. }
+                | I::Bitfield { rd, rn, .. } => {
+                    eff.read_gpr(rn);
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::AddSubShifted { rd, rn, rm, .. }
+                | I::AddSubExtended { rd, rn, rm, .. }
+                | I::AddSubCarry { rd, rn, rm, .. }
+                | I::LogicalShifted { rd, rn, rm, .. }
+                | I::DataProc2 { rd, rn, rm, .. }
+                | I::Extr { rd, rn, rm, .. }
+                | I::CondSelect { rd, rn, rm, .. } => {
+                    eff.read_gpr(rn);
+                    eff.read_gpr(rm);
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::DataProc3 { rd, rn, rm, ra, .. } => {
+                    eff.read_gpr(rn);
+                    eff.read_gpr(rm);
+                    eff.read_gpr(ra);
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::MovWide { op, rd, .. } => {
+                    if op == crate::enc::MovWideOp::Movk {
+                        eff.read_gpr(rd);
+                    }
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::Adr { rd, .. } | I::Adrp { rd, .. } => {
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::CondCompare { rn, rhs, .. } => {
+                    eff.read_gpr(rn);
+                    if let CcmpRhs::Reg(rm) = rhs {
+                        eff.read_gpr(rm);
+                    }
+                    Some(eff)
+                }
+                I::LoadStore { op, rt, rn, mode } => {
+                    let off = match mode {
+                        AddrMode::Scaled(u) => i64::from(u),
+                        AddrMode::Unscaled(s) => i64::from(s),
+                        _ => return None,
+                    };
+                    let load = matches!(
+                        op,
+                        LdStOp::Ldrb
+                            | LdStOp::Ldrh
+                            | LdStOp::LdrW
+                            | LdStOp::LdrX
+                            | LdStOp::LdrsbW
+                            | LdStOp::LdrsbX
+                            | LdStOp::LdrshW
+                            | LdStOp::LdrshX
+                            | LdStOp::Ldrsw
+                    );
+                    eff.read_gpr(rn);
+                    eff.reads_mem = load;
+                    eff.writes_mem = !load;
+                    if load {
+                        eff.write_gpr(rt);
+                    } else {
+                        eff.read_gpr(rt);
+                        if !rn.is_zr() {
+                            eff.store_range = Some((rn, off, 1i64 << op.log2()));
+                        }
+                    }
+                    Some(eff)
+                }
+                I::LoadStoreFp {
+                    load,
+                    size,
+                    rt,
+                    rn,
+                    mode,
+                } => {
+                    let off = match mode {
+                        AddrMode::Scaled(u) => i64::from(u),
+                        AddrMode::Unscaled(s) => i64::from(s),
+                        _ => return None,
+                    };
+                    eff.read_gpr(rn);
+                    eff.reads_mem = load;
+                    eff.writes_mem = !load;
+                    if load {
+                        eff.write_fp(rt);
+                    } else {
+                        eff.read_fp(rt);
+                        if !rn.is_zr() {
+                            eff.store_range = Some((rn, off, i64::from(size.bytes())));
+                        }
+                    }
+                    Some(eff)
+                }
+                I::FpUnary { rd, rn, .. }
+                | I::FpCvt { rd, rn, .. }
+                | I::VecUnary { rd, rn, .. }
+                | I::VecAcross { rd, rn, .. }
+                | I::VecShiftImm { rd, rn, .. }
+                | I::VecDupElement { rd, rn, .. } => {
+                    eff.read_fp(rn);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecInsElement { rd, rn, .. } => {
+                    eff.read_fp(rn);
+                    eff.read_fp(rd);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::FpBinary { rd, rn, rm, .. }
+                | I::FpCsel { rd, rn, rm, .. }
+                | I::VecExt { rd, rn, rm, .. } => {
+                    eff.read_fp(rn);
+                    eff.read_fp(rm);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecBinary { op, rd, rn, rm, .. } => {
+                    eff.read_fp(rn);
+                    eff.read_fp(rm);
+                    if matches!(op, VecBinOp::Mla | VecBinOp::Mls) {
+                        eff.read_fp(rd);
+                    }
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::FpTernary { rd, rn, rm, ra, .. } => {
+                    eff.read_fp(rn);
+                    eff.read_fp(rm);
+                    eff.read_fp(ra);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::FpCmp { rn, rm, .. } => {
+                    eff.read_fp(rn);
+                    if let Some(r) = rm {
+                        eff.read_fp(r);
+                    }
+                    Some(eff)
+                }
+                I::FpMovImm { rd, .. } | I::VecMovi { rd, .. } | I::VecFmovImm { rd, .. } => {
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::FmovToGpr { rd, rn, .. }
+                | I::FmovToGprHigh { rd, rn }
+                | I::FpToInt { rd, rn, .. }
+                | I::VecUmov { rd, rn, .. }
+                | I::VecSmov { rd, rn, .. } => {
+                    eff.read_fp(rn);
+                    eff.write_gpr(rd);
+                    Some(eff)
+                }
+                I::FmovFromGpr { rd, rn, .. }
+                | I::FmovFromGprHigh { rd, rn }
+                | I::IntToFp { rd, rn, .. }
+                | I::VecDupGpr { rd, rn, .. } => {
+                    eff.read_gpr(rn);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecInsGpr { rd, rn, .. } => {
+                    eff.read_gpr(rn);
+                    eff.read_fp(rd);
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn compute_ldp_stp_pairing(
     vc: &VCode,
     alloc: &AllocOutput,
@@ -3389,27 +3890,88 @@ fn compute_ldp_stp_pairing(
     let n = vc.insts.len();
     let mut pair_inst = vec![None; n];
     for blk in &vc.blocks {
-        let mut i = blk.start as usize;
         let end = blk.end as usize;
-        while i + 1 < end {
-            if pi_plan.post_index[i].is_none()
-                && pi_plan.post_index[i + 1].is_none()
-                && !pi_plan.skip_inst[i]
-                && !pi_plan.skip_inst[i + 1]
-                && alloc.edits_at(InstPoint::def_pt(Inst(i as u32))).is_empty()
-                && alloc
-                    .edits_at(InstPoint::use_pt(Inst((i + 1) as u32)))
-                    .is_empty()
-                && let Some(c1) = extract_pair_cand(vc, alloc, layout, i)
-                && let Some(c2) = extract_pair_cand(vc, alloc, layout, i + 1)
-                && let Some(inst) = try_build_pair(c1, c2)
+        for i in (blk.start as usize)..end {
+            if pair_inst[i].is_some()
+                || pi_plan.post_index[i].is_some()
+                || pi_plan.skip_inst[i]
+                || !alloc.edits_at(InstPoint::def_pt(Inst(i as u32))).is_empty()
             {
-                pair_inst[i] = Some(inst);
-                pi_plan.skip_inst[i + 1] = true;
-                i += 2;
                 continue;
             }
-            i += 1;
+            let Some(c1) = extract_pair_cand(vc, alloc, layout, i) else {
+                continue;
+            };
+            let mut between = InstEffects::default();
+            let mut all_stores_disjoint_from_c1 = true;
+            let scan_end = end.min(i + LDP_STP_WINDOW);
+            for j in (i + 1)..scan_end {
+                if pair_inst[j].is_some()
+                    || pi_plan.post_index[j].is_some()
+                    || pi_plan.skip_inst[j]
+                    || !alloc.edits_at(InstPoint::use_pt(Inst(j as u32))).is_empty()
+                {
+                    break;
+                }
+                if let Some(c2) = extract_pair_cand(vc, alloc, layout, j)
+                    && let Some(inst) = try_build_pair(c1, c2)
+                {
+                    if c1.load {
+                        // Load pairing hoists `j` up to `i`: forbid intervening stores,
+                        // writes to `base`, and any WAR/WAW hazard on `rt2`.
+                        if !between.writes_mem
+                            && !between.writes_gpr(c1.rn)
+                            && !between.reads_pair_reg(c2.rt)
+                            && !between.writes_pair_reg(c2.rt)
+                        {
+                            pair_inst[i] = Some(inst);
+                            pi_plan.skip_inst[j] = true;
+                            break;
+                        }
+                    } else {
+                        // Store pairing sinks `i` down to `j`: forbid intervening loads,
+                        // non-disjoint stores, writes to `base`, and writes to `rt1`.
+                        if !between.reads_mem
+                            && all_stores_disjoint_from_c1
+                            && !between.writes_gpr(c1.rn)
+                            && !between.writes_pair_reg(c1.rt)
+                        {
+                            if j == i + 1 {
+                                pair_inst[i] = Some(inst);
+                                pi_plan.skip_inst[j] = true;
+                            } else {
+                                pair_inst[j] = Some(inst);
+                                pi_plan.skip_inst[i] = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !alloc.edits_at(InstPoint::def_pt(Inst(j as u32))).is_empty() {
+                    break;
+                }
+                let Some(eff) = extract_inst_effects(vc, alloc, layout, j) else {
+                    break;
+                };
+                between.gpr_reads |= eff.gpr_reads;
+                between.gpr_writes |= eff.gpr_writes;
+                between.fp_reads |= eff.fp_reads;
+                between.fp_writes |= eff.fp_writes;
+                between.reads_mem |= eff.reads_mem;
+                between.writes_mem |= eff.writes_mem;
+                if eff.writes_mem && !eff.is_disjoint_store_from(c1.rn, c1.off, c1.kind.bytes()) {
+                    all_stores_disjoint_from_c1 = false;
+                }
+                if between.writes_gpr(c1.rn)
+                    || (c1.load && between.writes_mem)
+                    || (!c1.load
+                        && (between.reads_mem
+                            || !all_stores_disjoint_from_c1
+                            || between.writes_pair_reg(c1.rt)))
+                {
+                    break;
+                }
+            }
         }
     }
     pair_inst
@@ -3759,5 +4321,272 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    fn run_pairing(
+        insts: Vec<(MKind, Vec<PReg>)>,
+        edits: Vec<PlacedEdit>,
+    ) -> (Vec<Option<A64Inst>>, Vec<bool>, Vec<u32>) {
+        let mut vc = VCode::default();
+        let mut inst_op_start = Vec::with_capacity(insts.len() + 1);
+        let mut allocs = Vec::new();
+        for (kind, regs) in insts {
+            inst_op_start.push(allocs.len() as u32);
+            let ops_len = regs.len() as u16;
+            allocs.extend(regs);
+            vc.insts.push(crate::vcode::VInst {
+                kind,
+                ops_start: 0,
+                ops_len,
+                is_call: false,
+                is_move: None,
+                ir_inst: None,
+            });
+        }
+        inst_op_start.push(allocs.len() as u32);
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: vc.insts.len() as u32,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc = AllocOutput {
+            inst_op_start,
+            allocs,
+            edits,
+            ..AllocOutput::default()
+        };
+        let layout = FrameLayout::default();
+        let mut pi_plan = PostIndexPlan {
+            post_index: vec![None; vc.insts.len()],
+            skip_inst: vec![false; vc.insts.len()],
+        };
+        let pair_inst = compute_ldp_stp_pairing(&vc, &alloc, &layout, &mut pi_plan);
+        let mut e = Emitter {
+            a: Assembler::new(),
+            vc: &vc,
+            alloc: &alloc,
+            layout: &layout,
+            format: ObjectFormat::MachO,
+            labels: Vec::new(),
+            resolved_target: Vec::new(),
+            next_emitted: Vec::new(),
+            invoke_sites: Vec::new(),
+            epilog_labels: Vec::new(),
+            slow_epilog_spans: Vec::new(),
+            post_index: pi_plan.post_index.clone(),
+            pair_inst: pair_inst.clone(),
+            has_jump_table: false,
+        };
+        for (i, &skipped) in pi_plan.skip_inst.iter().enumerate() {
+            if !skipped {
+                if let Some(paired) = e.pair_inst[i] {
+                    e.a.emit(paired);
+                } else {
+                    e.inst(i, 0).expect("emit inst");
+                }
+            }
+        }
+        let asm = e.a.finish().expect("asm finish");
+        let words = asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        (pair_inst, pi_plan.skip_inst, words)
+    }
+
+    fn ldr_x(off: i64, rt: u8, rn: u8) -> (MKind, Vec<PReg>) {
+        (
+            MKind::Mem {
+                load: true,
+                op: MemOp::Int(LdStOp::LdrX),
+                base: MBase::Reg,
+                off,
+                volatile: false,
+                zero: false,
+            },
+            vec![px(rt), px(rn)],
+        )
+    }
+
+    fn str_x(off: i64, rt: u8, rn: u8) -> (MKind, Vec<PReg>) {
+        (
+            MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrX),
+                base: MBase::Reg,
+                off,
+                volatile: false,
+                zero: false,
+            },
+            vec![px(rt), px(rn)],
+        )
+    }
+
+    fn add_imm_x(rd: u8, rn: u8, imm: u16) -> (MKind, Vec<PReg>) {
+        (
+            MKind::Real(A64Inst::add_imm(
+                AddSubOp::Add,
+                Size::X,
+                Gpr::new(0),
+                Gpr::new(1),
+                imm,
+            )),
+            vec![px(rd), px(rn)],
+        )
+    }
+
+    #[test]
+    fn windowed_ldp_stp_pairs_across_pure_alu_and_disjoint_stores() {
+        // Positive load: `ldr x0, [x8, #0]; add x2, x2, #1; ldr x1, [x8, #8]`
+        // -> `ldp x0, x1, [x8, #0]; add x2, x2, #1`
+        let (pairs, skips, words) =
+            run_pairing(vec![ldr_x(0, 0, 8), add_imm_x(2, 2, 1), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs[0].is_some() && skips[2] && !skips[0] && !skips[1]);
+        assert_eq!(
+            words,
+            vec![
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: Gpr::new(0),
+                    rt2: Gpr::new(1),
+                    rn: Gpr::new(8),
+                    mode: PairMode::Offset,
+                    offset: 0,
+                }),
+                encode(&A64Inst::add_imm(
+                    AddSubOp::Add,
+                    Size::X,
+                    Gpr::new(2),
+                    Gpr::new(2),
+                    1,
+                )),
+            ]
+        );
+
+        // Positive store: `str x0, [x8, #0]; add x2, x2, #1; str x1, [x8, #8]`
+        // -> `add x2, x2, #1; stp x0, x1, [x8, #0]`
+        let (pairs, skips, words) =
+            run_pairing(vec![str_x(0, 0, 8), add_imm_x(2, 2, 1), str_x(8, 1, 8)], vec![]);
+        assert!(pairs[2].is_some() && skips[0] && !skips[1] && !skips[2]);
+        assert_eq!(
+            words,
+            vec![
+                encode(&A64Inst::add_imm(
+                    AddSubOp::Add,
+                    Size::X,
+                    Gpr::new(2),
+                    Gpr::new(2),
+                    1,
+                )),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::new(0),
+                    rt2: Gpr::new(1),
+                    rn: Gpr::new(8),
+                    mode: PairMode::Offset,
+                    offset: 0,
+                }),
+            ]
+        );
+
+        // Positive store across a provably disjoint store on the same base `[x8, #16]`.
+        let (pairs, skips, words) =
+            run_pairing(vec![str_x(0, 0, 8), str_x(16, 9, 8), str_x(8, 1, 8)], vec![]);
+        assert!(pairs[2].is_some() && skips[0] && !skips[1]);
+        assert_eq!(
+            words,
+            vec![
+                encode(&A64Inst::ldst(
+                    LdStOp::StrX,
+                    Gpr::new(9),
+                    Gpr::new(8),
+                    AddrMode::Scaled(16),
+                )),
+                encode(&A64Inst::LoadStorePair {
+                    op: PairOp::StpX,
+                    rt: Gpr::new(0),
+                    rt2: Gpr::new(1),
+                    rn: Gpr::new(8),
+                    mode: PairMode::Offset,
+                    offset: 0,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn windowed_ldp_stp_rejects_hazards() {
+        // Intervening store blocks `ldp`.
+        let (pairs, skips, _) =
+            run_pairing(vec![ldr_x(0, 0, 8), str_x(0, 3, 9), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening read of `rt2` (`x1`) blocks `ldp` (WAR hazard).
+        let (pairs, skips, _) =
+            run_pairing(vec![ldr_x(0, 0, 8), add_imm_x(2, 1, 1), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening write of `rt2` (`x1`) blocks `ldp` (WAW hazard).
+        let (pairs, skips, _) =
+            run_pairing(vec![ldr_x(0, 0, 8), add_imm_x(1, 2, 1), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening write of `base` (`x8`) blocks `ldp` and `stp`.
+        let (pairs, skips, _) =
+            run_pairing(vec![ldr_x(0, 0, 8), add_imm_x(8, 8, 16), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+        let (pairs, skips, _) =
+            run_pairing(vec![str_x(0, 0, 8), add_imm_x(8, 8, 16), str_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening write of `rt1` (`x0`) blocks `stp`.
+        let (pairs, skips, _) =
+            run_pairing(vec![str_x(0, 0, 8), add_imm_x(0, 2, 1), str_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening load blocks `stp`.
+        let (pairs, skips, _) =
+            run_pairing(vec![str_x(0, 0, 8), ldr_x(0, 3, 9), str_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening overlapping store (`str w9, [x8, #4]` overlaps `[x8, #0..8]`) blocks `stp`.
+        let str_w4 = (
+            MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrW),
+                base: MBase::Reg,
+                off: 4,
+                volatile: false,
+                zero: false,
+            },
+            vec![px(9), px(8)],
+        );
+        let (pairs, skips, _) =
+            run_pairing(vec![str_x(0, 0, 8), str_w4, str_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // First load overwriting base (`rt1 == rn`) blocks `ldp` even across safe ALU.
+        let (pairs, skips, _) =
+            run_pairing(vec![ldr_x(0, 8, 8), add_imm_x(2, 2, 1), ldr_x(8, 1, 8)], vec![]);
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
+
+        // Intervening RA edit blocks `ldp`.
+        let edit = PlacedEdit {
+            point: InstPoint::use_pt(Inst(1)),
+            order: PlacedEdit::order_key(EditPhase::DefSpill, 0),
+            edit: Edit::Move {
+                from: px(4),
+                to: px(5),
+                class: RegClass::Gpr64,
+            },
+        };
+        let (pairs, skips, _) = run_pairing(
+            vec![ldr_x(0, 0, 8), add_imm_x(2, 2, 1), ldr_x(8, 1, 8)],
+            vec![edit],
+        );
+        assert!(pairs.iter().all(Option::is_none) && skips.iter().all(|&s| !s));
     }
 }
