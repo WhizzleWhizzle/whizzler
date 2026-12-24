@@ -29,6 +29,53 @@ pub fn berth_count(knob: Option<u32>, cpus: Option<usize>, seats: Option<usize>)
     }
 }
 
+/// Returns the host's physical performance-core count on macOS via
+/// `hw.perflevel0.physicalcpu` when available and positive.
+#[cfg(target_os = "macos")]
+fn macos_perf_cores() -> Option<usize> {
+    let mut count: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `hw.perflevel0.physicalcpu` writes a 32-bit integer count into `count`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&raw mut count).cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len == std::mem::size_of::<libc::c_int>() && count > 0 {
+        usize::try_from(count).ok()
+    } else {
+        None
+    }
+}
+
+/// Effective CPU ceiling for automatic berth sizing: prefers `perf_cores` (macOS
+/// P-cores, e.g. 8 on Apple M1 Max) capped to `available_parallelism`, falling back
+/// to `available_parallelism` whenever `perf_cores` is absent or zero.
+pub fn auto_berth_cpus(perf_cores: Option<usize>, available_parallelism: Option<usize>) -> Option<usize> {
+    match (perf_cores.filter(|&c| c > 0), available_parallelism.filter(|&c| c > 0)) {
+        (Some(p), Some(a)) => Some(p.min(a)),
+        (Some(p), None) => Some(p),
+        (None, a) => a,
+    }
+}
+
+/// Cached host CPU ceiling for automatic berth sizing (respects macOS P-cores).
+pub fn host_berth_cpus() -> Option<usize> {
+    static HOST_BERTH_CPUS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *HOST_BERTH_CPUS.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).ok();
+        #[cfg(target_os = "macos")]
+        let perf = macos_perf_cores();
+        #[cfg(not(target_os = "macos"))]
+        let perf = None;
+        auto_berth_cpus(perf, avail)
+    })
+}
+
 /// The crate-affine key: crate name plus `-C extra-filename` / `-C metadata`, or the
 /// `delta_rlib` file name when the arguments carry neither.
 pub fn affinity_key(krate: &str, args: &[String], delta_rlib: Option<&Path>) -> String {
@@ -398,6 +445,26 @@ mod tests {
         assert_eq!(berth_count(None, Some(16), Some(16)), 10);
         assert_eq!(berth_count(Some(99), Some(4), Some(2)), 32);
         assert_eq!(berth_count(Some(1), Some(4), Some(8)), 1);
+    }
+
+    #[test]
+    fn auto_berth_cpus_caps_to_perf_cores_and_respects_explicit_knob() {
+        // Apple M1 Max: 8 P-cores, 10 logical cores -> auto berth_count = 8.
+        let m1_max = auto_berth_cpus(Some(8), Some(10));
+        assert_eq!(m1_max, Some(8));
+        assert_eq!(berth_count(None, m1_max, Some(10)), 8);
+        // Explicit env knob always bypasses the P-core cap.
+        assert_eq!(berth_count(Some(12), m1_max, Some(8)), 12);
+        assert_eq!(berth_count(Some(4), m1_max, Some(10)), 4);
+        // Fallbacks when perf cores are unavailable, zero, or exceed available_parallelism.
+        assert_eq!(auto_berth_cpus(Some(12), Some(10)), Some(10));
+        assert_eq!(auto_berth_cpus(Some(0), Some(10)), Some(10));
+        assert_eq!(auto_berth_cpus(None, Some(10)), Some(10));
+        assert_eq!(auto_berth_cpus(None, None), None);
+        #[cfg(target_os = "macos")]
+        if let (Some(effective), Ok(avail)) = (host_berth_cpus(), std::thread::available_parallelism()) {
+            assert!((1..=avail.get()).contains(&effective), "effective={effective}, avail={avail}");
+        }
     }
 
     #[test]

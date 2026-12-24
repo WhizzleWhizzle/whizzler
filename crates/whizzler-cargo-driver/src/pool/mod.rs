@@ -190,7 +190,7 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
         let parsed = raw.trim().parse::<usize>().ok()?;
         (parsed > 0).then_some(parsed)
     });
-    let host_cpus = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).ok();
+    let host_cpus = berth::host_berth_cpus();
     let count = berth_count(job.berths, host_cpus, active_seats);
     let key = affinity_key(job.krate, &job.order.args, job.order.delta_rlib.as_deref());
     let mark_for = |(whizzlerd, loaded): &(PathBuf, PathBuf)| {

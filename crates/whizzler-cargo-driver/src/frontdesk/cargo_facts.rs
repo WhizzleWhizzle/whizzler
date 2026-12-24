@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::aliases::cargo_home_of;
 #[cfg(test)]
 use crate::envplan::child::ConductorEnv;
-use crate::toolfacts::cargo_layout::DiscoveredConfigs;
+use crate::toolfacts::cargo_layout::{CachedConfig, DiscoveredConfigs};
 
 /// Answers from Cargo configuration files and the workspace root the front end found.
 pub struct ProjectFacts {
@@ -48,6 +48,11 @@ impl ProjectFacts {
             discovered,
         }
     }
+
+    /// Returns the cached [`DiscoveredConfigs`] only when `dir` matches its canonical `cwd`.
+    pub(crate) fn discovered_for(&self, dir: &Path) -> Option<&DiscoveredConfigs> {
+        self.discovered.as_ref().filter(|d| d.canon_cwd == dir)
+    }
 }
 
 /// What one config file says about `build.target-dir`.
@@ -82,7 +87,13 @@ impl whizzler_depot::CargoFacts for ProjectFacts {
         if let Some(discovered) = &self.discovered
             && dir == discovered.canon_cwd
         {
-            return discovered.all_files.iter().any(|file| yard_setting_in(file) != YardSetting::Absent);
+            return (0..discovered.all_files.len()).any(|idx| {
+                discovered.with_cached_config(idx, |entry| match entry {
+                    CachedConfig::Missing => false,
+                    CachedConfig::Dir | CachedConfig::Unreadable | CachedConfig::InvalidToml => true,
+                    CachedConfig::Parsed(doc) => doc.get("build").and_then(|b| b.get("target-dir")).is_some(),
+                })
+            });
         }
         let mut files = Vec::new();
         for ancestor in dir.ancestors() {
@@ -207,5 +218,64 @@ mod tests {
         assert!(facts.config_moves_yard(&lex_sub));
         // `tree_top` resolves through symlinked `dir` via `path_starts_with`.
         assert_eq!(facts.tree_top(&lex_sub), Some(std::fs::canonicalize(&real_ws).unwrap()));
+    }
+
+    #[test]
+    fn discovered_configs_caches_parsed_docs_and_fails_closed_on_unreadable() {
+        let root = scratch("cached-discovered");
+        let proj = root.join("proj");
+        let dot_cargo = proj.join(".cargo");
+        std::fs::create_dir_all(&dot_cargo).unwrap();
+        let cfg = dot_cargo.join("config.toml");
+        std::fs::write(&cfg, "[build]\nrustflags = [\"-Cdebuginfo=1\"]\n").unwrap();
+
+        let canon = std::fs::canonicalize(&proj).unwrap();
+        let discovered = DiscoveredConfigs::gather(&canon, None);
+        // Populate cache via `ConfigLayers::from_discovered`.
+        let layers = crate::frontdesk::config_layers::ConfigLayers::from_discovered(&canon, &discovered, &[]);
+        assert_eq!(layers.flag_words(), vec!["-Cdebuginfo=1".to_string()]);
+
+        // Mutate the file on disk: subsequent reads via `ProjectFacts` and `ConfigLayers`
+        // must hit the cached parsed `DocumentMut` without re-reading disk.
+        std::fs::write(&cfg, "[build]\ntarget-dir = \"moved\"\n").unwrap();
+        let facts = ProjectFacts::with_configs(None, None, Some(discovered.clone()));
+        assert!(!facts.config_moves_yard(&canon));
+        let layers_again = crate::frontdesk::config_layers::ConfigLayers::from_discovered(&canon, &discovered, &[]);
+        assert_eq!(layers_again.flag_words(), vec!["-Cdebuginfo=1".to_string()]);
+
+        // Invalid TOML is skipped by `ConfigLayers` and fails closed in `config_moves_yard`.
+        std::fs::write(&cfg, "not = [valid\n").unwrap();
+        let bad_disc = DiscoveredConfigs::gather(&canon, None);
+        let bad_layers = crate::frontdesk::config_layers::ConfigLayers::from_discovered(&canon, &bad_disc, &[]);
+        assert!(bad_layers.flag_words().is_empty());
+        let bad_facts = ProjectFacts::with_configs(None, None, Some(bad_disc));
+        assert!(bad_facts.config_moves_yard(&canon));
+
+        // A directory named `config.toml` is skipped by `ConfigLayers` and fails closed in `config_moves_yard`.
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::create_dir(&cfg).unwrap();
+        let dir_disc = DiscoveredConfigs::gather(&canon, None);
+        let dir_layers = crate::frontdesk::config_layers::ConfigLayers::from_discovered(&canon, &dir_disc, &[]);
+        assert!(dir_layers.flag_words().is_empty());
+        let dir_facts = ProjectFacts::with_configs(None, None, Some(dir_disc));
+        assert!(dir_facts.config_moves_yard(&canon));
+        std::fs::remove_dir(&cfg).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&cfg, "[build]\njobs = 1\n").unwrap();
+            std::fs::set_permissions(&dot_cargo, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let locked_out = std::fs::symlink_metadata(&cfg).is_err();
+            if locked_out {
+                let locked_disc = DiscoveredConfigs::gather(&canon, None);
+                let locked_layers = crate::frontdesk::config_layers::ConfigLayers::from_discovered(&canon, &locked_disc, &[]);
+                assert!(locked_layers.flag_words().is_empty());
+                let locked_facts = ProjectFacts::with_configs(None, None, Some(locked_disc));
+                assert!(locked_facts.config_moves_yard(&canon), "unreadable .cargo must fail closed");
+            }
+            std::fs::set_permissions(&dot_cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

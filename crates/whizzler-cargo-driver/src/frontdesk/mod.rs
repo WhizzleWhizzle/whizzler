@@ -387,16 +387,18 @@ fn maybe_adopt_restored_hot_shape(
 fn cast_request_config_overrides(
     cwd: &Path,
     ctx_configs: Option<&crate::toolfacts::cargo_layout::DiscoveredConfigs>,
-) -> (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>, Option<PathBuf>) {
-    let lexical_config_paths = ctx_configs.filter(|d| cwd == d.canon_cwd).map(|d| d.all_files.clone());
+) -> (Option<Vec<PathBuf>>, Option<PathBuf>) {
     #[cfg(windows)]
-    let (config_paths_for_cast, canon_cwd_for_cast) = (None, None);
+    {
+        let _ = (cwd, ctx_configs);
+        (None, None)
+    }
     #[cfg(not(windows))]
-    let (config_paths_for_cast, canon_cwd_for_cast) = (
-        lexical_config_paths.clone(),
-        ctx_configs.map(|d| d.canon_cwd.clone()),
-    );
-    (lexical_config_paths, config_paths_for_cast, canon_cwd_for_cast)
+    {
+        let config_paths_for_cast = ctx_configs.filter(|d| cwd == d.canon_cwd).map(|d| d.all_files.clone());
+        let canon_cwd_for_cast = ctx_configs.map(|d| d.canon_cwd.clone());
+        (config_paths_for_cast, canon_cwd_for_cast)
+    }
 }
 
 /// Runs a Cargo-driving command end to end.
@@ -754,7 +756,7 @@ impl BuildErrand<'_> {
                 crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon_cwd, cargo_home.as_deref())
             });
             if ctx.cwd == discovered.canon_cwd {
-                Some(ConfigLayers::from_config_paths(&ctx.cwd, &discovered.all_files, &words))
+                Some(ConfigLayers::from_discovered(&ctx.cwd, discovered, &words))
             } else {
                 Some(ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words))
             }
@@ -854,7 +856,7 @@ impl BuildErrand<'_> {
         refresh_setup(&mut plan, &policy);
 
         let quiet = quiet_of(&words);
-        let (lexical_config_paths, config_paths_for_cast, canon_cwd_for_cast) =
+        let (config_paths_for_cast, canon_cwd_for_cast) =
             cast_request_config_overrides(&ctx.cwd, ctx_configs.as_ref());
         let raw_facts = cargo_facts::ProjectFacts::with_configs(
             cargo_home.clone(),
@@ -965,8 +967,8 @@ impl BuildErrand<'_> {
             && plan.env.get(names::CARGO_INCREMENTAL).is_none()
             && plan.env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
         if need_incremental_check && layers.is_none() {
-            layers = Some(match lexical_config_paths.as_deref() {
-                Some(paths) => ConfigLayers::from_config_paths(&ctx.cwd, paths, &words),
+            layers = Some(match raw_facts.discovered_for(&ctx.cwd) {
+                Some(discovered) => ConfigLayers::from_discovered(&ctx.cwd, discovered, &words),
                 None => ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words),
             });
         }
@@ -1247,9 +1249,9 @@ impl BuildErrand<'_> {
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);
         drop(rundir);
-        if !knobs.pool_off && knobs.pool_size.is_none() {
-            let _ = crate::pool::trim_surplus_idle_workers(&ctx.home, crate::pool::WARM_RESERVE_BERTHS);
-        }
+        // Do not block foreground exit scanning/shutting down surplus idle workers:
+        // auto `berth_count` is capped to P-cores on macOS (matching `WARM_RESERVE_BERTHS`),
+        // and any surplus workers (`berth >= WARM_RESERVE_BERTHS`) self-exit after `SURPLUS_IDLE_SECS`.
 
         if code != RunCode::OK && hot_outcome == HotOutcome::Unchanged {
             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
@@ -1285,20 +1287,21 @@ impl BuildErrand<'_> {
         if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
+            let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
+            let hot_sync = cfg!(test)
+                || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
+                || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref());
             let lister = Lister {
                 program: plan.cargo.clone(),
                 args: found.lister_words(&user_words),
                 // Exactly what the build's Cargo received (wrapper routing variables and any
                 // injected CARGO_INCREMENTAL included), so the listing is a true no-op.
-                base_env: plan.env.pairs(),
+                // Synchronous capture reads `&plan.env` directly and skips cloning `base_env`.
+                base_env: if synchronous { Vec::new() } else { plan.env.pairs() },
                 // The listing never compiles: a stale unit fails it instead (§11.8.8).
                 env: vec![(OsString::from(names::SESSION), None), (OsString::from(crate::rustcwrap::LISTING_ONLY), Some(OsString::from("1")))],
                 cwd: ctx.cwd.clone(),
             };
-            let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
-            let hot_sync = cfg!(test)
-                || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
-                || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref());
             if synchronous || (!hot_sync && depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err()) {
                 let hot_pending = hot_cue_post
                     .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
@@ -1770,9 +1773,8 @@ mod tests {
         let canon = crate::toolfacts::cargo_layout::canonical_clean(&base);
         let discovered = crate::toolfacts::cargo_layout::DiscoveredConfigs::gather(&canon, None);
 
-        // Matching canonical cwd reuses lexical config paths (and cast overrides off Windows).
-        let (lex, cast_cfg, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
-        assert!(lex.is_some());
+        // Matching canonical cwd reuses cast overrides off Windows.
+        let (cast_cfg, cast_cwd) = cast_request_config_overrides(&canon, Some(&discovered));
         if cfg!(windows) {
             assert!(cast_cfg.is_none(), "Windows must not pass stripped paths into CastRequest::cargo_config_paths");
             assert!(cast_cwd.is_none(), "Windows must not pass stripped paths into CastRequest::canonical_cwd");
@@ -1783,8 +1785,7 @@ mod tests {
 
         // Lexical cwd differing from canonical cwd must not reuse `discovered.all_files`.
         let non_canon = base.join("other");
-        let (lex2, cast_cfg2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
-        assert!(lex2.is_none());
+        let (cast_cfg2, _) = cast_request_config_overrides(&non_canon, Some(&discovered));
         assert!(cast_cfg2.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }

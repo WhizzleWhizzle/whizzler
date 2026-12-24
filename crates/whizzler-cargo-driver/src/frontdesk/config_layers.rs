@@ -39,9 +39,7 @@ impl ConfigLayers {
         Self::from_config_paths(cwd, &files, words)
     }
 
-    /// Builds configuration layers using pre-discovered ancestor and `$CARGO_HOME`
-    /// config paths without re-walking ancestor directories.
-    pub fn from_config_paths(cwd: &Path, config_paths: &[PathBuf], words: &[OsString]) -> ConfigLayers {
+    fn cli_config_docs(cwd: &Path, words: &[OsString]) -> Vec<DocumentMut> {
         let mut docs = Vec::new();
         for value in option_values(words, "--config", None) {
             let file = cwd.join(&value);
@@ -50,6 +48,25 @@ impl ConfigLayers {
                 docs.push(doc);
             }
         }
+        docs
+    }
+
+    /// Builds configuration layers reusing parsed TOML documents cached in
+    /// [`crate::toolfacts::cargo_layout::DiscoveredConfigs`] without re-reading disk.
+    pub(crate) fn from_discovered(
+        cwd: &Path,
+        discovered: &crate::toolfacts::cargo_layout::DiscoveredConfigs,
+        words: &[OsString],
+    ) -> ConfigLayers {
+        let mut docs = Self::cli_config_docs(cwd, words);
+        docs.extend(discovered.parsed_docs());
+        ConfigLayers { docs }
+    }
+
+    /// Builds configuration layers using pre-discovered ancestor and `$CARGO_HOME`
+    /// config paths without re-walking ancestor directories.
+    pub fn from_config_paths(cwd: &Path, config_paths: &[PathBuf], words: &[OsString]) -> ConfigLayers {
+        let mut docs = Self::cli_config_docs(cwd, words);
         for file in config_paths {
             if let Some(doc) = std::fs::read_to_string(file).ok().and_then(|t| t.parse::<DocumentMut>().ok()) {
                 docs.push(doc);
@@ -226,7 +243,7 @@ mod tests {
             ],
             "nearest ancestor config.toml > config > parent > CARGO_HOME/config.toml > config"
         );
-        let from_disc = ConfigLayers::from_config_paths(&sub, &discovered.all_files, &[]);
+        let from_disc = ConfigLayers::from_discovered(&sub, &discovered, &[]);
         let from_walk = ConfigLayers::gather(&sub, Some(&home), &[]);
         assert_eq!(from_disc.chooses_incremental(), from_walk.chooses_incremental());
         assert_eq!(from_disc.flag_words(), from_walk.flag_words());

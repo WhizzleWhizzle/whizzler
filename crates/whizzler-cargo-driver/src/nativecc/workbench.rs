@@ -214,21 +214,55 @@ fn spare_depfile(env: &ConductorEnv) -> PathBuf {
     tmp.join(format!("wz-cc-{}-{nanos:09}.d", std::process::id()))
 }
 
-/// The words of the search-list probe: the call's words without the source and its
-/// macro definitions (`-D`, `-U` never move a search directory), so the files of one
-/// build share a memo even when each is given its own defines.
+/// The words of the search-list probe: the call's words without the source and flags
+/// that never move a search directory (`-D`, `-U`, `-O`, `-g`, `-W`; `-Wl,`/`-Wp,`/`-Wa,`
+/// are already rejected by `read_cc_line`), so the files of one build share a memo even
+/// when compiled with distinct defines, optimization, debuginfo, or warning flags.
 fn ladder_words(line: &CcLine) -> Vec<String> {
     let mut words: Vec<String> = Vec::with_capacity(line.probe_words.len() + 8);
     let mut skipped = false;
-    for w in &line.probe_words {
+    let mut i = 0usize;
+    while i < line.probe_words.len() {
+        let w = &line.probe_words[i];
         if !skipped && *w == line.source {
             skipped = true;
+            i += 1;
             continue;
         }
-        if w.starts_with("-D") || w.starts_with("-U") {
+        if matches!(
+            w.as_str(),
+            "-isystem"
+                | "-iquote"
+                | "-idirafter"
+                | "-isysroot"
+                | "-iframework"
+                | "-include"
+                | "-imacros"
+                | "-x"
+                | "-target"
+                | "-arch"
+                | "--param"
+        ) {
+            words.push(w.clone());
+            if let Some(val) = line.probe_words.get(i + 1) {
+                words.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if w.starts_with("-D")
+            || w.starts_with("-U")
+            || w.starts_with("-O")
+            || w.starts_with("-g")
+            || w.starts_with("-W")
+        {
+            i += 1;
             continue;
         }
         words.push(w.clone());
+        i += 1;
     }
     words.extend(["-E", "-v", "-x", line.lang.x_word(), "-o", "/dev/null", "/dev/null"].map(String::from));
     words
@@ -751,7 +785,10 @@ mod tests {
             read_cc_line("cc", &args).unwrap()
         };
         let plain = ladder_words(&line(&[]));
-        assert_eq!(ladder_words(&line(&["-DNCC_VAL=1", "-UOLD", "-D", "SPLIT=2"])), plain);
+        assert_eq!(
+            ladder_words(&line(&["-DNCC_VAL=1", "-UOLD", "-D", "SPLIT=2", "-O3", "-gdwarf-4", "-Wall", "-Wno-unused"])),
+            plain
+        );
         assert!(plain.iter().any(|w| w == "-Iinc") && plain.iter().any(|w| w == "sys"), "{plain:?}");
         assert!(!plain.iter().any(|w| w == "f0.c"));
     }

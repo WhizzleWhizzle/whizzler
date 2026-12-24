@@ -67,12 +67,135 @@ fn hand_over(program: &Path, pre: &[OsString], args: &[OsString], env: &Conducto
 }
 
 /// True when `args` contains the standalone `-c` compile-to-object flag.
-/// Non-`-c` invocations (linker calls, `--version`, `-v`, `-dumpversion`, `-E`,
-/// autoconf link probes) cannot be served from the object cache and bypass
-/// SDK pinning, depot setup, and cache-line parsing.
-#[cfg(any(unix, test))]
-fn has_compile_flag(args: &[OsString]) -> bool {
-    args.iter().any(|a| a == "-c")
+/// True for standalone compiler flags that take the next argv word as their value.
+#[cfg(unix)]
+fn takes_next_arg(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-o" | "-MF"
+            | "-MT"
+            | "-MQ"
+            | "-x"
+            | "-I"
+            | "-F"
+            | "-D"
+            | "-U"
+            | "-include"
+            | "-imacros"
+            | "-isystem"
+            | "-iquote"
+            | "-idirafter"
+            | "-isysroot"
+            | "-iframework"
+            | "--sysroot"
+            | "-target"
+            | "-arch"
+            | "--param"
+            | "-Xclang"
+            | "-B"
+    )
+}
+
+/// True when an invocation must bypass the C/C++ object cache before SDK pinning,
+/// depot setup, or `ready_call`: non-`-c` calls, probe/preprocess/asm-only flags
+/// (`-v`, `--version`, `-E`, `-S`, `-M`, `-MM`, `-dumpversion`, `-dumpmachine`,
+/// `-dumpspecs`, `-fsyntax-only`, `-print-*`), stdout outputs (`-o -`), stdin (`-`),
+/// autoconf probes (`conftest.*`), and CMake probes (`testCCompiler.*`,
+/// `testCXXCompiler.*`, `CMakeTmp`, `CMakeScratch`).
+#[cfg(unix)]
+fn should_bypass_cache(args: &[OsString]) -> bool {
+    let mut saw_compile = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-" {
+            return true;
+        }
+        if let Some(word) = arg.to_str() {
+            if word == "-c" {
+                saw_compile = true;
+                i += 1;
+                continue;
+            }
+            if word == "-o-" {
+                return true;
+            }
+            if takes_next_arg(word) {
+                if word == "-o" && args.get(i + 1).is_some_and(|v| v == "-") {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(
+                word,
+                "-v" | "--version"
+                    | "-E"
+                    | "-S"
+                    | "-M"
+                    | "-MM"
+                    | "-dumpversion"
+                    | "-dumpmachine"
+                    | "-dumpspecs"
+                    | "-fsyntax-only"
+            ) || word.starts_with("-print-")
+            {
+                return true;
+            }
+            if word.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        } else if arg.as_encoded_bytes().starts_with(b"-") {
+            i += 1;
+            continue;
+        }
+        let path = Path::new(arg);
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && (name.starts_with("conftest.")
+                || name.starts_with("testCCompiler.")
+                || name.starts_with("testCXXCompiler."))
+        {
+            return true;
+        }
+        if path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(n) if n == "CMakeTmp" || n == "CMakeScratch"
+            )
+        }) {
+            return true;
+        }
+        i += 1;
+    }
+    !saw_compile
+}
+
+/// Attempts to serve a cacheable C/C++ compile call through `root` (lazily pinning
+/// the macOS SDK first). Returns `None` when the call should bypass caching and run
+/// the real compiler directly.
+#[cfg(unix)]
+fn try_serve_cached(
+    call: &mut workbench::CcCall,
+    root: &Path,
+    streams: &mut workbench::CcStreams<'_>,
+) -> Option<RunCode> {
+    if should_bypass_cache(&call.args) {
+        return None;
+    }
+    // Resolve and cache the macOS SDK lazily only when a cacheable C/C++ compile
+    // actually runs, avoiding `xcrun` startup overhead on pure-Rust builds and
+    // probe/configure calls, and skipping cache checks when already pinned in `env`.
+    if !sdk_already_pinned(&call.env) {
+        let home = call
+            .env
+            .present_value(names::HOME)
+            .map(PathBuf::from)
+            .unwrap_or_else(whizzler_depot::home_base);
+        pin_sdk_cached(&home, &mut call.env);
+    }
+    let depot = whizzler_depot::Depot::natives_at(root);
+    serve_cached(call, &depot, streams)
 }
 
 /// The compiler role: find the real compiler, then ccache, the built-in cache, or
@@ -98,35 +221,25 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
             }
             return hand_over(&real, &[], &args, &env);
         }
-        // Non-`-c` calls (linker, `--version`, `-v`, `-dumpversion`, `-E`, autoconf probes)
-        // pass straight through without SDK pinning, depot open, or cache-line parsing.
-        if !has_compile_flag(&args) {
+        // Non-`-c` calls, probes, stdin, and autoconf/CMake probes pass straight through
+        // without SDK pinning, depot open, or cache-line parsing.
+        if should_bypass_cache(&args) {
             return hand_over(&real, &[], &args, &env);
         }
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
-            // Resolve and cache the macOS SDK lazily only when a C/C++ compiler wrapper
-            // is actually invoked, avoiding `xcrun` startup overhead on pure-Rust builds
-            // and skipping `home_base()` / cache checks when already pinned in `env`.
-            if !sdk_already_pinned(&env) {
-                let home = env
-                    .present_value(names::HOME)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(whizzler_depot::home_base);
-                pin_sdk_cached(&home, &mut env);
-            }
-            let depot = whizzler_depot::Depot::natives_at(root);
-            let call = workbench::CcCall {
+            let mut call = workbench::CcCall {
                 driver,
                 real: real.clone(),
                 args: args.clone(),
-                env: env.clone(),
+                env,
                 cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 stderr_tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
             };
             let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-            if let Some(code) = serve_cached(&call, &depot, &mut workbench::CcStreams { out: &mut out, err: &mut err }) {
+            if let Some(code) = try_serve_cached(&mut call, &root, &mut workbench::CcStreams { out: &mut out, err: &mut err }) {
                 return code;
             }
+            return hand_over(&real, &[], &args, &call.env);
         }
     }
     hand_over(&real, &[], &args, &env)
@@ -631,11 +744,14 @@ exit 0
             &["conftest.c", "-o", "conftest", "-lfoo"],
             &["-csrc/a.c", "-o", "out/a.o"],
             &["--compile", "src/a.c"],
+            &["-o", "-c", "src/a.c"],
+            &["-c", "testCXXCompiler.cxx", "-o", "testCXXCompiler.cxx.o"],
+            &["-c", "/tmp/build/CMakeFiles/CMakeScratch/TryCompile-1/src.c", "-o", "/tmp/build/src.o"],
         ] {
-            assert!(!has_compile_flag(&os(passthrough)), "expected passthrough for {passthrough:?}");
+            assert!(should_bypass_cache(&os(passthrough)), "expected bypass for {passthrough:?}");
         }
-        assert!(has_compile_flag(&os(&["-c", "src/a.c", "-o", "out/a.o"])));
-        assert!(has_compile_flag(&os(&["-O2", "-Iinc", "-c", "src/a.c"])));
+        assert!(!should_bypass_cache(&os(&["-c", "src/a.c", "-o", "out/a.o"])));
+        assert!(!should_bypass_cache(&os(&["-O2", "-Iinc", "-c", "src/a.c"])));
     }
 
     #[test]
@@ -661,5 +777,109 @@ exit 0
             (OsString::from(names::CC_SDK), OsString::from("/pinned/sdk")),
         ]);
         assert!(!sdk_already_pinned(&missing_devdir));
+    }
+
+    #[test]
+    fn nativecc_should_bypass_cache_filters_probes_conftest_cmake_and_stdin() {
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        for bypassed in [
+            &[][..],
+            &["--version"],
+            &["-v"],
+            &["-dumpversion"],
+            &["-dumpmachine"],
+            &["-E", "src/a.c"],
+            &["conftest.c", "-o", "conftest"],
+            &["-c", "-v", "src/a.c", "-o", "out/a.o"],
+            &["-c", "--version", "src/a.c"],
+            &["-c", "-E", "src/a.c", "-o", "out/a.i"],
+            &["-c", "-S", "src/a.c", "-o", "out/a.s"],
+            &["-c", "-M", "src/a.c"],
+            &["-c", "-MM", "src/a.c"],
+            &["-c", "-dumpversion"],
+            &["-c", "-dumpmachine"],
+            &["-c", "-dumpspecs"],
+            &["-c", "-fsyntax-only", "src/a.c"],
+            &["-c", "-print-search-dirs"],
+            &["-c", "-print-libgcc-file-name"],
+            &["-c", "-o", "-", "src/a.c"],
+            &["-c", "-o-", "src/a.c"],
+            &["-c", "-x", "c", "-", "-o", "out/a.o"],
+            &["-c", "conftest.c", "-o", "conftest.o"],
+            &["-c", "/tmp/work/conftest.cpp", "-o", "/tmp/work/conftest.o"],
+            &["-c", "testCCompiler.c", "-o", "testCCompiler.c.o"],
+            &["-c", "/tmp/build/CMakeFiles/CMakeTmp/src.c", "-o", "/tmp/build/src.o"],
+        ] {
+            assert!(should_bypass_cache(&os(bypassed)), "expected bypass for {bypassed:?}");
+        }
+        for cacheable in [
+            &["-c", "src/a.c", "-o", "out/a.o"][..],
+            &["-O2", "-Iinc", "-c", "/tmp/wz-scratch/src/a.c", "-o", "/tmp/wz-scratch/out/a.o"],
+            &["-c", "-D", "conftest.c", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-x", "c", "src/a.c", "-o", "out/a.o"],
+        ] {
+            assert!(!should_bypass_cache(&os(cacheable)), "expected cacheable for {cacheable:?}");
+        }
+    }
+
+    #[test]
+    fn nativecc_try_serve_cached_bypasses_conftest_and_probes_without_depot_records() {
+        let bench = fake_bench("bypass");
+        let fresh_depot = bench.dir.join("empty-depot");
+        std::fs::create_dir_all(&fresh_depot).unwrap();
+        std::fs::write(bench.dir.join("src/conftest.c"), b"int main(void){return 0;}\n").unwrap();
+        std::fs::write(bench.dir.join("src/testCCompiler.c"), b"int main(void){return 0;}\n").unwrap();
+        let cmake_dir = bench.dir.join("CMakeFiles/CMakeTmp");
+        std::fs::create_dir_all(&cmake_dir).unwrap();
+        std::fs::write(cmake_dir.join("probe.c"), b"int main(void){return 0;}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+
+        for case in [
+            vec!["--version"],
+            vec!["-c", "-dumpmachine"],
+            vec!["-c", "-print-search-dirs"],
+            vec!["-c", "-E", "src/a.c", "-o", "out/a.i"],
+            vec!["-c", "-", "-o", "out/stdin.o"],
+            vec!["-c", "src/conftest.c", "-o", "out/conftest.o"],
+            vec!["-c", "src/testCCompiler.c", "-o", "out/testCCompiler.o"],
+            vec!["-c", "CMakeFiles/CMakeTmp/probe.c", "-o", "out/probe.o"],
+        ] {
+            let mut call = workbench::CcCall {
+                driver: "cc".into(),
+                real: bench.cc.clone(),
+                args: case.into_iter().map(OsString::from).collect(),
+                env: bench.env.clone(),
+                cwd: bench.dir.clone(),
+                stderr_tty: false,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let verdict = try_serve_cached(&mut call, &fresh_depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+            assert_eq!(verdict, None, "expected bypass for {:?}", call.args);
+            assert!(out.is_empty() && err.is_empty());
+        }
+        assert!(
+            std::fs::read_dir(&fresh_depot).unwrap().next().is_none(),
+            "bypassed probes and conftest files must not create depot records"
+        );
+        assert!(
+            !bench.dir.join("home/cache/sdk-pin.v1").exists(),
+            "bypassed calls must not trigger pin_sdk_cached"
+        );
+
+        // A normal `.c` file still misses, stores into the depot, and hits on replay.
+        let mut normal_call = bench.call(&bench.env, "a");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            try_serve_cached(&mut normal_call, bench.depot.root(), &mut workbench::CcStreams { out: &mut out, err: &mut err }),
+            Some(RunCode::OK)
+        );
+        std::fs::remove_file(bench.dir.join("out/a.o")).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            try_serve_cached(&mut normal_call, bench.depot.root(), &mut workbench::CcStreams { out: &mut out, err: &mut err }),
+            Some(RunCode::OK)
+        );
+        assert!(bench.read("clock.tsv").lines().any(|l| l.starts_with("cc\tsrc/a.c\t") && l.ends_with("\thit")));
+        let _ = std::fs::remove_dir_all(&bench.dir);
     }
 }

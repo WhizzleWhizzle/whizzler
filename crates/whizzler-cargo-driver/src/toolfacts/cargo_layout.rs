@@ -307,9 +307,58 @@ pub fn cargo_layout_for_build(
     cargo_layout_for_build_full(dir, cwd, words, env, cargo_home.as_deref(), toolchain, timeout).0
 }
 
+/// Result of inspecting, reading, and parsing one Cargo config file once.
+/// Preserves exact fail-closed semantics across `cargo_layout`, `ConfigLayers`,
+/// and `ProjectFacts::config_moves_yard`.
+#[derive(Clone, Debug)]
+pub(crate) enum CachedConfig {
+    /// File does not exist (`NotFound`).
+    Missing,
+    /// Path is a directory (or symlink to a directory): skipped by `cargo_layout`
+    /// and `ConfigLayers`, treated as fail-closed (`Unknown`) by `config_moves_yard`.
+    Dir,
+    /// Stat, symlink, or read failure: fail-closed in `cargo_layout` and
+    /// `config_moves_yard`, skipped by `ConfigLayers`.
+    Unreadable,
+    /// Readable file that failed `toml_edit::DocumentMut` parsing: fail-closed in
+    /// `cargo_layout` and `config_moves_yard`, skipped by `ConfigLayers`.
+    InvalidToml,
+    /// Successfully parsed TOML document.
+    Parsed(DocumentMut),
+}
+
+fn load_cached_config(cfg: &Path) -> CachedConfig {
+    let meta = match std::fs::symlink_metadata(cfg) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CachedConfig::Missing,
+        Err(_) => return CachedConfig::Unreadable,
+        Ok(m) => m,
+    };
+    if meta.is_dir() {
+        return CachedConfig::Dir;
+    }
+    if meta.file_type().is_symlink() {
+        match std::fs::metadata(cfg) {
+            Ok(target) if target.is_file() => {}
+            Ok(target) if target.is_dir() => return CachedConfig::Dir,
+            _ => return CachedConfig::Unreadable,
+        }
+    } else if !meta.is_file() {
+        return CachedConfig::Unreadable;
+    }
+    let Ok(raw) = std::fs::read_to_string(cfg) else {
+        return CachedConfig::Unreadable;
+    };
+    match raw.parse::<DocumentMut>() {
+        Ok(doc) => CachedConfig::Parsed(doc),
+        Err(_) => CachedConfig::InvalidToml,
+    }
+}
+
 /// Existing Cargo config files discovered once from `canon_cwd` ancestors and
 /// `CARGO_HOME`, in Cargo's precedence order (nearest ancestor first, `config.toml`
-/// before `config`, then `CARGO_HOME`).
+/// before `config`, then `CARGO_HOME`), with lazily cached parsed TOML documents
+/// so each config file is read and parsed at most once across `cargo_layout`,
+/// `ConfigLayers`, and `ProjectFacts::config_moves_yard`.
 #[derive(Clone, Debug)]
 pub(crate) struct DiscoveredConfigs {
     pub canon_cwd: PathBuf,
@@ -319,7 +368,11 @@ pub(crate) struct DiscoveredConfigs {
     /// `$CARGO_HOME/config{,.toml}` entries (same fail-closed rule).
     pub home_files: Vec<PathBuf>,
     /// Combined paths in Cargo's exact precedence order for `ConfigLayers` / `CastRequest`.
+    /// Indices `0..ancestor_files.len()` match `ancestor_files`, and
+    /// `ancestor_files.len()..all_files.len()` match `home_files`.
     pub all_files: Vec<PathBuf>,
+    /// Lazily populated parsed config cache, parallel to `all_files`.
+    cached: Vec<std::cell::OnceCell<CachedConfig>>,
 }
 
 impl DiscoveredConfigs {
@@ -356,12 +409,34 @@ impl DiscoveredConfigs {
                 }
             }
         }
+        let cached = vec![std::cell::OnceCell::new(); all_files.len()];
         Self {
             canon_cwd: canon_cwd.to_path_buf(),
             ancestor_files,
             home_files,
             all_files,
+            cached,
         }
+    }
+
+    /// Reads and parses `all_files[idx]` at most once, invoking `f` with the cached entry.
+    pub(crate) fn with_cached_config<R>(&self, idx: usize, f: impl FnOnce(&CachedConfig) -> R) -> R {
+        let entry = self.cached[idx].get_or_init(|| load_cached_config(&self.all_files[idx]));
+        f(entry)
+    }
+
+    /// Clones every successfully parsed TOML document in Cargo's precedence order.
+    pub(crate) fn parsed_docs(&self) -> Vec<DocumentMut> {
+        let mut docs = Vec::with_capacity(self.all_files.len());
+        for idx in 0..self.all_files.len() {
+            if let Some(doc) = self.with_cached_config(idx, |entry| match entry {
+                CachedConfig::Parsed(doc) => Some(doc.clone()),
+                _ => None,
+            }) {
+                docs.push(doc);
+            }
+        }
+        docs
     }
 }
 
@@ -680,25 +755,10 @@ fn target_dir_in(doc: &DocumentMut) -> TargetDirEntry<'_> {
     }
 }
 
-enum ConfigFileKind {
-    Skip,
-    File,
-    Unreadable,
-}
-
-fn inspect_config_file(cfg: &Path) -> ConfigFileKind {
-    match std::fs::symlink_metadata(cfg) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigFileKind::Skip,
-        Err(_) => ConfigFileKind::Unreadable,
-        Ok(meta) if meta.is_file() => ConfigFileKind::File,
-        Ok(meta) if meta.is_dir() => ConfigFileKind::Skip,
-        Ok(meta) if meta.file_type().is_symlink() => match std::fs::metadata(cfg) {
-            Ok(target) if target.is_file() => ConfigFileKind::File,
-            Ok(target) if target.is_dir() => ConfigFileKind::Skip,
-            _ => ConfigFileKind::Unreadable,
-        },
-        Ok(_) => ConfigFileKind::Unreadable,
-    }
+enum ConfigLookup {
+    Continue,
+    Found(PathBuf),
+    Ambiguous,
 }
 
 fn resolve_target_dir(
@@ -749,43 +809,49 @@ fn resolve_target_dir(
     }
     let configs = DiscoveredConfigs::gather(canon_cwd, cargo_home);
     // 5. `.cargo/config.toml` / `.cargo/config` walking up from `cwd`
-    for (cfg, anc) in &configs.ancestor_files {
-        match inspect_config_file(cfg) {
-            ConfigFileKind::Skip => continue,
-            ConfigFileKind::Unreadable => return (None, Some(configs)),
-            ConfigFileKind::File => {
-                let Some(doc) = load_toml_doc(cfg) else { return (None, Some(configs)) };
-                match target_dir_in(&doc) {
-                    TargetDirEntry::Value(td) => {
-                        return (Some(resolve_path_against(anc, Path::new(td))), Some(configs));
-                    }
-                    TargetDirEntry::Invalid => return (None, Some(configs)),
-                    TargetDirEntry::Absent => {}
-                }
-            }
+    for (idx, (_cfg, anc)) in configs.ancestor_files.iter().enumerate() {
+        let lookup = configs.with_cached_config(idx, |entry| match entry {
+            CachedConfig::Missing | CachedConfig::Dir => ConfigLookup::Continue,
+            CachedConfig::Unreadable | CachedConfig::InvalidToml => ConfigLookup::Ambiguous,
+            CachedConfig::Parsed(doc) => match target_dir_in(doc) {
+                TargetDirEntry::Value(td) => ConfigLookup::Found(resolve_path_against(anc, Path::new(td))),
+                TargetDirEntry::Invalid => ConfigLookup::Ambiguous,
+                TargetDirEntry::Absent => ConfigLookup::Continue,
+            },
+        });
+        match lookup {
+            ConfigLookup::Continue => {}
+            ConfigLookup::Found(path) => return (Some(path), Some(configs)),
+            ConfigLookup::Ambiguous => return (None, Some(configs)),
         }
     }
     // 6. `$CARGO_HOME/config.toml` / `$CARGO_HOME/config`
     if let Some(home) = cargo_home {
-        for cfg in &configs.home_files {
-            match inspect_config_file(cfg) {
-                ConfigFileKind::Skip => continue,
-                ConfigFileKind::Unreadable => return (None, Some(configs)),
-                ConfigFileKind::File => {
-                    let Some(doc) = load_toml_doc(cfg) else { return (None, Some(configs)) };
-                    match target_dir_in(&doc) {
-                        TargetDirEntry::Value(td) => {
-                            let td_path = Path::new(td);
-                            if td_path.is_absolute() {
-                                return (Some(normalize_abs_or_rel(td_path)), Some(configs));
+        let home_offset = configs.ancestor_files.len();
+        for (i, _cfg) in configs.home_files.iter().enumerate() {
+            let lookup = configs.with_cached_config(home_offset + i, |entry| match entry {
+                CachedConfig::Missing | CachedConfig::Dir => ConfigLookup::Continue,
+                CachedConfig::Unreadable | CachedConfig::InvalidToml => ConfigLookup::Ambiguous,
+                CachedConfig::Parsed(doc) => match target_dir_in(doc) {
+                    TargetDirEntry::Value(td) => {
+                        let td_path = Path::new(td);
+                        if td_path.is_absolute() {
+                            ConfigLookup::Found(normalize_abs_or_rel(td_path))
+                        } else {
+                            match home.parent() {
+                                Some(base) => ConfigLookup::Found(resolve_path_against(base, td_path)),
+                                None => ConfigLookup::Ambiguous,
                             }
-                            let Some(base) = home.parent() else { return (None, Some(configs)) };
-                            return (Some(resolve_path_against(base, td_path)), Some(configs));
                         }
-                        TargetDirEntry::Invalid => return (None, Some(configs)),
-                        TargetDirEntry::Absent => {}
                     }
-                }
+                    TargetDirEntry::Invalid => ConfigLookup::Ambiguous,
+                    TargetDirEntry::Absent => ConfigLookup::Continue,
+                },
+            });
+            match lookup {
+                ConfigLookup::Continue => {}
+                ConfigLookup::Found(path) => return (Some(path), Some(configs)),
+                ConfigLookup::Ambiguous => return (None, Some(configs)),
             }
         }
     }
