@@ -30,7 +30,9 @@ use wz_target::{Arm64Features, CpuFeatures, ObjectFormat, Os};
 
 use crate::abi::{self, Part, type_parts};
 use crate::cfg::{self, MachCfg};
-use crate::enc::{A64Inst, AddSubOp, FpSize, Gpr, LogicImmOp, Size, SymRef};
+use crate::enc::{
+    A64Inst, AddSubOp, CarryOp, Cond, CondSelOp, FpSize, Gpr, LogicImmOp, LogicOp, Size, SymRef,
+};
 use crate::unwind::ItaniumLpDesc;
 use crate::vcode::{MBlock, MKind, OpList, VBlock, VCode, VInst, def_fixed};
 use crate::{CodegenError, ModuleCtx};
@@ -289,6 +291,11 @@ pub(crate) struct Lower<'a> {
     pub has_v128: bool,
     /// Active backend optimization level.
     pub opt_level: wz_target::OptLevel,
+    /// Tracks the most recent scalar `ICmp` in the current basic block whose NZCV flags may
+    /// still be live: `(cond_val, cc, vc_insts_len_after_emit)`. Reset to `None` at every
+    /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
+    /// every intervening instruction strictly preserves NZCV.
+    live_flags_state: Option<(ValueId, Cond, usize)>,
 }
 
 #[allow(dead_code)]
@@ -372,6 +379,7 @@ pub fn lower_function_with_opt(
         multi_results: HashMap::new(),
         has_v128: false,
         opt_level,
+        live_flags_state: None,
     };
     l.has_v128 = function_has_v128(f);
     if !fast_o0 {
@@ -594,7 +602,7 @@ impl<'a> Lower<'a> {
     /// consumed inside a leaf loop (no non-cold calls in loops) by a register-only ALU op
     /// (`Mul` excluding shift-add immediates, `SDiv`/`UDiv`/`SRem`/`URem`, or `madd`/`msub`),
     /// and skips hoisting to a branching entry block (`mb == 0`, `succs.len() > 1`) unless
-    /// `cost >= 3` or the constant is used in at least 2 distinct entry-successor arms.
+    /// the constant is used in at least 2 distinct entry-successor arms.
     fn plan_hoisted_loop_consts(&mut self) {
         let f = self.f;
         // Map `val -> (materialize_cost, loop_use_count, distinct_loop_mblocks, reg_only_alu)`.
@@ -846,7 +854,8 @@ impl<'a> Lower<'a> {
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
 
         let cap = if has_calls { 4 } else { 6 };
-        let entry_branches = self.cfg.blocks[0].succs.len() > 1;
+        let entry_succs = self.cfg.blocks[0].succs.len();
+        let entry_branches = entry_succs > 1;
         let mut placed = 0usize;
         for (cost, _uses, val, use_blocks, reg_only_alu) in candidates {
             if placed >= cap {
@@ -875,7 +884,12 @@ impl<'a> Lower<'a> {
                     .iter()
                     .filter(|&&s| use_blocks.iter().any(|&ub| self.cfg.dominates(s, ub)))
                     .count();
-                if cost < 3 && arms_with_use < 2 {
+                // For cheap constants (`cost < 3`), skip hoisting into a branching entry unless
+                // >= 2 arms use it. For expensive `cost >= 3` loop constants, allow hoisting when
+                // `arms_with_use == 0` (post-diamond merge loop reached from multiple entry arms,
+                // e.g. `if b == '-' { ... } -> digit_loop`) or `arms_with_use >= 2`, and only
+                // reject `arms_with_use == 1` (single-arm loop / switch arm).
+                if (cost < 3 && arms_with_use < 2) || arms_with_use == 1 {
                     continue;
                 }
             }
@@ -1725,6 +1739,7 @@ impl<'a> Lower<'a> {
         for mb in 0..nb {
             self.cur = mb as MBlock;
             self.block_remat_cache.clear();
+            self.live_flags_state = None;
             let start = self.vc.insts.len() as u32;
             match self.cfg.blocks[mb].ir {
                 None => {
@@ -1996,9 +2011,15 @@ impl<'a> Lower<'a> {
                 let cond = self.icmp_flags(pred, v(0), v(1))?;
                 let d = self.cset(cond);
                 self.set1(res, d);
+                if !self.is_o0 {
+                    // Snapshot after `cmp` + `cset` so subsequent `Select`s / `Branch` in this
+                    // block can reuse NZCV directly if nothing emitted afterward modifies flags.
+                    // When all consumers reuse the flags, `vcode::eliminate_dead_insts` drops `cset`.
+                    self.live_flags_state = Some((res, cond, self.vc.insts.len()));
+                }
                 Ok(())
             }
-            Opcode::Select => self.lower_select(v(0), v(1), v(2), res),
+            Opcode::Select => self.lower_select_with_live_flags(v(0), v(1), v(2), res),
             Opcode::Trunc | Opcode::ZExt | Opcode::SExt | Opcode::PtrToInt | Opcode::IntToPtr | Opcode::Bitcast => {
                 self.lower_cast(inst.op, v(0), res)
             }
@@ -2371,6 +2392,17 @@ impl<'a> Lower<'a> {
             self.emit(
                 MKind::BrFlags {
                     cond: c,
+                    taken: tm,
+                    not_taken: em,
+                },
+                OpList::default(),
+            );
+            return Ok(());
+        }
+        if let Some(cc) = self.live_flags_cond(cond) {
+            self.emit(
+                MKind::BrFlags {
+                    cond: cc,
                     taken: tm,
                     not_taken: em,
                 },
@@ -3023,6 +3055,292 @@ impl<'a> Lower<'a> {
         let d = self.new_g();
         self.real(|o| A64Inst::cset(Size::W, o.dg(d), cond));
         d
+    }
+
+    /// Returns the live AArch64 condition code if `cond` was produced by an earlier scalar
+    /// `ICmp` in this basic block and every instruction emitted since then preserves NZCV.
+    fn live_flags_cond(&self, cond: ValueId) -> Option<Cond> {
+        let (cval, cc, start_len) = self.live_flags_state?;
+        if cval != cond || start_len > self.vc.insts.len() {
+            return None;
+        }
+        self.vc.insts[start_len..]
+            .iter()
+            .all(|vi| mkind_preserves_nzcv(&vi.kind))
+            .then_some(cc)
+    }
+
+    /// Reuses live NZCV flags for `cond` when provably intact; otherwise emits `tst w, #1`.
+    fn reuse_or_test_cond(&mut self, cond: ValueId) -> Result<Cond, CodegenError> {
+        if let Some(cc) = self.live_flags_cond(cond) {
+            return Ok(cc);
+        }
+        let rc = self.reg(cond)?;
+        self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(rc), 1).unwrap());
+        Ok(Cond::Ne)
+    }
+
+    /// Lowers `Select` while reusing live NZCV flags from an earlier multi-use scalar `ICmp`
+    /// in the same block instead of emitting redundant `tst w, #1`.
+    fn lower_select_with_live_flags(
+        &mut self,
+        c: ValueId,
+        t: ValueId,
+        f: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        if self.live_flags_cond(c).is_none()
+            || self.is_fused(c)
+            || self.ty(t).is_vec()
+            || self.const_int(c).is_some()
+        {
+            return self.lower_select(c, t, f, res);
+        }
+        if let Some(bits) = int_bits(self.ty(t))
+            && bits <= 64
+        {
+            let size = int::sz(bits);
+            let full_mask = mask64(bits);
+            let tc = self.const_int(t).map(|v| (v as u64) & full_mask);
+            let fc = self.const_int(f).map(|v| (v as u64) & full_mask);
+            let all_ones_ok = bits == 32 || bits == 64;
+            let t_all1 = all_ones_ok && tc == Some(full_mask);
+            let f_all1 = all_ones_ok && fc == Some(full_mask);
+
+            if tc == Some(1) && fc == Some(0) {
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| A64Inst::cset(size, o.dg(d), cond));
+                self.set1(res, d);
+                return Ok(());
+            }
+            if tc == Some(0) && fc == Some(1) {
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| A64Inst::cset(size, o.dg(d), cond.invert()));
+                self.set1(res, d);
+                return Ok(());
+            }
+            if t_all1 && fc == Some(0) {
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| A64Inst::csetm(size, o.dg(d), cond));
+                self.set1(res, d);
+                return Ok(());
+            }
+            if tc == Some(0) && f_all1 {
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| A64Inst::csetm(size, o.dg(d), cond.invert()));
+                self.set1(res, d);
+                return Ok(());
+            }
+
+            if let Some((cs_op, invert_cond, _fused_arm, rn_v, rm_v)) =
+                self.match_cond_sel_op(self.cur_ir(), c, t, f)
+            {
+                let rn = if self.const_int(rn_v) == Some(0) {
+                    None
+                } else {
+                    Some(self.reg(rn_v)?)
+                };
+                let rm = self.reg(rm_v)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let eff_cond = if invert_cond { cond.invert() } else { cond };
+                let d = self.new_g();
+                self.real(|o| {
+                    let rd = o.dg(d);
+                    let r_n = match rn {
+                        Some(r) => o.ug(r),
+                        None => Gpr::ZR,
+                    };
+                    let r_m = o.ug(rm);
+                    A64Inst::csel(cs_op, size, rd, r_n, r_m, eff_cond)
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+
+            if tc == Some(0) {
+                let rf = self.reg(f)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(CondSelOp::Csel, size, o.dg(d), Gpr::ZR, o.ug(rf), cond)
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+            if fc == Some(0) {
+                let rt = self.reg(t)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(CondSelOp::Csel, size, o.dg(d), o.ug(rt), Gpr::ZR, cond)
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+            if tc == Some(1) {
+                let rf = self.reg(f)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(
+                        CondSelOp::Csinc,
+                        size,
+                        o.dg(d),
+                        o.ug(rf),
+                        Gpr::ZR,
+                        cond.invert(),
+                    )
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+            if fc == Some(1) {
+                let rt = self.reg(t)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(CondSelOp::Csinc, size, o.dg(d), o.ug(rt), Gpr::ZR, cond)
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+            if t_all1 {
+                let rf = self.reg(f)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(
+                        CondSelOp::Csinv,
+                        size,
+                        o.dg(d),
+                        o.ug(rf),
+                        Gpr::ZR,
+                        cond.invert(),
+                    )
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+            if f_all1 {
+                let rt = self.reg(t)?;
+                let cond = self.reuse_or_test_cond(c)?;
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(CondSelOp::Csinv, size, o.dg(d), o.ug(rt), Gpr::ZR, cond)
+                });
+                self.set1(res, d);
+                return Ok(());
+            }
+        }
+        // Materialize `t` and `f` BEFORE checking live NZCV so any flag-clobbering operand
+        // materialization forces fallback to `tst w, #1`.
+        let rt = self.regs(t)?;
+        let rf = self.regs(f)?;
+        let cond = self.reuse_or_test_cond(c)?;
+        let mut out = Vec::with_capacity(rt.len());
+        for (&x, &y) in rt.iter().zip(&rf) {
+            if self.vc.classes[x.index()] == RegClass::Gpr64 {
+                let d = self.new_g();
+                self.real(|o| {
+                    A64Inst::csel(CondSelOp::Csel, Size::X, o.dg(d), o.ug(x), o.ug(y), cond)
+                });
+                out.push(d);
+            } else {
+                let d = self.new_f();
+                let size = match self.fp_size_of(t, out.len()) {
+                    FpSize::H => FpSize::S,
+                    s => s,
+                };
+                self.real(|o| A64Inst::FpCsel {
+                    size,
+                    rd: o.dv(d),
+                    rn: o.uv(x),
+                    rm: o.uv(y),
+                    cond,
+                });
+                out.push(d);
+            }
+        }
+        self.set(res, out);
+        Ok(())
+    }
+}
+
+/// Returns `true` iff lowering `kind` strictly preserves PSTATE.NZCV.
+fn mkind_preserves_nzcv(kind: &MKind) -> bool {
+    match kind {
+        MKind::Real(inst) => a64_preserves_nzcv(inst),
+        MKind::Const { .. }
+        | MKind::FConst { .. }
+        | MKind::VConst { .. }
+        | MKind::FrameAddr { .. }
+        | MKind::SymAddr { .. }
+        | MKind::Mem { .. }
+        | MKind::VecTbl2
+        | MKind::Args
+        | MKind::FixedDefs
+        | MKind::Nop => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `inst` is provably incapable of writing PSTATE.NZCV.
+fn a64_preserves_nzcv(inst: &A64Inst) -> bool {
+    match *inst {
+        A64Inst::AddSubImm { op, .. }
+        | A64Inst::AddSubShifted { op, .. }
+        | A64Inst::AddSubExtended { op, .. } => !op.sets_flags(),
+        A64Inst::AddSubCarry { op, .. } => !matches!(op, CarryOp::Adcs | CarryOp::Sbcs),
+        A64Inst::LogicalShifted { op, .. } => !matches!(op, LogicOp::Ands | LogicOp::Bics),
+        A64Inst::LogicalImm { op, .. } => op != LogicImmOp::Ands,
+        A64Inst::MovWide { .. }
+        | A64Inst::DataProc3 { .. }
+        | A64Inst::DataProc2 { .. }
+        | A64Inst::DataProc1 { .. }
+        | A64Inst::Bitfield { .. }
+        | A64Inst::Extr { .. }
+        | A64Inst::CondSelect { .. }
+        | A64Inst::Adr { .. }
+        | A64Inst::Adrp { .. }
+        | A64Inst::LoadStore { .. }
+        | A64Inst::LoadStoreFp { .. }
+        | A64Inst::LoadStorePair { .. }
+        | A64Inst::LoadStorePairFp { .. }
+        | A64Inst::LoadLiteral { .. }
+        | A64Inst::LoadLiteralFp { .. }
+        | A64Inst::FpUnary { .. }
+        | A64Inst::FpCvt { .. }
+        | A64Inst::FpBinary { .. }
+        | A64Inst::FpTernary { .. }
+        | A64Inst::FpCsel { .. }
+        | A64Inst::FpMovImm { .. }
+        | A64Inst::FmovToGpr { .. }
+        | A64Inst::FmovFromGpr { .. }
+        | A64Inst::FmovToGprHigh { .. }
+        | A64Inst::FmovFromGprHigh { .. }
+        | A64Inst::FpToInt { .. }
+        | A64Inst::IntToFp { .. }
+        | A64Inst::VecBinary { .. }
+        | A64Inst::VecUnary { .. }
+        | A64Inst::VecAcross { .. }
+        | A64Inst::VecShiftImm { .. }
+        | A64Inst::VecDupElement { .. }
+        | A64Inst::VecDupGpr { .. }
+        | A64Inst::VecInsGpr { .. }
+        | A64Inst::VecInsElement { .. }
+        | A64Inst::VecUmov { .. }
+        | A64Inst::VecSmov { .. }
+        | A64Inst::VecExt { .. }
+        | A64Inst::VecTbl { .. }
+        | A64Inst::VecMovi { .. }
+        | A64Inst::VecFmovImm { .. }
+        | A64Inst::VecLdSt1 { .. }
+        | A64Inst::Nop => true,
+        _ => false,
     }
 }
 
@@ -5864,6 +6182,442 @@ mod tests {
                 ) if !rd.is_zr()
             )),
             "narrow i8 sub before eq 0 must NOT upgrade to subs"
+        );
+    }
+
+    #[test]
+    fn hoisted_imms_rejects_single_arm_cost4_in_branching_entry_and_hoists_two_arms() {
+        const MAGIC: u64 = 0x346d_c5d6_3886_594b;
+        assert_eq!(
+            crate::enc::materialize_imm64(Gpr::new(9), MAGIC, Size::X).len(),
+            4
+        );
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let entry_consts = |m: &Module| -> Vec<u64> {
+            let (lowered, _) = compile_and_lower(m);
+            let b0 = &lowered.vcode.blocks[0];
+            lowered.vcode.insts[b0.start as usize..b0.end as usize]
+                .iter()
+                .filter_map(|vi| match vi.kind {
+                    MKind::Const { bits } => Some(bits),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Negative 1: `cost == 4` constant used in only ONE arm (a loop header whose dominator
+        // walks up to branching entry block 0) must NOT be hoisted into entry block 0.
+        let mut m_one_loop_arm = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m_one_loop_arm.define_function(
+            "single_arm_loop_cost4",
+            sig.clone(),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_one_loop_arm.defined_func_mut(fid).unwrap();
+            let [entry, other_arm, loop_hdr, exit] = [
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+            ];
+            let (n, x) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(ICmpPred::Eq, n, z);
+            fb.branch(cond, other_arm, loop_hdr);
+
+            fb.switch_to_block(other_arm);
+            fb.ret(&[x]);
+
+            fb.switch_to_block(loop_hdr);
+            let (p_i, i) = fb.phi(TypeId::I64, &[(entry, n)]);
+            let (p_acc, acc) = fb.phi(TypeId::I64, &[(entry, x)]);
+            let cm = fb.const_int(TypeId::I64, u128::from(MAGIC));
+            let acc_next = fb.binop(Opcode::Mul, InstFlags::NONE, acc, cm);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let i_next = fb.sub(i, c1);
+            let again = fb.icmp(ICmpPred::Ne, i_next, z);
+            fb.add_phi_incoming(p_i, loop_hdr, i_next);
+            fb.add_phi_incoming(p_acc, loop_hdr, acc_next);
+            fb.branch(again, loop_hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_next]);
+        }
+        assert!(
+            !entry_consts(&m_one_loop_arm).contains(&MAGIC),
+            "cost-4 constant used in only one arm of branching entry must not hoist to bb0"
+        );
+
+        // Negative 2: `cost == 4` constant used in only ONE non-loop arm must NOT hoist to bb0.
+        let mut m_one_nonloop_arm = Module::new(target);
+        let fid = m_one_nonloop_arm.define_function(
+            "single_arm_nonloop_cost4",
+            sig.clone(),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_one_nonloop_arm.defined_func_mut(fid).unwrap();
+            let [entry, arm_a, arm_b] = [f.create_block(), f.create_block(), f.create_block()];
+            let (n, x) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(ICmpPred::Eq, n, z);
+            fb.branch(cond, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            let cm = fb.const_int(TypeId::I64, u128::from(MAGIC));
+            let r = fb.binop(Opcode::Mul, InstFlags::NONE, x, cm);
+            fb.ret(&[r]);
+
+            fb.switch_to_block(arm_b);
+            fb.ret(&[x]);
+        }
+        assert!(
+            !entry_consts(&m_one_nonloop_arm).contains(&MAGIC),
+            "cost-4 constant used in only one non-loop arm must not hoist to bb0"
+        );
+
+        // Positive 1: `cost == 4` constant used in loops in BOTH arms of branching entry IS hoisted to bb0.
+        let mut m_two_arms = Module::new(target);
+        let fid = m_two_arms.define_function(
+            "two_arm_loop_cost4",
+            sig.clone(),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_two_arms.defined_func_mut(fid).unwrap();
+            let [entry, arm_a, arm_b, exit_a, exit_b] = [
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+            ];
+            let (n, x) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let cond = fb.icmp(ICmpPred::Eq, n, z);
+            fb.branch(cond, arm_a, arm_b);
+
+            for (hdr, exit, is_mul) in [(arm_a, exit_a, true), (arm_b, exit_b, false)] {
+                fb.switch_to_block(hdr);
+                let (p_i, i) = fb.phi(TypeId::I64, &[(entry, n)]);
+                let (p_acc, acc) = fb.phi(TypeId::I64, &[(entry, x)]);
+                let cm = fb.const_int(TypeId::I64, u128::from(MAGIC));
+                let acc_next = if is_mul {
+                    fb.binop(Opcode::Mul, InstFlags::NONE, acc, cm)
+                } else {
+                    fb.binop(Opcode::Add, InstFlags::NONE, acc, cm)
+                };
+                let i_next = fb.sub(i, c1);
+                let again = fb.icmp(ICmpPred::Ne, i_next, z);
+                fb.add_phi_incoming(p_i, hdr, i_next);
+                fb.add_phi_incoming(p_acc, hdr, acc_next);
+                fb.branch(again, hdr, exit);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc_next]);
+            }
+        }
+        assert!(
+            entry_consts(&m_two_arms).contains(&MAGIC),
+            "cost-4 constant used in loops in both arms of branching entry must hoist to bb0"
+        );
+
+        // Positive 2: `cost == 4` constant used in a loop with a non-branching entry IS hoisted to bb0.
+        let mut m_single_entry = Module::new(target);
+        let fid = m_single_entry.define_function(
+            "single_succ_entry_loop_cost4",
+            sig,
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_single_entry.defined_func_mut(fid).unwrap();
+            let [entry, hdr, exit] = [f.create_block(), f.create_block(), f.create_block()];
+            let (n, x) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p_i, i) = fb.phi(TypeId::I64, &[(entry, n)]);
+            let (p_acc, acc) = fb.phi(TypeId::I64, &[(entry, x)]);
+            let cm = fb.const_int(TypeId::I64, u128::from(MAGIC));
+            let acc_next = fb.binop(Opcode::Mul, InstFlags::NONE, acc, cm);
+            let i_next = fb.sub(i, c1);
+            let again = fb.icmp(ICmpPred::Ne, i_next, z);
+            fb.add_phi_incoming(p_i, hdr, i_next);
+            fb.add_phi_incoming(p_acc, hdr, acc_next);
+            fb.branch(again, hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_next]);
+        }
+        assert!(
+            entry_consts(&m_single_entry).contains(&MAGIC),
+            "cost-4 constant used in a loop dominated by a non-branching entry must hoist to bb0"
+        );
+
+        // Positive 3: `cost == 4` constant in a post-diamond merge loop (`if cond { a } else { b } -> loop`,
+        // where `arms_with_use == 0` because both arms converge on the loop) MUST still hoist to bb0.
+        let mut m_diamond = Module::new(target);
+        let fid = m_diamond.define_function(
+            "diamond_before_loop_cost4",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_diamond.defined_func_mut(fid).unwrap();
+            let [entry, then_bb, else_bb, hdr, exit] = [
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+                f.create_block(),
+            ];
+            let (n, x) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let cond = fb.icmp(ICmpPred::Eq, n, z);
+            fb.branch(cond, then_bb, else_bb);
+
+            fb.switch_to_block(then_bb);
+            let x1 = fb.add(x, c1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(else_bb);
+            let x2 = fb.sub(x, c1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (p_i, i) = fb.phi(TypeId::I64, &[(then_bb, n), (else_bb, n)]);
+            let (p_acc, acc) = fb.phi(TypeId::I64, &[(then_bb, x1), (else_bb, x2)]);
+            let cm = fb.const_int(TypeId::I64, u128::from(MAGIC));
+            let acc_next = fb.binop(Opcode::Mul, InstFlags::NONE, acc, cm);
+            let i_next = fb.sub(i, c1);
+            let again = fb.icmp(ICmpPred::Ne, i_next, z);
+            fb.add_phi_incoming(p_i, hdr, i_next);
+            fb.add_phi_incoming(p_acc, hdr, acc_next);
+            fb.branch(again, hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_next]);
+        }
+        assert!(
+            entry_consts(&m_diamond).contains(&MAGIC),
+            "cost-4 constant in post-diamond merge loop (arms_with_use == 0) must hoist to bb0"
+        );
+    }
+
+    #[test]
+    fn live_flags_reuses_multi_use_icmp_across_selects_and_branch() {
+        let is_cmp = |vi: &crate::vcode::VInst| {
+            matches!(
+                vi.kind,
+                MKind::Real(
+                    A64Inst::AddSubShifted {
+                        op: AddSubOp::Subs,
+                        rd,
+                        ..
+                    } | A64Inst::AddSubImm {
+                        op: AddSubOp::Subs,
+                        rd,
+                        ..
+                    }
+                ) if rd.is_zr()
+            )
+        };
+        let is_csel = |vi: &crate::vcode::VInst| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csel,
+                    ..
+                })
+            )
+        };
+        let is_cset = |vi: &crate::vcode::VInst| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csinc,
+                    rn,
+                    rm,
+                    ..
+                }) if rn.is_zr() && rm.is_zr()
+            )
+        };
+        let is_tst_imm = |vi: &crate::vcode::VInst| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LogicalImm {
+                    op: LogicImmOp::Ands,
+                    rd,
+                    ..
+                }) if rd.is_zr()
+            )
+        };
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // Positive (`slice::Iter::next` shape): 1 cmp, 2 csel, 1 b.eq, 0 cset, 0 tst.
+        let mut m_pos = Module::new(target);
+        let sig_pos = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64, TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m_pos.define_function(
+            "slice_iter_next_shape",
+            sig_pos,
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_pos.defined_func_mut(fid).unwrap();
+            let [entry, exit_bb, body_bb] = [f.create_block(), f.create_block(), f.create_block()];
+            let (ptr, end) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let eq = fb.icmp(ICmpPred::Eq, ptr, end);
+            let k32 = fb.const_int(TypeId::I64, 32);
+            let next = fb.add(ptr, k32);
+            let s1 = fb.select(eq, ptr, next);
+            let z = fb.const_int(TypeId::I64, 0);
+            let s2 = fb.select(eq, z, ptr);
+            fb.branch(eq, exit_bb, body_bb);
+            fb.switch_to_block(exit_bb);
+            fb.ret(&[s1, s2]);
+            fb.switch_to_block(body_bb);
+            let sum = fb.add(s1, s2);
+            fb.ret(&[sum, s2]);
+        }
+        let (l_pos, _) = compile_and_lower(&m_pos);
+        let cmp_n = l_pos.vcode.insts.iter().filter(|vi| is_cmp(vi)).count();
+        let csel_n = l_pos.vcode.insts.iter().filter(|vi| is_csel(vi)).count();
+        let cset_n = l_pos.vcode.insts.iter().filter(|vi| is_cset(vi)).count();
+        let tst_n = l_pos.vcode.insts.iter().filter(|vi| is_tst_imm(vi)).count();
+        let br_eq_n = l_pos
+            .vcode
+            .insts
+            .iter()
+            .filter(|vi| matches!(vi.kind, MKind::BrFlags { cond: Cond::Eq, .. }))
+            .count();
+        assert_eq!(cmp_n, 1, "expected 1 cmp, got {cmp_n}");
+        assert_eq!(csel_n, 2, "expected 2 csel, got {csel_n}");
+        assert_eq!(br_eq_n, 1, "expected 1 BrFlags(Eq), got {br_eq_n}");
+        assert_eq!(cset_n, 0, "expected dead cset to be eliminated, got {cset_n}");
+        assert_eq!(tst_n, 0, "expected 0 tst, got {tst_n}");
+
+        // Negative 1: intervening `Call` clobbers NZCV so second `Select` falls back to `tst`
+        // and `cset` stays live.
+        let mut m_call = Module::new(target);
+        let ext = m_call.declare_extern_func(
+            "clobber_flags",
+            Signature::new(vec![], vec![], CallingConv::Aapcs64),
+        );
+        let fid = m_call.define_function(
+            "live_flags_call_clobber",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_call.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let (a, b) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let eq = fb.icmp(ICmpPred::Eq, a, b);
+            let s1 = fb.select(eq, a, b);
+            fb.call(ext, &[], TypeId::VOID, None, None);
+            let s2 = fb.select(eq, b, a);
+            let out = fb.add(s1, s2);
+            fb.ret(&[out]);
+        }
+        let (l_call, _) = compile_and_lower(&m_call);
+        assert_eq!(
+            l_call.vcode.insts.iter().filter(|vi| is_tst_imm(vi)).count(),
+            1,
+            "second select after call must fall back to tst"
+        );
+        assert_eq!(
+            l_call.vcode.insts.iter().filter(|vi| is_cset(vi)).count(),
+            1,
+            "cset must stay live when second select after call falls back to tst"
+        );
+
+        // Negative 2: intervening `ICmp` clobbers NZCV so second `Select` falls back to `tst`
+        // and `eq`'s `cset` stays live.
+        let mut m_icmp = Module::new(target);
+        let fid = m_icmp.define_function(
+            "live_flags_icmp_clobber",
+            Signature::new(
+                vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m_icmp.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let (a, b, c, d) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let eq = fb.icmp(ICmpPred::Eq, a, b);
+            let s1 = fb.select(eq, a, b);
+            let lt = fb.icmp(ICmpPred::Slt, c, d);
+            let lt_i64 = fb.cast(Opcode::ZExt, lt, TypeId::I64);
+            let s2 = fb.select(eq, b, a);
+            let sum = fb.add(s1, s2);
+            let out = fb.add(sum, lt_i64);
+            fb.ret(&[out]);
+        }
+        let (l_icmp, _) = compile_and_lower(&m_icmp);
+        assert_eq!(
+            l_icmp.vcode.insts.iter().filter(|vi| is_tst_imm(vi)).count(),
+            1,
+            "second select after intervening icmp must fall back to tst"
+        );
+        assert!(
+            l_icmp.vcode.insts.iter().any(|vi| matches!(
+                vi.kind,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csinc,
+                    rn,
+                    rm,
+                    cond: Cond::Ne,
+                    ..
+                }) if rn.is_zr() && rm.is_zr()
+            )),
+            "eq cset (csinc zr, zr, ne) must stay live after intervening icmp"
         );
     }
 }

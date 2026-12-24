@@ -3,8 +3,8 @@
 //! min/max recognition (`06-wz-opt.md` §3.5).
 
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncEntry, Function, ICmpPred,
-    Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncEntry, FuncId, Function,
+    ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::passes::util::{
@@ -1840,6 +1840,9 @@ fn try_combine_inst(
                         op_ty: lhs_ty,
                     });
                 }
+                if let Some(act) = try_fold_non_zero_select_cmp(func, module, pred, a, b) {
+                    return Some(act);
+                }
                 return None;
             }
             let bits = op_ty.int_bits()?;
@@ -1934,6 +1937,9 @@ fn try_combine_inst(
                     // `ICmp(Eq|Ne, Select(cond, C_t, C_f), C_k)` -> `cond` / `Not(cond)` / const,
                     // and `ICmp(Eq|Ne, ZExt(cond_i1, T), 0|1)` -> `cond` / `Not(cond)`.
                     if let Some(act) = try_fold_eq_select_or_zext_bool(func, pred, a, b) {
+                        return Some(act);
+                    }
+                    if let Some(act) = try_fold_non_zero_select_cmp(func, module, pred, a, b) {
                         return Some(act);
                     }
                     // `(x >>u (bits - 1)) != 0` -> `Trunc(x >>u (bits - 1), i1)`.
@@ -2079,6 +2085,10 @@ fn try_combine_inst(
                     }
                     _ => {}
                 }
+            }
+            // Redundant zero-select folds (`Select(x == 0, 0, x) -> x`, etc.).
+            if let Some(act) = try_fold_zero_select(func, cond, t_val, f_val) {
+                return Some(act);
             }
             // Min/Max idiom canonicalization & Eq/Ne select folding.
             try_canonicalize_minmax_select(func, users, seen_stamp, use_stamp, cond, t_val, f_val)
@@ -3047,6 +3057,233 @@ fn try_fold_eq_select_or_zext_bool(
             }
         }
         _ => None,
+    }
+}
+
+/// Returns `true` if `v` is a constant zero integer or null pointer (`ConstZero` or `ConstInt(0)`).
+fn is_int_or_ptr_zero(func: &Function, v: ValueId) -> bool {
+    let Some(ty) = func.value_type(v) else {
+        return false;
+    };
+    if ty != TypeId::PTR && !ty.is_int() {
+        return false;
+    }
+    let Some(def) = defining_inst(func, v) else {
+        return false;
+    };
+    match def.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c == 0),
+        _ => false,
+    }
+}
+
+/// Conservatively returns `true` only when `v` is provably non-zero (or non-null for `PTR`).
+fn is_definitely_non_zero(
+    func: &Function,
+    module: Option<&Module>,
+    v: ValueId,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.ty == TypeId::PTR && meta.flags.contains(ValueFlags::NON_NULL) {
+        return true;
+    }
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(def) = defining_inst(func, v) else {
+        return false;
+    };
+    match def.op {
+        Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c != 0),
+        Opcode::AddrOfSlot => true,
+        Opcode::AddrOfGlobal => {
+            // Weak external symbols (`extern_weak` / `Linkage::Weak*` / `LinkOnce*`) can resolve
+            // to NULL at link/load time, so only treat defined symbols or strong non-weak externs
+            // as provably non-null.
+            let Some(m) = module else {
+                return false;
+            };
+            let Some(&raw) = func.inst_raw_operands(&def).first() else {
+                return false;
+            };
+            if def.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
+                let fid = FuncId::new(raw);
+                m.defined_func(fid).is_some()
+                    || m.extern_func(fid).is_some_and(|e| {
+                        matches!(
+                            e.linkage,
+                            Linkage::External | Linkage::Internal | Linkage::Private
+                        )
+                    })
+            } else {
+                let did = DataId::new(raw);
+                m.data_objects.get(did.index()).is_some_and(|d| {
+                    !d.bytes.is_empty()
+                        || matches!(
+                            d.linkage,
+                            Linkage::External | Linkage::Internal | Linkage::Private
+                        )
+                })
+            }
+        }
+        Opcode::Phi => {
+            let mut saw_non_self = false;
+            let mut all_nz = true;
+            func.for_each_phi_incoming(&def, |_, inc_v| {
+                if !all_nz || inc_v == v {
+                    return;
+                }
+                saw_non_self = true;
+                if !is_definitely_non_zero(func, module, inc_v, depth - 1) {
+                    all_nz = false;
+                }
+            });
+            saw_non_self && all_nz
+        }
+        _ => false,
+    }
+}
+
+/// Folds redundant zero-selects on integers and pointers:
+/// - `Select(x == 0, 0, x) -> x`
+/// - `Select(x == 0, x, 0) -> 0`
+/// - `Select(x != 0, x, 0) -> x`
+/// - `Select(x != 0, 0, x) -> 0`
+fn try_fold_zero_select(
+    func: &Function,
+    cond: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+) -> Option<Action> {
+    let cmp = defining_inst(func, cond)?;
+    if cmp.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(cmp.aux)?;
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let cmp_ops = func.inst_raw_operands(&cmp);
+    if cmp_ops.len() < 2 {
+        return None;
+    }
+    let lhs = ValueId::new(cmp_ops[0]);
+    let rhs = ValueId::new(cmp_ops[1]);
+    let x = if is_int_or_ptr_zero(func, rhs) {
+        lhs
+    } else if is_int_or_ptr_zero(func, lhs) {
+        rhs
+    } else {
+        return None;
+    };
+    let x_ty = func.value_type(x)?;
+    if x_ty != TypeId::PTR && !x_ty.is_int() {
+        return None;
+    }
+    if func.value_type(t_val) != Some(x_ty) || func.value_type(f_val) != Some(x_ty) {
+        return None;
+    }
+    let t_is_zero = is_int_or_ptr_zero(func, t_val);
+    let f_is_zero = is_int_or_ptr_zero(func, f_val);
+    match pred {
+        ICmpPred::Eq => {
+            if t_is_zero && f_val == x {
+                Some(Action::ReplaceWithValue(x))
+            } else if t_val == x && f_is_zero {
+                Some(Action::ReplaceWithValue(f_val))
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ne => {
+            if t_val == x && f_is_zero {
+                Some(Action::ReplaceWithValue(x))
+            } else if t_is_zero && f_val == x {
+                Some(Action::ReplaceWithValue(t_val))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Folds `ICmp(Eq|Ne, Select(cond, 0, non_zero), 0)` (and symmetric forms) directly
+/// to `cond`, `Not(cond)`, or an inverted `ICmp`.
+fn try_fold_non_zero_select_cmp(
+    func: &Function,
+    module: Option<&Module>,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let sel_val = if is_int_or_ptr_zero(func, b) {
+        a
+    } else if is_int_or_ptr_zero(func, a) {
+        b
+    } else {
+        return None;
+    };
+    let sel = defining_inst(func, sel_val)?;
+    if sel.op != Opcode::Select {
+        return None;
+    }
+    let sops = func.inst_raw_operands(&sel);
+    if sops.len() < 3 {
+        return None;
+    }
+    let cond = ValueId::new(sops[0]);
+    if func.value_type(cond) != Some(TypeId::I1) {
+        return None;
+    }
+    let t_val = ValueId::new(sops[1]);
+    let f_val = ValueId::new(sops[2]);
+    let is_eq = pred == ICmpPred::Eq;
+
+    let invert = |cond: ValueId| -> Action {
+        if let Some(cdef) = defining_inst(func, cond)
+            && cdef.op == Opcode::ICmp
+            && let Some(cpred) = ICmpPred::from_u16(cdef.aux)
+        {
+            let cops = func.inst_raw_operands(&cdef);
+            if cops.len() >= 2 {
+                return Action::RewriteICmp {
+                    pred: invert_icmp_pred(cpred),
+                    lhs: ValueId::new(cops[0]),
+                    rhs: ValueId::new(cops[1]),
+                };
+            }
+        }
+        Action::RewriteUnary {
+            op: Opcode::Not,
+            src: cond,
+        }
+    };
+
+    if is_int_or_ptr_zero(func, t_val) && is_definitely_non_zero(func, module, f_val, 4) {
+        Some(if is_eq {
+            Action::ReplaceWithValue(cond)
+        } else {
+            invert(cond)
+        })
+    } else if is_int_or_ptr_zero(func, f_val) && is_definitely_non_zero(func, module, t_val, 4) {
+        Some(if is_eq {
+            invert(cond)
+        } else {
+            Action::ReplaceWithValue(cond)
+        })
+    } else {
+        None
     }
 }
 
@@ -4519,6 +4756,552 @@ mod tests {
                 f.block_insts(BlockId::new(0))
                     .any(|iid| f.insts[iid.index()].op == Opcode::Call),
                 "memcmp used in ordering comparison (< 0) must NOT be rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_redundant_zero_selects() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // Integers: all 4 forms + swapped comparison operands.
+        for (pred, zero_on_left, true_is_zero, expect_zero) in [
+            (ICmpPred::Eq, false, true, false),
+            (ICmpPred::Eq, true, true, false),
+            (ICmpPred::Eq, false, false, true),
+            (ICmpPred::Ne, false, false, false),
+            (ICmpPred::Ne, true, false, false),
+            (ICmpPred::Ne, false, true, true),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "zero_sel_int",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let z = fb.const_zero(TypeId::I64);
+                let cmp = if zero_on_left {
+                    fb.icmp(pred, z, x)
+                } else {
+                    fb.icmp(pred, x, z)
+                };
+                let res = if true_is_zero {
+                    fb.select(cmp, z, x)
+                } else {
+                    fb.select(cmp, x, z)
+                };
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for xv in [0i64, 1, -1, 42, i64::MIN] {
+                let after = diff_check_pass(
+                    &module,
+                    &InstCombinePass,
+                    fid,
+                    &[InterpValue::i64(xv)],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("zero-select int fold must match interpreter");
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+                    "redundant zero Select (pred={pred:?}, zero_on_left={zero_on_left}, true_is_zero={true_is_zero}) must fold"
+                );
+                let ret_inst = f.insts[f.blocks[0].last_inst.index()];
+                let ret_v = ValueId::new(f.inst_raw_operands(&ret_inst)[0]);
+                if expect_zero {
+                    assert!(is_int_or_ptr_zero(f, ret_v));
+                } else {
+                    assert_eq!(ret_v, ValueId::new(0));
+                }
+            }
+        }
+
+        // Pointers: Select(p == null, null, p) -> p.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "zero_sel_ptr",
+                vec![TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let p = fb.param(0);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let is_null = fb.icmp(ICmpPred::Eq, p, null_p);
+                let res = fb.select(is_null, null_p, p);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut after = before.clone();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+                "Select(p == null, null, p) must fold to p"
+            );
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let bp = ib.memory_mut().alloc_external(&[1u8; 8], 8, false);
+            let ap = ia.memory_mut().alloc_external(&[1u8; 8], 8, false);
+            assert_eq!(
+                ib.run(fid, &[InterpValue::Ptr(wz_ir::Pointer::NULL)])
+                    .unwrap()
+                    .status,
+                ia.run(fid, &[InterpValue::Ptr(wz_ir::Pointer::NULL)])
+                    .unwrap()
+                    .status
+            );
+            assert!(matches!(
+                ib.run(fid, &[InterpValue::Ptr(bp)]).unwrap().status,
+                wz_ir::InterpStatus::Returned(ref vals) if vals == &[InterpValue::Ptr(bp)]
+            ));
+            assert!(matches!(
+                ia.run(fid, &[InterpValue::Ptr(ap)]).unwrap().status,
+                wz_ir::InterpStatus::Returned(ref vals) if vals == &[InterpValue::Ptr(ap)]
+            ));
+        }
+
+        // Negative test: Select(x == 0, 0, y) where y != x MUST keep the Select.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_zero_sel_diff_var",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let x = fb.param(0);
+                let y = fb.param(1);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let z = fb.const_zero(TypeId::I64);
+                let cmp = fb.icmp(ICmpPred::Eq, x, z);
+                let res = fb.select(cmp, z, y);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &InstCombinePass,
+                fid,
+                &[InterpValue::i64(0), InterpValue::i64(77)],
+                cfg,
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Select),
+                "Select(x == 0, 0, y) must NOT fold when y != x"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_non_zero_select_zero_compares() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        // Positive 1: ICmp(Eq|Ne, Select(cond, null, nonnull_param), null) and reversed forms.
+        for (cmp_pred, nonnull_in_true, zero_on_left) in [
+            (ICmpPred::Eq, false, false),
+            (ICmpPred::Eq, false, true),
+            (ICmpPred::Ne, false, false),
+            (ICmpPred::Eq, true, false),
+            (ICmpPred::Ne, true, false),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "nonnull_sel_cmp",
+                vec![TypeId::I1, TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let p = fb.param(1);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let sel = if nonnull_in_true {
+                    fb.select(cond, p, null_p)
+                } else {
+                    fb.select(cond, null_p, p)
+                };
+                let res = if zero_on_left {
+                    fb.icmp(cmp_pred, null_p, sel)
+                } else {
+                    fb.icmp(cmp_pred, sel, null_p)
+                };
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut before = mb.finish();
+            before.defined_func_mut(fid).unwrap().values[1].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            let mut after = before.clone();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "non-null Select zero compare must eliminate ICmp"
+            );
+
+            for cond_b in [false, true] {
+                let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+                let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+                let bp = ib.memory_mut().alloc_external(&[1u8; 8], 8, false);
+                let ap = ia.memory_mut().alloc_external(&[1u8; 8], 8, false);
+                let ob = ib
+                    .run(fid, &[InterpValue::bool_val(cond_b), InterpValue::Ptr(bp)])
+                    .unwrap();
+                let oa = ia
+                    .run(fid, &[InterpValue::bool_val(cond_b), InterpValue::Ptr(ap)])
+                    .unwrap();
+                assert_eq!(ob.status, oa.status);
+            }
+        }
+
+        // Positive 2: inverting an ICmp cond directly without emitting Not.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "nonnull_sel_invert_icmp",
+                vec![TypeId::I64, TypeId::I64, TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let p = fb.param(2);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let cond = fb.icmp(ICmpPred::Ult, a, b);
+                let sel = fb.select(cond, null_p, p);
+                let res = fb.icmp(ICmpPred::Ne, sel, null_p);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut before = mb.finish();
+            before.defined_func_mut(fid).unwrap().values[2].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            let mut after = before.clone();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Not),
+                "inverting ICmp cond should flip predicate rather than emit Not"
+            );
+            let ret_inst = f.insts[f.blocks[0].last_inst.index()];
+            let ret_v = ValueId::new(f.inst_raw_operands(&ret_inst)[0]);
+            let def = defining_inst(f, ret_v).unwrap();
+            assert_eq!(def.op, Opcode::ICmp);
+            assert_eq!(ICmpPred::from_u16(def.aux), Some(ICmpPred::Uge));
+            for (av, bv) in [(1u64, 2u64), (2, 1), (5, 5)] {
+                let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+                let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+                let bp = ib.memory_mut().alloc_external(&[1u8; 8], 8, false);
+                let ap = ia.memory_mut().alloc_external(&[1u8; 8], 8, false);
+                let ob = ib
+                    .run(
+                        fid,
+                        &[
+                            InterpValue::int(u128::from(av), 64),
+                            InterpValue::int(u128::from(bv), 64),
+                            InterpValue::Ptr(bp),
+                        ],
+                    )
+                    .unwrap();
+                let oa = ia
+                    .run(
+                        fid,
+                        &[
+                            InterpValue::int(u128::from(av), 64),
+                            InterpValue::int(u128::from(bv), 64),
+                            InterpValue::Ptr(ap),
+                        ],
+                    )
+                    .unwrap();
+                assert_eq!(ob.status, oa.status);
+            }
+        }
+
+        // Positive 3: Phi of NON_NULL params + self edge, AddrOfSlot, AddrOfGlobal, ConstInt != 0.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let ro = mb.add_data("G_NONNULL", 8, DataSection::Rodata, vec![1u8; 8]);
+            let fid = mb.declare_function(
+                "nonnull_sources",
+                vec![TypeId::I1, TypeId::PTR, TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let c = fb.param(0);
+                let p1 = fb.param(1);
+                let p2 = fb.param(2);
+                let slot = fb.create_slot(8, 8);
+                let b0 = fb.create_block();
+                let b1 = fb.create_block();
+                let b2 = fb.create_block();
+                let b_loop = fb.create_block();
+                let b_exit = fb.create_block();
+                fb.switch_to_block(b0);
+                fb.branch(c, b1, b2);
+                fb.switch_to_block(b1);
+                fb.jump(b_loop);
+                fb.switch_to_block(b2);
+                fb.jump(b_loop);
+                fb.switch_to_block(b_loop);
+                let (phi_id, phi_v) = fb.phi(TypeId::PTR, &[(b1, p1), (b2, p2)]);
+                fb.add_phi_incoming(phi_id, b_loop, phi_v);
+                fb.branch(c, b_exit, b_loop);
+                fb.switch_to_block(b_exit);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let s_addr = fb.addr_of_slot(slot);
+                let g_addr = fb.addr_of_data(ro);
+                let z64 = fb.const_zero(TypeId::I64);
+                let c7 = fb.const_int(TypeId::I64, 7);
+                let sel_phi = fb.select(c, null_p, phi_v);
+                let sel_slot = fb.select(c, null_p, s_addr);
+                let sel_glob = fb.select(c, null_p, g_addr);
+                let sel_int = fb.select(c, z64, c7);
+                let r1 = fb.icmp(ICmpPred::Eq, sel_phi, null_p);
+                let r2 = fb.icmp(ICmpPred::Eq, sel_slot, null_p);
+                let r3 = fb.icmp(ICmpPred::Eq, sel_glob, null_p);
+                let r4 = fb.icmp(ICmpPred::Eq, sel_int, z64);
+                let a1 = fb.binop(Opcode::And, InstFlags::NONE, r1, r2);
+                let a2 = fb.binop(Opcode::And, InstFlags::NONE, r3, r4);
+                let out = fb.binop(Opcode::And, InstFlags::NONE, a1, a2);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            m.defined_func_mut(fid).unwrap().values[1].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            m.defined_func_mut(fid).unwrap().values[2].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(4))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "all non-null Phi/AddrOfSlot/AddrOfGlobal/ConstInt zero compares must fold"
+            );
+        }
+
+        // Negative 1: nullable pointer param WITHOUT NON_NULL MUST NOT fold.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_nullable_ptr_sel",
+                vec![TypeId::I1, TypeId::PTR],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let p = fb.param(1);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let sel = fb.select(cond, null_p, p);
+                let res = fb.icmp(ICmpPred::Eq, sel, null_p);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut after = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut after, None).unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "nullable pointer without NON_NULL MUST NOT fold"
+            );
+            // cond=false with p=NULL returns true, proving folding to `cond` would be unsound.
+            let mut it = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            assert!(matches!(
+                it.run(
+                    fid,
+                    &[
+                        InterpValue::bool_val(false),
+                        InterpValue::Ptr(wz_ir::Pointer::NULL)
+                    ]
+                )
+                .unwrap()
+                .status,
+                wz_ir::InterpStatus::Returned(ref vals) if vals == &[InterpValue::bool_val(true)]
+            ));
+        }
+
+        // Negative 2: PtrOffset(nonnull, off) without NON_NULL on result MUST NOT fold.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_ptr_offset_no_nonnull",
+                vec![TypeId::I1, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let p = fb.param(1);
+                let off = fb.param(2);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let q = fb.ptr_offset(p, off);
+                let sel = fb.select(cond, null_p, q);
+                let res = fb.icmp(ICmpPred::Eq, sel, null_p);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            m.defined_func_mut(fid).unwrap().values[1].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert!(
+                m.defined_func(fid)
+                    .unwrap()
+                    .block_insts(BlockId::new(0))
+                    .any(|iid| m.defined_func(fid).unwrap().insts[iid.index()].op == Opcode::ICmp),
+                "PtrOffset without NON_NULL flag on result MUST NOT be assumed non-null"
+            );
+        }
+
+        // Negative 3: NON_NULL flag on non-PTR (I64) param MUST NOT be trusted.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_nonnull_on_i64",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let x = fb.param(1);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let z = fb.const_zero(TypeId::I64);
+                let sel = fb.select(cond, z, x);
+                let res = fb.icmp(ICmpPred::Eq, sel, z);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            m.defined_func_mut(fid).unwrap().values[1].flags =
+                ValueFlags::IS_PARAM.union(ValueFlags::NON_NULL);
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            assert!(
+                f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "ValueFlags::NON_NULL on I64 MUST NOT be trusted"
+            );
+        }
+
+        // Negative 4: weak external function / weak external data `AddrOfGlobal` may resolve to
+        // NULL at runtime and MUST NOT be assumed non-null.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let weak_fn = mb.declare_extern(
+                "weak_ext_fn",
+                wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+            );
+            let weak_data = mb.add_data("weak_ext_data", 8, DataSection::Rodata, vec![]);
+            let fid = mb.declare_function(
+                "neg_weak_extern_globals",
+                vec![TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let cond = fb.param(0);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let null_p = fb.const_zero(TypeId::PTR);
+                let wf = fb.addr_of_func(weak_fn);
+                let wd = fb.addr_of_data(weak_data);
+                let sel_f = fb.select(cond, null_p, wf);
+                let cmp_f = fb.icmp(ICmpPred::Eq, sel_f, null_p);
+                let sel_d = fb.select(cond, null_p, wd);
+                let cmp_d = fb.icmp(ICmpPred::Eq, sel_d, null_p);
+                let both = fb.select(cmp_f, cmp_d, cmp_f);
+                fb.ret(&[both]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            m.extern_funcs[0].linkage = Linkage::WeakOdr;
+            m.data_objects[weak_data.index()].linkage = Linkage::WeakOdr;
+            let mut pipe = crate::pipeline::OptPipeline::empty(
+                OptPipelineConfig::for_level(OptLevel::Default, target),
+            );
+            pipe.add_function_pass(InstCombinePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let icmp_count = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::ICmp)
+                .count();
+            assert_eq!(
+                icmp_count, 2,
+                "weak external AddrOfGlobal (func or empty data) MUST NOT fold as non-null"
             );
         }
     }

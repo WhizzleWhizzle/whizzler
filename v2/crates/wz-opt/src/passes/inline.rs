@@ -21,7 +21,7 @@ use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAna
 const MAX_CALLER_INLINED_INSTS_OPT: usize = 6144;
 const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
 /// Per-caller instruction growth cap for non-self calls within the same mutually recursive SCC.
-const MAX_SAME_SCC_INLINED_INSTS: usize = 1024;
+const MAX_SAME_SCC_INLINED_INSTS: usize = 384;
 
 /// Bottom-up SCC cost-model inliner with `cold_tier` O3 auto-tiering.
 pub struct InlinePass;
@@ -66,9 +66,15 @@ impl ModulePass for InlinePass {
         // Bottom-up topological SCC order: callees are processed before callers.
         for scc in &cg.sccs {
             for &caller_id in scc {
+                let caller_is_recursive = scc.len() >= 2
+                    || cg
+                        .edges
+                        .get(&caller_id)
+                        .is_some_and(|sites| sites.iter().any(|s| s.callee == caller_id));
                 let inlined_here = inline_into_caller(
                     module,
                     caller_id,
+                    caller_is_recursive,
                     cfg,
                     analyses,
                     &scc_of,
@@ -238,9 +244,11 @@ fn get_callee_summary(
     Some(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_into_caller(
     module: &mut Module,
     caller_id: FuncId,
+    caller_is_recursive: bool,
     cfg: &OptPipelineConfig,
     analyses: &mut AnalysisCache,
     scc_of: &FxHashMap<FuncId, usize>,
@@ -433,7 +441,10 @@ fn inline_into_caller(
                         }
                         (c as u32, hot, non_cold_calls)
                     };
+                let allow_aggressive_bonus =
+                    !caller.meta.cold && (!caller_is_recursive || non_cold_insts <= 60);
                 if cfg.level == OptLevel::Aggressive
+                    && !caller.meta.cold
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
                     && callee_inst_count <= 1400
@@ -443,6 +454,7 @@ fn inline_into_caller(
                     // duplication and enables cross-function scalarization / allocation reuse.
                     threshold = threshold.max(1600);
                 } else if cfg.level == OptLevel::Aggressive
+                    && allow_aggressive_bonus
                     && caller_site_count == 1
                     && callee_inst_count <= 700
                     && matches!(
@@ -456,6 +468,7 @@ fn inline_into_caller(
                         threshold = threshold.max(800);
                     }
                 } else if cfg.level == OptLevel::Aggressive
+                    && allow_aggressive_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && ((!summary.has_calls
                         && caller_site_count <= 2
@@ -3908,6 +3921,354 @@ mod tests {
         assert_eq!(
             big_calls, 3,
             "larger helper (> 80 non-cold insts, 3 Hot call sites) must NOT inline under -O3"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_blocks_large_bonuses_in_recursive_and_cold_callers() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let build_leaf = |mb: &mut ModuleBuilder, name: &str, linkage: Linkage, adds: usize| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.linkage = linkage;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..adds {
+                acc = fb.add(acc, c1);
+            }
+            fb.store(out_ptr, acc, 8);
+            fb.ret(&[]);
+            fb.finish();
+            fid
+        };
+
+        // ~160 non-cold insts (> 60): base cost ~640 > 320 Default threshold, <= 1400.
+        let leaf_shared = build_leaf(&mut mb, "number_serialize_like", Linkage::External, 160);
+        let leaf_scc = build_leaf(&mut mb, "scc_leaf_like", Linkage::External, 160);
+        let leaf_cold_single =
+            build_leaf(&mut mb, "cold_single_linkonce", Linkage::LinkOnceOdr, 160);
+        let leaf_rec_single =
+            build_leaf(&mut mb, "rec_single_linkonce", Linkage::LinkOnceOdr, 160);
+        let leaf_cold_dual = build_leaf(&mut mb, "cold_dual_leaf", Linkage::External, 160);
+
+        // Tiny helper (45 non-cold insts <= 60 + 180 cold insts => cost ~360 > 320 Default).
+        let tiny_rec_leaf = mb.declare_function(
+            "tiny_rec_cold_tail",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(tiny_rec_leaf);
+            let out_ptr = fb.param(0);
+            let x = fb.param(1);
+            let slow_flag = fb.param(2);
+            let entry = fb.create_block();
+            let slow = fb.create_block();
+            let fast = fb.create_block();
+            fb.set_block_cold(slow, true);
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..45 {
+                acc = fb.add(acc, c1);
+            }
+            fb.branch(slow_flag, slow, fast);
+            fb.switch_to_block(slow);
+            let mut s_acc = acc;
+            for _ in 0..180 {
+                s_acc = fb.add(s_acc, c1);
+            }
+            fb.store(out_ptr, s_acc, 8);
+            fb.ret(&[]);
+            fb.switch_to_block(fast);
+            fb.store(out_ptr, acc, 8);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        // 1. Self-recursive caller: must skip 1400/800 bonuses for > 60 non-cold inst helpers,
+        //    while still granting the 1400 bonus for <= 60 non-cold inst helpers.
+        let rec_caller = mb.declare_function(
+            "self_recursive_caller",
+            vec![TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(rec_caller);
+            let n = fb.param(0);
+            let flag = fb.param(1);
+            let s0 = fb.create_slot(8, 8);
+            let entry = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(entry);
+            let p0 = fb.addr_of_slot(s0);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, n, z);
+            fb.branch(is_z, base, rec);
+
+            fb.switch_to_block(base);
+            fb.call(leaf_shared, &[p0, n], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.call(leaf_rec_single, &[p0, a], TypeId::VOID, None, None);
+            let b = fb.load(p0, TypeId::I64, 8);
+            fb.call(tiny_rec_leaf, &[p0, b, flag], TypeId::VOID, None, None);
+            let c = fb.load(p0, TypeId::I64, 8);
+            fb.ret(&[c]);
+
+            fb.switch_to_block(rec);
+            let nm1 = fb.sub(n, one);
+            let r = fb.call(rec_caller, &[nm1, flag], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // 2. Mutual SCC of size 2: `scc_x` calls `scc_y` and `leaf_scc`, `scc_y` calls `scc_x`.
+        let scc_x = mb.declare_function(
+            "mutual_scc_x",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let scc_y = mb.declare_function(
+            "mutual_scc_y",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(scc_x);
+            let n = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let entry = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(entry);
+            let p0 = fb.addr_of_slot(s0);
+            let z = fb.const_zero(TypeId::I64);
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, n, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            fb.call(leaf_scc, &[p0, n], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.ret(&[a]);
+            fb.switch_to_block(rec);
+            let r = fb.call(scc_y, &[n], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        {
+            let mut fb = mb.build_function(scc_y);
+            let n = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let nm1 = fb.sub(n, one);
+            let r = fb.call(scc_x, &[nm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // 3. Non-recursive non-cold caller: DOES get the 1400 bonus for the exact same callees.
+        let non_rec_caller = mb.declare_function(
+            "non_recursive_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(non_rec_caller);
+            let x = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p0 = fb.addr_of_slot(s0);
+            fb.call(leaf_shared, &[p0, x], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.call(leaf_scc, &[p0, a], TypeId::VOID, None, None);
+            let b = fb.load(p0, TypeId::I64, 8);
+            fb.call(leaf_cold_dual, &[p0, b], TypeId::VOID, None, None);
+            let c = fb.load(p0, TypeId::I64, 8);
+            fb.ret(&[c]);
+            fb.finish();
+        }
+
+        // 4. Cold caller: must NOT receive 1400/800 bonuses even when `cold_tier_enabled == false`.
+        let mut cold_meta = FunctionMeta::new(target.features);
+        cold_meta.cold = true;
+        let cold_caller = mb.declare_function_with_meta(
+            "cold_drop_or_error_caller",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            cold_meta,
+        );
+        {
+            let mut fb = mb.build_function(cold_caller);
+            let x = fb.param(0);
+            let s0 = fb.create_slot(8, 8);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let p0 = fb.addr_of_slot(s0);
+            fb.call(leaf_cold_dual, &[p0, x], TypeId::VOID, None, None);
+            let a = fb.load(p0, TypeId::I64, 8);
+            fb.call(leaf_cold_single, &[p0, a], TypeId::VOID, None, None);
+            let b = fb.load(p0, TypeId::I64, 8);
+            fb.ret(&[b]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        cfg.cold_tier_enabled = false;
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline module must verify");
+
+        let count_direct_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+
+        assert_eq!(
+            count_direct_calls(rec_caller, leaf_shared),
+            1,
+            "self-recursive caller must NOT get 1400 bonus for > 60 non-cold inst leaf callee"
+        );
+        assert_eq!(
+            count_direct_calls(rec_caller, leaf_rec_single),
+            1,
+            "self-recursive caller must NOT get 800 bonus for > 60 non-cold inst single-caller callee"
+        );
+        assert_eq!(
+            count_direct_calls(rec_caller, tiny_rec_leaf),
+            0,
+            "self-recursive caller SHOULD still inline <= 60 non-cold inst helper"
+        );
+        assert_eq!(
+            count_direct_calls(scc_x, leaf_scc),
+            1,
+            "mutual-SCC caller must NOT get 1400 bonus for > 60 non-cold inst leaf callee"
+        );
+        assert_eq!(
+            count_direct_calls(non_rec_caller, leaf_shared),
+            0,
+            "non-recursive caller MUST get 1400 bonus for dual-caller leaf callee"
+        );
+        assert_eq!(
+            count_direct_calls(non_rec_caller, leaf_scc),
+            0,
+            "non-recursive caller MUST get 1400 bonus for dual-caller leaf callee (SCC pair)"
+        );
+        assert_eq!(
+            count_direct_calls(non_rec_caller, leaf_cold_dual),
+            0,
+            "non-recursive caller MUST get 1400 bonus for dual-caller leaf callee (cold pair)"
+        );
+        assert_eq!(
+            count_direct_calls(cold_caller, leaf_cold_dual),
+            1,
+            "cold caller must NOT get 1400 bonus even with cold_tier_enabled == false"
+        );
+        assert_eq!(
+            count_direct_calls(cold_caller, leaf_cold_single),
+            1,
+            "cold caller must NOT get 800 bonus even with cold_tier_enabled == false"
+        );
+    }
+
+    #[test]
+    fn inline_respects_tightened_same_scc_cap_384() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let fa = mb.declare_function(
+            "big_scc_a",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let fb_id = mb.declare_function(
+            "big_scc_b",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fa);
+            let x = fb.param(0);
+            let entry = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(entry);
+            let z = fb.const_zero(TypeId::I64);
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, x, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            fb.ret(&[z]);
+            fb.switch_to_block(rec);
+            let r = fb.call(fb_id, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        {
+            let mut fb = mb.build_function(fb_id);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            // ~400 live insts: exceeds MAX_SAME_SCC_INLINED_INSTS (384), below old cap (1024).
+            let mut acc = x;
+            for _ in 0..400 {
+                acc = fb.add(acc, c1);
+            }
+            let r = fb.call(fa, &[acc], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).expect("post-inline module must verify");
+
+        let fa_fn = module.defined_func(fa).unwrap();
+        let still_calls_fb = (0..fa_fn.blocks.len()).any(|bi| {
+            fa_fn.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                let inst = fa_fn.insts[iid.index()];
+                inst.op == Opcode::Call
+                    && matches!(
+                        fa_fn.aux_calls[inst.aux as usize].target,
+                        CallTarget::Direct(cid) if cid == fb_id
+                    )
+            })
+        });
+        assert!(
+            still_calls_fb,
+            "mutual-SCC callee exceeding 384 live insts must NOT inline into same SCC"
         );
     }
 }

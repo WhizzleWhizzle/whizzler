@@ -571,6 +571,11 @@ fn analyze_scan_loop(
     } else {
         BytePred::Not(Box::new(raw_byte_pred))
     });
+    // Do not wrap high-exit-density skip loops (e.g., `eat_whitespace` where 252/256 bytes exit
+    // on byte 0) in a 64-byte SIMD prologue + deferred rewind.
+    if const_pred_exit_byte_count(&pred).is_some_and(|n| n > 240) {
+        return None;
+    }
 
     // Select target vector width (`W = 32` for AVX2+, `W = 16` for ARM64 / SSE2).
     let (vec_width_bytes, vec_ty, movemask_ty) = if cfg.target.native_vec_bytes >= 32 {
@@ -989,6 +994,60 @@ fn simplify_byte_pred(pred: BytePred) -> BytePred {
         },
         other => other,
     }
+}
+
+fn eval_const_byte_expr(expr: &ByteExpr, byte: u8) -> Option<u8> {
+    match expr {
+        ByteExpr::LoadedByte => Some(byte),
+        ByteExpr::ConstByte(c) => Some(*c),
+        ByteExpr::InvariantByte(_) => None,
+        ByteExpr::Not(inner) => Some(!eval_const_byte_expr(inner, byte)?),
+        ByteExpr::BinOp { op, lhs, rhs } => {
+            let l = eval_const_byte_expr(lhs, byte)?;
+            let r = eval_const_byte_expr(rhs, byte)?;
+            match op {
+                Opcode::And => Some(l & r),
+                Opcode::Or => Some(l | r),
+                Opcode::Xor => Some(l ^ r),
+                Opcode::Add => Some(l.wrapping_add(r)),
+                Opcode::Sub => Some(l.wrapping_sub(r)),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn eval_const_byte_pred(pred: &BytePred, byte: u8) -> Option<bool> {
+    match pred {
+        BytePred::Cmp { pred: p, lhs, rhs } => {
+            let l = eval_const_byte_expr(lhs, byte)?;
+            let r = eval_const_byte_expr(rhs, byte)?;
+            Some(eval_icmp_bits(*p, u128::from(l), u128::from(r), 8))
+        }
+        BytePred::Not(inner) => Some(!eval_const_byte_pred(inner, byte)?),
+        BytePred::BinOp { op, lhs, rhs } => {
+            let l = eval_const_byte_pred(lhs, byte)?;
+            let r = eval_const_byte_pred(rhs, byte)?;
+            match op {
+                Opcode::And => Some(l && r),
+                Opcode::Or => Some(l || r),
+                Opcode::Xor => Some(l ^ r),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Counts how many byte values in `0..=255` satisfy a constant-only exit predicate.
+/// Returns `None` if the predicate depends on a runtime loop-invariant byte.
+fn const_pred_exit_byte_count(pred: &BytePred) -> Option<usize> {
+    let mut count = 0usize;
+    for b in 0..=255u8 {
+        if eval_const_byte_pred(pred, b)? {
+            count += 1;
+        }
+    }
+    Some(count)
 }
 
 /// Encodes a 256-entry boolean byte predicate into compact contiguous-run NEON comparisons,
@@ -1530,6 +1589,9 @@ fn analyze_fast_skip_subloop(
         } else {
             BytePred::Not(Box::new(raw_byte_pred))
         });
+        if const_pred_exit_byte_count(&pred).is_some_and(|n| n > 240) {
+            continue;
+        }
 
         let ptr_base = match iv_kind {
             FastSkipIvKind::IntIndex { .. } => Some(raw_ptr_base),
@@ -1804,9 +1866,35 @@ fn match_byte_pred(
             Some(BytePred::Not(Box::new(inner)))
         }
         Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if inst.op == Opcode::And
+                && let Some(bitset_pred) = match_bitset_scan_pred(
+                    func,
+                    a,
+                    b,
+                    loaded_byte,
+                    body_bb,
+                    loop_blocks,
+                    extra_inv,
+                )
+                .or_else(|| {
+                    match_bitset_scan_pred(
+                        func,
+                        b,
+                        a,
+                        loaded_byte,
+                        body_bb,
+                        loop_blocks,
+                        extra_inv,
+                    )
+                })
+            {
+                return Some(bitset_pred);
+            }
             let lhs = match_byte_pred(
                 func,
-                ValueId::new(ops[0]),
+                a,
                 loaded_byte,
                 lut,
                 body_bb,
@@ -1816,7 +1904,7 @@ fn match_byte_pred(
             )?;
             let rhs = match_byte_pred(
                 func,
-                ValueId::new(ops[1]),
+                b,
                 loaded_byte,
                 lut,
                 body_bb,
@@ -1831,6 +1919,227 @@ fn match_byte_pred(
             })
         }
         _ => None,
+    }
+}
+
+/// Decodes a 32- or 64-bit constant bitset byte-membership predicate (such as
+/// `serde_json::SliceRead::eat_whitespace` or `SwitchBitTestPass` output):
+/// `in_rng = ICmp(Ult|Ule|Ugt|Uge, shifted, span)` AND `((const_mask >> safe_sh) & 1) != 0`,
+/// where `shifted` is `ZExt(loaded_byte)` or `Sub(ZExt(loaded_byte), base)` (`base <= 255`),
+/// `safe_sh` is `shifted` or `Select(in_rng, shifted, _)`, `1 <= span <= shift_bits`, and
+/// `1..=6` matching byte values exist in `0..=255`.
+fn match_bitset_scan_pred(
+    func: &Function,
+    in_rng_val: ValueId,
+    bit_set_val: ValueId,
+    loaded_byte: ValueId,
+    body_bb: BlockId,
+    loop_blocks: &FxHashSet<BlockId>,
+    extra_inv: Option<&FxHashSet<ValueId>>,
+) -> Option<BytePred> {
+    let rng_id = defining_inst_id(func, in_rng_val)?;
+    if func.inst_links[rng_id.index()].block != body_bb {
+        return None;
+    }
+    let rng_inst = func.insts[rng_id.index()];
+    if rng_inst.op != Opcode::ICmp {
+        return None;
+    }
+    let rng_ops = func.inst_raw_operands(&rng_inst);
+    if rng_ops.len() < 2 {
+        return None;
+    }
+    let rng_pred = ICmpPred::from_u16(rng_inst.aux)?;
+    let (shifted, span) = match rng_pred {
+        ICmpPred::Ult => {
+            let s = ValueId::new(rng_ops[0]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[1]))?;
+            (s, c)
+        }
+        ICmpPred::Ule => {
+            let s = ValueId::new(rng_ops[0]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[1]))?;
+            (s, c.checked_add(1)?)
+        }
+        ICmpPred::Ugt => {
+            let s = ValueId::new(rng_ops[1]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[0]))?;
+            (s, c)
+        }
+        ICmpPred::Uge => {
+            let s = ValueId::new(rng_ops[1]);
+            let (c, _) = const_int_of(func, ValueId::new(rng_ops[0]))?;
+            (s, c.checked_add(1)?)
+        }
+        _ => return None,
+    };
+    let shift_ty = func.value_type(shifted)?;
+    let shift_bits = shift_ty.int_bits()?;
+    if !matches!(shift_bits, 32 | 64) || span == 0 || span > u128::from(shift_bits) {
+        return None;
+    }
+
+    let shift_base: u64 = if matches!(
+        match_zext_byte_expr(func, shifted, loaded_byte, body_bb, loop_blocks, extra_inv),
+        Some(ByteExpr::LoadedByte)
+    ) {
+        0
+    } else {
+        let sh_id = defining_inst_id(func, shifted)?;
+        if func.inst_links[sh_id.index()].block != body_bb {
+            return None;
+        }
+        let sh_inst = func.insts[sh_id.index()];
+        if sh_inst.op != Opcode::Sub {
+            return None;
+        }
+        let sh_ops = func.inst_raw_operands(&sh_inst);
+        if sh_ops.len() < 2 {
+            return None;
+        }
+        if !matches!(
+            match_zext_byte_expr(
+                func,
+                ValueId::new(sh_ops[0]),
+                loaded_byte,
+                body_bb,
+                loop_blocks,
+                extra_inv,
+            ),
+            Some(ByteExpr::LoadedByte)
+        ) {
+            return None;
+        }
+        let (base_c, _) = const_int_of(func, ValueId::new(sh_ops[1]))?;
+        if base_c > 255 {
+            return None;
+        }
+        base_c as u64
+    };
+
+    let bs_id = defining_inst_id(func, bit_set_val)?;
+    if func.inst_links[bs_id.index()].block != body_bb {
+        return None;
+    }
+    let bs_inst = func.insts[bs_id.index()];
+    let bs_ops = func.inst_raw_operands(&bs_inst);
+    let (shr_cand, needs_and_one) = match bs_inst.op {
+        Opcode::ICmp if bs_ops.len() >= 2 => {
+            let p = ICmpPred::from_u16(bs_inst.aux)?;
+            let a = ValueId::new(bs_ops[0]);
+            let b = ValueId::new(bs_ops[1]);
+            match p {
+                ICmpPred::Ne if const_int_of(func, b).is_some_and(|(c, _)| c == 0) => (a, true),
+                ICmpPred::Ne if const_int_of(func, a).is_some_and(|(c, _)| c == 0) => (b, true),
+                ICmpPred::Eq if const_int_of(func, b).is_some_and(|(c, _)| c == 1) => (a, true),
+                ICmpPred::Eq if const_int_of(func, a).is_some_and(|(c, _)| c == 1) => (b, true),
+                _ => return None,
+            }
+        }
+        Opcode::Trunc if bs_ops.len() == 1 && func.value_type(bit_set_val) == Some(TypeId::I1) => {
+            (ValueId::new(bs_ops[0]), false)
+        }
+        _ => return None,
+    };
+
+    let shr_val = {
+        let cid = defining_inst_id(func, shr_cand)?;
+        if func.inst_links[cid.index()].block != body_bb {
+            return None;
+        }
+        let cinst = func.insts[cid.index()];
+        if cinst.op == Opcode::And {
+            let cops = func.inst_raw_operands(&cinst);
+            if cops.len() < 2 {
+                return None;
+            }
+            let a = ValueId::new(cops[0]);
+            let b = ValueId::new(cops[1]);
+            if const_int_of(func, b).is_some_and(|(c, _)| c == 1) {
+                a
+            } else if const_int_of(func, a).is_some_and(|(c, _)| c == 1) {
+                b
+            } else {
+                return None;
+            }
+        } else if !needs_and_one {
+            shr_cand
+        } else {
+            return None;
+        }
+    };
+
+    let shr_id = defining_inst_id(func, shr_val)?;
+    if func.inst_links[shr_id.index()].block != body_bb {
+        return None;
+    }
+    let shr_inst = func.insts[shr_id.index()];
+    if shr_inst.op != Opcode::LShr {
+        return None;
+    }
+    let shr_ops = func.inst_raw_operands(&shr_inst);
+    if shr_ops.len() < 2 || func.value_type(shr_val) != Some(shift_ty) {
+        return None;
+    }
+    let (mask_raw, _) = const_int_of(func, ValueId::new(shr_ops[0]))?;
+    let mask = mask_bits(mask_raw, shift_bits) as u64;
+    let sh_amt = ValueId::new(shr_ops[1]);
+    let sh_ok = if sh_amt == shifted {
+        true
+    } else if let Some(sel_id) = defining_inst_id(func, sh_amt) {
+        if func.inst_links[sel_id.index()].block != body_bb {
+            false
+        } else {
+            let sel = func.insts[sel_id.index()];
+            let sops = func.inst_raw_operands(&sel);
+            sel.op == Opcode::Select
+                && sops.len() >= 3
+                && ValueId::new(sops[0]) == in_rng_val
+                && ValueId::new(sops[1]) == shifted
+        }
+    } else {
+        false
+    };
+    if !sh_ok {
+        return None;
+    }
+
+    let mut vals: Vec<u8> = Vec::with_capacity(6);
+    for k in 0..(span as u64) {
+        if ((mask >> k) & 1) != 0 {
+            let bv = shift_base + k;
+            if bv <= 255 {
+                if vals.len() >= 6 {
+                    return None;
+                }
+                vals.push(bv as u8);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    let mut truth = [false; 256];
+    for &bv in &vals {
+        truth[bv as usize] = true;
+    }
+    encode_lut256_pred(&truth).or_else(|| Some(build_byte_eq_or_tree(&vals)))
+}
+
+fn build_byte_eq_or_tree(vals: &[u8]) -> BytePred {
+    debug_assert!(!vals.is_empty());
+    if vals.len() == 1 {
+        return BytePred::Cmp {
+            pred: ICmpPred::Eq,
+            lhs: ByteExpr::LoadedByte,
+            rhs: ByteExpr::ConstByte(vals[0]),
+        };
+    }
+    let mid = vals.len() / 2;
+    BytePred::BinOp {
+        op: Opcode::Or,
+        lhs: Box::new(build_byte_eq_or_tree(&vals[..mid])),
+        rhs: Box::new(build_byte_eq_or_tree(&vals[mid..])),
     }
 }
 
@@ -4558,5 +4867,445 @@ mod tests {
                 "expected outer escape write loop (len={len}) to inject NEON fast-skip sub-loop"
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_bitset_scan_module(
+        target: TargetSpec,
+        buf: Vec<u8>,
+        shift_ty: TypeId,
+        shift_base: u64,
+        span: u64,
+        use_ule: bool,
+        use_select: bool,
+        commute_and: bool,
+        use_trunc_bit: bool,
+        mask: u64,
+        continue_on_match: bool,
+    ) -> (Module, wz_ir::FuncId, wz_ir::FuncId) {
+        let mut mb = ModuleBuilder::new(target);
+        let data_id = mb.add_data("bitset_buf", 1, DataSection::Rodata, buf);
+
+        let kernel = mb.declare_function(
+            "eat_ws_kernel",
+            vec![TypeId::PTR, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let ptr = fb.param(0);
+            let len = fb.param(1);
+            let out_idx = fb.param(2);
+
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let found_bb = fb.create_block();
+            let not_found_bb = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero64 = fb.const_zero(TypeId::I64);
+            let one64 = fb.const_int(TypeId::I64, 1);
+            let zero_s = fb.const_zero(shift_ty);
+            let one_s = fb.const_int(shift_ty, 1);
+            let base_c = fb.const_int(shift_ty, u128::from(shift_base));
+            let span_c = fb.const_int(shift_ty, u128::from(if use_ule { span - 1 } else { span }));
+            let mask_c = fb.const_int(shift_ty, u128::from(mask));
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+            let in_bounds = fb.icmp(ICmpPred::Ult, i_phi, len);
+            fb.branch(in_bounds, body, not_found_bb);
+
+            fb.switch_to_block(body);
+            let p = fb.ptr_offset(ptr, i_phi);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b_ext = fb.cast(Opcode::ZExt, b, shift_ty);
+            let shifted = if shift_base == 0 {
+                b_ext
+            } else {
+                fb.sub(b_ext, base_c)
+            };
+            let in_rng = fb.icmp(
+                if use_ule {
+                    ICmpPred::Ule
+                } else {
+                    ICmpPred::Ult
+                },
+                shifted,
+                span_c,
+            );
+            let safe_sh = if use_select {
+                fb.select(in_rng, shifted, zero_s)
+            } else {
+                shifted
+            };
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mask_c, safe_sh);
+            let bit_set = if use_trunc_bit {
+                fb.cast(Opcode::Trunc, shr, TypeId::I1)
+            } else {
+                let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, one_s);
+                fb.icmp(ICmpPred::Ne, bit, zero_s)
+            };
+            let is_match = if commute_and {
+                fb.binop(Opcode::And, InstFlags::NONE, bit_set, in_rng)
+            } else {
+                fb.binop(Opcode::And, InstFlags::NONE, in_rng, bit_set)
+            };
+            if continue_on_match {
+                fb.branch(is_match, latch, found_bb);
+            } else {
+                fb.branch(is_match, found_bb, latch);
+            }
+
+            fb.switch_to_block(latch);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one64);
+            fb.add_phi_incoming(i_phi_id, latch, i_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(found_bb);
+            fb.store(out_idx, i_phi, 8);
+            fb.ret(&[i_phi]);
+
+            fb.switch_to_block(not_found_bb);
+            fb.store(out_idx, len, 8);
+            fb.ret(&[len]);
+            fb.finish();
+        }
+
+        let driver = mb.declare_function(
+            "driver_eat_ws",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver);
+            let slot = fb.create_slot(8, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let len = fb.param(0);
+            let base = fb.addr_of_data(data_id);
+            let out_p = fb.addr_of_slot(slot);
+            let res = fb
+                .call(kernel, &[base, len, out_p], TypeId::I64, None, None)
+                .unwrap();
+            let stored = fb.load(out_p, TypeId::I64, 8);
+            let c1000 = fb.const_int(TypeId::I64, 1000);
+            let m = fb.mul(res, c1000);
+            let combined = fb.add(m, stored);
+            fb.ret(&[combined]);
+            fb.finish();
+        }
+
+        (mb.finish(), kernel, driver)
+    }
+
+    #[test]
+    fn scan_unroll_eat_whitespace_bitset_all_lengths_and_boundaries() {
+        // Models `serde_json::read::SliceRead::eat_whitespace`:
+        // `{9, 10, 13, 32}` via `shifted = ZExt(b) - 9`, `shifted < 24 && ((0x800013 >> safe_sh) & 1) != 0`,
+        // continuing on match and storing the stopped index to `&mut self.index` after the loop.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+
+        let ws = *b"\t\n\r ";
+        let boundary_bytes = [8u8, 11, 12, 14, 31, 33, 64, 255];
+
+        // Positive: exit-on-match bitset scan `{9, 10, 13, 32}` (4/256 exiting bytes) vectorizes
+        // across all edge lengths and boundary non-matching bytes.
+        for &len in &[0usize, 1, 7, 15, 16, 17, 63, 64, 65, 200] {
+            let mut cases: Vec<Vec<u8>> = Vec::new();
+            // No matching bytes (pure scan through boundary non-whitespace bytes).
+            cases.push(
+                (0..len)
+                    .map(|i| boundary_bytes[i % boundary_bytes.len()])
+                    .collect(),
+            );
+            if len > 0 {
+                // Leading match.
+                let mut lead = (0..len)
+                    .map(|i| boundary_bytes[i % boundary_bytes.len()])
+                    .collect::<Vec<_>>();
+                lead[0] = b' ';
+                cases.push(lead);
+                // Whitespace hit at start, middle, or end.
+                for (wi, &wb) in ws.iter().enumerate() {
+                    let mut buf = (0..len)
+                        .map(|i| boundary_bytes[(i + wi) % boundary_bytes.len()])
+                        .collect::<Vec<_>>();
+                    let pos = match wi % 3 {
+                        0 => len - 1,
+                        1 => len / 2,
+                        _ => (len - 1).min(15),
+                    };
+                    buf[pos] = wb;
+                    cases.push(buf);
+                }
+            }
+
+            for buf in cases {
+                let (module, kernel, driver) = build_bitset_scan_module(
+                    target,
+                    buf,
+                    TypeId::I64,
+                    9,
+                    24,
+                    false,
+                    true,
+                    false,
+                    false,
+                    0x800013,
+                    false,
+                );
+                let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+                pipe.add_function_pass(ScanUnrollPass);
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    driver,
+                    &[InterpValue::i64(len as i64)],
+                    InterpConfig::default(),
+                )
+                .unwrap_or_else(|e| panic!("bitset exit-on-match failed for len={len}: {e}"));
+                wz_ir::verify_module(&after).expect("post-pass bitset module must verify");
+                let kfn = after.defined_func(kernel).unwrap();
+                assert!(
+                    has_vec_movemask(kfn),
+                    "expected exit-on-match bitset loop (len={len}) to vectorize"
+                );
+            }
+        }
+
+        // Negative: high-exit-density continue-on-match skip loop (`eat_whitespace`, 252/256
+        // exiting bytes) stays scalar to avoid 64-byte SIMD prologue overhead on byte-0 misses.
+        {
+            let mut buf = vec![b' '; 140];
+            buf[0] = b'[';
+            let (module, kernel, driver) = build_bitset_scan_module(
+                target,
+                buf,
+                TypeId::I64,
+                9,
+                24,
+                false,
+                true,
+                false,
+                false,
+                0x800013,
+                true,
+            );
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(ScanUnrollPass);
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                driver,
+                &[InterpValue::i64(140)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+            assert!(
+                !has_vec_movemask(after.defined_func(kernel).unwrap()),
+                "high-exit-density eat_whitespace (252/256 exiting bytes) must stay scalar"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_unroll_bitset_commuted_base_zero_ule_trunc_and_i32() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+
+        let mut buf = vec![b'a'; 140];
+        buf[73] = b' ';
+        let (module, kernel, driver) = build_bitset_scan_module(
+            target,
+            buf.clone(),
+            TypeId::I64,
+            0,
+            33,
+            true,
+            false,
+            true,
+            true,
+            0x1_0000_2600,
+            false,
+        );
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(ScanUnrollPass);
+        let after = crate::fuzz::diff_check_pipeline(
+            &module,
+            &pipe,
+            driver,
+            &[InterpValue::i64(140)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+        wz_ir::verify_module(&after).expect("post-pass commuted bitset module must verify");
+        assert!(has_vec_movemask(after.defined_func(kernel).unwrap()));
+
+        // I32 shift width (`span = 24 <= 32`) with non-zero base `9` and `mask = 0x800013`.
+        let (module32, kernel32, driver32) = build_bitset_scan_module(
+            target,
+            buf,
+            TypeId::I32,
+            9,
+            24,
+            false,
+            true,
+            false,
+            false,
+            0x800013,
+            false,
+        );
+        let after32 = crate::fuzz::diff_check_pipeline(
+            &module32,
+            &pipe,
+            driver32,
+            &[InterpValue::i64(140)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+        wz_ir::verify_module(&after32).expect("post-pass i32 bitset module must verify");
+        assert!(has_vec_movemask(after32.defined_func(kernel32).unwrap()));
+    }
+
+    #[test]
+    fn scan_unroll_bitset_rejects_too_many_bits_oversized_span_and_i32_over_32() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(ScanUnrollPass);
+
+        let mut buf = vec![b'a'; 140];
+        buf[75] = b' ';
+
+        // 7 set bits (> 6 max), span > 64, and I32 span > 32 must all be rejected cleanly.
+        let reject_cases: &[(TypeId, u64, u64, u64)] = &[
+            (TypeId::I64, 0, 64, 0b1_0101_0101_0101), // 7 set bits
+            (TypeId::I64, 0, 65, 0x1_0000_2600),      // span > 64
+            (TypeId::I32, 9, 33, 0x800013),           // I32 span > 32
+        ];
+        for &(shift_ty, shift_base, span, mask) in reject_cases {
+            let (module, kernel, driver) = build_bitset_scan_module(
+                target,
+                buf.clone(),
+                shift_ty,
+                shift_base,
+                span,
+                false,
+                true,
+                false,
+                false,
+                mask,
+                false,
+            );
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                driver,
+                &[InterpValue::i64(140)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            wz_ir::verify_module(&after).expect("rejected bitset module must still verify");
+            assert!(
+                !has_vec_movemask(after.defined_func(kernel).unwrap()),
+                "expected bitset (shift_ty={shift_ty:?}, span={span}, mask={mask:#x}) to be rejected"
+            );
+        }
+
+        // Also reject `Select(unrelated_cond, shifted, 0)`.
+        let mut mb = ModuleBuilder::new(target);
+        let data_id = mb.add_data("bad_sel_buf", 1, DataSection::Rodata, buf);
+        let kernel = mb.declare_function(
+            "bad_select_bitset",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(kernel);
+            let ptr = fb.param(0);
+            let len = fb.param(1);
+            let flag = fb.param(2);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let found_bb = fb.create_block();
+            let not_found_bb = fb.create_block();
+            fb.switch_to_block(ph);
+            let zero64 = fb.const_zero(TypeId::I64);
+            let one64 = fb.const_int(TypeId::I64, 1);
+            let c9 = fb.const_int(TypeId::I64, 9);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            let mask_c = fb.const_int(TypeId::I64, 0x800013);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+            let in_bounds = fb.icmp(ICmpPred::Ult, i_phi, len);
+            fb.branch(in_bounds, body, not_found_bb);
+            fb.switch_to_block(body);
+            let p = fb.ptr_offset(ptr, i_phi);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let shifted = fb.sub(b64, c9);
+            let in_rng = fb.icmp(ICmpPred::Ult, shifted, c24);
+            let bad_sh = fb.select(flag, shifted, zero64);
+            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mask_c, bad_sh);
+            let bit = fb.binop(Opcode::And, InstFlags::NONE, shr, one64);
+            let bit_set = fb.icmp(ICmpPred::Ne, bit, zero64);
+            let is_ws = fb.binop(Opcode::And, InstFlags::NONE, in_rng, bit_set);
+            fb.branch(is_ws, latch, found_bb);
+            fb.switch_to_block(latch);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one64);
+            fb.add_phi_incoming(i_phi_id, latch, i_next);
+            fb.jump(hdr);
+            fb.switch_to_block(found_bb);
+            fb.ret(&[i_phi]);
+            fb.switch_to_block(not_found_bb);
+            fb.ret(&[len]);
+            fb.finish();
+        }
+        let driver = mb.declare_function(
+            "driver_bad_sel",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let len = fb.param(0);
+            let base = fb.addr_of_data(data_id);
+            let t = fb.const_int(TypeId::I1, 1);
+            let res = fb.call(kernel, &[base, len, t], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let after = crate::fuzz::diff_check_pipeline(
+            &module,
+            &pipe,
+            driver,
+            &[InterpValue::i64(140)],
+            InterpConfig::default(),
+        )
+        .unwrap();
+        wz_ir::verify_module(&after).expect("rejected bad-select module must still verify");
+        assert!(
+            !has_vec_movemask(after.defined_func(kernel).unwrap()),
+            "bitset with unrelated Select condition must be rejected"
+        );
     }
 }

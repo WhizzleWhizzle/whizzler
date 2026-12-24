@@ -57,9 +57,41 @@ impl FunctionPass for SroaMem2RegPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let has_memcpy = live_insts
+        let mut has_memcpy = live_insts
             .iter()
             .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
+        for _ in 0..4 {
+            if !has_memcpy
+                || !forward_staging_slot_memcpys(
+                    func,
+                    ptr_bytes,
+                    &live_insts,
+                    &traced.0,
+                    &traced.1,
+                )
+            {
+                break;
+            }
+            changed = true;
+            let (e2, l2, sa2) = compute_escape_map_with_live(func, effects);
+            if !sa2 || !e2.contains(&EscapeKind::NoEscape) {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
+            }
+            escapes = e2;
+            live_insts = l2;
+            traced = trace_slot_pointers(func, &live_insts, &escapes);
+            if traced.0.is_empty() {
+                return Ok(PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS));
+            }
+            has_memcpy = live_insts
+                .iter()
+                .any(|&iid| func.insts[iid.index()].op == Opcode::Memcpy);
+        }
+
         if has_memcpy
             && scalarize_noescape_slot_memcpys(
                 func,
@@ -282,6 +314,638 @@ fn trace_slot_pointers(
         }
     }
     (exact, disqualified)
+}
+
+// ---------------------------------------------------------------------------
+// Step A-1: Forward same-block NoEscape staging-slot Memcpys
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone, Debug)]
+enum StagingWrite {
+    Memcpy {
+        iid: InstId,
+        bb: BlockId,
+        off: u32,
+        len: u32,
+        src: ValueId,
+        align: u32,
+    },
+    Store {
+        iid: InstId,
+        bb: BlockId,
+        off: u32,
+        size: u32,
+        val: ValueId,
+        align: u32,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+struct StagingRead {
+    iid: InstId,
+    bb: BlockId,
+    off: u32,
+    len: u32,
+    dst: ValueId,
+    len_v: ValueId,
+    align: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PtrRoot {
+    Param,
+    Global,
+    Slot(SlotId),
+}
+
+fn trace_ptr_root(func: &Function, mut ptr: ValueId) -> Option<PtrRoot> {
+    for _ in 0..8 {
+        let meta = func.value_meta(ptr)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return Some(PtrRoot::Param);
+        }
+        let def_idx = meta.def as usize;
+        if def_idx >= func.insts.len() || func.inst_links[def_idx].block.is_invalid() {
+            return None;
+        }
+        let inst = func.insts[def_idx];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfGlobal => return Some(PtrRoot::Global),
+            Opcode::AddrOfSlot => return ops.first().map(|&s| PtrRoot::Slot(SlotId::new(s))),
+            Opcode::PtrOffset if !ops.is_empty() => ptr = ValueId::new(ops[0]),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn ptr_ranges_disjoint(
+    func: &Function,
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    a: ValueId,
+    a_len: u32,
+    b: ValueId,
+    b_len: u32,
+) -> bool {
+    let a_info = ptr_map.get(&a).copied();
+    let b_info = ptr_map.get(&b).copied();
+    match (a_info, b_info) {
+        (Some(ai), Some(bi)) => {
+            if ai.slot != bi.slot {
+                return true;
+            }
+            let (Some(a_end), Some(b_end)) = (
+                ai.offset.checked_add(i128::from(a_len)),
+                bi.offset.checked_add(i128::from(b_len)),
+            ) else {
+                return false;
+            };
+            a_end <= bi.offset || b_end <= ai.offset
+        }
+        (Some(ai), None) => match trace_ptr_root(func, b) {
+            Some(PtrRoot::Param | PtrRoot::Global) => true,
+            Some(PtrRoot::Slot(s)) => s != ai.slot,
+            None => false,
+        },
+        (None, Some(bi)) => match trace_ptr_root(func, a) {
+            Some(PtrRoot::Param | PtrRoot::Global) => true,
+            Some(PtrRoot::Slot(s)) => s != bi.slot,
+            None => false,
+        },
+        (None, None) => false,
+    }
+}
+
+fn no_intervening_aliasing_write(
+    func: &Function,
+    ptr_bytes: u32,
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    intervening: &[InstId],
+    src: ValueId,
+    src_len: u32,
+) -> bool {
+    let src_slot = ptr_map.get(&src).map(|info| info.slot);
+    let src_root = if src_slot.is_some() {
+        src_slot.map(PtrRoot::Slot)
+    } else {
+        trace_ptr_root(func, src)
+    };
+    for &iid in intervening {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Load | Opcode::VecMaskedLoad => {
+                if inst.flags.contains(InstFlags::VOLATILE) {
+                    return false;
+                }
+            }
+            Opcode::Store => {
+                if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
+                    return false;
+                }
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                let Some(sz) = func.value_type(val).and_then(|t| t.byte_size(ptr_bytes)) else {
+                    return false;
+                };
+                if !ptr_ranges_disjoint(func, ptr_map, ptr, sz, src, src_len) {
+                    return false;
+                }
+            }
+            Opcode::Memset | Opcode::Memcpy | Opcode::Memmove => {
+                if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 4 {
+                    return false;
+                }
+                let dst = ValueId::new(ops[0]);
+                let len_v = ValueId::new(ops[2]);
+                let Some(mlen) =
+                    const_int_of(func, len_v).and_then(|(lb, _)| u32::try_from(lb).ok())
+                else {
+                    return false;
+                };
+                if !ptr_ranges_disjoint(func, ptr_map, dst, mlen, src, src_len) {
+                    return false;
+                }
+            }
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                let Some(&slot_raw) = ops.first() else {
+                    return false;
+                };
+                let ls = SlotId::new(slot_raw);
+                match src_root {
+                    Some(PtrRoot::Slot(s)) if s != ls => {}
+                    Some(PtrRoot::Param | PtrRoot::Global) => {}
+                    _ => return false,
+                }
+            }
+            Opcode::Call
+            | Opcode::IndirectCall
+            | Opcode::TailCall
+            | Opcode::Invoke
+            | Opcode::InlineAsm
+            | Opcode::AtomicLoad
+            | Opcode::AtomicStore
+            | Opcode::AtomicRmw
+            | Opcode::AtomicCmpXchg
+            | Opcode::Fence
+            | Opcode::VecMaskedStore
+            | Opcode::Trap
+            | Opcode::Unreachable
+            | Opcode::Resume => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn insert_memcpy_before(
+    func: &mut Function,
+    before: InstId,
+    dst: ValueId,
+    src: ValueId,
+    len: ValueId,
+    align: u32,
+) {
+    let (ops_start, ops_len) = func.push_operands(&[dst.raw(), src.raw(), len.raw(), align]);
+    func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::Memcpy,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+}
+
+enum StagingRewrite {
+    Direct {
+        r_iid: InstId,
+        r_dst: ValueId,
+        w_src: ValueId,
+        r_len_v: ValueId,
+        align: u32,
+    },
+    TagAndPayload {
+        r_iid: InstId,
+        r_dst: ValueId,
+        tag_val: ValueId,
+        tag_size: u32,
+        store_align: u32,
+        src_payload: ValueId,
+        payload_len: u32,
+        r_len_ty: TypeId,
+        copy_align: u32,
+    },
+}
+
+fn forward_staging_slot_memcpys(
+    func: &mut Function,
+    ptr_bytes: u32,
+    live_insts: &[InstId],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+) -> bool {
+    let num_slots = func.slots.len();
+    let mut dq = base_dq.to_vec();
+    for (s_idx, slot) in func.slots.iter().enumerate() {
+        if slot.size == 0 {
+            dq[s_idx] = true;
+        }
+    }
+
+    let mut slot_bb: Vec<Option<BlockId>> = vec![None; num_slots];
+    let mut slot_writes: Vec<Vec<StagingWrite>> = vec![Vec::new(); num_slots];
+    let mut slot_reads: Vec<Vec<StagingRead>> = vec![Vec::new(); num_slots];
+
+    let record_bb = |slot_bb: &mut [Option<BlockId>], dq: &mut [bool], s: usize, bb: BlockId| {
+        if let Some(prev) = slot_bb[s] {
+            if prev != bb {
+                dq[s] = true;
+            }
+        } else {
+            slot_bb[s] = Some(bb);
+        }
+    };
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let bb = func.inst_links[iid.index()].block;
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot
+            | Opcode::PtrOffset
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd => {}
+            Opcode::Store if ops.len() >= 3 => {
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                let align = ops[2].max(1);
+                if let Some(&vinfo) = ptr_map.get(&val) {
+                    dq[vinfo.slot.index()] = true;
+                }
+                if let Some(&info) = ptr_map.get(&ptr) {
+                    let s = info.slot.index();
+                    record_bb(&mut slot_bb, &mut dq, s, bb);
+                    if dq[s] || inst.flags.contains(InstFlags::VOLATILE) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(val_ty) = func.value_type(val) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    let Some(sz) = val_ty.byte_size(ptr_bytes) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    let Ok(off) = u32::try_from(info.offset) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if !val_ty.is_memory_type() || sz == 0 || off.saturating_add(sz) > func.slots[s].size
+                    {
+                        dq[s] = true;
+                        continue;
+                    }
+                    slot_writes[s].push(StagingWrite::Store {
+                        iid,
+                        bb,
+                        off,
+                        size: sz,
+                        val,
+                        align,
+                    });
+                }
+            }
+            Opcode::Memcpy if ops.len() >= 4 => {
+                let dst = ValueId::new(ops[0]);
+                let src = ValueId::new(ops[1]);
+                let len_v = ValueId::new(ops[2]);
+                let align = ops[3].max(1);
+                if let Some(&linfo) = ptr_map.get(&len_v) {
+                    dq[linfo.slot.index()] = true;
+                }
+                let dst_info = ptr_map.get(&dst).copied();
+                let src_info = ptr_map.get(&src).copied();
+                if let (Some(di), Some(si)) = (dst_info, src_info)
+                    && di.slot == si.slot
+                {
+                    dq[di.slot.index()] = true;
+                    continue;
+                }
+                let len_opt = (!inst.flags.contains(InstFlags::VOLATILE))
+                    .then(|| {
+                        const_int_of(func, len_v)
+                            .and_then(|(lb, _)| u32::try_from(lb).ok())
+                            .filter(|&l| l > 0)
+                    })
+                    .flatten();
+                if let Some(di) = dst_info {
+                    let s = di.slot.index();
+                    record_bb(&mut slot_bb, &mut dq, s, bb);
+                    if let (Some(len), Ok(off)) = (len_opt, u32::try_from(di.offset))
+                        && off.saturating_add(len) <= func.slots[s].size
+                    {
+                        slot_writes[s].push(StagingWrite::Memcpy {
+                            iid,
+                            bb,
+                            off,
+                            len,
+                            src,
+                            align,
+                        });
+                    } else {
+                        dq[s] = true;
+                    }
+                }
+                if let Some(si) = src_info {
+                    let s = si.slot.index();
+                    record_bb(&mut slot_bb, &mut dq, s, bb);
+                    if let (Some(len), Ok(off)) = (len_opt, u32::try_from(si.offset))
+                        && off.saturating_add(len) <= func.slots[s].size
+                    {
+                        slot_reads[s].push(StagingRead {
+                            iid,
+                            bb,
+                            off,
+                            len,
+                            dst,
+                            len_v,
+                            align,
+                        });
+                    } else {
+                        dq[s] = true;
+                    }
+                }
+            }
+            _ => {
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(&info) = ptr_map.get(&v) {
+                        dq[info.slot.index()] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    let mut block_insts_cache: FxHashMap<BlockId, (Vec<InstId>, FxHashMap<InstId, usize>)> =
+        FxHashMap::default();
+    let mut rewrites: Vec<StagingRewrite> = Vec::new();
+    let mut dead_insts: Vec<InstId> = Vec::new();
+    let mut modified_slots: FxHashSet<SlotId> = FxHashSet::default();
+    let mut dep_slots: FxHashSet<SlotId> = FxHashSet::default();
+    let mut modified_insts: FxHashSet<InstId> = FxHashSet::default();
+
+    for s_idx in 0..num_slots {
+        if dq[s_idx] || slot_reads[s_idx].len() != 1 {
+            continue;
+        }
+        let slot_b = SlotId::from_usize(s_idx);
+        if dep_slots.contains(&slot_b) {
+            continue;
+        }
+        let read = slot_reads[s_idx][0];
+        let writes = &slot_writes[s_idx];
+        if writes.len() != 1 && writes.len() != 2 {
+            continue;
+        }
+
+        let (bb_insts, pos_map) = block_insts_cache.entry(read.bb).or_insert_with(|| {
+            let insts: Vec<InstId> = func.block_insts(read.bb).collect();
+            let mut map = FxHashMap::default();
+            for (i, &id) in insts.iter().enumerate() {
+                map.insert(id, i);
+            }
+            (insts, map)
+        });
+        let Some(&r_idx) = pos_map.get(&read.iid) else {
+            continue;
+        };
+        let has_slot_lifetime_between = |start_idx: usize, end_idx: usize| -> bool {
+            bb_insts[start_idx + 1..end_idx].iter().any(|&iid| {
+                let inst = &func.insts[iid.index()];
+                matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+                    && func.inst_raw_operands(inst).first().copied() == Some(slot_b.raw())
+            })
+        };
+        let range_touches_modified = |start_idx: usize, end_idx: usize| -> bool {
+            bb_insts[start_idx..=end_idx]
+                .iter()
+                .any(|iid| modified_insts.contains(iid))
+        };
+
+        let dst_slot = ptr_map.get(&read.dst).map(|i| i.slot);
+        if dst_slot.is_some_and(|ds| modified_slots.contains(&ds)) {
+            continue;
+        }
+
+        if writes.len() == 1 {
+            let StagingWrite::Memcpy {
+                iid: w_iid,
+                bb: w_bb,
+                off: w_off,
+                len: w_len,
+                src: w_src,
+                align: w_align,
+            } = writes[0]
+            else {
+                continue;
+            };
+            if w_bb != read.bb || w_off != read.off || w_len != read.len {
+                continue;
+            }
+            let Some(&w_idx) = pos_map.get(&w_iid) else {
+                continue;
+            };
+            if w_idx >= r_idx
+                || range_touches_modified(w_idx, r_idx)
+                || has_slot_lifetime_between(w_idx, r_idx)
+            {
+                continue;
+            }
+            let src_slot = ptr_map.get(&w_src).map(|i| i.slot);
+            if src_slot.is_some_and(|ss| modified_slots.contains(&ss)) {
+                continue;
+            }
+            if !ptr_ranges_disjoint(func, ptr_map, w_src, read.len, read.dst, read.len) {
+                continue;
+            }
+            if !no_intervening_aliasing_write(
+                func,
+                ptr_bytes,
+                ptr_map,
+                &bb_insts[w_idx + 1..r_idx],
+                w_src,
+                read.len,
+            ) {
+                continue;
+            }
+
+            modified_slots.insert(slot_b);
+            if let Some(ss) = src_slot {
+                dep_slots.insert(ss);
+            }
+            if let Some(ds) = dst_slot {
+                dep_slots.insert(ds);
+            }
+            modified_insts.insert(w_iid);
+            modified_insts.insert(read.iid);
+            dead_insts.push(w_iid);
+            rewrites.push(StagingRewrite::Direct {
+                r_iid: read.iid,
+                r_dst: read.dst,
+                w_src,
+                r_len_v: read.len_v,
+                align: w_align.min(read.align).max(1),
+            });
+        } else {
+            if read.off != 0 {
+                continue;
+            }
+            let (st, mc) = match (writes[0], writes[1]) {
+                (s @ StagingWrite::Store { .. }, m @ StagingWrite::Memcpy { .. }) => (s, m),
+                (m @ StagingWrite::Memcpy { .. }, s @ StagingWrite::Store { .. }) => (s, m),
+                _ => continue,
+            };
+            let StagingWrite::Store {
+                iid: w1_iid,
+                bb: w1_bb,
+                off: w1_off,
+                size: w1_size,
+                val: tag_val,
+                align: w1_align,
+            } = st
+            else {
+                continue;
+            };
+            let StagingWrite::Memcpy {
+                iid: w2_iid,
+                bb: w2_bb,
+                off: w2_off,
+                len: w2_len,
+                src: src_payload,
+                align: w2_align,
+            } = mc
+            else {
+                continue;
+            };
+            if w1_bb != read.bb
+                || w2_bb != read.bb
+                || w1_off != 0
+                || w1_size == 0
+                || w1_size >= read.len
+                || w2_off != w1_size
+                || w2_len != read.len - w1_size
+            {
+                continue;
+            }
+            let (Some(&w1_idx), Some(&w2_idx)) = (pos_map.get(&w1_iid), pos_map.get(&w2_iid))
+            else {
+                continue;
+            };
+            let first_w_idx = w1_idx.min(w2_idx);
+            if w1_idx >= r_idx
+                || w2_idx >= r_idx
+                || range_touches_modified(first_w_idx, r_idx)
+                || has_slot_lifetime_between(first_w_idx, r_idx)
+            {
+                continue;
+            }
+            let src_slot = ptr_map.get(&src_payload).map(|i| i.slot);
+            if src_slot.is_some_and(|ss| modified_slots.contains(&ss)) {
+                continue;
+            }
+            if !ptr_ranges_disjoint(func, ptr_map, src_payload, w2_len, read.dst, read.len) {
+                continue;
+            }
+            if !no_intervening_aliasing_write(
+                func,
+                ptr_bytes,
+                ptr_map,
+                &bb_insts[w2_idx + 1..r_idx],
+                src_payload,
+                w2_len,
+            ) {
+                continue;
+            }
+
+            let dst_payload_align = read.align.min(1u32 << w1_size.trailing_zeros()).max(1);
+            let copy_align = w2_align.min(dst_payload_align).max(1);
+            let store_align = w1_align.min(read.align).max(1);
+            let r_len_ty = func.value_type(read.len_v).unwrap_or(TypeId::I64);
+
+            modified_slots.insert(slot_b);
+            if let Some(ss) = src_slot {
+                dep_slots.insert(ss);
+            }
+            if let Some(ds) = dst_slot {
+                dep_slots.insert(ds);
+            }
+            modified_insts.insert(w1_iid);
+            modified_insts.insert(w2_iid);
+            modified_insts.insert(read.iid);
+            dead_insts.push(w1_iid);
+            dead_insts.push(w2_iid);
+            dead_insts.push(read.iid);
+            rewrites.push(StagingRewrite::TagAndPayload {
+                r_iid: read.iid,
+                r_dst: read.dst,
+                tag_val,
+                tag_size: w1_size,
+                store_align,
+                src_payload,
+                payload_len: w2_len,
+                r_len_ty,
+                copy_align,
+            });
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+
+    for rw in rewrites {
+        match rw {
+            StagingRewrite::Direct {
+                r_iid,
+                r_dst,
+                w_src,
+                r_len_v,
+                align,
+            } => {
+                let (ops_start, ops_len) =
+                    func.push_operands(&[r_dst.raw(), w_src.raw(), r_len_v.raw(), align]);
+                let slot = &mut func.insts[r_iid.index()];
+                slot.ops_start = ops_start;
+                slot.ops_len = ops_len;
+            }
+            StagingRewrite::TagAndPayload {
+                r_iid,
+                r_dst,
+                tag_val,
+                tag_size,
+                store_align,
+                src_payload,
+                payload_len,
+                r_len_ty,
+                copy_align,
+            } => {
+                insert_store_before(func, r_iid, r_dst, tag_val, store_align);
+                let dst_k = insert_ptr_offset_const_before(func, r_iid, r_dst, tag_size);
+                let len_rem =
+                    insert_const_int_before(func, r_iid, r_len_ty, u128::from(payload_len));
+                insert_memcpy_before(func, r_iid, dst_k, src_payload, len_rem, copy_align);
+            }
+        }
+    }
+
+    batch_unlink_insts_clean(func, &dead_insts);
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1100,6 +1764,29 @@ fn plan_memcpy_chunks(
         let limit = rem
             .min(next_slice_boundary_dist(dst_hint, off))
             .min(next_slice_boundary_dist(src_hint, off));
+        // `Opcode::Memcpy` guarantees disjoint source and destination, so a non-power-of-2
+        // tail (`rem` in {3, 5, 6, 7}) can use one overlapping tail chunk instead of splitting
+        // into 4B/2B/1B subword memory operations that stall store-to-load forwarding.
+        if limit == rem && off > 0 {
+            if len > 8
+                && len <= 64
+                && matches!(rem, 3 | 5 | 6 | 7)
+                && !slice_conflicts_range(dst_hint, len - 8, 8)
+                && !slice_conflicts_range(src_hint, len - 8, 8)
+            {
+                out.push((len - 8, 8, TypeId::I64, TypeId::I64));
+                break;
+            }
+            if len > 4
+                && len < 8
+                && rem == 3
+                && !slice_conflicts_range(dst_hint, len - 4, 4)
+                && !slice_conflicts_range(src_hint, len - 4, 4)
+            {
+                out.push((len - 4, 4, TypeId::I32, TypeId::I32));
+                break;
+            }
+        }
         let (sz, ty) = if limit >= 8 {
             (8, TypeId::I64)
         } else if limit >= 4 {
@@ -4274,5 +4961,617 @@ mod tests {
             2,
             "expected 2 LShr ops for upper halves, got {ops:?}"
         );
+    }
+
+    #[test]
+    fn sroa_overlapping_tail_chunks_for_unaligned_memcpys_and_skips_memmove() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Positive unit test directly on `plan_memcpy_chunks` for lengths 1..=32.
+        let c31 = plan_memcpy_chunks(31, None, None);
+        assert_eq!(
+            c31,
+            vec![
+                (0, 8, TypeId::I64, TypeId::I64),
+                (8, 8, TypeId::I64, TypeId::I64),
+                (16, 8, TypeId::I64, TypeId::I64),
+                (23, 8, TypeId::I64, TypeId::I64),
+            ]
+        );
+        for (len, tail_off) in [(27u32, 19u32), (29, 21), (30, 22), (31, 23)] {
+            let chunks = plan_memcpy_chunks(len, None, None);
+            assert_eq!(chunks.len(), 4, "len={len} should use 4x8B overlapping chunks");
+            assert_eq!(chunks[3], (tail_off, 8, TypeId::I64, TypeId::I64));
+        }
+        assert_eq!(
+            plan_memcpy_chunks(7, None, None),
+            vec![
+                (0, 4, TypeId::I32, TypeId::I32),
+                (3, 4, TypeId::I32, TypeId::I32),
+            ]
+        );
+        // Power-of-2 tails remain non-overlapping.
+        assert_eq!(
+            plan_memcpy_chunks(28, None, None),
+            vec![
+                (0, 8, TypeId::I64, TypeId::I64),
+                (8, 8, TypeId::I64, TypeId::I64),
+                (16, 8, TypeId::I64, TypeId::I64),
+                (24, 4, TypeId::I32, TypeId::I32),
+            ]
+        );
+        assert_eq!(
+            plan_memcpy_chunks(26, None, None)[3],
+            (24, 2, TypeId::I16, TypeId::I16)
+        );
+        assert_eq!(
+            plan_memcpy_chunks(25, None, None)[3],
+            (24, 1, TypeId::I8, TypeId::I8)
+        );
+
+        // End-to-end 31-byte unaligned payload copy (at offset +1) through a NoEscape staging
+        // slot from a runtime input pointer (so `slot_slices` stays empty and `plan_memcpy_chunks`
+        // emits 4xI64 overlapping chunks instead of 8+8+8+4+2+1).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "copy_31_unaligned",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let src_param = fb.param(0);
+                let dst_param = fb.param(1);
+                let tmp_slot = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let tp = fb.addr_of_slot(tmp_slot);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c31 = fb.const_int(TypeId::I64, 31);
+                let sp1 = fb.ptr_offset(src_param, c1);
+                let tp1 = fb.ptr_offset(tp, c1);
+                let dp1 = fb.ptr_offset(dst_param, c1);
+                fb.memcpy(tp1, sp1, c31, 1, false);
+                fb.memcpy(dp1, tp1, c31, 1, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut after = before.clone();
+            let mut analyses = FunctionAnalysisCache::default();
+            let snap = after.clone();
+            SroaMem2RegPass
+                .run(after.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy),
+                "31-byte Memcpy touching NoEscape slot must be completely scalarized"
+            );
+            let load_tys: Vec<Option<TypeId>> = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .map(|iid| f.value_type(f.insts[iid.index()].result))
+                .collect();
+            assert!(
+                !load_tys.is_empty() && load_tys.iter().all(|&t| t == Some(TypeId::I64)),
+                "31-byte unaligned Memcpy must emit only I64 loads (no I32/I16/I8 tail), got {load_tys:?}"
+            );
+
+            // Verify exact byte-for-byte copy of distinct bytes in Interpreter.
+            let src_bytes: Vec<u8> = (0..32u8).map(|i| 0xA0 + i).collect();
+            let init = vec![0x55u8; 32];
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let bs = ib.memory_mut().alloc_external(&src_bytes, 8, false);
+            let bd = ib.memory_mut().alloc_external(&init, 8, true);
+            ib.run(fid, &[InterpValue::Ptr(bs), InterpValue::Ptr(bd)])
+                .unwrap();
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let as_ptr = ia.memory_mut().alloc_external(&src_bytes, 8, false);
+            let ad = ia.memory_mut().alloc_external(&init, 8, true);
+            ia.run(fid, &[InterpValue::Ptr(as_ptr), InterpValue::Ptr(ad)])
+                .unwrap();
+            let b_bytes = ib.memory_mut().read_alloc_bytes(bd.alloc.unwrap()).unwrap();
+            let a_bytes = ia.memory_mut().read_alloc_bytes(ad.alloc.unwrap()).unwrap();
+            assert_eq!(a_bytes, b_bytes);
+            assert_eq!(a_bytes[0], 0x55);
+            for (i, &byte) in a_bytes.iter().enumerate().take(32).skip(1) {
+                assert_eq!(byte, 0xA0 + i as u8);
+            }
+        }
+
+        // Negative test: Memmove with len = 31 MUST NOT be scalarized with overlapping chunks.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "memmove_31_preserved",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let dst_param = fb.param(0);
+                let src_slot = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sp = fb.addr_of_slot(src_slot);
+                let z = fb.const_int(TypeId::I8, 0);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memset(sp, z, c32, 8, false);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c31 = fb.const_int(TypeId::I64, 31);
+                let sp1 = fb.ptr_offset(sp, c1);
+                let dp1 = fb.ptr_offset(dst_param, c1);
+                fb.memmove(dp1, sp1, c31, 1, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut analyses = FunctionAnalysisCache::default();
+            let snap = m.clone();
+            SroaMem2RegPass
+                .run(m.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let has_memmove = f
+                .block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::Memmove);
+            assert!(has_memmove, "Memmove must NEVER be scalarized with overlapping chunks");
+        }
+    }
+
+    #[test]
+    fn sroa_forwards_direct_and_tag_payload_staging_slot_memcpys() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // Pattern 1: direct staging copy `src_a -> slot_b -> final_dst` (32B).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "staging_direct",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let final_dst = fb.param(0);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                for w in 0..4u32 {
+                    let off = fb.const_int(TypeId::I64, u128::from(w * 8));
+                    let p = if w == 0 { sa } else { fb.ptr_offset(sa, off) };
+                    let v = fb.const_int(TypeId::I64, 0x1111_0000_0000_0000u128 + u128::from(w));
+                    fb.store(p, v, 8);
+                }
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, sa, c32, 8, false);
+                fb.memcpy(final_dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut direct_after = before.clone();
+            {
+                let f = direct_after.defined_func_mut(fid).unwrap();
+                let (escapes, live, _) = compute_escape_map_with_live(f, None);
+                let traced = trace_slot_pointers(f, &live, &escapes);
+                assert!(forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1));
+                wz_ir::verify_module(&direct_after).unwrap();
+                let f = direct_after.defined_func(fid).unwrap();
+                let memcpys: Vec<InstId> = f
+                    .block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Memcpy)
+                    .collect();
+                assert_eq!(memcpys.len(), 1, "staging copy must collapse 2 Memcpys into 1");
+            }
+            let mut after = before.clone();
+            let mut analyses = FunctionAnalysisCache::default();
+            let snap = after.clone();
+            SroaMem2RegPass
+                .run(after.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let init = vec![0u8; 32];
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let bp = ib.memory_mut().alloc_external(&init, 8, true);
+            ib.run(fid, &[InterpValue::Ptr(bp)]).unwrap();
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let ap = ia.memory_mut().alloc_external(&init, 8, true);
+            ia.run(fid, &[InterpValue::Ptr(ap)]).unwrap();
+            assert_eq!(
+                ia.memory_mut().read_alloc_bytes(ap.alloc.unwrap()).unwrap(),
+                ib.memory_mut().read_alloc_bytes(bp.alloc.unwrap()).unwrap()
+            );
+        }
+
+        // Pattern 2: `Store(slot_b+0, tag) + Memcpy(slot_b+1, src_a+1, 31) -> Memcpy(final_dst, slot_b, 32)`
+        // tested in BOTH write orders!
+        for memcpy_first in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "staging_tag_payload",
+                vec![TypeId::I8, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let tag = fb.param(0);
+                let final_dst = fb.param(1);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                for i in 0..32u32 {
+                    let off = fb.const_int(TypeId::I64, u128::from(i));
+                    let p = if i == 0 { sa } else { fb.ptr_offset(sa, off) };
+                    let b = fb.const_int(TypeId::I8, u128::from(0x40 + i));
+                    fb.store(p, b, 1);
+                }
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c31 = fb.const_int(TypeId::I64, 31);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                let sa1 = fb.ptr_offset(sa, c1);
+                let sb1 = fb.ptr_offset(sb, c1);
+                if memcpy_first {
+                    fb.memcpy(sb1, sa1, c31, 1, false);
+                    fb.store(sb, tag, 1);
+                } else {
+                    fb.store(sb, tag, 1);
+                    fb.memcpy(sb1, sa1, c31, 1, false);
+                }
+                fb.memcpy(final_dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut direct_after = before.clone();
+            {
+                let f = direct_after.defined_func_mut(fid).unwrap();
+                let (escapes, live, _) = compute_escape_map_with_live(f, None);
+                let traced = trace_slot_pointers(f, &live, &escapes);
+                assert!(forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1));
+                wz_ir::verify_module(&direct_after).unwrap();
+                let f = direct_after.defined_func(fid).unwrap();
+                let memcpys: Vec<u128> = f
+                    .block_insts(BlockId::new(0))
+                    .filter(|&iid| f.insts[iid.index()].op == Opcode::Memcpy)
+                    .filter_map(|iid| {
+                        let ops = f.inst_raw_operands(&f.insts[iid.index()]);
+                        const_int_of(f, ValueId::new(ops[2])).map(|(c, _)| c)
+                    })
+                    .collect();
+                assert_eq!(memcpys, vec![31], "tag+payload forwarding must emit single 31B Memcpy");
+            }
+
+            let mut after = before.clone();
+            let mut analyses = FunctionAnalysisCache::default();
+            let snap = after.clone();
+            SroaMem2RegPass
+                .run(after.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let init = vec![0x99u8; 32];
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let bp = ib.memory_mut().alloc_external(&init, 8, true);
+            ib.run(fid, &[InterpValue::int(0x07, 8), InterpValue::Ptr(bp)])
+                .unwrap();
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let ap = ia.memory_mut().alloc_external(&init, 8, true);
+            ia.run(fid, &[InterpValue::int(0x07, 8), InterpValue::Ptr(ap)])
+                .unwrap();
+            let b_bytes = ib.memory_mut().read_alloc_bytes(bp.alloc.unwrap()).unwrap();
+            let a_bytes = ia.memory_mut().read_alloc_bytes(ap.alloc.unwrap()).unwrap();
+            assert_eq!(a_bytes, b_bytes);
+            assert_eq!(a_bytes[0], 0x07);
+            for (i, &byte) in a_bytes.iter().enumerate().take(32).skip(1) {
+                assert_eq!(byte, 0x40 + i as u8);
+            }
+        }
+
+        // Pattern 2 end-to-end with memset-initialized `src_a` (empty `slot_slices`):
+        // must collapse staging slot AND scalarize the 31B payload into exactly 4xI64 loads.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "staging_tag_payload_4xi64",
+                vec![TypeId::I8, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let tag = fb.param(0);
+                let final_dst = fb.param(1);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let z = fb.const_int(TypeId::I8, 0);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c31 = fb.const_int(TypeId::I64, 31);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memset(sa, z, c32, 8, false);
+                let sa1 = fb.ptr_offset(sa, c1);
+                let sb1 = fb.ptr_offset(sb, c1);
+                fb.store(sb, tag, 1);
+                fb.memcpy(sb1, sa1, c31, 1, false);
+                fb.memcpy(final_dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let before = mb.finish();
+            let mut after = before.clone();
+            let mut analyses = FunctionAnalysisCache::default();
+            let snap = after.clone();
+            SroaMem2RegPass
+                .run(after.defined_func_mut(fid).unwrap(), Some(&snap), &cfg, &mut analyses)
+                .unwrap();
+            wz_ir::verify_module(&after).unwrap();
+
+            let f = after.defined_func(fid).unwrap();
+            let load_tys: Vec<Option<TypeId>> = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .map(|iid| f.value_type(f.insts[iid.index()].result))
+                .collect();
+            assert_eq!(
+                load_tys,
+                vec![
+                    Some(TypeId::I64),
+                    Some(TypeId::I64),
+                    Some(TypeId::I64),
+                    Some(TypeId::I64),
+                ],
+                "tag+payload staging copy on memset-initialized src must collapse to 4xI64 loads"
+            );
+
+            let init = vec![0x99u8; 32];
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let bp = ib.memory_mut().alloc_external(&init, 8, true);
+            ib.run(fid, &[InterpValue::int(0x0B, 8), InterpValue::Ptr(bp)])
+                .unwrap();
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            let ap = ia.memory_mut().alloc_external(&init, 8, true);
+            ia.run(fid, &[InterpValue::int(0x0B, 8), InterpValue::Ptr(ap)])
+                .unwrap();
+            assert_eq!(
+                ia.memory_mut().read_alloc_bytes(ap.alloc.unwrap()).unwrap(),
+                ib.memory_mut().read_alloc_bytes(bp.alloc.unwrap()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn sroa_staging_slot_forwarding_rejects_unsound_cases() {
+        let assert_not_forwarded = |module: &wz_ir::Module, fid: wz_ir::FuncId, label: &str| {
+            let mut m = module.clone();
+            let f = m.defined_func_mut(fid).unwrap();
+            let (escapes, live, _) = compute_escape_map_with_live(f, None);
+            let traced = trace_slot_pointers(f, &live, &escapes);
+            let did = forward_staging_slot_memcpys(f, 8, &live, &traced.0, &traced.1);
+            wz_ir::verify_module(&m).unwrap();
+            assert!(!did, "{label}: staging-slot forwarding must NOT fire");
+        };
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // 1) Volatile Memcpy.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function("neg_vol", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            {
+                let mut fb = mb.build_function(fid);
+                let dst = fb.param(0);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, sa, c32, 8, true);
+                fb.memcpy(dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "volatile memcpy");
+        }
+
+        // 2) Intervening aliasing Store to src_a (also verified in Interpreter).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function("neg_alias_store", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            {
+                let mut fb = mb.build_function(fid);
+                let dst = fb.param(0);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let z = fb.const_int(TypeId::I8, 0);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memset(sa, z, c32, 8, false);
+                let old_v = fb.const_int(TypeId::I64, 11);
+                fb.store(sa, old_v, 8);
+                fb.memcpy(sb, sa, c32, 8, false);
+                let new_v = fb.const_int(TypeId::I64, 99);
+                fb.store(sa, new_v, 8);
+                fb.memcpy(dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let m = mb.finish();
+            assert_not_forwarded(&m, fid, "intervening aliasing write");
+            let mut it = wz_ir::Interpreter::new(&m, InterpConfig::default());
+            let p = it.memory_mut().alloc_external(&[0u8; 32], 8, true);
+            it.run(fid, &[InterpValue::Ptr(p)]).unwrap();
+            let bytes = it.memory_mut().read_alloc_bytes(p.alloc.unwrap()).unwrap();
+            assert_eq!(u64::from_le_bytes(bytes[0..8].try_into().unwrap()), 11);
+        }
+
+        // 3) slot_b read twice.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_read_twice",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let d1 = fb.param(0);
+                let d2 = fb.param(1);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, sa, c32, 8, false);
+                fb.memcpy(d1, sb, c32, 8, false);
+                fb.memcpy(d2, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "slot_b read twice");
+        }
+
+        // 4) Non-NoEscape src_a (param pointer) -> final_dst (param pointer) that could alias.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_may_alias_params",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let src_p = fb.param(0);
+                let dst_p = fb.param(1);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sb = fb.addr_of_slot(slot_b);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, src_p, c32, 8, false);
+                fb.memcpy(dst_p, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "param->slot_b->param may alias");
+        }
+
+        // 5) Intervening Call between write and read.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let callee = mb.declare_extern(
+                "opaque_fn",
+                wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+            );
+            let fid = mb.declare_function("neg_call", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            {
+                let mut fb = mb.build_function(fid);
+                let dst = fb.param(0);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, sa, c32, 8, false);
+                fb.call(callee, &[], TypeId::VOID, None, None);
+                fb.memcpy(dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "intervening call");
+        }
+
+        // 6) Pattern 2 with param src_a_off -> param final_dst that could alias.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_tag_payload_param_alias",
+                vec![TypeId::I8, TypeId::PTR, TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let tag = fb.param(0);
+                let src_p = fb.param(1);
+                let dst_p = fb.param(2);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sb = fb.addr_of_slot(slot_b);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c31 = fb.const_int(TypeId::I64, 31);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                let sp1 = fb.ptr_offset(src_p, c1);
+                let sb1 = fb.ptr_offset(sb, c1);
+                fb.store(sb, tag, 1);
+                fb.memcpy(sb1, sp1, c31, 1, false);
+                fb.memcpy(dst_p, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "tag+payload param->param may alias");
+        }
+
+        // 7) LifetimeStart(slot_b) between write and read.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_lifetime_reset",
+                vec![TypeId::PTR],
+                vec![],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let dst = fb.param(0);
+                let src_a = fb.create_slot(32, 8);
+                let slot_b = fb.create_slot(32, 8);
+                let entry_bb = fb.create_block();
+                fb.switch_to_block(entry_bb);
+                let sa = fb.addr_of_slot(src_a);
+                let sb = fb.addr_of_slot(slot_b);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                fb.memcpy(sb, sa, c32, 8, false);
+                fb.lifetime_start(slot_b);
+                fb.memcpy(dst, sb, c32, 8, false);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            assert_not_forwarded(&mb.finish(), fid, "intervening LifetimeStart(slot_b)");
+        }
     }
 }
