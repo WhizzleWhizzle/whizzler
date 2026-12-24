@@ -10,7 +10,9 @@ pub mod retry;
 pub mod summary;
 
 use std::{
-    ffi::OsString,
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime},
@@ -22,7 +24,7 @@ use whizzler_depot::{CastRequest, CastTry, Depot, DepotError, Lister};
 use crate::budget::{choose_budget, plan_cpu, read_host_load, SeatBoard};
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
-use crate::frontdesk::aliases::{cargo_home_of, classify_subcommand, untangle_alias, ErrandKind};
+use crate::frontdesk::aliases::{cargo_home_of, classify_subcommand, untangle_alias, ErrandKind, ResolvedCommand};
 use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremental, ConfigLayers};
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
@@ -78,10 +80,234 @@ fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Dep
     }
 }
 
+fn builtin_subcommand_name(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "build" | "b" => "build",
+        "check" | "c" => "check",
+        "test" | "t" => "test",
+        "run" | "r" => "run",
+        "bench" => "bench",
+        "clippy" => "clippy",
+        "doc" | "d" => "doc",
+        "rustc" => "rustc",
+        "rustdoc" => "rustdoc",
+        "install" => "install",
+        "fix" => "fix",
+        "package" => "package",
+        "publish" => "publish",
+        "remove" | "rm" => "remove",
+        _ => return None,
+    })
+}
+
+/// Resolves Cargo subcommands without walking ancestor `.cargo/config*` paths for
+/// built-in verbs and Cargo shorthands (which Cargo forbids aliases from shadowing).
+fn resolve_subcommand(sub: &OsStr, args: &[OsString], cwd: &Path, env: &ConductorEnv) -> ResolvedCommand {
+    if let Some(word) = sub.to_str()
+        && let Some(canonical) = builtin_subcommand_name(word)
+    {
+        return ResolvedCommand { subcommand: canonical.to_string(), args: args.to_vec() };
+    }
+    untangle_alias(sub, args, cwd, env)
+}
+
+/// Memoizes `ProjectFacts` across repeated `depot.plan_cast` calls within a single
+/// front-end invocation, avoiding duplicate `.cargo/config*` and `Cargo.toml` walks.
+struct CachedCargoFacts<'a> {
+    inner: &'a cargo_facts::ProjectFacts,
+    moves_yard: RefCell<HashMap<PathBuf, bool>>,
+    tops: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
+}
+
+impl<'a> CachedCargoFacts<'a> {
+    fn new(inner: &'a cargo_facts::ProjectFacts) -> Self {
+        Self {
+            inner,
+            moves_yard: RefCell::new(HashMap::new()),
+            tops: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl whizzler_depot::CargoFacts for CachedCargoFacts<'_> {
+    fn config_moves_yard(&self, dir: &Path) -> bool {
+        if let Some(&cached) = self.moves_yard.borrow().get(dir) {
+            return cached;
+        }
+        let ans = self.inner.config_moves_yard(dir);
+        self.moves_yard.borrow_mut().insert(dir.to_path_buf(), ans);
+        ans
+    }
+
+    fn tree_top(&self, dir: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.tops.borrow().get(dir) {
+            return cached.clone();
+        }
+        let ans = self.inner.tree_top(dir);
+        self.tops.borrow_mut().insert(dir.to_path_buf(), ans.clone());
+        ans
+    }
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_plain_json_str<'a>(bytes: &'a [u8], i: &mut usize) -> Option<&'a str> {
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    while let Some(&b) = bytes.get(*i) {
+        match b {
+            b'"' => {
+                let out = std::str::from_utf8(&bytes[start..*i]).ok()?;
+                *i += 1;
+                return Some(out);
+            }
+            // Escaped strings fall back to full JSON parsing in `adopt_restored_hot_shape`.
+            b'\\' => return None,
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_string(bytes: &[u8], i: &mut usize) -> bool {
+    if bytes.get(*i) != Some(&b'"') {
+        return false;
+    }
+    *i += 1;
+    while let Some(&b) = bytes.get(*i) {
+        match b {
+            b'"' => {
+                *i += 1;
+                return true;
+            }
+            b'\\' => {
+                *i += 1;
+                if *i >= bytes.len() {
+                    return false;
+                }
+                *i += 1;
+            }
+            _ => *i += 1,
+        }
+    }
+    false
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> bool {
+    skip_ws(bytes, i);
+    let Some(&first) = bytes.get(*i) else { return false };
+    match first {
+        b'"' => skip_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while let Some(&b) = bytes.get(*i) {
+                match b {
+                    b'"' => {
+                        if !skip_json_string(bytes, i) {
+                            return false;
+                        }
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        *i += 1;
+                        if depth == 0 {
+                            return true;
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            false
+        }
+        _ => {
+            let start = *i;
+            while let Some(&b) = bytes.get(*i) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *i += 1;
+            }
+            *i > start
+        }
+    }
+}
+
+/// Extracts the top-level `"shape"` string from `hot-state.json` without allocating
+/// a `serde_json::Value` tree. Returns `None` on missing, escaped, or malformed input
+/// so callers fall back to `adopt_restored_hot_shape`.
+fn hot_state_top_level_shape(bytes: &[u8]) -> Option<&str> {
+    let mut i = 0;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut found = None;
+    loop {
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'}') {
+            return found;
+        }
+        let key = scan_plain_json_str(bytes, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        if key == "shape" {
+            found = Some(scan_plain_json_str(bytes, &mut i)?);
+        } else if !skip_json_value(bytes, &mut i) {
+            return None;
+        }
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => return found,
+            _ => return None,
+        }
+    }
+}
+
+/// Calls `adopt_restored_hot_shape` only when `hot-state.json` exists and its
+/// recorded top-level `"shape"` differs from the current worktree's shape.
+fn maybe_adopt_restored_hot_shape(shelf: &Path, shape_fn: impl FnOnce() -> Option<String>) {
+    let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let state_path = crate::hotedit::state::hot_state_file(&delta_dir);
+    if !state_path.is_file() {
+        return;
+    }
+    let Some(shape) = shape_fn() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&state_path) else {
+        return;
+    };
+    if hot_state_top_level_shape(&bytes) == Some(shape.as_str()) {
+        return;
+    }
+    crate::hotedit::adopt_restored_hot_shape(shelf, &shape);
+}
+
 /// Runs a Cargo-driving command end to end.
 pub fn drive(ctx: &Ctx, run: CargoRun) -> RunCode {
     let base = crate::envplan::user_child_env();
-    let resolved = untangle_alias(&run.subcommand, &run.args, &ctx.cwd, &base);
+    let resolved = resolve_subcommand(&run.subcommand, &run.args, &ctx.cwd, &base);
     let class = classify_subcommand(&resolved.subcommand);
     let v2 = run.flags.codegen == Some(Backend::WhizzlerV2);
     let (found, searched) = crate::toolchain::seek_engine(ctx, v2);
@@ -416,13 +642,18 @@ impl BuildErrand<'_> {
             env.set(names::TREE_TOP, top);
         }
         env.set(names::TREE_YARD, &yard);
-        let layers = ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words);
+        let cast_eligible = self.class == ErrandKind::Codegen
+            || (self.class == ErrandKind::Tests && is_no_run_test_build(&words));
         let need_incremental_check = cold
             && !knobs.cold_incremental
             && env.get(names::CARGO_INCREMENTAL).is_none()
             && env.get(names::CARGO_BUILD_INCREMENTAL).is_none();
+        let need_layers = need_incremental_check || (cast_eligible && depot.is_some());
+        let layers = need_layers.then(|| ConfigLayers::gather(&ctx.cwd, cargo_home_of(&env).as_deref(), &words));
         let config_chooses = need_incremental_check
-            && (layers.chooses_incremental() || profile_chooses_incremental(&env, tree_top.as_deref(), &layers, &profile));
+            && layers.as_ref().is_some_and(|layers| {
+                layers.chooses_incremental() || profile_chooses_incremental(&env, tree_top.as_deref(), layers, &profile)
+            });
         let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &env, config_chooses);
         if incremental_hinted {
             // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
@@ -522,15 +753,17 @@ impl BuildErrand<'_> {
         refresh_setup(&mut plan, &policy);
 
         let quiet = quiet_of(&words);
-        let facts = cargo_facts::ProjectFacts::new(&plan.env, tree_top.clone());
+        let raw_facts = cargo_facts::ProjectFacts::new(&plan.env, tree_top.clone());
+        let facts = CachedCargoFacts::new(&raw_facts);
         let mut cast = None;
-        let cast_eligible = self.class == ErrandKind::Codegen
-            || (self.class == ErrandKind::Tests && is_no_run_test_build(&words));
         // Files named by the build's flags are keyed by content; one that cannot be read
         // makes whole-tree restore not applicable (never keyed around).
-        let flag_files = if cast_eligible && plan.depot.is_some() {
+        let flag_files = if let Some(layers) = layers.as_ref()
+            && cast_eligible
+            && plan.depot.is_some()
+        {
             let bases: Vec<PathBuf> = tree_top.iter().cloned().chain([ctx.cwd.clone()]).collect();
-            match files_in_flags(&build_flag_words(&plan.env, &layers), &bases) {
+            match files_in_flags(&build_flag_words(&plan.env, layers), &bases) {
                 Ok(found) => Some(found.into_iter().map(|f| (f.spelling, f.sha)).collect::<Vec<_>>()),
                 Err(why) => {
                     if flag_is_on(plan.env.get(names::REPLAY_TRACE)) {
@@ -608,10 +841,8 @@ impl BuildErrand<'_> {
             if let Some(found) = cast.as_ref().filter(|c| c.holds_record() && !c.record_watches_ccache())
                 && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
             {
-                if hot_state_restored
-                    && let Some(shape) = hot_shape(&plan, &replay_env)
-                {
-                    crate::hotedit::adopt_restored_hot_shape(&plan.shelf, &shape);
+                if hot_state_restored {
+                    maybe_adopt_restored_hot_shape(&plan.shelf, || hot_shape(&plan, &replay_env));
                 }
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
@@ -732,10 +963,8 @@ impl BuildErrand<'_> {
                 && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
                 && let CastTry::Restored { hot_state_restored, .. } = depot.try_cast(found, started, quiet)
             {
-                if hot_state_restored
-                    && let Some(shape) = hot_shape(&plan, &plan.env)
-                {
-                    crate::hotedit::adopt_restored_hot_shape(&plan.shelf, &shape);
+                if hot_state_restored {
+                    maybe_adopt_restored_hot_shape(&plan.shelf, || hot_shape(&plan, &plan.env));
                 }
                 clock_build(build_started_us, 0);
                 return RunCode::OK;
@@ -1240,6 +1469,107 @@ mod tests {
         apply_native_alias_path(&mut no_depot, &off_ctx, Some(&depot));
         assert_eq!(no_depot.text(names::PATH), Some("/usr/bin"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_subcommand_fast_paths_builtins_and_shorthands() {
+        let env = ConductorEnv::seeded_with([]);
+        let cwd = Path::new("/nonexistent-wz-alias-dir");
+        for (input, want) in [
+            ("build", "build"),
+            ("b", "build"),
+            ("check", "check"),
+            ("c", "check"),
+            ("test", "test"),
+            ("t", "test"),
+            ("run", "run"),
+            ("r", "run"),
+            ("bench", "bench"),
+            ("clippy", "clippy"),
+            ("doc", "doc"),
+            ("d", "doc"),
+            ("rustc", "rustc"),
+            ("rustdoc", "rustdoc"),
+            ("install", "install"),
+            ("fix", "fix"),
+            ("package", "package"),
+            ("publish", "publish"),
+            ("remove", "remove"),
+            ("rm", "remove"),
+        ] {
+            let got = resolve_subcommand(OsStr::new(input), &[OsString::from("--release")], cwd, &env);
+            assert_eq!(got.subcommand, want, "input={input}");
+            assert_eq!(got.args, [OsString::from("--release")]);
+        }
+
+        // Custom alias still delegates to `untangle_alias` and reads `CARGO_ALIAS_*`.
+        let alias_env = ConductorEnv::seeded_with([(OsString::from("CARGO_ALIAS_FASTBUILD"), OsString::from("build --release"))]);
+        let got = resolve_subcommand(OsStr::new("fastbuild"), &[OsString::from("-p"), OsString::from("app")], cwd, &alias_env);
+        assert_eq!(got.subcommand, "build");
+        assert_eq!(got.args, [OsString::from("--release"), OsString::from("-p"), OsString::from("app")]);
+    }
+
+    #[test]
+    fn hot_state_top_level_shape_handles_nesting_duplicates_and_escapes() {
+        let sample = br#"{"cargo_words":["build"],"env_seen":[["FAKE","\"shape\":\"wrong\""]],"nested":{"shape":"inner"},"shape":"abc123","sources":[]}"#;
+        assert_eq!(hot_state_top_level_shape(sample), Some("abc123"));
+        let dup = br#"{"shape":"first","other":[1,2,{"x":"a}b"}],"shape":"second"}"#;
+        assert_eq!(hot_state_top_level_shape(dup), Some("second"));
+        assert_eq!(hot_state_top_level_shape(br#"{"shape":"a\"b"}"#), None);
+        assert_eq!(hot_state_top_level_shape(br#"{"other":1}"#), None);
+        assert_eq!(hot_state_top_level_shape(br#"{"shape":"#), None);
+
+        // `maybe_adopt_restored_hot_shape` skips calling `shape_fn` when `hot-state.json` is absent
+        // and skips rewriting when `"shape"` already matches.
+        let base = crate::chores::burrow::scratch_den("adopt-hot-shape");
+        let shelf = base.join("debug");
+        let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+        let mut called = false;
+        maybe_adopt_restored_hot_shape(&shelf, || {
+            called = true;
+            Some("abc123".into())
+        });
+        assert!(!called, "shape_fn must not run when hot-state.json is absent");
+
+        let state = crate::hotedit::state::HotState {
+            shape: "abc123".into(),
+            cwd: base.clone(),
+            cargo_words: vec!["build".into()],
+            sources: Vec::new(),
+            pinned: Vec::new(),
+            gears: Vec::new(),
+            open_packages: Vec::new(),
+            env_seen: Vec::new(),
+        };
+        std::fs::create_dir_all(&delta_dir).unwrap();
+        state.write(&delta_dir).unwrap();
+        let state_path = crate::hotedit::state::hot_state_file(&delta_dir);
+        let before = std::fs::read(&state_path).unwrap();
+        maybe_adopt_restored_hot_shape(&shelf, || Some("abc123".into()));
+        assert_eq!(std::fs::read(&state_path).unwrap(), before);
+        maybe_adopt_restored_hot_shape(&shelf, || Some("def456".into()));
+        assert_eq!(crate::hotedit::state::HotState::read(&delta_dir).unwrap().shape, "def456");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_cargo_facts_memoizes_queries_within_one_build() {
+        let base = crate::chores::burrow::scratch_den("cached-facts");
+        let project = base.join("p");
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        let env = ConductorEnv::seeded_with([(OsString::from("CARGO_HOME"), base.join("home").into_os_string())]);
+        let raw = cargo_facts::ProjectFacts::new(&env, Some(project.clone()));
+        let cached = CachedCargoFacts::new(&raw);
+        use whizzler_depot::CargoFacts;
+        assert!(!cached.config_moves_yard(&project));
+        // Mutate config on disk after caching: cached wrapper returns the memoized answer.
+        std::fs::write(project.join(".cargo/config.toml"), "[build]\ntarget-dir = \"other\"\n").unwrap();
+        assert!(!cached.config_moves_yard(&project));
+        let canon = std::fs::canonicalize(&project).unwrap();
+        assert_eq!(cached.tree_top(&project), Some(canon.clone()));
+        assert_eq!(cached.tree_top(&project), Some(canon));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

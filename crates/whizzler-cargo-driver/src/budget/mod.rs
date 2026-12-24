@@ -293,9 +293,15 @@ pub fn frontend_share_for_builds(seats: u32, jobs: u32, active_builds: usize) ->
 pub fn plan_cpu(budget: CpuBudget, knobs: &Knobs, load: &HostLoad) -> CpuPlan {
     let cores = load.logical_cores.max(1);
     let quarter = (cores / 4).max(1);
-    // Reserve at most 2 cores on >= 12-core AC machines (e.g. 12 seats on 14 cores)
-    // unless on battery or `Quiet`.
-    let reserve = (cores / 4).clamp(1, 2);
+    // On attended AC with a single active build, leave <= 12-core hosts unreserved so
+    // 8-10 core machines (e.g. Apple M1 Max) get full parallelism; monotonically reserve
+    // up to 2 cores above 12 (12->12, 13->12, 14->12, 16->14). Keep the conservative
+    // reservation when multiple builds share the host.
+    let reserve = if load.active_builds <= 1 {
+        if cores > 12 { cores.saturating_sub(12).min(2) } else { 0 }
+    } else {
+        (cores / 4).clamp(1, 2)
+    };
     let (mut seats, qos_clamp) = match budget {
         CpuBudget::Full => (cores, false),
         CpuBudget::Quiet => (quarter, true),
@@ -428,8 +434,8 @@ mod tests {
             (CpuBudget::Adaptive, 20, true, false, (18, 18, 2)),
             (CpuBudget::Adaptive, 32, true, false, (30, 30, 2)),
             (CpuBudget::Adaptive, 64, true, false, (62, 62, 2)),
-            (CpuBudget::Adaptive, 8, true, false, (6, 6, 2)),
-            (CpuBudget::Adaptive, 4, true, false, (3, 3, 1)),
+            (CpuBudget::Adaptive, 8, true, false, (8, 8, 2)),
+            (CpuBudget::Adaptive, 4, true, false, (4, 4, 2)),
             (CpuBudget::Adaptive, 14, false, false, (14, 14, 2)),
             (CpuBudget::Adaptive, 14, true, true, (3, 3, 1)),
             (CpuBudget::Quiet, 32, false, false, (8, 8, 2)),
@@ -549,5 +555,26 @@ mod tests {
         assert_eq!(parse(&["whizzler", "build", "--jobs=8"]), Some(8));
         assert_eq!(parse(&["whizzler", "build", "--jobs", "6"]), Some(6));
         assert_eq!(parse(&["whizzler", "test", "--", "-j", "14"]), None);
+    }
+
+    #[test]
+    fn budget_m1_max_ten_core_ac_uses_all_cores_when_sole_build() {
+        let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, false));
+        assert_eq!((plan.seats, plan.jobs, plan.qos_clamp), (10, 10, false));
+        assert_eq!((plan.frontend_threads, plan.backend_threads), (2, 0));
+
+        let twelve = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(12, true, false));
+        assert_eq!((twelve.seats, twelve.jobs, twelve.qos_clamp), (12, 12, false));
+
+        // Multiple concurrent builds keep conservative seat reservation on <= 12-core hosts.
+        let concurrent = HostLoad { active_builds: 2, ..load(10, true, false) };
+        let shared = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &concurrent);
+        assert_eq!((shared.seats, shared.jobs, shared.qos_clamp), (8, 8, false));
+
+        // Battery and Quiet remain unchanged on 10-core hosts.
+        let battery = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, true));
+        assert_eq!((battery.seats, battery.jobs, battery.qos_clamp, battery.backend_threads), (2, 2, true, 1));
+        let quiet = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(10, true, false));
+        assert_eq!((quiet.seats, quiet.jobs, quiet.qos_clamp, quiet.backend_threads), (2, 2, true, 1));
     }
 }

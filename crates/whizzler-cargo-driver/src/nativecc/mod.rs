@@ -66,6 +66,15 @@ fn hand_over(program: &Path, pre: &[OsString], args: &[OsString], env: &Conducto
     }
 }
 
+/// True when `args` contains the standalone `-c` compile-to-object flag.
+/// Non-`-c` invocations (linker calls, `--version`, `-v`, `-dumpversion`, `-E`,
+/// autoconf link probes) cannot be served from the object cache and bypass
+/// SDK pinning, depot setup, and cache-line parsing.
+#[cfg(any(unix, test))]
+fn has_compile_flag(args: &[OsString]) -> bool {
+    args.iter().any(|a| a == "-c")
+}
+
 /// The compiler role: find the real compiler, then ccache, the built-in cache, or
 /// the real compiler unchanged.
 pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
@@ -87,6 +96,11 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
             if !same && ccache.is_file() {
                 return hand_over(&ccache, &[real.into_os_string()], &args, &env);
             }
+            return hand_over(&real, &[], &args, &env);
+        }
+        // Non-`-c` calls (linker, `--version`, `-v`, `-dumpversion`, `-E`, autoconf probes)
+        // pass straight through without SDK pinning, depot open, or cache-line parsing.
+        if !has_compile_flag(&args) {
             return hand_over(&real, &[], &args, &env);
         }
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
@@ -591,5 +605,25 @@ exit 0
         assert_eq!(bench.serve(&bench.env, "a").0, Some(RunCode::OK));
         assert_eq!(bench.probe_counts().1, ladders + 1, "{}", bench.read("calls.log"));
         let _ = std::fs::remove_dir_all(&bench.dir);
+    }
+
+    #[test]
+    fn nativecc_has_compile_flag_detects_only_standalone_c_flag() {
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        for passthrough in [
+            &[][..],
+            &["--version"],
+            &["-v"],
+            &["-dumpversion"],
+            &["-E", "src/a.c"],
+            &["-S", "src/a.c", "-o", "src/a.s"],
+            &["conftest.c", "-o", "conftest", "-lfoo"],
+            &["-csrc/a.c", "-o", "out/a.o"],
+            &["--compile", "src/a.c"],
+        ] {
+            assert!(!has_compile_flag(&os(passthrough)), "expected passthrough for {passthrough:?}");
+        }
+        assert!(has_compile_flag(&os(&["-c", "src/a.c", "-o", "out/a.o"])));
+        assert!(has_compile_flag(&os(&["-O2", "-Iinc", "-c", "src/a.c"])));
     }
 }

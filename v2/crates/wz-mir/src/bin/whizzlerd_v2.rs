@@ -116,6 +116,9 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 /// Upper bound on how long shutdown waits for in-flight responses to finish writing
 /// after the last compile completed (each write is itself bounded by `CLIENT_IO_TIMEOUT`).
 const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle duration after the last command before releasing cached mimalloc pages kept warm
+/// between back-to-back compiles below the soft RSS ceiling.
+const IDLE_MALLOC_PURGE_DELAY: Duration = Duration::from_secs(2);
 /// Maximum line length accepted before a connection has authenticated.
 const MAX_PREAUTH_LINE_BYTES: usize = 4096;
 /// Default soft RSS ceiling (MiB) on >= 16 GiB hosts for clearing resident daemon caches
@@ -527,10 +530,62 @@ fn args_are_o0(args: &[String]) -> bool {
     matches!(opt_level, None | Some("0"))
 }
 
+/// Returns `true` when allocator pages should be purged immediately after a compile:
+/// whenever RSS is unavailable (`None` / `0`), or exceeds the effective threshold
+/// (`soft.min(hard)` when both are set, else whichever limit is set). Back-to-back
+/// compiles safely below the soft ceiling keep mimalloc segments warm to avoid
+/// `munmap` / page-fault churn; idle and shutdown paths purge when pending.
+fn should_release_malloc_pages(
+    initial_rss: Option<u64>,
+    soft_rss_bytes: Option<u64>,
+    hard_rss_bytes: Option<u64>,
+) -> bool {
+    let Some(rss) = initial_rss.filter(|&bytes| bytes > 0) else {
+        return true;
+    };
+    let threshold = match (soft_rss_bytes, hard_rss_bytes) {
+        (Some(soft), Some(hard)) => soft.min(hard),
+        (Some(soft), None) => soft,
+        (None, Some(hard)) => hard,
+        (None, None) => return false,
+    };
+    rss > threshold
+}
+
+/// Evaluates whether to purge malloc pages immediately, clear daemon caches, or
+/// recycle the worker after a compile completes. Returns `(purged_now, action)`.
+fn evaluate_post_compile_rss(
+    initial_rss: Option<u64>,
+    soft_rss_bytes: Option<u64>,
+    hard_rss_bytes: Option<u64>,
+    mut purge_and_reread: impl FnMut() -> Option<u64>,
+    mut reset_and_reread: impl FnMut() -> Option<u64>,
+) -> (bool, RssAction) {
+    let purged = should_release_malloc_pages(initial_rss, soft_rss_bytes, hard_rss_bytes);
+    let rss_for_tiers = if purged {
+        purge_and_reread().or(initial_rss)
+    } else {
+        initial_rss
+    };
+    let action = if soft_rss_bytes.is_none() && hard_rss_bytes.is_none() {
+        RssAction::KeepWarm
+    } else {
+        evaluate_two_tier_rss(
+            rss_for_tiers,
+            soft_rss_bytes,
+            hard_rss_bytes,
+            &mut reset_and_reread,
+        )
+    };
+    (purged, action)
+}
+
 /// Checks resident memory after a compile finishes (under `compile_lock`).
-/// - Tier 0: calls `release_malloc_pages()` (`mi_collect(true)` on Unix, ~20 µs) after
-///   every compile so freed `rustc_driver` arenas are returned to the OS immediately
-///   instead of staying pinned at the worker's all-time high-water mark.
+/// - Tier 0 (conditional purge): skips `release_malloc_pages()` between back-to-back
+///   compiles when measured RSS is positive and at or below the effective RSS ceiling,
+///   avoiding `munmap` + page-fault churn while marking `needs_idle_purge` so idle and
+///   shutdown paths return pages to the OS. Purges immediately when RSS is unavailable
+///   (`None` / `0`) or exceeds the effective ceiling, re-reading RSS before escalating.
 /// - Tier 1 (soft): if RSS still exceeds `soft_rss_bytes` (clamped to `hard_rss_bytes` when
 ///   both are set), clears daemon caches (`global_rmeta_cache`, `prune_cache`,
 ///   `global_content_cache`) and purges malloc pages without killing the warm worker, then
@@ -544,17 +599,23 @@ fn maybe_recycle_worker(
     hard_rss_bytes: Option<u64>,
     _skip_macos_trim: bool,
 ) {
-    release_malloc_pages();
-    if soft_rss_bytes.is_none() && hard_rss_bytes.is_none() {
-        return;
-    }
     let initial_rss = current_rss_bytes();
-    let action = evaluate_two_tier_rss(initial_rss, soft_rss_bytes, hard_rss_bytes, || {
-        reset_daemon_state();
-        clear_delta_abi_cache();
-        release_malloc_pages();
-        current_rss_bytes()
-    });
+    let (purged, action) = evaluate_post_compile_rss(
+        initial_rss,
+        soft_rss_bytes,
+        hard_rss_bytes,
+        || {
+            release_malloc_pages();
+            current_rss_bytes()
+        },
+        || {
+            reset_daemon_state();
+            clear_delta_abi_cache();
+            release_malloc_pages();
+            current_rss_bytes()
+        },
+    );
+    shared.needs_idle_purge.store(!purged, Ordering::Release);
     if action == RssAction::RecycleWorker {
         shared.shutdown.store(true, Ordering::SeqCst);
     }
@@ -2803,6 +2864,8 @@ struct DaemonShared {
     responses_in_flight: AtomicUsize,
     /// Live client connections (bounded by `MAX_CONCURRENT_CLIENTS`).
     open_clients: AtomicUsize,
+    /// True after a compile skipped `release_malloc_pages()` while safely below soft RSS.
+    needs_idle_purge: AtomicBool,
     /// Accepted connections that have not yet authenticated, keyed by a monotonically
     /// increasing connection id (so the first entry is the oldest).
     pending_auth: Mutex<BTreeMap<u64, PendingAuth>>,
@@ -2825,6 +2888,7 @@ impl DaemonShared {
             compiles_in_flight: AtomicUsize::new(0),
             responses_in_flight: AtomicUsize::new(0),
             open_clients: AtomicUsize::new(0),
+            needs_idle_purge: AtomicBool::new(false),
             pending_auth: Mutex::new(BTreeMap::new()),
             next_conn_id: AtomicU64::new(0),
         }
@@ -3550,6 +3614,16 @@ fn run_accept_loop<S>(
                 if shared.should_idle_exit(idle_timeout) {
                     break;
                 }
+                if shared.compiles_in_flight.load(Ordering::SeqCst) == 0
+                    && shared.idle_for() >= IDLE_MALLOC_PURGE_DELAY
+                    && shared.needs_idle_purge.load(Ordering::Acquire)
+                    && let Ok(_guard) = shared.compile_lock.try_lock()
+                    && shared.compiles_in_flight.load(Ordering::SeqCst) == 0
+                    && shared.idle_for() >= IDLE_MALLOC_PURGE_DELAY
+                    && shared.needs_idle_purge.swap(false, Ordering::AcqRel)
+                {
+                    release_malloc_pages();
+                }
                 wait_ready();
             }
             Err(_) => {
@@ -3572,6 +3646,9 @@ fn run_accept_loop<S>(
     let deadline = Instant::now() + RESPONSE_DRAIN_TIMEOUT;
     while shared.responses_in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if shared.needs_idle_purge.swap(false, Ordering::AcqRel) {
+        release_malloc_pages();
     }
 }
 
@@ -4982,6 +5059,158 @@ mod tests {
             RssAction::RecycleWorker
         );
         assert_eq!(resets, 5);
+    }
+
+    #[test]
+    fn post_compile_rss_skips_purge_below_soft_and_purges_when_needed() {
+        let soft = Some(1024 * 1024 * 1024);
+        let hard = Some(1536 * 1024 * 1024);
+
+        // Below and exactly at soft: keep malloc pages warm, zero purges or cache wipes.
+        for rss in [500 * 1024 * 1024, 1024 * 1024 * 1024] {
+            let (mut purges, mut resets) = (0, 0);
+            let got = evaluate_post_compile_rss(
+                Some(rss),
+                soft,
+                hard,
+                || {
+                    purges += 1;
+                    Some(rss)
+                },
+                || {
+                    resets += 1;
+                    Some(rss)
+                },
+            );
+            assert_eq!(got, (false, RssAction::KeepWarm), "rss={rss}");
+            assert_eq!((purges, resets), (0, 0));
+        }
+
+        // Unavailable (`None`) or `0` RSS: purge defensively without wiping daemon caches.
+        for rss in [None, Some(0)] {
+            let (mut purges, mut resets) = (0, 0);
+            let got = evaluate_post_compile_rss(
+                rss,
+                soft,
+                hard,
+                || {
+                    purges += 1;
+                    rss
+                },
+                || {
+                    resets += 1;
+                    rss
+                },
+            );
+            assert_eq!(got, (true, RssAction::KeepWarm), "rss={rss:?}");
+            assert_eq!((purges, resets), (1, 0));
+        }
+
+        // Above soft, drops below soft after purge: avoid wiping daemon caches.
+        let (mut purges, mut resets) = (0, 0);
+        let got = evaluate_post_compile_rss(
+            Some(1100 * 1024 * 1024),
+            soft,
+            hard,
+            || {
+                purges += 1;
+                Some(900 * 1024 * 1024)
+            },
+            || {
+                resets += 1;
+                Some(800 * 1024 * 1024)
+            },
+        );
+        assert_eq!(got, (true, RssAction::KeepWarm));
+        assert_eq!((purges, resets), (1, 0));
+
+        // Above soft and still above soft after purge: wipe caches, keep worker warm.
+        let (mut purges, mut resets) = (0, 0);
+        let got = evaluate_post_compile_rss(
+            Some(1200 * 1024 * 1024),
+            soft,
+            hard,
+            || {
+                purges += 1;
+                Some(1150 * 1024 * 1024)
+            },
+            || {
+                resets += 1;
+                Some(950 * 1024 * 1024)
+            },
+        );
+        assert_eq!(got, (true, RssAction::ResetCachesOnly));
+        assert_eq!((purges, resets), (1, 1));
+
+        // Still above hard after soft reset: recycle worker.
+        let (mut purges, mut resets) = (0, 0);
+        let got = evaluate_post_compile_rss(
+            Some(1700 * 1024 * 1024),
+            soft,
+            hard,
+            || {
+                purges += 1;
+                Some(1650 * 1024 * 1024)
+            },
+            || {
+                resets += 1;
+                Some(1600 * 1024 * 1024)
+            },
+        );
+        assert_eq!(got, (true, RssAction::RecycleWorker));
+        assert_eq!((purges, resets), (1, 1));
+
+        // Soft disabled with hard set: purge first; recycle only if still above hard.
+        let (mut purges, mut resets) = (0, 0);
+        let got = evaluate_post_compile_rss(
+            Some(1600 * 1024 * 1024),
+            None,
+            hard,
+            || {
+                purges += 1;
+                Some(1400 * 1024 * 1024)
+            },
+            || {
+                resets += 1;
+                Some(1000 * 1024 * 1024)
+            },
+        );
+        assert_eq!(got, (true, RssAction::KeepWarm));
+        assert_eq!((purges, resets), (1, 0));
+
+        // Both limits disabled with positive RSS: skip between-compile purge.
+        let (mut purges, mut resets) = (0, 0);
+        let got = evaluate_post_compile_rss(
+            Some(900 * 1024 * 1024),
+            None,
+            None,
+            || {
+                purges += 1;
+                Some(900 * 1024 * 1024)
+            },
+            || {
+                resets += 1;
+                Some(900 * 1024 * 1024)
+            },
+        );
+        assert_eq!(got, (false, RssAction::KeepWarm));
+        assert_eq!((purges, resets), (0, 0));
+
+        // Hard limit below soft clamps effective threshold to hard.
+        assert!(!should_release_malloc_pages(Some(256 * 1024 * 1024), soft, Some(256 * 1024 * 1024)));
+        assert!(should_release_malloc_pages(Some(257 * 1024 * 1024), soft, Some(256 * 1024 * 1024)));
+
+        // Shutdown drain clears `needs_idle_purge`.
+        let shared = Arc::new(DaemonShared::new("tok".to_string()));
+        shared.needs_idle_purge.store(true, Ordering::Release);
+        shared.shutdown.store(true, Ordering::SeqCst);
+        run_accept_loop::<Cursor<Vec<u8>>>(
+            &shared,
+            Duration::from_secs(60),
+            || Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            || {},
+        );
+        assert!(!shared.needs_idle_purge.load(Ordering::Acquire));
     }
 
     #[test]
