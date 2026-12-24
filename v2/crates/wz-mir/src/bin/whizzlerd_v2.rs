@@ -433,9 +433,42 @@ fn patch_macos_mimalloc_fork_hook() {
     }
 }
 
-/// Configures mimalloc defaults for `whizzlerd-v2` so empty compile-time heap segments can
-/// be returned directly to the OS kernel via `munmap()` on `mi_collect(true)` instead of
-/// staying pinned in a persistent 1 GiB arena reservation.
+/// Returns `true` when mimalloc arenas should be disabled (`MIMALLOC_ARENA_RESERVE=0`
+/// or truthy `MIMALLOC_DISALLOW_ARENA_ALLOC`), or on `< 16 GiB` / unknown-RAM hosts when
+/// neither arena override is explicitly set. Leaves arenas enabled on `>= 16 GiB` hosts
+/// when unset so allocation/deallocation avoids direct per-segment `mmap`/`munmap` churn.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn should_disable_mimalloc_arenas(
+    total_ram_bytes: Option<u64>,
+    env_arena_reserve: Option<&str>,
+    env_disallow_arena: Option<&str>,
+) -> bool {
+    if env_arena_reserve.is_some_and(|v| v.trim() == "0") {
+        return true;
+    }
+    if env_disallow_arena.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) {
+        return true;
+    }
+    if env_arena_reserve.is_some_and(|v| !v.trim().is_empty())
+        || env_disallow_arena.is_some_and(|v| !v.trim().is_empty())
+    {
+        return false;
+    }
+    match total_ram_bytes {
+        Some(ram) if ram >= HIGH_RAM_THRESHOLD_BYTES => false,
+        _ => true,
+    }
+}
+
+/// Configures mimalloc defaults for `whizzlerd-v2`, keeping arenas enabled on `>= 16 GiB`
+/// hosts unless explicitly disabled via `MIMALLOC_ARENA_RESERVE=0` or
+/// `MIMALLOC_DISALLOW_ARENA_ALLOC=1`, and disabling arenas on `< 16 GiB` hosts so empty
+/// compile-time segments return immediately via `munmap()`.
 fn configure_daemon_allocator() {
     #[cfg(target_os = "macos")]
     patch_macos_mimalloc_fork_hook();
@@ -454,8 +487,16 @@ fn configure_daemon_allocator() {
             const MI_OPTION_ARENA_RESERVE: libc::c_int = 23;
             const MI_OPTION_DISALLOW_ARENA_ALLOC: libc::c_int = 26;
             libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 500);
-            libmimalloc_sys::mi_option_set_default(MI_OPTION_ARENA_RESERVE, 0);
-            libmimalloc_sys::mi_option_set_default(MI_OPTION_DISALLOW_ARENA_ALLOC, 1);
+            let arena_reserve = std::env::var("MIMALLOC_ARENA_RESERVE").ok();
+            let disallow_arena = std::env::var("MIMALLOC_DISALLOW_ARENA_ALLOC").ok();
+            if should_disable_mimalloc_arenas(
+                total_host_ram_bytes(),
+                arena_reserve.as_deref(),
+                disallow_arena.as_deref(),
+            ) {
+                libmimalloc_sys::mi_option_set_default(MI_OPTION_ARENA_RESERVE, 0);
+                libmimalloc_sys::mi_option_set_default(MI_OPTION_DISALLOW_ARENA_ALLOC, 1);
+            }
         }
     }
 }
@@ -1062,6 +1103,37 @@ fn prepare_rustc_args(
     }
 
     rustc_args
+}
+
+/// Returns `true` when `args` contain a non-empty `-C incremental=<dir>` or
+/// `-Cincremental=<dir>` flag before `--`.
+fn args_have_incremental(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" {
+            if args
+                .get(i + 1)
+                .and_then(|next| next.strip_prefix("incremental="))
+                .is_some_and(|dir| !dir.is_empty())
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if arg
+            .strip_prefix("-Cincremental=")
+            .is_some_and(|dir| !dir.is_empty())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Rewrites every active `-C incremental=<dir>` / `-Cincremental=<dir>` flag (before `--`)
@@ -2566,7 +2638,9 @@ fn execute_compile_request(
     if let Some(plugin_path) = extract_codegen_backend_path(&rustc_args) {
         set_canonical_backend_image(plugin_path);
     }
-    if let Ok(backend_env) = WzBackendEnv::from_process_env() {
+    if args_have_incremental(&rustc_args)
+        && let Ok(backend_env) = WzBackendEnv::from_process_env()
+    {
         scope_rustc_incremental_args(&mut rustc_args, &backend_env);
     }
     let cache_dir = std::env::var("WHIZZLER_CACHE_DIR")
@@ -5615,5 +5689,67 @@ mod tests {
         assert!(cache.lock().unwrap().entries.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_disable_mimalloc_arenas_respects_ram_and_env() {
+        let gib_16 = Some(16 * 1024 * 1024 * 1024);
+        let gib_32 = Some(32 * 1024 * 1024 * 1024);
+        let gib_8 = Some(8 * 1024 * 1024 * 1024);
+
+        // Unset on >= 16 GiB keeps arenas enabled; < 16 GiB or unknown disables them.
+        assert!(!should_disable_mimalloc_arenas(gib_16, None, None));
+        assert!(!should_disable_mimalloc_arenas(gib_32, None, None));
+        assert!(should_disable_mimalloc_arenas(gib_8, None, None));
+        assert!(should_disable_mimalloc_arenas(None, None, None));
+
+        // Explicit disable overrides >= 16 GiB RAM.
+        assert!(should_disable_mimalloc_arenas(gib_32, Some("0"), None));
+        assert!(should_disable_mimalloc_arenas(gib_32, Some(" 0 "), None));
+        assert!(should_disable_mimalloc_arenas(gib_32, None, Some("1")));
+        assert!(should_disable_mimalloc_arenas(gib_32, None, Some("true")));
+
+        // Explicit enable overrides < 16 GiB RAM (lets mimalloc honor the user setting).
+        assert!(!should_disable_mimalloc_arenas(
+            gib_8,
+            Some("1048576"),
+            None
+        ));
+        assert!(!should_disable_mimalloc_arenas(gib_8, None, Some("0")));
+    }
+
+    #[test]
+    fn args_have_incremental_detects_active_flags_before_double_dash() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(!args_have_incremental(&s(&["rustc", "src/lib.rs"])));
+        assert!(!args_have_incremental(&s(&[
+            "rustc",
+            "-C",
+            "incremental=",
+            "src/lib.rs",
+        ])));
+        assert!(!args_have_incremental(&s(&[
+            "rustc",
+            "-Cincremental=",
+            "src/lib.rs",
+        ])));
+        assert!(!args_have_incremental(&s(&[
+            "rustc",
+            "src/lib.rs",
+            "--",
+            "-C",
+            "incremental=/tmp/inc",
+        ])));
+        assert!(args_have_incremental(&s(&[
+            "rustc",
+            "-C",
+            "incremental=/tmp/inc",
+            "src/lib.rs",
+        ])));
+        assert!(args_have_incremental(&s(&[
+            "rustc",
+            "-Cincremental=/tmp/inc",
+            "src/lib.rs",
+        ])));
     }
 }
