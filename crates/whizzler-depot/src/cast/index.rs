@@ -168,67 +168,142 @@ pub(crate) fn decode_git_index(bytes: &[u8], format: ObjectFormat) -> Result<Vec
     Ok(entries)
 }
 
-enum Node {
-    Blob { mode: u32, id: Vec<u8> },
-    Tree(Vec<(Vec<u8>, Node)>),
+struct TreeFrame<'a> {
+    name: &'a [u8],
+    body: Vec<u8>,
+    prefix_blobs: Vec<&'a [u8]>,
 }
 
-/// The root tree id Git would write for these entries.
+fn push_blob_entry(body: &mut Vec<u8>, mode: u32, name: &[u8], id: &[u8]) {
+    match mode {
+        MODE_FILE => body.extend_from_slice(b"100644 "),
+        MODE_EXEC => body.extend_from_slice(b"100755 "),
+        MODE_LINK => body.extend_from_slice(b"120000 "),
+        other => {
+            body.extend_from_slice(format!("{other:o}").as_bytes());
+            body.push(b' ');
+        }
+    }
+    body.extend_from_slice(name);
+    body.push(0);
+    body.extend_from_slice(id);
+}
+
+fn finish_tree_frame(body: &[u8], format: ObjectFormat) -> Vec<u8> {
+    let header = format!("tree {}\0", body.len());
+    format.hash(&[header.as_bytes(), body])
+}
+
+fn pop_and_hash_tree(stack: &mut Vec<TreeFrame<'_>>, format: ObjectFormat) -> Option<()> {
+    let closed = stack.pop()?;
+    let id = finish_tree_frame(&closed.body, format);
+    let parent = stack.last_mut()?;
+    parent.body.extend_from_slice(b"40000 ");
+    parent.body.extend_from_slice(closed.name);
+    parent.body.push(0);
+    parent.body.extend_from_slice(&id);
+    Some(())
+}
+
+/// Checks `seg` against prefix-active blobs in the current directory frame.
+/// Because entries arrive in strictly increasing raw byte order, any blob `p`
+/// that collides with a later directory `s` satisfies `p < m < p/` for every
+/// intervening entry `m`, so `p` stays on `prefix_blobs` until `s` arrives.
+fn check_and_prune_prefix_blobs<'a>(prefix_blobs: &mut Vec<&'a [u8]>, seg: &'a [u8], is_blob: bool) -> bool {
+    while let Some(&top) = prefix_blobs.last() {
+        if seg.starts_with(top) {
+            if seg == top {
+                return false;
+            }
+            break;
+        }
+        prefix_blobs.pop();
+    }
+    if is_blob {
+        prefix_blobs.push(seg);
+    }
+    true
+}
+
+/// The root tree id Git would write for these strictly byte-sorted entries.
+/// Single-pass O(N) builder: raw Git-index byte order matches Git tree order
+/// because directories sort as if their name had a trailing `'/'`.
 pub(crate) fn tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<Vec<u8>> {
-    let mut root: Vec<(Vec<u8>, Node)> = Vec::new();
+    let mut stack: Vec<TreeFrame<'_>> = vec![TreeFrame {
+        name: &[],
+        body: Vec::new(),
+        prefix_blobs: Vec::new(),
+    }];
+    let mut prev_name: Option<&[u8]> = None;
     for entry in entries {
-        let parts: Vec<&[u8]> = entry.name.split(|b| *b == b'/').collect();
-        let mut level = &mut root;
-        for (i, part) in parts.iter().enumerate() {
-            let last = i + 1 == parts.len();
-            let pos = level.iter().position(|(n, _)| n.as_slice() == *part);
-            if last {
-                if pos.is_some() {
-                    return None;
-                }
-                level.push((part.to_vec(), Node::Blob { mode: entry.mode, id: entry.id.clone() }));
+        let name = entry.name.as_slice();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(prev) = prev_name
+            && name <= prev
+        {
+            return None;
+        }
+        prev_name = Some(name);
+
+        let (dir_part, leaf) = match name.iter().rposition(|&b| b == b'/') {
+            Some(slash) => (Some(&name[..slash]), &name[slash + 1..]),
+            None => (None, name),
+        };
+        if leaf.is_empty() {
+            return None;
+        }
+
+        let mut common = 0usize;
+        let mut pending_dirs = dir_part.into_iter().flat_map(|d| d.split(|&b| b == b'/'));
+        let mut next_seg = pending_dirs.next();
+        while let Some(seg) = next_seg {
+            if seg.is_empty() {
+                return None;
+            }
+            if let Some(frame) = stack.get(common + 1)
+                && frame.name == seg
+            {
+                common += 1;
+                next_seg = pending_dirs.next();
             } else {
-                let idx = match pos {
-                    Some(idx) => idx,
-                    None => {
-                        level.push((part.to_vec(), Node::Tree(Vec::new())));
-                        level.len() - 1
-                    }
-                };
-                level = match &mut level[idx].1 {
-                    Node::Tree(children) => children,
-                    Node::Blob { .. } => return None,
-                };
+                break;
             }
         }
-    }
-    Some(hash_tree(&mut root, format))
-}
 
-fn hash_tree(children: &mut [(Vec<u8>, Node)], format: ObjectFormat) -> Vec<u8> {
-    // Git orders tree entries as if directory names ended with '/'.
-    let sort_key = |(name, node): &(Vec<u8>, Node)| {
-        let mut k = name.clone();
-        if matches!(node, Node::Tree(_)) {
-            k.push(b'/');
+        while stack.len() > common + 1 {
+            pop_and_hash_tree(&mut stack, format)?;
         }
-        k
-    };
-    children.sort_by_key(sort_key);
-    let mut body = Vec::new();
-    for (name, node) in children.iter_mut() {
-        let (mode, id) = match node {
-            Node::Blob { mode, id } => (format!("{mode:o}"), id.clone()),
-            Node::Tree(grand) => ("40000".to_string(), hash_tree(grand, format)),
-        };
-        body.extend_from_slice(mode.as_bytes());
-        body.push(b' ');
-        body.extend_from_slice(name);
-        body.push(0);
-        body.extend_from_slice(&id);
+
+        while let Some(seg) = next_seg {
+            if seg.is_empty() {
+                return None;
+            }
+            let parent = stack.last_mut()?;
+            if !check_and_prune_prefix_blobs(&mut parent.prefix_blobs, seg, false) {
+                return None;
+            }
+            stack.push(TreeFrame {
+                name: seg,
+                body: Vec::new(),
+                prefix_blobs: Vec::new(),
+            });
+            next_seg = pending_dirs.next();
+        }
+
+        let current = stack.last_mut()?;
+        if !check_and_prune_prefix_blobs(&mut current.prefix_blobs, leaf, true) {
+            return None;
+        }
+        push_blob_entry(&mut current.body, entry.mode, leaf, &entry.id);
     }
-    let header = format!("tree {}\0", body.len());
-    format.hash(&[header.as_bytes(), &body])
+
+    while stack.len() > 1 {
+        pop_and_hash_tree(&mut stack, format)?;
+    }
+    let root = stack.pop()?;
+    Some(finish_tree_frame(&root.body, format))
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -254,20 +329,51 @@ pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) ->
         _ => return IndexVerdict::Unknown,
     }
     let index_mtime = meta.mtime();
-    let tracked: HashSet<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
-    if !walk_is_clean(&place.checkout_top, yard, &tracked) {
+    let failed = AtomicBool::new(false);
+    if entries.len() < PARALLEL_FROM_COUNT {
+        let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
+        for e in &entries {
+            tracked.insert(e.name.as_slice());
+        }
+        if !walk_is_clean(&place.checkout_top, yard, &tracked, &failed) {
+            return IndexVerdict::Unknown;
+        }
+        return match check_entries(&place.checkout_top, &entries, index_mtime, format, &failed) {
+            Some(hashed) => IndexVerdict::Clean { hashed },
+            None => IndexVerdict::Unknown,
+        };
+    }
+    let (walk_ok, checked) = std::thread::scope(|scope| {
+        let walk_handle = scope.spawn(|| {
+            let mut tracked: HashSet<&[u8]> = HashSet::with_capacity(entries.len());
+            for e in &entries {
+                tracked.insert(e.name.as_slice());
+            }
+            let ok = walk_is_clean(&place.checkout_top, yard, &tracked, &failed);
+            if !ok {
+                failed.store(true, Ordering::Relaxed);
+            }
+            ok
+        });
+        let checked = check_entries(&place.checkout_top, &entries, index_mtime, format, &failed);
+        if checked.is_none() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        let walk_ok = walk_handle.join().unwrap_or(false);
+        (walk_ok, checked)
+    });
+    if !walk_ok {
         return IndexVerdict::Unknown;
     }
-    match check_entries(&place.checkout_top, &entries, index_mtime, format) {
+    match checked {
         Some(hashed) => IndexVerdict::Clean { hashed },
         None => IndexVerdict::Unknown,
     }
 }
 
 /// Checks every entry against the work tree; `None` on the first mismatch.
-fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: ObjectFormat) -> Option<usize> {
+fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: ObjectFormat, failed: &AtomicBool) -> Option<usize> {
     let hashed = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
     let check = |entry: &StagedRow| match entry_matches(top, entry, index_mtime, format) {
         Some(true) => {
             hashed.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +383,9 @@ fn check_entries(top: &Path, entries: &[StagedRow], index_mtime: i64, format: Ob
     };
     if entries.len() < PARALLEL_FROM_COUNT {
         for entry in entries {
+            if failed.load(Ordering::Relaxed) {
+                return None;
+            }
             check(entry);
             if failed.load(Ordering::Relaxed) {
                 return None;
@@ -343,31 +452,43 @@ fn entry_matches(top: &Path, entry: &StagedRow, index_mtime: i64, format: Object
 
 /// True when every file and symlink outside the yard is tracked, nothing is
 /// non-regular, there is no nested `.git`, and every directory is readable.
-fn walk_is_clean(top: &Path, yard: &Path, tracked: &HashSet<&[u8]>) -> bool {
+fn walk_is_clean(top: &Path, yard: &Path, tracked: &HashSet<&[u8]>, failed: &AtomicBool) -> bool {
     let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(top.to_path_buf(), Vec::new())];
+    let mut child: Vec<u8> = Vec::new();
     while let Some((dir, rel)) = stack.pop() {
+        if failed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let check_yard = yard.starts_with(&dir);
         let Ok(listing) = std::fs::read_dir(&dir) else { return false };
+        let base_len = rel.len();
+        child.clear();
+        child.extend_from_slice(&rel);
+        if base_len > 0 {
+            child.push(b'/');
+        }
+        let prefix_len = child.len();
         for entry in listing {
-            let Ok(entry) = entry else { return false };
-            let name = entry.file_name();
-            let path = entry.path();
-            if rel.is_empty() && name == ".git" {
-                continue;
-            }
-            if name.as_bytes().eq_ignore_ascii_case(b".git") {
+            if failed.load(Ordering::Relaxed) {
                 return false;
             }
-            if path == yard {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            let name_bytes = name.as_bytes();
+            if base_len == 0 && name_bytes == b".git" {
                 continue;
             }
-            let mut child = rel.clone();
-            if !child.is_empty() {
-                child.push(b'/');
+            if name_bytes.eq_ignore_ascii_case(b".git") {
+                return false;
             }
-            child.extend_from_slice(name.as_bytes());
+            if check_yard && dir.join(&name) == yard {
+                continue;
+            }
+            child.truncate(prefix_len);
+            child.extend_from_slice(name_bytes);
             let Ok(kind) = entry.file_type() else { return false };
             if kind.is_dir() {
-                stack.push((path, child));
+                stack.push((dir.join(&name), child.clone()));
             } else if kind.is_file() || kind.is_symlink() {
                 if !tracked.contains(child.as_slice()) {
                     return false;
@@ -506,6 +627,82 @@ pub(crate) mod tests {
         assert_eq!(decode_git_index(&bytes, ObjectFormat::Sha1), Err(IndexVerdict::Unknown));
     }
 
+    fn entry_fmt(name: &str, mode: u32, content: &[u8], format: ObjectFormat) -> StagedRow {
+        let header = format!("blob {}\0", content.len());
+        StagedRow {
+            ctime_s: 0,
+            ctime_ns: 0,
+            mtime_s: 0,
+            mtime_ns: 0,
+            ino: 0,
+            mode,
+            uid: 0,
+            gid: 0,
+            size: content.len() as u32,
+            id: format.hash(&[header.as_bytes(), content]),
+            name: name.as_bytes().to_vec(),
+        }
+    }
+
+    /// Reference recursive tree-id builder using Git's trailing-`'/'` sort rule.
+    fn reference_tree_id_of(entries: &[StagedRow], format: ObjectFormat) -> Option<Vec<u8>> {
+        enum RefNode {
+            Blob { mode: u32, id: Vec<u8> },
+            Tree(Vec<(Vec<u8>, RefNode)>),
+        }
+        fn hash_ref(children: &mut [(Vec<u8>, RefNode)], format: ObjectFormat) -> Vec<u8> {
+            children.sort_by_key(|(name, node)| {
+                let mut k = name.clone();
+                if matches!(node, RefNode::Tree(_)) {
+                    k.push(b'/');
+                }
+                k
+            });
+            let mut body = Vec::new();
+            for (name, node) in children.iter_mut() {
+                let (mode, id) = match node {
+                    RefNode::Blob { mode, id } => (format!("{mode:o}"), id.clone()),
+                    RefNode::Tree(grand) => ("40000".to_string(), hash_ref(grand, format)),
+                };
+                body.extend_from_slice(mode.as_bytes());
+                body.push(b' ');
+                body.extend_from_slice(name);
+                body.push(0);
+                body.extend_from_slice(&id);
+            }
+            let header = format!("tree {}\0", body.len());
+            format.hash(&[header.as_bytes(), &body])
+        }
+        let mut root: Vec<(Vec<u8>, RefNode)> = Vec::new();
+        for e in entries {
+            let parts: Vec<&[u8]> = e.name.split(|b| *b == b'/').collect();
+            let mut level = &mut root;
+            for (i, part) in parts.iter().enumerate() {
+                let last = i + 1 == parts.len();
+                let pos = level.iter().position(|(n, _)| n.as_slice() == *part);
+                if last {
+                    if pos.is_some() {
+                        return None;
+                    }
+                    level.push((part.to_vec(), RefNode::Blob { mode: e.mode, id: e.id.clone() }));
+                } else {
+                    let idx = match pos {
+                        Some(idx) => idx,
+                        None => {
+                            level.push((part.to_vec(), RefNode::Tree(Vec::new())));
+                            level.len() - 1
+                        }
+                    };
+                    level = match &mut level[idx].1 {
+                        RefNode::Tree(children) => children,
+                        RefNode::Blob { .. } => return None,
+                    };
+                }
+            }
+        }
+        Some(hash_ref(&mut root, format))
+    }
+
     #[test]
     fn index_tree_id_matches_git_for_known_trees() {
         // A one-file tree, checked against `git write-tree`.
@@ -515,6 +712,87 @@ pub(crate) mod tests {
         assert_eq!(hex_of(&tree_id_of(&[], ObjectFormat::Sha1).unwrap()), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
         let clash = vec![entry("a", MODE_FILE, b"x"), entry("a/b", MODE_FILE, b"y")];
         assert!(tree_id_of(&clash, ObjectFormat::Sha1).is_none());
+    }
+
+    #[test]
+    fn index_tree_id_single_pass_matches_reference_across_edge_cases() {
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let cases: Vec<Vec<StagedRow>> = vec![
+                // Empty tree.
+                vec![],
+                // Flat tree with mixed modes (file, exec, symlink).
+                vec![
+                    entry_fmt("alpha", MODE_FILE, b"1", format),
+                    entry_fmt("beta", MODE_EXEC, b"2", format),
+                    entry_fmt("gamma", MODE_LINK, b"alpha", format),
+                ],
+                // Prefix collisions around '/' (47): '-' (45) < '.' (46) < '/' (47) < '0' (48) < '_' (95).
+                vec![
+                    entry_fmt("a-b", MODE_FILE, b"dash", format),
+                    entry_fmt("a.b", MODE_FILE, b"dot", format),
+                    entry_fmt("a/x", MODE_FILE, b"inside", format),
+                    entry_fmt("a/y", MODE_EXEC, b"exec", format),
+                    entry_fmt("a0", MODE_FILE, b"digit", format),
+                    entry_fmt("a_b", MODE_FILE, b"under", format),
+                ],
+                // Nested & deeply nested directory-vs-directory and blob-vs-directory prefix collisions.
+                vec![
+                    entry_fmt("a-b/file", MODE_FILE, b"d1", format),
+                    entry_fmt("a.b/file", MODE_FILE, b"d2", format),
+                    entry_fmt("a/b-c/deep/1", MODE_FILE, b"d3", format),
+                    entry_fmt("a/b-file", MODE_FILE, b"f1", format),
+                    entry_fmt("a/b.c/1", MODE_FILE, b"d4", format),
+                    entry_fmt("a/b/c/d/e/f.rs", MODE_FILE, b"deep", format),
+                    entry_fmt("a/b/c/d/e/g.rs", MODE_LINK, b"f.rs", format),
+                    entry_fmt("a/b0/1", MODE_FILE, b"d5", format),
+                    entry_fmt("a/b_c/1", MODE_FILE, b"d6", format),
+                    entry_fmt("a/b_file", MODE_FILE, b"f2", format),
+                    entry_fmt("a0/file", MODE_FILE, b"d7", format),
+                    entry_fmt("a_b/file", MODE_FILE, b"d8", format),
+                ],
+                // Sibling files sharing prefixes without directory clashes.
+                vec![
+                    entry_fmt("a", MODE_FILE, b"a", format),
+                    entry_fmt("a-!", MODE_FILE, b"bang", format),
+                    entry_fmt("a-/x", MODE_FILE, b"dir-dash", format),
+                    entry_fmt("a-b", MODE_FILE, b"ab", format),
+                ],
+            ];
+            for (idx, entries) in cases.iter().enumerate() {
+                let mut sorted = entries.clone();
+                sorted.sort_by(|a, b| a.name.cmp(&b.name));
+                assert_eq!(
+                    tree_id_of(&sorted, format),
+                    reference_tree_id_of(&sorted, format),
+                    "case {idx} format {format:?}"
+                );
+            }
+
+            // Blob/dir clash separated by intervening '-' / '.' entries must still return None.
+            let separated_clash = vec![
+                entry_fmt("a", MODE_FILE, b"blob", format),
+                entry_fmt("a-!", MODE_FILE, b"intervening1", format),
+                entry_fmt("a-b", MODE_FILE, b"intervening2", format),
+                entry_fmt("a.c", MODE_FILE, b"intervening3", format),
+                entry_fmt("a/x", MODE_FILE, b"dir", format),
+            ];
+            assert!(tree_id_of(&separated_clash, format).is_none(), "separated root clash");
+
+            let nested_clash = vec![
+                entry_fmt("p/a", MODE_FILE, b"blob", format),
+                entry_fmt("p/a-", MODE_FILE, b"blob2", format),
+                entry_fmt("p/a-!", MODE_FILE, b"blob3", format),
+                entry_fmt("p/a-/x", MODE_FILE, b"dir", format),
+            ];
+            assert!(tree_id_of(&nested_clash, format).is_none(), "nested separated clash");
+
+            // Unsorted input is rejected.
+            let unsorted = vec![
+                entry_fmt("b", MODE_FILE, b"b", format),
+                entry_fmt("a", MODE_FILE, b"a", format),
+            ];
+            assert!(tree_id_of(&unsorted, format).is_none(), "unsorted input must fail closed");
+        }
     }
 
     #[test]

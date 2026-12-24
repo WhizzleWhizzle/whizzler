@@ -11,6 +11,7 @@ use crate::hexkey::HexKey;
 
 const CAST_KEY_TAG: &str = "whizzler-cast/k1";
 const CAST_BOUND_TAG: &str = "whizzler-cast-bound/k1";
+#[cfg(target_os = "linux")]
 const OS_RELEASE_FILE: &str = "/etc/os-release";
 const CARGO_CONFIG_LEAVES: [&str; 2] = ["config.toml", "config"];
 
@@ -140,7 +141,11 @@ pub(crate) struct RigProfile {
 
 impl RigProfile {
     pub(crate) fn current() -> RigProfile {
-        RigProfile { os: std::env::consts::OS, arch: std::env::consts::ARCH, release: std::fs::read(OS_RELEASE_FILE).ok() }
+        #[cfg(target_os = "linux")]
+        let release = std::fs::read(OS_RELEASE_FILE).ok();
+        #[cfg(not(target_os = "linux"))]
+        let release = None;
+        RigProfile { os: std::env::consts::OS, arch: std::env::consts::ARCH, release }
     }
 }
 

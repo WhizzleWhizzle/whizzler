@@ -30,7 +30,7 @@ pub use hotfeed::{build_env_names, dep_info_inputs, frozen_roots, hot_shape_prin
 pub use scriptfeeds::{script_watches, ScriptWatch};
 
 use self::codec::{
-    artifact_rel_is_safe, escape_field, leaf_is_safe, unescape_text, CastArtifact, CastRecord, SeenInput,
+    artifact_rel_is_safe, leaf_is_safe, unescape_text, CastArtifact, CastRecord, SeenInput,
     SeenPrint, BUILD_DIR, CAST_RECORD_LIMIT_BYTES, DEPS_DIR, EXAMPLES_DIR, OUT_DIR,
 };
 use self::gitdir::{discover, read_head, tracked_paths, tree_of, GitPlace, GIT_REDIRECT_VARS};
@@ -55,9 +55,13 @@ const ENV_CARGO_HOME: &str = "CARGO_HOME";
 const TARGET_DIR_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
 const HEAD_MARK_LEAF: &str = ".wz-cast-head";
 const CAST_STAT_CACHE_LEAF: &str = "cast-seen-stat.v1";
+const CAST_STAT_CACHE_DIR: &str = "cast-seen-stat";
 const CAST_STAT_CACHE_HEADER: &str = "whizzler-cast-stat 1";
+const CAST_STAT_CACHE_MAGIC: &[u8; 8] = b"WZCS\x02\0\0\0";
 const CAST_STAT_CACHE_LIMIT_BYTES: u64 = 16 << 20;
 const CAST_STAT_CACHE_MAX_ENTRIES: usize = 50_000;
+const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
+const RESTORE_THREADS_COUNT: usize = 8;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
 const BUILD_WORDS: [&str; 2] = ["build", "b"];
@@ -571,8 +575,97 @@ struct CastStatCache {
     entries: HashMap<(String, String), InodeStamp>,
 }
 
+/// Returns `(stamp, quiesced)` for a non-symlink regular file without issuing
+/// a redundant `lstat` on Unix (while preserving NTFS handle metadata on Windows).
+fn regular_inode_stamp(path: &Path, now: SystemTime) -> Option<(InodeStamp, bool)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    let stamp = InodeStamp::at(path).ok()?;
+    #[cfg(not(windows))]
+    let stamp = InodeStamp::of(&meta);
+    Some((stamp, has_quiesced(&meta, now)))
+}
+
+fn read_u32_le(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let slice = bytes.get(*at..at.checked_add(4)?)?;
+    *at += 4;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let slice = bytes.get(*at..at.checked_add(8)?)?;
+    *at += 8;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_i128_le(bytes: &[u8], at: &mut usize) -> Option<i128> {
+    let slice = bytes.get(*at..at.checked_add(16)?)?;
+    *at += 16;
+    let arr: [u8; 16] = slice.try_into().ok()?;
+    Some(i128::from_le_bytes(arr))
+}
+
 impl CastStatCache {
     fn decode(bytes: &[u8]) -> CastStatCache {
+        if bytes.starts_with(CAST_STAT_CACHE_MAGIC) {
+            Self::decode_binary(bytes)
+        } else {
+            Self::decode_text(bytes)
+        }
+    }
+
+    fn decode_binary(bytes: &[u8]) -> CastStatCache {
+        let mut at = CAST_STAT_CACHE_MAGIC.len();
+        let Some(count) = read_u32_le(bytes, &mut at) else {
+            return CastStatCache::default();
+        };
+        let cap = (count as usize).min(CAST_STAT_CACHE_MAX_ENTRIES).min(bytes.len() / 92);
+        let mut entries = HashMap::with_capacity(cap);
+        for _ in 0..count.min(CAST_STAT_CACHE_MAX_ENTRIES as u32) {
+            let Some(path_len) = read_u32_le(bytes, &mut at) else {
+                return CastStatCache::default();
+            };
+            let Some(path_end) = at.checked_add(path_len as usize) else {
+                return CastStatCache::default();
+            };
+            let Some(path_bytes) = bytes.get(at..path_end) else {
+                return CastStatCache::default();
+            };
+            at = path_end;
+            let Ok(path) = std::str::from_utf8(path_bytes) else {
+                return CastStatCache::default();
+            };
+            let Some(digest_end) = at.checked_add(32) else {
+                return CastStatCache::default();
+            };
+            let Some(digest_slice) = bytes.get(at..digest_end) else {
+                return CastStatCache::default();
+            };
+            at = digest_end;
+            let Ok(digest): Result<[u8; 32], _> = digest_slice.try_into() else {
+                return CastStatCache::default();
+            };
+            let (Some(dev), Some(ino), Some(len), Some(mtime_ns), Some(ctime_ns)) = (
+                read_u64_le(bytes, &mut at),
+                read_u64_le(bytes, &mut at),
+                read_u64_le(bytes, &mut at),
+                read_i128_le(bytes, &mut at),
+                read_i128_le(bytes, &mut at),
+            ) else {
+                return CastStatCache::default();
+            };
+            let key = HexKey::from_digest(&digest);
+            entries.insert((path.to_string(), key.as_str().to_string()), InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
+        }
+        CastStatCache { entries }
+    }
+
+    fn decode_text(bytes: &[u8]) -> CastStatCache {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return CastStatCache::default();
         };
@@ -605,27 +698,30 @@ impl CastStatCache {
         CastStatCache { entries }
     }
 
-    fn encode(&self) -> String {
+    fn encode_binary(&self) -> Vec<u8> {
         let mut rows: Vec<(&(String, String), &InodeStamp)> = self.entries.iter().collect();
         if rows.len() > CAST_STAT_CACHE_MAX_ENTRIES {
             rows.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.ctime_ns));
             rows.truncate(CAST_STAT_CACHE_MAX_ENTRIES);
-        } else {
-            rows.sort_by_key(|(a, _)| *a);
         }
-        let mut out = format!("{CAST_STAT_CACHE_HEADER}\n");
+        let mut out = Vec::with_capacity(12 + rows.len() * 128);
+        out.extend_from_slice(CAST_STAT_CACHE_MAGIC);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut written = 0u32;
         for ((path, hex), stamp) in rows {
-            out.push_str(&format!(
-                "{} {} {} {} {} {} {}\n",
-                escape_field(path.as_bytes()),
-                hex,
-                stamp.dev,
-                stamp.ino,
-                stamp.len,
-                stamp.mtime_ns,
-                stamp.ctime_ns
-            ));
+            let Some(key) = HexKey::parse(hex) else { continue };
+            let Ok(path_len) = u32::try_from(path.len()) else { continue };
+            out.extend_from_slice(&path_len.to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.extend_from_slice(&key.digest());
+            out.extend_from_slice(&stamp.dev.to_le_bytes());
+            out.extend_from_slice(&stamp.ino.to_le_bytes());
+            out.extend_from_slice(&stamp.len.to_le_bytes());
+            out.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&stamp.ctime_ns.to_le_bytes());
+            written += 1;
         }
+        out[CAST_STAT_CACHE_MAGIC.len()..CAST_STAT_CACHE_MAGIC.len() + 4].copy_from_slice(&written.to_le_bytes());
         out
     }
 }
@@ -642,30 +738,41 @@ impl Depot {
         self.base().join(AREA_WZ).join(CAST_STAT_CACHE_LEAF)
     }
 
-    fn load_cast_stat_cache(&self) -> CastStatCache {
-        let path = self.cast_stat_cache_path();
-        let Ok(mut file) = open_unfollowed(&path) else {
-            return CastStatCache::default();
-        };
+    fn cast_stat_sidecar_path(&self, cast_key: &HexKey) -> PathBuf {
+        self.base()
+            .join(AREA_WZ)
+            .join(CAST_STAT_CACHE_DIR)
+            .join(cast_key.shard())
+            .join(cast_key.as_str())
+    }
+
+    fn load_stat_cache_file(path: &Path) -> Option<CastStatCache> {
+        let mut file = open_unfollowed(path).ok()?;
         if !file.metadata().is_ok_and(|m| m.is_file()) {
-            return CastStatCache::default();
+            return None;
         }
-        let Ok(bytes) = read_capped(&mut file, CAST_STAT_CACHE_LIMIT_BYTES) else {
-            return CastStatCache::default();
-        };
-        CastStatCache::decode(&bytes)
+        let bytes = read_capped(&mut file, CAST_STAT_CACHE_LIMIT_BYTES).ok()?;
+        Some(CastStatCache::decode(&bytes))
     }
 
-    fn save_cast_stat_cache(&self, cache: &CastStatCache) {
-        let path = self.cast_stat_cache_path();
-        let _ = swap_in_owner_note(&path, cache.encode().as_bytes());
+    fn load_cast_stat_cache(&self) -> CastStatCache {
+        Self::load_stat_cache_file(&self.cast_stat_cache_path()).unwrap_or_default()
     }
 
-    fn merge_cast_stat_cache(&self, seeds: Vec<StatSeed>) {
+    fn load_cast_stat_sidecar(&self, cast_key: &HexKey) -> Option<CastStatCache> {
+        Self::load_stat_cache_file(&self.cast_stat_sidecar_path(cast_key))
+    }
+
+    fn save_cast_stat_sidecar(&self, cast_key: &HexKey, cache: &CastStatCache) {
+        let path = self.cast_stat_sidecar_path(cast_key);
+        let _ = swap_in_owner_note(&path, &cache.encode_binary());
+    }
+
+    fn merge_cast_stat_cache(&self, cast_key: &HexKey, seeds: Vec<StatSeed>) {
         if seeds.is_empty() || self.verify_reads() {
             return;
         }
-        let mut cache = self.load_cast_stat_cache();
+        let mut cache = self.load_cast_stat_sidecar(cast_key).unwrap_or_default();
         let mut dirty = false;
         for (cache_key, stamp) in seeds {
             if cache.entries.get(&cache_key) != Some(&stamp) {
@@ -674,7 +781,7 @@ impl Depot {
             }
         }
         if dirty {
-            self.save_cast_stat_cache(&cache);
+            self.save_cast_stat_sidecar(cast_key, &cache);
         }
     }
 
@@ -703,32 +810,41 @@ impl Depot {
         }
         let verify = self.verify_reads();
         let now = SystemTime::now();
-        let mut stat_cache = if !verify && (!record.seen.is_empty() || !record.external.is_empty()) {
-            self.load_cast_stat_cache()
+        let sidecar = if !verify && (!record.seen.is_empty() || !record.external.is_empty()) {
+            self.load_cast_stat_sidecar(cast_key)
         } else {
-            CastStatCache::default()
+            None
         };
+        let sidecar_present = sidecar.is_some();
+        let mut stat_cache = sidecar.unwrap_or_default();
+        let mut legacy_loaded = false;
+        let mut legacy_cache = CastStatCache::default();
         let mut stat_dirty = false;
         let mut tally = StatCheckTally::default();
         let mut check_input = |path: &Path, expected: &SeenPrint, label: &str| -> Result<(), String> {
             if !verify && let SeenPrint::File(expected_key) = expected {
                 let cache_key = (path.to_string_lossy().into_owned(), expected_key.as_str().to_string());
                 // Only non-symlink regular files may hit the stat cache; symlinks fall back
-                // to `print_of`, matching compiler symlink-following semantics. Use
-                // `InodeStamp::at(path)` so Windows captures NTFS volume serial, file index,
-                // and ChangeTime rather than zeros.
-                let regular_stamp = std::fs::symlink_metadata(path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .and_then(|m| {
-                        let stamp = InodeStamp::at(path).ok()?;
-                        Some((stamp, has_quiesced(&m, now)))
-                    });
-                if let Some((stamp, true)) = regular_stamp
-                    && stat_cache.entries.get(&cache_key) == Some(&stamp)
-                {
-                    tally.stat_hits += 1;
-                    return Ok(());
+                // to `print_of`, matching compiler symlink-following semantics. Reuse the
+                // single `symlink_metadata` call on Unix; keep `InodeStamp::at` on Windows.
+                let regular_stamp = regular_inode_stamp(path, now);
+                if let Some((stamp, true)) = regular_stamp {
+                    if stat_cache.entries.get(&cache_key) == Some(&stamp) {
+                        tally.stat_hits += 1;
+                        return Ok(());
+                    }
+                    if !sidecar_present {
+                        if !legacy_loaded {
+                            legacy_cache = self.load_cast_stat_cache();
+                            legacy_loaded = true;
+                        }
+                        if legacy_cache.entries.get(&cache_key) == Some(&stamp) {
+                            stat_cache.entries.insert(cache_key, stamp);
+                            stat_dirty = true;
+                            tally.stat_hits += 1;
+                            return Ok(());
+                        }
+                    }
                 }
                 tally.hashed += 1;
                 if print_of(path, &plan.yard).ok().as_ref() != Some(expected) {
@@ -736,11 +852,7 @@ impl Depot {
                 }
                 if let Some((stamp, true)) = regular_stamp
                     && stat_cache.entries.get(&cache_key) != Some(&stamp)
-                    && std::fs::symlink_metadata(path)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .and_then(|_| InodeStamp::at(path).ok())
-                        == Some(stamp)
+                    && regular_inode_stamp(path, now).map(|(s, _)| s) == Some(stamp)
                 {
                     stat_cache.entries.insert(cache_key, stamp);
                     stat_dirty = true;
@@ -763,7 +875,7 @@ impl Depot {
             check_input(Path::new(&input.path), &input.print, &input.path)?;
         }
         if stat_dirty {
-            self.save_cast_stat_cache(&stat_cache);
+            self.save_cast_stat_sidecar(cast_key, &stat_cache);
         }
         for artifact in &record.artifacts {
             let sound = self.holds_bare(&artifact.key, artifact.size)
@@ -773,9 +885,14 @@ impl Depot {
             }
         }
         let mut rel_dirs: BTreeSet<(usize, String)> = BTreeSet::new();
+        let mut seen_rels: HashSet<&str> = HashSet::with_capacity(record.artifacts.len());
+        let mut has_dup_rel = false;
         for artifact in &record.artifacts {
             if !artifact_rel_is_safe(&artifact.rel) {
                 return Err(format!("restore failed: unsafe artifact path {}", artifact.rel));
+            }
+            if !seen_rels.insert(artifact.rel.as_str()) {
+                has_dup_rel = true;
             }
             if let Some((parent, _)) = artifact.rel.rsplit_once('/') {
                 let mut prefix = String::new();
@@ -793,41 +910,91 @@ impl Depot {
         for (_, rel_dir) in rel_dirs {
             dirs.push(plan.shelf.join(rel_dir));
         }
+        let mut dir_exists = Vec::with_capacity(dirs.len());
         for dir in &dirs {
-            if let Ok(meta) = std::fs::symlink_metadata(dir)
-                && !meta.is_dir()
-            {
-                return Err(cast_refused_symlink(&dir.to_string_lossy()));
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if !meta.is_dir() => return Err(cast_refused_symlink(&dir.to_string_lossy())),
+                Ok(_) => dir_exists.push(true),
+                Err(_) => dir_exists.push(false),
             }
         }
-        std::fs::create_dir_all(&plan.shelf).map_err(|e| format!("restore failed: {} ({e})", plan.shelf.display()))?;
-        if !std::fs::symlink_metadata(&plan.shelf).is_ok_and(|m| m.is_dir()) {
-            return Err(cast_refused_symlink(&plan.shelf.to_string_lossy()));
+        if !dir_exists[0] {
+            std::fs::create_dir_all(&plan.shelf).map_err(|e| format!("restore failed: {} ({e})", plan.shelf.display()))?;
+            if !std::fs::symlink_metadata(&plan.shelf).is_ok_and(|m| m.is_dir()) {
+                return Err(cast_refused_symlink(&plan.shelf.to_string_lossy()));
+            }
         }
-        for dir in &dirs[1..] {
+        for (dir, existed) in dirs[1..].iter().zip(&dir_exists[1..]) {
+            if *existed {
+                continue;
+            }
             match std::fs::create_dir(dir) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+                        return Err(cast_refused_symlink(&dir.to_string_lossy()));
+                    }
+                }
                 Err(e) => return Err(format!("restore failed: {} ({e})", dir.display())),
             }
-            if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-                return Err(cast_refused_symlink(&dir.to_string_lossy()));
-            }
         }
-        for artifact in &record.artifacts {
+        let bare_root = self.base().join(AREA_BARE);
+        let pid = std::process::id();
+        let restore_one = |artifact: &CastArtifact| -> Result<(), String> {
             let (dir, leaf) = match artifact.rel.rsplit_once('/') {
                 Some((parent, leaf)) => (plan.shelf.join(parent), leaf),
                 None => (plan.shelf.clone(), artifact.rel.as_str()),
             };
-            let temp = dir.join(format!(".{leaf}.wz~{}.{}", std::process::id(), next_seq()));
+            let src = bare_root.join(artifact.key.shard()).join(artifact.key.as_str());
+            let temp = dir.join(format!(".{leaf}.wz~{pid}.{}", next_seq()));
             let placed = (|| {
-                duplicate_into(&self.bare_path(&artifact.key), &temp)?;
+                duplicate_into(&src, &temp)?;
                 chmod_path(&temp, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
                 std::fs::rename(&temp, dir.join(leaf))
             })();
             if let Err(e) = placed {
                 let _ = std::fs::remove_file(&temp);
                 return Err(format!("restore failed: {} ({e})", dir.join(leaf).display()));
+            }
+            Ok(())
+        };
+        if record.artifacts.len() < RESTORE_PARALLEL_FROM_COUNT || has_dup_rel {
+            for artifact in &record.artifacts {
+                restore_one(artifact)?;
+            }
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .min(RESTORE_THREADS_COUNT)
+                .min(record.artifacts.len());
+            let next = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        while !failed.load(Ordering::Relaxed) {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= record.artifacts.len() {
+                                break;
+                            }
+                            if let Err(msg) = restore_one(&record.artifacts[i]) {
+                                failed.store(true, Ordering::Relaxed);
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(msg);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            if let Ok(mut slot) = first_err.lock()
+                && let Some(err) = slot.take()
+            {
+                return Err(err);
             }
         }
         let hot_state_restored = match self.restore_companion(cast_key, plan) {
@@ -1124,7 +1291,7 @@ impl Depot {
             DepotError::Busy => CaptureStop::NotRecorded("another process is writing this record".to_string()),
             other => CaptureStop::NotRecorded(other.to_string()),
         })?;
-        self.merge_cast_stat_cache(stat_seeds);
+        self.merge_cast_stat_cache(&key, stat_seeds);
         Ok(record.artifacts.len())
     }
 
@@ -1437,17 +1604,29 @@ pub(crate) mod fixture {
 
     /// Runs `git` quietly with a fixed identity; panics on failure.
     pub(crate) fn git(dir: &Path, args: &[&str]) {
+        // Git on Windows rejects `\\?\` verbatim prefixes produced by `fs::canonicalize`
+        // (e.g. `git worktree add \\?\C:\...`). Strip the local-drive verbatim prefix.
+        let clean_args: Vec<&str> = args
+            .iter()
+            .map(|&a| {
+                if cfg!(windows) && !a.starts_with(r"\\?\UNC\") {
+                    a.strip_prefix(r"\\?\").unwrap_or(a)
+                } else {
+                    a
+                }
+            })
+            .collect();
         let status = Command::new("git")
             .args(["-c", "user.name=wz", "-c", "user.email=wz@example.invalid", "-c", "commit.gpgsign=false"])
             .args(["-c", "init.defaultBranch=main", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
-            .args(args)
+            .args(&clean_args)
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .expect("git runs");
-        assert!(status.success(), "git {args:?}");
+        assert!(status.success(), "git {clean_args:?}");
     }
 
     pub(crate) const MAIN_RS: &[u8] = b"fn main() {}\n";
@@ -2111,7 +2290,7 @@ mod tests {
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
-        let stat_path = s.depot.cast_stat_cache_path();
+        let stat_path = s.depot.cast_stat_sidecar_path(&found.key);
         assert!(stat_path.is_file(), "stat cache must be pre-populated at {}", stat_path.display());
         assert!(stat_path.starts_with(s.depot.base().join(AREA_WZ)), "stat cache must stay outside AREA_CASTS");
 
@@ -2167,7 +2346,7 @@ mod tests {
         }
 
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
-        assert!(s.depot.cast_stat_cache_path().is_file());
+        assert!(s.depot.cast_stat_sidecar_path(&plan.portable).is_file());
         clear_mark(&plan);
         let found = s.depot.load_cast(&plan.portable).expect("stored");
         assert_eq!(found.record.seen.len(), 1);
@@ -2246,5 +2425,52 @@ mod tests {
         std::fs::write(&ext_file, b"bb").unwrap();
         let err = s.depot.restore_cast_with_tally(&plan, &plan.portable, &record).unwrap_err();
         assert!(err.contains("ext with space%.bin"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cast_stat_cache_falls_back_from_legacy_text_and_roundtrips_binary() {
+        let s = scene("cast-stat-legacy-bin");
+        let plan = s.plan().expect("clean tree plans");
+        let listing = s.fake_build(plan.shelf(), b"\x7fELF app body");
+        if !cfg!(target_os = "macos") {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        clear_mark(&plan);
+        let found = s.depot.load_cast(&plan.portable).expect("stored");
+
+        // Remove the new per-cast sidecar and seed a legacy text `cast-seen-stat.v1`.
+        let sidecar_path = s.depot.cast_stat_sidecar_path(&found.key);
+        let _ = std::fs::remove_file(&sidecar_path);
+        let SeenPrint::File(expected_key) = &found.record.seen[0].print else {
+            panic!("expected file print");
+        };
+        let stamp = regular_inode_stamp(&s.outside, SystemTime::now()).expect("outside stamp").0;
+        let legacy_text = format!(
+            "{CAST_STAT_CACHE_HEADER}\n{} {} {} {} {} {} {}\n",
+            self::codec::escape_field(s.outside.to_string_lossy().as_bytes()),
+            expected_key.as_str(),
+            stamp.dev,
+            stamp.ino,
+            stamp.len,
+            stamp.mtime_ns,
+            stamp.ctime_ns
+        );
+        let legacy_path = s.depot.cast_stat_cache_path();
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_path, legacy_text.as_bytes()).unwrap();
+
+        // Replay hits the legacy text cache and promotes it into the binary per-cast sidecar.
+        let (_, _, promoted) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("legacy hit");
+        assert_eq!(promoted, StatCheckTally { stat_hits: 1, hashed: 0 });
+        assert!(sidecar_path.is_file(), "sidecar must be materialized after legacy promotion");
+        let sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
+        assert!(sidecar_bytes.starts_with(CAST_STAT_CACHE_MAGIC), "sidecar must use binary format");
+        assert_eq!(CastStatCache::decode(&sidecar_bytes).entries.len(), 1);
+
+        // Removing the legacy global file keeps the promoted binary sidecar working.
+        std::fs::remove_file(&legacy_path).unwrap();
+        let (_, _, warm) = s.depot.restore_cast_with_tally(&plan, &found.key, &found.record).expect("binary hit");
+        assert_eq!(warm, StatCheckTally { stat_hits: 1, hashed: 0 });
     }
 }
