@@ -3,8 +3,9 @@
 //! min/max recognition (`06-wz-opt.md` §3.5).
 
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncEntry, FuncId, Function,
-    ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, ConstData, DataId, DataSection, EhAux, FCmpPred,
+    FuncEntry, FuncId, Function, ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode,
+    TypeId, ValueFlags, ValueId,
 };
 
 use crate::passes::util::{
@@ -396,6 +397,13 @@ enum Action {
         span: u128,
         pred: ICmpPred,
     },
+    /// Rewrites `FCmp(Olt|Ogt|Uge|Ule, FAbs(x), +inf)` into `ICmp(Ult|Uge, Shl(Bitcast(x), 1), thresh)`.
+    RewriteFloatIsFinite {
+        x: ValueId,
+        int_ty: TypeId,
+        threshold: u128,
+        pred: ICmpPred,
+    },
     RewriteMemcpyToConstStore {
         dst: ValueId,
         ty: TypeId,
@@ -782,6 +790,88 @@ impl FunctionPass for InstCombinePass {
                             kb_storage.propagate_from(func, u, &[sub_iid, iid], &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
+                        }
+                    }
+                    Action::RewriteFloatIsFinite {
+                        x,
+                        int_ty,
+                        threshold,
+                        pred,
+                    } => {
+                        let next_bc_id = func.insts.len() as u32;
+                        let bc_val = func.alloc_value(next_bc_id, int_ty, ValueFlags::NONE);
+                        let (bc_start, bc_len) = func.push_operands(&[x.raw()]);
+                        let bc_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::Bitcast,
+                                flags: InstFlags::NONE,
+                                result: bc_val,
+                                ops_start: bc_start,
+                                ops_len: bc_len,
+                                aux: 0,
+                            },
+                        );
+                        func.values[bc_val.index()].def = bc_iid.raw();
+                        record_user(u, x, bc_iid);
+
+                        let one_c = insert_const_int_before(func, iid, int_ty, 1);
+                        if *kb_computed {
+                            kb_storage.set_const(one_c, 1, int_ty);
+                        }
+                        let next_shl_id = func.insts.len() as u32;
+                        let shl_val = func.alloc_value(next_shl_id, int_ty, ValueFlags::NONE);
+                        let (shl_start, shl_len) =
+                            func.push_operands(&[bc_val.raw(), one_c.raw()]);
+                        let shl_iid = func.insert_inst_before(
+                            iid,
+                            Inst {
+                                op: Opcode::Shl,
+                                flags: InstFlags::NONE,
+                                result: shl_val,
+                                ops_start: shl_start,
+                                ops_len: shl_len,
+                                aux: 0,
+                            },
+                        );
+                        func.values[shl_val.index()].def = shl_iid.raw();
+                        record_user(u, bc_val, shl_iid);
+                        record_user(u, one_c, shl_iid);
+
+                        let thresh_c = insert_const_int_before(func, iid, int_ty, threshold);
+                        if *kb_computed {
+                            kb_storage.set_const(thresh_c, threshold, int_ty);
+                        }
+                        let (ops_start, ops_len) =
+                            func.push_operands(&[shl_val.raw(), thresh_c.raw()]);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.op = Opcode::ICmp;
+                        slot.flags = InstFlags::NONE;
+                        slot.aux = pred as u16;
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                        record_user(u, shl_val, iid);
+                        record_user(u, thresh_c, iid);
+
+                        push_dirty(bc_iid, next_dirty, dirty_stamp);
+                        push_dirty(shl_iid, next_dirty, dirty_stamp);
+                        push_dirty(iid, next_dirty, dirty_stamp);
+                        if inst.result.is_valid() && inst.result.index() < u.len() {
+                            for &u_iid in &u[inst.result.index()] {
+                                if func.inst_links[u_iid.index()].block.is_valid() {
+                                    push_dirty(u_iid, next_dirty, dirty_stamp);
+                                }
+                            }
+                        }
+                        if *kb_computed {
+                            kb_storage.propagate_from(
+                                func,
+                                u,
+                                &[bc_iid, shl_iid, iid],
+                                &mut |ref_iid| {
+                                    push_dirty(ref_iid, next_dirty, dirty_stamp);
+                                },
+                            );
                         }
                     }
                     Action::RewriteMemcpyToConstStore { dst, ty, val_bits } => {
@@ -2036,7 +2126,67 @@ fn try_combine_inst(
                 }
                 _ => {}
             }
+            // Generalize `ICmp(Slt|Sle|Sgt|Sge, SExt(x, wide), C)` (and swapped `C <pred> SExt(x)`)
+            // into a narrower comparison on `x` or a constant when `C` hits/exceeds `x`'s signed bounds.
+            if matches!(
+                pred,
+                ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge
+            ) && let Some(act) = try_fold_sext_signed_cmp(func, pred, a, b, bits)
+            {
+                return Some(act);
+            }
+            // Collapse 3-way `Ord::cmp` comparisons against `0` into a single `ICmp`.
+            if matches!(
+                pred,
+                ICmpPred::Eq
+                    | ICmpPred::Ne
+                    | ICmpPred::Slt
+                    | ICmpPred::Sle
+                    | ICmpPred::Sgt
+                    | ICmpPred::Sge
+            ) && let Some(act) = try_fold_three_way_cmp_zero(func, pred, a, b)
+            {
+                return Some(act);
+            }
             None
+        }
+        Opcode::FCmp if res_ty == TypeId::I1 && ops.len() >= 2 => {
+            let pred = FCmpPred::from_u16(inst.aux)?;
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            // Fold `f64::is_finite` / `f32::is_finite` (`fabs(x) < +inf`, `fabs(x) >=u +inf`,
+            // and operand-swapped forms) into `(bitcast(x) << 1) <u (inf_bits << 1)`.
+            let (fabs_side, inf_side, out_pred) = match pred {
+                FCmpPred::Olt => (a, b, ICmpPred::Ult),
+                FCmpPred::Ogt => (b, a, ICmpPred::Ult),
+                FCmpPred::Uge => (a, b, ICmpPred::Uge),
+                FCmpPred::Ule => (b, a, ICmpPred::Uge),
+                _ => return None,
+            };
+            let (inf_bits, inf_ty) = const_float_bits(func, inf_side)?;
+            let (int_ty, threshold) = match inf_ty {
+                TypeId::F64 if inf_bits == u128::from(f64::INFINITY.to_bits()) => {
+                    (TypeId::I64, 0x7ffu128 << 53)
+                }
+                TypeId::F32 if inf_bits == u128::from(f32::INFINITY.to_bits()) => {
+                    (TypeId::I32, 0xffu128 << 24)
+                }
+                _ => return None,
+            };
+            let fabs_inst = defining_inst(func, fabs_side)?;
+            if fabs_inst.op != Opcode::FAbs {
+                return None;
+            }
+            let x = ValueId::new(*func.inst_raw_operands(&fabs_inst).first()?);
+            if func.value_type(x) != Some(inf_ty) {
+                return None;
+            }
+            Some(Action::RewriteFloatIsFinite {
+                x,
+                int_ty,
+                threshold,
+                pred: out_pred,
+            })
         }
         Opcode::Select if ops.len() >= 3 => {
             let cond = ValueId::new(ops[0]);
@@ -3006,6 +3156,354 @@ fn try_fold_icmp_range(func: &Function, is_or: bool, a: ValueId, b: ValueId) -> 
 
 /// Folds `ICmp(Eq|Ne, Select(cond, C_t, C_f), C_k)` and `ICmp(Eq|Ne, ZExt(cond_i1, T), C_k)`
 /// directly to `cond`, `Not(cond)`, or a boolean constant.
+/// Reads raw IEEE-754 bit pattern and type from a scalar `ConstFloat`.
+fn const_float_bits(func: &Function, v: ValueId) -> Option<(u128, TypeId)> {
+    let def = defining_inst(func, v)?;
+    if def.op != Opcode::ConstFloat {
+        return None;
+    }
+    let ty = func.value_type(v)?;
+    match func.aux_consts.get(def.ops_start as usize)? {
+        &ConstData::Float(bits) => Some((bits, ty)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn swap_signed_eq_pred(pred: ICmpPred) -> ICmpPred {
+    match pred {
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        other => other,
+    }
+}
+
+/// Folds `ICmp(Slt|Sle|Sgt|Sge, SExt(x, wide), C)` (and symmetric `C <pred> SExt(x, wide)`)
+/// to a narrow `ICmp` on `x` when `C` fits inside signed `x_bits`, or directly to a boolean
+/// constant when `C` is at or beyond `x`'s signed min/max boundary.
+fn try_fold_sext_signed_cmp(
+    func: &Function,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+    bits: u8,
+) -> Option<Action> {
+    let check_side = |val: ValueId, const_side: ValueId, eff_pred: ICmpPred| -> Option<Action> {
+        let (cv, _) = const_int_of(func, const_side)?;
+        let def = defining_inst(func, val)?;
+        if def.op != Opcode::SExt {
+            return None;
+        }
+        let x = ValueId::new(*func.inst_raw_operands(&def).first()?);
+        let x_ty = func.value_type(x)?;
+        let x_bits = x_ty.int_bits()?;
+        if x_bits == 0 || x_bits >= bits {
+            return None;
+        }
+        let min_s: i128 = -(1i128 << (x_bits - 1));
+        let max_s: i128 = (1i128 << (x_bits - 1)) - 1;
+        let c_s = sign_extend_bits(cv, bits);
+        if c_s < min_s {
+            let res = matches!(eff_pred, ICmpPred::Sgt | ICmpPred::Sge);
+            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
+        }
+        if c_s > max_s {
+            let res = matches!(eff_pred, ICmpPred::Slt | ICmpPred::Sle);
+            return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
+        }
+        if c_s == min_s {
+            if eff_pred == ICmpPred::Slt {
+                return Some(Action::ReplaceWithConst(TypeId::I1, 0));
+            }
+            if eff_pred == ICmpPred::Sge {
+                return Some(Action::ReplaceWithConst(TypeId::I1, 1));
+            }
+        }
+        if c_s == max_s {
+            if eff_pred == ICmpPred::Sgt {
+                return Some(Action::ReplaceWithConst(TypeId::I1, 0));
+            }
+            if eff_pred == ICmpPred::Sle {
+                return Some(Action::ReplaceWithConst(TypeId::I1, 1));
+            }
+        }
+        // Avoid emitting signed relational `ICmp` on `TypeId::I1` (`0 => 0`, `1 => -1`).
+        if x_bits == 1 {
+            return match (eff_pred, c_s) {
+                (ICmpPred::Slt, 0) | (ICmpPred::Sle, -1) => Some(Action::ReplaceWithValue(x)),
+                (ICmpPred::Sge, 0) | (ICmpPred::Sgt, -1) => Some(Action::RewriteUnary {
+                    op: Opcode::Not,
+                    src: x,
+                }),
+                _ => None,
+            };
+        }
+        let c_narrow = mask_bits(c_s as u128, x_bits);
+        Some(Action::RewriteICmpConst {
+            pred: eff_pred,
+            lhs: x,
+            rhs_const: c_narrow,
+            op_ty: x_ty,
+        })
+    };
+    check_side(a, b, pred).or_else(|| check_side(b, a, swap_signed_eq_pred(pred)))
+}
+
+/// Evaluates `ICmp(p, px, py)` across trichotomy states `[a < b, a == b, a > b]` when
+/// `(px, py)` compares `(a, b)` (or `(b, a)`) with compatible signedness.
+fn eval_pred_on_trichotomy(
+    pred: ICmpPred,
+    px: ValueId,
+    py: ValueId,
+    a: ValueId,
+    b: ValueId,
+    is_signed: bool,
+) -> Option<[bool; 3]> {
+    let eff = if px == a && py == b {
+        pred
+    } else if px == b && py == a {
+        match pred {
+            ICmpPred::Eq => ICmpPred::Eq,
+            ICmpPred::Ne => ICmpPred::Ne,
+            ICmpPred::Ult => ICmpPred::Ugt,
+            ICmpPred::Ule => ICmpPred::Uge,
+            ICmpPred::Ugt => ICmpPred::Ult,
+            ICmpPred::Uge => ICmpPred::Ule,
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+        }
+    } else {
+        return None;
+    };
+    match eff {
+        ICmpPred::Eq => Some([false, true, false]),
+        ICmpPred::Ne => Some([true, false, true]),
+        ICmpPred::Ult if !is_signed => Some([true, false, false]),
+        ICmpPred::Ule if !is_signed => Some([true, true, false]),
+        ICmpPred::Ugt if !is_signed => Some([false, false, true]),
+        ICmpPred::Uge if !is_signed => Some([false, true, true]),
+        ICmpPred::Slt if is_signed => Some([true, false, false]),
+        ICmpPred::Sle if is_signed => Some([true, true, false]),
+        ICmpPred::Sgt if is_signed => Some([false, false, true]),
+        ICmpPred::Sge if is_signed => Some([false, true, true]),
+        _ => None,
+    }
+}
+
+/// Evaluates an `Ord::cmp` leaf or nested `Select`/`ZExt`/`SExt` over `[a < b, a == b, a > b]`,
+/// returning values strictly in `{-1, 0, 1}`.
+fn eval_ord_expr(
+    func: &Function,
+    v: ValueId,
+    w: u8,
+    neg_one: u128,
+    cand: (ValueId, ValueId, bool),
+    depth: u8,
+) -> Option<[i8; 3]> {
+    let (a, b, is_signed) = cand;
+    if depth == 0 {
+        return None;
+    }
+    if let Some((c, _)) = const_int_of(func, v) {
+        let m = mask_bits(c, w);
+        return if m == 0 {
+            Some([0, 0, 0])
+        } else if m == 1 {
+            Some([1, 1, 1])
+        } else if m == neg_one {
+            Some([-1, -1, -1])
+        } else {
+            None
+        };
+    }
+    let def = defining_inst(func, v)?;
+    let ops = func.inst_raw_operands(&def);
+    match def.op {
+        Opcode::ZExt if !ops.is_empty() => {
+            let src_def = defining_inst(func, ValueId::new(ops[0]))?;
+            if src_def.op != Opcode::ICmp {
+                return None;
+            }
+            let sops = func.inst_raw_operands(&src_def);
+            if sops.len() < 2 {
+                return None;
+            }
+            let sp = ICmpPred::from_u16(src_def.aux)?;
+            let t = eval_pred_on_trichotomy(
+                sp,
+                ValueId::new(sops[0]),
+                ValueId::new(sops[1]),
+                a,
+                b,
+                is_signed,
+            )?;
+            Some([i8::from(t[0]), i8::from(t[1]), i8::from(t[2])])
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let src_def = defining_inst(func, ValueId::new(ops[0]))?;
+            if src_def.op != Opcode::ICmp {
+                return None;
+            }
+            let sops = func.inst_raw_operands(&src_def);
+            if sops.len() < 2 {
+                return None;
+            }
+            let sp = ICmpPred::from_u16(src_def.aux)?;
+            let t = eval_pred_on_trichotomy(
+                sp,
+                ValueId::new(sops[0]),
+                ValueId::new(sops[1]),
+                a,
+                b,
+                is_signed,
+            )?;
+            Some([
+                if t[0] { -1 } else { 0 },
+                if t[1] { -1 } else { 0 },
+                if t[2] { -1 } else { 0 },
+            ])
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let cdef = defining_inst(func, ValueId::new(ops[0]))?;
+            if cdef.op != Opcode::ICmp {
+                return None;
+            }
+            let cops = func.inst_raw_operands(&cdef);
+            if cops.len() < 2 {
+                return None;
+            }
+            let cp = ICmpPred::from_u16(cdef.aux)?;
+            let c_tri = eval_pred_on_trichotomy(
+                cp,
+                ValueId::new(cops[0]),
+                ValueId::new(cops[1]),
+                a,
+                b,
+                is_signed,
+            )?;
+            let tv = eval_ord_expr(func, ValueId::new(ops[1]), w, neg_one, cand, depth - 1)?;
+            let fv = eval_ord_expr(func, ValueId::new(ops[2]), w, neg_one, cand, depth - 1)?;
+            Some([
+                if c_tri[0] { tv[0] } else { fv[0] },
+                if c_tri[1] { tv[1] } else { fv[1] },
+                if c_tri[2] { tv[2] } else { fv[2] },
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// Collects candidate `(lhs, rhs, is_signed)` pairs from relational `ICmp` nodes inside an
+/// `Ord::cmp` expression tree (depth-bounded).
+fn collect_ord_candidate(
+    func: &Function,
+    v: ValueId,
+    depth: u8,
+) -> Option<(ValueId, ValueId, bool)> {
+    if depth == 0 {
+        return None;
+    }
+    let def = defining_inst(func, v)?;
+    let ops = func.inst_raw_operands(&def);
+    match def.op {
+        Opcode::ICmp if ops.len() >= 2 => {
+            let p = ICmpPred::from_u16(def.aux)?;
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            let ty = func.value_type(lhs)?;
+            if !ty.is_int() || func.value_type(rhs) != Some(ty) {
+                return None;
+            }
+            match p {
+                ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge => {
+                    Some((lhs, rhs, false))
+                }
+                ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge => {
+                    Some((lhs, rhs, true))
+                }
+                ICmpPred::Eq | ICmpPred::Ne => None,
+            }
+        }
+        Opcode::Select if ops.len() >= 3 => collect_ord_candidate(func, ValueId::new(ops[0]), depth - 1)
+            .or_else(|| collect_ord_candidate(func, ValueId::new(ops[1]), depth - 1))
+            .or_else(|| collect_ord_candidate(func, ValueId::new(ops[2]), depth - 1)),
+        Opcode::ZExt | Opcode::SExt if !ops.is_empty() => {
+            collect_ord_candidate(func, ValueId::new(ops[0]), depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Folds 3-way `Ord::cmp(a, b)` comparisons against `0` (with optional outer `SExt`) into a
+/// single `ICmp` on `(a, b)`.
+fn try_fold_three_way_cmp_zero(
+    func: &Function,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+) -> Option<Action> {
+    let (mut ord_v, eff_pred) = if const_int_of(func, b).is_some_and(|(c, _)| c == 0) {
+        (a, pred)
+    } else if const_int_of(func, a).is_some_and(|(c, _)| c == 0) {
+        (b, swap_signed_eq_pred(pred))
+    } else {
+        return None;
+    };
+
+    // Peel optional `SExt` wrappers (never `ZExt`, which changes `-1` to positive!).
+    for _ in 0..2 {
+        let Some(def) = defining_inst(func, ord_v) else {
+            break;
+        };
+        if def.op != Opcode::SExt {
+            break;
+        }
+        let &inner_raw = func.inst_raw_operands(&def).first()?;
+        ord_v = ValueId::new(inner_raw);
+    }
+
+    let w = func.value_type(ord_v)?.int_bits()?;
+    if w < 2 {
+        return None;
+    }
+    let def = defining_inst(func, ord_v)?;
+    if def.op != Opcode::Select {
+        return None;
+    }
+    let (cand_a, cand_b, is_signed) = collect_ord_candidate(func, ord_v, 3)?;
+    let neg_one = mask_bits(!0u128, w);
+    let tri = eval_ord_expr(func, ord_v, w, neg_one, (cand_a, cand_b, is_signed), 3)?;
+    let (lhs, rhs) = if tri == [-1, 0, 1] {
+        (cand_a, cand_b)
+    } else if tri == [1, 0, -1] {
+        (cand_b, cand_a)
+    } else {
+        return None;
+    };
+    let mapped_pred = match (eff_pred, is_signed) {
+        (ICmpPred::Eq, _) => ICmpPred::Eq,
+        (ICmpPred::Ne, _) => ICmpPred::Ne,
+        (ICmpPred::Slt, true) => ICmpPred::Slt,
+        (ICmpPred::Sle, true) => ICmpPred::Sle,
+        (ICmpPred::Sgt, true) => ICmpPred::Sgt,
+        (ICmpPred::Sge, true) => ICmpPred::Sge,
+        (ICmpPred::Slt, false) => ICmpPred::Ult,
+        (ICmpPred::Sle, false) => ICmpPred::Ule,
+        (ICmpPred::Sgt, false) => ICmpPred::Ugt,
+        (ICmpPred::Sge, false) => ICmpPred::Uge,
+        _ => return None,
+    };
+    Some(Action::RewriteICmp {
+        pred: mapped_pred,
+        lhs,
+        rhs,
+    })
+}
+
 fn try_fold_eq_select_or_zext_bool(
     func: &Function,
     pred: ICmpPred,
@@ -5303,6 +5801,327 @@ mod tests {
                 icmp_count, 2,
                 "weak external AddrOfGlobal (func or empty data) MUST NOT fold as non-null"
             );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_sext_signed_cmp_and_boundaries() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cases: &[(ICmpPred, i64, bool, bool)] = &[
+            // (pred, const_i64, swap_const_to_lhs, expect_folded_to_const)
+            (ICmpPred::Slt, -128, false, true),  // always false
+            (ICmpPred::Sle, -129, false, true),  // always false
+            (ICmpPred::Slt, 128, false, true),   // always true
+            (ICmpPred::Sle, 127, false, true),   // always true
+            (ICmpPred::Sgt, 127, false, true),   // always false
+            (ICmpPred::Sge, -128, false, true),  // always true
+            (ICmpPred::Slt, 10, false, false),   // narrows to i8 cmp
+            (ICmpPred::Sge, -5, true, false),    // -5 >=s sext(x) => x <=s -5
+        ];
+        for &(pred, c_val, swap, expect_const) in cases {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "sext_scmp",
+                vec![TypeId::I8],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let x = fb.param(0);
+                let sx = fb.cast(Opcode::SExt, x, TypeId::I64);
+                let c = fb.const_int(TypeId::I64, c_val as u64 as u128);
+                let res = if swap {
+                    fb.icmp(pred, c, sx)
+                } else {
+                    fb.icmp(pred, sx, c)
+                };
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(OptPipelineConfig::for_level(
+                OptLevel::Default,
+                target,
+            ));
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(crate::passes::DseAdcePass);
+            for v in [-128i8, -6, -5, -4, 0, 9, 10, 11, 127] {
+                let after = crate::fuzz::diff_check_pipeline(
+                    &module,
+                    &pipe,
+                    fid,
+                    &[InterpValue::int(u128::from(v as u8), 8)],
+                    InterpConfig::default(),
+                )
+                .expect("sext signed cmp fold must preserve semantics");
+                wz_ir::verify_module(&after).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                let has_sext = f
+                    .block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::SExt);
+                assert!(!has_sext, "SExt must be folded away for {pred:?} {c_val}");
+                let has_icmp = f
+                    .block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp);
+                assert_eq!(
+                    !has_icmp, expect_const,
+                    "unexpected const/narrow fold result for {pred:?} {c_val} swap={swap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_three_way_ord_cmp_zero() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let test_vals: &[u32] = &[0, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+
+        for &(signed, ord_style) in &[
+            (false, 0u8),
+            (false, 1),
+            (false, 2),
+            (true, 0),
+            (true, 1),
+            (true, 2),
+        ] {
+            for &cmp_pred in &[
+                ICmpPred::Eq,
+                ICmpPred::Ne,
+                ICmpPred::Slt,
+                ICmpPred::Sle,
+                ICmpPred::Sgt,
+                ICmpPred::Sge,
+            ] {
+                for &swap_zero in &[false, true] {
+                    let mut mb = ModuleBuilder::new(target);
+                    let fid = mb.declare_function(
+                        "ord_cmp_zero",
+                        vec![TypeId::I32, TypeId::I32],
+                        vec![TypeId::I1],
+                        CallingConv::Rust,
+                    );
+                    {
+                        let mut fb = mb.build_function(fid);
+                        let bb0 = fb.create_block();
+                        fb.switch_to_block(bb0);
+                        let a = fb.param(0);
+                        let b = fb.param(1);
+                        let neg1 = fb.const_int(TypeId::I8, 0xff);
+                        let zero8 = fb.const_int(TypeId::I8, 0);
+                        let pos1 = fb.const_int(TypeId::I8, 1);
+                        let lt_p = if signed { ICmpPred::Slt } else { ICmpPred::Ult };
+                        let gt_p = if signed { ICmpPred::Sgt } else { ICmpPred::Ugt };
+                        let ord = match ord_style {
+                            // Rust's exact Ord::cmp lowering: Select(lt, -1, ZExt(ne))
+                            0 => {
+                                let clt = fb.icmp(lt_p, a, b);
+                                let cne = fb.icmp(ICmpPred::Ne, a, b);
+                                let zne = fb.cast(Opcode::ZExt, cne, TypeId::I8);
+                                fb.select(clt, neg1, zne)
+                            }
+                            // Swapped operand ordering: Select(b < a, -1, ZExt(a != b)) -> cmp(b, a)
+                            1 => {
+                                let cgt = fb.icmp(lt_p, b, a);
+                                let cne = fb.icmp(ICmpPred::Ne, a, b);
+                                let zne = fb.cast(Opcode::ZExt, cne, TypeId::I8);
+                                fb.select(cgt, neg1, zne)
+                            }
+                            // Nested Select: Select(eq, 0, Select(gt, 1, -1))
+                            _ => {
+                                let ceq = fb.icmp(ICmpPred::Eq, a, b);
+                                let cgt = fb.icmp(gt_p, a, b);
+                                let inner = fb.select(cgt, pos1, neg1);
+                                fb.select(ceq, zero8, inner)
+                            }
+                        };
+                        let ord64 = fb.cast(Opcode::SExt, ord, TypeId::I64);
+                        let z64 = fb.const_int(TypeId::I64, 0);
+                        let res = if swap_zero {
+                            fb.icmp(cmp_pred, z64, ord64)
+                        } else {
+                            fb.icmp(cmp_pred, ord64, z64)
+                        };
+                        fb.ret(&[res]);
+                        fb.finish();
+                    }
+                    let module = mb.finish();
+                    let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+                    pipe.add_function_pass(InstCombinePass);
+                    pipe.add_function_pass(crate::passes::DseAdcePass);
+                    for &av in test_vals {
+                        for &bv in test_vals {
+                            let after = crate::fuzz::diff_check_pipeline(
+                                &module,
+                                &pipe,
+                                fid,
+                                &[
+                                    InterpValue::int(u128::from(av), 32),
+                                    InterpValue::int(u128::from(bv), 32),
+                                ],
+                                InterpConfig::default(),
+                            )
+                            .expect("three-way Ord::cmp fold must preserve semantics");
+                            wz_ir::verify_module(&after).unwrap();
+                            let f = after.defined_func(fid).unwrap();
+                            let sel_cnt = f
+                                .block_insts(BlockId::new(0))
+                                .filter(|&iid| f.insts[iid.index()].op == Opcode::Select)
+                                .count();
+                            assert_eq!(sel_cnt, 0, "3-way Select chain must fold away completely");
+                            let icmp_cnt = f
+                                .block_insts(BlockId::new(0))
+                                .filter(|&iid| f.insts[iid.index()].op == Opcode::ICmp)
+                                .count();
+                            assert_eq!(icmp_cnt, 1, "3-way cmp must collapse to a single ICmp");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_is_finite_f64_and_f32() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+
+        let f64_vals: &[f64] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1), // smallest subnormal
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0001), // negative NaN
+            f64::from_bits(0x7ff0_0000_0000_0001), // signaling NaN
+        ];
+        for &(pred, swap) in &[
+            (FCmpPred::Olt, false),
+            (FCmpPred::Ogt, true),
+            (FCmpPred::Uge, false),
+            (FCmpPred::Ule, true),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "is_finite_f64",
+                vec![TypeId::F64],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let x = fb.param(0);
+                let ax = fb.unop(Opcode::FAbs, InstFlags::NONE, x);
+                let inf = fb.const_float_bits(TypeId::F64, u128::from(f64::INFINITY.to_bits()));
+                let res = if swap {
+                    fb.fcmp(pred, inf, ax)
+                } else {
+                    fb.fcmp(pred, ax, inf)
+                };
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for &fv in f64_vals {
+                let after = crate::fuzz::diff_check_pass(
+                    &module,
+                    &InstCombinePass,
+                    fid,
+                    &[InterpValue::Float {
+                        bits: u128::from(fv.to_bits()),
+                        width: 64,
+                    }],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("f64 is_finite fold must match IEEE-754 exactly");
+                wz_ir::verify_module(&after).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::FCmp),
+                    "FCmp must fold to integer shift+cmp for f64 {pred:?}"
+                );
+                assert!(
+                    f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Shl),
+                    "f64 is_finite must emit Shl by 1"
+                );
+            }
+        }
+
+        let f32_vals: &[f32] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xffc0_0001),
+            f32::from_bits(0x7f80_0001),
+        ];
+        for &(pred, swap) in &[
+            (FCmpPred::Olt, false),
+            (FCmpPred::Uge, false),
+        ] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "is_finite_f32",
+                vec![TypeId::F32],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let x = fb.param(0);
+                let ax = fb.unop(Opcode::FAbs, InstFlags::NONE, x);
+                let inf = fb.const_float_bits(TypeId::F32, u128::from(f32::INFINITY.to_bits()));
+                let res = if swap {
+                    fb.fcmp(pred, inf, ax)
+                } else {
+                    fb.fcmp(pred, ax, inf)
+                };
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for &fv in f32_vals {
+                let after = crate::fuzz::diff_check_pass(
+                    &module,
+                    &InstCombinePass,
+                    fid,
+                    &[InterpValue::Float {
+                        bits: u128::from(fv.to_bits()),
+                        width: 32,
+                    }],
+                    cfg.clone(),
+                    InterpConfig::default(),
+                )
+                .expect("f32 is_finite fold must match IEEE-754 exactly");
+                wz_ir::verify_module(&after).unwrap();
+                let f = after.defined_func(fid).unwrap();
+                assert!(
+                    !f.block_insts(BlockId::new(0))
+                        .any(|iid| f.insts[iid.index()].op == Opcode::FCmp),
+                    "FCmp must fold to integer shift+cmp for f32 {pred:?}"
+                );
+            }
         }
     }
 }

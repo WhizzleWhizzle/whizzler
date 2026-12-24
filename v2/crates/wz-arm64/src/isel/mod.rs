@@ -258,6 +258,10 @@ pub(crate) struct Lower<'a> {
     /// (e.g. `Store` value, same-width `Add`/`Sub`/`Mul`, or narrower `Trunc`), so
     /// redundant subword `and #0xff`/`#0xffff` masks can be elided.
     pub(crate) low_bits_only: Vec<bool>,
+    /// `v16i8` `VecMovemask` results (and their widening `ZExt`s) whose every live use
+    /// across reachable blocks is `ICmp(Eq|Ne, _, 0)` or `Ctz`, allowing them to share a
+    /// single 64-bit 4-bit-per-lane `shrn.8b + fmov x` representation cross-block.
+    pub(crate) shrn_movemask_vals: Vec<bool>,
     /// Multi-instruction (`cost >= 2`) non-zero `u64` constants used inside non-cold loops,
     /// keyed by the dominating machine block (loop preheader / common dominator) where each
     /// constant should be hoisted.
@@ -355,6 +359,7 @@ pub fn lower_function_with_opt(
         fused: vec![false; nv],
         reg_off_mem_only: vec![false; nv],
         low_bits_only: vec![false; nv],
+        shrn_movemask_vals: vec![false; nv],
         hoisted_imms_plan: HashMap::new(),
         hoisted_imms: HashMap::new(),
         frame_objs: f
@@ -431,6 +436,7 @@ impl<'a> Lower<'a> {
                 });
             }
         }
+        self.compute_shrn_movemasks();
         // Bottom-up single-block DAG fusion (reverse block order so outer roots
         // claim inner single-use producers before children are visited):
         // - `ICmp` / `ccmp` (`And`/`Or` of two scalar `ICmp`s) into `Branch` or `cset`
@@ -1012,6 +1018,147 @@ impl<'a> Lower<'a> {
                 && matches!(meta.ty, TypeId::I8 | TypeId::I16)
             {
                 self.low_bits_only[idx] = true;
+            }
+        }
+    }
+
+    /// Identifies `v16i8` `VecMovemask` instructions (of `0x00`/`0xFF` vector comparison masks
+    /// with result width `i16`/`i32`/`i64`) and any widening `ZExt` chains (`i16`/`i32`/`i64`)
+    /// whose every live use across reachable blocks is `ICmp(Eq|Ne, _, 0)`, `Ctz`, or another
+    /// qualifying `ZExt`. Those values safely share the 64-bit 4-bit-per-lane `shrn.8b; fmov x`
+    /// representation across blocks and multiple uses.
+    fn compute_shrn_movemasks(&mut self) {
+        let f = self.f;
+        let nv = f.values.len();
+        if nv == 0 {
+            return;
+        }
+        let mut mv_root = vec![u32::MAX; nv];
+        let mut disqualified = vec![false; nv];
+
+        // 1. Seed qualifying `VecMovemask` results.
+        for (b, _) in f.blocks.iter().enumerate() {
+            if self.cfg.ir_to_m[b].is_none() {
+                continue;
+            }
+            for iid in f.block_insts(BlockId::from_usize(b)) {
+                let inst = &f.insts[iid.index()];
+                if inst.op != Opcode::VecMovemask || !inst.result.is_valid() {
+                    continue;
+                }
+                let res = inst.result;
+                if self.uses[res.index()] == 0 {
+                    continue;
+                }
+                let ops = f.inst_raw_operands(inst);
+                if ops.len() != 1 {
+                    continue;
+                }
+                let src = ValueId::new(ops[0]);
+                if self.ty(src) != TypeId::V128_I8 || !simd::is_vec_cmp_mask(self, src) {
+                    continue;
+                }
+                if matches!(int_bits(self.ty(res)), Some(16 | 32 | 64)) {
+                    mv_root[res.index()] = res.raw();
+                }
+            }
+        }
+
+        // 2. Propagate eligibility through live `ZExt` chains of width 16/32/64.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (b, _) in f.blocks.iter().enumerate() {
+                if self.cfg.ir_to_m[b].is_none() {
+                    continue;
+                }
+                for iid in f.block_insts(BlockId::from_usize(b)) {
+                    let inst = &f.insts[iid.index()];
+                    if inst.op != Opcode::ZExt || !inst.result.is_valid() {
+                        continue;
+                    }
+                    let res = inst.result;
+                    if self.uses[res.index()] == 0 || mv_root[res.index()] != u32::MAX {
+                        continue;
+                    }
+                    let ops = f.inst_raw_operands(inst);
+                    if ops.len() != 1 {
+                        continue;
+                    }
+                    let src = ValueId::new(ops[0]);
+                    let root = mv_root.get(src.index()).copied().unwrap_or(u32::MAX);
+                    if root == u32::MAX {
+                        continue;
+                    }
+                    let (Some(sb), Some(db)) = (int_bits(self.ty(src)), int_bits(self.ty(res)))
+                    else {
+                        continue;
+                    };
+                    if matches!(db, 16 | 32 | 64) && db >= sb {
+                        mv_root[res.index()] = root;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Disqualify any root with a live use outside `ICmp(Eq|Ne, _, 0)`, `Ctz`, or eligible `ZExt`.
+        let mut disallow = |v: ValueId| {
+            if let Some(&root) = mv_root.get(v.index())
+                && root != u32::MAX
+            {
+                disqualified[root as usize] = true;
+            }
+        };
+        for (b, _) in f.blocks.iter().enumerate() {
+            if self.cfg.ir_to_m[b].is_none() {
+                continue;
+            }
+            for iid in f.block_insts(BlockId::from_usize(b)) {
+                let inst = &f.insts[iid.index()];
+                if inst.op != Opcode::Phi
+                    && inst.result.is_valid()
+                    && self.uses[inst.result.index()] == 0
+                    && is_pure(inst.op)
+                {
+                    continue;
+                }
+                let ops = f.inst_raw_operands(inst);
+                match inst.op {
+                    Opcode::ICmp
+                        if ops.len() == 2
+                            && matches!(
+                                wz_ir::ICmpPred::from_u16(inst.aux),
+                                Some(wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne)
+                            )
+                            && !self.ty(ValueId::new(ops[0])).is_vec() =>
+                    {
+                        let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                        if self.ir_const_int(b_v) == Some(0) {
+                            disallow(b_v);
+                        } else if self.ir_const_int(a) == Some(0) {
+                            disallow(a);
+                        } else {
+                            disallow(a);
+                            disallow(b_v);
+                        }
+                    }
+                    Opcode::Ctz if ops.len() == 1 => {}
+                    Opcode::ZExt
+                        if ops.len() == 1
+                            && inst.result.is_valid()
+                            && mv_root[inst.result.index()] != u32::MAX => {}
+                    _ => {
+                        for_each_value_operand(f, inst, &mut disallow);
+                    }
+                }
+            }
+        }
+
+        // 4. Record surviving values.
+        for (idx, &root) in mv_root.iter().enumerate() {
+            if root != u32::MAX && !disqualified[root as usize] {
+                self.shrn_movemask_vals[idx] = true;
             }
         }
     }
@@ -1886,6 +2033,11 @@ impl<'a> Lower<'a> {
     }
 
     #[inline]
+    pub(crate) fn is_shrn_movemask_val(&self, v: ValueId) -> bool {
+        self.shrn_movemask_vals.get(v.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
     pub(crate) fn use_count(&self, v: ValueId) -> u32 {
         self.uses.get(v.index()).copied().unwrap_or(2)
     }
@@ -2351,11 +2503,13 @@ impl<'a> Lower<'a> {
                             && let Some(bits) = int_bits(self.ty(x))
                             && bits <= 64
                         {
+                            let is_shrn = self.is_shrn_movemask_val(x);
                             // Upgrade an immediately preceding multi-use `and` into `ands` (or
                             // `add`/`sub` into `adds`/`subs`) + `b.eq`/`b.ne` so Apple Silicon
                             // can macro-fuse the test and branch while preserving `x`.
-                            if self.try_upgrade_last_and_to_ands(bb, x, bits)
-                                || self.try_upgrade_last_addsub_to_flag_setting(bb, x, bits)
+                            if !is_shrn
+                                && (self.try_upgrade_last_and_to_ands(bb, x, bits)
+                                    || self.try_upgrade_last_addsub_to_flag_setting(bb, x, bits))
                             {
                                 self.emit(
                                     MKind::BrFlags {
@@ -2376,7 +2530,11 @@ impl<'a> Lower<'a> {
                             o.ug(rx);
                             self.emit(
                                 MKind::BrZero {
-                                    size: if bits <= 32 { Size::W } else { Size::X },
+                                    size: if is_shrn || bits > 32 {
+                                        Size::X
+                                    } else {
+                                        Size::W
+                                    },
                                     nonzero: pred == wz_ir::ICmpPred::Ne,
                                     taken: tm,
                                     not_taken: em,
@@ -6618,6 +6776,250 @@ mod tests {
                 }) if rn.is_zr() && rm.is_zr()
             )),
             "eq cset (csinc zr, zr, ne) must stay live after intervening icmp"
+        );
+    }
+
+    #[test]
+    fn cross_block_shrn_movemask_fast_path_and_negatives() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let is_shrn_8b_4 = |w: u32| (w & 0xFFFF_FC00) == 0x0F0C_8400;
+        let is_fmov_x_d = |w: u32| (w & 0xFFFF_FC00) == 0x9E66_0000;
+        let is_cbz_cbnz_x = |w: u32| (w & 0xFE00_0000) == 0xB400_0000;
+        let is_lsr_x_2 = |w: u32| (w & 0xFFFF_FC00) == 0xD342_FC00;
+        let is_addp_16b = |w: u32| (w & 0xFFE0_FC00) == 0x4E20_BC00;
+        let is_ldr_q_lit = |w: u32| (w & 0xFF00_0000) == 0x9C00_0000;
+        let is_cmp_x_zero = |w: u32| (w & 0xFFFF_FC1F) == 0xF100_001F;
+        let is_csel_x_eq = |w: u32| (w & 0xFFE0_FC00) == 0x9A80_0000;
+        let is_movz_imm =
+            |w: u32, imm: u32| (w & 0x7FE0_0000) == 0x5280_0000 && ((w >> 5) & 0xffff) == imm;
+        let is_umov_w_h = |w: u32| (w & 0xFFE0_FC00) == 0x0E00_3C00;
+        let is_and_w_ffff = |w: u32| (w & 0xFFFF_FC00) == 0x1200_3C00;
+
+        // 1. Cross-block `VecMovemask -> i16` used by `ICmp(Ne, m, 0)` in loop block AND
+        //    `Ctz(ZExt(m, wide))` in hit block (`i64`, `i32`, and direct `i16`).
+        for (name, ctz_ty) in [
+            ("shrn_xblk_i64", TypeId::I64),
+            ("shrn_xblk_i32", TypeId::I32),
+            ("shrn_xblk_i16", TypeId::I16),
+        ] {
+            let mut m = Module::new(target);
+            let fid = m.define_function(
+                name,
+                Signature::new(
+                    vec![TypeId::V128_I8, TypeId::V128_I8],
+                    vec![ctz_ty],
+                    CallingConv::Aapcs64,
+                ),
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let [entry, hit, miss] = [f.create_block(), f.create_block(), f.create_block()];
+                let (v0, v1) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cmp = fb.icmp(ICmpPred::Eq, v0, v1);
+                let mm = fb.vec_movemask(cmp, TypeId::I16);
+                let zero = fb.const_int(TypeId::I16, 0);
+                let nz = fb.icmp(ICmpPred::Ne, mm, zero);
+                fb.branch(nz, hit, miss);
+
+                fb.switch_to_block(hit);
+                let ctz_arg = if ctz_ty == TypeId::I16 {
+                    mm
+                } else {
+                    fb.cast(Opcode::ZExt, mm, ctz_ty)
+                };
+                let idx = fb.unop(Opcode::Ctz, InstFlags::NONE, ctz_arg);
+                fb.ret(&[idx]);
+
+                fb.switch_to_block(miss);
+                let sentinel = fb.const_int(ctz_ty, 99);
+                fb.ret(&[sentinel]);
+            }
+            let (lowered, ws) = compile_and_lower(&m);
+            assert!(ws.iter().any(|&w| is_shrn_8b_4(w)), "{name}: missing shrn.8b #4: {ws:#x?}");
+            assert!(ws.iter().any(|&w| is_fmov_x_d(w)), "{name}: missing fmov x, d: {ws:#x?}");
+            assert!(ws.iter().any(|&w| is_cbz_cbnz_x(w)), "{name}: missing 64-bit cbz/cbnz: {ws:#x?}");
+            assert!(ws.iter().any(|&w| is_lsr_x_2(w)), "{name}: missing lsr x, #2: {ws:#x?}");
+            assert!(!ws.iter().any(|&w| is_addp_16b(w)), "{name}: unexpected addp.16b: {ws:#x?}");
+            assert!(!ws.iter().any(|&w| is_ldr_q_lit(w)), "{name}: unexpected const-pool ldr q: {ws:#x?}");
+            assert!(
+                lowered.vcode.insts.iter().any(|vi| matches!(
+                    vi.kind,
+                    MKind::BrZero {
+                        size: Size::X,
+                        nonzero: true,
+                        ..
+                    }
+                )),
+                "{name}: expected 64-bit BrZero(Size::X) for shared shrn movemask"
+            );
+            if ctz_ty == TypeId::I64 {
+                assert!(ws.iter().any(|&w| is_cmp_x_zero(w)), "{name}: missing cmp x, #0 fixup");
+                assert!(ws.iter().any(|&w| is_csel_x_eq(w)), "{name}: missing csel eq fixup");
+                assert!(ws.iter().any(|&w| is_movz_imm(w, 64)), "{name}: missing #64 fixup");
+            } else if ctz_ty == TypeId::I32 {
+                assert!(ws.iter().any(|&w| is_cmp_x_zero(w)), "{name}: missing cmp x, #0 fixup");
+                assert!(ws.iter().any(|&w| is_csel_x_eq(w)), "{name}: missing csel eq fixup");
+                assert!(ws.iter().any(|&w| is_movz_imm(w, 32)), "{name}: missing #32 fixup");
+            } else {
+                assert!(
+                    !ws.iter().any(|&w| is_csel_x_eq(w)),
+                    "{name}: i16 shrn ctz should not emit zero-mask csel fixup: {ws:#x?}"
+                );
+            }
+        }
+
+        // 2. Non-branch `ICmp(Ne, mm, 0)` (used by `Select` + `Ctz`) must compare 64-bit `x`.
+        {
+            let mut m = Module::new(target);
+            let fid = m.define_function(
+                "shrn_icmp_non_branch",
+                Signature::new(
+                    vec![TypeId::V128_I8, TypeId::V128_I8],
+                    vec![TypeId::I64],
+                    CallingConv::Aapcs64,
+                ),
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let (v0, v1) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cmp = fb.icmp(ICmpPred::Eq, v0, v1);
+                let mm = fb.vec_movemask(cmp, TypeId::I16);
+                let zero = fb.const_int(TypeId::I16, 0);
+                let nz = fb.icmp(ICmpPred::Ne, mm, zero);
+                let mm64 = fb.cast(Opcode::ZExt, mm, TypeId::I64);
+                let idx = fb.unop(Opcode::Ctz, InstFlags::NONE, mm64);
+                let neg1 = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+                let out = fb.select(nz, idx, neg1);
+                fb.ret(&[out]);
+            }
+            let (_, ws) = compile_and_lower(&m);
+            assert!(ws.iter().any(|&w| is_shrn_8b_4(w)), "non-branch shrn missing shrn.8b: {ws:#x?}");
+            assert!(ws.iter().any(|&w| is_cmp_x_zero(w)), "non-branch shrn must emit cmp x, #0: {ws:#x?}");
+            assert!(
+                !ws.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x7100_001F),
+                "non-branch shrn must not emit 32-bit cmp w, #0: {ws:#x?}"
+            );
+            assert!(!ws.iter().any(|&w| is_addp_16b(w)), "unexpected addp.16b: {ws:#x?}");
+        }
+
+        // 3. Negatives: `Popcnt`, `And`, and `Return` must keep exact 16-bit movemask.
+        //    Also verify direct `Return(mm: i16)` elides redundant `and w, w, #0xffff` after `umov.h`.
+        for mode in 0..3 {
+            let mut m = Module::new(target);
+            let fid = m.define_function(
+                format!("exact_mm_neg_{mode}"),
+                Signature::new(
+                    vec![TypeId::V128_I8, TypeId::V128_I8],
+                    vec![TypeId::I16],
+                    CallingConv::Aapcs64,
+                ),
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let entry = f.create_block();
+                let (v0, v1) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let cmp = fb.icmp(ICmpPred::Eq, v0, v1);
+                let mm = fb.vec_movemask(cmp, TypeId::I16);
+                let out = match mode {
+                    0 => fb.unop(Opcode::Popcnt, InstFlags::NONE, mm),
+                    1 => {
+                        let mask = fb.const_int(TypeId::I16, 0x0f0f);
+                        fb.binop(Opcode::And, InstFlags::NONE, mm, mask)
+                    }
+                    _ => mm,
+                };
+                fb.ret(&[out]);
+            }
+            let (_, ws) = compile_and_lower(&m);
+            assert!(ws.iter().any(|&w| is_addp_16b(w)), "mode {mode}: expected exact addp.16b: {ws:#x?}");
+            assert!(!ws.iter().any(|&w| is_shrn_8b_4(w)), "mode {mode}: must not use shrn.8b: {ws:#x?}");
+            if mode == 2 {
+                assert!(ws.iter().any(|&w| is_umov_w_h(w)), "expected umov.h in exact v16i8 movemask: {ws:#x?}");
+                assert!(
+                    !ws.iter().any(|&w| is_and_w_ffff(w)),
+                    "redundant `and w, w, #0xffff` after umov.h must be elided: {ws:#x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memcpy_32_lowers_to_neon_q_ldp_stp() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let fid = m.define_function(
+            "copy32",
+            Signature::new(vec![TypeId::PTR, TypeId::PTR], vec![], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let (dst, src) = (f.params[0], f.params[1]);
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let len = fb.const_int(TypeId::I64, 32);
+            fb.memcpy(dst, src, len, 1, false);
+            fb.ret(&[]);
+        }
+        let (lowered, ws) = compile_and_lower(&m);
+        let q_loads = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Mem {
+                        load: true,
+                        op: crate::vcode::MemOp::Fp(crate::enc::FpMemSize::Q),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let q_stores = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Mem {
+                        load: false,
+                        op: crate::vcode::MemOp::Fp(crate::enc::FpMemSize::Q),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(q_loads, 2, "expected 2 Q loads for 32-byte memcpy");
+        assert_eq!(q_stores, 2, "expected 2 Q stores for 32-byte memcpy");
+        assert!(
+            !lowered
+                .vcode
+                .insts
+                .iter()
+                .any(|vi| matches!(vi.kind, MKind::InlineCopy { .. })),
+            "32-byte non-volatile memcpy should not emit scalar GPR InlineCopy"
+        );
+        assert!(
+            ws.iter().any(|&w| (w & 0xFFC0_0000) == 0xAD40_0000),
+            "expected paired `ldp q, q` in emitted 32-byte memcpy: {ws:#x?}"
+        );
+        assert!(
+            ws.iter().any(|&w| (w & 0xFFC0_0000) == 0xAD00_0000),
+            "expected paired `stp q, q` in emitted 32-byte memcpy: {ws:#x?}"
         );
     }
 }

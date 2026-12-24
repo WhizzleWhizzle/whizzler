@@ -748,6 +748,39 @@ impl Lower<'_> {
                 }
                 return Ok(());
             }
+            // Non-volatile constant-length `memcpy` of 16..=64 bytes lowers to NEON Q
+            // loads strictly followed by Q stores (paired into `ldp q`/`stp q` by
+            // `peephole_pair_ldst`), avoiding 2x scalar GPR load/store traffic on
+            // 32/48/64-byte copies while staying safe for unaligned or overlapping tails.
+            if !overlap && !volatile && (16..=64).contains(&n) {
+                let bytes = n as i64;
+                let saddr = self.addr_of(src)?;
+                let daddr = self.addr_of(dst)?;
+                let mut offsets = [0i64; 4];
+                let mut count = 0usize;
+                let mut off = 0i64;
+                while bytes - off >= 16 {
+                    offsets[count] = off;
+                    count += 1;
+                    off += 16;
+                }
+                if off < bytes {
+                    offsets[count] = bytes - 16;
+                    count += 1;
+                }
+                let mut qs = [None; 4];
+                for (&o, slot) in offsets[..count].iter().zip(&mut qs[..count]) {
+                    let q = self.new_f();
+                    *slot = Some(q);
+                    self.mem(true, MemOp::Fp(FpMemSize::Q), q, &saddr, o);
+                }
+                for (&o, &q_opt) in offsets[..count].iter().zip(&qs[..count]) {
+                    if let Some(q) = q_opt {
+                        self.mem(false, MemOp::Fp(FpMemSize::Q), q, &daddr, o);
+                    }
+                }
+                return Ok(());
+            }
             let d = self.reg(dst)?;
             let s = self.reg(src)?;
             let mut o = OpList::default();

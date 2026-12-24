@@ -32,7 +32,7 @@ use rustc_hash::FxHashSet;
 use wz_ir::{BlockId, Function, InstId, Module, Opcode, OptLevel, SlotId, StackSlot, TypeId, ValueId};
 
 use crate::analysis::{CfgInfo, EscapeKind, compute_escape_map};
-use crate::passes::util::{operand_pool_span, unlink_inst_clean};
+use crate::passes::util::{batch_unlink_insts_clean, operand_pool_span};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Exact triangular bit-matrix capacity (`8192` slots -> `~4.03 MiB`).
@@ -104,12 +104,13 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let effects = analyses.module_effects_arc();
         let cfg_info = analyses.cfg(func);
         if cfg_info.rpo().is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let changed = color_stack_slots(func, cfg_info);
+        let changed = color_stack_slots(func, cfg_info, effects.as_deref());
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)
@@ -132,21 +133,27 @@ struct ColorGroup {
     members: Vec<u32>,
 }
 
-fn color_stack_slots(func: &mut Function, cfg: &CfgInfo) -> bool {
+fn color_stack_slots(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    effects: Option<&rustc_hash::FxHashMap<wz_ir::FuncId, crate::analysis::FnEffectSummary>>,
+) -> bool {
     let num_slots = func.slots.len();
-    let escapes = compute_escape_map(func, None);
-    let val_slots = compute_value_slot_origins(func, cfg);
+    let escapes = compute_escape_map(func, effects);
+    let (mut val_slots, may_be_non_slot) = compute_value_slot_origins(func, cfg);
 
-    // Phase 1: Candidate filtering (explicit start+end, no global escape, no ICmp, no unreachable use).
+    // Phase 1: Candidate filtering (explicit start+end, no pointer-identity/global-store/return
+    // escape, no ICmp, no unreachable use).
+    //
+    // In Rust/LLVM semantics, dereferencing a stack slot outside its `[LifetimeStart, LifetimeEnd]`
+    // interval is UB, so pointer arguments passed directly to `Call`/`Invoke`/`IndirectCall`
+    // (`sret`, `&mut T`, `&T`) can safely share stack addresses when their lifetimes are disjoint.
+    // Pointer-identity observations (`PtrToInt`, `ICmp`, non-pointer `Bitcast`, `InlineAsm`,
+    // `Return`, `TailCall`, or stores of a slot pointer into non-`NoEscape` / escaping memory)
+    // remain strictly blocked.
     let mut has_start = vec![false; num_slots];
     let mut has_end = vec![false; num_slots];
     let mut blocked = vec![false; num_slots];
-
-    for (si, &esc) in escapes.iter().enumerate() {
-        if esc == EscapeKind::GlobalEscape {
-            blocked[si] = true;
-        }
-    }
 
     // Any slot referenced in an unreachable block is conservatively left uncolorable.
     for bb_idx in 0..func.blocks.len() {
@@ -171,7 +178,14 @@ fn color_stack_slots(func: &mut Function, cfg: &CfgInfo) -> bool {
         }
     }
 
-    // Scan reachable blocks for LifetimeStart/LifetimeEnd markers and pointer-identity checks.
+    // Track `NoEscape` destination slots that receive a stored slot pointer so we can block
+    // the stored slot if any `Load` from that destination slot leaks pointer identity or feeds
+    // anything other than direct dereferences / calls.
+    let mut stored_into_noescape: Vec<(SlotId, Vec<SlotId>)> = Vec::new();
+    let mut noescape_load_leaks = vec![false; num_slots];
+    let mut val_loaded_from: Vec<Vec<SlotId>> = Vec::new();
+
+    // Scan reachable blocks for LifetimeStart/LifetimeEnd markers and pointer-identity escapes.
     for &bb in cfg.rpo() {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
@@ -199,7 +213,335 @@ fn color_stack_slots(func: &mut Function, cfg: &CfgInfo) -> bool {
                         mark_val_slots_blocked(&val_slots, ValueId::new(raw), &mut blocked);
                     }
                 }
-                _ => {}
+                Opcode::Bitcast => {
+                    if func.value_type(inst.result) != Some(TypeId::PTR)
+                        && let Some(&src_raw) = ops.first()
+                    {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(src_raw), &mut blocked);
+                    }
+                }
+                Opcode::Load => {
+                    if let Some(&ptr_raw) = ops.first() {
+                        let ptr = ValueId::new(ptr_raw);
+                        if ptr.is_valid()
+                            && let Some(src_slots) = val_slots.get(ptr.index())
+                            && !src_slots.is_empty()
+                        {
+                            if inst.result.is_valid()
+                                && func.value_type(inst.result) == Some(TypeId::PTR)
+                            {
+                                let mut any_noescape = false;
+                                for &s in src_slots {
+                                    if escapes[s.index()] == EscapeKind::NoEscape {
+                                        if !any_noescape {
+                                            if val_loaded_from.len() < func.values.len() {
+                                                val_loaded_from
+                                                    .resize(func.values.len(), Vec::new());
+                                            }
+                                            any_noescape = true;
+                                        }
+                                        push_unique_slot(
+                                            &mut val_loaded_from[inst.result.index()],
+                                            s,
+                                        );
+                                    }
+                                }
+                            } else {
+                                // Non-PTR load from a NoEscape container may type-pun a stored
+                                // pointer into an integer (observing address identity).
+                                for &s in src_slots {
+                                    if escapes[s.index()] == EscapeKind::NoEscape {
+                                        noescape_load_leaks[s.index()] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Opcode::AtomicLoad | Opcode::VecMaskedLoad => {
+                    if let Some(&ptr_raw) = ops.first() {
+                        let ptr = ValueId::new(ptr_raw);
+                        if ptr.is_valid()
+                            && let Some(src_slots) = val_slots.get(ptr.index())
+                        {
+                            for &s in src_slots {
+                                if escapes[s.index()] == EscapeKind::NoEscape {
+                                    noescape_load_leaks[s.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Opcode::Memcpy | Opcode::Memmove => {
+                    // Copying raw bytes out of a NoEscape container may move a stored slot
+                    // pointer into another slot or escaping memory.
+                    if let Some(&src_raw) = ops.get(1) {
+                        let src = ValueId::new(src_raw);
+                        if src.is_valid()
+                            && let Some(src_slots) = val_slots.get(src.index())
+                        {
+                            for &s in src_slots {
+                                if escapes[s.index()] == EscapeKind::NoEscape {
+                                    noescape_load_leaks[s.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Opcode::Store => {
+                    if let (Some(&dst_raw), Some(&val_raw)) = (ops.first(), ops.get(1)) {
+                        let dst = ValueId::new(dst_raw);
+                        let val = ValueId::new(val_raw);
+                        if val.is_valid()
+                            && let Some(src_slots) = val_slots.get(val.index())
+                            && !src_slots.is_empty()
+                        {
+                            let dst_ok = !inst.flags.contains(wz_ir::InstFlags::VOLATILE)
+                                && dst.is_valid()
+                                && dst.index() < may_be_non_slot.len()
+                                && !may_be_non_slot[dst.index()]
+                                && !val_slots[dst.index()].is_empty()
+                                && val_slots[dst.index()]
+                                    .iter()
+                                    .all(|&d| escapes[d.index()] == EscapeKind::NoEscape);
+                            if dst_ok {
+                                for &d in &val_slots[dst.index()] {
+                                    stored_into_noescape.push((d, src_slots.clone()));
+                                }
+                            } else {
+                                mark_val_slots_blocked(&val_slots, val, &mut blocked);
+                            }
+                        }
+                    }
+                }
+                Opcode::AtomicStore | Opcode::AtomicRmw => {
+                    if let Some(&val_raw) = ops.get(1) {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(val_raw), &mut blocked);
+                    }
+                }
+                Opcode::VecMaskedStore => {
+                    if let Some(&val_raw) = ops.get(2) {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(val_raw), &mut blocked);
+                    }
+                }
+                Opcode::AtomicCmpXchg => {
+                    if let Some(&exp_raw) = ops.get(1) {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(exp_raw), &mut blocked);
+                    }
+                    if let Some(&des_raw) = ops.get(2) {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(des_raw), &mut blocked);
+                    }
+                }
+                // Well-bracketed Call/Invoke/IndirectCall pointer args are allowed when verified
+                // `must_live` at the call site.
+                Opcode::Call | Opcode::Invoke | Opcode::IndirectCall => {}
+                // TailCall exits the current stack frame; never share/allow live slot pointers.
+                Opcode::TailCall => {
+                    for &raw in ops {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(raw), &mut blocked);
+                    }
+                }
+                Opcode::InlineAsm => {
+                    if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                        for op in &asm.operands {
+                            match *op {
+                                wz_ir::AsmOperandKind::In { value, .. }
+                                | wz_ir::AsmOperandKind::InOut {
+                                    in_value: value, ..
+                                }
+                                | wz_ir::AsmOperandKind::InLateOut {
+                                    in_value: value, ..
+                                } => {
+                                    mark_val_slots_blocked(&val_slots, value, &mut blocked);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                // Non-escaping pointer derivations, constants, EH pads, and
+                // control-flow terminators carrying only BlockIds / scrutinees.
+                Opcode::AddrOfSlot
+                | Opcode::PtrOffset
+                | Opcode::Phi
+                | Opcode::Select
+                | Opcode::Memset
+                | Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::AddrOfGlobal
+                | Opcode::Fence
+                | Opcode::LandingPad
+                | Opcode::CatchPad
+                | Opcode::CleanupPad
+                | Opcode::Jump
+                | Opcode::Branch
+                | Opcode::Switch
+                | Opcode::Unreachable
+                | Opcode::Trap
+                | Opcode::CatchSwitch
+                | Opcode::CatchRet
+                | Opcode::CleanupRet => {}
+                // Return, PtrToInt, Resume, and any other instruction conservatively block.
+                _ => {
+                    for &raw in ops {
+                        mark_val_slots_blocked(&val_slots, ValueId::new(raw), &mut blocked);
+                    }
+                }
+            }
+        }
+    }
+
+    // If any pointer loaded from a `NoEscape` container slot is used in an operation other
+    // than a direct memory dereference or call/invoke argument, conservatively block every
+    // slot whose address was stored into that container slot.
+    if !stored_into_noescape.is_empty() {
+        if !val_loaded_from.is_empty() {
+            for &bb in cfg.rpo() {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                let ops = func.inst_raw_operands(&inst);
+                let mark_leak = |v: ValueId,
+                                 noescape_load_leaks: &mut [bool],
+                                 val_loaded_from: &[Vec<SlotId>]| {
+                    if v.is_valid()
+                        && let Some(srcs) = val_loaded_from.get(v.index())
+                    {
+                        for &s in srcs {
+                            noescape_load_leaks[s.index()] = true;
+                        }
+                    }
+                };
+                match inst.op {
+                    Opcode::Load | Opcode::AtomicLoad | Opcode::VecMaskedLoad | Opcode::Memset => {}
+                    Opcode::Store | Opcode::AtomicStore | Opcode::AtomicRmw => {
+                        if let Some(&val_raw) = ops.get(1) {
+                            mark_leak(
+                                ValueId::new(val_raw),
+                                &mut noescape_load_leaks,
+                                &val_loaded_from,
+                            );
+                        }
+                    }
+                    Opcode::VecMaskedStore => {
+                        if let Some(&val_raw) = ops.get(2) {
+                            mark_leak(
+                                ValueId::new(val_raw),
+                                &mut noescape_load_leaks,
+                                &val_loaded_from,
+                            );
+                        }
+                    }
+                    Opcode::AtomicCmpXchg => {
+                        if let Some(&exp_raw) = ops.get(1) {
+                            mark_leak(
+                                ValueId::new(exp_raw),
+                                &mut noescape_load_leaks,
+                                &val_loaded_from,
+                            );
+                        }
+                        if let Some(&des_raw) = ops.get(2) {
+                            mark_leak(
+                                ValueId::new(des_raw),
+                                &mut noescape_load_leaks,
+                                &val_loaded_from,
+                            );
+                        }
+                    }
+                    Opcode::Memcpy | Opcode::Memmove => {}
+                    Opcode::Call | Opcode::IndirectCall | Opcode::Invoke => {}
+                    Opcode::InlineAsm => {
+                        if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
+                            for op in &asm.operands {
+                                match *op {
+                                    wz_ir::AsmOperandKind::In { value, .. }
+                                    | wz_ir::AsmOperandKind::InOut {
+                                        in_value: value, ..
+                                    }
+                                    | wz_ir::AsmOperandKind::InLateOut {
+                                        in_value: value, ..
+                                    } => mark_leak(
+                                        value,
+                                        &mut noescape_load_leaks,
+                                        &val_loaded_from,
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Jump
+                    | Opcode::Branch
+                    | Opcode::Switch
+                    | Opcode::Unreachable
+                    | Opcode::Trap
+                    | Opcode::CatchSwitch
+                    | Opcode::CatchRet
+                    | Opcode::CleanupRet
+                    | Opcode::ConstInt
+                    | Opcode::ConstFloat
+                    | Opcode::ConstZero
+                    | Opcode::ConstUndef
+                    | Opcode::ConstPoison
+                    | Opcode::ConstVec
+                    | Opcode::AddrOfSlot
+                    | Opcode::AddrOfGlobal
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd
+                    | Opcode::Fence
+                    | Opcode::LandingPad
+                    | Opcode::CatchPad
+                    | Opcode::CleanupPad => {}
+                    _ => {
+                        for &raw in ops {
+                            mark_leak(
+                                ValueId::new(raw),
+                                &mut noescape_load_leaks,
+                                &val_loaded_from,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        }
+        if !val_loaded_from.is_empty() {
+            let mut container_stored: Vec<Vec<SlotId>> = vec![Vec::new(); num_slots];
+            for (container, stored) in &stored_into_noescape {
+                if noescape_load_leaks[container.index()] {
+                    for &s in stored {
+                        blocked[s.index()] = true;
+                    }
+                } else {
+                    for &s in stored {
+                        push_unique_slot(&mut container_stored[container.index()], s);
+                    }
+                }
+            }
+            // Propagate stored slot origins into `val_slots` for any pointer reloaded from a
+            // non-leaking NoEscape container so `must_live` / `owner_block` checks verify them.
+            for (vi, containers) in val_loaded_from.iter().enumerate() {
+                if containers.is_empty() || vi >= val_slots.len() {
+                    continue;
+                }
+                for &c in containers {
+                    if !noescape_load_leaks[c.index()] {
+                        for &s in &container_stored[c.index()] {
+                            push_unique_slot(&mut val_slots[vi], s);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (container, stored) in &stored_into_noescape {
+                if noescape_load_leaks[container.index()] {
+                    for &s in stored {
+                        blocked[s.index()] = true;
+                    }
+                }
             }
         }
     }
@@ -339,9 +681,7 @@ fn color_stack_slots(func: &mut Function, cfg: &CfgInfo) -> bool {
         }
     }
 
-    for iid in to_unlink {
-        unlink_inst_clean(func, iid);
-    }
+    batch_unlink_insts_clean(func, &to_unlink);
     func.slots = new_slots;
 
     true
@@ -670,9 +1010,12 @@ fn color_exact_tier(
                         }
                     }
                 }
-                Opcode::Return | Opcode::TailCall | Opcode::Resume => {
+                Opcode::Return | Opcode::TailCall => {
                     invalidate_live_bits(&cur_may, &mut exact_valid);
                 }
+                // `Resume` unwinds and destroys the frame and `Unreachable` terminates diverging/UB
+                // paths; no subsequent code executes in this function after either terminator.
+                Opcode::Resume | Opcode::Unreachable => {}
                 Opcode::CleanupRet if !inst.flags.contains(wz_ir::InstFlags::HAS_UNWIND_DEST) => {
                     invalidate_live_bits(&cur_may, &mut exact_valid);
                 }
@@ -1041,10 +1384,14 @@ fn color_fallback_tier(
 // Pointer Provenance & Bitset Helpers
 // ---------------------------------------------------------------------------
 
-fn compute_value_slot_origins(func: &Function, cfg: &CfgInfo) -> Vec<Vec<SlotId>> {
+fn compute_value_slot_origins(
+    func: &Function,
+    cfg: &CfgInfo,
+) -> (Vec<Vec<SlotId>>, Vec<bool>) {
     let num_vals = func.values.len();
     let num_slots = func.slots.len();
     let mut val_slots: Vec<Vec<SlotId>> = vec![Vec::new(); num_vals];
+    let mut may_be_non_slot = vec![true; num_vals];
 
     let mut insts: Vec<InstId> = Vec::new();
     for &bb in cfg.rpo() {
@@ -1053,14 +1400,43 @@ fn compute_value_slot_origins(func: &Function, cfg: &CfgInfo) -> Vec<Vec<SlotId>
 
     for &iid in &insts {
         let inst = func.insts[iid.index()];
-        if inst.op == Opcode::AddrOfSlot
-            && inst.result.is_valid()
-            && let Some(&raw) = func.inst_raw_operands(&inst).first()
-        {
-            let s = SlotId::new(raw);
-            if s.index() < num_slots {
-                push_unique_slot(&mut val_slots[inst.result.index()], s);
+        if inst.result.is_invalid() || inst.result.index() >= num_vals {
+            continue;
+        }
+        let dst = inst.result.index();
+        match inst.op {
+            Opcode::AddrOfSlot => {
+                if let Some(&raw) = func.inst_raw_operands(&inst).first() {
+                    let s = SlotId::new(raw);
+                    if s.index() < num_slots {
+                        push_unique_slot(&mut val_slots[dst], s);
+                        may_be_non_slot[dst] = false;
+                    }
+                }
             }
+            Opcode::PtrOffset => {
+                if !func.inst_raw_operands(&inst).is_empty() {
+                    may_be_non_slot[dst] = false;
+                }
+            }
+            Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {
+                if let Some(&src) = func.inst_raw_operands(&inst).first()
+                    && func.value_type(ValueId::new(src)) == Some(TypeId::PTR)
+                {
+                    may_be_non_slot[dst] = false;
+                }
+            }
+            Opcode::Select
+                if inst.ops_len >= 3 && func.value_type(inst.result) == Some(TypeId::PTR) =>
+            {
+                may_be_non_slot[dst] = false;
+            }
+            Opcode::Phi
+                if inst.ops_len >= 2 && func.value_type(inst.result) == Some(TypeId::PTR) =>
+            {
+                may_be_non_slot[dst] = false;
+            }
+            _ => {}
         }
     }
 
@@ -1077,25 +1453,34 @@ fn compute_value_slot_origins(func: &Function, cfg: &CfgInfo) -> Vec<Vec<SlotId>
             match inst.op {
                 Opcode::PtrOffset => {
                     if let Some(&base) = ops.first() {
-                        changed |= propagate_slots(&mut val_slots, ValueId::new(base), dst);
+                        let base_v = ValueId::new(base);
+                        changed |= propagate_slots(&mut val_slots, base_v, dst);
+                        changed |= propagate_non_slot(&mut may_be_non_slot, base_v, dst);
                     }
                 }
                 Opcode::Bitcast => {
                     if func.value_type(inst.result) == Some(TypeId::PTR)
                         && let Some(&src) = ops.first()
                     {
-                        changed |= propagate_slots(&mut val_slots, ValueId::new(src), dst);
+                        let src_v = ValueId::new(src);
+                        changed |= propagate_slots(&mut val_slots, src_v, dst);
+                        changed |= propagate_non_slot(&mut may_be_non_slot, src_v, dst);
                     }
                 }
                 Opcode::Select => {
                     if ops.len() >= 3 {
-                        changed |= propagate_slots(&mut val_slots, ValueId::new(ops[1]), dst);
-                        changed |= propagate_slots(&mut val_slots, ValueId::new(ops[2]), dst);
+                        let t_v = ValueId::new(ops[1]);
+                        let f_v = ValueId::new(ops[2]);
+                        changed |= propagate_slots(&mut val_slots, t_v, dst);
+                        changed |= propagate_slots(&mut val_slots, f_v, dst);
+                        changed |= propagate_non_slot(&mut may_be_non_slot, t_v, dst);
+                        changed |= propagate_non_slot(&mut may_be_non_slot, f_v, dst);
                     }
                 }
                 Opcode::Phi => {
                     for (_, inc_v) in func.phi_incomings(&inst) {
                         changed |= propagate_slots(&mut val_slots, inc_v, dst);
+                        changed |= propagate_non_slot(&mut may_be_non_slot, inc_v, dst);
                     }
                 }
                 _ => {}
@@ -1103,7 +1488,19 @@ fn compute_value_slot_origins(func: &Function, cfg: &CfgInfo) -> Vec<Vec<SlotId>
         }
     }
 
-    val_slots
+    (val_slots, may_be_non_slot)
+}
+
+fn propagate_non_slot(may_be_non_slot: &mut [bool], src: ValueId, dst: usize) -> bool {
+    if src.is_invalid() || src.index() >= may_be_non_slot.len() || src.index() == dst {
+        return false;
+    }
+    if may_be_non_slot[src.index()] && !may_be_non_slot[dst] {
+        may_be_non_slot[dst] = true;
+        true
+    } else {
+        false
+    }
 }
 
 fn push_unique_slot(dst: &mut Vec<SlotId>, s: SlotId) -> bool {
@@ -1162,7 +1559,7 @@ fn mem_access_ptr_operands(func: &Function, inst: &wz_ir::Inst) -> Vec<ValueId> 
                 out.push(ValueId::new(p));
             }
         }
-        Opcode::Call | Opcode::IndirectCall => {
+        Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
             for &w in ops {
                 out.push(ValueId::new(w));
             }
@@ -1528,5 +1925,323 @@ mod tests {
             outcome.status,
             wz_ir::InterpStatus::Returned(vec![InterpValue::i64(10 + NUM_SLOTS as i64)])
         );
+    }
+
+    #[test]
+    fn disjoint_call_and_invoke_slots_merge_cleanly() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let pers = mb.declare_extern(
+            "__gxx_personality_v0",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let ext_fn = mb.declare_function(
+            "touch_slot",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(ext_fn);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let p = fb.param(0);
+            let v = fb.param(1);
+            let prev = fb.load(p, TypeId::I64, 8);
+            let sum = fb.add(prev, v);
+            fb.store(p, sum, 8);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let mut meta = wz_ir::FunctionMeta::new(TargetSpec::host().features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "caller_with_call_and_invoke",
+            wz_ir::Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            ),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let bb_norm = fb.create_block();
+            let bb_unwind = fb.create_block();
+            let a = fb.param(0);
+            let b = fb.param(1);
+
+            fb.switch_to_block(bb0);
+            let s0 = fb.create_slot(16, 8);
+            let s1 = fb.create_slot(16, 8);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+
+            fb.lifetime_start(s0);
+            fb.store(p0, a, 8);
+            let r0 = fb
+                .call(ext_fn, &[p0, b], TypeId::I64, None, None)
+                .expect("call returns i64");
+            fb.lifetime_end(s0);
+
+            fb.lifetime_start(s1);
+            fb.store(p1, r0, 8);
+            let (_, r1_opt) = fb.invoke(ext_fn, &[p1, a], TypeId::I64, bb_norm, bb_unwind, None, None);
+            let r1 = r1_opt.expect("invoke returns i64");
+
+            fb.switch_to_block(bb_norm);
+            fb.lifetime_end(s1);
+            fb.ret(&[r1]);
+
+            fb.switch_to_block(bb_unwind);
+            let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+            let (_, ex) = fb.landingpad(lpad_ty, pers, true, vec![]);
+            fb.resume(ex);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        let after = diff_check_pass(
+            &module,
+            &StackColoringPass,
+            fid,
+            &[InterpValue::i64(11), InterpValue::i64(29)],
+            default_cfg(),
+            InterpConfig::default(),
+        )
+        .expect("disjoint Call/Invoke slots must pass diff_check_pass");
+
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            f.slots.len(),
+            1,
+            "disjoint LifetimeStart..LifetimeEnd slots passed to Call/Invoke should color together"
+        );
+    }
+
+    #[test]
+    fn slot_live_at_resume_unwind_still_merges() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let pers = mb.declare_extern(
+            "__gxx_personality_v0",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let callee = mb.declare_function(
+            "maybe_unwind",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let p = fb.param(0);
+            let x = fb.param(1);
+            let cur = fb.load(p, TypeId::I64, 8);
+            let out = fb.add(cur, x);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut meta = wz_ir::FunctionMeta::new(TargetSpec::host().features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "resume_unwind_coloring",
+            wz_ir::Signature::new(
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            ),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let bb_norm = fb.create_block();
+            let bb_unwind = fb.create_block();
+            let a = fb.param(0);
+            let b = fb.param(1);
+
+            fb.switch_to_block(bb0);
+            let s0 = fb.create_slot(8, 8);
+            let s1 = fb.create_slot(8, 8);
+            let p0 = fb.addr_of_slot(s0);
+            let p1 = fb.addr_of_slot(s1);
+
+            fb.lifetime_start(s0);
+            fb.store(p0, a, 8);
+            let (_, res0_opt) =
+                fb.invoke(callee, &[p0, b], TypeId::I64, bb_norm, bb_unwind, None, None);
+            let res0 = res0_opt.expect("invoke returns i64");
+
+            // Normal path ends s0 then starts and uses s1.
+            fb.switch_to_block(bb_norm);
+            fb.lifetime_end(s0);
+            fb.lifetime_start(s1);
+            fb.store(p1, res0, 8);
+            let v1 = fb.load(p1, TypeId::I64, 8);
+            fb.lifetime_end(s1);
+            fb.ret(&[v1]);
+
+            // Unwind path intentionally omits LifetimeEnd(s0) and resumes out of the frame.
+            fb.switch_to_block(bb_unwind);
+            let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+            let (_, ex) = fb.landingpad(lpad_ty, pers, true, vec![]);
+            fb.resume(ex);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        let after = diff_check_pass(
+            &module,
+            &StackColoringPass,
+            fid,
+            &[InterpValue::i64(7), InterpValue::i64(13)],
+            default_cfg(),
+            InterpConfig::default(),
+        )
+        .expect("slot live only at Resume must preserve semantics");
+
+        let f = after.defined_func(fid).unwrap();
+        assert_eq!(
+            f.slots.len(),
+            1,
+            "slot live at Resume must still color with a disjoint slot on the normal path"
+        );
+    }
+
+    #[test]
+    fn ptr_identity_escapes_never_merge() {
+        let target = TargetSpec::host();
+
+        // (a) PtrToInt
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "escape_ptrtoint",
+                vec![],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let s0 = fb.create_slot(8, 8);
+                let s1 = fb.create_slot(8, 8);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.lifetime_start(s0);
+                let i0 = fb.cast(Opcode::PtrToInt, p0, TypeId::I64);
+                fb.lifetime_end(s0);
+                fb.lifetime_start(s1);
+                let i1 = fb.cast(Opcode::PtrToInt, p1, TypeId::I64);
+                fb.lifetime_end(s1);
+                let eq = fb.icmp(wz_ir::ICmpPred::Eq, i0, i1);
+                fb.ret(&[eq]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let after = diff_check_pass(
+                &module,
+                &StackColoringPass,
+                fid,
+                &[],
+                default_cfg(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                2,
+                "PtrToInt-escaped slots must never merge"
+            );
+        }
+
+        // (b) ICmp(Eq, slot_a, slot_b)
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "escape_icmp",
+                vec![],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let s0 = fb.create_slot(8, 8);
+                let s1 = fb.create_slot(8, 8);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.lifetime_start(s0);
+                fb.lifetime_end(s0);
+                fb.lifetime_start(s1);
+                let eq = fb.icmp(wz_ir::ICmpPred::Eq, p0, p1);
+                fb.lifetime_end(s1);
+                fb.ret(&[eq]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            let after = diff_check_pass(
+                &module,
+                &StackColoringPass,
+                fid,
+                &[],
+                default_cfg(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                after.defined_func(fid).unwrap().slots.len(),
+                2,
+                "ICmp-observed slots must never merge"
+            );
+        }
+
+        // (c) Return of slot pointer
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "escape_return",
+                vec![TypeId::I64],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let x = fb.param(0);
+                let s0 = fb.create_slot(8, 8);
+                let s1 = fb.create_slot(8, 8);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.lifetime_start(s0);
+                fb.store(p0, x, 8);
+                fb.lifetime_end(s0);
+                fb.lifetime_start(s1);
+                fb.store(p1, x, 8);
+                fb.lifetime_end(s1);
+                fb.ret(&[p0]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let mut fcache = FunctionAnalysisCache::new();
+            crate::pipeline::OptPipeline::run_single_function_pass(
+                &StackColoringPass,
+                &mut module,
+                fid,
+                &default_cfg(),
+                &mut fcache,
+            )
+            .unwrap();
+            assert_eq!(
+                module.defined_func(fid).unwrap().slots.len(),
+                2,
+                "Return-escaped slot must never merge"
+            );
+        }
     }
 }

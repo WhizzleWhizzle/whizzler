@@ -1806,7 +1806,12 @@ impl Lower<'_> {
         vec: ValueId,
         res: ValueId,
     ) -> Result<(), CodegenError> {
-        let (arr, lane, _, chunk_lanes, chunks) = vec_neon_info(self.ty(vec))?;
+        if self.is_shrn_movemask_val(res) {
+            let x = self.emit_shrn_movemask_x(vec)?;
+            self.set1(res, x);
+            return Ok(());
+        }
+        let (arr, lane, total_lanes, chunk_lanes, chunks) = vec_neon_info(self.ty(vec))?;
         let rvs = self.regs(vec)?;
         let already_full_mask = is_vec_cmp_mask(self, vec);
         let mut acc = self.emit_v128_movemask_chunk(arr, lane, rvs[0], already_full_mask);
@@ -1826,7 +1831,13 @@ impl Lower<'_> {
             acc = next;
         }
         let dst_bits = super::int_bits(self.ty(res)).unwrap_or(64);
-        let out = self.zext_from(acc, dst_bits);
+        // Each chunk's `umov`/`fmov` already zero-extends into all 64 bits and multi-chunk
+        // `orr x` shifts preserve upper zeros above `total_lanes`.
+        let out = if dst_bits >= total_lanes {
+            acc
+        } else {
+            self.zext_from(acc, dst_bits)
+        };
         self.set1(res, out);
         Ok(())
     }

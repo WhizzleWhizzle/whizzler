@@ -851,29 +851,35 @@ impl Lower<'_> {
         }
         // Fast 4-bit-per-lane `shrn` movemask + `ctz`:
         // `shrn vT.8b, vMask.8h, #4; fmov xD, dT; rbit xTmp, xD; clz xTmp, xTmp; lsr xIdx, xTmp, #2`.
-        if op == Opcode::Ctz
-            && let Some((_, vmask)) = self.match_shrn_movemask(self.cur_ir(), a)
-        {
-            let x = self.emit_shrn_movemask_x(vmask)?;
-            let rb = self.rr(|d, s| dp1(DataProc1Op::Rbit, Size::X, d, s), x);
-            let cz = self.rr(|d, s| dp1(DataProc1Op::Clz, Size::X, d, s), rb);
-            let idx = self.rr(|d, s| A64Inst::lsr_imm(Size::X, d, s, 2), cz);
-            // `shrn` packs 16 lanes into 64 bits (`clz(0) >> 2 == 16`), which is exact for
-            // `i16` but must produce `bits` (`32` / `64`) for wider integer widths on zero mask.
-            let fixed = if bits != 16 {
-                let k_bits = self.iconst(u64::from(bits));
-                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
-                self.rrr(
-                    |d, t, f| A64Inst::csel(CondSelOp::Csel, Size::X, d, t, f, Cond::Eq),
-                    k_bits,
-                    idx,
-                )
+        if op == Opcode::Ctz {
+            let shrn_x = if let Some((_, vmask)) = self.match_shrn_movemask(self.cur_ir(), a) {
+                Some(self.emit_shrn_movemask_x(vmask)?)
+            } else if self.is_shrn_movemask_val(a) {
+                Some(self.reg(a)?)
             } else {
-                idx
+                None
             };
-            let out = self.zext_from(fixed, bits);
-            self.set1(res, out);
-            return Ok(());
+            if let Some(x) = shrn_x {
+                let rb = self.rr(|d, s| dp1(DataProc1Op::Rbit, Size::X, d, s), x);
+                let cz = self.rr(|d, s| dp1(DataProc1Op::Clz, Size::X, d, s), rb);
+                let idx = self.rr(|d, s| A64Inst::lsr_imm(Size::X, d, s, 2), cz);
+                // `shrn` packs 16 lanes into 64 bits (`clz(0) >> 2 == 16`), which is exact for
+                // `i16` but must produce `bits` (`32` / `64`) for wider integer widths on zero mask.
+                let fixed = if bits != 16 {
+                    let k_bits = self.iconst(u64::from(bits));
+                    self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
+                    self.rrr(
+                        |d, t, f| A64Inst::csel(CondSelOp::Csel, Size::X, d, t, f, Cond::Eq),
+                        k_bits,
+                        idx,
+                    )
+                } else {
+                    idx
+                };
+                let out = self.zext_from(fixed, bits);
+                self.set1(res, out);
+                return Ok(());
+            }
         }
         let size = sz(bits);
         let skip_zext = self.is_low_bits_only(res);
@@ -1276,6 +1282,18 @@ impl Lower<'_> {
             };
             if let Some(vmask) = shrn_src {
                 let x = self.emit_shrn_movemask_x(vmask)?;
+                self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
+                return Ok(pred_cond(pred));
+            }
+            let shared_shrn = if self.ir_const_int(b) == Some(0) && self.is_shrn_movemask_val(a) {
+                Some(a)
+            } else if self.ir_const_int(a) == Some(0) && self.is_shrn_movemask_val(b) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(sv) = shared_shrn {
+                let x = self.reg(sv)?;
                 self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
                 return Ok(pred_cond(pred));
             }
@@ -3103,6 +3121,13 @@ impl Lower<'_> {
         let o2 = self.f.inst_raw_operands(d2);
         let (a1, b1) = (ValueId::new(o1[0]), ValueId::new(o1[1]));
         let (a2, b2) = (ValueId::new(o2[0]), ValueId::new(o2[1]));
+        if self.is_shrn_movemask_val(a1)
+            || self.is_shrn_movemask_val(b1)
+            || self.is_shrn_movemask_val(a2)
+            || self.is_shrn_movemask_val(b2)
+        {
+            return None;
+        }
         let bits1 = int_bits(self.ty(a1))?;
         let bits2 = int_bits(self.ty(a2))?;
         if bits1 > 64 || bits2 > 64 {
