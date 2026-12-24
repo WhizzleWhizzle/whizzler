@@ -970,7 +970,11 @@ fn is_adce_root(
         | Opcode::VecMovemask
         | Opcode::VecSelect => false,
 
-        // Terminators, EH pads, memory accesses, atomics, lifetimes, and unchecked traps:
+        // Non-volatile, non-atomic loads have no observable side effects (invalid-pointer
+        // dereference is UB, not a defined trap); keep only volatile loads as ADCE roots.
+        Opcode::Load => inst.flags.contains(InstFlags::VOLATILE),
+
+        // Terminators, EH pads, memory writes, atomics, lifetimes, and unchecked traps:
         // always ADCE roots.
         Opcode::Jump
         | Opcode::Branch
@@ -989,7 +993,6 @@ fn is_adce_root(
         | Opcode::CleanupPad
         | Opcode::IndirectCall
         | Opcode::Store
-        | Opcode::Load
         | Opcode::VecMaskedLoad
         | Opcode::VecMaskedStore
         | Opcode::Memset
@@ -1560,5 +1563,71 @@ mod tests {
         // Entire 24-deep cascade + overwritten store to p0 must be gone, leaving only
         // the 2 live stores (p1 = 2, p0 = x).
         assert_eq!(mem_writes, vec![Opcode::Store, Opcode::Store]);
+    }
+
+    #[test]
+    fn adce_deletes_dead_nonvolatile_loads_and_preserves_volatile_and_live_loads() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "vec_drop_noop_loads",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb0 = fb.create_block();
+            let ptr = fb.param(0);
+            fb.switch_to_block(bb0);
+            let off8 = fb.const_int(TypeId::I64, 8);
+            let p8 = fb.ptr_offset(ptr, off8);
+            // Dead non-volatile loads (mirrors no-op Vec<u8>::drop field loads) must be swept
+            // along with their now-dead `PtrOffset`.
+            let _dead1 = fb.load(p8, TypeId::I64, 8);
+            let _dead2 = fb.load(ptr, TypeId::I64, 8);
+            // Dead volatile load MUST remain live.
+            let _vol = fb.load_with_flags(ptr, TypeId::I64, 8, InstFlags::VOLATILE);
+            // Live non-volatile load fed to `Return` MUST remain live.
+            let live = fb.load(ptr, TypeId::I64, 8);
+            fb.ret(&[live]);
+            fb.finish();
+        }
+        let mut bytes = 11u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&22u64.to_le_bytes());
+        let g = mb.add_data("vec_buf", 8, wz_ir::DataSection::Data, bytes);
+        let entry = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(entry);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let gp = fb.addr_of_data(g);
+            let res = fb.call(fid, &[gp], TypeId::I64, None, None).unwrap();
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+
+        let f = after.defined_func(fid).unwrap();
+        let load_count = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        let ptr_off_count = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::PtrOffset)
+            .count();
+        assert_eq!(load_count, 2, "only the volatile load and live load must remain");
+        assert_eq!(ptr_off_count, 0, "dead PtrOffset feeding only deleted load must be swept");
     }
 }

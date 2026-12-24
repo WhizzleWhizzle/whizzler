@@ -912,6 +912,7 @@ fn match_rodata_lut256(
                 | Linkage::External
                 | Linkage::LinkOnceOdr
                 | Linkage::WeakOdr
+                | Linkage::AvailableExternally
         )
     {
         return None;
@@ -5307,5 +5308,150 @@ mod tests {
             !has_vec_movemask(after.defined_func(kernel).unwrap()),
             "bitset with unrelated Select condition must be rejected"
         );
+    }
+
+    #[test]
+    fn scan_unroll_accepts_available_externally_lut_and_rejects_interposable() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        cfg.target.native_vec_bytes = 16;
+
+        let build_lut_scan = |lut_bytes: Vec<u8>,
+                              linkage: Linkage,
+                              writable: bool,
+                              add_reloc: bool| {
+            let mut buf = vec![b'a'; 142];
+            buf[77] = b'"';
+            let mut mb = ModuleBuilder::new(target);
+            let data_id = mb.add_data("lut_scan_input", 8, DataSection::Rodata, buf);
+            let lut_id = mb.add_data("EXT_ESCAPE_LUT", 8, DataSection::Rodata, lut_bytes);
+
+            let kernel = mb.declare_function(
+                "find_escape_linkage",
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(kernel);
+                let ptr = fb.param(0);
+                let len = fb.param(1);
+
+                let ph = fb.create_block();
+                let hdr = fb.create_block();
+                let body = fb.create_block();
+                let latch = fb.create_block();
+                let found_bb = fb.create_block();
+                let not_found_bb = fb.create_block();
+
+                fb.switch_to_block(ph);
+                let zero64 = fb.const_zero(TypeId::I64);
+                let one64 = fb.const_int(TypeId::I64, 1);
+                let zero8 = fb.const_zero(TypeId::I8);
+                let neg_one = fb.const_int(TypeId::I64, (-1i64) as u64 as u128);
+                let lut_base = fb.addr_of_data(lut_id);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi_id, i_phi) = fb.phi(TypeId::I64, &[(ph, zero64)]);
+                let in_bounds = fb.icmp(ICmpPred::Ult, i_phi, len);
+                fb.branch(in_bounds, body, not_found_bb);
+
+                fb.switch_to_block(body);
+                let p = fb.ptr_offset(ptr, i_phi);
+                let b = fb.load(p, TypeId::I8, 1);
+                let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+                let lp = fb.ptr_offset(lut_base, b64);
+                let esc = fb.load(lp, TypeId::I8, 1);
+                let is_plain = fb.icmp(ICmpPred::Eq, esc, zero8);
+                fb.branch(is_plain, latch, found_bb);
+
+                fb.switch_to_block(latch);
+                let i_next = fb.binop(Opcode::Add, InstFlags::NUW, i_phi, one64);
+                fb.add_phi_incoming(i_phi_id, latch, i_next);
+                fb.jump(hdr);
+
+                fb.switch_to_block(found_bb);
+                fb.ret(&[i_phi]);
+
+                fb.switch_to_block(not_found_bb);
+                fb.ret(&[neg_one]);
+                fb.finish();
+            }
+
+            let driver = mb.declare_function(
+                "driver_lut_linkage",
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(driver);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let len = fb.param(0);
+                let base = fb.addr_of_data(data_id);
+                let res = fb.call(kernel, &[base, len], TypeId::I64, None, None).unwrap();
+                fb.ret(&[res]);
+                fb.finish();
+            }
+
+            let mut module = mb.finish();
+            let obj = &mut module.data_objects[lut_id.index()];
+            obj.linkage = linkage;
+            obj.writable = writable;
+            if add_reloc {
+                obj.relocs
+                    .push(wz_ir::DataReloc::abs_ptr(256, wz_ir::GlobalRef::Data(data_id), 0));
+            }
+            (module, kernel, driver)
+        };
+
+        // Positive: `AvailableExternally` immutable `.rodata` LUT vectorizes cleanly.
+        let (mod_ok, k_ok, d_ok) =
+            build_lut_scan(build_json_escape_lut(), Linkage::AvailableExternally, false, false);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(ScanUnrollPass);
+        let after_ok = crate::fuzz::diff_check_pipeline(
+            &mod_ok,
+            &pipe,
+            d_ok,
+            &[InterpValue::i64(142)],
+            InterpConfig::default(),
+        )
+        .expect("AvailableExternally .rodata LUT scan must preserve semantics");
+        assert!(
+            has_vec_movemask(after_ok.defined_func(k_ok).unwrap()),
+            "AvailableExternally immutable .rodata LUT must vectorize"
+        );
+
+        // Negatives: interposable linkages (`WeakAny`, `LinkOnceAny`, `Common`), `writable`,
+        // and non-empty `relocs` must all be rejected.
+        for (linkage, writable, add_reloc, label) in [
+            (Linkage::WeakAny, false, false, "WeakAny"),
+            (Linkage::LinkOnceAny, false, false, "LinkOnceAny"),
+            (Linkage::Common, false, false, "Common"),
+            (Linkage::AvailableExternally, true, false, "writable"),
+            (Linkage::AvailableExternally, false, true, "relocs"),
+        ] {
+            let mut lut = build_json_escape_lut();
+            if add_reloc {
+                lut.extend_from_slice(&[0u8; 8]);
+            }
+            let (m, k, d) = build_lut_scan(lut, linkage, writable, add_reloc);
+            let after = crate::fuzz::diff_check_pipeline(
+                &m,
+                &pipe,
+                d,
+                &[InterpValue::i64(142)],
+                InterpConfig::default(),
+            )
+            .unwrap_or_else(|e| panic!("rejected LUT ({label}) failed diff check: {e}"));
+            wz_ir::verify_module(&after).unwrap();
+            assert!(
+                !has_vec_movemask(after.defined_func(k).unwrap()),
+                "LUT with {label} must NOT vectorize"
+            );
+        }
     }
 }

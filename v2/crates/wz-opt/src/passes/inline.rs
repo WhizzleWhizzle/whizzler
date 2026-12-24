@@ -23,8 +23,11 @@ use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAna
 /// Hard per-caller instruction growth cap preventing exponential blowup on diamond call graphs.
 const MAX_CALLER_INLINED_INSTS_OPT: usize = 2048;
 const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
-/// Soft total-size cap on non-`Hot` call sites when inlining callees with `> 60` live insts.
-const MAX_CALLER_TOTAL_INSTS_OPT: usize = 2800;
+/// Soft total-size cap on `Tier::Default` call sites when inlining callees with `> 60` live insts.
+const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 800;
+/// Soft total-size cap on `Tier::Hot` (non-leaf) and small (`<= 320`-inst) single-caller
+/// internal call sites when inlining callees with `> 60` live insts.
+const MAX_CALLER_TOTAL_INSTS_OPT: usize = 1600;
 /// Per-caller instruction growth cap for non-self calls within the same mutually recursive SCC.
 const MAX_SAME_SCC_INLINED_INSTS: usize = 384;
 
@@ -572,11 +575,24 @@ fn inline_into_caller(
                         }
                         counts
                     };
-                // Caller total-size cap on large callers while preserving tiny `<= 60`-inst
-                // helpers and `Hot`-tier `<= 120`-non-cold-inst leaf helpers.
+                let is_single_caller_internal = caller_site_count == 1
+                    && !is_same_scc
+                    && !summary.is_drop_glue
+                    && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private);
+                // Caller total-size cap: `800` on general `Tier::Default` sites, `1600` on
+                // `Tier::Hot` (non-leaf) and small (`<= 320` inst) single-caller internal helpers,
+                // while preserving tiny `<= 60`-inst helpers and `Hot`-tier `<= 120`-non-cold-inst
+                // leaf helpers.
+                let total_insts_cap = if call_site_tier == Tier::Hot
+                    || (is_single_caller_internal && callee_inst_count <= 320)
+                {
+                    MAX_CALLER_TOTAL_INSTS_OPT
+                } else {
+                    MAX_CALLER_TOTAL_INSTS_DEFAULT
+                };
                 if matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                     && callee_inst_count > 60
-                    && caller_live_insts + callee_inst_count > MAX_CALLER_TOTAL_INSTS_OPT
+                    && caller_live_insts + callee_inst_count > total_insts_cap
                     && !(call_site_tier == Tier::Hot
                         && !has_non_cold_calls
                         && non_cold_insts <= 120)
@@ -616,8 +632,14 @@ fn inline_into_caller(
                 } as u32;
                 let allow_aggressive_bonus =
                     !caller.meta.cold && (!caller_is_recursive || non_cold_insts <= 60);
+                let allow_single_caller_internal_bonus = !caller.meta.cold
+                    && (!caller_is_recursive
+                        || (!is_same_scc
+                            && !summary.is_drop_glue
+                            && non_cold_insts <= 160
+                            && callee_inst_count <= 320));
                 if cfg.level == OptLevel::Aggressive
-                    && allow_aggressive_bonus
+                    && allow_single_caller_internal_bonus
                     && matches!(call_site_tier, Tier::Hot | Tier::Default)
                     && caller_site_count == 1
                     && non_cold_insts <= 750
@@ -628,7 +650,8 @@ fn inline_into_caller(
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 {
                     // Single-caller internal helper in a non-cold block causes zero code-size
-                    // duplication and enables cross-function scalarization / allocation reuse.
+                    // duplication and enables cross-function scalarization / allocation reuse
+                    // (including leaf helpers like `Number::serialize` in recursive callers).
                     threshold = threshold.max(4400);
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
@@ -676,9 +699,14 @@ fn inline_into_caller(
                     // local StackSlot or constant arg.
                     threshold = threshold.max(1400);
                 }
+                let is_cold_heavy = cold_insts > non_cold_insts;
                 let allow_hint_bonus = !(call_site_tier != Tier::Hot
                     && caller_site_count >= 3
-                    && callee_inst_count > 80);
+                    && callee_inst_count > 80
+                    && is_cold_heavy);
+                let apply_multi_caller_penalty = caller_site_count >= 3
+                    && cost_insts > 80
+                    && (is_cold_heavy || cost_insts > 180);
                 let cost = compute_inline_cost(
                     caller,
                     callee,
@@ -687,6 +715,7 @@ fn inline_into_caller(
                     caller_site_count,
                     cfg.level,
                     allow_hint_bonus,
+                    apply_multi_caller_penalty,
                 );
                 if cost > threshold {
                     continue;
@@ -1147,6 +1176,7 @@ fn count_cost_insts(
     (hot, cold, has_non_cold_calls)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_inline_cost(
     caller: &Function,
     callee: &Function,
@@ -1155,9 +1185,10 @@ fn compute_inline_cost(
     caller_site_count: usize,
     level: OptLevel,
     allow_hint_bonus: bool,
+    apply_multi_caller_penalty: bool,
 ) -> u32 {
     let base = callee_inst_count.saturating_mul(4);
-    let multi_caller_penalty: u32 = if caller_site_count >= 3 && callee_inst_count > 80 {
+    let multi_caller_penalty: u32 = if apply_multi_caller_penalty {
         let extra = caller_site_count.saturating_sub(2) as u32;
         extra.saturating_mul(60).min(240)
     } else {
@@ -5085,6 +5116,233 @@ mod tests {
         assert_eq!(
             remaining, 4,
             "multi-caller (4 sites) inline_hint helper with heavy cold panic path (>80 insts) must stay outlined at non-Hot sites"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_allows_small_single_caller_internal_leaf_in_recursive_caller() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let build_internal = |mb: &mut ModuleBuilder, name: &str, adds: usize| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.linkage = Linkage::Internal;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..adds {
+                acc = fb.add(acc, c1);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+            fid
+        };
+
+        // Models `Number::serialize` (110 non-cold insts <= 160, ~112 total <= 320, Internal).
+        let num_ser = build_internal(&mut mb, "number_serialize_internal", 110);
+        // Exceeds the 320-inst recursive single-caller internal cap -> must stay outlined.
+        let too_big = build_internal(&mut mb, "too_big_internal_leaf", 330);
+        // Drop glue -> must stay outlined in recursive caller.
+        let drop_glue = build_internal(&mut mb, "core::ptr::drop_in_place<FakeNum>", 110);
+
+        // Self-recursive non-cold caller (~720 live insts so `720 + 112` exceeds the 800
+        // `Tier::Default` cap but passes the 1600 single-caller internal cap).
+        let val_ser = mb.declare_function(
+            "value_serialize_recursive",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(val_ser);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(entry);
+            let z = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = n;
+            for _ in 0..720 {
+                acc = fb.add(acc, c1);
+            }
+            let is_z = fb.icmp(wz_ir::ICmpPred::Eq, n, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            let r1 = fb.call(num_ser, &[acc], TypeId::I64, None, None).unwrap();
+            let r2 = fb.call(too_big, &[r1], TypeId::I64, None, None).unwrap();
+            let r3 = fb.call(drop_glue, &[r2], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r3]);
+            fb.switch_to_block(rec);
+            let nm1 = fb.sub(n, c1);
+            let rr = fb.call(val_ser, &[nm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[rr]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |target_fid: FuncId| -> usize {
+            let cf = module.defined_func(val_ser).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(num_ser),
+            0,
+            "single-caller internal leaf (<= 160 non-cold, <= 320 total) must inline into recursive non-cold caller"
+        );
+        assert_eq!(
+            count_calls(too_big),
+            1,
+            "single-caller internal helper > 320 insts must stay outlined in recursive caller"
+        );
+        assert_eq!(
+            count_calls(drop_glue),
+            1,
+            "drop glue must NOT receive recursive single-caller internal bonus"
+        );
+    }
+
+    #[test]
+    fn inline_aggressive_keeps_hot_multi_caller_inline_hint_helper_eligible() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let build_hint = |mb: &mut ModuleBuilder, name: &str, adds: usize| {
+            let mut meta = FunctionMeta::new(target.features);
+            meta.inline_hint = true;
+            let fid = mb.declare_function_with_meta(
+                name,
+                Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut acc = x;
+            for _ in 0..adds {
+                acc = fb.add(acc, c1);
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+            fid
+        };
+
+        // 82 non-cold adds, 0 cold: `cost = 82*4 - 120 = 208 <= 210` (no cold-heavy penalty
+        // and hint bonus preserved across 4 Default call sites).
+        let hot_hint_82 = build_hint(&mut mb, "memchr_like_hot_hint_82", 82);
+        // 190 non-cold adds (> 180): keeps multi-caller penalty across 4 Hot call sites ->
+        // `cost = 190*4 + 120 - 120 = 760 > 550` stays outlined.
+        let big_hint_190 = build_hint(&mut mb, "bloated_hint_190", 190);
+
+        let default_caller = mb.declare_function(
+            "default_caller_four_sites",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(default_caller);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut acc = x;
+            for _ in 0..4 {
+                acc = fb.call(hot_hint_82, &[acc], TypeId::I64, None, None).unwrap();
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let hot_caller = mb.declare_function(
+            "hot_loop_caller_four_sites",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(hot_caller);
+            let n = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let mut v = acc;
+            for _ in 0..4 {
+                v = fb.call(big_hint_190, &[v], TypeId::I64, None, None).unwrap();
+            }
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, v);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(default_caller, hot_hint_82),
+            0,
+            "non-cold 82-inst inline_hint helper must keep hint bonus and avoid multi-caller penalty"
+        );
+        assert_eq!(
+            count_calls(hot_caller, big_hint_190),
+            4,
+            "multi-caller helper > 180 insts must retain multi-caller penalty and stay outlined"
         );
     }
 }

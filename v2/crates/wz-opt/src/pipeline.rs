@@ -115,7 +115,7 @@ impl TargetCostModel {
             (OptLevel::Default, Tier::Hot) => 220,
             // Under -O3 with cold_tier, ColdTier blocks demote to -Os budgets!
             (OptLevel::Aggressive, Tier::Cold) => 20,
-            (OptLevel::Aggressive, Tier::Default) => 320,
+            (OptLevel::Aggressive, Tier::Default) => 210,
             (OptLevel::Aggressive, Tier::Hot) => 550,
         };
         if base > max_budget {
@@ -2683,5 +2683,15 @@ mod tests {
             f.blocks[cold_bb.index()].cold,
             "cold panic/unlikely block must be materialized onto Block::cold"
         );
+    }
+
+    #[test]
+    fn inline_threshold_tightens_aggressive_default_and_preserves_hot() {
+        let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let tm = TargetCostModel::from_target(arm64);
+        assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Default, 650), 210);
+        assert_eq!(tm.inline_threshold(OptLevel::Aggressive, Tier::Hot, 650), 550);
+        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Default, 220), 120);
+        assert_eq!(tm.inline_threshold(OptLevel::Default, Tier::Hot, 220), 220);
     }
 }
