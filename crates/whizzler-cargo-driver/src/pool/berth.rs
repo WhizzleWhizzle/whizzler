@@ -89,10 +89,52 @@ pub fn berth_order(key: &str, count: u8) -> Vec<u8> {
     (0..count).map(|i| (first + i) % count).collect()
 }
 
+/// Maximum simultaneous cold `whizzlerd-v2` spawns allowed across processes in one home.
+/// Allowing 4 concurrent spawns lets `parallel_4_edit` warm all 4 workers in one wave
+/// instead of serializing into two waves while still capping excess spawn storms.
+pub const COLD_SPAWN_CONCURRENCY: usize = 4;
+
+/// Maximum time a caller waits for a busy cold-spawn slot before retrying / falling back.
+const SPAWN_GATE_WAIT: Duration = Duration::from_millis(250);
+
 /// An exclusive, non-blocking hold on one berth; released on drop.
 pub struct BerthHold {
     pub files: BerthFiles,
+    /// True when the berth's live badge and socket were already verified under this hold.
+    pub verified_live: bool,
     _file: File,
+}
+
+/// Exclusive non-blocking hold on one cold-spawn gate slot; dropped immediately after
+/// the spawned worker announces `READY` (before the compile runs).
+pub struct SpawnGateHold {
+    _file: File,
+}
+
+/// Acquires one of `COLD_SPAWN_CONCURRENCY` non-blocking cold-spawn gate locks under
+/// `$WHIZZLER_HOME/crew/spawn-<n>.lock`.
+pub fn try_take_spawn_slot(home: &Path) -> Option<SpawnGateHold> {
+    let crew = crate::poolmap::crew_quarters(home);
+    for slot in 0..COLD_SPAWN_CONCURRENCY {
+        let path = crew.join(format!("spawn-{slot}.lock"));
+        let Ok(file) = open_hold(&path) else { continue };
+        if file.try_lock().is_ok() {
+            return Some(SpawnGateHold { _file: file });
+        }
+    }
+    None
+}
+
+/// Tries to acquire the first free berth in `berths` without extra `badge.is_file()` probes.
+fn try_lock_any(home: &Path, lane: Lane, berths: &[u8]) -> Option<BerthHold> {
+    for &berth in berths {
+        let files = berth_files(home, lane, berth);
+        let Ok(file) = open_hold(&files.hold) else { continue };
+        if file.try_lock().is_ok() {
+            return Some(BerthHold { files, verified_live: false, _file: file });
+        }
+    }
+    None
 }
 
 /// Takes the first free berth of `order`, preferring already-warm berths (with an
@@ -108,25 +150,16 @@ pub fn take_berth(home: &Path, lane: Lane, order: &[u8]) -> Option<BerthHold> {
         }
         let Ok(file) = open_hold(&files.hold) else { continue };
         if file.try_lock().is_ok() {
-            return Some(BerthHold { files, _file: file });
+            return Some(BerthHold { files, verified_live: false, _file: file });
         }
     }
     // Pass 2: all warm berths are busy (or none exist yet); claim a cold berth.
-    for &berth in order {
-        let files = berth_files(home, lane, berth);
-        let Ok(file) = open_hold(&files.hold) else { continue };
-        if file.try_lock().is_ok() {
-            return Some(BerthHold { files, _file: file });
-        }
-    }
-    None
+    try_lock_any(home, lane, order)
 }
 
-/// Returns whether `files` appears to host a live worker whose badge matches `mark`.
-fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
-    if !files.rendezvous.exists() {
-        return false;
-    }
+/// Returns whether `files` appears to host a live worker whose badge matches `mark`
+/// (caller already checked `files.rendezvous.exists()`).
+fn berth_has_live_worker_with_sock(files: &BerthFiles, mark: &str) -> bool {
     let Some((found_mark, pid)) = read_badge(&files.badge) else {
         return false;
     };
@@ -151,6 +184,62 @@ fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
     true
 }
 
+/// Returns whether `files` appears to host a live worker whose badge matches `mark`.
+fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
+    files.rendezvous.exists() && berth_has_live_worker_with_sock(files, mark)
+}
+
+/// Fast path: walks `order` (affinity berth first) and immediately claims the first free
+/// berth whose live worker badge matches `mark` without scanning the remaining berths.
+/// When no matching live berth is immediately free, returns `Err((live, cold))`.
+pub fn try_claim_live_or_partition(
+    home: &Path,
+    lane: Lane,
+    order: &[u8],
+    mark: &str,
+) -> Result<BerthHold, (Vec<u8>, Vec<u8>)> {
+    let mut live = Vec::with_capacity(order.len());
+    let mut cold = Vec::with_capacity(order.len());
+    for &berth in order {
+        let files = berth_files(home, lane, berth);
+        if !files.rendezvous.exists() {
+            cold.push(berth);
+            continue;
+        }
+        if let Ok(file) = open_hold(&files.hold)
+            && file.try_lock().is_ok()
+        {
+            if berth_has_live_worker_with_sock(&files, mark) {
+                return Ok(BerthHold { files, verified_live: true, _file: file });
+            }
+            drop(file);
+            cold.push(berth);
+            continue;
+        }
+        if berth_has_live_worker_with_sock(&files, mark) {
+            live.push(berth);
+        } else {
+            cold.push(berth);
+        }
+    }
+    Err((live, cold))
+}
+
+/// Tries to claim any currently-free berth in `order` hosting a live worker matching `mark`.
+fn try_claim_any_live(home: &Path, lane: Lane, order: &[u8], mark: &str) -> Option<BerthHold> {
+    for &berth in order {
+        let files = berth_files(home, lane, berth);
+        if !files.rendezvous.exists() {
+            continue;
+        }
+        let Ok(file) = open_hold(&files.hold) else { continue };
+        if file.try_lock().is_ok() && berth_has_live_worker_with_sock(&files, mark) {
+            return Some(BerthHold { files, verified_live: true, _file: file });
+        }
+    }
+    None
+}
+
 /// Splits `order` into `(live, cold)` berth indices according to whether each berth
 /// currently hosts a live worker whose badge matches `mark`.
 pub fn partition_berths(home: &Path, lane: Lane, order: &[u8], mark: &str) -> (Vec<u8>, Vec<u8>) {
@@ -167,9 +256,143 @@ pub fn partition_berths(home: &Path, lane: Lane, order: &[u8], mark: &str) -> (V
     (live, cold)
 }
 
+/// Acquires a berth with fast-path live claiming, demand-gated `live_wait` (never skipped
+/// merely because `live.len() < active_builds`), and paced cold-spawn gating so bursty
+/// cold builds ramp cleanly (`2 -> 4 -> 6 -> ...`) instead of spawning 10 daemons at once.
+pub fn acquire_berth_paced(
+    home: &Path,
+    lane: Lane,
+    order: &[u8],
+    mark: &str,
+    prewarm: bool,
+    busy_wait: Duration,
+    mut live_wait_for: impl FnMut(usize) -> Duration,
+) -> Option<(BerthHold, Option<SpawnGateHold>)> {
+    let (live, cold) = match try_claim_live_or_partition(home, lane, order, mark) {
+        Ok(hold) => return Some((hold, None)),
+        Err(parts) => parts,
+    };
+
+    let live_wait = live_wait_for(live.len());
+    if !live.is_empty() && !live_wait.is_zero() {
+        let deadline = Instant::now() + live_wait;
+        let poll = Duration::from_millis(2);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(poll.min(deadline - now));
+            if let Some(hold) = try_claim_any_live(home, lane, order, mark) {
+                return Some((hold, None));
+            }
+        }
+    }
+
+    if !cold.is_empty() {
+        if prewarm {
+            if let Some(hold) = try_lock_any(home, lane, &cold) {
+                return Some((hold, None));
+            }
+        } else {
+            // Pace concurrent cold spawns to `COLD_SPAWN_CONCURRENCY`: callers that hit
+            // the spawn gate poll for newly-booted live workers to free up first, then
+            // honor `live_wait_for(new_live_count)` once live workers appear.
+            let gate_deadline = Instant::now() + SPAWN_GATE_WAIT;
+            let poll = Duration::from_millis(4);
+            let mut waited_on_gate = false;
+            loop {
+                if let Some(slot) = try_take_spawn_slot(home) {
+                    if waited_on_gate {
+                        // Other workers just finished booting while we waited on the gate:
+                        // give newly-live workers a chance to serve this unit before paying
+                        // for another cold spawn.
+                        match try_claim_live_or_partition(home, lane, order, mark) {
+                            Ok(hold) => return Some((hold, None)),
+                            Err((now_live, now_cold)) => {
+                                if !now_live.is_empty() {
+                                    drop(slot);
+                                    let extra_wait = live_wait_for(now_live.len());
+                                    if !extra_wait.is_zero() {
+                                        let extra_deadline = Instant::now() + extra_wait;
+                                        loop {
+                                            let now = Instant::now();
+                                            if now >= extra_deadline {
+                                                break;
+                                            }
+                                            std::thread::sleep(Duration::from_millis(2).min(extra_deadline - now));
+                                            if let Some(hold) = try_claim_any_live(home, lane, order, mark) {
+                                                return Some((hold, None));
+                                            }
+                                        }
+                                    }
+                                    if let Some(reacquired) = try_take_spawn_slot(home)
+                                        && let Some(hold) = try_lock_any(home, lane, &now_cold)
+                                    {
+                                        return Some((hold, Some(reacquired)));
+                                    }
+                                    waited_on_gate = false;
+                                    if Instant::now() >= gate_deadline {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if let Some(hold) = try_lock_any(home, lane, &now_cold) {
+                                    return Some((hold, Some(slot)));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(hold) = try_lock_any(home, lane, &cold) {
+                        return Some((hold, Some(slot)));
+                    }
+                    break;
+                }
+                waited_on_gate = true;
+                let now = Instant::now();
+                if now >= gate_deadline {
+                    break;
+                }
+                std::thread::sleep(poll.min(gate_deadline - now));
+                if let Some(hold) = try_claim_any_live(home, lane, order, mark) {
+                    return Some((hold, None));
+                }
+            }
+            if let Some(hold) = try_claim_any_live(home, lane, order, mark) {
+                return Some((hold, None));
+            }
+            if let Some(hold) = try_lock_any(home, lane, &cold) {
+                return Some((hold, None));
+            }
+        }
+    }
+
+    if !busy_wait.is_zero() {
+        let deadline = Instant::now() + busy_wait;
+        let poll = Duration::from_millis(4);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(poll.min(deadline - now));
+            if let Some(hold) = try_claim_any_live(home, lane, order, mark) {
+                return Some((hold, None));
+            }
+            if let Some(hold) = try_lock_any(home, lane, order) {
+                return Some((hold, None));
+            }
+        }
+    }
+    None
+}
+
 /// Acquires a berth from a precomputed `(live, cold)` partition, preferring free live
-/// berths, optionally waiting up to `live_wait` when `live.len() >= active_builds.max(1)`,
-/// then falling back to `cold`, and finally polling `order` for up to `busy_wait`.
+/// berths, waiting up to `live_wait` whenever matching live workers exist (regardless of
+/// `active_builds`, so warm concurrent builds reuse resident workers instead of
+/// cold-spawn storming), then falling back to `cold`, and finally polling `order` for up
+/// to `busy_wait`.
 #[allow(clippy::too_many_arguments)]
 pub fn take_from_partition(
     home: &Path,
@@ -179,12 +402,12 @@ pub fn take_from_partition(
     cold: &[u8],
     live_wait: Duration,
     busy_wait: Duration,
-    active_builds: usize,
+    _active_builds: usize,
 ) -> Option<BerthHold> {
-    if let Some(hold) = take_berth(home, lane, live) {
+    if let Some(hold) = try_lock_any(home, lane, live) {
         return Some(hold);
     }
-    if !live.is_empty() && !live_wait.is_zero() && live.len() >= active_builds.max(1) {
+    if !live.is_empty() && !live_wait.is_zero() {
         let deadline = Instant::now() + live_wait;
         let poll = Duration::from_millis(2);
         loop {
@@ -193,12 +416,12 @@ pub fn take_from_partition(
                 break;
             }
             std::thread::sleep(poll.min(deadline - now));
-            if let Some(hold) = take_berth(home, lane, live) {
+            if let Some(hold) = try_lock_any(home, lane, live) {
                 return Some(hold);
             }
         }
     }
-    if let Some(hold) = take_berth(home, lane, cold) {
+    if let Some(hold) = try_lock_any(home, lane, cold) {
         return Some(hold);
     }
     if !busy_wait.is_zero() {
@@ -210,7 +433,7 @@ pub fn take_from_partition(
                 break;
             }
             std::thread::sleep(poll.min(deadline - now));
-            if let Some(hold) = take_berth(home, lane, order) {
+            if let Some(hold) = try_lock_any(home, lane, order) {
                 return Some(hold);
             }
         }
@@ -454,9 +677,9 @@ mod tests {
     }
 
     #[test]
-    fn take_live_or_cold_berth_for_builds_skips_live_wait_when_under_provisioned() {
+    fn take_live_or_cold_berth_for_builds_waits_for_live_worker_even_under_concurrent_builds() {
         let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
-        let home = crate::chores::burrow::scratch_den_in(&base, "pool-live-skip");
+        let home = crate::chores::burrow::scratch_den_in(&base, "pool-live-wait-concurrent");
         ready_quarters(&home).unwrap();
         let mark = "c".repeat(64);
         let pid = std::process::id();
@@ -466,24 +689,105 @@ mod tests {
         std::fs::write(&f0.rendezvous, b"").unwrap();
         let held = take_berth(&home, Lane::Many, &[0]).unwrap();
 
-        // Only 1 live worker exists while 4 builds are active: must skip the 2 s live_wait
-        // and immediately claim cold berth 1.
-        let started = Instant::now();
+        // Even when `live.len() (1) < active_builds (4)`, must wait up to `live_wait` and
+        // reuse the live warm worker when it frees up instead of immediately cold-spawning!
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(held);
+        });
         let hold = take_live_or_cold_berth_for_builds(
             &home,
             Lane::Many,
             &[0, 1],
             &mark,
-            Duration::from_secs(2),
+            Duration::from_millis(300),
             Duration::ZERO,
             4,
         )
         .unwrap();
-        assert_eq!(hold.files.berth, 1);
-        assert!(started.elapsed() < Duration::from_millis(1000), "must skip live_wait when live.len() < active_builds");
+        releaser.join().unwrap();
+        assert_eq!(hold.files.berth, 0, "must reuse live warm worker instead of cold-spawning berth 1");
 
+        // When the live worker stays busy past `live_wait`, falls back to cold berth 1.
+        let fallback = take_live_or_cold_berth_for_builds(
+            &home,
+            Lane::Many,
+            &[0, 1],
+            &mark,
+            Duration::from_millis(20),
+            Duration::ZERO,
+            4,
+        )
+        .unwrap();
+        assert_eq!(fallback.files.berth, 1);
+
+        drop(fallback);
         drop(hold);
-        drop(held);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn acquire_berth_paced_fast_claims_live_and_gates_cold_spawns() {
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let home = crate::chores::burrow::scratch_den_in(&base, "pool-paced");
+        ready_quarters(&home).unwrap();
+        let mark = "e".repeat(64);
+        let pid = std::process::id();
+
+        // Cold spawn gate caps simultaneous cold spawns at COLD_SPAWN_CONCURRENCY.
+        let mut slots = Vec::new();
+        for _ in 0..COLD_SPAWN_CONCURRENCY {
+            slots.push(try_take_spawn_slot(&home).expect("spawn slot available"));
+        }
+        assert!(try_take_spawn_slot(&home).is_none(), "spawn gate must cap concurrent cold spawns");
+
+        // While all cold-spawn slots are held, if a live worker becomes ready on berth 0,
+        // `acquire_berth_paced` reuses it instead of cold-spawning berth 1.
+        let home_bg = home.clone();
+        let mark_bg = mark.clone();
+        let booter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            let f0 = berth_files(&home_bg, Lane::One, 0);
+            std::fs::write(&f0.badge, badge_text(&mark_bg, pid)).unwrap();
+            std::fs::write(&f0.rendezvous, b"").unwrap();
+        });
+        let (hold, gate) = acquire_berth_paced(
+            &home,
+            Lane::One,
+            &[1, 0],
+            &mark,
+            false,
+            Duration::ZERO,
+            |_| Duration::from_millis(100),
+        )
+        .expect("reused newly booted live worker");
+        booter.join().unwrap();
+        assert_eq!(hold.files.berth, 0);
+        assert!(hold.verified_live);
+        assert!(gate.is_none());
+
+        drop((hold, slots));
+        // Fast path: calling again with berth 0 free must NOT even invoke `live_wait_for`.
+        let mut wait_called = false;
+        let (fast, fast_gate) = acquire_berth_paced(
+            &home,
+            Lane::One,
+            &[1, 0],
+            &mark,
+            false,
+            Duration::ZERO,
+            |_| {
+                wait_called = true;
+                Duration::from_millis(300)
+            },
+        )
+        .unwrap();
+        assert_eq!(fast.files.berth, 0);
+        assert!(fast.verified_live);
+        assert!(fast_gate.is_none());
+        assert!(!wait_called, "fast-path live claim must skip live_wait_for and SeatBoard lookups");
+
+        drop(fast);
         let _ = std::fs::remove_dir_all(&home);
     }
 

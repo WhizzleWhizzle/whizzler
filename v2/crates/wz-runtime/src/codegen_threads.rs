@@ -163,19 +163,26 @@ fn acquire_module_threads_with_env(
         return ThreadLease::unleased(want);
     };
 
-    // With dynamic `cg-tokens` leasing active, do not pre-divide `want` by `cgu_count`:
-    // `cg-tokens` enforces the global `token_cap` across concurrent CGUs and Cargo jobs,
-    // while allowing solo crates and giant tail CGUs (e.g. `cgu=16`) to burst across all
-    // idle cores as soon as earlier CGUs finish and drop their leases.
-    //
-    // Account for concurrent active compiler lanes in `<slot_dir>/lanes/*.lock` so that
-    // `active_lanes` base threads + extra `cg-tokens` never oversubscribe `token_cap`.
+    // With dynamic `cg-tokens` leasing active, treat `cgu_count` (the caller's count of
+    // currently remaining/concurrent CGUs in this crate, `>= 1`) as a lower bound on
+    // effective active lanes:
+    // - While `cgu_count >= token_cap`, peer CGUs already saturate the core budget, so
+    //   short-circuit immediately to 1 thread without scanning `lanes/*.lock`.
+    // - Once straggler CGUs drain below `token_cap`, bound extra tokens against
+    //   `max(active_lanes, cgu_count)` so concurrent CGUs + compiler lanes never
+    //   oversubscribe `token_cap`, while solo crates and final tail CGUs (`<= 1`) burst
+    //   across all idle cores.
     let token_cap = parse_positive_usize(env.slot_count.as_deref())
         .unwrap_or(base_budget)
         .min(base_budget)
         .max(1);
 
-    let active_lanes = count_active_lanes(slot_dir, token_cap);
+    let cgu_floor = cgu_count.max(1);
+    if cgu_floor >= token_cap {
+        return ThreadLease::unleased(1);
+    }
+
+    let active_lanes = count_active_lanes(slot_dir, token_cap).max(cgu_floor);
     let headroom = if active_lanes <= 1 {
         token_cap
     } else {
@@ -357,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_cgu_with_dynamic_leasing_bursts_tail_cgu_within_token_cap() {
+    fn multi_cgu_with_dynamic_leasing_avoids_oversubscription_and_bursts_tail() {
         let dir = TempDirGuard::new("cgu16-tail");
         let env = BudgetEnv {
             cpu_llvm: Some("14".into()),
@@ -367,33 +374,47 @@ mod tests {
             ..Default::default()
         };
 
-        // Even with cgu_count == 16, dynamic leasing does NOT collapse want to 1:
-        // a solo/tail CGU bursts up to token_cap (14 threads = 1 base + 13 locks).
-        let tail_lease = acquire_module_threads_with_env(16, &env, 4001);
-        assert_eq!(tail_lease.threads(), 14);
-        assert_eq!(tail_lease._locks.len(), 13);
+        // While remaining CGUs >= token_cap (e.g. 16 or 14 on a 14-core host),
+        // short-circuit immediately to 1 thread with zero lock churn and without creating
+        // `<slot_dir>/cg-tokens`.
+        for remaining in [16usize, 14] {
+            let lease = acquire_module_threads_with_env(remaining, &env, 4000 + remaining as u64);
+            assert_eq!(lease.threads(), 1);
+            assert!(lease._locks.is_empty());
+        }
+        assert!(
+            !dir.path.join(TOKEN_SUBDIR).exists(),
+            "short-circuit path must not touch cg-tokens"
+        );
 
-        // Concurrent CGUs while tail_lease is held remain bounded by token_cap (14 locks total).
-        let peer1 = acquire_module_threads_with_env(16, &env, 4002);
-        assert_eq!(peer1.threads(), 2);
-        assert_eq!(peer1._locks.len(), 1);
+        // Once straggler CGUs drain below token_cap (e.g. 3 remaining on 14 cores),
+        // headroom is 14 - 3 = 11 extra tokens shared across all 3 stragglers combined
+        // (3 base + 11 extra = 14 total threads, zero oversubscription).
+        let straggler1 = acquire_module_threads_with_env(3, &env, 4001);
+        assert_eq!(straggler1._locks.len(), 11);
+        assert_eq!(straggler1.threads(), 12);
 
-        let peer2 = acquire_module_threads_with_env(16, &env, 4003);
-        assert_eq!(peer2.threads(), 1);
-        assert_eq!(peer2._locks.len(), 0);
+        let straggler2 = acquire_module_threads_with_env(3, &env, 4002);
+        assert_eq!(straggler2._locks.len(), 0);
+        assert_eq!(straggler2.threads(), 1);
+
+        let straggler3 = acquire_module_threads_with_env(3, &env, 4003);
+        assert_eq!(straggler3._locks.len(), 0);
+        assert_eq!(straggler3.threads(), 1);
 
         assert_eq!(
-            tail_lease._locks.len() + peer1._locks.len() + peer2._locks.len(),
+            straggler1.threads() + straggler2.threads() + straggler3.threads(),
             14
         );
 
-        // Once earlier CGUs finish and drop their leases, the next tail CGU reclaims all idle cores.
-        drop(tail_lease);
-        drop(peer1);
-        drop(peer2);
-        let reclaimed = acquire_module_threads_with_env(16, &env, 4004);
-        assert_eq!(reclaimed.threads(), 14);
-        assert_eq!(reclaimed._locks.len(), 13);
+        drop(straggler1);
+        drop(straggler2);
+        drop(straggler3);
+
+        // When only 1 final tail CGU remains, it bursts across all 14 idle cores.
+        let solo_tail = acquire_module_threads_with_env(1, &env, 4004);
+        assert_eq!(solo_tail.threads(), 14);
+        assert_eq!(solo_tail._locks.len(), 13);
     }
 
     #[test]

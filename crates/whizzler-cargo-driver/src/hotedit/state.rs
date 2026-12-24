@@ -56,6 +56,19 @@ pub struct HotGear {
     pub inputs: Vec<usize>,
 }
 
+/// Replay receipt for an open-package build script (`rerun-if-*`-free, empty `OUT_DIR`)
+/// so fast-edit can re-run the compiled script directly (~3 ms) and verify byte-identical
+/// stdout without spawning Cargo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenScript {
+    pub package_dir: PathBuf,
+    pub exe: PathBuf,
+    pub cwd: PathBuf,
+    pub out_dir: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub stdout: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotState {
     pub shape: String,
@@ -68,6 +81,8 @@ pub struct HotState {
     pub gears: Vec<HotGear>,
     /// Packages whose build script names no `rerun-if-*` directive.
     pub open_packages: Vec<PathBuf>,
+    /// Optional direct-verification receipts for `open_packages` with empty `OUT_DIR`.
+    pub open_scripts: Vec<OpenScript>,
     /// Every variable the build read (`env!`, `rerun-if-env-changed`), as it was.
     pub env_seen: Vec<(String, Option<String>)>,
 }
@@ -154,8 +169,30 @@ impl HotGear {
     }
 }
 
+/// True when any `.whizzler-delta.o` currently exists in `delta_dir`.
+pub fn delta_dir_has_live_delta(delta_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(delta_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".whizzler-delta.o")))
+}
+
 impl HotState {
     pub fn render(&self) -> String {
+        let open_scripts: Vec<Value> = self
+            .open_scripts
+            .iter()
+            .map(|s| {
+                json!({
+                    "package_dir": s.package_dir.to_string_lossy(),
+                    "exe": s.exe.to_string_lossy(),
+                    "cwd": s.cwd.to_string_lossy(),
+                    "out_dir": s.out_dir.to_string_lossy(),
+                    "env": s.env,
+                    "stdout": s.stdout,
+                })
+            })
+            .collect();
         json!({
             "hot_state": STATE_FORMAT,
             "shape": self.shape,
@@ -165,6 +202,7 @@ impl HotState {
             "pinned": render_stamps(&self.pinned),
             "gears": self.gears.iter().map(HotGear::as_hot_json).collect::<Vec<_>>(),
             "open_packages": self.open_packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "open_scripts": open_scripts,
             "env_seen": self.env_seen,
         })
         .to_string()
@@ -195,6 +233,29 @@ impl HotState {
             .iter()
             .map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str().map(str::to_string))))
             .collect::<Option<Vec<_>>>()?;
+        let open_scripts = match v.get("open_scripts") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|item| {
+                    let env = item
+                        .get("env")?
+                        .as_array()?
+                        .iter()
+                        .map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(OpenScript {
+                        package_dir: PathBuf::from(item.get("package_dir")?.as_str()?),
+                        exe: PathBuf::from(item.get("exe")?.as_str()?),
+                        cwd: PathBuf::from(item.get("cwd")?.as_str()?),
+                        out_dir: PathBuf::from(item.get("out_dir")?.as_str()?),
+                        env,
+                        stdout: item.get("stdout")?.as_str()?.to_string(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+            _ => return None,
+        };
         Some(HotState {
             shape: v.get("shape")?.as_str()?.to_string(),
             cwd: PathBuf::from(v.get("cwd")?.as_str()?),
@@ -203,6 +264,7 @@ impl HotState {
             pinned: parse_stamps(v.get("pinned")?)?,
             gears,
             open_packages: texts(v.get("open_packages")?)?.into_iter().map(PathBuf::from).collect(),
+            open_scripts,
             env_seen,
         })
     }
@@ -222,15 +284,28 @@ impl HotState {
         let Some(delta_dir) = self.gears.iter().flat_map(|g| g.outputs.iter()).next().map(|p| delta_dir_for(p)) else {
             return false;
         };
-        let Ok(entries) = std::fs::read_dir(&delta_dir) else {
-            return false;
-        };
-        entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".whizzler-delta.o")))
+        delta_dir_has_live_delta(&delta_dir)
     }
 
     /// The first pinned file whose stamp changed (or that appeared or vanished).
     pub fn first_pinned_change(&self) -> Option<&Path> {
         self.pinned.iter().find(|(p, s)| !SourceStamp::matches_opt(s.as_ref(), p, || false)).map(|(p, _)| p.as_path())
+    }
+
+    /// The indices of the sources whose stamp changed, using an explicit `delta_dir`
+    /// when checking for live deltas on a same-size, same-mtime revert.
+    pub fn changed_sources_in(&self, delta_dir: &Path) -> Vec<usize> {
+        let mut live_delta_cache: Option<bool> = None;
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, s))| {
+                !SourceStamp::matches_opt(s.as_ref(), p, || {
+                    *live_delta_cache.get_or_insert_with(|| delta_dir_has_live_delta(delta_dir))
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// The indices of the sources whose stamp changed.
@@ -241,6 +316,23 @@ impl HotState {
             .enumerate()
             .filter(|(_, (p, s))| {
                 !SourceStamp::matches_opt(s.as_ref(), p, || *live_delta_cache.get_or_insert_with(|| self.has_live_delta()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Like [`HotState::spoofed_same_size_mtime_sources`], checking an explicit `delta_dir`.
+    pub fn spoofed_same_size_mtime_sources_in(&self, delta_dir: &Path) -> Vec<usize> {
+        let mut live_delta_cache: Option<bool> = None;
+        self.sources
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, s))| {
+                s.as_ref().is_some_and(|stamp| {
+                    stamp.is_spoofed_same_size_mtime_allowing_revert(p, || {
+                        *live_delta_cache.get_or_insert_with(|| delta_dir_has_live_delta(delta_dir))
+                    })
+                })
             })
             .map(|(i, _)| i)
             .collect()
@@ -308,6 +400,7 @@ mod tests {
             pinned: [manifest.clone(), missing.clone()].iter().map(|f| (f.clone(), SourceStamp::of(f))).collect(),
             gears: vec![HotGear { role: GearRole::Lib, name: "gear".into(), outputs: vec![dir.join("libgear.rlib")], inputs: vec![0] }],
             open_packages: vec![dir.clone()],
+            open_scripts: Vec::new(),
             env_seen: [("FOO", Some("1")), ("BAR", None)].map(|(k, v)| (k.to_owned(), v.map(String::from))).to_vec(),
         };
         state.write(&dir).unwrap();

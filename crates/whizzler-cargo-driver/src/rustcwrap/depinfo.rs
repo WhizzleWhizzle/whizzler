@@ -17,6 +17,12 @@ pub struct PathTemplates {
     pairs: Vec<(String, String)>,
     /// (token, spelling used when expanding).
     expansions: Vec<(String, String)>,
+    /// 256-bit bitmap of the first byte of every spelling in `pairs`.
+    first_bytes: [u64; 4],
+    /// Up to 3 distinct first bytes for SIMD `memchr`/`memchr2`/`memchr3` skipping.
+    unique_first: [u8; 3],
+    /// Number of distinct first bytes (`0..=3` uses `memchr*`, `>3` uses `first_bytes`).
+    unique_first_len: u8,
 }
 
 /// One named root and every spelling of it (as given, and canonical).
@@ -60,35 +66,79 @@ impl PathTemplates {
         // Longest spelling first; the stable sort keeps insertion order among equals.
         out.pairs.sort_by(|a, b| (b.0.len(), &a.0).cmp(&(a.0.len(), &b.0)));
         out.pairs.dedup();
+        out.rebuild_first_byte_index();
         Some(out)
+    }
+
+    fn rebuild_first_byte_index(&mut self) {
+        self.first_bytes = [0u64; 4];
+        self.unique_first = [0u8; 3];
+        let mut distinct = 0u8;
+        for (spelling, _) in &self.pairs {
+            let Some(&b) = spelling.as_bytes().first() else { continue };
+            let word = (b >> 6) as usize;
+            let bit = 1u64 << (b & 63);
+            if self.first_bytes[word] & bit == 0 {
+                self.first_bytes[word] |= bit;
+                if (distinct as usize) < self.unique_first.len() {
+                    self.unique_first[distinct as usize] = b;
+                }
+                distinct = distinct.saturating_add(1);
+            }
+        }
+        self.unique_first_len = distinct;
+    }
+
+    #[inline]
+    fn find_next_start(&self, haystack: &[u8]) -> Option<usize> {
+        match self.unique_first_len {
+            0 => None,
+            1 => memchr::memchr(self.unique_first[0], haystack),
+            2 => memchr::memchr2(self.unique_first[0], self.unique_first[1], haystack),
+            3 => memchr::memchr3(self.unique_first[0], self.unique_first[1], self.unique_first[2], haystack),
+            _ => haystack.iter().position(|&b| (self.first_bytes[(b >> 6) as usize] & (1u64 << (b & 63))) != 0),
+        }
     }
 
     /// Replaces every root spelling that ends at a path boundary with its token.
     pub fn apply(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        if self.is_empty() {
-            out.push_str(text);
-            return out;
+        if self.is_empty() || text.is_empty() {
+            return text.to_owned();
         }
-        let mut rest = text;
-        while let Some(ch) = rest.chars().next() {
-            let hit = self
-                .pairs
-                .iter()
-                .find(|(spelling, _)| rest.starts_with(spelling.as_str()) && ends_at_boundary(rest.as_bytes(), spelling.len()));
-            let step = match hit {
-                Some((spelling, token)) => {
-                    out.push_str(token);
-                    spelling.len()
-                }
-                None => {
-                    out.push(ch);
-                    ch.len_utf8()
-                }
+        let bytes = text.as_bytes();
+        let mut out: Option<String> = None;
+        let mut copied = 0usize;
+        let mut scan = 0usize;
+        while scan < bytes.len() {
+            let Some(rel) = self.find_next_start(&bytes[scan..]) else {
+                break;
             };
-            rest = &rest[step..];
+            let idx = scan + rel;
+            // Every spelling is a valid non-empty UTF-8 `&str`, so its first byte is
+            // never a UTF-8 continuation byte (0x80..=0xBF); any matching byte in `text`
+            // is therefore guaranteed to lie on a UTF-8 character boundary.
+            let rest = &bytes[idx..];
+            let hit = self.pairs.iter().find(|(spelling, _)| {
+                let sb = spelling.as_bytes();
+                rest.starts_with(sb) && ends_at_boundary(rest, sb.len())
+            });
+            if let Some((spelling, token)) = hit {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[copied..idx]);
+                buf.push_str(token);
+                copied = idx + spelling.len();
+                scan = copied;
+            } else {
+                scan = idx + 1;
+            }
         }
-        out
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[copied..]);
+                buf
+            }
+            None => text.to_owned(),
+        }
     }
 
     /// Replaces every token with this machine's spelling.
@@ -302,6 +352,32 @@ mod tests {
         assert_eq!(split_depline("C:\\nope"), None);
         let t = PathTemplates::from_roots(&[TemplateRoot { name: "r", spellings: vec![PathBuf::from("/r/")] }]).unwrap();
         assert_eq!(t.apply("é/r é/rx /r"), "é@@wz:r@@ é/rx @@wz:r@@");
+    }
+
+    #[test]
+    fn templates_apply_handles_utf8_roots_and_many_distinct_first_bytes() {
+        let utf8 = PathTemplates::from_roots(&[TemplateRoot {
+            name: "u",
+            spellings: vec![PathBuf::from("é/proj")],
+        }])
+        .unwrap();
+        assert_eq!(utf8.apply("prefix é/proj/a.rs é/project/b.rs"), "prefix @@wz:u@@/a.rs é/project/b.rs");
+        assert_eq!(utf8.apply("no matches at all"), "no matches at all");
+
+        // >3 distinct first bytes exercises the 256-bit bitmap fallback path.
+        let many = PathTemplates::from_roots(&[
+            TemplateRoot { name: "a", spellings: vec![PathBuf::from("a:/ws")] },
+            TemplateRoot { name: "b", spellings: vec![PathBuf::from("b:/tg")] },
+            TemplateRoot { name: "c", spellings: vec![PathBuf::from("c:/od")] },
+            TemplateRoot { name: "d", spellings: vec![PathBuf::from("d:/ch")] },
+            TemplateRoot { name: "e", spellings: vec![PathBuf::from("e:/sr")] },
+        ])
+        .unwrap();
+        assert_eq!(many.unique_first_len, 5);
+        assert_eq!(
+            many.apply("x a:/ws/1 b:/tg/2 c:/od/3 d:/ch/4 e:/sr/5 a:/ws2/6"),
+            "x @@wz:a@@/1 @@wz:b@@/2 @@wz:c@@/3 @@wz:d@@/4 @@wz:e@@/5 a:/ws2/6"
+        );
     }
 
     #[test]

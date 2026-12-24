@@ -570,6 +570,49 @@ pub struct Restored {
     pub depinfo: Option<(PathBuf, String)>,
 }
 
+/// Breaks a hard-linked restored output whose mtime is older than `min_mtime` by
+/// cloning to a scratch sibling (zero-copy APFS `clonefile` on macOS), touching the
+/// new inode's mtime to at least `min_mtime` without altering its mode bits (such as
+/// `0o555` proc-macro dylibs), and atomically renaming it over `path`.
+fn refresh_hardlinked_output(path: &Path, min_mtime: SystemTime) -> Result<Duplication, String> {
+    let twin = whizzler_depot::scratch_twin(path);
+    let dup = whizzler_depot::duplicate_into(path, &twin).map_err(|e| {
+        let _ = std::fs::remove_file(&twin);
+        e.to_string()
+    })?;
+    let target_mtime = SystemTime::now().max(min_mtime);
+    if let Err(e) = touch_mtime_preserving_mode(&twin, target_mtime)
+        .and_then(|()| crate::chores::deploy::swap_into_place(&twin, path))
+    {
+        let _ = std::fs::remove_file(&twin);
+        return Err(e.to_string());
+    }
+    Ok(dup)
+}
+
+fn touch_mtime_preserving_mode(path: &Path, when: SystemTime) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.set_modified(when)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path)?;
+        let mut perms = meta.permissions();
+        let was_readonly = perms.readonly();
+        if was_readonly {
+            perms.set_readonly(false);
+            std::fs::set_permissions(path, perms.clone())?;
+        }
+        let res = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(when));
+        if was_readonly {
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        res
+    }
+}
+
 /// Stages every output, then publishes them all, then returns the replay payloads.
 pub fn restore_hit(depot: &Depot, found: &FoundUnit, job: &UnitJob<'_>) -> Result<Restored, String> {
     let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
@@ -591,9 +634,30 @@ pub fn restore_hit(depot: &Depot, found: &FoundUnit, job: &UnitJob<'_>) -> Resul
         None => None,
     };
     let mut restored = Restored { bytes: 0, method: "copy", outputs: Vec::new(), stderr, stdout, depinfo };
+    let mut newest_extern_mtime: Option<Option<SystemTime>> = None;
     for (pending, key, size) in staged {
         let placed = pending.publish(false).map_err(|e| e.to_string())?;
-        restored.method = match placed.method {
+        let mut method = placed.method;
+        if method == Duplication::HardLinked {
+            let cutoff = *newest_extern_mtime.get_or_insert_with(|| {
+                job.line
+                    .externs
+                    .iter()
+                    .filter_map(|(_, path)| path.as_deref())
+                    .filter_map(|path| std::fs::metadata(job.cwd.join(path)).ok()?.modified().ok())
+                    .max()
+            });
+            let threshold = cutoff.unwrap_or_else(|| {
+                SystemTime::now().checked_sub(Duration::from_secs(1)).unwrap_or(SystemTime::UNIX_EPOCH)
+            });
+            let is_older = std::fs::metadata(&placed.path)
+                .and_then(|m| m.modified())
+                .map_or(true, |m| m < threshold);
+            if is_older {
+                method = refresh_hardlinked_output(&placed.path, threshold)?;
+            }
+        }
+        restored.method = match method {
             Duplication::Cloned => "clone",
             Duplication::HardLinked if restored.method != "clone" => "link",
             _ => restored.method,
@@ -751,10 +815,7 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
     } else {
         Vec::new()
     };
-    let mut outputs = Vec::with_capacity(harvest.outputs.len());
-    let mut identities = Vec::with_capacity(harvest.outputs.len());
-    let mut bytes = 0u64;
-    for path in harvest.outputs {
+    let ingest_one = |path: &PathBuf| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
         // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
@@ -768,15 +829,41 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
         } else {
             depot.put_file_digest(path).map_err(|e| e.to_string())?
         };
-        let rel_path = path.strip_prefix(out_dir).ok().and_then(Path::to_str).ok_or("an output is outside the output directory")?;
-        outputs.push(UnitOutput {
+        let rel_path = path
+            .strip_prefix(out_dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or("an output is outside the output directory")?;
+        let out = UnitOutput {
             rel_path: rel_path.replace('\\', "/"),
             key: receipt.key,
             size: receipt.size,
             executable: executable(&meta),
-        });
-        bytes += receipt.size;
-        identities.push((path.clone(), receipt.key));
+        };
+        Ok((out, (path.clone(), receipt.key), receipt.size))
+    };
+    let ingested: Vec<(UnitOutput, (PathBuf, HexKey), u64)> = if harvest.outputs.len() >= 2 {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = harvest
+                .outputs
+                .iter()
+                .map(|path| s.spawn(|| ingest_one(path)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| "shelve worker panicked".to_string())?)
+                .collect::<Result<Vec<_>, _>>()
+        })?
+    } else {
+        harvest.outputs.iter().map(ingest_one).collect::<Result<Vec<_>, _>>()?
+    };
+    let mut outputs = Vec::with_capacity(ingested.len());
+    let mut identities = Vec::with_capacity(ingested.len());
+    let mut bytes = 0u64;
+    for (out, ident, size) in ingested {
+        outputs.push(out);
+        identities.push(ident);
+        bytes += size;
     }
     let record = UnitRecord {
         label: job.krate.clone(),
@@ -1287,5 +1374,112 @@ mod tests {
         bench.write("out/x-1a", b"bin");
         std::fs::create_dir_all(out_dir.join("x-1a.dSYM")).unwrap();
         assert!(bench.with_job(|job| reap_outputs(job, started)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_hit_breaks_stale_hardlink_when_older_than_extern() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = crate::chores::burrow::scratch_den("restore-stale-hardlink");
+        let depot_root = base.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::at(depot_root);
+        let wt0 = base.join("wt0");
+        let wt1 = base.join("wt1");
+        std::fs::create_dir_all(wt0.join("deps")).unwrap();
+        std::fs::create_dir_all(wt1.join("deps")).unwrap();
+
+        // Store an executable proc-macro dylib in the depot (macOS hard-links `.dylib`s as 0o555).
+        let src_dylib = wt0.join("deps/libserde_derive-1.dylib");
+        std::fs::write(&src_dylib, b"fake mach-o proc-macro dylib").unwrap();
+        std::fs::set_permissions(&src_dylib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let receipt = depot.put_file_digest(&src_dylib).unwrap();
+
+        // Age the stored bare blob and wt0's inode so it is older than wt1's fresh `libsyn`.
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        let bare = depot.bare_path(&receipt.key);
+        assert!(bare.is_file(), "expected bare depot blob at {}", bare.display());
+        touch_mtime_preserving_mode(&bare, old_time).unwrap();
+        let bare_mtime_before = std::fs::metadata(&bare).unwrap().modified().unwrap();
+
+        let primary = whizzler_depot::hash_of_bytes(b"serde-derive-key");
+        let variant = whizzler_depot::hash_of_bytes(b"serde-derive-var");
+        let record = UnitRecord {
+            label: "serde_derive".into(),
+            created_secs: whizzler_depot::unix_now(),
+            compile_ms: 10,
+            inputs: Vec::new(),
+            env: Vec::new(),
+            outputs: vec![UnitOutput {
+                rel_path: "libserde_derive-1.dylib".into(),
+                key: receipt.key,
+                size: receipt.size,
+                executable: true,
+            }],
+            depinfo: None,
+            stderr: whizzler_depot::Payload::Empty,
+            stdout: whizzler_depot::Payload::Empty,
+        };
+        depot.write_unit_unsynced(&primary, &variant, &record).unwrap();
+        let found = depot.scan_units(&primary).next().expect("stored unit");
+
+        // Create a fresh extern dependency (`libsyn`) in wt1 with mtime = NOW.
+        let syn_rlib = wt1.join("deps/libsyn-1.rlib");
+        std::fs::write(&syn_rlib, b"fresh syn rlib").unwrap();
+        let extern_mtime = std::fs::metadata(&syn_rlib).unwrap().modified().unwrap();
+
+        let out_dir = wt1.join("deps");
+        let handoff = read_handoff(&ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "llvm".into())])).unwrap();
+        let words = vec![
+            "--crate-name".into(),
+            "serde_derive".into(),
+            "src/lib.rs".into(),
+            "--crate-type".into(),
+            "proc-macro".into(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+            "--extern".into(),
+            format!("syn={}", syn_rlib.display()),
+        ];
+        let line = read_rustc_line(words).unwrap();
+        let env = ConductorEnv::default();
+        let programs = [PathBuf::from("/nonexistent-wz/rustc")];
+        let job = UnitJob {
+            handoff: &handoff,
+            line: &line,
+            programs: &programs,
+            cwd: wt1.clone(),
+            base_env: &env,
+            dress: Default::default(),
+            relocation: Default::default(),
+            krate: "serde_derive".into(),
+            engine: crate::keys::LLVM_ENGINE.into(),
+            rustc_id: "r1".into(),
+            target: "aarch64-apple-darwin".into(),
+            plugin_unit: false,
+        };
+
+        let restored = restore_hit(&depot, &found, &job).unwrap();
+        assert_eq!(restored.outputs.len(), 1);
+        let placed_path = &restored.outputs[0].0;
+        let placed_meta = std::fs::metadata(placed_path).unwrap();
+        let placed_mtime = placed_meta.modified().unwrap();
+        assert!(
+            placed_mtime >= extern_mtime,
+            "restored dylib mtime ({placed_mtime:?}) must be >= extern mtime ({extern_mtime:?})"
+        );
+        assert!(
+            !whizzler_depot::same_file_identity(placed_path, &bare),
+            "stale hard-linked output must get an independent inode"
+        );
+        assert_ne!(placed_meta.permissions().mode() & 0o111, 0, "executable bit must be preserved");
+        assert_eq!(
+            std::fs::metadata(&bare).unwrap().modified().unwrap(),
+            bare_mtime_before,
+            "depot blob mtime must remain untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

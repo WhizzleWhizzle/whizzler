@@ -21,7 +21,7 @@ use std::{
 use wz_runtime::conductor::env_registry::flag_is_on;
 use whizzler_depot::{CastRequest, CastTry, Depot, DepotError, Lister};
 
-use crate::budget::{choose_budget, plan_cpu, read_host_load, SeatBoard};
+use crate::budget::{choose_budget, plan_cpu, plan_cpu_for_build, read_host_load, SeatBoard};
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::frontdesk::aliases::{cargo_home_of, classify_subcommand, untangle_alias, ErrandKind, ResolvedCommand};
@@ -975,6 +975,15 @@ impl BuildErrand<'_> {
                     );
                 }
                 clock_build(build_started_us, 0);
+                if !release && !cfg!(test) && !knobs.pool_off && plan.plugin.is_some() {
+                    let warm_cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
+                    let warm_lane = if warm_cpu.frontend_threads > 1 {
+                        crate::poolmap::Lane::Many
+                    } else {
+                        crate::poolmap::Lane::One
+                    };
+                    crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
+                }
                 return RunCode::OK;
             }
             // Only snapshot the shaped replay env and PATH once early replay misses.
@@ -1020,6 +1029,9 @@ impl BuildErrand<'_> {
                         &profile,
                     )
             });
+        if cold {
+            plan.env.set(names::TREE_COLD, "1");
+        }
         let incremental_hinted = cold_drops_incremental(cold, knobs.cold_incremental, &plan.env, config_chooses);
         if incremental_hinted {
             // The rustc wrapper drops Cargo's `-C incremental` from every unit. Cargo
@@ -1030,7 +1042,15 @@ impl BuildErrand<'_> {
 
         // Plan CPU budget early (fast sysctl/env check) so both early fast-patch and normal
         // builds share consistent `CPU_ZTHREADS` / `--cpu` scaling.
-        let cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
+        let budget = choose_budget(self.flags.cpu, knobs);
+        let host_load = read_host_load(&plan.env);
+        let warm_cpu = plan_cpu(budget, knobs, &host_load);
+        let warm_lane = if warm_cpu.frontend_threads > 1 {
+            crate::poolmap::Lane::Many
+        } else {
+            crate::poolmap::Lane::One
+        };
+        let cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
         cpu.export(&mut plan.env);
 
         // Fast-patch runs before session setup, SeatBoard, native C/C++ alias creation, or the
@@ -1041,6 +1061,7 @@ impl BuildErrand<'_> {
             .as_ref()
             .is_some_and(|c| c.holds_record() && c.record_watches_ccache());
         let early_hot_ready = fast_edit_eligible
+            && !cold
             && !deferred_ccache_cast
             && !knobs.hotedit_off
             && !knobs.pool_off
@@ -1070,8 +1091,8 @@ impl BuildErrand<'_> {
                     apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref());
                 }
                 let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
-                let (outcome, kept_candidate) = crate::hotedit::attempt_and_capture(ctx, &plan, &early_cue, preloaded);
-                if outcome == HotOutcome::Patched {
+                let (outcome, kept_candidate, unchanged_clean) = crate::hotedit::attempt_and_capture_fast(ctx, &plan, &early_cue, preloaded);
+                if outcome == HotOutcome::Patched || unchanged_clean {
                     clock_build(build_started_us, 0);
                     return RunCode::OK;
                 }
@@ -1147,8 +1168,7 @@ impl BuildErrand<'_> {
                     canonical_cwd: canon_cwd_for_cast.as_deref(),
                 };
                 cast = depot.plan_cast(&request);
-                if (deferred_ccache_cast || path_changed || ccache_active || !env_unchanged)
-                    && let Some(found) = cast.as_ref().filter(|c| c.holds_record())
+                if let Some(found) = cast.as_ref().filter(|c| c.holds_record())
                     && let CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } =
                         depot.try_cast(found, started, quiet)
                 {
@@ -1160,6 +1180,9 @@ impl BuildErrand<'_> {
                         );
                     }
                     clock_build(build_started_us, 0);
+                    if !release {
+                        crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
+                    }
                     return RunCode::OK;
                 }
             }
@@ -1177,13 +1200,20 @@ impl BuildErrand<'_> {
                 let mut candidate = None;
                 let mut outcome = HotOutcome::Skipped;
                 if fast_edit_eligible {
-                    let (out, kept) = match deferred_hot_state.take() {
-                        Some(state) => crate::hotedit::attempt_and_capture(ctx, &plan, &cue, Some(state)),
-                        None => crate::hotedit::attempt_and_capture_loading(ctx, &plan, &cue),
+                    let (out, kept, unchanged_clean) = match deferred_hot_state.take() {
+                        Some(state) => crate::hotedit::attempt_and_capture_fast(ctx, &plan, &cue, Some(state)),
+                        None => {
+                            let (o, k) = crate::hotedit::attempt_and_capture_loading(ctx, &plan, &cue);
+                            (o, k, false)
+                        }
                     };
                     outcome = out;
                     match outcome {
                         HotOutcome::Patched => {
+                            clock_build(build_started_us, 0);
+                            return RunCode::OK;
+                        }
+                        HotOutcome::Unchanged if unchanged_clean => {
                             clock_build(build_started_us, 0);
                             return RunCode::OK;
                         }
@@ -1194,6 +1224,8 @@ impl BuildErrand<'_> {
                             candidate = kept;
                         }
                     }
+                } else {
+                    crate::hotedit::invalidate_spoofed_fingerprints_if_present(&plan.shelf);
                 }
                 (cue, candidate, outcome)
             }
@@ -1346,7 +1378,7 @@ impl BuildErrand<'_> {
                 env: vec![(OsString::from(names::SESSION), None), (OsString::from(crate::rustcwrap::LISTING_ONLY), Some(OsString::from("1")))],
                 cwd: ctx.cwd.clone(),
             };
-            if synchronous || (!hot_sync && depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err()) {
+            if synchronous {
                 let hot_pending = hot_cue_post
                     .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
                 if found.is_suppressed() {
@@ -1387,11 +1419,28 @@ impl BuildErrand<'_> {
                         let _ = depot.record_cast(found, &listing);
                     }
                 }
-            } else if let Some(cue) = hot_cue_post {
-                crate::hotedit::note_build_async(ctx, &plan, &cue);
+            } else {
+                // Spawn `note_build_async` BEFORE `spawn_cast_recorder` so `hot-state.pending`
+                // exists before the cast recorder starts: `__note-hotedit` wins Cargo's target
+                // lock first and the cast recorder waits for `hot-state.json` to snapshot it.
+                if let Some(cue) = hot_cue_post {
+                    crate::hotedit::note_build_async(ctx, &plan, &cue);
+                }
+                if depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err() {
+                    let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+                    crate::hotedit::wait_for_pending_hot_state(&delta_dir);
+                    if found.is_suppressed() {
+                        let _ = depot.record_cast(found, &[]);
+                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice) {
+                        let _ = depot.record_cast(found, &listing);
+                    }
+                }
             }
         } else if let Some(cue) = hot_cue_post {
             crate::hotedit::note_build_async(ctx, &plan, &cue);
+        }
+        if code == RunCode::OK && cold && !release {
+            crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
         }
         if yard_is_scratch {
             let _ = std::fs::remove_dir_all(&yard);
@@ -1739,6 +1788,7 @@ mod tests {
             pinned: Vec::new(),
             gears: Vec::new(),
             open_packages: Vec::new(),
+            open_scripts: Vec::new(),
             env_seen: Vec::new(),
         };
         std::fs::create_dir_all(&delta_dir).unwrap();

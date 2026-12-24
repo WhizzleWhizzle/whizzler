@@ -72,6 +72,7 @@ fn route(argv: Vec<OsString>) -> RunCode {
         Role::CastRecorder => selfmodes::record_cast_job(&words.skip(1).collect::<Vec<_>>()),
         Role::StageBase => selfmodes::stage_base(words.skip(1).collect()),
         Role::NoteHotedit => selfmodes::note_hotedit(&words.skip(1).collect::<Vec<_>>()),
+        Role::PrewarmPool => selfmodes::prewarm_pool(&words.skip(1).collect::<Vec<_>>()),
         Role::Linker => splice::run(words.collect()),
         Role::RustcWrapper => rustcwrap::run(words.collect()),
         Role::UserCommand => run_user_command(words.collect()),

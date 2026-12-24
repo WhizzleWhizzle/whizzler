@@ -17,8 +17,8 @@ use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::seams::{CargoRun, CompileAsk, Ctx, DiagSink, JournalEntry, PoolVerdict, RunJournal};
 use berth::{
-    CrewIdentity, affinity_key, badge_fingerprint, badge_text, berth_count, berth_order, lane_for,
-    partition_berths, take_from_partition,
+    CrewIdentity, acquire_berth_paced, affinity_key, badge_fingerprint, badge_text, berth_count,
+    berth_order, lane_for,
 };
 use wire::{CrewLine, CrewOrder, FrameVerdict};
 
@@ -30,9 +30,14 @@ const BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 /// Delta fast-edit compiles cannot fall back to standalone `rustc`, so give them a wider
 /// busy-wait window under concurrent load before aborting fast-edit.
 const DELTA_BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Upper bound for one background `prewarm: true` metadata-analysis request.
+const PREWARM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Warm workers retained per lane when all builds finish (keeps repeated cold and
 /// parallel builds hot without killing and cold-spawning workers every run).
 pub const WARM_RESERVE_BERTHS: usize = 8;
+/// Target warm workers prewarmed in the background after a cold debug build or
+/// whole-tree `cast` restore so `single_edit` and `parallel_4_edit` hit warm RAM workers.
+pub const PREWARM_WARM_WORKERS: usize = 4;
 
 /// What the pool did with the last compile of this process (the wrapper runs one unit).
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +57,12 @@ pub fn last_served() -> Option<ServedUnit> {
 
 fn note_served(unit: ServedUnit) {
     *LAST_SERVED.lock().unwrap_or_else(|p| p.into_inner()) = Some(unit);
+}
+
+/// Records a direct `rustc` compile that passed `WHIZZLER_DELTA_BASELINE` so
+/// `hotedit::note_unit` records the crate's `Recipe` when `.whizzler-abi` is written.
+pub(crate) fn note_direct_served(delta_rlib: Option<PathBuf>, exit: i32, started: SystemTime) {
+    note_served(ServedUnit { delta_rlib, delta_hit: false, exit, started });
 }
 
 /// Everything one pool request needs besides the rustc arguments.
@@ -135,8 +146,9 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
             if reply.delta_hit
                 && reply.exit_code == 0
                 && let Some(artifact) = shaped.delta_rlib.as_deref()
+                && !crate::hotedit::settle_delta_hit(artifact, &job.order.args)
             {
-                crate::hotedit::settle_delta_hit(artifact);
+                return PoolVerdict::NotHandled;
             }
             let activity = if reply.delta_hit && reply.exit_code == 0 {
                 crate::hotedit::UnitActivity::Delta
@@ -212,9 +224,6 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     };
     let mut mark = mark_for(&daemon);
     let order = berth_order(&key, count);
-    let (live, cold) = partition_berths(job.home, lane, &order, &mark);
-    let active_builds = crate::budget::SeatBoard::active_build_count(job.home).max(1);
-    let live_wait = live_berth_wait_for(job, active_builds, live.len(), usize::from(count));
     let busy_wait = if job.order.prewarm {
         Duration::ZERO
     } else if !job.order.changed_files.is_empty() {
@@ -222,7 +231,20 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     } else {
         BUSY_WAIT_TIMEOUT
     };
-    let Some(hold) = take_from_partition(job.home, lane, &order, &live, &cold, live_wait, busy_wait, active_builds) else {
+    let mut active_builds_cache: Option<usize> = None;
+    let Some((hold, mut spawn_gate)) = acquire_berth_paced(
+        job.home,
+        lane,
+        &order,
+        &mark,
+        job.order.prewarm,
+        busy_wait,
+        |live_count| {
+            let active_builds = *active_builds_cache
+                .get_or_insert_with(|| crate::budget::SeatBoard::active_build_count(job.home).max(1));
+            live_berth_wait_for(job, active_builds, live_count, usize::from(count))
+        },
+    ) else {
         return Err(None);
     };
     let files = &hold.files;
@@ -231,14 +253,21 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     let mut revivals = 0;
     loop {
         let (whizzlerd, _) = &daemon;
-        let known = if revivals == 0 { reach_known_worker(files, &mark) } else { None };
+        let known = if revivals == 0 { reach_known_worker(files, &mark, hold.verified_live) } else { None };
         let reached = match known {
-            Some(line) => Ok(line),
+            Some(line) => {
+                drop(spawn_gate.take());
+                Ok(line)
+            }
             None => {
                 if files.rendezvous.exists() || files.badge.exists() {
                     retire_worker(files);
                 }
-                summon_worker(job, files, whizzlerd, &mark)
+                let res = summon_worker(job, files, whizzlerd, &mark);
+                // Release the cold-spawn gate as soon as the worker announces READY
+                // (never hold it across the compile itself).
+                drop(spawn_gate.take());
+                res
             }
         };
         let (line, verdict) = match reached {
@@ -280,26 +309,33 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
 }
 
 /// How long a request waits for a busy live worker before cold-spawning a new
-/// `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU per cold spawn). Only prewarm returns
-/// `Duration::ZERO`; delta edits wait 150 ms; concurrent waves (`active_builds >= 2`)
-/// wait 80 ms to avoid spawn storms. Single cold (`TREE_FRESH`) builds still reuse any
-/// immediately free live worker (via `take_from_partition`), but return `Duration::ZERO`
-/// while `live_count < cold_cap` so workers 2..N ramp up in parallel instead of
-/// serializing 80 ms per worker; once `live_count >= cold_cap`, they wait 80 ms.
-fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize, live_count: usize, cold_cap: usize) -> Duration {
+/// `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU / ~160 MB RSS per cold spawn).
+/// - Prewarm returns `Duration::ZERO`.
+/// - Warm / incremental builds (`TREE_FRESH` unset, including delta edits, single-edit
+///   Cargo fallbacks, and `parallel_4_edit`) wait 300 ms for a resident warm worker before
+///   ever paying a 500 ms / 2 s CPU cold spawn.
+/// - Cold (`TREE_FRESH`) builds start their initial `COLD_SPAWN_CONCURRENCY` workers
+///   immediately when `live_count == 0`, then wait 100 ms (`live_count < 4`) or 150 ms
+///   (`live_count >= 4` or `active_builds >= 2`) so small/medium workspaces reuse warm
+///   workers while large workspaces (`helix`) ramp cleanly to full concurrency.
+fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize, live_count: usize, _cold_cap: usize) -> Duration {
     if job.order.prewarm {
         return Duration::ZERO;
     }
-    if !job.order.changed_files.is_empty() {
-        return Duration::from_millis(150);
+    let cold_tree = job.env.get(names::TREE_FRESH).is_some();
+    if !cold_tree || !job.order.changed_files.is_empty() {
+        return Duration::from_millis(300);
     }
     if active_builds >= 2 {
-        return Duration::from_millis(80);
+        return Duration::from_millis(150);
     }
-    if job.env.get(names::TREE_FRESH).is_some() && live_count >= cold_cap {
-        return Duration::from_millis(80);
+    if live_count == 0 {
+        Duration::ZERO
+    } else if live_count < 4 {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(150)
     }
-    Duration::ZERO
 }
 
 /// The whizzlerd to use and the plugin it loads, when that plugin is this build's
@@ -481,6 +517,7 @@ fn summon_worker(
     } else {
         launch::IDLE_SECS
     };
+    let _ = std::fs::remove_file(warmed_marker_path(files));
     let launched = launch::launch_worker_with_idle(whizzlerd, &files.rendezvous, &env, idle_secs).map_err(Some)?;
     let _ = whizzler_depot::swap_in_owner_note(&files.badge, badge_text(mark, launched.pid).as_bytes());
     CrewLine::reach(&files.rendezvous, REACH_TIMEOUT).map_err(|e| Some(format!("cannot reach the new worker ({e})")))
@@ -535,12 +572,14 @@ pub fn trim_surplus_idle_workers(home: &Path, keep_per_lane: usize) -> usize {
             }
             let _ = std::fs::remove_file(&hold.files.rendezvous);
             let _ = std::fs::remove_file(&hold.files.badge);
+            let _ = std::fs::remove_file(warmed_marker_path(&hold.files));
             lane_retired += 1;
         }
         for (hold, mut line) in to_close {
             line.await_close();
             let _ = std::fs::remove_file(&hold.files.rendezvous);
             let _ = std::fs::remove_file(&hold.files.badge);
+            let _ = std::fs::remove_file(warmed_marker_path(&hold.files));
             lane_retired += 1;
         }
         retired += lane_retired;
@@ -589,8 +628,9 @@ fn quell_worker(files: &crate::poolmap::BerthFiles, closed: bool) {
 fn quell_worker(_files: &crate::poolmap::BerthFiles, _closed: bool) {}
 
 /// Connects to the berth's worker when its badge matches this build's identity.
-fn reach_known_worker(files: &crate::poolmap::BerthFiles, mark: &str) -> Option<CrewLine> {
-    if badge_fingerprint(&files.badge).as_deref() != Some(mark) {
+/// Skips re-reading the badge file when `verified_live` was already confirmed under the hold.
+fn reach_known_worker(files: &crate::poolmap::BerthFiles, mark: &str, verified_live: bool) -> Option<CrewLine> {
+    if !verified_live && badge_fingerprint(&files.badge).as_deref() != Some(mark) {
         return None;
     }
     match CrewLine::reach(&files.rendezvous, REACH_TIMEOUT) {
@@ -613,6 +653,7 @@ fn retire_worker(files: &crate::poolmap::BerthFiles) {
     }
     let _ = std::fs::remove_file(&files.rendezvous);
     let _ = std::fs::remove_file(&files.badge);
+    let _ = std::fs::remove_file(warmed_marker_path(files));
 }
 
 /// The per-request environment: everything, minus the wrapper markers and the
@@ -678,6 +719,358 @@ struct QuietSink;
 impl DiagSink for QuietSink {
     fn stderr_line(&mut self, _line: &[u8]) {}
     fn stdout_bytes(&mut self, _bytes: &[u8]) {}
+}
+
+/// Resolves the effective `WHIZZLER_CACHE_DIR` matching `rustcwrap::inject::dress_unit`
+/// so prewarmed workers compute the exact same `CrewIdentity::badge_mark()` as compiles.
+pub(crate) fn effective_cache_dir(env: &ConductorEnv, claimed_root: Option<&Path>) -> Option<PathBuf> {
+    env.present_value(names::CACHE_DIR)
+        .map(PathBuf::from)
+        .or_else(|| claimed_root.map(|r| whizzler_depot::Depot::at(r.to_path_buf()).mono_dir()))
+}
+
+/// Sidecar recording the exact `(mark, pid)` of a worker that has already warmed
+/// `rustc_driver`/Rayon/`libstd`+dep `.rmeta`s via `prewarm: true`, so repeated
+/// `fresh_worktree` calls never waste CPU re-warming already-warm workers.
+fn warmed_marker_path(files: &crate::poolmap::BerthFiles) -> PathBuf {
+    files.badge.with_extension("warmed")
+}
+
+/// True when `files` hosts a worker whose `.warmed` sidecar matches `(mark, badge_pid)`.
+fn berth_is_warmed(files: &crate::poolmap::BerthFiles, mark: &str) -> bool {
+    let Some(pid) = crate::poolmap::badge_pid(&files.badge) else {
+        return false;
+    };
+    std::fs::read_to_string(warmed_marker_path(files))
+        .ok()
+        .is_some_and(|text| text == badge_text(mark, pid))
+}
+
+/// Replaces or appends `-Zthreads=<N>` (`2` for `Lane::Many`, `1` for `Lane::One`) so a
+/// prewarm request always initializes the worker's frontend in the target lane.
+fn set_zthreads_for_lane(args: &mut Vec<String>, lane: crate::poolmap::Lane) {
+    let target = match lane {
+        crate::poolmap::Lane::Many => "-Zthreads=2",
+        crate::poolmap::Lane::One => "-Zthreads=1",
+    };
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            out.push(target.to_string());
+            out.extend_from_slice(&args[i..]);
+            *args = out;
+            return;
+        }
+        if args[i].starts_with("-Zthreads=") {
+            i += 1;
+            continue;
+        }
+        if args[i] == "-Z" && args.get(i + 1).is_some_and(|next| next.starts_with("threads=")) {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out.push(target.to_string());
+    *args = out;
+}
+
+/// Builds a rendered `prewarm: true` JSON wire request from the richest `exe` recipe in
+/// `shelf` (most `--extern` deps so the widest set of `.rmeta`s is warmed in RAM),
+/// refreshed with `-Zthreads` matching `lane`.
+fn build_prewarm_request_line(shelf: &Path, lane: crate::poolmap::Lane) -> Option<String> {
+    let mut recipes = crate::hotedit::exe_recipes(shelf);
+    if recipes.is_empty() {
+        return None;
+    }
+    recipes.sort_by(|a, b| {
+        let externs = |r: &crate::hotedit::recipe::Recipe| {
+            r.argv.iter().filter(|a| *a == "--extern" || a.starts_with("--extern=")).count()
+        };
+        externs(b).cmp(&externs(a)).then_with(|| a.rlib.cmp(&b.rlib))
+    });
+    let mut order = recipes.into_iter().find_map(|r| r.prewarm_order())?;
+    set_zthreads_for_lane(&mut order.args, lane);
+    Some(order.render_line())
+}
+
+/// Sends one `prewarm: true` request to an exclusively held worker berth and marks it
+/// `.warmed` on a clean daemon reply. Never touches target outputs on disk.
+fn send_prewarm_request(files: &crate::poolmap::BerthFiles, mark: &str, pid: u32, request_line: &str) {
+    let Ok(mut line) = CrewLine::reach(&files.rendezvous, REACH_TIMEOUT) else {
+        return;
+    };
+    line.wait_cap(Some(PREWARM_REQUEST_TIMEOUT));
+    if line.send_bytes(request_line.as_bytes()).is_err() {
+        return;
+    }
+    match wire::pump_frames(&mut line, &mut QuietSink) {
+        FrameVerdict::Replied { reply, .. } => {
+            if reply.exit_code != 101 && !(reply.exit_code == 2 && !reply.ok) {
+                let _ = whizzler_depot::swap_in_owner_note(
+                    &warmed_marker_path(files),
+                    badge_text(mark, pid).as_bytes(),
+                );
+            }
+        }
+        FrameVerdict::Broken { closed, .. } => {
+            drop(line);
+            quell_worker(files, closed);
+            let _ = std::fs::remove_file(&files.rendezvous);
+            let _ = std::fs::remove_file(&files.badge);
+            let _ = std::fs::remove_file(warmed_marker_path(files));
+        }
+    }
+}
+
+/// Spawns a lightweight detached `whizzler __prewarm-pool <job>` helper to boot and warm
+/// up to [`PREWARM_WARM_WORKERS`] `whizzlerd-v2` workers in `lane` in the background at
+/// zero wall-clock cost to the finished cold debug build or whole-tree `cast` restore.
+pub(crate) fn spawn_detached_prewarm(
+    ctx: &Ctx,
+    plan: &crate::seams::BuildPlan,
+    lane: crate::poolmap::Lane,
+) {
+    if cfg!(test) || ctx.knobs.pool_off {
+        return;
+    }
+    let Some(plugin) = plan.plugin.as_deref() else { return };
+    let Some(whizzlerd) = launch::seek_whizzlerd(ctx.knobs.pool_exe.as_deref(), &ctx.self_exe, &ctx.home) else {
+        return;
+    };
+    let Some(loaded) = launch::plugin_loaded_by(&whizzlerd) else { return };
+    let same_file = loaded.as_path() == plugin
+        || std::fs::canonicalize(&loaded).ok() == std::fs::canonicalize(plugin).ok();
+    if !same_file && crate::toolchain::engine_id_of(&loaded, &ctx.home).as_deref() != Some(plan.engine_id.as_str()) {
+        return;
+    }
+    let claimed_root = plan.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
+    let cache_dir = effective_cache_dir(&plan.env, claimed_root.as_deref());
+    let mark = CrewIdentity {
+        whizzlerd: &whizzlerd,
+        plugin: &loaded,
+        engine_id: &plan.engine_id,
+        claimed_root: claimed_root.as_deref(),
+        generic_cache: plan.env.present_value(names::GENERIC_CACHE),
+        cache_dir: cache_dir.as_deref().map(Path::as_os_str),
+    }
+    .badge_mark();
+    let count = berth_count(ctx.knobs.pool_size, berth::host_berth_cpus(), None);
+    let target = PREWARM_WARM_WORKERS.min(usize::from(count));
+    if target == 0 {
+        return;
+    }
+    let order: Vec<u8> = (0..count).collect();
+    let (live, _) = berth::partition_berths(&ctx.home, lane, &order, &mark);
+    if live.len() >= target {
+        let any_unwarmed = live.iter().take(target).any(|&b| {
+            let files = crate::poolmap::berth_files(&ctx.home, lane, b);
+            !berth_is_warmed(&files, &mark)
+        });
+        if !any_unwarmed {
+            return;
+        }
+        let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+        if !crate::hotedit::recipe::Recipe::has_any_exe(&delta_dir) {
+            return;
+        }
+    }
+    if berth::ready_quarters(&ctx.home).is_err() {
+        return;
+    }
+    let mut prewarm_env = plan.env.clone();
+    if let Some(dir) = &cache_dir {
+        prewarm_env.set(names::CACHE_DIR, dir);
+    }
+    let mut birth_env = launch::worker_birth_env_with_sysroot(&prewarm_env, &ctx.home, plan.rustc.parent(), None);
+    apply_worker_memory_env(&mut birth_env, worker_memory_budget_for_ram(host_total_memory_mib()));
+    let birth_pairs: Option<Vec<(String, String)>> = birth_env
+        .into_iter()
+        .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let Some(birth_pairs) = birth_pairs else { return };
+    let lane_str = match lane {
+        crate::poolmap::Lane::One => "one",
+        crate::poolmap::Lane::Many => "many",
+    };
+    let job_json = serde_json::json!({
+        "home": ctx.home.to_string_lossy(),
+        "lane": lane_str,
+        "whizzlerd": whizzlerd.to_string_lossy(),
+        "mark": mark,
+        "count": count,
+        "target": target,
+        "birth_env": birth_pairs,
+        "shelf": plan.shelf.to_string_lossy(),
+    });
+    let Ok(bytes) = serde_json::to_vec(&job_json) else { return };
+    let crew = crate::poolmap::crew_quarters(&ctx.home);
+    let token = crate::session::mint_token_hex();
+    let job_path = crew.join(format!("prewarm.{token}.json"));
+    if std::fs::write(&job_path, bytes).is_err() {
+        let _ = std::fs::remove_file(&job_path);
+        return;
+    }
+    let mut cmd = std::process::Command::new(&ctx.self_exe);
+    cmd.arg(crate::routing::MODE_PREWARM_POOL).arg(&job_path);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for marker in [names::ROLE_LINK, names::REAL_LINKER, names::ROLE_WRAPPER, names::ROLE_RUSTDOC, names::ROLE_CC] {
+        cmd.env_remove(marker);
+    }
+    launch::detach(&mut cmd);
+    if cmd.spawn().is_err() {
+        let _ = std::fs::remove_file(&job_path);
+    }
+}
+
+/// Entry point for detached `whizzler __prewarm-pool <job_path>`.
+pub fn run_prewarm_pool_job(job_path: &Path) {
+    struct RemoveFileOnDrop(PathBuf);
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveFileOnDrop(job_path.to_path_buf());
+    let Ok(raw) = std::fs::read(job_path) else { return };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else { return };
+    let str_field = |k: &str| val.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+    let (Some(home), Some(lane_str), Some(whizzlerd), Some(mark)) = (
+        str_field("home").map(PathBuf::from),
+        str_field("lane"),
+        str_field("whizzlerd").map(PathBuf::from),
+        str_field("mark"),
+    ) else {
+        return;
+    };
+    let shelf = str_field("shelf").map(PathBuf::from);
+    let lane = match lane_str.as_str() {
+        "one" => crate::poolmap::Lane::One,
+        "many" => crate::poolmap::Lane::Many,
+        _ => return,
+    };
+    let Some(count) = val.get("count").and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok()) else {
+        return;
+    };
+    let Some(target) = val.get("target").and_then(serde_json::Value::as_u64).map(|n| n as usize) else {
+        return;
+    };
+    let Some(birth_env) = val.get("birth_env").and_then(serde_json::Value::as_array).and_then(|arr| {
+        arr.iter()
+            .map(|pair| {
+                let p = pair.as_array()?;
+                Some((
+                    std::ffi::OsString::from(p.first()?.as_str()?),
+                    std::ffi::OsString::from(p.get(1)?.as_str()?),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return;
+    };
+    if count == 0 || target == 0 || berth::ready_quarters(&home).is_err() {
+        return;
+    }
+    let crew = crate::poolmap::crew_quarters(&home);
+    let lock_path = crew.join(format!("prewarm-{lane_str}.lock"));
+    let Ok(lock) = crate::chores::burrow::kit_lock_handle(&lock_path) else { return };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let order: Vec<u8> = (0..count).collect();
+    let (live, cold) = berth::partition_berths(&home, lane, &order, &mark);
+    let prewarm_line = shelf.as_deref().and_then(|s| build_prewarm_request_line(s, lane));
+
+    let needed = target.saturating_sub(live.len());
+    let mut spawn_holds = Vec::with_capacity(needed);
+    for berth_idx in cold {
+        if spawn_holds.len() >= needed {
+            break;
+        }
+        // Non-blocking try_lock on each berth so prewarm never blocks a real build.
+        if let Some(hold) = berth::take_berth(&home, lane, &[berth_idx]) {
+            spawn_holds.push(hold);
+        }
+    }
+
+    let whizzlerd_ref = &whizzlerd;
+    let mark_ref = &mark;
+    let birth_env_ref = &birth_env;
+    // Phase 1: launch any missing worker processes immediately and release their holds so
+    // an incoming build can claim them without waiting on optional metadata prewarming.
+    if !spawn_holds.is_empty() {
+        std::thread::scope(|s| {
+            for hold in spawn_holds {
+                s.spawn(move || {
+                    let files = &hold.files;
+                    if files.rendezvous.exists() || files.badge.exists() {
+                        retire_worker(files);
+                    } else {
+                        let _ = std::fs::remove_file(warmed_marker_path(files));
+                    }
+                    if let Ok(launched) = launch::launch_worker_with_idle(
+                        whizzlerd_ref,
+                        &files.rendezvous,
+                        birth_env_ref,
+                        launch::IDLE_SECS,
+                    ) {
+                        let _ = whizzler_depot::swap_in_owner_note(
+                            &files.badge,
+                            badge_text(mark_ref, launched.pid).as_bytes(),
+                        );
+                    }
+                    drop(hold);
+                });
+            }
+        });
+    }
+
+    let Some(prewarm_line_ref) = prewarm_line.as_deref() else {
+        return;
+    };
+    // Phase 2: yield briefly so an immediate back-to-back build or `fresh_worktree`
+    // restore runs on uncontended cores before optional `prewarm: true` metadata warming.
+    std::thread::sleep(Duration::from_millis(120));
+    let yield_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while crate::budget::SeatBoard::active_build_count(&home) > 0
+        && std::time::Instant::now() < yield_deadline
+    {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let (live_now, _) = berth::partition_berths(&home, lane, &order, &mark);
+    let mut warm_only_holds = Vec::new();
+    for &berth_idx in live_now.iter().take(target) {
+        let probe = crate::poolmap::berth_files(&home, lane, berth_idx);
+        if berth_is_warmed(&probe, &mark) {
+            continue;
+        }
+        // Non-blocking try_lock: if a real compile grabbed this berth, skip immediately.
+        let Some(hold) = berth::take_berth(&home, lane, &[berth_idx]) else {
+            continue;
+        };
+        if !berth_is_warmed(&hold.files, &mark)
+            && badge_fingerprint(&hold.files.badge).as_deref() == Some(mark.as_str())
+            && let Some(pid) = crate::poolmap::badge_pid(&hold.files.badge)
+        {
+            warm_only_holds.push((hold, pid));
+        }
+    }
+    if warm_only_holds.is_empty() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for (hold, pid) in warm_only_holds {
+            s.spawn(move || {
+                send_prewarm_request(&hold.files, mark_ref, pid, prewarm_line_ref);
+                drop(hold);
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -804,32 +1197,128 @@ mod prewarm_tests {
         let plain = ConductorEnv::default();
         let fresh = ConductorEnv::from_text_pairs(&[(names::TREE_FRESH, "1")]);
 
-        assert_eq!(live_berth_wait_for(&make_job(&fresh, true, vec![]), 4, 2, 12), Duration::ZERO, "prewarm never waits");
+        assert_eq!(live_berth_wait_for(&make_job(&fresh, true, vec![]), 4, 2, 10), Duration::ZERO, "prewarm never waits");
         assert_eq!(
-            live_berth_wait_for(&make_job(&plain, false, vec![PathBuf::from("src/lib.rs")]), 1, 1, 12),
-            Duration::from_millis(150),
-            "delta edits wait for live worker"
+            live_berth_wait_for(&make_job(&plain, false, vec![PathBuf::from("src/lib.rs")]), 1, 1, 10),
+            Duration::from_millis(300),
+            "delta edits wait 300ms for a live warm worker"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 1, 12),
+            live_berth_wait_for(&make_job(&plain, false, vec![]), 1, 1, 10),
+            Duration::from_millis(300),
+            "warm single builds wait 300ms for a live worker instead of cold-spawning"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&plain, false, vec![]), 4, 2, 10),
+            Duration::from_millis(300),
+            "warm concurrent builds wait 300ms for live workers"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 0, 10),
             Duration::ZERO,
-            "cold TREE_FRESH builds ramp up workers in parallel below cold_cap"
+            "cold TREE_FRESH builds boot initial workers immediately at live_count == 0"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 12, 12),
-            Duration::from_millis(80),
-            "cold TREE_FRESH builds reuse warm daemons once live workers reach cold_cap"
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 2, 10),
+            Duration::from_millis(100),
+            "cold TREE_FRESH builds reuse warm daemons before scaling past initial burst"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&plain, false, vec![]), 2, 2, 12),
-            Duration::from_millis(80),
-            "concurrent builds wait briefly for live workers"
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 1, 4, 10),
+            Duration::from_millis(150),
+            "cold TREE_FRESH builds wait 150ms before spawning beyond 4 live workers"
         );
         assert_eq!(
-            live_berth_wait_for(&make_job(&fresh, false, vec![]), 2, 1, 12),
-            Duration::from_millis(80),
-            "concurrent cold TREE_FRESH builds still wait to avoid spawn storms"
+            live_berth_wait_for(&make_job(&fresh, false, vec![]), 2, 1, 10),
+            Duration::from_millis(150),
+            "concurrent cold TREE_FRESH builds wait 150ms to avoid spawn storms"
         );
-        assert_eq!(live_berth_wait_for(&make_job(&plain, false, vec![]), 1, 1, 12), Duration::ZERO);
+    }
+
+    #[test]
+    fn effective_cache_dir_matches_dress_unit_default_and_explicit_override() {
+        let root = Path::new("/tmp/wz-depot-root");
+        let empty = ConductorEnv::default();
+        assert_eq!(
+            effective_cache_dir(&empty, Some(root)),
+            Some(whizzler_depot::Depot::at(root.to_path_buf()).mono_dir())
+        );
+        assert_eq!(effective_cache_dir(&empty, None), None);
+        let explicit = ConductorEnv::from_text_pairs(&[(names::CACHE_DIR, "/custom/mono")]);
+        assert_eq!(
+            effective_cache_dir(&explicit, Some(root)),
+            Some(PathBuf::from("/custom/mono"))
+        );
+    }
+
+    #[test]
+    fn prewarm_zthreads_and_warmed_marker_and_recipe_selection() {
+        let mut args = vec!["--crate-name".into(), "rg".into(), "-Zthreads=6".into(), "src/main.rs".into()];
+        set_zthreads_for_lane(&mut args, crate::poolmap::Lane::Many);
+        assert_eq!(args, vec!["--crate-name", "rg", "src/main.rs", "-Zthreads=2"]);
+        assert_eq!(lane_for(&args), crate::poolmap::Lane::Many);
+
+        let mut split = vec!["--crate-name".into(), "rg".into(), "-Z".into(), "threads=4".into(), "--".into(), "extra".into()];
+        set_zthreads_for_lane(&mut split, crate::poolmap::Lane::One);
+        assert_eq!(split, vec!["--crate-name", "rg", "-Zthreads=1", "--", "extra"]);
+        assert_eq!(lane_for(&split), crate::poolmap::Lane::One);
+
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let home = crate::chores::burrow::scratch_den_in(&base, "pool-warmed-marker");
+        berth::ready_quarters(&home).unwrap();
+        let files = crate::poolmap::berth_files(&home, crate::poolmap::Lane::Many, 0);
+        let mark = "a".repeat(64);
+        assert!(!berth_is_warmed(&files, &mark));
+        std::fs::write(&files.badge, badge_text(&mark, 4242)).unwrap();
+        assert!(!berth_is_warmed(&files, &mark));
+        std::fs::write(warmed_marker_path(&files), badge_text(&mark, 9999)).unwrap();
+        assert!(!berth_is_warmed(&files, &mark), "stale pid must not count as warmed");
+        std::fs::write(warmed_marker_path(&files), badge_text(&mark, 4242)).unwrap();
+        assert!(berth_is_warmed(&files, &mark));
+        assert!(!berth_is_warmed(&files, &"b".repeat(64)), "different mark must not count as warmed");
+
+        // Recipe selection picks the executable with the most --extern deps and strips delta env.
+        let shelf = home.join("target/debug");
+        let make_recipe = |name: &str, exe: bool, argv: Vec<String>| crate::hotedit::recipe::Recipe {
+            rlib: shelf.join("deps").join(name),
+            depinfo: None,
+            cwd: home.clone(),
+            rustc: PathBuf::from("/tc/bin/rustc"),
+            argv,
+            envs: vec![
+                ("CARGO_PKG_NAME".into(), name.into()),
+                (names::DELTA.into(), "1".into()),
+                (names::DELTA_BASELINE.into(), "/tmp/base".into()),
+            ],
+            pkg_home: None,
+            tree_top: None,
+            setup_print: "s1".into(),
+            base_stamps: std::collections::BTreeMap::new(),
+            krate: name.into(),
+            exe,
+            rlib_stamp: "1".into(),
+            abi_stamp: "2".into(),
+            env_deps: Vec::new(),
+            macro_hashes: std::collections::BTreeMap::new(),
+        };
+        make_recipe("libhelper.rlib", false, vec!["--emit=link".into(), "--extern".into(), "a=1".into(), "--extern".into(), "b=2".into()]).write().unwrap();
+        make_recipe("small_bin", true, vec!["--emit=dep-info,link".into(), "-Zthreads=8".into()]).write().unwrap();
+        make_recipe("big_bin", true, vec!["--emit=dep-info,metadata,link".into(), "--extern=a=1".into(), "--extern".into(), "b=2".into()]).write().unwrap();
+
+        let line = build_prewarm_request_line(&shelf, crate::poolmap::Lane::Many).expect("prewarm request");
+        let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["prewarm"], true);
+        assert_eq!(parsed["strip_incremental"], true);
+        assert!(parsed.get("delta_rlib").is_none());
+        assert!(parsed.get("changed_files").is_none());
+        assert!(parsed.get("prune_untouched").is_none());
+        let parsed_args: Vec<String> = serde_json::from_value(parsed["args"].clone()).unwrap();
+        assert!(parsed_args.contains(&"--extern=a=1".to_string()), "picked exe with most externs: {parsed_args:?}");
+        assert!(parsed_args.contains(&"--emit=metadata".to_string()));
+        assert!(parsed_args.contains(&"-Zthreads=2".to_string()));
+        let parsed_env: Vec<Vec<String>> = serde_json::from_value(parsed["env"].clone()).unwrap();
+        assert!(!parsed_env.iter().any(|kv| kv[0] == names::DELTA || kv[0] == names::DELTA_BASELINE));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

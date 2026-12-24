@@ -348,6 +348,14 @@ fn template_rules(scene: &CaptureScene) -> Vec<(String, &'static str)> {
                 if !trimmed.is_empty() && !pairs.iter().any(|(existing, _)| existing == trimmed) {
                     pairs.push((trimmed.to_string(), placeholder));
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(unprefixed) = trimmed
+                    .strip_prefix("/private")
+                    .filter(|rest| rest.starts_with("/var/") || rest.starts_with("/tmp/"))
+                    && !pairs.iter().any(|(existing, _)| existing == unprefixed)
+                {
+                    pairs.push((unprefixed.to_string(), placeholder));
+                }
             }
         }
     };
@@ -427,21 +435,6 @@ fn canonical_or_same(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn expand_text_canonical(text: &str, plan: &CastPlan) -> String {
-    let shelf_p = canonical_or_same(&plan.shelf);
-    let yard_p = canonical_or_same(&plan.yard);
-    let tree_p = canonical_or_same(&plan.tree_top);
-    let checkout_p = canonical_or_same(&plan.checkout_top);
-    let shelf = shelf_p.to_string_lossy();
-    let yard = yard_p.to_string_lossy();
-    let tree = tree_p.to_string_lossy();
-    let checkout = checkout_p.to_string_lossy();
-    let s = replace_at_path_boundary(text, PLACEHOLDER_SHELF, shelf.trim_end_matches(['/', '\\']));
-    let s = replace_at_path_boundary(&s, PLACEHOLDER_TARGET, yard.trim_end_matches(['/', '\\']));
-    let s = replace_at_path_boundary(&s, PLACEHOLDER_TREE, tree.trim_end_matches(['/', '\\']));
-    replace_at_path_boundary(&s, PLACEHOLDER_CHECKOUT, checkout.trim_end_matches(['/', '\\']))
-}
-
 /// Recursively transforms all string values and object keys in a parsed JSON value,
 /// guaranteeing proper JSON escaping of `\` and `"` on every platform.
 fn rewrite_json_strings(val: &mut Value, f: &dyn Fn(&str) -> String) {
@@ -515,15 +508,124 @@ fn template_json_text_checked(raw: &str, rules: &[(String, &'static str)]) -> Op
     Some(doc.to_string())
 }
 
+fn expand_text_with(text: &str, shelf: &str, yard: &str, tree: &str, checkout: &str) -> String {
+    if !text.contains("@@wz:") {
+        return text.to_string();
+    }
+    let s = replace_at_path_boundary(text, PLACEHOLDER_SHELF, shelf);
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TARGET, yard);
+    let s = replace_at_path_boundary(&s, PLACEHOLDER_TREE, tree);
+    replace_at_path_boundary(&s, PLACEHOLDER_CHECKOUT, checkout)
+}
+
+fn expand_json_strings_in_place(val: &mut Value, shelf: &str, yard: &str, tree: &str, checkout: &str) {
+    match val {
+        Value::String(s) => {
+            if s.contains("@@wz:") {
+                *s = expand_text_with(s, shelf, yard, tree, checkout);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                expand_json_strings_in_place(item, shelf, yard, tree, checkout);
+            }
+        }
+        Value::Object(map) => {
+            if map.keys().any(|k| k.contains("@@wz:")) {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    let new_k = expand_text_with(&k, shelf, yard, tree, checkout);
+                    expand_json_strings_in_place(&mut v, shelf, yard, tree, checkout);
+                    map.insert(new_k, v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    expand_json_strings_in_place(v, shelf, yard, tree, checkout);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_json_strings_checked_in_place(val: &mut Value, shelf: &str, yard: &str, tree: &str, checkout: &str) -> bool {
+    match val {
+        Value::String(s) => {
+            if s.contains("@@wz:") {
+                *s = expand_text_with(s, shelf, yard, tree, checkout);
+            }
+            true
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if !expand_json_strings_checked_in_place(item, shelf, yard, tree, checkout) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Object(map) => {
+            if map.keys().any(|k| k.contains("@@wz:")) {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    let new_k = expand_text_with(&k, shelf, yard, tree, checkout);
+                    if !expand_json_strings_checked_in_place(&mut v, shelf, yard, tree, checkout) {
+                        return false;
+                    }
+                    if let Some(prev) = map.get(&new_k) {
+                        if prev != &v {
+                            return false;
+                        }
+                    } else {
+                        map.insert(new_k, v);
+                    }
+                }
+            } else {
+                for v in map.values_mut() {
+                    if !expand_json_strings_checked_in_place(v, shelf, yard, tree, checkout) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn expand_json_value(raw: &str, plan: &CastPlan) -> Option<Value> {
     let mut doc: Value = serde_json::from_str(raw).ok()?;
-    rewrite_json_strings(&mut doc, &|s| expand_text(s, plan));
+    let shelf = plan.shelf.to_string_lossy();
+    let yard = plan.yard.to_string_lossy();
+    let tree = plan.tree_top.to_string_lossy();
+    let checkout = plan.checkout_top.to_string_lossy();
+    expand_json_strings_in_place(
+        &mut doc,
+        shelf.trim_end_matches(['/', '\\']),
+        yard.trim_end_matches(['/', '\\']),
+        tree.trim_end_matches(['/', '\\']),
+        checkout.trim_end_matches(['/', '\\']),
+    );
     Some(doc)
 }
 
 fn expand_json_value_canonical_checked(raw: &str, plan: &CastPlan) -> Option<Value> {
     let mut doc: Value = serde_json::from_str(raw).ok()?;
-    if !rewrite_json_strings_checked(&mut doc, &|s| expand_text_canonical(s, plan)) {
+    let shelf_p = canonical_or_same(&plan.shelf);
+    let yard_p = canonical_or_same(&plan.yard);
+    let tree_p = canonical_or_same(&plan.tree_top);
+    let checkout_p = canonical_or_same(&plan.checkout_top);
+    let shelf = shelf_p.to_string_lossy();
+    let yard = yard_p.to_string_lossy();
+    let tree = tree_p.to_string_lossy();
+    let checkout = checkout_p.to_string_lossy();
+    if !expand_json_strings_checked_in_place(
+        &mut doc,
+        shelf.trim_end_matches(['/', '\\']),
+        yard.trim_end_matches(['/', '\\']),
+        tree.trim_end_matches(['/', '\\']),
+        checkout.trim_end_matches(['/', '\\']),
+    ) {
         return None;
     }
     Some(doc)
@@ -2237,15 +2339,16 @@ impl Depot {
                 } else {
                     push_regular_files(&dst_fp, &mut mtime_targets);
                 }
+                let out_dest = if unit.kind == 0 { &mut mtime_targets } else { &mut script_out_files };
                 if let Some(leaves) = unit.out_leaves {
                     if !leaves.is_empty() && std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
-                        script_out_files.reserve(leaves.len());
+                        out_dest.reserve(leaves.len());
                         for leaf in leaves {
-                            script_out_files.push(dst_out.join(leaf));
+                            out_dest.push(dst_out.join(leaf));
                         }
                     }
                 } else {
-                    push_regular_files(&dst_out, &mut script_out_files);
+                    push_regular_files(&dst_out, out_dest);
                 }
                 if unit.kind == 1 && unit.flags & UNIT_FLAG_HAS_OUT_TMPL != 0 {
                     let src_tmpl_dir = tree_dir
@@ -2321,8 +2424,7 @@ impl Depot {
             }
         }
         let stamp_now = SystemTime::now();
-        let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
-        apply_restored_mtimes(&script_out_files, script_time, &mtime_targets, &unchecked_mtime_targets, stamp_now);
+        apply_restored_mtimes(&script_out_files, stamp_now, &mtime_targets, &unchecked_mtime_targets, stamp_now);
     }
 
     fn restore_companion_trees_into(
@@ -2694,14 +2796,14 @@ impl Depot {
                         if !leaves.is_empty() {
                             let dst_out = dst_unit.join(OUT_DIR);
                             if std::fs::symlink_metadata(&dst_out).is_ok_and(|m| m.is_dir()) {
-                                out.script_out_files.reserve(leaves.len());
+                                out.mtime_targets.reserve(leaves.len());
                                 for leaf in leaves {
-                                    out.script_out_files.push(dst_out.join(leaf));
+                                    out.mtime_targets.push(dst_out.join(leaf));
                                 }
                             }
                         }
                     } else {
-                        push_regular_files(&dst_unit.join(OUT_DIR), &mut out.script_out_files);
+                        push_regular_files(&dst_unit.join(OUT_DIR), &mut out.mtime_targets);
                     }
                     if let Some(leaves) = fp_leaves {
                         out.mtime_targets.reserve(leaves.len());
@@ -2980,14 +3082,14 @@ impl Depot {
         }
 
         // Capture a single shared timestamp AFTER all artifacts & `build_script_build`
-        // binaries are on disk: stamp `build_script_build` to `stamp_now - 1s` and EVERY
-        // `invoked.timestamp` / `run/{stdout,root-output}` to the exact same `stamp_now`
-        // so `dep_mtime <= consumer_mtime` holds across the entire Cargo dependency graph.
+        // binaries are on disk: stamp EVERY restored output, `build_script_build` binary,
+        // `invoked.timestamp`, and `run/{stdout,root-output}` to the exact same `stamp_now`
+        // so `dep_mtime <= consumer_mtime` holds across the entire Cargo dependency graph,
+        // including build-scripts that depend on proc-macro / build-dependency crates.
         // Files in `script_out_files` and `mtime_targets` were already confirmed to be
         // regular non-symlink files via `DirEntry::file_type()` or `write_atomic_bytes_existing`.
         let stamp_now = SystemTime::now();
-        let script_time = stamp_now.checked_sub(Duration::from_secs(1)).unwrap_or(stamp_now);
-        apply_restored_mtimes(&script_out_files, script_time, &mtime_targets, &unchecked_mtime_targets, stamp_now);
+        apply_restored_mtimes(&script_out_files, stamp_now, &mtime_targets, &unchecked_mtime_targets, stamp_now);
         (restored, stamp_now)
     }
 
@@ -3503,9 +3605,43 @@ impl Depot {
         // Restore `delta-abi` sidecars (`*.whizzler-abi`, `.wz-delta-abi.json`) FIRST so
         // `refresh_recipe_json` computes `abi_stamp` against the restored files on disk.
         let delta_dir = plan.shelf.join(DELTA_DIR);
-        for text in bundle.texts.iter().filter(|t| t.kind == "delta-abi") {
+        let delta_abi_texts: Vec<&CompanionText> = bundle.texts.iter().filter(|t| t.kind == "delta-abi").collect();
+        let rendered_abis: Vec<(&CompanionText, Option<String>)> = if delta_abi_texts.len() < 2 {
+            delta_abi_texts
+                .iter()
+                .map(|t| (*t, refresh_delta_abi_json(&t.body, plan)))
+                .collect()
+        } else {
+            let workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .min(TREE_RESTORE_MAX_THREADS)
+                .min(delta_abi_texts.len());
+            let next = AtomicUsize::new(0);
+            let mut results: Vec<Option<String>> = vec![None; delta_abi_texts.len()];
+            let slots: Vec<std::sync::Mutex<Option<String>>> = (0..delta_abi_texts.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= delta_abi_texts.len() {
+                            break;
+                        }
+                        let rendered = refresh_delta_abi_json(&delta_abi_texts[idx].body, plan);
+                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = rendered;
+                    });
+                }
+            });
+            for (slot, dst) in slots.into_iter().zip(results.iter_mut()) {
+                *dst = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            }
+            delta_abi_texts.into_iter().zip(results).collect()
+        };
+        for (text, rendered) in rendered_abis {
             let dest = ensure_safe_parent_dirs(&plan.shelf, &text.rel)?;
-            let Some(rendered) = refresh_delta_abi_json(&text.body, plan) else {
+            let Some(rendered) = rendered else {
                 continue;
             };
             write_atomic_bytes(&dest, rendered.as_bytes()).map_err(|e| e.to_string())?;
@@ -4874,8 +5010,8 @@ mod tests {
         assert!(shelf2.join("build/libc/hb999/fingerprint/build-script-build-script-build").is_file());
         let bs_mtime = std::fs::metadata(&restored_bs).unwrap().modified().unwrap();
         let inner_mtime = std::fs::metadata(&restored_inner).unwrap().modified().unwrap();
-        assert!(bs_mtime < libc_run_ts, "build_script_build mtime must be strictly older than run/invoked.timestamp");
-        assert_eq!(bs_mtime, inner_mtime, "all build-scripts out/* files share exact stamp_now - 1s");
+        assert!(bs_mtime <= libc_run_ts, "build_script_build mtime must not be newer than run/invoked.timestamp");
+        assert_eq!(bs_mtime, inner_mtime, "all build-scripts out/* files share exact stamp_now");
         assert!(
             !shelf2.join("build/leaked-bs/hb000/out/build_script_build").exists(),
             "build_script_build embedding worktree path must be rejected on portable cast"
@@ -5302,7 +5438,7 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        assert!(expected_bs_ts < expected_fp_ts);
+        assert_eq!(expected_bs_ts, expected_fp_ts);
         for i in 0..10 {
             let pkg = format!("fp-{i:02}");
             let ts = std::fs::metadata(shelf.join(format!("build/{pkg}/h{i:02}/fingerprint/invoked.timestamp")))

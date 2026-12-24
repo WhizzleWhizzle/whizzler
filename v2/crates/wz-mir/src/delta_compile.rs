@@ -3,7 +3,7 @@
 //! sidecar fingerprinting (`.wz-delta-abi.json`) and `wz_patcher::BaseBinarySymbols`
 //! verification.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mir::{Body, StatementKind, TerminatorKind};
+use rustc_middle::mir::Body;
 use rustc_middle::mono::Visibility as RustcVisibility;
 use rustc_middle::ty::layout::FnAbiOf;
 use rustc_middle::ty::{self, Instance, TyCtxt, TypingEnv};
@@ -218,8 +218,18 @@ fn hash_file(path: &Path) -> Result<(u64, String), String> {
     let mut f = fs::File::open(path)
         .map_err(|e| format!("failed to open baseline artifact `{}`: {e}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    let size = std::io::copy(&mut f, &mut hasher)
-        .map_err(|e| format!("failed to hash baseline artifact `{}`: {e}", path.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed to hash baseline artifact `{}`: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
     Ok((size, hex_of(hasher.finalize().as_bytes())))
 }
 
@@ -379,35 +389,33 @@ impl DeltaAbiFingerprint {
         self.verify_artifacts()
     }
 
-    /// Serializes this fingerprint into deterministic JSON, streaming directly
-    /// without constructing an intermediate `serde_json::Value` DOM.
-    pub fn to_json_string(&self) -> Result<String, String> {
-        #[inline]
-        fn push_json_str(out: &mut Vec<u8>, s: &str) {
-            if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
-                out.push(b'"');
-                out.extend_from_slice(s.as_bytes());
-                out.push(b'"');
-            } else {
-                // `serde_json::to_writer` into `Vec<u8>` is infallible for `&str` and
-                // guarantees byte-identical RFC 8259 escaping.
-                let _ = serde_json::to_writer(out, s);
-            }
+    #[inline]
+    fn push_json_str(out: &mut Vec<u8>, s: &str) {
+        if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+            out.push(b'"');
+            out.extend_from_slice(s.as_bytes());
+            out.push(b'"');
+        } else {
+            // `serde_json::to_writer` into `Vec<u8>` is infallible for `&str` and
+            // guarantees byte-identical RFC 8259 escaping.
+            let _ = serde_json::to_writer(out, s);
         }
+    }
 
-        fn push_str_map(out: &mut Vec<u8>, map: &BTreeMap<String, String>) {
-            out.push(b'{');
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                push_json_str(out, k);
-                out.push(b':');
-                push_json_str(out, v);
+    fn push_json_str_map(out: &mut Vec<u8>, map: &BTreeMap<String, String>) {
+        out.push(b'{');
+        for (idx, (k, v)) in map.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
             }
-            out.push(b'}');
+            Self::push_json_str(out, k);
+            out.push(b':');
+            Self::push_json_str(out, v);
         }
+        out.push(b'}');
+    }
 
+    fn push_json_artifacts_prefix(&self, out: &mut Vec<u8>) -> Result<(), String> {
         let mut artifact_paths = Vec::with_capacity(self.artifacts.len());
         for a in &self.artifacts {
             let path = a.path.to_str().ok_or_else(|| {
@@ -415,7 +423,84 @@ impl DeltaAbiFingerprint {
             })?;
             artifact_paths.push(path);
         }
+        // Keys are emitted in exact alphabetical order matching `serde_json::Map` (`BTreeMap`).
+        out.extend_from_slice(b"{\"artifacts\":[");
+        for (idx, (a, path)) in self.artifacts.iter().zip(artifact_paths).enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"blake3\":");
+            Self::push_json_str(out, &a.blake3);
+            out.extend_from_slice(b",\"path\":");
+            Self::push_json_str(out, path);
+            out.extend_from_slice(b",\"size\":");
+            let _ = write!(out, "{}", a.size);
+            out.push(b'}');
+        }
+        out.push(b']');
+        Ok(())
+    }
 
+    fn append_json_suffix(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b",\"body_hashes\":");
+        Self::push_json_str_map(out, &self.body_hashes);
+        out.extend_from_slice(b",\"crate_abi_hash\":");
+        Self::push_json_str(out, &self.crate_abi_hash);
+        out.extend_from_slice(b",\"crate_name\":");
+        Self::push_json_str(out, &self.crate_name);
+        out.extend_from_slice(b",\"inline_callee_files\":[");
+        for (idx, p) in self.inline_callee_files.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            Self::push_json_str(out, p);
+        }
+        out.extend_from_slice(b"],\"inline_dependents\":{");
+        for (idx, (k, callers)) in self.inline_dependents.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            Self::push_json_str(out, k);
+            out.extend_from_slice(b":[");
+            for (cidx, caller) in callers.iter().enumerate() {
+                if cidx > 0 {
+                    out.push(b',');
+                }
+                Self::push_json_str(out, caller);
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(b"},\"items\":");
+        Self::push_json_str_map(out, &self.items);
+        out.extend_from_slice(b",\"schema_version\":");
+        let _ = write!(out, "{}", self.schema_version);
+        out.extend_from_slice(b",\"source_files\":");
+        Self::push_json_str_map(out, &self.source_files);
+        out.extend_from_slice(b",\"source_files_hash\":");
+        Self::push_json_str(out, &self.source_files_hash);
+        out.extend_from_slice(b",\"target_triple\":");
+        Self::push_json_str(out, &self.target_triple);
+        out.push(b'}');
+    }
+
+    /// Pre-serializes the artifact-independent JSON suffix (`,"body_hashes":...}`) so
+    /// callers can build it while CGU codegen runs in parallel and write the final sidecar
+    /// immediately after [`Self::bind_artifacts`] without re-formatting large item maps.
+    pub fn to_json_suffix_bytes(&self) -> Vec<u8> {
+        let est_cap = 256
+            + self.items.len() * 140
+            + self.body_hashes.len() * 140
+            + self.source_files.len() * 140
+            + self.inline_dependents.len() * 128
+            + self.inline_callee_files.len() * 80;
+        let mut out = Vec::with_capacity(est_cap);
+        self.append_json_suffix(&mut out);
+        out
+    }
+
+    /// Serializes this fingerprint into deterministic JSON, streaming directly
+    /// without constructing an intermediate `serde_json::Value` DOM.
+    pub fn to_json_string(&self) -> Result<String, String> {
         let est_cap = 256
             + self.items.len() * 140
             + self.body_hashes.len() * 140
@@ -424,61 +509,8 @@ impl DeltaAbiFingerprint {
             + self.inline_callee_files.len() * 80
             + self.artifacts.len() * 160;
         let mut out = Vec::with_capacity(est_cap);
-
-        // Keys are emitted in exact alphabetical order matching `serde_json::Map` (`BTreeMap`).
-        out.extend_from_slice(b"{\"artifacts\":[");
-        for (idx, (a, path)) in self.artifacts.iter().zip(artifact_paths).enumerate() {
-            if idx > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(b"{\"blake3\":");
-            push_json_str(&mut out, &a.blake3);
-            out.extend_from_slice(b",\"path\":");
-            push_json_str(&mut out, path);
-            out.extend_from_slice(b",\"size\":");
-            let _ = write!(out, "{}", a.size);
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"],\"body_hashes\":");
-        push_str_map(&mut out, &self.body_hashes);
-        out.extend_from_slice(b",\"crate_abi_hash\":");
-        push_json_str(&mut out, &self.crate_abi_hash);
-        out.extend_from_slice(b",\"crate_name\":");
-        push_json_str(&mut out, &self.crate_name);
-        out.extend_from_slice(b",\"inline_callee_files\":[");
-        for (idx, p) in self.inline_callee_files.iter().enumerate() {
-            if idx > 0 {
-                out.push(b',');
-            }
-            push_json_str(&mut out, p);
-        }
-        out.extend_from_slice(b"],\"inline_dependents\":{");
-        for (idx, (k, callers)) in self.inline_dependents.iter().enumerate() {
-            if idx > 0 {
-                out.push(b',');
-            }
-            push_json_str(&mut out, k);
-            out.extend_from_slice(b":[");
-            for (cidx, caller) in callers.iter().enumerate() {
-                if cidx > 0 {
-                    out.push(b',');
-                }
-                push_json_str(&mut out, caller);
-            }
-            out.push(b']');
-        }
-        out.extend_from_slice(b"},\"items\":");
-        push_str_map(&mut out, &self.items);
-        out.extend_from_slice(b",\"schema_version\":");
-        let _ = write!(out, "{}", self.schema_version);
-        out.extend_from_slice(b",\"source_files\":");
-        push_str_map(&mut out, &self.source_files);
-        out.extend_from_slice(b",\"source_files_hash\":");
-        push_json_str(&mut out, &self.source_files_hash);
-        out.extend_from_slice(b",\"target_triple\":");
-        push_json_str(&mut out, &self.target_triple);
-        out.push(b'}');
-
+        self.push_json_artifacts_prefix(&mut out)?;
+        self.append_json_suffix(&mut out);
         String::from_utf8(out)
             .map_err(|e| format!("failed to serialize delta ABI fingerprint: {e}"))
     }
@@ -677,10 +709,46 @@ impl DeltaAbiFingerprint {
         save_sidecar_bytes_with(path, json.as_bytes(), |f, bytes| f.write_all(bytes))
     }
 
+    /// Atomically persists this sidecar using a pre-serialized [`Self::to_json_suffix_bytes`]
+    /// payload, writing only the freshly-bound `artifacts` prefix + precomputed suffix.
+    pub fn save_to_path_with_suffix(&self, path: &Path, json_suffix: &[u8]) -> Result<(), String> {
+        let prefix = (|| -> Result<Vec<u8>, String> {
+            if self.artifacts.is_empty() {
+                return Err(
+                    "refusing to save a delta ABI baseline with no bound artifact identity"
+                        .to_string(),
+                );
+            }
+            let mut buf = Vec::with_capacity(64 + self.artifacts.len() * 160);
+            self.push_json_artifacts_prefix(&mut buf)?;
+            Ok(buf)
+        })();
+        let prefix = match prefix {
+            Ok(p) => p,
+            Err(msg) => {
+                return Err(match invalidate_delta_abi_sidecar(path) {
+                    Ok(()) => msg,
+                    Err(stale) => format!("{msg}; additionally {stale}"),
+                });
+            }
+        };
+        save_sidecar_bytes_with(path, &prefix, |f, pre| {
+            f.write_all(pre)?;
+            f.write_all(json_suffix)
+        })
+    }
+
     /// Persists this sidecar into `<dir>/.wz-delta-abi.json`.
     pub fn save_to_dir(&self, dir: &Path) -> Result<PathBuf, String> {
         let path = delta_abi_sidecar_path(dir);
         self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    /// Persists this sidecar into `<dir>/.wz-delta-abi.json` using a pre-serialized suffix.
+    pub fn save_to_dir_with_suffix(&self, dir: &Path, json_suffix: &[u8]) -> Result<PathBuf, String> {
+        let path = delta_abi_sidecar_path(dir);
+        self.save_to_path_with_suffix(&path, json_suffix)?;
         Ok(path)
     }
 
@@ -885,7 +953,22 @@ fn item_mismatch_reason(key: &str, base_hash: &str, cur_hash: &str) -> DeltaFall
     }
 }
 
-fn item_class_for_kind(def_kind: DefKind) -> &'static str {
+fn is_fn_scoped_use(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
+    let mut cur = local_def_id;
+    while let Some(parent) = tcx.opt_local_parent(cur) {
+        match tcx.def_kind(parent) {
+            DefKind::Fn
+            | DefKind::AssocFn
+            | DefKind::Closure
+            | DefKind::SyntheticCoroutineBody => return true,
+            DefKind::Mod => return false,
+            _ => cur = parent,
+        }
+    }
+    false
+}
+
+fn item_class_for_def(tcx: TyCtxt<'_>, local_def_id: LocalDefId, def_kind: DefKind) -> &'static str {
     match def_kind {
         DefKind::Struct
         | DefKind::Enum
@@ -899,6 +982,12 @@ fn item_class_for_kind(def_kind: DefKind) -> &'static str {
         | DefKind::AssocConst
         | DefKind::AnonConst => ITEM_CLASS_LAYOUT,
         DefKind::Closure | DefKind::SyntheticCoroutineBody => ITEM_CLASS_MONO,
+        DefKind::Use
+            if !tcx.visibility(local_def_id).is_public()
+                && is_fn_scoped_use(tcx, local_def_id) =>
+        {
+            ITEM_CLASS_MONO
+        }
         _ => ITEM_CLASS_SIG,
     }
 }
@@ -921,248 +1010,67 @@ fn update_tagged_str(hasher: &mut blake3::Hasher, tag: &[u8], val: &str) {
     hasher.update(val.as_bytes());
 }
 
-/// Computes a deterministic, span-independent BLAKE3 hex hash of a MIR [`Body`].
-fn hash_mir_body(body: &Body<'_>) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"wz-mir-body-v1\0");
-    h.update(&(body.arg_count as u64).to_le_bytes());
-    h.update(&(body.local_decls.len() as u64).to_le_bytes());
-    for decl in &body.local_decls {
-        update_tagged_str(
-            &mut h,
-            b"L:",
-            &format!("{:?}:{:?}", decl.mutability, decl.ty),
-        );
-    }
-    h.update(&(body.basic_blocks.len() as u64).to_le_bytes());
-    for (bb, data) in body.basic_blocks.iter_enumerated() {
-        h.update(&bb.as_u32().to_le_bytes());
-        h.update(&[u8::from(data.is_cleanup)]);
-        h.update(&(data.statements.len() as u64).to_le_bytes());
-        for stmt in &data.statements {
-            match &stmt.kind {
-                StatementKind::Assign(box_pair) => {
-                    update_tagged_str(
-                        &mut h,
-                        b"AS:",
-                        &format!("{:?}={:?}", box_pair.0, box_pair.1),
-                    );
-                }
-                StatementKind::FakeRead(box_fr) => {
-                    update_tagged_str(&mut h, b"FR:", &format!("{box_fr:?}"));
-                }
-                StatementKind::SetDiscriminant {
-                    place,
-                    variant_index,
-                } => {
-                    update_tagged_str(&mut h, b"SD:", &format!("{place:?},{variant_index:?}"));
-                }
-                StatementKind::StorageLive(l) => {
-                    h.update(b"SL:");
-                    h.update(&l.as_u32().to_le_bytes());
-                }
-                StatementKind::StorageDead(l) => {
-                    h.update(b"SX:");
-                    h.update(&l.as_u32().to_le_bytes());
-                }
-                StatementKind::PlaceMention(p) => {
-                    update_tagged_str(&mut h, b"PM:", &format!("{p:?}"));
-                }
-                StatementKind::AscribeUserType(box_pair, variance) => {
-                    update_tagged_str(&mut h, b"AU:", &format!("{box_pair:?},{variance:?}"));
-                }
-                StatementKind::Coverage(_) => {
-                    h.update(b"CV;");
-                }
-                StatementKind::Intrinsic(box_int) => {
-                    update_tagged_str(&mut h, b"IN:", &format!("{box_int:?}"));
-                }
-                StatementKind::ConstEvalCounter => {
-                    h.update(b"CE;");
-                }
-                StatementKind::Nop => {}
-                StatementKind::BackwardIncompatibleDropHint { .. } => {
-                    h.update(b"BD;");
-                }
-            }
-        }
-        let term = data.terminator();
-        match &term.kind {
-            TerminatorKind::Goto { target, .. } => {
-                h.update(b"TG:");
-                h.update(&target.as_u32().to_le_bytes());
-            }
-            TerminatorKind::SwitchInt { discr, targets } => {
-                update_tagged_str(&mut h, b"TS:", &format!("{discr:?},{targets:?}"));
-            }
-            TerminatorKind::UnwindResume => {
-                h.update(b"TUR;");
-            }
-            TerminatorKind::UnwindTerminate(reason) => {
-                update_tagged_str(&mut h, b"TUT:", &format!("{reason:?}"));
-            }
-            TerminatorKind::Return => {
-                h.update(b"TRET;");
-            }
-            TerminatorKind::Unreachable => {
-                h.update(b"TUNR;");
-            }
-            TerminatorKind::Drop {
-                place,
-                target,
-                unwind,
-                replace,
-                drop,
-                ..
-            } => {
-                update_tagged_str(
-                    &mut h,
-                    b"TDR:",
-                    &format!("{place:?},{target:?},{unwind:?},{replace},{drop:?}"),
-                );
-            }
-            TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                target,
-                unwind,
-                call_source,
-                fn_span: _,
-            } => {
-                update_tagged_str(&mut h, b"TCF:", &format!("{func:?}"));
-                h.update(&(args.len() as u64).to_le_bytes());
-                for arg in args {
-                    update_tagged_str(&mut h, b"TCA:", &format!("{:?}", arg.node));
-                }
-                update_tagged_str(
-                    &mut h,
-                    b"TCD:",
-                    &format!("{destination:?},{target:?},{unwind:?},{call_source:?}"),
-                );
-            }
-            TerminatorKind::TailCall {
-                func,
-                args,
-                fn_span: _,
-            } => {
-                update_tagged_str(&mut h, b"TTF:", &format!("{func:?}"));
-                h.update(&(args.len() as u64).to_le_bytes());
-                for arg in args {
-                    update_tagged_str(&mut h, b"TTA:", &format!("{:?}", arg.node));
-                }
-            }
-            TerminatorKind::Assert {
-                cond,
-                expected,
-                msg,
-                target,
-                unwind,
-            } => {
-                update_tagged_str(
-                    &mut h,
-                    b"TAS:",
-                    &format!("{cond:?},{expected},{msg:?},{target:?},{unwind:?}"),
-                );
-            }
-            TerminatorKind::Yield {
-                value,
-                resume,
-                resume_arg,
-                drop,
-            } => {
-                update_tagged_str(
-                    &mut h,
-                    b"TYD:",
-                    &format!("{value:?},{resume:?},{resume_arg:?},{drop:?}"),
-                );
-            }
-            TerminatorKind::CoroutineDrop => {
-                h.update(b"TCD;");
-            }
-            TerminatorKind::FalseEdge {
-                real_target,
-                imaginary_target,
-            } => {
-                update_tagged_str(
-                    &mut h,
-                    b"TFE:",
-                    &format!("{real_target:?},{imaginary_target:?}"),
-                );
-            }
-            TerminatorKind::FalseUnwind {
-                real_target,
-                unwind,
-            } => {
-                update_tagged_str(&mut h, b"TFU:", &format!("{real_target:?},{unwind:?}"));
-            }
-            TerminatorKind::InlineAsm {
-                asm_macro,
-                template,
-                operands,
-                options,
-                targets,
-                unwind,
-                line_spans: _,
-            } => {
-                update_tagged_str(
-                    &mut h,
-                    b"TIA:",
-                    &format!(
-                        "{asm_macro:?},{template:?},{operands:?},{options:?},{targets:?},{unwind:?}"
-                    ),
-                );
-            }
-        }
-    }
-    hex_of(h.finalize().as_bytes())
+/// Hashes `value` using rustc's span-free `StableHash` so every `DefId` is hashed via
+/// its stable `DefPathHash` (never unstable `DefIndex` numbers) and all `Span`s are skipped.
+fn hash_stable_tagged<T: StableHash>(
+    hasher: &mut blake3::Hasher,
+    tag: &[u8],
+    tcx: TyCtxt<'_>,
+    value: &T,
+) {
+    let fp: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
+        let mut sh = StableHasher::new();
+        hcx.while_hashing_spans(false, |hcx| {
+            value.stable_hash(hcx, &mut sh);
+        });
+        sh.finish()
+    });
+    let (lo, hi) = fp.split();
+    hasher.update(tag);
+    hasher.update(&lo.as_u64().to_le_bytes());
+    hasher.update(&hi.as_u64().to_le_bytes());
 }
 
-fn hash_generics_and_clauses(
+fn hash_generics_and_clauses<'tcx>(
     hasher: &mut blake3::Hasher,
-    tcx: TyCtxt<'_>,
+    tcx: TyCtxt<'tcx>,
     local_def_id: LocalDefId,
+    fmt_buf: &mut String,
 ) {
     let generics = tcx.generics_of(local_def_id);
-    update_tagged_str(
-        hasher,
-        b"GEN:",
-        &format!(
-            "parent={:?};parent_count={};own={:?};req_mono={}",
-            generics.parent.map(|p| tcx.def_path_str(p)),
-            generics.parent_count,
-            generics
-                .own_params
-                .iter()
-                .map(|p| (p.name.as_str(), format!("{:?}", p.kind)))
-                .collect::<Vec<_>>(),
-            generics.requires_monomorphization(tcx),
-        ),
+    fmt_buf.clear();
+    let _ = write!(
+        fmt_buf,
+        "parent={:?};parent_count={};own=[",
+        generics.parent.map(|p| tcx.def_path_str(p)),
+        generics.parent_count,
     );
+    for (idx, p) in generics.own_params.iter().enumerate() {
+        if idx > 0 {
+            fmt_buf.push_str(", ");
+        }
+        let _ = write!(fmt_buf, "({:?}, {:?})", p.name.as_str(), format_args!("{:?}", p.kind));
+    }
+    let _ = write!(
+        fmt_buf,
+        "];req_mono={}",
+        generics.requires_monomorphization(tcx),
+    );
+    update_tagged_str(hasher, b"GEN:", fmt_buf);
     let clauses = tcx.clauses_of(local_def_id);
     hasher.update(&(clauses.clauses.len() as u64).to_le_bytes());
     for (clause, _span) in clauses.clauses {
-        update_tagged_str(hasher, b"CL:", &format!("{clause:?}"));
+        hash_stable_tagged(hasher, b"CL:", tcx, clause);
     }
 }
 
-fn hash_codegen_fn_attrs(hasher: &mut blake3::Hasher, tcx: TyCtxt<'_>, local_def_id: LocalDefId) {
+fn hash_codegen_fn_attrs<'tcx>(
+    hasher: &mut blake3::Hasher,
+    tcx: TyCtxt<'tcx>,
+    local_def_id: LocalDefId,
+) {
     let attrs = tcx.codegen_fn_attrs(local_def_id);
-    update_tagged_str(
-        hasher,
-        b"CFA:",
-        &format!(
-            "inline={:?};flags={:?};sym={:?};link_section={:?};linkage={:?};opt={:?};patchable={:?};feats={:?}",
-            attrs.inline,
-            attrs.flags,
-            attrs.symbol_name,
-            attrs.link_section,
-            attrs.linkage,
-            attrs.optimize,
-            attrs.patchable_function_entry,
-            attrs.target_features,
-        ),
-    );
+    hash_stable_tagged(hasher, b"CFA:", tcx, attrs);
 }
 
 fn is_inline_exposed(inline: InlineAttr) -> bool {
@@ -1290,12 +1198,13 @@ fn compute_item_digest<'tcx>(
     fmt_buf.clear();
     let _ = write!(fmt_buf, "{def_kind:?}");
     update_tagged_str(&mut h, b"K:", fmt_buf);
-    update_tagged_str(&mut h, b"P:", &tcx.def_path_str(local_def_id));
+    let def_path = key.rsplit_once('#').map_or(key, |(p, _)| p);
+    update_tagged_str(&mut h, b"P:", def_path);
     h.update(&[u8::from(is_foreign)]);
 
     match def_kind {
         DefKind::Struct | DefKind::Enum | DefKind::Union => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let adt = tcx.adt_def(def_id);
             fmt_buf.clear();
             let _ = write!(fmt_buf, "{:?}", adt.repr());
@@ -1304,18 +1213,17 @@ fn compute_item_digest<'tcx>(
                 fmt_buf.clear();
                 let _ = write!(
                     fmt_buf,
-                    "{}:{}:{:?}:{:?}",
+                    "{}:{}:{:?}",
                     vidx.as_u32(),
                     variant.name,
-                    variant.discr,
                     variant.ctor_kind()
                 );
                 update_tagged_str(&mut h, b"VAR:", fmt_buf);
+                hash_stable_tagged(&mut h, b"DISCR:", tcx, &variant.discr);
                 for field in &variant.fields {
                     let fty = tcx.type_of(field.did).skip_binder();
-                    fmt_buf.clear();
-                    let _ = write!(fmt_buf, "{}:{fty:?}", field.name);
-                    update_tagged_str(&mut h, b"FLD:", fmt_buf);
+                    update_tagged_str(&mut h, b"FLDN:", field.name.as_str());
+                    hash_stable_tagged(&mut h, b"FLDT:", tcx, &fty);
                 }
             }
             let generics = tcx.generics_of(local_def_id);
@@ -1342,58 +1250,54 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::TyAlias => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"TY:", &format!("{ty:?}"));
+            hash_stable_tagged(&mut h, b"TY:", tcx, &ty);
         }
         DefKind::AssocTy => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             if tcx.defaultness(def_id).has_value() {
                 let ty = tcx.type_of(def_id).skip_binder();
-                update_tagged_str(&mut h, b"ATY:", &format!("{ty:?}"));
+                hash_stable_tagged(&mut h, b"ATY:", tcx, &ty);
             }
         }
         DefKind::OpaqueTy => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"OPQ:", &format!("{ty:?}"));
+            hash_stable_tagged(&mut h, b"OPQ:", tcx, &ty);
         }
         DefKind::ForeignTy => {
-            update_tagged_str(&mut h, b"FTY:", &tcx.def_path_str(local_def_id));
+            update_tagged_str(&mut h, b"FTY:", def_path);
         }
         DefKind::Trait | DefKind::TraitAlias => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             if def_kind == DefKind::Trait {
                 let tdef = tcx.trait_def(def_id);
-                update_tagged_str(
-                    &mut h,
-                    b"TR:",
-                    &format!("{:?}:{:?}", tdef.safety, tdef.has_auto_impl),
-                );
+                fmt_buf.clear();
+                let _ = write!(fmt_buf, "{:?}:{:?}", tdef.safety, tdef.has_auto_impl);
+                update_tagged_str(&mut h, b"TR:", fmt_buf);
                 for &assoc_did in tcx.associated_item_def_ids(def_id) {
                     update_tagged_str(&mut h, b"TA:", &tcx.def_path_str(assoc_did));
                 }
             }
         }
         DefKind::Impl { of_trait } => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             h.update(&[u8::from(of_trait)]);
             let self_ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"IMP:", &format!("{self_ty:?}"));
+            hash_stable_tagged(&mut h, b"IMP:", tcx, &self_ty);
             if of_trait {
                 let tref = tcx.impl_trait_ref(def_id).skip_binder();
-                update_tagged_str(&mut h, b"ITR:", &format!("{tref:?}"));
+                hash_stable_tagged(&mut h, b"ITR:", tcx, &tref);
             }
             for &assoc_did in tcx.associated_item_def_ids(def_id) {
                 update_tagged_str(&mut h, b"IA:", &tcx.def_path_str(assoc_did));
             }
         }
         DefKind::Fn | DefKind::AssocFn => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let sig = tcx.anonymize_bound_vars(tcx.fn_sig(def_id).skip_binder());
-            fmt_buf.clear();
-            let _ = write!(fmt_buf, "{sig:?}");
-            update_tagged_str(&mut h, b"SIG:", fmt_buf);
+            hash_stable_tagged(&mut h, b"SIG:", tcx, &sig);
             hash_codegen_fn_attrs(&mut h, tcx, local_def_id);
             let is_const = tcx.is_const_fn(def_id);
             h.update(&[u8::from(is_const)]);
@@ -1445,7 +1349,7 @@ fn compute_item_digest<'tcx>(
         }
         DefKind::Static { .. } => {
             let ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"STY:", &format!("{ty:?}"));
+            hash_stable_tagged(&mut h, b"STY:", tcx, &ty);
             hash_codegen_fn_attrs(&mut h, tcx, local_def_id);
             h.update(&[u8::from(tcx.is_mutable_static(def_id))]);
             if !is_foreign {
@@ -1458,45 +1362,43 @@ fn compute_item_digest<'tcx>(
                     );
                 }
                 if tcx.is_mir_available(def_id) {
-                    let body_digest = hash_mir_body(tcx.mir_for_ctfe(def_id));
-                    update_tagged_str(&mut h, b"SMIR:", &body_digest);
+                    hash_stable_tagged(&mut h, b"SMIR:", tcx, tcx.mir_for_ctfe(def_id));
                 }
             }
         }
         DefKind::Const | DefKind::AssocConst => {
-            hash_generics_and_clauses(&mut h, tcx, local_def_id);
+            hash_generics_and_clauses(&mut h, tcx, local_def_id, fmt_buf);
             let ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"CTY:", &format!("{ty:?}"));
+            hash_stable_tagged(&mut h, b"CTY:", tcx, &ty);
             if !is_foreign
                 && tcx.hir_maybe_body_owned_by(local_def_id).is_some()
                 && tcx.is_mir_available(def_id)
             {
-                let body_digest = hash_mir_body(tcx.mir_for_ctfe(def_id));
-                update_tagged_str(&mut h, b"CMIR:", &body_digest);
+                hash_stable_tagged(&mut h, b"CMIR:", tcx, tcx.mir_for_ctfe(def_id));
             }
         }
         DefKind::AnonConst => {
             if tcx.hir_maybe_body_owned_by(local_def_id).is_some()
                 && tcx.is_mir_available(def_id)
             {
-                let body_digest = hash_mir_body(tcx.mir_for_ctfe(def_id));
-                update_tagged_str(&mut h, b"ACMIR:", &body_digest);
+                hash_stable_tagged(&mut h, b"ACMIR:", tcx, tcx.mir_for_ctfe(def_id));
             }
         }
         DefKind::Closure | DefKind::SyntheticCoroutineBody => {
             let ty = tcx.type_of(def_id).skip_binder();
-            update_tagged_str(&mut h, b"CLTY:", &format!("{ty:?}"));
+            hash_stable_tagged(&mut h, b"CLTY:", tcx, &ty);
             if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
                 let body_digest = hash_hir_body(tcx, hir_body);
                 update_tagged_str(&mut h, b"CLMIR:", &body_digest);
             }
         }
         DefKind::GlobalAsm => {
-            let node = tcx.hir_node_by_def_id(local_def_id);
-            update_tagged_str(&mut h, b"GASM:", &format!("{node:?}"));
+            if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id) {
+                hash_stable_tagged(&mut h, b"GASM:", tcx, item);
+            }
         }
         DefKind::Use => {
-            update_tagged_str(&mut h, b"UVIS:", &format!("{:?}", tcx.visibility(def_id)));
+            hash_stable_tagged(&mut h, b"UVIS:", tcx, &tcx.visibility(def_id));
             if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
                 && let rustc_hir::ItemKind::Use(tree) = item.kind
             {
@@ -1514,7 +1416,7 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::ExternCrate => {
-            update_tagged_str(&mut h, b"ECVIS:", &format!("{:?}", tcx.visibility(def_id)));
+            hash_stable_tagged(&mut h, b"ECVIS:", tcx, &tcx.visibility(def_id));
             if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
                 && let rustc_hir::ItemKind::ExternCrate(orig, ident) = item.kind
             {
@@ -1523,14 +1425,23 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::Mod => {
-            update_tagged_str(&mut h, b"MVIS:", &format!("{:?}", tcx.visibility(def_id)));
+            hash_stable_tagged(&mut h, b"MVIS:", tcx, &tcx.visibility(def_id));
             let hir_id = tcx.local_def_id_to_hir_id(local_def_id);
             let attrs = tcx.hir_attrs(hir_id);
             let attrs_hash = if let Some((mod_path, inner_sf_start)) =
                 out_of_line_mod_info(tcx, local_def_id)
             {
                 let canon = resolve_session_path(cwd, &mod_path);
-                update_tagged_str(&mut h, b"MFILE:", &canon.to_string_lossy());
+                let rel_mod = cwd
+                    .and_then(|root| {
+                        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                        canon
+                            .strip_prefix(&root_canon)
+                            .or_else(|_| canon.strip_prefix(root))
+                            .ok()
+                    })
+                    .unwrap_or(canon.as_path());
+                update_tagged_str(&mut h, b"MFILE:", &rel_mod.to_string_lossy().replace('\\', "/"));
                 if pruned_files.is_some_and(|pf| pf.contains(&canon)) {
                     // Strip only the exact synthetic `#![allow(...)]` span prepended to the
                     // pruned leaf file; every outer attribute in the parent file (including
@@ -1557,7 +1468,7 @@ fn compute_item_digest<'tcx>(
         record_inline_dependents(tcx, key, tcx.optimized_mir(def_id), sets);
     }
 
-    let class = item_class_for_kind(def_kind);
+    let class = item_class_for_def(tcx, local_def_id, def_kind);
     format!("{class}:{}", hex_of(h.finalize().as_bytes()))
 }
 
@@ -1624,20 +1535,30 @@ fn collect_local_source_files(
 /// Computes the deterministic BLAKE3 ABI/signature/layout/inline-body fingerprint
 /// for the entire local crate.
 pub fn compute_crate_abi_fingerprint<'tcx>(tcx: TyCtxt<'tcx>) -> DeltaAbiFingerprint {
-    compute_crate_abi_fingerprint_inner(tcx, None, None)
+    rustc_middle::ty::print::with_no_trimmed_paths!(compute_crate_abi_fingerprint_inner(
+        tcx, None, None
+    ))
 }
 
 /// Computes both the crate ABI fingerprint and the `whizzler-inputs-v2` record in a
 /// single pass over `tcx.sess.file_depinfo` and `source_map()`, reading/canonicalizing
 /// each local source and tracked non-module file at most once.
 pub fn compute_driver_baseline<'tcx>(tcx: TyCtxt<'tcx>) -> (DeltaAbiFingerprint, String) {
-    let mut dep_stamps: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut local_modules: BTreeSet<PathBuf> = BTreeSet::new();
-    let fingerprint =
-        compute_crate_abi_fingerprint_inner(tcx, Some(&mut dep_stamps), Some(&mut local_modules));
-    let inputs_record =
-        render_driver_inputs_record_with_precomputed(tcx, Some(&local_modules), Some(&dep_stamps));
-    (fingerprint, inputs_record)
+    rustc_middle::ty::print::with_no_trimmed_paths!({
+        let mut dep_stamps: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut local_modules: BTreeSet<PathBuf> = BTreeSet::new();
+        let fingerprint = compute_crate_abi_fingerprint_inner(
+            tcx,
+            Some(&mut dep_stamps),
+            Some(&mut local_modules),
+        );
+        let inputs_record = render_driver_inputs_record_with_precomputed(
+            tcx,
+            Some(&local_modules),
+            Some(&dep_stamps),
+        );
+        (fingerprint, inputs_record)
+    })
 }
 
 fn compute_crate_abi_fingerprint_inner<'tcx>(
@@ -2170,11 +2091,14 @@ fn canonicalize_changed_set(changed_files: &[PathBuf]) -> HashSet<PathBuf> {
 }
 
 /// Optional fast-path state passed by `whizzlerd-v2` so the baseline sidecar is loaded
-/// only once per request and speculative body-pruned files fail closed if referenced.
+/// only once per request, speculative body-pruned files fail closed if referenced, and
+/// untouched `.rs` files already read by `PruningFileLoader` reuse their fingerprint-verified
+/// raw-byte BLAKE3 digests without re-canonicalizing or re-reading from disk.
 #[derive(Clone, Copy, Default)]
 pub struct DeltaFastContext<'a> {
     pub preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
     pub pruned_files: Option<&'a HashSet<PathBuf>>,
+    pub read_digests: Option<&'a HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
 }
 
 /// Memoizes `SourceFile::start_pos -> canonical PathBuf` so `fs::canonicalize` runs at
@@ -2281,6 +2205,7 @@ fn verify_untouched_sources_and_deps<'tcx>(
     baseline: &DeltaAbiFingerprint,
     changed: &HashSet<PathBuf>,
     cwd: Option<&Path>,
+    read_digests: Option<&HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
 ) -> Result<usize, DeltaFallbackReason> {
     // 1. Verify every local source file known to the current session existed in baseline,
     //    and every baseline source file outside `changed` is still byte-identical on disk.
@@ -2306,7 +2231,7 @@ fn verify_untouched_sources_and_deps<'tcx>(
         if changed.contains(p) {
             continue;
         }
-        let current_digest = match crate::pruning_loader::cached_file_blake3_or_hash(p) {
+        let current_digest = match crate::pruning_loader::verify_or_hash_file_blake3(p, read_digests) {
             Ok((sz, h)) => format!("{sz}:{h}"),
             Err(_) => "absent".to_string(),
         };
@@ -2364,6 +2289,7 @@ fn collect_changed_file_delta<'tcx>(
     changed: &HashSet<PathBuf>,
     allow_new_private_helpers: bool,
     pruned_files: Option<&HashSet<PathBuf>>,
+    read_digests: Option<&HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
 ) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>), DeltaFallbackReason> {
     let cwd = std::env::current_dir().ok();
     let crate_sym = tcx.crate_name(LOCAL_CRATE);
@@ -2382,7 +2308,8 @@ fn collect_changed_file_delta<'tcx>(
         )));
     }
 
-    let dep_count = verify_untouched_sources_and_deps(tcx, baseline, changed, cwd.as_deref())?;
+    let dep_count =
+        verify_untouched_sources_and_deps(tcx, baseline, changed, cwd.as_deref(), read_digests)?;
 
     let all_defs = collect_all_local_defs(tcx);
     let mut sf_cache = SourceFileCache::new(tcx, cwd.as_deref());
@@ -2402,7 +2329,7 @@ fn collect_changed_file_delta<'tcx>(
             )));
         };
         let def_kind = tcx.def_kind(local_def_id);
-        let expected_class = item_class_for_kind(def_kind);
+        let expected_class = item_class_for_def(tcx, local_def_id, def_kind);
         if item_class_of(base_h) != expected_class {
             return Err(DeltaFallbackReason::SignatureChanged(format!(
                 "item kind class changed for `{key}`"
@@ -2504,9 +2431,45 @@ fn collect_changed_file_delta<'tcx>(
     }
 
     if untouched_count + changed_in_baseline + dep_count != baseline.items.len() {
-        return Err(DeltaFallbackReason::SignatureChanged(
-            "one or more baseline items were removed since baseline".to_string(),
-        ));
+        // Under speculative body pruning (`pruned_files.is_some()`), replacing function
+        // bodies in untouched files with `loop {}` omits nested `ITEM_CLASS_MONO` closures /
+        // coroutines inside those pruned bodies. Allow missing baseline keys ONLY when every
+        // absent key is `ITEM_CLASS_MONO`; any missing `sig:` or `layout:` item fails closed.
+        let mut only_pruned_mono_missing = false;
+        let mut missing_sample: Vec<String> = Vec::new();
+        if pruned_files.is_some()
+            && untouched_count + changed_in_baseline + dep_count < baseline.items.len()
+        {
+            let mut present: FxHashSet<String> =
+                FxHashSet::with_capacity_and_hasher(all_defs.len(), Default::default());
+            for &def_id in &all_defs {
+                present.insert(canonical_item_key(tcx, def_id));
+            }
+            only_pruned_mono_missing = true;
+            for (k, v) in &baseline.items {
+                if k.starts_with("dep:")
+                    || present.contains(k)
+                    || item_class_of(v) == ITEM_CLASS_MONO
+                {
+                    continue;
+                }
+                only_pruned_mono_missing = false;
+                if missing_sample.len() < 4 {
+                    missing_sample.push(format!("{k} ({})", item_class_of(v)));
+                }
+            }
+        }
+        if !only_pruned_mono_missing {
+            let detail = if missing_sample.is_empty() {
+                "one or more baseline items were removed since baseline".to_string()
+            } else {
+                format!(
+                    "one or more baseline items were removed since baseline: {}",
+                    missing_sample.join(", ")
+                )
+            };
+            return Err(DeltaFallbackReason::SignatureChanged(detail));
+        }
     }
 
     let mut dirty_keys: Vec<String> = Vec::new();
@@ -2658,8 +2621,14 @@ fn collect_dirty_instances<'tcx>(
         ))
     })?;
 
-    let (instances, _syms, _new_defs) =
-        collect_changed_file_delta(tcx, baseline, &changed, false, fast_ctx.pruned_files)?;
+    let (instances, _syms, _new_defs) = collect_changed_file_delta(
+        tcx,
+        baseline,
+        &changed,
+        false,
+        fast_ctx.pruned_files,
+        fast_ctx.read_digests,
+    )?;
     if instances.is_empty() {
         return Err(DeltaFallbackReason::NoDirtyFunctions);
     }
@@ -3041,6 +3010,63 @@ pub fn save_driver_inputs_record(path: &Path, content: &str) -> Result<(), Strin
     save_sidecar_bytes_with(path, content.as_bytes(), |f, bytes| f.write_all(bytes))
 }
 
+/// Staged driver delta baseline computed while `TyCtxt` is live and persisted after
+/// linking writes `artifact` to disk. Shared by `whizzlerd-v2` and direct `rustc`
+/// (`WHIZZLER_DELTA_BASELINE`) invocations.
+pub struct PendingDriverBaseline {
+    pub artifact: PathBuf,
+    pub fingerprint: DeltaAbiFingerprint,
+    pub json_suffix: Vec<u8>,
+    pub inputs_record: String,
+}
+
+impl PendingDriverBaseline {
+    /// Captures the crate ABI fingerprint and inputs record while `tcx` is live.
+    pub fn capture<'tcx>(tcx: TyCtxt<'tcx>, artifact: PathBuf) -> Self {
+        let (fingerprint, inputs_record) = compute_driver_baseline(tcx);
+        let json_suffix = fingerprint.to_json_suffix_bytes();
+        Self {
+            artifact,
+            fingerprint,
+            json_suffix,
+            inputs_record,
+        }
+    }
+
+    /// Removes any pre-existing baseline/delta sidecars for `self.artifact` before
+    /// linking rewrites the artifact on disk.
+    pub fn invalidate_existing(&self) {
+        for suffix in [
+            DRIVER_ABI_SUFFIX,
+            DRIVER_INPUTS_SUFFIX,
+            DRIVER_DELTA_OBJ_SUFFIX,
+            DRIVER_DELTA_ROOTS_SUFFIX,
+        ] {
+            let _ = invalidate_delta_abi_sidecar(&driver_sidecar_path(&self.artifact, suffix));
+        }
+    }
+
+    /// Binds the staged baseline to `self.artifact` and writes `<leaf>.whizzler-abi`
+    /// and `<leaf>.whizzler-inputs` atomically. On any error, removes both sidecars so
+    /// no stale baseline can remain.
+    pub fn persist(mut self) -> Result<(), String> {
+        let abi_path = driver_sidecar_path(&self.artifact, DRIVER_ABI_SUFFIX);
+        let inputs_path = driver_sidecar_path(&self.artifact, DRIVER_INPUTS_SUFFIX);
+        self.fingerprint
+            .bind_artifacts(std::slice::from_ref(&self.artifact))
+            .and_then(|()| {
+                self.fingerprint
+                    .save_to_path_with_suffix(&abi_path, &self.json_suffix)
+            })
+            .and_then(|()| save_driver_inputs_record(&inputs_path, &self.inputs_record))
+            .map_err(|e| {
+                let _ = invalidate_delta_abi_sidecar(&abi_path);
+                let _ = invalidate_delta_abi_sidecar(&inputs_path);
+                e
+            })
+    }
+}
+
 /// Driver-orchestrated delta compilation for `whizzler-cargo-driver`'s `hotedit`/`splice`
 /// fast-edit path (`delta_rlib` mode).
 ///
@@ -3148,7 +3174,14 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
     let crate_name = tcx.crate_name(LOCAL_CRATE).as_str().to_string();
 
     let (root_instances, root_symbol_names, new_local_defs) = if !changed.is_empty() {
-        collect_changed_file_delta(tcx, baseline, &changed, true, fast_ctx.pruned_files)?
+        collect_changed_file_delta(
+            tcx,
+            baseline,
+            &changed,
+            true,
+            fast_ctx.pruned_files,
+            fast_ctx.read_digests,
+        )?
     } else {
         // Warm Cargo incremental rlib rebuild without explicit `changed_files`: perform full
         // crate ABI verification (never runs under speculative body pruning).
@@ -3253,46 +3286,50 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
             }
         }
         if dirty_keys.is_empty() {
-            return Err(DeltaFallbackReason::NoDirtyFunctions);
-        }
-        let dirty_set: BTreeSet<String> = dirty_keys.iter().cloned().collect();
-        let mut added: BTreeSet<String> = BTreeSet::new();
-        for key in &dirty_keys {
-            let Some(dependents) = baseline.inline_dependents.get(key) else {
-                continue;
-            };
-            for dep in dependents {
-                if dirty_set.contains(dep) || added.contains(dep) {
+            // Newly added unreferenced private helpers, comment/whitespace edits, or
+            // reverts to baseline leave every existing body and ABI item unchanged:
+            // match `collect_changed_file_delta` and take the 0-root fast path below.
+            (Vec::new(), Vec::new(), new_local_defs)
+        } else {
+            let dirty_set: BTreeSet<String> = dirty_keys.iter().cloned().collect();
+            let mut added: BTreeSet<String> = BTreeSet::new();
+            for key in &dirty_keys {
+                let Some(dependents) = baseline.inline_dependents.get(key) else {
                     continue;
-                }
-                let Some(&dep_def) = key_to_def.get(dep) else {
-                    return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
-                        "inline dependent `{dep}` of `{key}` is not a local item"
-                    )));
                 };
-                if !is_delta_eligible_fn(tcx, dep_def) {
-                    return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
-                        "inline dependent `{}` of `{key}` is not a delta-eligible function body",
-                        tcx.def_path_str(dep_def)
-                    )));
-                }
-                added.insert(dep.clone());
-                if added.len() > MAX_INLINE_FANOUT {
-                    return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
-                        "more than {MAX_INLINE_FANOUT} clean callers inline dirty bodies"
-                    )));
+                for dep in dependents {
+                    if dirty_set.contains(dep) || added.contains(dep) {
+                        continue;
+                    }
+                    let Some(&dep_def) = key_to_def.get(dep) else {
+                        return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
+                            "inline dependent `{dep}` of `{key}` is not a local item"
+                        )));
+                    };
+                    if !is_delta_eligible_fn(tcx, dep_def) {
+                        return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
+                            "inline dependent `{}` of `{key}` is not a delta-eligible function body",
+                            tcx.def_path_str(dep_def)
+                        )));
+                    }
+                    added.insert(dep.clone());
+                    if added.len() > MAX_INLINE_FANOUT {
+                        return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
+                            "more than {MAX_INLINE_FANOUT} clean callers inline dirty bodies"
+                        )));
+                    }
                 }
             }
+            let mut instances = Vec::with_capacity(dirty_keys.len() + added.len());
+            let mut syms = Vec::with_capacity(dirty_keys.len() + added.len());
+            for key in dirty_keys.iter().chain(added.iter()) {
+                let def = key_to_def[key];
+                let inst = Instance::mono(tcx, def.to_def_id());
+                syms.push(tcx.symbol_name(inst).name.to_string());
+                instances.push(inst);
+            }
+            (instances, syms, new_local_defs)
         }
-        let mut instances = Vec::with_capacity(dirty_keys.len() + added.len());
-        let mut syms = Vec::with_capacity(dirty_keys.len() + added.len());
-        for key in dirty_keys.iter().chain(added.iter()) {
-            let def = key_to_def[key];
-            let inst = Instance::mono(tcx, def.to_def_id());
-            syms.push(tcx.symbol_name(inst).name.to_string());
-            instances.push(inst);
-        }
-        (instances, syms, new_local_defs)
     };
 
     if root_instances.is_empty() {
@@ -3976,6 +4013,16 @@ mod tests {
 
         let decoded = DeltaAbiFingerprint::from_json_str(&streamed).expect("roundtrip decode");
         assert_eq!(decoded, fp);
+
+        // Verify pre-serialized suffix save matches `to_json_string` byte-for-byte.
+        let dir = scratch_dir("suffix_json");
+        let suffix_path = dir.join("sidecar.json");
+        let suffix = fp.to_json_suffix_bytes();
+        fp.save_to_path_with_suffix(&suffix_path, &suffix)
+            .expect("save with suffix");
+        let saved = fs::read_to_string(&suffix_path).expect("read saved suffix json");
+        assert_eq!(saved, expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3990,6 +4037,399 @@ mod tests {
         let (sz2, b2, f2) = hash_file_blake3_and_fnv1a(&file).unwrap();
         assert_eq!((sz1, b1, f1), (sz2, b2, f2));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_rustc_sysroot() -> String {
+        std::process::Command::new(
+            std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc")),
+        )
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .expect("resolve sysroot")
+    }
+
+    #[test]
+    fn item_digests_survive_def_index_shifts_and_reject_real_changes() {
+        extern crate rustc_interface;
+        use rustc_driver::{Callbacks, Compilation};
+        use rustc_interface::interface;
+
+        let sysroot = test_rustc_sysroot();
+        let dir = scratch_dir("def_index_stability");
+        let incr_dir = dir.join("incr");
+        let src = dir.join("lib.rs");
+        let out_rlib = dir.join("librepro.rlib");
+        fs::write(&out_rlib, b"stand-in baseline rlib").unwrap();
+
+        let base_src = r#"
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run { pub count: u32, pub added: bool, pub removed: bool }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change<V> { pub value: V, pub count: u32, pub added: bool, pub removed: bool }
+
+#[repr(u8)]
+pub enum ExplicitDiscr { A = 1, B = 2 }
+
+pub(crate) mod inner {
+    #[allow(dead_code)]
+    pub(crate) fn helper(x: u64) -> u64 { x + 1 }
+}
+
+pub fn build_changes<'a, T: ?Sized, V>(
+    runs: &[Run],
+    old_tokens: &[&'a T],
+    new_tokens: &[&'a T],
+    join: impl Fn(&[&'a T]) -> V,
+) -> Vec<Change<V>> {
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    runs.iter()
+        .map(|run| {
+            let count = run.count as usize;
+            let value = if run.removed {
+                let value = join(&old_tokens[old_pos..old_pos + count]);
+                old_pos += count;
+                value
+            } else {
+                let value = join(&new_tokens[new_pos..new_pos + count]);
+                new_pos += count;
+                if !run.added {
+                    old_pos += count;
+                }
+                value
+            };
+            Change { value, count: run.count, added: run.added, removed: run.removed }
+        })
+        .collect()
+}
+
+pub fn takes_fn_ptr(f: fn(&str) -> usize, s: &str) -> usize { f(s) }
+pub struct WithFnPtr { pub cb: fn(&str) -> usize }
+pub type FnAlias = fn(&str) -> usize;
+pub fn has_closure(xs: &[u64]) -> Vec<u64> { xs.iter().map(|x| x + 1).collect() }
+pub fn rpit<'a>(xs: &'a [u64]) -> impl Iterator<Item = &'a u64> + 'a { xs.iter() }
+pub async fn async_helper(s: &str) -> usize { s.len() }
+pub trait MyTrait {
+    type Assoc;
+    fn call(&self, cb: impl Fn(&str));
+}
+impl MyTrait for Run {
+    type Assoc = fn(&str) -> usize;
+    fn call(&self, cb: impl Fn(&str)) { cb("ok"); }
+}
+pub const MY_CONST: usize = 42;
+pub static MY_STATIC: u64 = 123;
+"#;
+
+        enum Mode {
+            RecordDriverBaseline(PathBuf),
+            DriverDelta { rlib: PathBuf, changed: Vec<PathBuf> },
+        }
+
+        struct Probe {
+            mode: Mode,
+            fp: Option<DeltaAbiFingerprint>,
+            delta_res: Option<Result<DeltaCompileReport, DeltaFallbackReason>>,
+        }
+        impl Callbacks for Probe {
+            fn after_analysis<'tcx>(
+                &mut self,
+                _compiler: &interface::Compiler,
+                tcx: TyCtxt<'tcx>,
+            ) -> Compilation {
+                match &self.mode {
+                    Mode::RecordDriverBaseline(rlib) => {
+                        let pending = PendingDriverBaseline::capture(tcx, rlib.clone());
+                        self.fp = Some(pending.fingerprint.clone());
+                        pending.persist().expect("persist baseline");
+                    }
+                    Mode::DriverDelta { rlib, changed } => {
+                        self.fp = Some(compute_crate_abi_fingerprint(tcx));
+                        self.delta_res = Some(compile_driver_rlib_delta(tcx, rlib, changed));
+                    }
+                }
+                Compilation::Stop
+            }
+        }
+
+        let run_probe = |source: &str, extra: &[String], mode: Mode| -> Probe {
+            fs::write(&src, source).unwrap();
+            let mut args = vec![
+                "rustc".to_string(),
+                "--crate-type=lib".to_string(),
+                "--crate-name=repro_diff".to_string(),
+                "--edition=2024".to_string(),
+                "--sysroot".to_string(),
+                sysroot.clone(),
+            ];
+            args.extend(extra.iter().cloned());
+            args.extend([
+                src.to_str().unwrap().to_string(),
+                "-o".to_string(),
+                out_rlib.to_str().unwrap().to_string(),
+            ]);
+            let mut p = Probe {
+                mode,
+                fp: None,
+                delta_res: None,
+            };
+            let st = rustc_driver::catch_with_exit_code(|| {
+                rustc_driver::compiler_entrypoint(&args, &mut p);
+            });
+            assert_eq!(st, std::process::ExitCode::SUCCESS);
+            p
+        };
+
+        // 1. Record baseline WITH `-C incremental=<incr_dir>` (matching cold debug builds).
+        let incr_args = vec!["-C".to_string(), format!("incremental={}", incr_dir.display())];
+        let base_probe = run_probe(
+            base_src,
+            &incr_args,
+            Mode::RecordDriverBaseline(out_rlib.clone()),
+        );
+        let base_fp = base_probe.fp.unwrap();
+
+        // 2. Append a dead private leaf fn at the bottom WITHOUT `-C incremental`
+        //    (mirrors `hotedit` speculative/non-incremental delta compile on `omp-diff`).
+        let appended_src = format!(
+            "{base_src}\n#[allow(dead_code)]\nfn __wz_bench_leaf_1(x: u64) -> u64 {{ x.wrapping_add(1) }}\n"
+        );
+        let p_append = run_probe(
+            &appended_src,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        );
+        let append_fp = p_append.fp.unwrap();
+        for (k, v1) in &base_fp.items {
+            assert_eq!(
+                append_fp.items.get(k),
+                Some(v1),
+                "appended dead leaf fn must not alter digest of existing item `{k}`"
+            );
+        }
+        let append_report = p_append
+            .delta_res
+            .unwrap()
+            .expect("appended dead leaf fn must succeed as 0-root delta hit");
+        assert!(append_report.dirty_symbols.is_empty());
+        assert!(append_report.object_path.is_none());
+
+        // 3. Prepend a dead private leaf fn at the TOP of the file (shifting every line & DefIndex).
+        let prepended_src = format!(
+            "#[allow(dead_code)]\nfn __wz_bench_leaf_0(x: u64) -> u64 {{ x.wrapping_add(1) }}\n{base_src}"
+        );
+        let p_prepend = run_probe(
+            &prepended_src,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        );
+        let prepend_fp = p_prepend.fp.unwrap();
+        for (k, v1) in &base_fp.items {
+            assert_eq!(
+                prepend_fp.items.get(k),
+                Some(v1),
+                "prepended dead leaf fn must not alter digest of existing item `{k}`"
+            );
+        }
+        let prepend_report = p_prepend
+            .delta_res
+            .unwrap()
+            .expect("prepended dead leaf fn must succeed as 0-root delta hit");
+        assert!(prepend_report.dirty_symbols.is_empty());
+        assert!(prepend_report.object_path.is_none());
+
+        // 4. Revert back to baseline bytes -> still a clean 0-root delta hit.
+        let p_revert = run_probe(
+            base_src,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        );
+        let revert_report = p_revert
+            .delta_res
+            .unwrap()
+            .expect("revert to baseline must succeed as 0-root delta hit");
+        assert!(revert_report.dirty_symbols.is_empty());
+        assert!(revert_report.object_path.is_none());
+
+        // 5. Real APIT trait clause change (`Fn` -> `FnMut`) MUST still fail closed.
+        let changed_clause = base_src.replace(
+            "join: impl Fn(&[&'a T]) -> V,",
+            "mut join: impl FnMut(&[&'a T]) -> V,",
+        );
+        let res_clause = run_probe(
+            &changed_clause,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        )
+        .delta_res
+        .unwrap();
+        assert!(
+            matches!(res_clause, Err(DeltaFallbackReason::SignatureChanged(_))),
+            "expected SignatureChanged for APIT clause change, got {res_clause:?}"
+        );
+
+        // 6. Real nested fn-ptr signature change MUST still fail closed.
+        let changed_fn_ptr = base_src.replace(
+            "pub fn takes_fn_ptr(f: fn(&str) -> usize, s: &str) -> usize { f(s) }",
+            "pub fn takes_fn_ptr(f: fn(&[u8]) -> usize, s: &str) -> usize { f(s.as_bytes()) }",
+        );
+        let res_fn_ptr = run_probe(
+            &changed_fn_ptr,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        )
+        .delta_res
+        .unwrap();
+        assert!(
+            matches!(res_fn_ptr, Err(DeltaFallbackReason::SignatureChanged(_))),
+            "expected SignatureChanged for nested fn-ptr change, got {res_fn_ptr:?}"
+        );
+
+        // 7. Real explicit enum discriminant value change MUST still fail closed.
+        let changed_discr = base_src.replace("B = 2", "B = 3");
+        let res_discr = run_probe(
+            &changed_discr,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        )
+        .delta_res
+        .unwrap();
+        assert!(
+            matches!(res_discr, Err(DeltaFallbackReason::LayoutChanged(_))),
+            "expected LayoutChanged for enum discriminant change, got {res_discr:?}"
+        );
+
+        // 8. Real generic function body edit MUST still fail closed.
+        let changed_generic_body = base_src.replace("let mut old_pos = 0usize;", "let mut old_pos = 1usize;");
+        let res_generic_body = run_probe(
+            &changed_generic_body,
+            &[],
+            Mode::DriverDelta {
+                rlib: out_rlib.clone(),
+                changed: vec![src.clone()],
+            },
+        )
+        .delta_res
+        .unwrap();
+        assert!(
+            matches!(res_generic_body, Err(DeltaFallbackReason::SignatureChanged(_))),
+            "expected SignatureChanged for generic body edit, got {res_generic_body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_rustc_delta_baseline_env_records_sidecars_and_respects_hook() {
+        extern crate rustc_interface;
+        use rustc_driver::Callbacks;
+        use rustc_interface::interface;
+        use std::sync::atomic::AtomicUsize;
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let sysroot = test_rustc_sysroot();
+        let dir = scratch_dir("direct_rustc_baseline");
+        let src = dir.join("lib.rs");
+        let out_rlib = dir.join("libdirect_base.rlib");
+        fs::write(&src, "pub fn answer() -> u64 { 42 }\n").unwrap();
+
+        struct DirectBackendCallbacks;
+        impl Callbacks for DirectBackendCallbacks {
+            fn config(&mut self, config: &mut interface::Config) {
+                config.make_codegen_backend =
+                    Some(Box::new(|_sess| Box::new(WzCodegenBackend::new())));
+            }
+        }
+
+        let run_rustc = |artifact_out: &Path| {
+            let args = vec![
+                "rustc".to_string(),
+                "--crate-type=rlib".to_string(),
+                "--crate-name=direct_base".to_string(),
+                "--edition=2024".to_string(),
+                "--sysroot".to_string(),
+                sysroot.clone(),
+                src.to_str().unwrap().to_string(),
+                "-o".to_string(),
+                artifact_out.to_str().unwrap().to_string(),
+            ];
+            let mut cb = DirectBackendCallbacks;
+            let st = rustc_driver::catch_with_exit_code(|| {
+                rustc_driver::compiler_entrypoint(&args, &mut cb);
+            });
+            assert_eq!(st, std::process::ExitCode::SUCCESS);
+        };
+
+        let prev = std::env::var_os(crate::driver::DELTA_BASELINE_ENV);
+        // SAFETY: guarded by `ENV_LOCK` for the duration of this test.
+        unsafe {
+            std::env::set_var(crate::driver::DELTA_BASELINE_ENV, &out_rlib);
+        }
+        run_rustc(&out_rlib);
+
+        let abi_path = driver_sidecar_path(&out_rlib, DRIVER_ABI_SUFFIX);
+        let inputs_path = driver_sidecar_path(&out_rlib, DRIVER_INPUTS_SUFFIX);
+        assert!(abi_path.is_file(), "expected direct baseline ABI sidecar at {}", abi_path.display());
+        assert!(inputs_path.is_file(), "expected direct baseline inputs sidecar at {}", inputs_path.display());
+
+        let loaded = DeltaAbiFingerprint::load_from_path(&abi_path).expect("load direct ABI baseline");
+        assert_eq!(loaded.crate_name, "direct_base");
+        loaded.verify_artifacts().expect("direct baseline must bind freshly linked rlib");
+        let inputs_text = fs::read_to_string(&inputs_path).expect("read inputs sidecar");
+        assert!(inputs_text.starts_with("whizzler-inputs-v2\n"));
+        assert!(inputs_text.contains("lib.rs"));
+
+        // Verify an installed `post_codegen_tcx_hook` takes precedence and suppresses
+        // the direct `WHIZZLER_DELTA_BASELINE` path.
+        let out_rlib2 = dir.join("libdirect_base_hooked.rlib");
+        let hook_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let hook_calls_clone = std::sync::Arc::clone(&hook_calls);
+        // SAFETY: guarded by `ENV_LOCK`.
+        unsafe {
+            std::env::set_var(crate::driver::DELTA_BASELINE_ENV, &out_rlib2);
+        }
+        crate::driver::set_post_codegen_tcx_hook(move |_tcx| {
+            hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        run_rustc(&out_rlib2);
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !driver_sidecar_path(&out_rlib2, DRIVER_ABI_SUFFIX).exists(),
+            "direct baseline must not run when post_codegen_tcx_hook is installed"
+        );
+
+        // Restore original env var.
+        // SAFETY: guarded by `ENV_LOCK`.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(crate::driver::DELTA_BASELINE_ENV, v),
+                None => std::env::remove_var(crate::driver::DELTA_BASELINE_ENV),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -105,6 +105,7 @@ impl Tree {
             pinned: pins.iter().map(|f| (f.clone(), SourceStamp::of(f))).collect(),
             gears,
             open_packages: open.iter().map(|p| p.to_path_buf()).collect(),
+            open_scripts: Vec::new(),
             env_seen: vec![("GEAR_MODE".into(), Some("fast".into()))],
         }
         .write(&self.delta_dir)
@@ -134,6 +135,15 @@ impl Tree {
         std::fs::create_dir_all(abi.parent().unwrap()).unwrap();
         std::fs::write(&abi, b"abi").unwrap();
         let base_stamps: BTreeMap<PathBuf, SourceStamp> = sources.iter().map(|p| (p.to_path_buf(), SourceStamp::of(p).unwrap())).collect();
+        let mut macro_hashes = BTreeMap::new();
+        for p in sources {
+            if p.extension().is_some_and(|e| e == "rs")
+                && let Ok(src) = std::fs::read_to_string(p)
+                && let Ok(Some(digest)) = modweb::macro_definitions_digest(&src)
+            {
+                macro_hashes.insert(p.to_path_buf(), digest);
+            }
+        }
         Recipe {
             rlib: rlib.to_path_buf(),
             depinfo: None,
@@ -150,6 +160,7 @@ impl Tree {
             rlib_stamp: inode_stamp(rlib),
             abi_stamp: inode_stamp(&abi),
             env_deps: vec![("GEAR_MODE".into(), Some("fast".into()))],
+            macro_hashes,
         }
         .write()
         .unwrap();
@@ -773,22 +784,21 @@ fn hotedit_compiles_in_full_when_a_file_outside_the_modules_changed() {
 }
 
 #[test]
-fn hotedit_shapes_cold_workspace_executables_and_test_harnesses_incrementally() {
+fn hotedit_shapes_cold_workspace_executables_and_test_harnesses_without_incremental() {
     let tree = Tree::new("shape-cold-exe");
     let bin_args = rustc_words(&tree, "bin", &[]);
     let exe = tree.shelf.join("deps").join(format!("gear-1{}", std::env::consts::EXE_SUFFIX));
-    let expected_inc = format!("-Cincremental={}", tree.shelf.join("incremental").display());
     let fresh_env = unit_env(&tree, true);
     let shaped = shape_request(&ask(&tree, &bin_args, &fresh_env));
     assert_eq!(shaped.delta_rlib.as_deref(), Some(exe.as_path()));
     assert!(
-        shaped.args.iter().any(|a| a == &expected_inc),
-        "cold workspace executables seed -Cincremental so Cargo fallback builds stay incremental"
+        !shaped.args.iter().any(|a| a.starts_with("-Cincremental=")),
+        "cold workspace executables skip -Cincremental overhead while still recording delta_rlib baselines"
     );
-    assert_eq!(shaped.env.text(names::SPLICE_COLD), None);
+    assert_eq!(shaped.env.text(names::SPLICE_COLD), Some("1"));
     assert_eq!(shaped.env.text(SPLICE_HARNESS_ENV), None);
 
-    // A `--test` harness (no `--crate-type bin`) also seeds `-Cincremental` on cold builds.
+    // A `--test` harness (no `--crate-type bin`) also skips `-Cincremental` on cold builds.
     let mut harness_args: Vec<String> = [
         "--crate-name",
         "gear",
@@ -808,8 +818,8 @@ fn hotedit_shapes_cold_workspace_executables_and_test_harnesses_incrementally() 
     let shaped_harness = shape_request(&ask(&tree, &harness_args, &fresh_env));
     assert_eq!(shaped_harness.delta_rlib.as_deref(), Some(harness_exe.as_path()));
     assert_eq!(shaped_harness.env.text(SPLICE_HARNESS_ENV), Some("1"));
-    assert_eq!(shaped_harness.env.text(names::SPLICE_COLD), None);
-    assert!(shaped_harness.args.iter().any(|a| a == &expected_inc));
+    assert_eq!(shaped_harness.env.text(names::SPLICE_COLD), Some("1"));
+    assert!(!shaped_harness.args.iter().any(|a| a.starts_with("-Cincremental=")));
 }
 
 #[test]
@@ -860,6 +870,7 @@ fn hotedit_supports_test_no_run_harnesses_and_rejects_doc_or_runner_args() {
         pinned: vec![(tree.ws.join("Cargo.toml"), SourceStamp::of(&tree.ws.join("Cargo.toml")))],
         gears: vec![HotGear { role: GearRole::Bin, name: "gear".into(), outputs: vec![harness.clone()], inputs: vec![0] }],
         open_packages: vec![],
+        open_scripts: vec![],
         env_seen: vec![("GEAR_MODE".into(), Some("fast".into()))],
     }
     .write(&tree.delta_dir)
@@ -1110,19 +1121,31 @@ fn delta_sink_strict_filtering_fails_closed_on_unexpected_stderr() {
     let mut sink = DeltaSink { diagnostics: 0, last_trace: None, artifact_lines: Vec::new(), echo_trace: false };
     sink.stderr_line(b"\n");
     sink.stderr_line(b"[whizzler-delta] hit: 1 fn\n");
+    sink.stderr_line(b"[whizzler-v2] delta-cache warm\n");
+    sink.stderr_line(b"[wz-mir] pruned 12 items\n");
     sink.stderr_line(b"{\"$message_type\":\"artifact\",\"artifact\":\"rg.d\",\"emit\":\"dep-info\"}\n");
     sink.stderr_line(b"{ \"$message_type\" : \"artifact\" , \"artifact\" : \"rg\" , \"emit\" : \"link\" }\n");
+    sink.stderr_line(b"{\"$message_type\":\"future_incompat\",\"future_incompat_report\":[]}\n");
     sink.stderr_line(b"{\"lint_level\":\"allow\",\"unused_extern_names\":[]}\n");
+    // Non-error warnings, notes, and help diagnostics must NOT falsely abort splices.
+    sink.stderr_line(b"warning: unused variable `x`\n");
+    sink.stderr_line(b"note: `#[warn(unused_variables)]` on by default\n");
+    sink.stderr_line(b"help: if this is intentional, prefix it with an underscore\n");
+    sink.stderr_line(b"{\"$message_type\":\"diagnostic\",\"level\":\"warning\",\"message\":\"unused variable\"}\n");
+    sink.stderr_line(b"{\"$message_type\":\"diagnostic\",\"level\":\"note\",\"message\":\"some note\"}\n");
     assert_eq!(sink.diagnostics, 0);
     assert_eq!(sink.artifact_lines.len(), 2);
     assert_eq!(sink.last_trace.as_deref(), Some("hit: 1 fn"));
 
     for rejected in [
-        &b"warning: unused variable `x`\n"[..],
+        &b"error[E0308]: mismatched types\n"[..],
+        &b"error: aborting due to 1 previous error\n"[..],
+        &b"{\"$message_type\":\"diagnostic\",\"level\":\"error\",\"message\":\"oops\"}\n"[..],
         &b"{\"$message_type\":\"diagnostic\",\"message\":\"oops\"}\n"[..],
         &b"{ \"$message_type\" : \"diagnostic\" , \"message\" : \"spaced\" }\n"[..],
         &b"{\"lint_level\":\"warn\",\"unused_extern_names\":[\"foo\"]}\n"[..],
         &b"{\"unexpected\":true}\n"[..],
+        &b"unexpected raw panic output\n"[..],
     ] {
         let before = sink.diagnostics;
         sink.stderr_line(rejected);
@@ -1270,11 +1293,15 @@ fn in_cargo_exe_splice_preflight_validates_all_safety_invariants() {
     assert_eq!(ready.artifact, tree.exe);
     assert_eq!(ready.changed_files, vec![tree.main_rs.clone()]);
 
-    // Non-incremental or cold (`TREE_FRESH`) units must never splice.
-    assert!(prepare_in_cargo_exe_splice(&ask_with(&tree, &base_args, &env, &plugin_file), &knobs).is_none(), "non-incremental rejected");
+    // Non-incremental warm executables (e.g. `CI=1` / `CARGO_INCREMENTAL=0`) still splice;
+    // cold (`TREE_FRESH` or `TREE_COLD`) units must never splice.
+    assert!(prepare_in_cargo_exe_splice(&ask_with(&tree, &base_args, &env, &plugin_file), &knobs).is_some(), "non-incremental warm exe allowed");
     let mut cold_env = env.clone();
     cold_env.set(names::TREE_FRESH, "1");
     assert!(prepare_in_cargo_exe_splice(&ask_with(&tree, &warm_args, &cold_env, &plugin_file), &knobs).is_none(), "TREE_FRESH rejected");
+    let mut cold_only_env = env.clone();
+    cold_only_env.set(names::TREE_COLD, "1");
+    assert!(prepare_in_cargo_exe_splice(&ask_with(&tree, &warm_args, &cold_only_env, &plugin_file), &knobs).is_none(), "TREE_COLD rejected");
 
     // Fail-closed setup_print, engine_id, plugin, and bin.setup checks.
     let mut missing_setup = env.clone();
@@ -1586,4 +1613,166 @@ fn spoofed_same_size_mtime_invalidates_matching_fingerprints_on_fallback() {
         "user source file mtime must NEVER be mutated"
     );
     assert_eq!(std::fs::read(&tree.main_rs).unwrap(), same_len_bytes);
+}
+
+#[test]
+fn revert_to_baseline_restores_pristine_snapshot_without_compile_and_advances_state() {
+    let tree = Tree::new("revert-pristine");
+    let ctx = tree.ctx(Knobs::default());
+    let plan = tree.plan();
+    let orig_bytes = std::fs::read(&tree.lib_rs).unwrap();
+
+    tree.record_baseline("gear", &tree.rlib, &[&tree.lib_rs]);
+    tree.record_link(Some("app"));
+    tree.record_build();
+
+    // Simulate a previous patched edit: binary on disk carries patched bytes, a live
+    // delta object exists, and hot-state.json was advanced to the edited source stamp.
+    tree.touch(&tree.lib_rs, "pub fn v() -> u32 { 999 }\n");
+    let delta = image::delta_sidecars(&tree.rlib);
+    std::fs::write(&delta.object, b"patched-obj").unwrap();
+    std::fs::write(&delta.roots, b"v\n").unwrap();
+    let edited_state = HotState::read(&tree.delta_dir).unwrap();
+    advance_hot_state_after_patch(&tree.delta_dir, &edited_state, &[0]);
+
+    // Overwrite published exe + uplift with simulated patched bytes and update ticket stamp.
+    std::fs::write(&tree.exe, b"patched-exe").unwrap();
+    let _ = publish_twin(&tree.exe, &tree.uplift());
+    let mut ticket = SpliceTicket::parse(&std::fs::read_to_string(image::fast_bin_path(&tree.exe)).unwrap()).unwrap();
+    ticket.stamp = inode_stamp(&tree.exe);
+    ticket.write().unwrap();
+
+    // While still on the edited bytes, hot-state matches -> Unchanged (no redundant re-patch).
+    let cue = HotCue { shape: Some("shape-1".into()), started: SystemTime::now() };
+    assert_eq!(attempt(&ctx, &plan, &cue), HotOutcome::Unchanged);
+
+    // Revert lib.rs back to original bytes -> attempt restores pristine snapshot ("exe")
+    // with ZERO daemon compile_delta, removes delta sidecars, and returns Patched!
+    tree.touch(&tree.lib_rs, std::str::from_utf8(&orig_bytes).unwrap());
+    assert_eq!(attempt(&ctx, &plan, &cue), HotOutcome::Patched);
+    assert_eq!(std::fs::read(&tree.exe).unwrap(), b"exe", "pristine snapshot must be restored");
+    assert_eq!(std::fs::read(tree.uplift()).unwrap(), b"exe", "uplifted binary must match pristine snapshot");
+    assert!(!delta.object.exists(), "delta object must be cleaned up on pristine revert");
+    assert!(!delta.roots.exists(), "delta roots must be cleaned up on pristine revert");
+
+    // Next build with no further edits returns Unchanged immediately.
+    assert_eq!(attempt(&ctx, &plan, &cue), HotOutcome::Unchanged);
+}
+
+#[test]
+fn splice_skip_sentinel_prevents_duplicate_in_cargo_splice_and_expires_on_new_edit() {
+    let tree = Tree::new("splice-skip");
+    let plugin_file = tree.root.join("libwhizzler_v2.dylib");
+    std::fs::write(&plugin_file, b"plugin").unwrap();
+    let exe_args: Vec<String> = [
+        "--crate-name",
+        "app",
+        "--edition=2021",
+        "src/main.rs",
+        "--crate-type",
+        "bin",
+        "--emit=dep-info,link",
+        "-C",
+        "extra-filename=-2",
+        "-C",
+        "incremental=/w/inc",
+        "--out-dir",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain([
+        tree.shelf.join("deps").display().to_string(),
+        format!("-Zcodegen-backend={}", plugin_file.display()),
+    ])
+    .collect();
+    let mut env = unit_env(&tree, false);
+    env.set("GEAR_MODE", "fast");
+    env.set(names::SETUP_PRINT_ID, "cfg-1");
+
+    tree.record_link(Some("app"));
+    let mut recipe = Recipe::read(&recipe_path(&tree.exe)).unwrap();
+    recipe.argv = exe_args.clone();
+    recipe.envs = vec![(names::GEN_ENGINE.into(), "whizzler:1".into())];
+    recipe.write().unwrap();
+
+    tree.touch(&tree.main_rs, "fn main() { let _ = 1; }\n");
+    let ask = CompileAsk {
+        rustc: Path::new("rustc"),
+        args: &exe_args,
+        cwd: &tree.ws,
+        env: &env,
+        engine_id: "whizzler:1",
+        plugin: &plugin_file,
+        affinity: "app",
+        delta_rlib: None,
+        changed_files: &[],
+        prune_untouched: false,
+    };
+    let knobs = Knobs::default();
+    assert!(prepare_in_cargo_exe_splice(&ask, &knobs).is_some());
+
+    // Simulate failed fast-edit delta compile planting the skip sentinel for these exact bytes.
+    note_splice_skip(&tree.exe, std::slice::from_ref(&tree.main_rs));
+    assert!(
+        prepare_in_cargo_exe_splice(&ask, &knobs).is_none(),
+        "must not repeat doomed compile_delta/graft inside Cargo for the same failing edit"
+    );
+
+    // Editing main.rs again automatically expires the sentinel -> splice eligible again!
+    tree.touch(&tree.main_rs, "fn main() { let _ = 2; }\n");
+    let edited = prepare_in_cargo_exe_splice(&ask, &knobs).expect("new edit must expire the stale splice-skip sentinel");
+    assert!(!edited.exact_revert);
+    // Reverting main.rs back to exact baseline bytes sets `exact_revert = true` so
+    // `try_in_cargo_exe_splice` restores the pristine snapshot with zero compilation.
+    tree.touch(&tree.main_rs, "fn main() {}\n");
+    let reverted = prepare_in_cargo_exe_splice(&ask, &knobs).expect("revert must be splice-eligible");
+    assert!(reverted.exact_revert);
+    assert!(Recipe::has_any_exe(&tree.delta_dir));
+}
+
+#[test]
+fn hotedit_allows_edit_in_file_with_untouched_macro_rules_and_rejects_macro_edit() {
+    let tree = Tree::new("untouched-macro");
+    let ctx = tree.ctx(Knobs::default());
+    let orig = "macro_rules! helper_mac { ($v:expr) => { $v }; }\npub fn v() -> u32 { helper_mac!(1) }\n";
+    std::fs::write(&tree.lib_rs, orig).unwrap();
+    tree.record_baseline("gear", &tree.rlib, &[&tree.lib_rs]);
+    tree.record_link(Some("app"));
+    tree.record_build();
+
+    // Edit `v()` without touching `macro_rules! helper_mac` -> preflight succeeds!
+    tree.touch(&tree.lib_rs, "macro_rules! helper_mac { ($v:expr) => { $v }; }\npub fn v() -> u32 { helper_mac!(2) }\n");
+    let ready = tree.verdict(&ctx, &tree.plan()).expect("edit outside untouched macro_rules! must be diffable");
+    assert_eq!(ready.dirty.len(), 1);
+    assert_eq!(ready.dirty[0].files, vec![tree.lib_rs.clone()]);
+
+    // Edit the macro body -> preflight rejects!
+    tree.touch(&tree.lib_rs, "macro_rules! helper_mac { ($v:expr) => { ($v) + 1 }; }\npub fn v() -> u32 { helper_mac!(2) }\n");
+    assert_eq!(holdback(tree.verdict(&ctx, &tree.plan())), miss("src/lib.rs changed and defines macros"));
+}
+
+#[cfg(unix)]
+#[test]
+fn meta_changed_at_or_after_catches_mid_build_same_size_mtime_edit_via_ctime() {
+    let tree = Tree::new("ctime-guard");
+    let orig_mtime = std::fs::metadata(&tree.lib_rs).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let build_started = SystemTime::now();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    // Overwrite with same size and roll back mtime to before `build_started`: ctime is still >= build_started!
+    std::fs::write(&tree.lib_rs, b"pub fn v() -> u32 { 2 }\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&tree.lib_rs)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    let meta = std::fs::metadata(&tree.lib_rs).unwrap();
+    assert!(meta.modified().unwrap() < build_started, "mtime was spoofed back to before build_started");
+    assert!(
+        meta_changed_at_or_after(&meta, build_started),
+        "ctime >= build_started must catch mid-build same-size-mtime edits"
+    );
 }

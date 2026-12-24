@@ -54,6 +54,16 @@ pub fn note_hotedit(args: &[OsString]) -> RunCode {
     RunCode::OK
 }
 
+/// `__prewarm-pool <job>`: boots warm `whizzlerd-v2` workers in the background right
+/// after a cold build or whole-tree `cast` restore finishes so subsequent warm edits
+/// hit resident workers without paying dyld startup. Always exits 0.
+pub fn prewarm_pool(args: &[OsString]) -> RunCode {
+    if let [job] = args {
+        crate::pool::run_prewarm_pool_job(Path::new(job));
+    }
+    RunCode::OK
+}
+
 /// Prepares `prepared` from `prev` unless it already matches, under a per-directory lock
 /// so a background preparer and a fast edit never write the same files at once.
 pub fn stage_now(prev: &Path, prepared: &Path) {

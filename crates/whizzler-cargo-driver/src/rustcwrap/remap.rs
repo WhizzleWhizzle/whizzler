@@ -81,6 +81,22 @@ fn flag(from: &Path, to: &str) -> Option<(usize, String)> {
     Some((from.len(), format!("--remap-path-prefix={from}={to}")))
 }
 
+/// Drops empty marks, exact duplicates, and any mark that contains a shorter mark:
+/// any byte slice containing superstring `a` already contains substring `b`, so leak
+/// detection is mathematically identical with fewer `memmem` scans.
+fn dedupe_leak_marks(marks: &mut Vec<String>) {
+    marks.retain(|m| !m.is_empty());
+    marks.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    marks.dedup();
+    let mut minimal: Vec<String> = Vec::with_capacity(marks.len());
+    for mark in marks.drain(..) {
+        if !minimal.iter().any(|shorter| mark.contains(shorter.as_str())) {
+            minimal.push(mark);
+        }
+    }
+    *marks = minimal;
+}
+
 /// Decides relocation for a unit. Off when the front end turned it off, the user remaps
 /// paths, the package lives under the target dir, or a root cannot be templated.
 pub fn plan_relocation(handoff: &Handoff, line: &RustcLine, env: &ConductorEnv, roots: &UnitRoots) -> UnitRelocation {
@@ -98,6 +114,7 @@ pub fn plan_relocation(handoff: &Handoff, line: &RustcLine, env: &ConductorEnv, 
     if let Some(yard) = &roots.yard {
         leak_marks.extend(spellings_of(yard).iter().filter_map(|p| p.to_str().map(str::to_string)));
     }
+    dedupe_leak_marks(&mut leak_marks);
     let mut named: Vec<TemplateRoot> = vec![TemplateRoot { name: "ws", spellings: spellings_of(top) }];
     if let Some(yard) = &roots.yard {
         named.push(TemplateRoot { name: "target", spellings: spellings_of(yard) });
@@ -195,6 +212,53 @@ mod tests {
         let mut spaced = roots();
         spaced.tree_top = Some(PathBuf::from("/nonexistent-wz/my w"));
         assert!(!plan_relocation(&handoff("1"), &line, &env, &spaced).relocated);
+    }
+
+    #[test]
+    fn leak_marks_dedupe_drops_superstrings_and_preserves_exact_coverage() {
+        let env = env_of(&[("CARGO_MANIFEST_DIR", "/nonexistent-wz/w/x")]);
+        let line = read_rustc_line(vec!["--crate-name".into(), "x".into(), "src/lib.rs".into()]).unwrap();
+        let rel = plan_relocation(&handoff("1"), &line, &env, &roots());
+        assert_eq!(rel.leak_marks, vec!["/nonexistent-wz/w".to_string()]);
+
+        // Separate target dir outside workspace root keeps both distinct marks.
+        let mut separate = roots();
+        separate.yard = Some(PathBuf::from("/other-disk/target"));
+        let rel_sep = plan_relocation(&handoff("1"), &line, &env, &separate);
+        assert_eq!(
+            rel_sep.leak_marks,
+            vec!["/nonexistent-wz/w".to_string(), "/other-disk/target".to_string()]
+        );
+
+        // Exhaustive check: deduped marks match the exact same haystacks as the raw set.
+        let raw = vec![
+            "".to_string(),
+            "/var/w".to_string(),
+            "/var/w/target".to_string(),
+            "/private/var/w".to_string(),
+            "/private/var/w/target".to_string(),
+            "/var/w".to_string(),
+            "/ext/out".to_string(),
+            "/ext/out/debug".to_string(),
+        ];
+        let mut deduped = raw.clone();
+        dedupe_leak_marks(&mut deduped);
+        assert_eq!(deduped, vec!["/var/w".to_string(), "/ext/out".to_string()]);
+
+        let samples = [
+            "clean binary bytes",
+            "leaks /var/w/src/lib.rs",
+            "leaks /var/w/target/debug/deps/libx.rlib",
+            "leaks /private/var/w/target/debug/x",
+            "leaks /ext/out/debug/build/a",
+            "leaks /var/other/path",
+            "leaks /ext/other",
+        ];
+        for sample in samples {
+            let raw_hit = raw.iter().any(|m| !m.is_empty() && sample.contains(m.as_str()));
+            let deduped_hit = deduped.iter().any(|m| sample.contains(m.as_str()));
+            assert_eq!(raw_hit, deduped_hit, "mismatch on {sample:?}");
+        }
     }
 
     #[cfg(windows)]

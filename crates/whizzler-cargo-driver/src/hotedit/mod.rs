@@ -32,8 +32,73 @@ use crate::seams::{BuildPlan, ClockLog, ClockRow, CompileAsk, Ctx, DiagSink, Hot
 use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, pending_delta, publish_copy, sidecar};
 use crate::toolfacts::cargo_layout::{canonical_clean, path_starts_with};
 use crate::voice::lines;
-use recipe::{Recipe, SourceStamp, read_depinfo, recordable_env, recipe_path};
-use state::{GearRole, HotGear, HotState, words_without_jobs};
+use recipe::{Recipe, SourceStamp, StampCheck, read_depinfo, recordable_env, recipe_path};
+use state::{GearRole, HotGear, HotState, delta_dir_has_live_delta, words_without_jobs};
+
+/// Sidecar recording the `(path, inode_stamp)` fingerprint of dirty sources whose
+/// fast-edit delta compile / splice already failed, preventing Cargo's subsequent
+/// `try_in_cargo_exe_splice` from repeating the exact same failing delta compile + graft.
+const SPLICE_SKIP_SUFFIX: &str = "whizzler-splice-skip";
+
+fn splice_skip_fingerprint(files: &[PathBuf]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<PathBuf> = files.iter().map(|p| canonical_or_same(p)).collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut h = wz_runtime::conductor::sha256::Sha256::new();
+    h.field("wz-splice-skip/1");
+    for path in &sorted {
+        h.field(path.as_os_str().as_encoded_bytes());
+        h.field(inode_stamp(path));
+    }
+    Some(h.hex())
+}
+
+fn note_splice_skip(artifact: &Path, files: &[PathBuf]) {
+    if let Some(fp) = splice_skip_fingerprint(files) {
+        let _ = whizzler_depot::swap_in_owner_note(&sidecar(artifact, SPLICE_SKIP_SUFFIX), fp.as_bytes());
+    }
+}
+
+fn splice_skip_matches(artifact: &Path, files: &[PathBuf]) -> bool {
+    let path = sidecar(artifact, SPLICE_SKIP_SUFFIX);
+    let Ok(recorded) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let matches = splice_skip_fingerprint(files).as_deref() == Some(recorded.trim());
+    if !matches {
+        // The user edited the source file again: expire the stale skip sentinel.
+        let _ = std::fs::remove_file(&path);
+    }
+    matches
+}
+
+fn clear_splice_skip(artifact: &Path) {
+    let _ = std::fs::remove_file(sidecar(artifact, SPLICE_SKIP_SUFFIX));
+}
+
+/// True when `meta` shows the file was modified OR its inode metadata (`ctime` on Unix)
+/// changed at or after `started`. Checking `ctime` alongside `mtime` prevents a
+/// mid-build same-size, same-mtime edit from being misrecorded as clean.
+fn meta_changed_at_or_after(meta: &std::fs::Metadata, started: SystemTime) -> bool {
+    let modified_after = meta.modified().map_or(true, |m| m >= started);
+    if modified_after {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(secs), Ok(nsecs)) = (u64::try_from(meta.ctime()), u32::try_from(meta.ctime_nsec())) {
+            let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
+            if ctime >= started {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// At most this many crates may be dirty (exactly one on the x86-64 leaf path).
 pub const DIRTY_CRATE_LIMIT_COUNT: usize = 4;
@@ -141,13 +206,21 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
     }
     let Some(unit) = tracked_unit(ask.args, ask.cwd, ask.env) else { return shaped };
     let incremental = unit.line.incremental();
-    let cold = ask.env.get(names::TREE_FRESH).is_some() && !incremental;
+    let cold = (ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some()) && !incremental;
     if !unit.exe {
         if cold || incremental {
-            if baseline_inputs_moved(&unit.artifact, ask.args, ask.env) {
+            let missing_base_copy = sidecar(&unit.artifact, "whizzler-abi").is_file()
+                && !unit.artifact.is_file()
+                && (!sidecar(&unit.artifact, "whizzler-base-rlib").is_file()
+                    || (unit.line.emits.iter().any(|e| e == "metadata")
+                        && !unit.artifact.with_extension("rmeta").is_file()
+                        && !sidecar(&unit.artifact, "whizzler-base-rmeta").is_file()));
+            if missing_base_copy || baseline_inputs_moved(&unit.artifact, ask.args, ask.env) {
                 // The plugin compares code with the baseline's; an input that is not a
                 // source file (an `env!` value, a build script's `--cfg`) can change
-                // constants and items without any edited file. Compile in full.
+                // constants and items without any edited file, a restored baseline may
+                // lack `.whizzler-base-{rlib,rmeta}` needed by `settle_delta_hit`, or a
+                // fast-edit delta for these exact sources already failed. Compile in full.
                 forget_baseline(&unit.artifact, false);
             }
             shaped.delta_rlib = Some(unit.artifact);
@@ -167,13 +240,7 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
     if incremental && snapshot_cold {
         shaped.args = drop_incremental(&shaped.args);
     }
-    if cold && !snapshot_cold
-        && let Some(shelf) = delta_dir_for(&unit.artifact).parent()
-    {
-        shaped.args.push(format!("-Cincremental={}", shelf.join("incremental").display()));
-    }
-    let effective_incremental = incremental || (cold && !snapshot_cold);
-    if !effective_incremental || snapshot_cold {
+    if !incremental || snapshot_cold {
         shaped.env.set(names::SPLICE_COLD, "1");
     } else {
         shaped.env.remove(names::SPLICE_COLD);
@@ -209,7 +276,10 @@ pub fn note_unit(facts: &UnitFacts<'_>) {
 fn baseline_inputs_moved(artifact: &Path, args: &[String], env: &ConductorEnv) -> bool {
     let started = crate::session::epoch_micros();
     let Some(recipe) = Recipe::read(&recipe_path(artifact)) else { return false };
-    let moved_now = recipe_inputs_moved(&recipe, args, env);
+    let moved_now = match recipe_changed_and_check(&recipe, args, env) {
+        Err(()) => true,
+        Ok(changed) => !changed.is_empty() && splice_skip_matches(artifact, &changed),
+    };
     clock_inputs(&recipe.krate, started);
     moved_now
 }
@@ -221,12 +291,30 @@ fn clock_inputs(krate: &str, start_us: u64) {
     }
 }
 
-fn recipe_inputs_moved(recipe: &Recipe, args: &[String], env: &ConductorEnv) -> bool {
-    let moved: Vec<&PathBuf> = recipe.base_stamps.iter().filter(|(path, then)| !then.matches(path)).map(|(path, _)| path).collect();
+/// Single-pass check of `recipe`'s inputs, `env_deps`, and `--cfg` flags using real
+/// `has_live_delta` detection and baseline macro-definition digests.
+/// Returns `Err(())` if any non-diffable input, `env_dep`, or `--cfg` moved; otherwise
+/// returns `Ok(changed_diffable_files)`.
+fn recipe_changed_and_check(recipe: &Recipe, args: &[String], env: &ConductorEnv) -> Result<Vec<PathBuf>, ()> {
+    let delta_dir = delta_dir_for(&recipe.rlib);
+    let mut live_delta_cache: Option<bool> = None;
+    let moved: Vec<PathBuf> = recipe
+        .base_stamps
+        .iter()
+        .filter(|(path, then)| {
+            !then.matches_allowing_revert(path, || {
+                *live_delta_cache.get_or_insert_with(|| delta_dir_has_live_delta(&delta_dir))
+            })
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
     if !moved.is_empty() {
         let web = module_web_of(recipe);
-        if moved.iter().any(|path| web.as_ref().is_none_or(|w| w.diffable(path).is_err())) {
-            return true;
+        if moved.iter().any(|path| {
+            let macro_hash = recipe.macro_hashes.get(path).copied();
+            web.as_ref().is_none_or(|w| w.diffable_with_baseline(path, macro_hash).is_err())
+        }) {
+            return Err(());
         }
     }
     let cfgs = |words: &[String]| {
@@ -242,7 +330,18 @@ fn recipe_inputs_moved(recipe: &Recipe, args: &[String], env: &ConductorEnv) -> 
         found.sort();
         found
     };
-    recipe.env_deps.iter().any(|(name, was)| env.get(name).map(|v| v.to_string_lossy().into_owned()) != *was) || cfgs(&recipe.argv) != cfgs(args)
+    if recipe.env_deps.iter().any(|(name, was)| env.get(name).map(|v| v.to_string_lossy().into_owned()) != *was)
+        || cfgs(&recipe.argv) != cfgs(args)
+    {
+        return Err(());
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn recipe_inputs_moved(recipe: &Recipe, args: &[String], env: &ConductorEnv) -> bool {
+    recipe_changed_and_check(recipe, args, env).is_err()
 }
 
 /// rustc's record of a recorded crate's baseline inputs (written by the plugin).
@@ -253,6 +352,7 @@ fn module_web_of(recipe: &Recipe) -> Option<ModuleWeb> {
 /// A compile that did not refresh the baseline makes the old one unusable.
 fn forget_baseline(artifact: &Path, exe: bool) {
     drop_sidecars(artifact);
+    clear_splice_skip(artifact);
     let _ = std::fs::remove_file(recipe_path(artifact));
     if exe && leaf::leaf_host() {
         leaf::forget_snapshot(artifact);
@@ -260,16 +360,17 @@ fn forget_baseline(artifact: &Path, exe: bool) {
 }
 
 fn hash_source_file(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
-    // Only reuse the (dev, ino, len, mtime, ctime) digest memo for quiesced files so a
-    // same-tick / same-second in-place edit can never record a stale `content_hash`.
+    // Only reuse the in-process (dev, ino, len, mtime, ctime) digest memo for quiesced
+    // files so files just hashed by `gather_variant` aren't re-read and re-hashed, while
+    // never inserting unquiesced files into cross-process memos.
     if whizzler_depot::has_quiesced(meta, SystemTime::now()) {
-        match crate::rustcwrap::depot_route::digest_file_memoized(path) {
+        match crate::rustcwrap::depot_route::digest_file_process_memoized(path) {
             Ok((sha, _)) => return Some(sha.digest()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(_) => {}
         }
     }
-    // Unquiesced edits and symlinked source files hash directly from disk (`digest_file_memoized` uses `O_NOFOLLOW`).
+    // Unquiesced edits and symlinked source files hash directly from disk (`digest_file_process_memoized` uses `O_NOFOLLOW`).
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
@@ -326,10 +427,18 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
     let abi = sidecar(&unit.artifact, "whizzler-abi");
     let abi_stamp = inode_stamp(&abi);
     (abi_stamp != "missing").then_some(())?;
-    let depinfo_path = facts.depinfo.map(|d| facts.cwd.join(d));
-    let text = std::fs::read_to_string(depinfo_path.as_deref()?).ok()?;
-    let (inputs, env_deps) = read_depinfo(&text);
+    let depinfo_path = facts.depinfo.map(|d| facts.cwd.join(d))?;
+    let owned_text;
+    let text = match facts.depinfo_text {
+        Some(t) => t,
+        None => {
+            owned_text = std::fs::read_to_string(&depinfo_path).ok()?;
+            &owned_text
+        }
+    };
+    let (inputs, env_deps) = read_depinfo(text);
     let mut base_stamps = std::collections::BTreeMap::new();
+    let mut macro_hashes = std::collections::BTreeMap::new();
     for input in inputs {
         let path = facts.cwd.join(&input);
         let meta = std::fs::metadata(&path).ok()?;
@@ -339,14 +448,20 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
             return None;
         }
         let stamp = source_stamp_from_meta(&path, &meta, modified, None)?;
+        if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(src) = std::fs::read_to_string(&path)
+            && let Ok(Some(digest)) = modweb::macro_definitions_digest(&src)
+        {
+            macro_hashes.insert(path.clone(), digest);
+        }
         base_stamps.insert(path, stamp);
     }
     if !unit.exe {
-        copy_baseline_outputs(&unit.artifact, depinfo_path.as_deref())?;
+        copy_baseline_outputs(&unit.artifact, Some(&depinfo_path))?;
     }
     let recipe = Recipe {
         rlib: unit.artifact.clone(),
-        depinfo: depinfo_path,
+        depinfo: Some(depinfo_path),
         cwd: facts.cwd.to_path_buf(),
         rustc: facts.rustc.to_path_buf(),
         argv: facts.args.to_vec(),
@@ -360,8 +475,10 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
         rlib_stamp: inode_stamp(&unit.artifact),
         abi_stamp,
         env_deps,
+        macro_hashes,
     };
     recipe.write().ok()?;
+    clear_splice_skip(&unit.artifact);
     if unit.exe && leaf::leaf_host() {
         leaf::keep_snapshot(&unit.artifact, &unit.line, facts);
     }
@@ -384,10 +501,15 @@ fn copy_baseline_outputs(rlib: &Path, depinfo: Option<&Path>) -> Option<()> {
 /// After a delta hit the compiler stopped before writing the rlib, and Cargo may have
 /// emptied the unit's output directory first: put the baseline outputs back. Their
 /// time is the delta's, so the delta stays live and Cargo sees fresh outputs.
-pub fn settle_delta_hit(artifact: &Path) {
+/// Returns `true` when all expected `.rlib`/`.rmeta` outputs exist on disk afterward;
+/// returns `false` (and drops the stale baseline) if a required output could not be
+/// restored, so the caller can fall back to a clean full compile.
+pub fn settle_delta_hit(artifact: &Path, args: &[String]) -> bool {
     if artifact.extension().is_none_or(|e| e != "rlib") {
-        return;
+        return true;
     }
+    let emits_metadata = read_rustc_line(args.to_vec())
+        .is_some_and(|line| line.emits.iter().any(|e| e == "metadata"));
     let stamp_time = std::fs::metadata(image::delta_sidecars(artifact).object)
         .and_then(|m| m.modified())
         .unwrap_or_else(|_| SystemTime::now());
@@ -409,6 +531,14 @@ pub fn settle_delta_hit(artifact: &Path) {
         {
             image::note_restored(artifact, original);
         }
+    }
+    let rlib_ok = artifact.is_file();
+    let rmeta_ok = !emits_metadata || artifact.with_extension("rmeta").is_file();
+    if rlib_ok && rmeta_ok {
+        true
+    } else {
+        forget_baseline(artifact, false);
+        false
     }
 }
 
@@ -465,7 +595,9 @@ const HOT_STATE_PENDING_LEAF: &str = "hot-state.pending";
 /// Lock file serializing detached `__note-hotedit` workers in the same delta directory.
 const HOT_STATE_LOCK_LEAF: &str = "hot-state.lock";
 /// Maximum time a subsequent build waits for an in-flight detached `__note-hotedit` worker.
-const HOT_STATE_PENDING_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Kept tight (600 ms) so an immediate back-to-back edit after a build never stalls for 2 s
+/// if the background listing contends on Cargo's target lock.
+const HOT_STATE_PENDING_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
 /// Pending markers older than this are treated as stale (crashed worker) and removed.
 const HOT_STATE_PENDING_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -562,7 +694,7 @@ pub(crate) fn wait_for_pending_hot_state(delta_dir: &Path) {
         if Instant::now() >= deadline {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -639,17 +771,19 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         return;
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
     if !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
+        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
         let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
         return;
     }
     let Some(shape) = cue.shape.clone() else {
+        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
         let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
         return;
     };
-    if !Recipe::read_all(&delta_dir).iter().any(|r| r.exe) {
+    if !Recipe::has_any_exe(&delta_dir) {
+        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
         let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
         return;
     }
@@ -836,15 +970,22 @@ pub fn run_note_build_job(job_path: &Path) {
         self_exe: PathBuf::new(),
         toolchain_arg: None,
     };
-    let Some(listing) = list_gears(&ctx, &plan) else { return };
+    let Some(listing) = list_gears(&ctx, &plan) else {
+        if pending_marker_matches(&pending, &token) {
+            let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+        }
+        return;
+    };
     if !pending_marker_matches(&pending, &token) {
         return;
     }
     let recipes = Recipe::read_all(&delta_dir);
-    if let Some(state) = gather_state_with(&ctx, &plan, shape, &listing, started, &recipes, None)
-        && pending_marker_matches(&pending, &token)
-    {
-        let _ = state.write(&delta_dir);
+    if let Some(state) = gather_state_with(&ctx, &plan, shape, &listing, started, &recipes, None) {
+        if pending_marker_matches(&pending, &token) {
+            let _ = state.write(&delta_dir);
+        }
+    } else if pending_marker_matches(&pending, &token) {
+        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
     }
 }
 
@@ -952,10 +1093,11 @@ fn gather_state_with(
             let at = match index.get(&path) {
                 Some(&at) => at,
                 None => {
-                    // Single metadata lookup checks both mid-build modification and SourceStamp.
+                    // Single metadata lookup checks both mid-build modification (mtime OR ctime)
+                    // and SourceStamp so same-size, same-mtime edits racing the build fail closed.
                     let meta = std::fs::metadata(&path).ok()?;
                     let modified = meta.modified().ok()?;
-                    if modified >= started {
+                    if meta_changed_at_or_after(&meta, started) {
                         return None;
                     }
                     let stamp = source_stamp_from_meta(&path, &meta, modified, None);
@@ -974,11 +1116,21 @@ fn gather_state_with(
     let mut pinned: Vec<PathBuf> = vec![tree_top.join("Cargo.lock")];
     pinned.extend(manifests);
     let mut open_packages = Vec::new();
+    let mut open_scripts = Vec::new();
     let (watches, feeds) = whizzler_depot::ScriptWatch::collect_with_feeds(listing, &tree_top, &plan.yard, &frozen).ok()?;
     for watch in watches {
         match watch.watched {
             Some(paths) => pinned.extend(paths),
-            None if !outside(&watch.package_dir) => open_packages.push(watch.package_dir),
+            None if !outside(&watch.package_dir) => {
+                if let Some(script) = read_open_script_receipt(&watch.package_dir, &watch.out_dir) {
+                    let build_rs = watch.package_dir.join("build.rs");
+                    if build_rs.is_file() {
+                        pinned.push(build_rs);
+                    }
+                    open_scripts.push(script);
+                }
+                open_packages.push(watch.package_dir);
+            }
             None => {}
         }
     }
@@ -1012,8 +1164,62 @@ fn gather_state_with(
         }).collect(),
         gears,
         open_packages,
+        open_scripts,
         env_seen,
     })
+}
+
+fn read_open_script_receipt(package_dir: &Path, out_dir: &Path) -> Option<state::OpenScript> {
+    let unit_dir = out_dir.parent()?;
+    let raw = std::fs::read_to_string(unit_dir.join(".wz-open-script.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let env = v
+        .get("env")?
+        .as_array()?
+        .iter()
+        .map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())))
+        .collect::<Option<Vec<_>>>()?;
+    Some(state::OpenScript {
+        package_dir: package_dir.to_path_buf(),
+        exe: PathBuf::from(v.get("exe")?.as_str()?),
+        cwd: PathBuf::from(v.get("cwd")?.as_str()?),
+        out_dir: PathBuf::from(v.get("out_dir")?.as_str()?),
+        env,
+        stdout: v.get("stdout")?.as_str()?.to_string(),
+    })
+}
+
+/// Fail-closed direct verification of an open-package build script: runs the compiled
+/// `build_script_build` binary directly with its exact recorded `cwd` & `env`, and returns
+/// `true` ONLY when it exits 0, produces byte-identical `stdout`, and leaves `out_dir` empty.
+fn verify_open_package_script(state: &HotState, package_dir: &Path) -> bool {
+    let Some(script) = state.open_scripts.iter().find(|s| paths_match(&s.package_dir, package_dir)) else {
+        return false;
+    };
+    if !script.exe.is_file() || !script.cwd.is_dir() || !script.out_dir.is_dir() {
+        return false;
+    }
+    let Ok(mut before_entries) = std::fs::read_dir(&script.out_dir) else {
+        return false;
+    };
+    if before_entries.next().is_some() {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new(&script.exe)
+        .current_dir(&script.cwd)
+        .env_clear()
+        .envs(script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() || out.stdout != script.stdout.as_bytes() {
+        return false;
+    }
+    let Ok(mut after_entries) = std::fs::read_dir(&script.out_dir) else {
+        return false;
+    };
+    after_entries.next().is_none()
 }
 
 /// The executables' recipes of a profile directory (what `live` prewarms).
@@ -1115,7 +1321,7 @@ fn invalidate_spoofed_fingerprints_with(shelf: &Path, delta_dir: &Path, preloade
             s
         }
     };
-    let spoofed = state.spoofed_same_size_mtime_sources();
+    let spoofed = state.spoofed_same_size_mtime_sources_in(delta_dir);
     let pinned_spoofed = state.has_spoofed_pinned();
     if spoofed.is_empty() && !pinned_spoofed {
         return;
@@ -1237,6 +1443,18 @@ fn invalidate_spoofed_fingerprints_with(shelf: &Path, delta_dir: &Path, preloade
     }
 }
 
+/// Always invalidates Cargo `.fingerprint` entries for any spoofed same-size, same-mtime
+/// edits recorded in `hot-state.json`, even when fast edit is bypassed (`pool_off`,
+/// `hotedit_off`, or non-fast-edit Cargo subcommands).
+pub(crate) fn invalidate_spoofed_fingerprints_if_present(shelf: &Path) {
+    let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    if !hot_state_pending_file(&delta_dir).exists() && !state::hot_state_file(&delta_dir).is_file() {
+        return;
+    }
+    wait_for_pending_hot_state(&delta_dir);
+    invalidate_spoofed_fingerprints_with(shelf, &delta_dir, None);
+}
+
 /// Tries to patch the last build in place before Cargo runs.
 pub fn attempt(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> HotOutcome {
     attempt_and_capture_loading(ctx, plan, cue).0
@@ -1246,35 +1464,39 @@ pub fn attempt(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> HotOutcome {
 /// a refresh candidate when eligible (avoiding duplicate `HotState::read` and hashing).
 pub(crate) fn attempt_and_capture_loading(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> (HotOutcome, Option<HotState>) {
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    if let Err(stop) = check_pre_state(ctx, plan) {
-        let outcome = match stop {
-            PreflightStop::Unchanged => HotOutcome::Unchanged,
-            PreflightStop::Holdback(holdback) => {
-                explain(ctx, &holdback);
-                HotOutcome::Skipped
+    let route = match check_pre_state(ctx, plan) {
+        Ok(route) => route,
+        Err(stop) => {
+            let outcome = match stop {
+                PreflightStop::Unchanged => HotOutcome::Unchanged,
+                PreflightStop::Holdback(holdback) => {
+                    explain(ctx, &holdback);
+                    HotOutcome::Skipped
+                }
+            };
+            if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
+                wait_for_pending_hot_state(&delta_dir);
+                invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, None);
+                let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
             }
-        };
-        if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
-            invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, None);
-            let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+            return (outcome, None);
         }
-        return (outcome, None);
-    }
+    };
     wait_for_pending_hot_state(&delta_dir);
     let preloaded = HotState::read(&delta_dir);
-    attempt_and_capture(ctx, plan, cue, preloaded)
+    attempt_and_capture_with_route(ctx, plan, cue, &delta_dir, route, preloaded)
 }
 
 /// Runs [`attempt`] against an already-loaded `HotState` (skipping redundant waits and
-/// parses) and returns the same `HotState` as a refresh candidate when eligible and
-/// `outcome == HotOutcome::Skipped`.
-pub(crate) fn attempt_and_capture(
+/// parses), returning `(outcome, refresh_candidate, unchanged_clean)` where
+/// `unchanged_clean` reports whether an `Unchanged` build is clean enough to exit `0`
+/// directly without spawning Cargo.
+pub(crate) fn attempt_and_capture_fast(
     ctx: &Ctx,
     plan: &BuildPlan,
     cue: &HotCue,
     preloaded: Option<HotState>,
-) -> (HotOutcome, Option<HotState>) {
-    let started = Instant::now();
+) -> (HotOutcome, Option<HotState>, bool) {
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
     let route = match check_pre_state(ctx, plan) {
         Ok(route) => route,
@@ -1290,18 +1512,85 @@ pub(crate) fn attempt_and_capture(
                 invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, preloaded.as_ref());
                 let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
             }
-            return (outcome, None);
+            return (outcome, None, false);
         }
     };
+    attempt_and_capture_with_route_fast(ctx, plan, cue, &delta_dir, route, preloaded)
+}
+
+fn cargo_wants_structured_output(words: &[std::ffi::OsString]) -> bool {
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].to_string_lossy();
+        if w == "--" {
+            break;
+        }
+        if w == "--unit-graph" || w == "--timings" || w.starts_with("--timings=") || w == "--dry-run" {
+            return true;
+        }
+        if w == "--message-format" {
+            let next = words.get(i + 1).map(|v| v.to_string_lossy());
+            if !matches!(next.as_deref(), Some("human" | "short")) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = w.strip_prefix("--message-format=")
+            && !matches!(val, "human" | "short")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when an already-validated `HotOutcome::Unchanged` build can safely exit `0`
+/// without spawning Cargo: no structured stdout requested, every recorded build output
+/// still exists on disk, and every open-package build script passes direct verification.
+fn can_short_circuit_unchanged(plan: &BuildPlan, state: &HotState) -> bool {
+    if cargo_wants_structured_output(&plan.cargo_words) || state.gears.is_empty() {
+        return false;
+    }
+    if !state.gears.iter().any(|g| !g.outputs.is_empty())
+        || !state.gears.iter().all(|g| g.outputs.iter().all(|p| p.is_file()))
+    {
+        return false;
+    }
+    state.open_packages.iter().all(|pkg| verify_open_package_script(state, pkg))
+}
+
+fn attempt_and_capture_with_route(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    delta_dir: &Path,
+    route: PatchRoute,
+    preloaded: Option<HotState>,
+) -> (HotOutcome, Option<HotState>) {
+    let (outcome, kept, _) = attempt_and_capture_with_route_fast(ctx, plan, cue, delta_dir, route, preloaded);
+    (outcome, kept)
+}
+
+fn attempt_and_capture_with_route_fast(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    delta_dir: &Path,
+    route: PatchRoute,
+    preloaded: Option<HotState>,
+) -> (HotOutcome, Option<HotState>, bool) {
+    let started = Instant::now();
     let Some(state) = preloaded else {
         explain(ctx, &Holdback::Miss("no previous build to patch".to_string()));
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-        return (HotOutcome::Skipped, None);
+        let _ = std::fs::remove_file(state::hot_state_file(delta_dir));
+        return (HotOutcome::Skipped, None, false);
     };
-    let (outcome, can_refresh) = match validate_hot_state(ctx, plan, cue, &state) {
+    let (outcome, can_refresh) = match validate_hot_state(ctx, plan, cue, delta_dir, &state) {
         Ok((changed, can_refresh)) => {
-            let outcome = match preflight_from_validated_state(ctx, plan, &delta_dir, route, &state, &changed) {
-                Ok(ready) => apply(ctx, plan, ready, started),
+            let outcome = match preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed) {
+                Ok(ready) => apply(ctx, plan, delta_dir, &state, &changed, ready, started),
                 Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
                 Err(PreflightStop::Holdback(holdback)) => {
                     explain(ctx, &holdback);
@@ -1317,12 +1606,13 @@ pub(crate) fn attempt_and_capture(
         }
     };
     if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
-        invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, Some(&state));
+        invalidate_spoofed_fingerprints_with(&plan.shelf, delta_dir, Some(&state));
         // Cargo runs now; the next fast edit needs a fresh record of a successful build.
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+        let _ = std::fs::remove_file(state::hot_state_file(delta_dir));
     }
+    let unchanged_clean = outcome == HotOutcome::Unchanged && can_short_circuit_unchanged(plan, &state);
     let kept = (can_refresh && outcome == HotOutcome::Skipped).then_some(state);
-    (outcome, kept)
+    (outcome, kept, unchanged_clean)
 }
 
 /// Every check that needs no compile: the command, the knobs, the recorded build,
@@ -1371,6 +1661,7 @@ fn validate_hot_state(
     ctx: &Ctx,
     plan: &BuildPlan,
     cue: &HotCue,
+    delta_dir: &Path,
     state: &HotState,
 ) -> Result<(Vec<usize>, bool), PreflightStop> {
     let miss = |why: String| Err(PreflightStop::Holdback(Holdback::Miss(why)));
@@ -1389,22 +1680,28 @@ fn validate_hot_state(
             return miss(format!("environment variable {name} changed"));
         }
     }
-    let changed = state.changed_sources();
+    let changed = state.changed_sources_in(delta_dir);
     if changed.is_empty() {
         return Err(PreflightStop::Unchanged);
     }
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
     let mut can_refresh = !(!is_test_build && selects_harnesses(&plan.cargo_words));
+    let mut verified_open: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for at in &changed {
         let path = &state.sources[*at].0;
-        if state.sources[*at].1.is_none() || SourceStamp::of(path).is_none() {
+        if state.sources[*at].1.is_none() || std::fs::metadata(path).is_err() {
             return miss(format!("{} changed", shown(ctx, path)));
         }
         if path.extension().is_none_or(|e| e != "rs") {
             return miss(format!("non-Rust input changed: {}", shown(ctx, path)));
         }
         if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p)) {
-            return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
+            if !verified_open.contains(package) {
+                if !verify_open_package_script(state, package) {
+                    return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
+                }
+                verified_open.insert(package.clone());
+            }
         }
         if can_refresh && state.open_packages.iter().any(|pkg| path_starts_with(path, pkg)) {
             can_refresh = false;
@@ -1419,7 +1716,7 @@ fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) 
     let Some(state) = HotState::read(delta_dir) else {
         return Err(PreflightStop::Holdback(Holdback::Miss("no previous build to patch".to_string())));
     };
-    let (changed, _) = validate_hot_state(ctx, plan, cue, &state)?;
+    let (changed, _) = validate_hot_state(ctx, plan, cue, delta_dir, &state)?;
     preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed)
 }
 
@@ -1520,6 +1817,9 @@ fn preflight_from_validated_state(
     }
 
     // Dirty crates: the recorded crates of this build whose sources changed.
+    let changed_canon: std::collections::HashSet<PathBuf> =
+        changed.iter().map(|&at| canon(&state.sources[at].0)).collect();
+    let mut live_delta_cache: Option<bool> = None;
     let mut dirty: Vec<DirtyCrate> = Vec::new();
     for recipe in recipes {
         let current = if recipe.exe {
@@ -1535,35 +1835,36 @@ fn preflight_from_validated_state(
         let mut files = Vec::new();
         let mut web: Option<Option<ModuleWeb>> = None;
         let started = crate::session::epoch_micros();
-        let mut live_delta_cache: Option<bool> = None;
+        let mut crate_has_delta: Option<bool> = None;
         for (path, base) in &recipe.base_stamps {
-            let matches = base.matches_allowing_revert(path, || {
-                *live_delta_cache.get_or_insert_with(|| {
-                    std::fs::read_dir(delta_dir)
-                        .ok()
-                        .is_some_and(|entries| entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".whizzler-delta.o"))))
-                })
+            let status = base.check_allowing_revert(path, || {
+                *live_delta_cache.get_or_insert_with(|| delta_dir_has_live_delta(delta_dir))
             });
-            if matches {
+            let force_revert = status == StampCheck::Match
+                && changed_canon.contains(&canon(path))
+                && *crate_has_delta.get_or_insert_with(|| {
+                    image::pending_delta(&recipe.rlib, (!recipe.exe).then_some(recipe.rlib.as_path())).is_some()
+                });
+            if status == StampCheck::Match && !force_revert {
                 continue;
             }
-            if std::fs::metadata(path).is_ok() {
-                if path.extension().is_some_and(|e| e == "rs") {
-                    // Only module files the plugin diffs may skip a full compile.
-                    let web = web.get_or_insert_with(|| module_web_of(&recipe));
-                    match web.as_ref().map_or(Err(NotDiffable::NotAModule), |w| w.diffable(path)) {
-                        Ok(()) => files.push(path.clone()),
-                        Err(NotDiffable::DefinesMacros) => return miss(format!("{} changed and defines macros", shown(ctx, path))),
-                        Err(NotDiffable::Included) => {
-                            return miss(format!("{} changed and is read by an include macro in {}", shown(ctx, path), recipe.krate));
-                        }
-                        Err(_) => return miss(format!("{} changed and is not a module file of {}", shown(ctx, path), recipe.krate)),
+            if status == StampCheck::Missing {
+                return miss(format!("{} changed", shown(ctx, path)));
+            }
+            if path.extension().is_some_and(|e| e == "rs") {
+                // Only module files the plugin diffs may skip a full compile.
+                let web = web.get_or_insert_with(|| module_web_of(&recipe));
+                let macro_hash = recipe.macro_hashes.get(path).copied();
+                match web.as_ref().map_or(Err(NotDiffable::NotAModule), |w| w.diffable_with_baseline(path, macro_hash)) {
+                    Ok(()) => files.push(path.clone()),
+                    Err(NotDiffable::DefinesMacros) => return miss(format!("{} changed and defines macros", shown(ctx, path))),
+                    Err(NotDiffable::Included) => {
+                        return miss(format!("{} changed and is read by an include macro in {}", shown(ctx, path), recipe.krate));
                     }
-                } else {
-                    return miss(format!("non-Rust input changed: {}", shown(ctx, path)));
+                    Err(_) => return miss(format!("{} changed and is not a module file of {}", shown(ctx, path), recipe.krate)),
                 }
             } else {
-                return miss(format!("{} changed", shown(ctx, path)));
+                return miss(format!("non-Rust input changed: {}", shown(ctx, path)));
             }
         }
         if web.is_some() {
@@ -1667,15 +1968,69 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     a == b || canonical_or_same(a) == canonical_or_same(b)
 }
 
-/// Compiles the deltas and publishes the patched executables.
-fn apply(ctx: &Ctx, plan: &BuildPlan, ready: Preflight, started: Instant) -> HotOutcome {
+/// True when every source file of `recipe` currently on disk is byte-for-byte identical
+/// to the baseline `content_hash` recorded in `recipe.base_stamps` (an exact revert back
+/// to the pristine snapshot, requiring zero compilation).
+fn crate_reverted_to_baseline(recipe: &Recipe) -> bool {
+    !recipe.base_stamps.is_empty()
+        && recipe
+            .base_stamps
+            .iter()
+            .all(|(path, stamp)| stamp.content_matches_file(path))
+}
+
+/// Updates `hot-state.json`'s `sources` stamps for `changed` indices after a successful
+/// `HotOutcome::Patched` (edit or pristine revert), so a subsequent unchanged build hits
+/// `HotOutcome::Unchanged` and a subsequent revert back to baseline always detects the
+/// hash change from the patched state.
+fn advance_hot_state_after_patch(delta_dir: &Path, state: &HotState, changed: &[usize]) {
+    let mut updated = state.clone();
+    for &idx in changed {
+        let Some((path, slot)) = updated.sources.get_mut(idx) else { continue };
+        let Some(stamp) = SourceStamp::of(path) else { return };
+        *slot = Some(stamp);
+    }
+    let _ = updated.write(delta_dir);
+}
+
+/// Compiles the deltas (or drops deltas on exact revert to baseline) and publishes the
+/// patched executables.
+fn apply(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    delta_dir: &Path,
+    state: &HotState,
+    changed: &[usize],
+    ready: Preflight,
+    started: Instant,
+) -> HotOutcome {
     let Preflight { route, dirty, affected } = ready;
     let compile_started = Instant::now();
-    for crate_ in &dirty {
+    let mut compiled_indices: Vec<usize> = Vec::new();
+    for (idx, crate_) in dirty.iter().enumerate() {
+        if crate_reverted_to_baseline(&crate_.recipe) {
+            // Exact revert back to pristine baseline bytes: drop this crate's delta
+            // sidecars so `graft` restores the pristine snapshot with zero compilation.
+            let delta = image::delta_sidecars(&crate_.recipe.rlib);
+            let _ = std::fs::remove_file(delta.object);
+            let _ = std::fs::remove_file(delta.roots);
+            clear_splice_skip(&crate_.recipe.rlib);
+            continue;
+        }
         if let Err(why) = compile_delta(ctx, plan, crate_) {
+            // Clean up any partial deltas written by earlier crates in this attempt and
+            // plant a skip sentinel so Cargo's `try_in_cargo_exe_splice` does not pay
+            // for a second doomed delta compile + graft on these exact sources.
+            for done_idx in compiled_indices {
+                let delta = image::delta_sidecars(&dirty[done_idx].recipe.rlib);
+                let _ = std::fs::remove_file(delta.object);
+                let _ = std::fs::remove_file(delta.roots);
+            }
+            note_splice_skip(&crate_.recipe.rlib, &crate_.files);
             explain(ctx, &Holdback::Miss(format!("delta refused: {why}")));
             return HotOutcome::Skipped;
         }
+        compiled_indices.push(idx);
     }
     let compile_us = compile_started.elapsed().as_micros() as u64;
     let compile_ms = compile_us / 1000;
@@ -1711,6 +2066,7 @@ fn apply(ctx: &Ctx, plan: &BuildPlan, ready: Preflight, started: Instant) -> Hot
                     let delta = image::delta_sidecars(&crate_.recipe.rlib);
                     let _ = std::fs::remove_file(delta.object);
                     let _ = std::fs::remove_file(delta.roots);
+                    note_splice_skip(&crate_.recipe.rlib, &crate_.files);
                 }
                 explain(ctx, &Holdback::Miss(format!("patch fell back: {why}")));
                 return HotOutcome::NeedsRefresh;
@@ -1740,6 +2096,7 @@ fn apply(ctx: &Ctx, plan: &BuildPlan, ready: Preflight, started: Instant) -> Hot
         }
         published.push(shown(ctx, uplift));
     }
+    advance_hot_state_after_patch(delta_dir, state, changed);
     let patch_us = patch_started.elapsed().as_micros() as u64;
     let patch_ms = patch_us / 1000;
     if let Some(path) = plan.env.present_value(names::TIMINGS_LOG) {
@@ -1823,8 +2180,9 @@ fn shown(ctx: &Ctx, path: &Path) -> String {
     path.strip_prefix(&ctx.cwd).unwrap_or(path).display().to_string()
 }
 
-/// Collects the compile's diagnostics; a pruned fast-edit compile that says anything
-/// besides the plugin's own trace lines is discarded.
+/// Collects the compile's diagnostics; non-error warnings, notes, and internal
+/// `[whizzler*]` / `[wz-*]` trace lines never falsely abort a splice, while compiler
+/// errors and unexpected malformed stderr still fail closed.
 struct DeltaSink {
     diagnostics: usize,
     last_trace: Option<String>,
@@ -1846,25 +2204,52 @@ impl DiagSink for DeltaSink {
             }
             return;
         }
+        if trimmed.starts_with("[whizzler") || trimmed.starts_with("[wz-") {
+            if self.echo_trace {
+                eprintln!("{trimmed}");
+            }
+            return;
+        }
         if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if obj.get("$message_type").and_then(serde_json::Value::as_str) == Some("artifact") {
+            let msg_type = obj.get("$message_type").and_then(serde_json::Value::as_str);
+            if msg_type == Some("artifact") {
                 self.artifact_lines.push(line.to_vec());
                 return;
             }
-            if matches!(obj.get("$message_type").and_then(serde_json::Value::as_str), None | Some("unused_extern"))
+            if msg_type == Some("future_incompat") {
+                return;
+            }
+            if matches!(msg_type, None | Some("unused_extern"))
                 && obj.get("unused_extern_names").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty)
             {
                 return;
             }
-            if !self.echo_trace || obj.get("$message_type").and_then(serde_json::Value::as_str) == Some("diagnostic") {
+            if msg_type == Some("diagnostic") {
+                let non_error = matches!(
+                    obj.get("level").and_then(serde_json::Value::as_str),
+                    Some("warning" | "note" | "help" | "failure-note")
+                );
+                if !non_error {
+                    self.diagnostics += 1;
+                }
+                return;
+            }
+            if !self.echo_trace {
                 self.diagnostics += 1;
             }
             return;
         }
-        if self.echo_trace {
-            eprintln!("{trimmed}");
-        } else {
+        let plain_non_error = trimmed.starts_with("warning:")
+            || trimmed.starts_with("note:")
+            || trimmed.starts_with("help:");
+        if plain_non_error {
+            return;
+        }
+        let plain_error = trimmed.starts_with("error:") || trimmed.starts_with("error[");
+        if plain_error || !self.echo_trace {
             self.diagnostics += 1;
+        } else if self.echo_trace {
+            eprintln!("{trimmed}");
         }
     }
 
@@ -1916,7 +2301,12 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
     }
     env.remove(names::DELTA);
     let mut args = r.argv.clone();
-    if let Some(target_threads) = plan.env.text(names::CPU_ZTHREADS).and_then(|v| v.trim().parse::<u32>().ok()) {
+    if !ctx.knobs.hotedit_prune_off && ctx.knobs.cpu_frontend.is_none() {
+        // Pruned deltas compile only the edited file(s) with untouched bodies stubbed;
+        // capping `-Zthreads=2` keeps them on warm `Lane::Many` workers while letting
+        // 4 concurrent worktrees (`4 * 2 = 8` threads) fit cleanly on performance cores.
+        refresh_zthreads_in_args(&mut args, 2);
+    } else if let Some(target_threads) = plan.env.text(names::CPU_ZTHREADS).and_then(|v| v.trim().parse::<u32>().ok()) {
         refresh_zthreads_in_args(&mut args, target_threads);
     }
     let claimed = plan.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
@@ -2076,13 +2466,13 @@ pub fn capture_refresh_candidate(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> O
     if state.env_seen.iter().any(|(name, then)| plan.env.text(name) != then.as_deref()) {
         return None;
     }
-    let changed = state.changed_sources();
+    let changed = state.changed_sources_in(&delta_dir);
     if changed.is_empty() {
         return None;
     }
     for at in &changed {
         let (path, prev) = &state.sources[*at];
-        if prev.is_none() || SourceStamp::of(path).is_none() || path.extension().is_none_or(|e| e != "rs") {
+        if prev.is_none() || std::fs::metadata(path).is_err() || path.extension().is_none_or(|e| e != "rs") {
             return None;
         }
         if state.open_packages.iter().any(|pkg| path.starts_with(pkg) || path_starts_with(path, pkg)) {
@@ -2105,13 +2495,13 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
         return false;
     }
     for (path, stamp) in &mut state.sources {
-        let (now, modified) = match std::fs::metadata(&*path) {
+        let (now, changed_after_start) = match std::fs::metadata(&*path) {
             Ok(meta) => {
                 let modified = meta.modified().ok();
                 let stamp_now = modified.and_then(|m| source_stamp_from_meta(path, &meta, m, *stamp));
-                (stamp_now, modified)
+                (stamp_now, meta_changed_at_or_after(&meta, post_cue.started))
             }
-            Err(_) => (None, None),
+            Err(_) => (None, false),
         };
         if stamp.is_some() != now.is_some() {
             return false;
@@ -2124,7 +2514,7 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
                 return false;
             }
         }
-        if now.is_some() && modified.is_none_or(|m| m >= post_cue.started) {
+        if now.is_some() && changed_after_start {
             return false;
         }
         *stamp = now;
@@ -2136,7 +2526,7 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
 /// Strips only `-C incremental=...` / `-Cincremental=...` and `-Z threads=...` /
 /// `-Zthreads=...` so executable argv comparison ignores incremental/thread tuning
 /// while rejecting any change to `--extern`, `-L`, `-l`, `--cfg`, or other flags.
-fn normalize_exe_argv(args: &[String]) -> Vec<&str> {
+fn normalize_exe_argv(args: &[String]) -> Vec<std::borrow::Cow<'_, str>> {
     let mut kept = Vec::with_capacity(args.len());
     let mut iter = args.iter().map(String::as_str).peekable();
     while let Some(word) = iter.next() {
@@ -2152,7 +2542,16 @@ fn normalize_exe_argv(args: &[String]) -> Vec<&str> {
         if word.starts_with("-Cincremental=") || word.starts_with("-Zthreads=") {
             continue;
         }
-        kept.push(word);
+        #[cfg(target_os = "macos")]
+        {
+            if word.contains("/private/var/") || word.contains("/private/tmp/") {
+                kept.push(std::borrow::Cow::Owned(
+                    word.replace("/private/var/", "/var/").replace("/private/tmp/", "/tmp/"),
+                ));
+                continue;
+            }
+        }
+        kept.push(std::borrow::Cow::Borrowed(word));
     }
     kept
 }
@@ -2164,6 +2563,30 @@ struct InCargoExeSplice {
     bin: SpliceTicket,
     uplift: PathBuf,
     changed_files: Vec<PathBuf>,
+    exact_revert: bool,
+}
+
+fn trace_exe_splice(ask: &CompileAsk<'_>, why: &str) {
+    if knob_in(ask.env, "WHIZZLER_DELTA_TRACE") {
+        eprintln!("[whizzler-delta] in-cargo exe splice skipped ({}): {why}", ask.affinity);
+    }
+}
+
+fn args_request_json_artifacts(args: &[String]) -> bool {
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(word) = iter.next() {
+        let val = if word == "--json" {
+            iter.next()
+        } else {
+            word.strip_prefix("--json=")
+        };
+        if let Some(v) = val
+            && v.split(',').any(|tok| tok == "artifacts")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<InCargoExeSplice> {
@@ -2173,70 +2596,112 @@ fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<In
     if matches!(ask.env.text(names::DELTA), Some("0" | "refresh")) {
         return None;
     }
-    if ask.env.get(names::TREE_FRESH).is_some() {
+    if ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some() {
         return None;
     }
     let unit = tracked_unit(ask.args, ask.cwd, ask.env)?;
-    if !unit.exe || !unit.line.incremental() {
+    if !unit.exe {
         return None;
     }
     let host = ask.env.text(names::TC_HOST)?;
     let target = unit.line.target.as_deref().unwrap_or(host);
     if patch_route(target) != Some(PatchRoute::Splice) {
+        trace_exe_splice(ask, "host does not use Mach-O/PE splice route");
         return None;
     }
-    let recipe = Recipe::read(&recipe_path(&unit.artifact))?;
+    let Some(recipe) = Recipe::read(&recipe_path(&unit.artifact)) else {
+        trace_exe_splice(ask, "missing baseline recipe");
+        return None;
+    };
     if !recipe.exe || !paths_match(&recipe.rlib, &unit.artifact) || !paths_match(&recipe.cwd, ask.cwd) {
+        trace_exe_splice(ask, "recipe artifact or cwd mismatch");
         return None;
     }
-    let setup = ask.env.text(names::SETUP_PRINT_ID)?;
+    let Some(setup) = ask.env.text(names::SETUP_PRINT_ID) else {
+        trace_exe_splice(ask, "missing setup print");
+        return None;
+    };
     if setup.is_empty() || setup != recipe.setup_print {
+        trace_exe_splice(ask, "setup print mismatch");
         return None;
     }
     if recipe.engine_id().as_deref() != Some(ask.engine_id) {
+        trace_exe_splice(ask, "engine_id mismatch");
         return None;
     }
-    let rec_plugin = recipe.plugin()?;
-    if std::fs::canonicalize(&rec_plugin).ok()? != std::fs::canonicalize(ask.plugin).ok()? {
+    let Some(rec_plugin) = recipe.plugin() else {
+        trace_exe_splice(ask, "recipe missing plugin");
+        return None;
+    };
+    if !ask.plugin.is_file() {
+        trace_exe_splice(ask, "plugin path missing on disk");
+        return None;
+    }
+    if rec_plugin.as_path() != ask.plugin
+        && std::fs::canonicalize(&rec_plugin).ok()? != std::fs::canonicalize(ask.plugin).ok()?
+    {
+        trace_exe_splice(ask, "plugin path mismatch");
         return None;
     }
     let abi_stamp = inode_stamp(&sidecar(&unit.artifact, "whizzler-abi"));
     if abi_stamp == "missing" || abi_stamp != recipe.abi_stamp {
+        trace_exe_splice(ask, "missing or stale whizzler-abi sidecar");
         return None;
     }
     let ticket_path = image::fast_bin_path(&unit.artifact);
-    let bin = SpliceTicket::parse(&std::fs::read_to_string(&ticket_path).ok()?)?;
+    let Some(bin) = std::fs::read_to_string(&ticket_path).ok().and_then(|s| SpliceTicket::parse(&s)) else {
+        trace_exe_splice(ask, "missing splice ticket");
+        return None;
+    };
     if bin.setup != setup || !paths_match(&bin.output, &unit.artifact) || !bin_is_current(&bin, PatchRoute::Splice) {
+        trace_exe_splice(ask, "splice ticket stale or rlib changed");
         return None;
     }
     let dir = ImageDir::of(&bin.output);
-    // `bin_is_current` already verified `ImageLinks::read(&dir)` is `Some`.
-    if dir.has_strayed() || inode_stamp(&bin.output) != bin.stamp {
+    // `bin_is_current` already verified `ImageLinks::read(&dir)` is `Some` (pristine
+    // `dir.snap` is intact). Cargo commonly unlinks `bin.output` before invoking `rustc`
+    // for a dirty executable target, so accept either a missing `bin.output` (about to be
+    // recreated from `dir.snap`) or an untouched `bin.output` matching `bin.stamp`.
+    let output_stamp = inode_stamp(&bin.output);
+    if dir.has_strayed() || (output_stamp != "missing" && output_stamp != bin.stamp) {
+        trace_exe_splice(ask, "snapshot strayed or output stamp changed");
         return None;
     }
-    let uplift = uplift_path(&bin)?;
-    if recipe_inputs_moved(&recipe, ask.args, ask.env) {
-        return None;
-    }
+    let is_harness = bin.target.as_deref().is_some_and(|t| t.starts_with(HARNESS_TARGET_PREFIX));
+    let uplift = if is_harness {
+        bin.output.clone()
+    } else {
+        uplift_path(&bin).unwrap_or_else(|| bin.output.clone())
+    };
     if normalize_exe_argv(ask.args) != normalize_exe_argv(&recipe.argv) {
+        trace_exe_splice(ask, "normalized rustc argv changed");
         return None;
     }
-    let changed_files: Vec<PathBuf> = recipe
-        .base_stamps
-        .iter()
-        .filter(|(path, then)| !then.matches(path))
-        .map(|(path, _)| path.clone())
-        .collect();
+    let Ok(changed_files) = recipe_changed_and_check(&recipe, ask.args, ask.env) else {
+        trace_exe_splice(ask, "non-diffable input, env-dep, or --cfg changed");
+        return None;
+    };
     if changed_files.is_empty() || changed_files.iter().any(|p| p.extension().is_none_or(|e| e != "rs")) {
+        trace_exe_splice(ask, "no changed .rs files or non-.rs file changed");
         return None;
     }
+    if splice_skip_matches(&unit.artifact, &changed_files) {
+        trace_exe_splice(ask, "matched prior splice-skip sentinel");
+        return None;
+    }
+    let exact_revert = !recipe.base_stamps.is_empty()
+        && recipe
+            .base_stamps
+            .iter()
+            .all(|(path, stamp)| stamp.content_matches_file(path));
     let depinfo = unit.line.depinfo_path().map(|d| ask.cwd.join(d)).or(recipe.depinfo);
-    Some(InCargoExeSplice { artifact: unit.artifact, depinfo, bin, uplift, changed_files })
+    Some(InCargoExeSplice { artifact: unit.artifact, depinfo, bin, uplift, changed_files, exact_revert })
 }
 
 /// Attempts an in-Cargo executable delta compile + patch-link splice before falling back
 /// to a full compile. Returns `Some((artifact, verdict))` only when the pruned delta
-/// compiled cleanly with zero diagnostics and the patched executable was published.
+/// compiled cleanly with zero diagnostics (or an exact revert restored pristine base
+/// bytes with zero compilation) and the patched executable was published.
 pub fn try_in_cargo_exe_splice(
     ask: &CompileAsk<'_>,
     home: &Path,
@@ -2264,61 +2729,9 @@ pub fn try_in_cargo_exe_splice(
         let _ = std::fs::remove_file(delta.roots);
     };
 
-    let mut env = ask.env.clone();
-    env.remove(names::DELTA);
-    env.remove(names::SPLICE_COLD);
-    let ram_cache_mb = env
-        .text(names::RAM_CACHE_MB)
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|mb| *mb > 0);
-    let args = drop_incremental(ask.args);
-    let claimed = ask.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
-    let order = CrewOrder {
-        cwd: ask.cwd.to_path_buf(),
-        args,
-        env: crew_env(&env),
-        delta_rlib: Some(ready.artifact.clone()),
-        changed_files: ready.changed_files,
-        prune_untouched: !knobs.hotedit_prune_off,
-        strip_incremental: None,
-        prewarm: false,
-        ram_cache_mb,
-    };
-    let job = CrewJob {
-        home,
-        self_exe,
-        explicit_exe: knobs.pool_exe.as_deref(),
-        berths: knobs.pool_size,
-        rustc: ask.rustc,
-        engine_id: ask.engine_id,
-        plugin: ask.plugin,
-        claimed_root: claimed.as_deref(),
-        krate: ask.affinity,
-        env: &env,
-        order,
-    };
-
     // Clear any stale exe delta sidecars so an old object can never be reused.
     drop_exe_delta(&ready.artifact);
 
-    let mut delta_sink = DeltaSink { diagnostics: 0, last_trace: None, artifact_lines: Vec::new(), echo_trace: false };
-    let outcome = run_job(&job, &mut delta_sink);
-    let Ok(reply) = outcome else {
-        drop_exe_delta(&ready.artifact);
-        restore_depinfo(false);
-        return None;
-    };
-    if reply.exit_code != 0 || !reply.delta_hit || delta_sink.diagnostics > 0 {
-        drop_exe_delta(&ready.artifact);
-        restore_depinfo(false);
-        return None;
-    }
-
-    let Some((exe_obj, exe_roots)) = pending_delta(&ready.bin.output, None) else {
-        drop_exe_delta(&ready.artifact);
-        restore_depinfo(false);
-        return None;
-    };
     let mut objects = Vec::new();
     let mut roots = Vec::new();
     for rlib in &ready.bin.rlibs {
@@ -2327,12 +2740,108 @@ pub fn try_in_cargo_exe_splice(
             roots.extend(r);
         }
     }
-    objects.push(exe_obj);
-    roots.extend(exe_roots);
+
+    let (compile_ms, artifact_lines) = if ready.exact_revert {
+        let mut synthetic = Vec::new();
+        if args_request_json_artifacts(ask.args) {
+            if let Some(dep) = &ready.depinfo {
+                let line = format!(
+                    "{}\n",
+                    serde_json::json!({"$message_type": "artifact", "artifact": dep.to_string_lossy(), "emit": "dep-info"})
+                );
+                synthetic.push(line.into_bytes());
+            }
+            let line = format!(
+                "{}\n",
+                serde_json::json!({"$message_type": "artifact", "artifact": ready.bin.output.to_string_lossy(), "emit": "link"})
+            );
+            synthetic.push(line.into_bytes());
+        }
+        (0.0, synthetic)
+    } else {
+        let mut env = ask.env.clone();
+        env.remove(names::DELTA);
+        env.remove(names::SPLICE_COLD);
+        let ram_cache_mb = env
+            .text(names::RAM_CACHE_MB)
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|mb| *mb > 0);
+        let args = drop_incremental(ask.args);
+        let claimed = ask.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
+        let order = CrewOrder {
+            cwd: ask.cwd.to_path_buf(),
+            args,
+            env: crew_env(&env),
+            delta_rlib: Some(ready.artifact.clone()),
+            changed_files: ready.changed_files,
+            prune_untouched: !knobs.hotedit_prune_off,
+            strip_incremental: None,
+            prewarm: false,
+            ram_cache_mb,
+        };
+        let job = CrewJob {
+            home,
+            self_exe,
+            explicit_exe: knobs.pool_exe.as_deref(),
+            berths: knobs.pool_size,
+            rustc: ask.rustc,
+            engine_id: ask.engine_id,
+            plugin: ask.plugin,
+            claimed_root: claimed.as_deref(),
+            krate: ask.affinity,
+            env: &env,
+            order,
+        };
+
+        let mut delta_sink = DeltaSink {
+            diagnostics: 0,
+            last_trace: None,
+            artifact_lines: Vec::new(),
+            echo_trace: knob_in(ask.env, "WHIZZLER_DELTA_TRACE"),
+        };
+        let outcome = run_job(&job, &mut delta_sink);
+        let Ok(reply) = outcome else {
+            trace_exe_splice(ask, "pool run_job unavailable");
+            drop_exe_delta(&ready.artifact);
+            restore_depinfo(false);
+            return None;
+        };
+        if reply.exit_code != 0 || !reply.delta_hit || delta_sink.diagnostics > 0 {
+            trace_exe_splice(
+                ask,
+                delta_sink
+                    .last_trace
+                    .as_deref()
+                    .unwrap_or("delta compile did not produce a clean delta hit"),
+            );
+            drop_exe_delta(&ready.artifact);
+            restore_depinfo(false);
+            return None;
+        }
+        if let Some((exe_obj, exe_roots)) = pending_delta(&ready.bin.output, None) {
+            objects.push(exe_obj);
+            roots.extend(exe_roots);
+        }
+        let mut lines = delta_sink.artifact_lines;
+        if args_request_json_artifacts(ask.args) {
+            let has_link = lines.iter().any(|l| {
+                std::str::from_utf8(l).is_ok_and(|s| s.contains("\"emit\":\"link\""))
+            });
+            if !has_link {
+                let line = format!(
+                    "{}\n",
+                    serde_json::json!({"$message_type": "artifact", "artifact": ready.bin.output.to_string_lossy(), "emit": "link"})
+                );
+                lines.push(line.into_bytes());
+            }
+        }
+        (reply.compile_ms, lines)
+    };
 
     let image = match graft(&ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots) {
         GraftVerdict::Patched { image, .. } => image,
-        GraftVerdict::Refused(_) => {
+        GraftVerdict::Refused(why) => {
+            trace_exe_splice(ask, &format!("graft refused: {why}"));
             drop_exe_delta(&ready.artifact);
             restore_depinfo(false);
             return None;
@@ -2346,6 +2855,7 @@ pub fn try_in_cargo_exe_splice(
         }
     });
     if publish.is_err() {
+        trace_exe_splice(ask, "failed to publish patched executable");
         let _ = std::fs::remove_file(&image);
         drop_exe_delta(&ready.artifact);
         restore_depinfo(false);
@@ -2355,10 +2865,10 @@ pub fn try_in_cargo_exe_splice(
     record.stamp = inode_stamp(&record.output);
     let _ = record.write();
     restore_depinfo(true);
-    for line in &delta_sink.artifact_lines {
+    for line in &artifact_lines {
         sink.stderr_line(line);
     }
-    Some((ready.artifact, PoolVerdict::Done { exit: 0, compile_ms: reply.compile_ms, delta_hit: true }))
+    Some((ready.artifact, PoolVerdict::Done { exit: 0, compile_ms, delta_hit: true }))
 }
 
 #[cfg(test)]

@@ -185,9 +185,46 @@ mod run {
         clamp_paths(inside.iter().map(PathBuf::as_path), started);
     }
 
+    /// Records a tiny replay receipt next to `OUT_DIR` when an open-package build script
+    /// (no `rerun-if-changed` / `rerun-if-env-changed` directives) succeeds with an empty
+    /// `OUT_DIR`, so `hotedit::attempt` can re-run the script directly in ~3 ms and verify
+    /// byte-identical stdout without spawning Cargo.
+    fn record_open_script_receipt(job: &Job, stdout: &str) {
+        let directives = parse_directives(stdout);
+        if !directives.changed.is_empty() || !directives.env_changed.is_empty() {
+            return;
+        }
+        let Ok(mut entries) = std::fs::read_dir(&job.scene.out_dir) else { return };
+        if entries.next().is_some() {
+            return;
+        }
+        let Some(unit_dir) = job.scene.out_dir.parent() else { return };
+        let Ok(cwd) = std::env::current_dir() else { return };
+        let mut env_pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let (Ok(ks), Ok(vs)) = (k.into_string(), v.into_string()) else { continue };
+            if ks.starts_with("__WHIZZLER_") || ks.starts_with("WHIZZLER_") {
+                continue;
+            }
+            env_pairs.push((ks, vs));
+        }
+        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let receipt = serde_json::json!({
+            "exe": job.real.to_string_lossy(),
+            "cwd": cwd.to_string_lossy(),
+            "out_dir": job.scene.out_dir.to_string_lossy(),
+            "env": env_pairs,
+            "stdout": stdout,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&receipt) {
+            let _ = crate::fsguard::swap_in_owner_note(&unit_dir.join(".wz-open-script.json"), &bytes);
+        }
+    }
+
     fn cached(job: &Job, rest: &[OsString], out: &mut dyn Write, started: SystemTime, clock: Instant) -> i32 {
         if let Some(printout) = try_hit(job) {
             clamp_outputs(&job.scene, &printout, started);
+            record_open_script_receipt(job, &printout);
             if out.write_all(printout.as_bytes()).and_then(|()| out.flush()).is_err() {
                 return 1;
             }
@@ -217,7 +254,11 @@ mod run {
         if !matches!(read, Some(Ok(_))) {
             return 0;
         }
-        clamp_outputs(&job.scene, &String::from_utf8_lossy(&stdout), started);
+        let stdout_lossy = String::from_utf8_lossy(&stdout);
+        clamp_outputs(&job.scene, &stdout_lossy, started);
+        if let Ok(stdout_utf8) = std::str::from_utf8(&stdout) {
+            record_open_script_receipt(job, stdout_utf8);
+        }
         if publish(job, &stdout) && job.log {
             say_yield_line(&line_yield_stored(&job.package, clock.elapsed().as_millis()));
         }

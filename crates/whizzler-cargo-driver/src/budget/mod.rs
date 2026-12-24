@@ -15,8 +15,10 @@ use crate::seams::CpuBudget;
 
 pub use seats::{clamp_child_qos, take_seat, SeatBoard, SeatHold, SCHEDULER_LEAF};
 
-/// Most frontend threads the adaptive rule hands out.
+/// Most frontend threads the adaptive rule hands out on warm builds.
 pub const FRONTEND_THREADS_LIMIT: u32 = 4;
+/// Most frontend threads the adaptive rule hands out on solo cold direct-`rustc` builds.
+pub const COLD_FRONTEND_THREADS_LIMIT: u32 = 6;
 /// The battery probe (`pmset`) gets at most this long.
 pub const BATTERY_PROBE_LIMIT: Duration = Duration::from_secs(2);
 
@@ -273,59 +275,107 @@ pub fn frontend_share_of(seats: u32, jobs: u32) -> u32 {
 
 /// Concurrency-aware `-Zthreads` value: scales [`frontend_share_of`] down when multiple
 /// `whizzler` builds run concurrently on the same host (`active_builds >= 2`), avoiding
-/// frontend thread oversubscription while staying on `Lane::Many` (`>= 2`) whenever the
-/// per-build seat share still allows at least 2 threads.
+/// frontend thread oversubscription while keeping `Lane::Many` (`>= 2`) whenever the
+/// single-build baseline is already `Lane::Many` so concurrent builds never invalidate
+/// warm workers by switching lanes.
 pub fn frontend_share_for_builds(seats: u32, jobs: u32, active_builds: usize) -> u32 {
     let base = frontend_share_of(seats, jobs);
     let builds = u32::try_from(active_builds).unwrap_or(u32::MAX).max(1);
     if builds <= 1 || base <= 1 {
         return base;
     }
-    let budget_cap = (seats / builds).max(1);
+    let budget_cap = (seats / builds).max(2);
     let burst_cap = match builds {
         2 => 3,
         _ => 2,
     };
-    base.min(budget_cap).min(burst_cap).max(1)
+    base.min(budget_cap).min(burst_cap).max(2)
 }
 
-/// The pure policy: budget × knobs × machine facts.
+/// The pure policy: budget × knobs × machine facts (warm/default builds).
 pub fn plan_cpu(budget: CpuBudget, knobs: &Knobs, load: &HostLoad) -> CpuPlan {
+    plan_cpu_for_build(budget, knobs, load, false)
+}
+
+/// The pure policy for a cold (`cold = true`, direct `rustc`) or warm (`cold = false`,
+/// resident `whizzlerd-v2` pool) build:
+///
+/// - **Warm builds (`cold = false`):** Keep `Lane::Many` (`frontend_threads >= 2`)
+///   consistent between solo builds (`active_builds == 1`) and concurrent worktree builds
+///   (`active_builds >= 2`) whenever `solo_seats >= 4` (e.g. `3` solo on `>= 12`-seat AC
+///   hosts, `2` on `4..11` seats or under concurrency), so single-crate edits and
+///   `parallel_4_edit` always share the same prewarmed `Lane::Many` workers.
+/// - **Cold builds (`cold = true`):** Direct `rustc` runs without pool workers. On solo
+///   unclamped (`!qos_clamp`) Adaptive builds, use full logical cores (`seats = cores`)
+///   with proportional parallel frontend threads `(cores / 2).clamp(2, 6)` on `>= 4`-core
+///   hosts (scaling down to `(cores / (active_builds * 2)).clamp(1, 3)` when concurrent
+///   builds share the machine).
+pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, cold: bool) -> CpuPlan {
     let cores = load.logical_cores.max(1);
     let quarter = (cores / 4).max(1);
     // On attended AC with a single active build, leave <= 12-core hosts unreserved so
     // 8-10 core machines (e.g. Apple M1 Max) get full parallelism; monotonically reserve
-    // up to 2 cores above 12 (12->12, 13->12, 14->12, 16->14). Keep the conservative
-    // reservation when multiple builds share the host.
+    // up to 2 cores above 12 on warm builds, while solo cold direct-`rustc` builds use
+    // all logical cores. Keep conservative reservation when multiple builds share the host.
+    let solo_reserve = if cold || cores <= 12 { 0 } else { cores.saturating_sub(12).min(2) };
     let reserve = if load.active_builds <= 1 {
-        if cores > 12 { cores.saturating_sub(12).min(2) } else { 0 }
+        solo_reserve
     } else {
         (cores / 4).clamp(1, 2)
     };
-    let (mut seats, qos_clamp) = match budget {
+    let seats_for = |res: u32| match budget {
         CpuBudget::Full => (cores, false),
         CpuBudget::Quiet => (quarter, true),
         CpuBudget::Cores(n) => (n.get(), false),
         CpuBudget::Adaptive if !load.attended => (cores, false),
         CpuBudget::Adaptive if load.on_battery => (quarter, true),
-        CpuBudget::Adaptive => (cores.saturating_sub(reserve).max(1), false),
+        CpuBudget::Adaptive => (cores.saturating_sub(res).max(1), false),
     };
+    let (mut seats, qos_clamp) = seats_for(reserve);
+    let (mut solo_seats, _) = seats_for(solo_reserve);
     let explicit_jobs = knobs.cpu_concurrency.filter(|n| *n > 0).or(load.explicit_jobs.filter(|n| *n > 0));
     if let Some(requested) = explicit_jobs
         && !qos_clamp
         && !matches!(budget, CpuBudget::Cores(_))
     {
         seats = seats.max(requested.min(cores));
+        solo_seats = solo_seats.max(requested.min(cores));
     }
     let jobs = explicit_jobs.unwrap_or(seats);
-    // When Cargo can already saturate every logical core with independent crates
-    // (`jobs >= cores`), keep `-Zthreads=1` (`Lane::One`) to avoid 2x frontend
-    // oversubscription; use parallel frontend threads only when `jobs < cores`.
+    let solo_jobs = explicit_jobs.unwrap_or(solo_seats);
     let frontend_threads = knobs.cpu_frontend.filter(|n| *n > 0).unwrap_or_else(|| {
-        if jobs >= cores {
+        if cold && !qos_clamp && !matches!(budget, CpuBudget::Cores(_)) {
+            if cores < 4 {
+                1
+            } else if load.active_builds <= 1 {
+                (cores / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)
+            } else {
+                let builds = u32::try_from(load.active_builds).unwrap_or(u32::MAX).max(1);
+                (cores / builds.saturating_mul(2)).clamp(1, 3)
+            }
+        } else if !qos_clamp && solo_seats >= 4 && !matches!(budget, CpuBudget::Cores(_)) {
+            if load.active_builds <= 1 {
+                if jobs <= 1 {
+                    seats.clamp(1, FRONTEND_THREADS_LIMIT)
+                } else if jobs < 4 {
+                    (seats / 2).clamp(2, FRONTEND_THREADS_LIMIT)
+                } else if seats >= 12 {
+                    3
+                } else {
+                    2
+                }
+            } else {
+                2
+            }
+        } else if jobs >= cores || (load.active_builds > 1 && solo_jobs >= cores) {
             1
         } else {
-            frontend_share_for_builds(seats, jobs, load.active_builds)
+            let base = frontend_share_for_builds(seats, jobs, load.active_builds);
+            if load.active_builds > 1 && frontend_share_of(solo_seats, solo_jobs) > 1 {
+                base.max(2)
+            } else {
+                base
+            }
         }
     });
     CpuPlan {
@@ -374,7 +424,7 @@ mod tests {
         assert!(!attended);
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(16, attended, true));
         assert_eq!((plan.seats, plan.jobs, plan.qos_clamp), (16, 16, false));
-        assert_eq!(plan.frontend_threads, 1);
+        assert_eq!(plan.frontend_threads, 3);
         assert_eq!(plan.backend_threads, 0);
     }
 
@@ -419,7 +469,7 @@ mod tests {
     fn budget_export_sets_the_thread_variables() {
         let mut env = env_of(&[(names::CPU_QOS, "1")]);
         plan_cpu(CpuBudget::Full, &Knobs::default(), &load(8, false, false)).export(&mut env);
-        assert_eq!(env.text(names::CPU_ZTHREADS), Some("1"));
+        assert_eq!(env.text(names::CPU_ZTHREADS), Some("2"));
         assert_eq!(env.text(names::CPU_LLVM), Some("8"));
         assert_eq!(env.get(names::CPU_QOS), None);
         assert_eq!(env.text(names::CPU_BACKEND_LANES), Some("0"));
@@ -436,18 +486,18 @@ mod tests {
         let one = CpuBudget::Cores(NonZeroU32::new(1).unwrap());
         let twenty = CpuBudget::Cores(NonZeroU32::new(20).unwrap());
         let cases = [
-            (CpuBudget::Adaptive, 14, true, false, (12, 12, 2)),
-            (CpuBudget::Adaptive, 20, true, false, (18, 18, 2)),
-            (CpuBudget::Adaptive, 32, true, false, (30, 30, 2)),
-            (CpuBudget::Adaptive, 64, true, false, (62, 62, 2)),
-            (CpuBudget::Adaptive, 8, true, false, (8, 8, 1)),
-            (CpuBudget::Adaptive, 4, true, false, (4, 4, 1)),
-            (CpuBudget::Adaptive, 14, false, false, (14, 14, 1)),
+            (CpuBudget::Adaptive, 14, true, false, (12, 12, 3)),
+            (CpuBudget::Adaptive, 20, true, false, (18, 18, 3)),
+            (CpuBudget::Adaptive, 32, true, false, (30, 30, 3)),
+            (CpuBudget::Adaptive, 64, true, false, (62, 62, 3)),
+            (CpuBudget::Adaptive, 8, true, false, (8, 8, 2)),
+            (CpuBudget::Adaptive, 4, true, false, (4, 4, 2)),
+            (CpuBudget::Adaptive, 14, false, false, (14, 14, 3)),
             (CpuBudget::Adaptive, 14, true, true, (3, 3, 1)),
             (CpuBudget::Quiet, 32, false, false, (8, 8, 2)),
             (CpuBudget::Quiet, 14, true, false, (3, 3, 1)),
-            (CpuBudget::Full, 14, true, false, (14, 14, 1)),
-            (CpuBudget::Full, 4, true, false, (4, 4, 1)),
+            (CpuBudget::Full, 14, true, false, (14, 14, 3)),
+            (CpuBudget::Full, 4, true, false, (4, 4, 2)),
             (four, 14, true, false, (4, 4, 2)),
             (one, 14, true, false, (1, 1, 1)),
             (twenty, 8, true, false, (20, 20, 1)),
@@ -460,24 +510,18 @@ mod tests {
 
     #[test]
     fn budget_busy_jobs_never_oversubscribe_cores() {
-        // When `jobs >= cores`, keep frontend serial (`1`) to avoid 2x oversubscription;
-        // when `jobs < cores` with enough seats, keep the parallel frontend (`> 1`).
-        for cores in 6..=64 {
+        // Warm builds on >= 4-core unclamped hosts stay on `Lane::Many` (`2..=3`) so
+        // single-crate edits and `parallel_4_edit` share prewarmed `Lane::Many` workers.
+        for cores in 4..=64 {
             let full = plan_cpu(CpuBudget::Full, &Knobs::default(), &load(cores, true, false));
             assert_eq!(full.jobs, cores);
-            assert_eq!(full.frontend_threads, 1, "Full on {cores} cores");
+            assert!(full.frontend_threads >= 2 && full.frontend_threads <= FRONTEND_THREADS_LIMIT, "Full on {cores} cores");
 
             let adaptive = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(cores, true, false));
-            let expected_serial = adaptive.jobs >= cores;
-            if expected_serial {
-                assert_eq!(adaptive.frontend_threads, 1, "Adaptive on {cores} cores");
-            } else {
-                assert!(adaptive.frontend_threads > 1, "Adaptive on {cores} cores");
-                assert!(adaptive.frontend_threads <= FRONTEND_THREADS_LIMIT);
-            }
+            assert!(adaptive.frontend_threads >= 2 && adaptive.frontend_threads <= FRONTEND_THREADS_LIMIT, "Adaptive on {cores} cores");
         }
         let busy = Knobs { cpu_concurrency: Some(64), ..Knobs::default() };
-        assert_eq!(plan_cpu(CpuBudget::Full, &busy, &load(16, true, false)).frontend_threads, 1);
+        assert_eq!(plan_cpu(CpuBudget::Full, &busy, &load(16, true, false)).frontend_threads, 3);
         let four_on_ten = Knobs { cpu_concurrency: Some(4), ..Knobs::default() };
         assert_eq!(plan_cpu(CpuBudget::Adaptive, &four_on_ten, &load(10, true, false)).frontend_threads, 2);
         // A low-job build (e.g. -j 1 or -j 2) still gets up to FRONTEND_THREADS_LIMIT.
@@ -540,10 +584,10 @@ mod tests {
     #[test]
     fn budget_explicit_jobs_raises_seats_capped_to_cores_and_scales_zthreads_by_concurrency() {
         // Explicit -j 14 on 14-core attended AC raises seats from 12 -> 14 (capped to logical cores)
-        // and keeps frontend serial (`1`) since `jobs == cores`.
+        // and keeps `Lane::Many` (`3` solo, `2` under concurrency) for warm pool consistency.
         let with_j14 = HostLoad { explicit_jobs: Some(14), ..load(14, true, false) };
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &with_j14);
-        assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (14, 14, 1));
+        assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (14, 14, 3));
 
         // Oversized -j 32 caps seats to 14 logical cores.
         let with_j32 = HostLoad { explicit_jobs: Some(32), ..load(14, true, false) };
@@ -555,12 +599,14 @@ mod tests {
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &battery_j14);
         assert_eq!((plan.seats, plan.qos_clamp), (3, true));
 
-        // Concurrency scaling on 14-core Adaptive (12 seats):
-        // 1..=6 builds -> 2 (stays Lane::Many!), 7+ builds -> 1.
-        for (active_builds, want) in [(1, 2), (2, 2), (3, 2), (4, 2), (6, 2), (7, 1)] {
+        // Concurrency scaling on 14-core Adaptive:
+        // stays Lane::Many (`3` solo, `2` concurrent) so warm workers are never invalidated.
+        let solo = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(14, true, false));
+        assert_eq!(solo.frontend_threads, 3);
+        for active_builds in [2, 3, 4, 6, 7, 12] {
             let concurrent = HostLoad { active_builds, ..load(14, true, false) };
             let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &concurrent);
-            assert_eq!(plan.frontend_threads, want, "active_builds={active_builds}");
+            assert_eq!(plan.frontend_threads, 2, "active_builds={active_builds}");
         }
 
         // CLI -j parser handles all Cargo spellings and ignores args after `--`.
@@ -579,7 +625,7 @@ mod tests {
     fn budget_m1_max_ten_core_ac_uses_all_cores_when_sole_build() {
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, false));
         assert_eq!((plan.seats, plan.jobs, plan.qos_clamp), (10, 10, false));
-        assert_eq!((plan.frontend_threads, plan.backend_threads), (1, 0));
+        assert_eq!((plan.frontend_threads, plan.backend_threads), (2, 0));
 
         // Lower explicit `-j 4` on 10 cores keeps parallel frontend (`2`).
         let j4 = HostLoad { explicit_jobs: Some(4), ..load(10, true, false) };
@@ -587,12 +633,38 @@ mod tests {
         assert_eq!((j4_plan.seats, j4_plan.jobs, j4_plan.frontend_threads), (10, 4, 2));
 
         let twelve = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(12, true, false));
-        assert_eq!((twelve.seats, twelve.jobs, twelve.qos_clamp, twelve.frontend_threads), (12, 12, false, 1));
+        assert_eq!((twelve.seats, twelve.jobs, twelve.qos_clamp, twelve.frontend_threads), (12, 12, false, 3));
 
-        // Multiple concurrent builds keep conservative seat reservation on <= 12-core hosts.
-        let concurrent = HostLoad { active_builds: 2, ..load(10, true, false) };
-        let shared = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &concurrent);
-        assert_eq!((shared.seats, shared.jobs, shared.qos_clamp, shared.frontend_threads), (8, 8, false, 2));
+        // Multiple concurrent builds keep conservative seat reservation on <= 12-core hosts
+        // while keeping frontend_threads lane-stable (`2` / `Lane::Many`) so concurrent builds
+        // reuse warm `Lane::Many` workers instead of cold-spawning mismatched lanes.
+        for active_builds in [2, 3, 4] {
+            let concurrent = HostLoad { active_builds, ..load(10, true, false) };
+            let shared = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &concurrent);
+            assert_eq!((shared.seats, shared.jobs, shared.qos_clamp, shared.frontend_threads), (8, 8, false, 2));
+        }
+
+        // Lane invariance across core counts: `active_builds >= 2` must never flip
+        // between `Lane::One` (`frontend_threads == 1`) and `Lane::Many` (`> 1`).
+        for cores in [1u32, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32] {
+            for attended in [true, false] {
+                let solo = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(cores, attended, false));
+                for active_builds in [2usize, 3, 4, 8] {
+                    let conc = plan_cpu(
+                        CpuBudget::Adaptive,
+                        &Knobs::default(),
+                        &HostLoad { active_builds, ..load(cores, attended, false) },
+                    );
+                    assert_eq!(
+                        solo.frontend_threads > 1,
+                        conc.frontend_threads > 1,
+                        "lane flipped on {cores} cores (attended={attended}) at active_builds={active_builds}: solo={} conc={}",
+                        solo.frontend_threads,
+                        conc.frontend_threads,
+                    );
+                }
+            }
+        }
 
         // Battery and Quiet remain unchanged on 10-core hosts; 16-core Quiet keeps zthreads=2.
         let battery = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, true));
@@ -601,5 +673,41 @@ mod tests {
         assert_eq!((quiet.seats, quiet.jobs, quiet.qos_clamp, quiet.backend_threads), (2, 2, true, 1));
         let quiet16 = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(16, true, false));
         assert_eq!((quiet16.seats, quiet16.jobs, quiet16.frontend_threads, quiet16.qos_clamp), (4, 4, 2, true));
+    }
+
+    #[test]
+    fn budget_cold_direct_rustc_uses_full_cores_and_scales_zthreads() {
+        // Solo cold builds on 14-core macOS AC use all 14 logical cores and -Zthreads=6.
+        let cold14 = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(14, true, false), true);
+        assert_eq!((cold14.seats, cold14.jobs, cold14.frontend_threads), (14, 14, 6));
+
+        // Proportional scaling across core counts on solo cold builds.
+        for (cores, want_z) in [(2, 1), (4, 2), (8, 4), (10, 5), (12, 6), (16, 6), (32, 6)] {
+            let plan = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(cores, true, false), true);
+            assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (cores, cores, want_z), "cold {cores} cores");
+        }
+
+        // Concurrent cold builds scale -Zthreads down to avoid oversubscription.
+        let conc2 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { active_builds: 2, ..load(14, true, false) },
+            true,
+        );
+        assert_eq!(conc2.frontend_threads, 3);
+        let conc4 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { active_builds: 4, ..load(14, true, false) },
+            true,
+        );
+        assert_eq!(conc4.frontend_threads, 1);
+
+        // Battery/Quiet and explicit WHIZZLER_CPU_FRONTEND knob are still honored on cold builds.
+        let battery = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(14, true, true), true);
+        assert_eq!((battery.seats, battery.frontend_threads, battery.qos_clamp), (3, 1, true));
+        let explicit = Knobs { cpu_frontend: Some(2), ..Knobs::default() };
+        let pinned = plan_cpu_for_build(CpuBudget::Adaptive, &explicit, &load(14, true, false), true);
+        assert_eq!(pinned.frontend_threads, 2);
     }
 }

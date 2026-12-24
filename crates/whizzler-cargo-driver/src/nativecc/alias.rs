@@ -30,14 +30,30 @@ pub fn is_shim_den(dir: &Path, env: &ConductorEnv) -> bool {
 /// The first `name` on `PATH` that is neither in an alias directory nor whizzler itself.
 pub fn seek_real_tool(name: &str, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
     let path_var = env.get(names::PATH)?;
-    let me = std::fs::canonicalize(self_exe).unwrap_or_else(|_| self_exe.to_path_buf());
+    let mut me: Option<PathBuf> = None;
     for dir in std::env::split_paths(path_var) {
         if dir.as_os_str().is_empty() || is_shim_den(&dir, env) {
             continue;
         }
-        let one = std::env::join_paths([&dir]).ok()?;
-        let Some(found) = crate::toolfacts::run::find_on_path(name, Some(&one), env.get(names::PATHEXT)) else { continue };
-        if std::fs::canonicalize(&found).is_ok_and(|c| c == me) {
+        #[cfg(unix)]
+        let found = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let candidate = dir.join(name);
+            match std::fs::metadata(&candidate) {
+                Ok(m) if m.is_file() && (m.permissions().mode() & 0o111 != 0) => candidate,
+                _ => continue,
+            }
+        };
+        #[cfg(not(unix))]
+        let found = {
+            let one = std::env::join_paths([&dir]).ok()?;
+            let Some(found) = crate::toolfacts::run::find_on_path(name, Some(&one), env.get(names::PATHEXT)) else {
+                continue;
+            };
+            found
+        };
+        let me_canon = me.get_or_insert_with(|| std::fs::canonicalize(self_exe).unwrap_or_else(|_| self_exe.to_path_buf()));
+        if std::fs::canonicalize(&found).is_ok_and(|c| c == *me_canon) {
             continue;
         }
         return Some(found);

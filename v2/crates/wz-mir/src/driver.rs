@@ -119,6 +119,10 @@ const WFC6_NS_OBJECT: u32 = 1;
 
 /// Environment variable selecting the emitter (`ir-only` is the only accepted value).
 pub const EMITTER_ENV: &str = "WHIZZLER_V2_EMITTER";
+/// Environment variable set by `whizzler-cargo-driver` on direct `rustc` cold debug
+/// compiles so `WzCodegenBackend` records `<leaf>.whizzler-abi` and `<leaf>.whizzler-inputs`
+/// without going through `whizzlerd-v2`.
+pub const DELTA_BASELINE_ENV: &str = "WHIZZLER_DELTA_BASELINE";
 /// `WHIZZLER_V2_EMITTER` value selecting the opt-in IR-only [`WzIrObjectEmitter`].
 pub const EMITTER_IR_ONLY: &str = "ir-only";
 /// `WHIZZLER_V2_EMITTER` value forcing the AArch64 machine backend ([`Arm64Emitter`]).
@@ -4342,6 +4346,22 @@ pub fn sync_content_cache_dir(cache_dir: Option<&std::path::Path>) {
     }
 }
 
+/// Returns the process-wide `ContentCache` only if it is already open (never lazily
+/// opens `WHIZZLER_CACHE_DIR` from disk).
+fn opened_content_cache() -> Option<Arc<ContentCache>> {
+    if std::env::var("WHIZZLER_DISABLE_CACHE")
+        .ok()
+        .as_deref()
+        .is_some_and(wz_runtime::keyword_flag_is_on)
+    {
+        return None;
+    }
+    global_content_cache()
+        .read()
+        .ok()
+        .and_then(|g| g.cache.as_ref().map(Arc::clone))
+}
+
 fn active_content_cache() -> Option<Arc<ContentCache>> {
     if std::env::var("WHIZZLER_DISABLE_CACHE")
         .ok()
@@ -4395,7 +4415,7 @@ pub fn set_daemon_mode(on: bool) {
 /// hot in RAM and batch disk publishes (every 16384 new entries, or immediately if `latest` does
 /// not exist yet) to avoid O(K²) lock-contended snapshot rewrites on large multi-crate builds.
 pub fn publish_mono_cache() {
-    let Some(cache) = active_content_cache() else {
+    let Some(cache) = opened_content_cache() else {
         return;
     };
     let dirty = cache.dirty_puts();
@@ -4469,7 +4489,7 @@ pub fn clear_post_codegen_tcx_hook() {
 /// Unconditionally flushes any dirty staged `WFC6_NS_MONO_BODY` entries to disk (called on
 /// `whizzlerd-v2` graceful shutdown).
 pub fn publish_mono_cache_force() {
-    let Some(cache) = active_content_cache() else {
+    let Some(cache) = opened_content_cache() else {
         return;
     };
     if cache.dirty_puts() == 0 {
@@ -5865,6 +5885,10 @@ pub struct WzTargetMachine {
     pub is_lto: bool,
     /// Configured `-C codegen-units` count (`1` for solo CGUs, defaulting to `16`).
     pub codegen_units: usize,
+    /// Remaining uncompiled regular CGUs in the active crate (decremented as each CGU
+    /// finishes `codegen` or `serialize_module`) so tail stragglers burst onto idle cores
+    /// without oversubscribing peer CGUs earlier in the build.
+    pub remaining_cgus: Arc<AtomicUsize>,
     /// Cross-crate LTO mode active for this session (`WHIZZLER_LTO`).
     pub lto_mode: Option<WzLtoMode>,
     /// Emit lazy `.rcgu.o` stub + `.wzir` instead of native code for pure `.rlib` crates.
@@ -5952,6 +5976,7 @@ impl WzTargetMachine {
     ) -> Self {
         let target = target_spec_from_sess(sess);
         let emitter = default_emitter_for(&target, emitter);
+        let codegen_units = sess.opts.cg.codegen_units.unwrap_or(16).max(1);
         Self {
             target,
             opt_level: opt_level_from_sess(sess),
@@ -5959,7 +5984,8 @@ impl WzTargetMachine {
             emit_debug: sess.opts.debuginfo != DebugInfo::None,
             strip_local_symbols: sess.opts.cg.strip == rustc_session::config::Strip::Symbols,
             is_lto: sess.lto() != rustc_session::config::Lto::No,
-            codegen_units: sess.opts.cg.codegen_units.unwrap_or(16).max(1),
+            codegen_units,
+            remaining_cgus: Arc::new(AtomicUsize::new(codegen_units)),
             lto_mode: None,
             lazy_rlib: false,
             embed_wzir: false,
@@ -5969,6 +5995,12 @@ impl WzTargetMachine {
             emitter,
             settings: SessionCodegenSettings::from_session(sess),
         }
+    }
+
+    /// Returns the live count of remaining uncompiled regular CGUs (`>= 1`).
+    #[inline]
+    pub fn remaining_cgus(&self) -> usize {
+        self.remaining_cgus.load(AtomicOrdering::Acquire).max(1)
     }
 
     /// Configures lazy `.rlib`, `.wzir` embedding, and deferred local codegen flags
@@ -6310,6 +6342,8 @@ pub struct WzCodegenBackend {
     optimizer: IntoDynSyncSend<Arc<dyn ModuleOptimizer>>,
     emitter: IntoDynSyncSend<Arc<dyn CodegenEmitter>>,
     env: WzBackendEnv,
+    remaining_cgus: IntoDynSyncSend<Arc<AtomicUsize>>,
+    dispatched_cgus: IntoDynSyncSend<Arc<AtomicUsize>>,
 }
 
 impl Default for WzCodegenBackend {
@@ -6335,6 +6369,8 @@ impl WzCodegenBackend {
             optimizer: IntoDynSyncSend(optimizer),
             emitter: IntoDynSyncSend(emitter),
             env: WzBackendEnv::default(),
+            remaining_cgus: IntoDynSyncSend(Arc::new(AtomicUsize::new(1))),
+            dispatched_cgus: IntoDynSyncSend(Arc::new(AtomicUsize::new(0))),
         }
     }
 
@@ -6363,8 +6399,11 @@ impl WzCodegenBackend {
         sess: &Session,
         is_pure_rlib: bool,
     ) -> WzTargetMachine {
-        self.make_target_machine(sess)
-            .with_lto_policy(sess, &self.env, is_pure_rlib)
+        let mut tm = self
+            .make_target_machine(sess)
+            .with_lto_policy(sess, &self.env, is_pure_rlib);
+        tm.remaining_cgus = Arc::clone(&self.remaining_cgus.0);
+        tm
     }
 }
 
@@ -6440,14 +6479,40 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
-        BACKEND_START_US.with(|c| c.set(crate::timings::epoch_micros()));
-        let ongoing = codegen_crate(self.clone(), tcx);
+        BACKEND_START_US.store(crate::timings::epoch_micros(), AtomicOrdering::Relaxed);
+        *PENDING_DIRECT_DRIVER_BASELINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let actual_cgus = tcx
+            .collect_and_partition_mono_items(())
+            .codegen_units
+            .len()
+            .max(1);
+        let remaining_cgus = Arc::new(AtomicUsize::new(actual_cgus));
+        let dispatched_cgus = Arc::new(AtomicUsize::new(0));
+        let mut backend = self.clone();
+        backend.remaining_cgus = IntoDynSyncSend(Arc::clone(&remaining_cgus));
+        backend.dispatched_cgus = IntoDynSyncSend(Arc::clone(&dispatched_cgus));
+        let ongoing = codegen_crate(backend, tcx);
+        // Any CGUs skipped by incremental reuse (`WorkProduct` green hits) never run
+        // `codegen`/`serialize_module`, so subtract them immediately so active red CGUs
+        // can burst across idle cores without waiting on ghost peers.
+        let dispatched = dispatched_cgus.load(AtomicOrdering::Acquire);
+        let skipped = actual_cgus.saturating_sub(dispatched);
+        saturating_sub_atomic(&remaining_cgus, skipped);
         let hook = POST_CODEGEN_TCX_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(f) = hook {
             f(tcx);
+        } else if !DAEMON_MODE.load(AtomicOrdering::Relaxed)
+            && let Some(artifact) = direct_delta_baseline_path()
+        {
+            let pending = crate::delta_compile::PendingDriverBaseline::capture(tcx, artifact);
+            *PENDING_DIRECT_DRIVER_BASELINE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pending);
         }
         Box::new(ongoing)
     }
@@ -6465,7 +6530,7 @@ impl CodegenBackend for WzCodegenBackend {
             .expect("ongoing_codegen must be OngoingCodegen<WzCodegenBackend>");
         let result = ongoing.join(sess, incr_comp_session, crate_info);
         let end_us = crate::timings::epoch_micros();
-        let start_us = BACKEND_START_US.with(|c| c.replace(0));
+        let start_us = BACKEND_START_US.swap(0, AtomicOrdering::Relaxed);
         let krate = crate_info.local_crate_name.as_str();
         crate::timings::record_phase(
             krate,
@@ -6589,6 +6654,13 @@ impl CodegenBackend for WzCodegenBackend {
             save_temps: sess.opts.cg.save_temps,
             _marker: std::marker::PhantomData,
         };
+        let pending_direct_baseline = PENDING_DIRECT_DRIVER_BASELINE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(ref pending) = pending_direct_baseline {
+            pending.invalidate_existing();
+        }
         let link_start_us = crate::timings::epoch_micros();
         if link_start_us > lto_start_us && !is_pure_rlib {
             crate::timings::record_phase(&krate, "lto", lto_start_us, link_start_us);
@@ -6602,14 +6674,30 @@ impl CodegenBackend for WzCodegenBackend {
             outputs,
             self.name(),
         );
+        if let Some(pending) = pending_direct_baseline {
+            if outputs.outputs.should_link() && sess.dcx().has_errors().is_none() {
+                let _ = pending.persist();
+            } else {
+                pending.invalidate_existing();
+            }
+        }
         let link_end_us = crate::timings::epoch_micros();
         crate::timings::record_phase(&krate, "link", link_start_us, link_end_us);
     }
 }
 
-thread_local! {
-    static BACKEND_START_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+fn direct_delta_baseline_path() -> Option<PathBuf> {
+    let val = std::env::var_os(DELTA_BASELINE_ENV)?;
+    if val.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(val))
 }
+
+static BACKEND_START_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_DIRECT_DRIVER_BASELINE: std::sync::Mutex<
+    Option<crate::delta_compile::PendingDriverBaseline>,
+> = std::sync::Mutex::new(None);
 
 /// Deletes the intermediate object files of a link that `link()` refused, mirroring
 /// what `link_binary` does with its temporaries after a successful link (honouring
@@ -6656,6 +6744,7 @@ impl ExtraBackendMethods for WzCodegenBackend {
         cgu_name: Symbol,
         _bitcode_needed: bool,
     ) -> (ModuleCodegen<Self::Module>, u64) {
+        self.dispatched_cgus.0.fetch_add(1, AtomicOrdering::AcqRel);
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
         let t_mir = opt_time.then(std::time::Instant::now);
 
@@ -6722,8 +6811,9 @@ fn module_codegen(
     let cgu_items = cgu.items_in_deterministic_order(tcx);
 
     let record_ir_dbg_anchors =
-        opt_level_from_rustc(tcx.sess.opts.optimize) == OptLevel::None
-            || backend.optimizer.0.preserves_inst_ids();
+        tcx.sess.opts.debuginfo != DebugInfo::None
+            && (opt_level_from_rustc(tcx.sess.opts.optimize) == OptLevel::None
+                || backend.optimizer.0.preserves_inst_ids());
     let target = target_spec_from_sess(tcx.sess);
     let line_tables_only = !default_emitter_for(&target, Arc::clone(&backend.emitter.0))
         .consumes_debug_vars()
@@ -9563,14 +9653,53 @@ fn module_parallel_eligible(module: &IrModule, min_funcs: usize, min_insts: usiz
     false
 }
 
+fn saturating_sub_atomic(counter: &AtomicUsize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let mut cur = counter.load(AtomicOrdering::Acquire);
+    loop {
+        let next = cur.saturating_sub(n);
+        match counter.compare_exchange_weak(
+            cur,
+            next,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// RAII guard that decrements a crate's remaining-CGU counter when a CGU finishes
+/// `codegen`, `serialize_module`, or `optimize_and_codegen_thin`.
+struct RemainingCguGuard<'a> {
+    counter: Option<&'a AtomicUsize>,
+}
+
+impl<'a> RemainingCguGuard<'a> {
+    fn new(counter: Option<&'a AtomicUsize>) -> Self {
+        Self { counter }
+    }
+}
+
+impl Drop for RemainingCguGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter {
+            saturating_sub_atomic(counter, 1);
+        }
+    }
+}
+
 fn acquire_opt_lease(
     module: &IrModule,
     opt_level: OptLevel,
-    cgu_count: usize,
+    remaining_cgus: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
     if opt_level != OptLevel::None && module_parallel_eligible(module, 32, 6144) {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
-            cgu_count,
+            remaining_cgus.max(1),
         ))
     } else {
         None
@@ -9580,7 +9709,7 @@ fn acquire_opt_lease(
 fn acquire_codegen_lease(
     module: &IrModule,
     config: &ModuleConfig,
-    cgu_count: usize,
+    remaining_cgus: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
     let min_insts = if module.target.arch == Arch::AArch64 {
         4096
@@ -9591,7 +9720,7 @@ fn acquire_codegen_lease(
         && module_parallel_eligible(module, 16, min_insts)
     {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
-            cgu_count,
+            remaining_cgus.max(1),
         ))
     } else {
         None
@@ -9630,7 +9759,7 @@ impl WriteBackendMethods for WzCodegenBackend {
             module.module_llvm.pre_lto_only = true;
             return;
         }
-        let lease = acquire_opt_lease(&module.module_llvm.ir, opt_level, tm.codegen_units);
+        let lease = acquire_opt_lease(&module.module_llvm.ir, opt_level, tm.remaining_cgus());
         let threads = lease.as_ref().map_or(1, |l| l.threads());
         let use_pre_lto = opt_level != OptLevel::None
             && (tm.is_lto
@@ -9656,6 +9785,9 @@ impl WriteBackendMethods for WzCodegenBackend {
         config: &ModuleConfig,
     ) -> CompiledModule {
         let tm = module_target_machine(&module.module_llvm, shared_emitter);
+        let _cgu_done = RemainingCguGuard::new(
+            (module.kind == ModuleKind::Regular).then_some(tm.remaining_cgus.as_ref()),
+        );
         let opt_level = config_opt_level(config);
         let regular_no_asm =
             module.kind == ModuleKind::Regular && module.module_llvm.ir.global_asm.is_empty();
@@ -9678,7 +9810,8 @@ impl WriteBackendMethods for WzCodegenBackend {
             && module.module_llvm.pre_lto_only
             && opt_level != OptLevel::None
         {
-            let opt_lease = acquire_opt_lease(&module.module_llvm.ir, opt_level, tm.codegen_units);
+            let opt_lease =
+                acquire_opt_lease(&module.module_llvm.ir, opt_level, tm.remaining_cgus());
             let opt_threads = opt_lease.as_ref().map_or(1, |l| l.threads());
             let res = tm.optimize_module_post_lto_with_threads(
                 &mut module.module_llvm,
@@ -9693,7 +9826,7 @@ impl WriteBackendMethods for WzCodegenBackend {
         let cg_lease = if artifact_kind == ObjectArtifactKind::LazyStubWithWzir {
             None
         } else {
-            acquire_codegen_lease(&module.module_llvm.ir, config, tm.codegen_units)
+            acquire_codegen_lease(&module.module_llvm.ir, config, tm.remaining_cgus())
         };
         let cg_threads = cg_lease.as_ref().map_or(1, |l| l.threads());
         let opts = tm.emit_options(opt_level);
@@ -9714,6 +9847,11 @@ impl WriteBackendMethods for WzCodegenBackend {
     }
 
     fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
+        let remaining = module
+            .target_machine
+            .as_ref()
+            .map(|tm| Arc::clone(&tm.remaining_cgus));
+        let _cgu_done = RemainingCguGuard::new(remaining.as_deref());
         WzModuleBuffer::from_module(module, is_thin)
     }
 
@@ -10002,6 +10140,8 @@ impl WriteBackendMethods for WzCodegenBackend {
         tm_factory: TargetMachineFactoryFn<Self>,
         thin: ThinModule<Self>,
     ) -> CompiledModule {
+        let _thin_done =
+            RemainingCguGuard::new(Some(thin.shared.data.remaining_modules.as_ref()));
         let name = thin.name().to_string();
         let live_tm = match &thin.shared.modules[thin.idx] {
             SerializedModule::Local(buf) => {
@@ -10107,7 +10247,13 @@ impl WriteBackendMethods for WzCodegenBackend {
         if let Some(dbg) = live_debug {
             wz_mod.debug = dbg;
         }
-        let opt_lease = acquire_opt_lease(&wz_mod.ir, opt_level, tm.codegen_units);
+        let remaining_thin = thin
+            .shared
+            .data
+            .remaining_modules
+            .load(AtomicOrdering::Acquire)
+            .max(1);
+        let opt_lease = acquire_opt_lease(&wz_mod.ir, opt_level, remaining_thin);
         let opt_threads = opt_lease.as_ref().map_or(1, |l| l.threads());
         let opt_res = tm.optimize_module_post_lto_with_extern_nounwind(
             &mut wz_mod,
@@ -10129,7 +10275,13 @@ impl WriteBackendMethods for WzCodegenBackend {
             post_meta.apply_to(&mut wz_mod);
         }
 
-        let cg_lease = acquire_codegen_lease(&wz_mod.ir, &cgcx.module_config, tm.codegen_units);
+        let remaining_thin = thin
+            .shared
+            .data
+            .remaining_modules
+            .load(AtomicOrdering::Acquire)
+            .max(1);
+        let cg_lease = acquire_codegen_lease(&wz_mod.ir, &cgcx.module_config, remaining_thin);
         let cg_threads = cg_lease.as_ref().map_or(1, |l| l.threads());
         let opts = tm.emit_options(opt_level);
         let compiled = emit_module_artifacts(
@@ -10975,6 +11127,38 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
+
+        // `publish_mono_cache` / `publish_mono_cache_force` must never lazily open an
+        // unopened disk cache (e.g. on `-O0` worker crates or shutdown).
+        {
+            let mut guard = global_content_cache().write().unwrap();
+            guard.dir = None;
+            guard.cache = None;
+        }
+        let unopened_dir = dir.join("unopened");
+        let prev_cache_env = std::env::var_os("WHIZZLER_CACHE_DIR");
+        // SAFETY: serialized within the sole test mutating `global_content_cache`.
+        unsafe {
+            std::env::set_var("WHIZZLER_CACHE_DIR", &unopened_dir);
+        }
+        publish_mono_cache();
+        publish_mono_cache_force();
+        assert!(
+            opened_content_cache().is_none(),
+            "publish_mono_cache must not lazily open WHIZZLER_CACHE_DIR"
+        );
+        assert!(
+            !unopened_dir.exists(),
+            "publish_mono_cache must not create/touch an unopened cache dir"
+        );
+        // SAFETY: restore previous env var state.
+        unsafe {
+            match prev_cache_env {
+                Some(v) => std::env::set_var("WHIZZLER_CACHE_DIR", v),
+                None => std::env::remove_var("WHIZZLER_CACHE_DIR"),
+            }
+        }
+
         sync_content_cache_dir(Some(&dir));
         let cache = active_content_cache().expect("dir-backed cache must activate");
         let k1 = [0xAA; 32];
@@ -11895,6 +12079,7 @@ mod tests {
             strip_local_symbols: false,
             is_lto: false,
             codegen_units: 16,
+            remaining_cgus: Arc::new(AtomicUsize::new(16)),
             lto_mode: None,
             lazy_rlib: false,
             embed_wzir: false,

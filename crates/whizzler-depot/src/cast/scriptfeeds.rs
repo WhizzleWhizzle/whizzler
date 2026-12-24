@@ -284,13 +284,13 @@ fn path_text(path: &Path) -> Result<String, String> {
 /// directory cannot be read, or a search directory resolves none of the libraries.
 /// The package directories (by package id) and the build-script output files (with
 /// their package id) Cargo reported in `listing`.
-type ListedScripts = (HashMap<String, PathBuf>, BTreeSet<(String, PathBuf)>);
+type ListedScripts = (HashMap<String, PathBuf>, BTreeSet<(String, PathBuf, PathBuf)>);
 
 fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
     let manifest_finder = memchr::memmem::Finder::new(b"manifest_path");
     let script_finder = memchr::memmem::Finder::new(SCRIPT_EXECUTED_REASON.as_bytes());
     let mut packages: HashMap<String, PathBuf> = HashMap::new();
-    let mut scripts: BTreeSet<(String, PathBuf)> = BTreeSet::new();
+    let mut scripts: BTreeSet<(String, PathBuf, PathBuf)> = BTreeSet::new();
     for line in listing.split(|b| *b == b'\n') {
         let trimmed = line.trim_ascii();
         if trimmed.is_empty()
@@ -307,26 +307,27 @@ fn scripts_in_listing(listing: &[u8]) -> Result<ListedScripts, String> {
         }
         if message.get("reason").and_then(Value::as_str) == Some(SCRIPT_EXECUTED_REASON) {
             let out_dir = message.get("out_dir").and_then(Value::as_str).ok_or("a build script reported no out_dir")?;
-            let unit = Path::new(out_dir).parent().ok_or("a build script's out_dir has no parent")?;
+            let out_dir_path = PathBuf::from(out_dir);
+            let unit = out_dir_path.parent().ok_or("a build script's out_dir has no parent")?;
             let output = SCRIPT_OUTPUT_SPOTS
                 .iter()
                 .map(|spot| unit.join(spot))
                 .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                 .unwrap_or_else(|| unit.join(SCRIPT_OUTPUT_SPOTS[0]));
-            scripts.insert((id, output));
+            scripts.insert((id, output, out_dir_path));
         }
     }
     Ok((packages, scripts))
 }
 
-type ParsedScripts = (HashMap<String, PathBuf>, Vec<(String, PathBuf, ScriptAsks)>);
+type ParsedScripts = (HashMap<String, PathBuf>, Vec<(String, PathBuf, PathBuf, ScriptAsks)>);
 
 fn parse_listed_scripts(listing: &[u8]) -> Result<ParsedScripts, String> {
     let (packages, scripts) = scripts_in_listing(listing)?;
     let mut parsed = Vec::with_capacity(scripts.len());
-    for (id, output) in scripts {
+    for (id, output, out_dir) in scripts {
         let asks = read_script_file(&output)?;
-        parsed.push((id, output, asks));
+        parsed.push((id, output, out_dir, asks));
     }
     Ok((packages, parsed))
 }
@@ -344,6 +345,8 @@ fn read_script_file(output: &Path) -> Result<ScriptAsks, String> {
 pub struct ScriptWatch {
     /// The package directory of the script.
     pub package_dir: PathBuf,
+    /// The script's `OUT_DIR`.
+    pub out_dir: PathBuf,
     /// `rerun-if-changed` paths, resolved; `None` when the script named no
     /// `rerun-if-*` directive at all (Cargo then reruns it on any package change).
     pub watched: Option<Vec<PathBuf>>,
@@ -373,10 +376,10 @@ impl ScriptWatch {
 
 fn watches_from_parsed(
     packages: &HashMap<String, PathBuf>,
-    parsed: &[(String, PathBuf, ScriptAsks)],
+    parsed: &[(String, PathBuf, PathBuf, ScriptAsks)],
 ) -> Result<Vec<ScriptWatch>, String> {
     let mut out = Vec::with_capacity(parsed.len());
-    for (id, output, asks) in parsed {
+    for (id, output, out_dir, asks) in parsed {
         let package_dir = packages
             .get(id)
             .cloned()
@@ -400,6 +403,7 @@ fn watches_from_parsed(
         };
         out.push(ScriptWatch {
             package_dir,
+            out_dir: out_dir.clone(),
             watched,
             env_names: asks.env_names.clone(),
         });
@@ -415,16 +419,16 @@ pub fn script_watches(listing: &[u8]) -> Result<Vec<ScriptWatch>, String> {
 
 fn feed_paths_from_parsed(
     packages: &HashMap<String, PathBuf>,
-    parsed: &[(String, PathBuf, ScriptAsks)],
+    parsed: &[(String, PathBuf, PathBuf, ScriptAsks)],
     scope: &FeedScope<'_>,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let mut all_libs: BTreeSet<LinkedLib> = BTreeSet::new();
-    for (_, _, asks) in parsed {
+    for (_, _, _, asks) in parsed {
         all_libs.extend(asks.libs.iter().cloned());
     }
     let volatile_git = volatile_git_paths(scope.checkout_top);
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for (id, output, asks) in parsed {
+    for (id, output, _, asks) in parsed {
         let package = packages.get(id);
         let resolve = |given: &str| -> Result<PathBuf, String> {
             let path = Path::new(given);

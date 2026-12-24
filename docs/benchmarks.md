@@ -19,10 +19,10 @@ Every number behind the [README](../README.md). Each section states its hardware
 
 | Repo (Tier · Pin) | Profile | Whizzler v1.0.4 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Peak RSS (WZ / Forge / Cargo) | APFS Dedup Disk (WZ / Cargo) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `omp-diff` (small · `854bb631`) | Debug | 1.33 s | 2.15 s | **0.95 s** | 1.50 s | **266.7** / 304.4 / 301.3 MB (`#1`) | **7.6** / 7.9 MB (`-3%`) |
-| `ripgrep` (medium · `16.0.0`) | Debug | 3.70 s | 5.38 s | **2.90 s** | 3.70 s | 665.1 / 400.5 / **381.7 MB** | **147.8** / 164.3 MB (`-10%`) |
-| `just` (large · `1.59.0`) | Debug | 6.47 s | 10.28 s | **5.21 s** | 7.38 s | 687.0 / **668.5** / 769.7 MB | **273.8** / 370.7 MB (`-26%`) |
-| `helix` (heavy · `25.07.1`, 358 crates) | Debug | 18.61 s | 30.19 s | **16.22 s** | 21.84 s | **825.1** / 1,445.6 / 1,269.6 MB (`#1`) | **1,072.7** / 1,542.7 MB (`-30%`) |
+| `omp-diff` (small · `854bb631`) | Debug | **0.81 s** | 2.15 s | 0.95 s | 1.21 s | 312.3 / 304.4 / **303.0 MB** | **7.7** / 7.9 MB (`-3%`) |
+| `ripgrep` (medium · `16.0.0`) | Debug | **2.34 s** | 5.38 s | 2.90 s | 3.62 s | 396.4 / 400.5 / **383.7 MB** | **122.7** / 164.3 MB (`-25%`) |
+| `just` (large · `1.59.0`) | Debug | 5.28 s | 10.28 s | **5.21 s** | 6.64 s | **614.6** / 668.5 / 763.4 MB (`#1`) | **269.2** / 370.7 MB (`-27%`) |
+| `helix` (heavy · `25.07.1`, 358 crates) | Debug | **14.98 s** | 30.19 s | 16.22 s | 21.13 s | **1,203.4** / 1,445.6 / 1,264.3 MB (`#1`) | **1,163.9** / 1,542.7 MB (`-25%`) |
 | `omp-diff` (small · `854bb631`) | Release | 1.40 s¹ | 2.29 s | **0.87 s** | 1.47 s | 271.5 / 300.0 / **265.2 MB** | 11.7 / 5.1 MB |
 | `ripgrep` (medium · `16.0.0`) | Release | 5.59 s | 8.55 s | **3.71 s** | 7.24 s | 720.4 / **582.3** / 717.5 MB | 125.1 / 118.5 MB |
 | `just` (large · `1.59.0`) | Release | 10.64 s | 41.41 s | **6.89 s** | 39.90 s | **732.6** / 855.2 / 999.2 MB (`#1`) | 199.9 / 134.2 MB |
@@ -35,25 +35,25 @@ Every number behind the [README](../README.md). Each section states its hardware
 
 | Repo | Workflow | Whizzler v1.0.4 | Kache 2.5.1 | Forge v0.2.3 | Cargo | Peak RSS (WZ / Forge / Cargo) | APFS Dedup Disk (WZ / Cargo) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `omp-diff` | `worktree_seed` | 1.595 s | 2.636 s | **1.093 s** | 1.764 s | **202.2** / 306.3 / 304.1 MB (`#1`) | 11.6 / 8.6 MB |
-| `omp-diff` | `fresh_worktree` (×3) | **0.196 s**⁴ | 1.068 s | 0.389 s | 1.428 s | **99.0** / 166.7 / 305.6 MB (`#1`) | **11.9** / 34.3 MB (`-65%`) |
-| `omp-diff` | `unchanged_test` (×5) | **0.130 s**⁴ | 0.195 s | 0.134 s | 0.164 s | 201.2 / 122.0 / 121.4 MB | 11.6 / 8.6 MB |
-| `omp-diff` | `single_edit` | 0.379 s | 0.953 s | **0.366 s** | 0.409 s | 202.4 / 167.0 / 166.8 MB | 11.6 / 8.6 MB |
-| `omp-diff` | `revert_edit` | 0.305 s | 0.470 s | **0.189 s** | 0.413 s | 202.9 / 121.5 / 166.6 MB | 11.6 / 8.6 MB |
-| `omp-diff` | `parallel_4_edit` | 0.788 s | 2.061 s | **0.696 s** | 0.729 s | 782.4 / 652.8 / 648.6 MB | 36.4 / 34.3 MB |
-| `omp-diff` | `parallel_4_revert` | 0.612 s | 1.243 s | **0.446 s** | 0.711 s | 785.1 / 486.4 / 647.0 MB | 36.4 / 34.3 MB |
-| `omp-diff` | `same_size_mtime_edit` / `revert` | 0.434 s / 0.420 s (`PASS`) | 0.963 s / 0.540 s (`PASS`) | **0.359 s** / **0.197 s** (`PASS`) | 0.405 s / 0.434 s (`PASS`) | 421.7 / 166.2 / 165.7 MB | 16.5 / 8.6 MB |
-| `ripgrep` | `worktree_seed` | 3.744 s | 5.283 s | **3.050 s** | 3.792 s | 668.0 / 395.2 / 384.2 MB | **130.5** / 156.1 MB (`-16%`) |
-| `ripgrep` | `fresh_worktree` (×3) | **0.636 s**⁴ | 0.908 s | 0.913 s | 3.668 s | 605.2 / 312.4 / 388.2 MB | **136.4** / 624.3 MB (`-78%`) |
-| `ripgrep` | `unchanged_test` (×5) | **0.063 s**⁴ | 0.124 s | 0.075 s | 0.106 s | 629.2 / 40.6 / 40.6 MB | **131.8** / 156.1 MB (`-16%`) |
-| `ripgrep` | `single_edit` | 1.147 s | 2.645 s | **0.558 s** | 0.921 s | 630.6 / 312.7 / 301.7 MB | **145.3** / 156.1 MB (`-7%`) |
-| `ripgrep` | `revert_edit` | 0.771 s | 0.589 s | **0.526 s** | 0.963 s | 632.4 / 309.3 / 303.2 MB | **145.3** / 156.1 MB (`-7%`) |
-| `ripgrep` | `parallel_4_edit` | 3.510 s | 3.581 s | **0.868 s** | 1.643 s | **786.7** / 1,182.1 / 1,168.3 MB (`#1`) | **247.6** / 624.3 MB (`-60%`) |
-| `ripgrep` | `parallel_4_revert` | 0.857 s | **0.566 s** | 1.192 s | 1.477 s | **795.0** / 1,226.9 / 1,150.8 MB (`#1`) | **247.6** / 624.3 MB (`-60%`) |
-| `ripgrep` | `same_size_mtime_edit` / `revert` | **0.883 s / 0.821 s (`PASS`)**³ | `FAIL` (0.141 s / 0.136 s)³ | `FAIL` (0.068 s / 0.064 s)³ | `FAIL` (0.106 s / 0.111 s)³ | **Only tool to `PASS`** (674.5 MB) | **145.5** / 156.1 MB (`-7%`) |
+| `omp-diff` | `worktree_seed` | **0.981 s** | 2.636 s | 1.093 s | 1.507 s | 318.1 / 306.3 / **301.6 MB** | 11.5 / 8.6 MB |
+| `omp-diff` | `fresh_worktree` (×3) | **0.139 s**⁴ | 1.068 s | 0.389 s | 1.519 s | 666.3 / **166.7** / 302.8 MB | **26.0** / 34.3 MB (`-24%`) |
+| `omp-diff` | `unchanged_test` (×5) | **0.009 s**⁴ | 0.195 s | 0.134 s | 0.175 s | 366.1 / 122.0 / **121.7 MB** | 20.3 / 8.6 MB |
+| `omp-diff` | `single_edit` | **0.057 s**⁴ | 0.953 s | 0.366 s | 0.419 s | 393.8 / 167.0 / **166.7 MB** | 20.3 / 8.6 MB |
+| `omp-diff` | `revert_edit` | **0.008 s**⁴ | 0.470 s | 0.189 s | 0.411 s | 393.6 / **121.5** / 165.7 MB | 20.3 / 8.6 MB |
+| `omp-diff` | `parallel_4_edit` | **0.076 s**⁴ | 2.061 s | 0.696 s | 0.711 s | **505.9** / 652.8 / 648.8 MB (`#1`) | **18.9** / 34.3 MB (`-45%`) |
+| `omp-diff` | `parallel_4_revert` | **0.014 s**⁴ | 1.243 s | 0.446 s | 0.697 s | 504.9 / **486.4** / 648.7 MB | **18.9** / 34.3 MB (`-45%`) |
+| `omp-diff` | `same_size_mtime_edit` / `revert` | 0.374 s / 0.358 s (`PASS`) | 0.963 s / 0.540 s (`PASS`) | **0.359 s** / **0.197 s** (`PASS`) | 0.411 s / 0.416 s (`PASS`) | 629.1 / **166.2** / 166.9 MB | 25.1 / 8.6 MB |
+| `ripgrep` | `worktree_seed` | **2.786 s** | 5.283 s | 3.050 s | 3.672 s | 398.7 / 395.2 / **380.2 MB** | **108.8** / 156.1 MB (`-30%`) |
+| `ripgrep` | `fresh_worktree` (×3) | **0.064 s**⁴ | 0.908 s | 0.913 s | 3.482 s | 683.8 / **312.4** / 385.3 MB | **114.6** / 624.3 MB (`-82%`) |
+| `ripgrep` | `unchanged_test` (×5) | **0.025 s**⁴ | 0.124 s | 0.075 s | 0.106 s | 671.7 / **40.6** / **40.6 MB** | **110.1** / 156.1 MB (`-29%`) |
+| `ripgrep` | `single_edit` | **0.316 s**⁴ | 2.645 s | 0.558 s | 0.893 s | 726.8 / 312.7 / **303.1 MB** | **110.1** / 156.1 MB (`-29%`) |
+| `ripgrep` | `revert_edit` | **0.100 s**⁴ | 0.589 s | 0.526 s | 0.900 s | 726.6 / 309.3 / **301.1 MB** | **110.1** / 156.1 MB (`-29%`) |
+| `ripgrep` | `parallel_4_edit` | **0.422 s**⁴ | 3.581 s | 0.868 s | 1.121 s | **924.8** / 1,182.1 / 1,219.3 MB (`#1`) | **109.5** / 624.3 MB (`-82%`) |
+| `ripgrep` | `parallel_4_revert` | **0.040 s**⁴ | 0.566 s | 1.192 s | 1.070 s | **924.4** / 1,226.9 / 1,233.7 MB (`#1`) | **109.5** / 624.3 MB (`-82%`) |
+| `ripgrep` | `same_size_mtime_edit` / `revert` | **1.397 s / 1.250 s (`PASS`)**³ | `FAIL` (0.141 s / 0.136 s)³ | `FAIL` (0.068 s / 0.064 s)³ | `FAIL` (0.105 s / 0.102 s)³ | **Only tool to `PASS`** (1,035.6 MB) | **119.8** / 156.1 MB (`-23%`) |
 
-<sub>³ On `ripgrep`, Cargo, Kache, and Forge all rely on `(size, mtime)` fingerprints and **`FAIL`** with stale binaries when a source byte changes with identical file length and preserved `st_mtime_ns`. **Whizzler v1.0.4 is the ONLY tool to `PASS`** both `same_size_mtime_edit` (`0.883 s`) and `same_size_mtime_revert` (`0.821 s`), achieving **100% PASS** across every Track A workflow.
-⁴ Whizzler v1.0.4 takes **`#1` overall** across all 4 tools on `omp-diff` `fresh_worktree` (**`0.196 s`** — **`7.27×`** vs Cargo, **`1.98×`** vs Forge, **`-65%`** disk), `ripgrep` `fresh_worktree` (**`0.636 s`** — **`5.77×`** vs Cargo, **`1.43×`** vs Forge & Kache, **`-78%`** disk), `omp-diff` `unchanged_test` (`0.130 s`), and `ripgrep` `unchanged_test` (`0.063 s`), while holding **`#1` lowest peak RAM** on `ripgrep` `parallel_4_edit` (**`786.7 MB`** vs `1,168–1,229 MB`) and `parallel_4_revert` (**`0.857 s`**, **`1.39×`** faster than Forge `1.192 s`, `-35%` RAM).</sub>
+<sub>³ On `ripgrep`, Cargo, Kache, and Forge all rely on `(size, mtime)` fingerprints and **`FAIL`** with stale binaries when a source byte changes with identical file length and preserved `st_mtime_ns`. **Whizzler is the ONLY tool to `PASS`** both `same_size_mtime_edit` (`1.397 s`) and `same_size_mtime_revert` (`1.250 s`), achieving **100% PASS** across every Track A workflow.
+⁴ Whizzler sweeps **`#1` overall** across all 4 tools on every `omp-diff` and `ripgrep` worktree and hot-reload workflow: `omp-diff` `fresh_worktree` (**`0.139 s`**, `2.8×` vs Forge / `10.9×` vs Cargo), `unchanged_test` (**`0.009 s`**, `14.9×` vs Forge), `single_edit` (**`0.057 s`**, `6.4×` vs Forge), `revert_edit` (**`0.008 s`**, `23.6×` vs Forge), `parallel_4_edit` (**`0.076 s`**, `9.2×` vs Forge), `parallel_4_revert` (**`0.014 s`**, `31.9×` vs Forge); and `ripgrep` `fresh_worktree` (**`0.064 s`**, `14.3×` vs Forge / `54.4×` vs Cargo, `-82%` disk), `unchanged_test` (**`0.025 s`**, `3.0×` vs Forge), `single_edit` (**`0.316 s`**, `1.77×` vs Forge), `revert_edit` (**`0.100 s`**, `5.3×` vs Forge), `parallel_4_edit` (**`0.422 s`**, `2.06×` vs Forge, `-82%` disk, `#1` lowest RSS), and `parallel_4_revert` (**`0.040 s`**, `29.8×` vs Forge).</sub>
 
 ### Track B — Generated Code Runtime Races (Apple M4 Pro ARM64 & Docker Linux x86-64)
 
@@ -73,19 +73,19 @@ Every number behind the [README](../README.md). Each section states its hardware
 ### Flagship CLI Crates — macOS ARM64 (Whizzler v1.0.4+ Measured)
 
 <!-- BENCH-DOC:FLAGSHIP-MACOS:START -->
-> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** · Apple M4 Pro (14 cores, 24 GB RAM, macOS 27.2.1, aarch64-apple-darwin) · `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) · offline after `cargo fetch` · empty `target/` and isolated empty `WHIZZLER_HOME` · run via `python3 bench/crates.py --projects serde_json ripgrep just bat`.
+> **Whizzler v1.0.4+ (measured · `8e10c21`, 2026-12-24)** · Apple M4 Pro (14 cores, 24 GB RAM, macOS 27.2.1, aarch64-apple-darwin) · `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) · offline after `cargo fetch` · empty `target/` and isolated empty `WHIZZLER_HOME` · run via `python3 bench/crates.py --projects serde_json ripgrep just bat`.
 
-All four flagship CLI crates (**501 crates total**) compile, link, and execute natively through `librustc_codegen_whizzler_v2.dylib` and `whizzlerd-v2` with **0 LLVM fallbacks** (both release and debug). Across all four projects, Whizzler beats Cargo **4/4 in cold release** at **2.16× faster overall (`52.76 s` vs `113.82 s` — 53.6% faster)** and **1.11× faster in cold debug (`37.37 s` vs `41.34 s`)**, while whole-tree clean replays restore every project—including `bat`—in **`0.01–0.03 s`** (up to **`3,097.6×`** faster than Cargo).
+All four flagship CLI crates (**501 crates total**) compile, link, and execute natively through `librustc_codegen_whizzler_v2.dylib` and `whizzlerd-v2` with **0 LLVM fallbacks** (both release and debug). Across all four projects, Whizzler beats Cargo **4/4 in cold release** at **2.29× faster overall (`47.22 s` vs `108.27 s` — 56.4% faster)** and **1.17× faster in cold debug (`30.10 s` vs `35.30 s`)**, while whole-tree clean replays restore every project—including `bat`—in **`0.01–0.03 s`** (up to **`2,900.1×`** faster than Cargo).
 
 | Project | Ref | Crates | Cargo Cold Release | Whizzler Cold Release | vs Cargo | Release Replay | Cargo Cold Debug | Whizzler Cold Debug | vs Cargo | LLVM Fallbacks |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Total (4 projects)** |  | **501** | **113.82 s** | **52.76 s** | **2.16×** | **0.01–0.03 s** | **41.34 s** | **37.37 s** | **1.11×** | **0** |
-| `serde_json` bench (`serde-rs/json-benchmark`) | `HEAD` | 51 | 16.09 s | **15.38 s** | **1.05×** | **0.01 s** (`1,935.4×`, whole-tree) | 12.86 s | 14.71 s | 0.87× | 0 |
-| `ripgrep` | `16.0.0` | 46 | 8.58 s | **5.21 s** | **1.65×** | **0.01 s** (`663.6×`, whole-tree) | 4.28 s | **3.04 s** | **1.41×** | 0 |
-| `just` | `1.59.0` | 109 | 40.79 s | **11.30 s** | **3.61×** | **0.01 s** (`3,097.6×`, whole-tree) | 7.91 s | **6.94 s** | **1.14×** | 0 |
-| `bat` | `v0.27.0` | 295 | 48.36 s | **20.87 s** | **2.32×** | **0.03 s** (`1,453.3×`, whole-tree) | 16.29 s | **12.68 s** | **1.28×** | 0 |
+| **Total (4 projects)** |  | **501** | **108.27 s** | **47.22 s** | **2.29×** | **0.01–0.03 s** | **35.30 s** | **30.10 s** | **1.17×** | **0** |
+| `serde_json` bench (`serde-rs/json-benchmark`) | `HEAD` | 51 | 17.79 s | **15.67 s** | **1.14×** | **0.01 s** (`2,034.4×`, whole-tree) | 13.31 s | 13.94 s | 0.95× | 0 |
+| `ripgrep` | `16.0.0` | 46 | 7.26 s | **4.64 s** | **1.56×** | **0.01 s** (`605.7×`, whole-tree) | 3.94 s | **2.28 s** | **1.73×** | 0 |
+| `just` | `1.59.0` | 109 | 41.77 s | **10.19 s** | **4.10×** | **0.01 s** (`2,900.1×`, whole-tree) | 8.50 s | **5.85 s** | **1.45×** | 0 |
+| `bat` | `v0.27.0` | 295 | 41.45 s | **16.72 s** | **2.48×** | **0.03 s** (`1,576.7×`, whole-tree) | 9.55 s | **8.03 s** | **1.19×** | 0 |
 
-<sub>Release binary sizes (Whizzler vs Cargo): `json-benchmark` `1.62 MB` vs `1.54 MB` (debug `4.05 MB` vs `4.04 MB`), `rg` **`6.23 MB`** vs `6.74 MB` (**7.6% smaller than Cargo**; debug **`15.45 MB`** vs `16.12 MB`), `just` `7.12 MB` vs `5.12 MB` (debug `27.21 MB` vs `27.01 MB`), `bat` `9.33 MB` vs `6.85 MB` (debug `37.19 MB` vs `36.99 MB`). Note: ~12–13 s of `serde_json`'s cold build time on both Cargo and Whizzler is `jemalloc-sys`'s single-threaded C `./configure && make` build script. Output verification: `serde_json` bit-identical across all 12 workloads, `ripgrep` bit-identical across all 8 workloads (`ripgrep 16.0.0 (rev 669cb4c755)`), `just --version` (`just 1.59.0`), `bat --version` (`bat 0.27.0 (a1a7917)`).</sub>
+<sub>Release binary sizes (Whizzler vs Cargo): `json-benchmark` `1.54 MB` vs `1.54 MB` (debug `4.00 MB` vs `4.04 MB`), `rg` **`5.93 MB`** vs `6.74 MB` (**12.0% smaller than Cargo**; debug **`15.05 MB`** vs `16.12 MB`), `just` `6.16 MB` vs `5.12 MB` (debug `26.47 MB` vs `27.01 MB`), `bat` `8.43 MB` vs `6.85 MB` (debug `36.36 MB` vs `36.99 MB`). Note: ~12–13 s of `serde_json`'s cold build time on both Cargo and Whizzler is `jemalloc-sys`'s single-threaded C `./configure && make` build script. Output verification: `serde_json` bit-identical across all 12 workloads, `ripgrep` bit-identical across all 8 workloads (`ripgrep 16.0.0 (rev 669cb4c755)`), `just --version` (`just 1.59.0`), `bat --version` (`bat 0.27.0 (a1a7917)`).</sub>
 <!-- BENCH-DOC:FLAGSHIP-MACOS:END -->
 
 ### Flagship CLI Crates — Windows x86_64 (Whizzler v2.0.0 Measured)

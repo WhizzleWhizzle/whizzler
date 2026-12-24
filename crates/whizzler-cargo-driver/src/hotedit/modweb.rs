@@ -138,6 +138,155 @@ fn string_at(b: &[char], i: usize) -> (String, usize) {
 }
 
 
+/// FNV-1a 64-bit incremental hash feed for macro token digests.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv_feed(state: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *state ^= u64::from(b);
+        *state = state.wrapping_mul(FNV_PRIME);
+    }
+    *state ^= 0xff;
+    *state = state.wrapping_mul(FNV_PRIME);
+}
+
+fn feed_grain(state: &mut u64, grain: &Grain, depth: usize) {
+    fnv_feed(state, &(depth as u64).to_le_bytes());
+    match grain {
+        Grain::Word(w) => {
+            fnv_feed(state, b"W");
+            fnv_feed(state, w.as_bytes());
+        }
+        Grain::Mark(c) => {
+            fnv_feed(state, b"M");
+            let mut buf = [0u8; 4];
+            fnv_feed(state, c.encode_utf8(&mut buf).as_bytes());
+        }
+        Grain::Text(t) => {
+            fnv_feed(state, b"T");
+            fnv_feed(state, t.as_bytes());
+        }
+    }
+}
+
+/// Scans a balanced delimiter group (`{...}`, `(...)`, `[...]`) starting at `start`,
+/// feeding every grain into `hash`, and returns the index immediately after the closing
+/// delimiter. Returns `None` if `start` is not an opening delimiter or is unbalanced.
+fn feed_delim_group(gs: &[(Grain, usize)], start: usize, hash: &mut u64) -> Option<usize> {
+    let open = match gs.get(start) {
+        Some((Grain::Mark(c @ ('{' | '(' | '[')), _)) => *c,
+        _ => return None,
+    };
+    let close = match open {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        _ => unreachable!(),
+    };
+    let mut stack = vec![close];
+    feed_grain(hash, &gs[start].0, gs[start].1);
+    let mut i = start + 1;
+    while i < gs.len() {
+        let (ref g, d) = gs[i];
+        feed_grain(hash, g, d);
+        if let Grain::Mark(c) = g {
+            match c {
+                '{' => stack.push('}'),
+                '(' => stack.push(')'),
+                '[' => stack.push(']'),
+                '}' | ')' | ']' => {
+                    if stack.pop() != Some(*c) {
+                        return None;
+                    }
+                    if stack.is_empty() {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Computes a deterministic structural digest of every `macro_rules!` / `macro`
+/// definition and `#[macro_export]` / `#[macro_use]` attribute in `src`.
+///
+/// - `Ok(None)`: `src` defines no macros (fast path skips lexing when `"macro"` is absent).
+/// - `Ok(Some(digest))`: `src` defines at least one macro; edits elsewhere in the file
+///   leave this digest unchanged while any change to macro definitions, names, bodies,
+///   enclosing brace depth, or `#[macro_export]`/`#[macro_use]` attributes changes it.
+/// - `Err(())`: malformed or unbalanced macro syntax (fail closed).
+pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
+    if !src.contains("macro") {
+        return Ok(None);
+    }
+    let gs = grains(src);
+    let mut hash = FNV_OFFSET;
+    let mut found_macro = false;
+    let mut i = 0usize;
+    while i < gs.len() {
+        // Track `#[macro_export]` / `#[macro_use]` / `#![macro_use]` attributes so
+        // toggling macro visibility or export scope always changes the digest.
+        if matches!(gs[i].0, Grain::Mark('#')) {
+            let bracket_at = if matches!(gs.get(i + 1), Some((Grain::Mark('!'), _))) { i + 2 } else { i + 1 };
+            if matches!(gs.get(bracket_at), Some((Grain::Mark('['), _))) {
+                let mut attr_hash = FNV_OFFSET;
+                if let Some(end) = feed_delim_group(&gs, bracket_at, &mut attr_hash) {
+                    let is_macro_attr = gs[bracket_at..end].iter().any(|(g, _)| {
+                        matches!(g, Grain::Word(w) if w == "macro_export" || w == "macro_use")
+                    });
+                    if is_macro_attr {
+                        fnv_feed(&mut hash, b"macro-attr");
+                        fnv_feed(&mut hash, &(gs[i].1 as u64).to_le_bytes());
+                        fnv_feed(&mut hash, &attr_hash.to_le_bytes());
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // `macro_rules! <name> <delim-body> [;]`
+        if matches!(&gs[i].0, Grain::Word(w) if w == "macro_rules")
+            && matches!(gs.get(i + 1), Some((Grain::Mark('!'), _)))
+        {
+            found_macro = true;
+            fnv_feed(&mut hash, b"macro_rules");
+            feed_grain(&mut hash, &gs[i].0, gs[i].1);
+            feed_grain(&mut hash, &gs[i + 1].0, gs[i + 1].1);
+            let Some((name_g, name_d)) = gs.get(i + 2) else { return Err(()) };
+            feed_grain(&mut hash, name_g, *name_d);
+            let body_end = feed_delim_group(&gs, i + 3, &mut hash).ok_or(())?;
+            i = body_end;
+            if matches!(gs.get(i), Some((Grain::Mark(';'), _))) {
+                feed_grain(&mut hash, &gs[i].0, gs[i].1);
+                i += 1;
+            }
+            continue;
+        }
+        // Rust 2.0 `macro <name> [(params)] { body }`
+        if matches!(&gs[i].0, Grain::Word(w) if w == "macro")
+            && matches!(gs.get(i + 1), Some((Grain::Word(_), _)))
+        {
+            found_macro = true;
+            fnv_feed(&mut hash, b"macro_decl");
+            feed_grain(&mut hash, &gs[i].0, gs[i].1);
+            feed_grain(&mut hash, &gs[i + 1].0, gs[i + 1].1);
+            let mut cursor = i + 2;
+            if matches!(gs.get(cursor), Some((Grain::Mark('('), _))) {
+                cursor = feed_delim_group(&gs, cursor, &mut hash).ok_or(())?;
+            }
+            let body_end = feed_delim_group(&gs, cursor, &mut hash).ok_or(())?;
+            i = body_end;
+            continue;
+        }
+        i += 1;
+    }
+    if found_macro { Ok(Some(hash)) } else { Ok(None) }
+}
+
 /// The tag of the baseline input record. Version 2 ends in a sealing trailer:
 /// `end\t<m count>\t<r count>\t<FNV-1a 64 of every byte before the trailer, 16 hex>`.
 const RECORD_TAG: &str = "whizzler-inputs-v2";
@@ -219,8 +368,17 @@ impl ModuleWeb {
         (m_seen == m_count && r_seen == r_count).then_some(web)
     }
 
-    /// Whether the plugin's per-file diff handles a change to `file`.
+    /// Whether the plugin's per-file diff handles a change to `file` (conservative: any
+    /// macro definition in `file` is rejected when no baseline macro digest is supplied).
     pub fn diffable(&self, file: &Path) -> Result<(), NotDiffable> {
+        self.diffable_with_baseline(file, None)
+    }
+
+    /// Whether the plugin's per-file diff handles a change to `file`, comparing its
+    /// macro definitions against `baseline_macro_hash` (recorded at baseline time):
+    /// untouched `macro_rules!` / `macro` definitions allow edits elsewhere in the file
+    /// to fast-patch, while adding, removing, or modifying any macro definition fails closed.
+    pub fn diffable_with_baseline(&self, file: &Path, baseline_macro_hash: Option<u64>) -> Result<(), NotDiffable> {
         let key = settled(file);
         if self.included.contains(&key) {
             return Err(NotDiffable::Included);
@@ -229,16 +387,11 @@ impl ModuleWeb {
             return Err(NotDiffable::NotAModule);
         }
         let Ok(src) = std::fs::read_to_string(file) else { return Err(NotDiffable::NotAModule) };
-        let gs = grains(&src);
-        let defines = gs.windows(2).any(|w| match (&w[0].0, &w[1].0) {
-            (Grain::Word(a), Grain::Mark('!')) => a == "macro_rules",
-            (Grain::Word(a), Grain::Word(_)) => a == "macro",
-            _ => false,
-        });
-        if defines {
-            return Err(NotDiffable::DefinesMacros);
+        match macro_definitions_digest(&src) {
+            Ok(None) if baseline_macro_hash.is_none() => Ok(()),
+            Ok(Some(cur)) if baseline_macro_hash == Some(cur) => Ok(()),
+            _ => Err(NotDiffable::DefinesMacros),
         }
-        Ok(())
     }
 }
 
@@ -316,5 +469,47 @@ mod tests {
         let texts: Vec<&str> = gs.iter().filter_map(|(g, _)| if let Grain::Text(t) = g { Some(t.as_str()) } else { None }).collect();
         assert_eq!(texts, vec!["a \"q\" }", "x", "y"]);
         assert_eq!(gs.last().map(|(_, d)| *d), Some(0), "braces inside literals do not count");
+    }
+
+    #[test]
+    fn modweb_allows_edits_outside_untouched_macro_rules_and_rejects_macro_changes() {
+        let root = std::env::temp_dir().join(format!("wz-modweb-macro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        let v0 = "macro_rules! log_dbg { ($x:expr) => { let _ = $x; }; }\nfn helper() -> u32 { 1 }\n";
+        std::fs::write(&file, v0).unwrap();
+        let web = ModuleWeb::parse(&sealed(&[&file], &[])).unwrap();
+
+        let base_hash = macro_definitions_digest(v0).unwrap().expect("macro digest present");
+        // Without a baseline hash, conservative `diffable` still rejects macro-defining files.
+        assert_eq!(web.diffable(&file), Err(NotDiffable::DefinesMacros));
+        assert_eq!(web.diffable_with_baseline(&file, Some(base_hash)), Ok(()));
+
+        // Edit `helper()` without touching `macro_rules! log_dbg` -> MUST be diffable!
+        let v1 = "macro_rules! log_dbg { ($x:expr) => { let _ = $x; }; }\nfn helper() -> u32 { 42 }\n";
+        std::fs::write(&file, v1).unwrap();
+        assert_eq!(web.diffable_with_baseline(&file, Some(base_hash)), Ok(()));
+
+        // Edit the macro body -> MUST reject!
+        let v2 = "macro_rules! log_dbg { ($x:expr) => { let _ = ($x) + 1; }; }\nfn helper() -> u32 { 42 }\n";
+        std::fs::write(&file, v2).unwrap();
+        assert_eq!(web.diffable_with_baseline(&file, Some(base_hash)), Err(NotDiffable::DefinesMacros));
+
+        // Add `#[macro_export]` -> MUST reject!
+        let v3 = "#[macro_export]\nmacro_rules! log_dbg { ($x:expr) => { let _ = $x; }; }\nfn helper() -> u32 { 1 }\n";
+        std::fs::write(&file, v3).unwrap();
+        assert_eq!(web.diffable_with_baseline(&file, Some(base_hash)), Err(NotDiffable::DefinesMacros));
+
+        // Remove the macro definition -> MUST reject!
+        let v4 = "fn helper() -> u32 { 1 }\n";
+        std::fs::write(&file, v4).unwrap();
+        assert_eq!(web.diffable_with_baseline(&file, Some(base_hash)), Err(NotDiffable::DefinesMacros));
+
+        // Add a macro to a previously macro-free file -> MUST reject!
+        std::fs::write(&file, v0).unwrap();
+        assert_eq!(web.diffable_with_baseline(&file, None), Err(NotDiffable::DefinesMacros));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

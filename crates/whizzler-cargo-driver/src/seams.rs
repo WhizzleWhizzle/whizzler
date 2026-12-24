@@ -218,6 +218,7 @@ impl ClockLog {
 pub struct UnitFacts<'a> {
     pub rlib: Option<&'a Path>,
     pub depinfo: Option<&'a Path>,
+    pub depinfo_text: Option<&'a str>,
     pub cwd: &'a Path,
     pub rustc: &'a Path,
     pub args: &'a [String],

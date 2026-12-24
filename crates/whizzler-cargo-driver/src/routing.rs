@@ -20,6 +20,8 @@ pub const MODE_RECORD_CAST: &str = "__record-replay";
 pub const MODE_STAGE_BASE: &str = "__stage-base";
 /// The first argument of the detached fast-edit indexer mode.
 pub const MODE_NOTE_HOTEDIT: &str = "__note-hotedit";
+/// The first argument of the detached warm-pool prewarm mode.
+pub const MODE_PREWARM_POOL: &str = "__prewarm-pool";
 /// The ccache compiler-check probe alias (Appendix A §4).
 pub const IDENTITY_PROBE_ALIAS: &str = "whizzler-cc-id";
 /// argv[0] names that make the binary a C/C++ compiler (§2.1 row 1).
@@ -44,6 +46,8 @@ pub enum Role {
     StageBase,
     /// Row 5: `__note-hotedit <job>`.
     NoteHotedit,
+    /// Row 5: `__prewarm-pool <job>`.
+    PrewarmPool,
     /// Row 6: linker marker set and the first argument is not rustc.
     Linker,
     /// Row 7: wrapper marker set and the first argument names rustc or clippy-driver, or
@@ -145,6 +149,8 @@ fn internal_mode_of(arg: &OsStr) -> Option<Role> {
         Some(Role::StageBase)
     } else if arg == MODE_NOTE_HOTEDIT {
         Some(Role::NoteHotedit)
+    } else if arg == MODE_PREWARM_POOL {
+        Some(Role::PrewarmPool)
     } else {
         None
     }
@@ -218,6 +224,7 @@ mod tests {
         assert_eq!(classify_role(&argv(&["whizzler", "__record-replay", "j"]), &doc), Role::CastRecorder);
         assert_eq!(classify_role(&argv(&["whizzler", "__stage-base", "a", "b"]), &doc), Role::StageBase);
         assert_eq!(classify_role(&argv(&["whizzler", "__note-hotedit", "j"]), &doc), Role::NoteHotedit);
+        assert_eq!(classify_role(&argv(&["whizzler", "__prewarm-pool", "j"]), &doc), Role::PrewarmPool);
         assert_eq!(classify_role(&argv(&["whizzler", "build"]), &doc), Role::UserCommand);
     }
 
@@ -241,6 +248,7 @@ mod tests {
         assert_eq!(classify_role(&argv(&["w", "__record-replay", "job"]), &none), Role::CastRecorder);
         assert_eq!(classify_role(&argv(&["w", "__stage-base", "p", "q"]), &none), Role::StageBase);
         assert_eq!(classify_role(&argv(&["w", "__note-hotedit", "job"]), &none), Role::NoteHotedit);
+        assert_eq!(classify_role(&argv(&["w", "__prewarm-pool", "job"]), &none), Role::PrewarmPool);
     }
 
     #[test]

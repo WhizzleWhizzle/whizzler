@@ -44,12 +44,14 @@ pub fn finish_depinfo_text(job: &UnitJob<'_>, text: &str) -> String {
     unremap_workspace(&with_deps, job.handoff.tree_top.as_deref())
 }
 
-/// Rewrites the dep-info file in place (temp sibling + rename) when it changes.
-pub fn settle_depinfo(job: &UnitJob<'_>, path: &Path, text: &str) {
+/// Rewrites the dep-info file in place (temp sibling + rename) when it changes,
+/// returning the settled dep-info text that now lives on disk.
+pub fn settle_depinfo(job: &UnitJob<'_>, path: &Path, text: &str) -> String {
     let finished = finish_depinfo_text(job, text);
     if finished != text || !path.exists() {
         let _ = whizzler_depot::swap_in_owner_note(path, finished.as_bytes());
     }
+    finished
 }
 
 /// Writes an ID record next to every output.
@@ -78,7 +80,7 @@ pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
 /// Hands a successful dev plugin unit to fast edit (skipped for optimized release units),
 /// and records non-plugin compiles so the front end never mistakes a `Direct`/`PassThrough`
 /// build for a zero-compile or delta-only run.
-pub fn note_for_hotedit(job: &UnitJob<'_>, outputs: &[PathBuf]) {
+pub fn note_for_hotedit(job: &UnitJob<'_>, outputs: &[PathBuf], depinfo_text: Option<&str>) {
     if !job.plugin_unit {
         crate::hotedit::record_unit_activity(crate::hotedit::UnitActivity::Full);
         return;
@@ -93,6 +95,7 @@ pub fn note_for_hotedit(job: &UnitJob<'_>, outputs: &[PathBuf]) {
     let facts = UnitFacts {
         rlib: rlib.as_deref(),
         depinfo: depinfo.as_deref(),
+        depinfo_text,
         cwd: &job.cwd,
         rustc: job.programs.last().map(PathBuf::as_path).unwrap_or(Path::new("rustc")),
         args: &args,
@@ -185,11 +188,11 @@ mod tests {
             target: host.into(),
             plugin_unit: false,
         };
-        note_for_hotedit(&llvm_job, &[]);
+        note_for_hotedit(&llvm_job, &[], None);
         assert!(recipe.is_file(), "non-plugin unit must skip hotedit");
 
         let v2_job = UnitJob { plugin_unit: true, dress, ..llvm_job };
-        note_for_hotedit(&v2_job, &[]);
+        note_for_hotedit(&v2_job, &[], None);
         assert!(!recipe.exists(), "v2 plugin unit must enter hotedit::note_unit");
         let _ = std::fs::remove_dir_all(&dir);
     }

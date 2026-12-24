@@ -67,7 +67,7 @@ const BLAKE3_MTIME_QUIESCENCE: std::time::Duration = std::time::Duration::from_s
 
 /// Metadata snapshot used to confirm that a cached source file still matches disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub struct FileFingerprint {
     modified: Option<SystemTime>,
     byte_len: u64,
     /// On Unix, `(dev, ino, mtime_ns, ctime_ns)` detects cross-device replacements,
@@ -96,7 +96,7 @@ impl FileFingerprint {
         }
     }
 
-    fn capture(path: &Path) -> Option<Self> {
+    pub fn capture(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         Some(Self::from_meta(&meta))
     }
@@ -112,8 +112,8 @@ struct VaultEntry {
     fingerprint: FileFingerprint,
     verbatim: Option<sync::Arc<str>>,
     pruned: Option<sync::Arc<str>>,
-    /// Lazily cached lowercase BLAKE3 hex digest for a quiesced `fingerprint`.
-    blake3: Option<sync::Arc<str>>,
+    /// Lazily cached raw BLAKE3 digest for a quiesced `fingerprint`.
+    blake3: Option<[u8; 32]>,
     /// `true` once `prune_rust_bodies` ran on this fingerprint (`pruned: None` then means
     /// the file had no eligible bodies to prune, so callers should use `verbatim`).
     prune_computed: bool,
@@ -128,11 +128,11 @@ impl VaultEntry {
     fn compute_weight(
         verbatim: &Option<sync::Arc<str>>,
         pruned: &Option<sync::Arc<str>>,
-        blake3: &Option<sync::Arc<str>>,
+        blake3: &Option<[u8; 32]>,
     ) -> usize {
         let v = verbatim.as_ref().map_or(0, |s| s.len());
         let p = pruned.as_ref().map_or(0, |s| s.len());
-        let b = blake3.as_ref().map_or(0, |s| s.len());
+        let b = if blake3.is_some() { 32 } else { 0 };
         v.saturating_add(p).saturating_add(b).max(1)
     }
 }
@@ -224,7 +224,11 @@ impl SourceVault {
     }
 
     /// Read-lock fast path for verbatim text: never returns pruned source.
-    fn get_arc(&self, path: &Path, expected: &FileFingerprint) -> Option<sync::Arc<str>> {
+    fn get_arc_with_blake3(
+        &self,
+        path: &Path,
+        expected: &FileFingerprint,
+    ) -> Option<(sync::Arc<str>, Option<[u8; 32]>)> {
         let entry = self.by_path.get(path)?;
         if &entry.fingerprint != expected {
             return None;
@@ -232,34 +236,45 @@ impl SourceVault {
         let text = entry.verbatim.as_ref()?;
         let ticket = self.alloc_ticket();
         entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
-        Some(sync::Arc::clone(text))
+        Some((sync::Arc::clone(text), entry.blake3))
     }
 
-    /// Read-lock fast path for speculatively pruned text.
-    fn get_pruned(&self, path: &Path, expected: &FileFingerprint) -> PrunedSlot {
+    #[cfg(test)]
+    fn get_arc(&self, path: &Path, expected: &FileFingerprint) -> Option<sync::Arc<str>> {
+        self.get_arc_with_blake3(path, expected).map(|(arc, _)| arc)
+    }
+
+    /// Read-lock fast path for speculatively pruned text plus any cached BLAKE3 digest.
+    fn get_pruned(&self, path: &Path, expected: &FileFingerprint) -> (PrunedSlot, Option<[u8; 32]>) {
         let Some(entry) = self.by_path.get(path) else {
-            return PrunedSlot::Miss;
+            return (PrunedSlot::Miss, None);
         };
         if &entry.fingerprint != expected {
-            return PrunedSlot::Miss;
+            return (PrunedSlot::Miss, None);
         }
         if entry.prune_computed {
             let ticket = self.alloc_ticket();
             entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
             if let Some(pruned) = &entry.pruned {
-                return PrunedSlot::Pruned(sync::Arc::clone(pruned));
+                return (PrunedSlot::Pruned(sync::Arc::clone(pruned)), entry.blake3);
             }
             if let Some(verbatim) = &entry.verbatim {
-                return PrunedSlot::Unchanged(sync::Arc::clone(verbatim));
+                return (
+                    PrunedSlot::Unchanged(sync::Arc::clone(verbatim)),
+                    entry.blake3,
+                );
             }
-            return PrunedSlot::Miss;
+            return (PrunedSlot::Miss, None);
         }
         if let Some(verbatim) = &entry.verbatim {
             let ticket = self.alloc_ticket();
             entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
-            return PrunedSlot::NeedPrune(sync::Arc::clone(verbatim));
+            return (
+                PrunedSlot::NeedPrune(sync::Arc::clone(verbatim)),
+                entry.blake3,
+            );
         }
-        PrunedSlot::Miss
+        (PrunedSlot::Miss, None)
     }
 
     /// Read-lock fast path for a cached BLAKE3 digest matching `expected`.
@@ -268,10 +283,10 @@ impl SourceVault {
         if &entry.fingerprint != expected {
             return None;
         }
-        let digest = entry.blake3.as_ref()?;
+        let digest = entry.blake3?;
         let ticket = self.alloc_ticket();
         entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
-        Some((expected.byte_len, digest.as_ref().to_owned()))
+        Some((expected.byte_len, blake3::Hash::from(digest).to_hex().to_string()))
     }
 
     #[cfg(test)]
@@ -283,15 +298,26 @@ impl SourceVault {
         None
     }
 
+    #[cfg(test)]
     fn record(&mut self, path: PathBuf, fingerprint: FileFingerprint, text: impl Into<sync::Arc<str>>) {
+        self.record_with_blake3(path, fingerprint, text, None);
+    }
+
+    fn record_with_blake3(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        text: impl Into<sync::Arc<str>>,
+        new_blake3: Option<[u8; 32]>,
+    ) {
         let text: sync::Arc<str> = text.into();
         // Preserve matching pruned/blake3 slots if already cached for the same fingerprint.
         let (preserved_pruned, preserved_blake3) = match self.by_path.get(&path) {
             Some(entry) if entry.fingerprint == fingerprint => (
                 (entry.prune_computed, entry.pruned.clone()),
-                entry.blake3.clone(),
+                new_blake3.or(entry.blake3),
             ),
-            _ => ((false, None), None),
+            _ => ((false, None), new_blake3),
         };
         self.evict_path(&path);
 
@@ -342,10 +368,11 @@ impl SourceVault {
         fingerprint: FileFingerprint,
         verbatim: sync::Arc<str>,
         pruned: Option<sync::Arc<str>>,
+        new_blake3: Option<[u8; 32]>,
     ) {
         let preserved_blake3 = match self.by_path.get(&path) {
-            Some(entry) if entry.fingerprint == fingerprint => entry.blake3.clone(),
-            _ => None,
+            Some(entry) if entry.fingerprint == fingerprint => new_blake3.or(entry.blake3),
+            _ => new_blake3,
         };
         self.evict_path(&path);
 
@@ -394,9 +421,8 @@ impl SourceVault {
         );
     }
 
-    fn record_blake3(&mut self, path: PathBuf, fingerprint: FileFingerprint, blake3_hex: &str) {
-        let blake3_arc: sync::Arc<str> = sync::Arc::from(blake3_hex);
-        let blake3_opt = Some(blake3_arc);
+    fn record_blake3(&mut self, path: PathBuf, fingerprint: FileFingerprint, blake3_bytes: [u8; 32]) {
+        let blake3_opt = Some(blake3_bytes);
 
         let (verbatim, pruned, prune_computed) = match self.by_path.get(&path) {
             Some(entry) if entry.fingerprint == fingerprint => {
@@ -537,7 +563,9 @@ fn cached_file_blake3_or_hash_with_now(
             path.display()
         )
     })?;
-    let digest = hasher.finalize().to_hex().to_string();
+    let hash = hasher.finalize();
+    let digest_bytes = *hash.as_bytes();
+    let digest = hash.to_hex().to_string();
 
     let post_fp = FileFingerprint::capture(&canonical);
     if let Some(after) = post_fp
@@ -545,7 +573,7 @@ fn cached_file_blake3_or_hash_with_now(
         && size == after.byte_len
     {
         if after.is_quiesced(now) {
-            write_unpoisoned(vault).record_blake3(canonical, after, &digest);
+            write_unpoisoned(vault).record_blake3(canonical, after, digest_bytes);
         } else {
             write_unpoisoned(vault).evict_if_stale(&canonical, &after);
         }
@@ -563,7 +591,29 @@ pub fn cached_file_blake3_or_hash(path: &Path) -> Result<(u64, String), String> 
     cached_file_blake3_or_hash_with_now(shared_vault(), path, SystemTime::now())
 }
 
-pub(crate) const PRUNED_FILE_ALLOW_ATTR: &str = "#![allow(dead_code,unused_variables,unused_imports,unused_mut,unused_assignments,unreachable_code,unreachable_patterns,unused_unsafe)]\n";
+/// Verifies and returns `(size, blake3_hex)` for `path`, first consulting a per-request
+/// digest map populated by [`PruningFileLoader`] during the active compile request.
+/// Re-stats `path` and requires an exact [`FileFingerprint`] match before trusting the
+/// cached `[u8; 32]` digest, falling back fail-closed to [`cached_file_blake3_or_hash`]
+/// on any miss or mismatch.
+pub fn verify_or_hash_file_blake3(
+    path: &Path,
+    read_digests: Option<&HashMap<PathBuf, (FileFingerprint, [u8; 32])>>,
+) -> Result<(u64, String), String> {
+    if let Some(digests) = read_digests
+        && let Some(&(recorded_fp, digest_bytes)) = digests.get(path)
+        && let Some(cur_fp) = FileFingerprint::capture(path)
+        && cur_fp == recorded_fp
+    {
+        return Ok((
+            cur_fp.byte_len,
+            blake3::Hash::from(digest_bytes).to_hex().to_string(),
+        ));
+    }
+    cached_file_blake3_or_hash(path)
+}
+
+pub(crate) const PRUNED_FILE_ALLOW_ATTR: &str = "#![allow(dead_code,unused_variables,unused_imports,unused_mut,unused_assignments,unreachable_code,unreachable_patterns,unused_unsafe,unused_macros)]\n";
 const PRUNED_BODY_STUB: &str = "{ loop {} }";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1358,6 +1408,12 @@ pub fn prune_rust_bodies(src: &str) -> Option<String> {
 /// active speculative compile request.
 pub type PrunedPathsSink = sync::Arc<sync::Mutex<HashSet<PathBuf>>>;
 
+/// Optional shared per-request sink recording `(FileFingerprint, [u8; 32])` BLAKE3
+/// digests of untouched `.rs` files loaded by [`PruningFileLoader`], keyed by canonical
+/// path, so `verify_untouched_sources_and_deps` can avoid re-canonicalizing and re-reading
+/// files that were just read milliseconds earlier.
+pub type ReadDigestsSink = sync::Arc<sync::Mutex<HashMap<PathBuf, (FileFingerprint, [u8; 32])>>>;
+
 /// Read-through [`FileLoader`] backed by a bounded RAM cache with explicit bypass
 /// for changed paths and non-`.rs` inputs, plus optional fail-closed body pruning
 /// of untouched `.rs` files during speculative delta compilation.
@@ -1367,6 +1423,7 @@ pub struct PruningFileLoader {
     prune_bodies: bool,
     skip_prune: HashSet<PathBuf>,
     pruned_paths: Option<PrunedPathsSink>,
+    read_digests: Option<ReadDigestsSink>,
 }
 
 impl PruningFileLoader {
@@ -1385,7 +1442,15 @@ impl PruningFileLoader {
             prune_bodies: false,
             skip_prune: HashSet::new(),
             pruned_paths: None,
+            read_digests: None,
         }
+    }
+
+    /// Attaches a per-request digest sink to record BLAKE3 digests of untouched `.rs`
+    /// files as they are loaded.
+    pub fn with_read_digests(mut self, read_digests: ReadDigestsSink) -> Self {
+        self.read_digests = Some(read_digests);
+        self
     }
 
     /// Creates a loader that speculatively prunes eligible untouched `.rs` function
@@ -1428,6 +1493,14 @@ impl PruningFileLoader {
         }
     }
 
+    fn note_read_digest(&self, canonical: &Path, fp: FileFingerprint, digest: [u8; 32]) {
+        if let Some(sink) = &self.read_digests {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(canonical.to_path_buf(), (fp, digest));
+        }
+    }
+
     fn load_source(&self, path: &Path) -> io::Result<String> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
@@ -1441,18 +1514,34 @@ impl PruningFileLoader {
         let pre_fp = FileFingerprint::capture(&canonical);
         if let Some(fp) = pre_fp {
             if want_prune {
-                let slot = read_unpoisoned(shared_vault()).get_pruned(&canonical, &fp);
+                let (slot, cached_blake3) =
+                    read_unpoisoned(shared_vault()).get_pruned(&canonical, &fp);
                 match slot {
                     PrunedSlot::Pruned(arc) => {
+                        if let Some(bytes) = cached_blake3
+                            && fp.is_quiesced(SystemTime::now())
+                        {
+                            self.note_read_digest(&canonical, fp, bytes);
+                        }
                         STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                         self.note_pruned(&canonical);
                         return Ok(arc.as_ref().to_owned());
                     }
                     PrunedSlot::Unchanged(arc) => {
+                        if let Some(bytes) = cached_blake3
+                            && fp.is_quiesced(SystemTime::now())
+                        {
+                            self.note_read_digest(&canonical, fp, bytes);
+                        }
                         STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                         return Ok(arc.as_ref().to_owned());
                     }
                     PrunedSlot::NeedPrune(verbatim) => {
+                        if let Some(bytes) = cached_blake3
+                            && fp.is_quiesced(SystemTime::now())
+                        {
+                            self.note_read_digest(&canonical, fp, bytes);
+                        }
                         let pruned = prune_rust_bodies(verbatim.as_ref()).map(sync::Arc::<str>::from);
                         let out = match &pruned {
                             Some(p) => {
@@ -1466,6 +1555,7 @@ impl PruningFileLoader {
                             fp,
                             verbatim,
                             pruned,
+                            cached_blake3,
                         );
                         STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                         return Ok(out);
@@ -1473,8 +1563,13 @@ impl PruningFileLoader {
                     PrunedSlot::Miss => {}
                 }
             } else {
-                let cached = read_unpoisoned(shared_vault()).get_arc(&canonical, &fp);
-                if let Some(arc) = cached {
+                let cached = read_unpoisoned(shared_vault()).get_arc_with_blake3(&canonical, &fp);
+                if let Some((arc, cached_blake3)) = cached {
+                    if let Some(bytes) = cached_blake3
+                        && fp.is_quiesced(SystemTime::now())
+                    {
+                        self.note_read_digest(&canonical, fp, bytes);
+                    }
                     STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                     // Copy out of the shared `Arc<str>` only after releasing the read lock.
                     return Ok(arc.as_ref().to_owned());
@@ -1494,6 +1589,14 @@ impl PruningFileLoader {
             && before == after
         {
             let t0 = Instant::now();
+            let quiesced = after.is_quiesced(SystemTime::now());
+            let digest_bytes = ((self.read_digests.is_some() || quiesced)
+                && contents.len() as u64 == after.byte_len)
+                .then(|| *blake3::hash(contents.as_bytes()).as_bytes());
+            if let Some(bytes) = digest_bytes {
+                self.note_read_digest(&canonical, after, bytes);
+            }
+            let vault_blake3 = if quiesced { digest_bytes } else { None };
             if want_prune {
                 let verbatim: sync::Arc<str> = sync::Arc::from(contents.as_str());
                 let pruned = prune_rust_bodies(&contents).map(sync::Arc::<str>::from);
@@ -1504,7 +1607,13 @@ impl PruningFileLoader {
                     }
                     None => contents,
                 };
-                write_unpoisoned(shared_vault()).record_pruned(canonical, after, verbatim, pruned);
+                write_unpoisoned(shared_vault()).record_pruned(
+                    canonical,
+                    after,
+                    verbatim,
+                    pruned,
+                    vault_blake3,
+                );
                 let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 STAT_PUBLISHES.fetch_add(1, Ordering::Relaxed);
                 STAT_CHANGED.fetch_add(1, Ordering::Relaxed);
@@ -1513,7 +1622,12 @@ impl PruningFileLoader {
                 STAT_PUBLISH_NS.fetch_add(ns, Ordering::Relaxed);
                 return Ok(out);
             }
-            write_unpoisoned(shared_vault()).record(canonical, after, contents.as_str());
+            write_unpoisoned(shared_vault()).record_with_blake3(
+                canonical,
+                after,
+                contents.as_str(),
+                vault_blake3,
+            );
             let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             STAT_PUBLISHES.fetch_add(1, Ordering::Relaxed);
             STAT_CHANGED.fetch_add(1, Ordering::Relaxed);
@@ -1537,6 +1651,15 @@ pub fn make_pruning_file_loader(changed_files: &[PathBuf]) -> Box<dyn FileLoader
     Box::new(PruningFileLoader::new(changed_files))
 }
 
+/// Builds a boxed, thread-safe verbatim [`PruningFileLoader`] that also records BLAKE3
+/// digests of untouched `.rs` files read during the active request.
+pub fn make_pruning_file_loader_with_digests(
+    changed_files: &[PathBuf],
+    read_digests: ReadDigestsSink,
+) -> Box<dyn FileLoader + Send + Sync> {
+    Box::new(PruningFileLoader::new(changed_files).with_read_digests(read_digests))
+}
+
 /// Builds a boxed, thread-safe speculative body-pruning [`PruningFileLoader`] for rustc
 /// session config during delta compilation.
 pub fn make_speculative_pruning_file_loader(
@@ -1549,6 +1672,20 @@ pub fn make_speculative_pruning_file_loader(
         skip_prune_files,
         pruned_paths,
     ))
+}
+
+/// Builds a boxed, thread-safe speculative body-pruning [`PruningFileLoader`] that also
+/// records BLAKE3 digests of untouched `.rs` files read during the active request.
+pub fn make_speculative_pruning_file_loader_with_digests(
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    pruned_paths: PrunedPathsSink,
+    read_digests: ReadDigestsSink,
+) -> Box<dyn FileLoader + Send + Sync> {
+    Box::new(
+        PruningFileLoader::new_speculative(changed_files, skip_prune_files, pruned_paths)
+            .with_read_digests(read_digests),
+    )
 }
 
 impl FileLoader for PruningFileLoader {
@@ -2218,6 +2355,57 @@ pub fn plain_ok(x: u64) -> u64 {
         assert_eq!(cached_file_blake3(&file), None);
         assert!(cached_file_blake3_or_hash(&file).is_err());
         assert!(!read_unpoisoned(shared_vault()).by_path.contains_key(&canon));
+        clear_prune_cache();
+    }
+
+    #[test]
+    fn pruning_loader_records_per_request_digests_and_fails_closed_on_modification() {
+        let _guard = GLOBAL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_prune_cache();
+
+        let dir = EphemeralDir::new("per_request_digests");
+        let file = dir.0.join("untouched.rs");
+        let v1 = "pub fn untouched(x: u64) -> u64 { x.wrapping_add(10) }\n";
+        let v2 = "pub fn untouched(x: u64) -> u64 { x.wrapping_add(20) }\n";
+        fs::write(&file, v1).expect("write v1");
+        let canon = fs::canonicalize(&file).expect("canonicalize untouched.rs");
+        let expected_v1 = (v1.len() as u64, blake3::hash(v1.as_bytes()).to_hex().to_string());
+        let expected_v2 = (v2.len() as u64, blake3::hash(v2.as_bytes()).to_hex().to_string());
+
+        let pruned_sink: PrunedPathsSink = Arc::new(Mutex::new(HashSet::new()));
+        let digest_sink: ReadDigestsSink = Arc::new(Mutex::new(HashMap::new()));
+        let loader = make_speculative_pruning_file_loader_with_digests(
+            &[],
+            &HashSet::new(),
+            Arc::clone(&pruned_sink),
+            Arc::clone(&digest_sink),
+        );
+        let pruned_src = loader.read_file(&file).expect("speculative read");
+        assert!(pruned_src.contains(PRUNED_BODY_STUB));
+
+        // Even for a freshly written (non-quiesced) file, the per-request sink captured
+        // the exact raw-bytes BLAKE3 digest (NOT the pruned text digest!).
+        let snapshot = digest_sink.lock().unwrap().clone();
+        assert!(snapshot.contains_key(&canon));
+        assert_eq!(
+            verify_or_hash_file_blake3(&canon, Some(&snapshot)).expect("digest hit"),
+            expected_v1
+        );
+
+        // Overwriting the file with same-length v2 invalidates the fingerprint check and
+        // falls back fail-closed to hashing disk.
+        fs::write(&file, v2).expect("write v2");
+        assert_eq!(
+            verify_or_hash_file_blake3(&canon, Some(&snapshot)).expect("fail-closed rehash"),
+            expected_v2
+        );
+
+        // Removing the file fails closed.
+        fs::remove_file(&file).expect("remove file");
+        assert!(verify_or_hash_file_blake3(&canon, Some(&snapshot)).is_err());
+
         clear_prune_cache();
     }
 }

@@ -226,10 +226,24 @@ fn journal(entry: &JournalEntry<'_>) {
     }
 }
 
+/// True when a cold (`TREE_COLD` or `TREE_FRESH`) build should skip the `whizzlerd`
+/// pool and run direct `rustc` (avoiding cold daemon spawn storms and RSS bloat unless
+/// the user explicitly pinned `WHIZZLER_POOL_SIZE` or opted in via `WHIZZLER_POOL_COLD=1`).
+fn should_skip_pool_for_cold(base_env: &ConductorEnv) -> bool {
+    (base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some())
+        && base_env.present_value(names::POOL_SIZE).is_none()
+        && !flag_is_on(base_env.get(names::POOL_COLD))
+}
+
 /// Runs one compile: the pool when it takes the unit, else a spawned compiler.
 fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &ConductorEnv, keep: bool) -> (CompileVerdict, bool) {
     let mut relay = DiagRelay::new(keep);
-    let poolable = job.plugin_unit && job.programs.len() == 1 && !job.line.wants_whole_lto() && !job.handoff.pool_off;
+    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env);
+    let poolable = job.plugin_unit
+        && job.programs.len() == 1
+        && !job.line.wants_whole_lto()
+        && !job.handoff.pool_off
+        && !skip_pool_for_cold;
     if poolable && let Some(plugin) = job.handoff.plugin.as_deref() {
         let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();
         let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
@@ -261,6 +275,63 @@ fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &Co
         // A worker that failed part-way is a pool failure: the unit is compiled below
         // with the same backend, without repeating what Cargo already saw.
         relay.rerun_after_pool();
+    }
+    if job.plugin_unit
+        && job.programs.len() == 1
+        && let Some(plugin) = job.handoff.plugin.as_deref()
+    {
+        let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();
+        let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
+        let ask = CompileAsk {
+            rustc: &job.programs[0],
+            args: &args,
+            cwd: &job.cwd,
+            env,
+            engine_id: &job.handoff.engine_id,
+            plugin,
+            affinity: &job.krate,
+            delta_rlib: delta_rlib.as_deref(),
+            changed_files: &[],
+            prune_untouched: !job.handoff.prune_off,
+        };
+        let mut shaped = crate::hotedit::shape_request(&ask);
+        if let Some(artifact) = shaped.delta_rlib.as_deref() {
+            // Set right before spawning direct `rustc` (after `dress_unit` and `key_unit`),
+            // so `kept_from_plugin` never strips it and depot keys stay untouched.
+            shaped.env.set(names::DELTA_BASELINE, artifact);
+        } else {
+            shaped.env.remove(names::DELTA_BASELINE);
+        }
+        let extra_appended: Vec<String>;
+        let replaced_words: Vec<OsString>;
+        let (spawn_words, spawn_extra): (&[OsString], &[String]) = if shaped.args == args {
+            (words, &job.dress.flags)
+        } else if shaped.args.len() > args.len() && shaped.args[..args.len()] == args[..] {
+            extra_appended = job
+                .dress
+                .flags
+                .iter()
+                .chain(&shaped.args[args.len()..])
+                .cloned()
+                .collect();
+            (words, &extra_appended)
+        } else {
+            replaced_words = shaped.args.iter().map(OsString::from).collect();
+            (&replaced_words, &[])
+        };
+        let direct_started = SystemTime::now();
+        let line = CompileLine {
+            programs: job.programs,
+            words: spawn_words,
+            extra: spawn_extra,
+            extra_os: &job.dress.os_flags,
+            cwd: None,
+        };
+        let outcome = spawn_compiler(&line, &shaped.env, &mut relay, None);
+        if outcome.succeeded() && shaped.delta_rlib.is_some() {
+            crate::pool::note_direct_served(shaped.delta_rlib, outcome.exit, direct_started);
+        }
+        return (outcome, false);
     }
     let line = CompileLine { programs: job.programs, words, extra: &job.dress.flags, extra_os: &job.dress.os_flags, cwd: None };
     (spawn_compiler(&line, env, &mut relay, None), false)
@@ -367,9 +438,10 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     say_explain(&job, lines::explain_depot(&job.krate, "hit"));
                     let (unit, complete) = resolve_link_unit(&job, key, &found.spot.variant);
                     postunit::record_ids(&restored.outputs, unit.as_ref(), complete);
-                    if let Some((path, text)) = &restored.depinfo {
-                        postunit::settle_depinfo(&job, path, text);
-                    }
+                    let settled_depinfo = restored
+                        .depinfo
+                        .as_ref()
+                        .map(|(path, text)| postunit::settle_depinfo(&job, path, text));
                     let mut relay = DiagRelay::new(false);
                     for piece in restored.stderr.split_inclusive(|b| *b == b'\n') {
                         relay.stderr_line(piece);
@@ -385,7 +457,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     });
                     postunit::shim_build_script(&job, Some(depot.root()));
                     let paths: Vec<PathBuf> = restored.outputs.iter().map(|(p, _)| p.clone()).collect();
-                    postunit::note_for_hotedit(&job, &paths);
+                    postunit::note_for_hotedit(&job, &paths, settled_depinfo.as_deref());
                     postunit::clock_unit(&job, start_us, true, route.label(), &tag);
                     return 0;
                 }
@@ -462,11 +534,12 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         }
         journal(&JournalEntry::Miss { krate: &job.krate, bytes, ms: outcome.millis, stored });
     }
-    if let (Some(path), Some(text)) = (depinfo_path.as_deref(), depinfo_text.as_deref()) {
-        postunit::settle_depinfo(&job, path, text);
-    }
+    let settled_depinfo = match (depinfo_path.as_deref(), depinfo_text.as_deref()) {
+        (Some(path), Some(text)) => Some(postunit::settle_depinfo(&job, path, text)),
+        _ => None,
+    };
     postunit::shim_build_script(&job, depot.as_ref().map(Depot::root));
-    postunit::note_for_hotedit(&job, &produced);
+    postunit::note_for_hotedit(&job, &produced, settled_depinfo.as_deref());
     postunit::clock_unit(&job, start_us, false, route.label(), &tag);
     outcome.exit
 }
@@ -620,5 +693,32 @@ mod tests {
         report_failure(&job_strict, &crash, Some(&veto_strict), None, &place);
         assert!(!veto_strict.exists(), "strict v2 build must refuse LLVM fallback and write no veto");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_builds_skip_pool_unless_pinned() {
+        let warm = ConductorEnv::seeded_with([]);
+        assert!(!should_skip_pool_for_cold(&warm));
+
+        let cold = ConductorEnv::seeded_with([(names::TREE_FRESH.into(), "1".into())]);
+        assert!(should_skip_pool_for_cold(&cold));
+
+        let cold_sized = ConductorEnv::seeded_with([
+            (names::TREE_FRESH.into(), "1".into()),
+            (names::POOL_SIZE.into(), "4".into()),
+        ]);
+        assert!(!should_skip_pool_for_cold(&cold_sized));
+
+        let cold_opt_in = ConductorEnv::seeded_with([
+            (names::TREE_FRESH.into(), "1".into()),
+            (names::POOL_COLD.into(), "1".into()),
+        ]);
+        assert!(!should_skip_pool_for_cold(&cold_opt_in));
+
+        let cold_opt_out = ConductorEnv::seeded_with([
+            (names::TREE_FRESH.into(), "1".into()),
+            (names::POOL_COLD.into(), "0".into()),
+        ]);
+        assert!(should_skip_pool_for_cold(&cold_opt_out));
     }
 }

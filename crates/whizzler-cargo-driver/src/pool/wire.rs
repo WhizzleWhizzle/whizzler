@@ -233,21 +233,11 @@ impl CrewLine {
     }
 
     /// Reads one reply line (control messages), bounded by the read timeout.
+    /// Control replies (`READY\n`, `OK\n`) are strictly half-duplex (the worker sends
+    /// nothing more until the client writes the next command), so reading into a stack
+    /// buffer completes in a single `read(2)` syscall instead of one syscall per byte.
     pub fn take_reply(&mut self) -> Option<String> {
-        let mut out = Vec::new();
-        let mut byte = [0u8; 1];
-        while out.len() < 64 * 1024 {
-            match self.read(&mut byte) {
-                Ok(1) => {
-                    if byte[0] == b'\n' {
-                        return String::from_utf8(out).ok();
-                    }
-                    out.push(byte[0]);
-                }
-                _ => return None,
-            }
-        }
-        None
+        read_reply_line(self)
     }
 
     /// Waits until the worker closes the connection (after `SHUTDOWN`).
@@ -259,6 +249,28 @@ impl CrewLine {
             }
         }
     }
+}
+
+/// Reads a single `\n`-terminated control reply line using a buffered `read()` call.
+fn read_reply_line(reader: &mut dyn Read) -> Option<String> {
+    const LIMIT: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(64);
+    let mut buf = [0u8; 256];
+    while out.len() < LIMIT {
+        let room = (LIMIT - out.len()).min(buf.len());
+        match reader.read(&mut buf[..room]) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if let Some(nl) = memchr::memchr(b'\n', chunk) {
+                    out.extend_from_slice(&chunk[..nl]);
+                    return String::from_utf8(out).ok();
+                }
+                out.extend_from_slice(chunk);
+            }
+        }
+    }
+    None
 }
 
 impl Read for CrewLine {
@@ -416,5 +428,36 @@ mod tests {
         );
         assert!(endpoint_of(b"0 abc\n").is_none(), "port 0 rejected");
         assert!(endpoint_of(b"10.0.0.1:4000 abc").is_none(), "loopback only");
+    }
+
+    #[test]
+    fn wire_buffered_reply_reads_single_syscall_and_chunked_lines() {
+        struct CountingReader<'a> {
+            chunks: &'a [&'a [u8]],
+            idx: usize,
+            reads: usize,
+        }
+        impl Read for CountingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let Some(chunk) = self.chunks.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.idx += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+        let mut one = CountingReader { chunks: &[b"READY\n"], idx: 0, reads: 0 };
+        assert_eq!(read_reply_line(&mut one).as_deref(), Some("READY"));
+        assert_eq!(one.reads, 1, "READY\\n must finish in a single read()");
+
+        let mut split = CountingReader { chunks: &[b"REA", b"DY\n"], idx: 0, reads: 0 };
+        assert_eq!(read_reply_line(&mut split).as_deref(), Some("READY"));
+        assert_eq!(split.reads, 2);
+
+        let mut eof = CountingReader { chunks: &[b"READY"], idx: 0, reads: 0 };
+        assert_eq!(read_reply_line(&mut eof), None);
     }
 }

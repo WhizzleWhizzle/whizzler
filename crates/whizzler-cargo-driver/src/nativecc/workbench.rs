@@ -723,6 +723,10 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         (None, None) if line.lang == CcLang::Asm => None,
         (None, None) => return Err("no depfile".into()),
     };
+    let source_meta = std::fs::metadata(cwd.join(&line.source)).map_err(|e| e.to_string())?;
+    if !whizzler_depot::has_quiesced(&source_meta, ready.epoch) {
+        return Err("the source changed during the compile".into());
+    }
     let dep_text = dep_bytes.map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
     let mut records: Vec<(String, String)> = Vec::new();
     let mut headers = Vec::new();
@@ -739,7 +743,24 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         let real = cwd.join(&input);
         let sealed = ready.tool.sdk_roots.iter().any(|root| real.starts_with(root));
         if !sealed {
-            let before_stamp = regular_quiesced_stamp(&real, ready.epoch);
+            let before_meta = std::fs::symlink_metadata(&real).ok();
+            let before_regular = before_meta
+                .as_ref()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+            if before_regular
+                && let Some(ref meta) = before_meta
+                && !whizzler_depot::has_quiesced(meta, ready.epoch)
+            {
+                return Err(format!("{input} changed during the compile"));
+            }
+            let before_stamp = if before_regular
+                && let Some(ref meta) = before_meta
+            {
+                let stamp = HeaderInodeStamp::from_meta(meta);
+                stamp_quiesced(stamp, ready.epoch).then_some(stamp)
+            } else {
+                None
+            };
             let memo_hit = if !verify_reads
                 && let Some(stamp) = before_stamp
             {
@@ -802,10 +823,6 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             }
         }
         headers.push(HeaderSeen { path: input, sealed });
-    }
-    let source_meta = std::fs::metadata(cwd.join(&line.source)).map_err(|e| e.to_string())?;
-    if !whizzler_depot::has_quiesced(&source_meta, ready.epoch) {
-        return Err("the source changed during the compile".into());
     }
     probes.sort();
     probes.dedup();

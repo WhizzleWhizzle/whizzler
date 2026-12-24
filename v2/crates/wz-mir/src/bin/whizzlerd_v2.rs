@@ -71,13 +71,14 @@ use rustc_middle::ty::TyCtxt;
 use rustc_codegen_whizzler_v2::delta_compile::{
     DELTA_OBJECT_FILENAME, DRIVER_ABI_SUFFIX, DRIVER_DELTA_OBJ_SUFFIX, DRIVER_DELTA_ROOTS_SUFFIX,
     DRIVER_INPUTS_SUFFIX, DeltaAbiFingerprint, DeltaFallbackReason, DeltaFastContext,
-    compile_driver_rlib_delta_with_context, compile_hotpatch_direct_with_context,
-    compute_crate_abi_fingerprint, compute_driver_baseline, delta_abi_sidecar_path,
+    PendingDriverBaseline, compile_driver_rlib_delta_with_context,
+    compile_hotpatch_direct_with_context, compute_crate_abi_fingerprint, delta_abi_sidecar_path,
     driver_sidecar_path, invalidate_delta_abi_baseline, invalidate_delta_abi_sidecar,
-    resolve_hotpatch_sidecar_path, save_driver_inputs_record, try_compile_delta_with_context,
+    resolve_hotpatch_sidecar_path, try_compile_delta_with_context,
 };
 use rustc_codegen_whizzler_v2::pruning_loader::{
-    PrunedPathsSink, make_speculative_pruning_file_loader,
+    PrunedPathsSink, ReadDigestsSink, make_pruning_file_loader_with_digests,
+    make_speculative_pruning_file_loader_with_digests,
 };
 use rustc_codegen_whizzler_v2::driver::{
     PostCodegenHookGuard, WzBackendEnv, clear_post_codegen_tcx_hook, publish_mono_cache_force,
@@ -85,16 +86,12 @@ use rustc_codegen_whizzler_v2::driver::{
     sync_content_cache_dir,
 };
 use rustc_codegen_whizzler_v2::{
-    WzCodegenBackend, enable_ram_body_cache, make_pruning_file_loader, reset_daemon_state,
-    reset_vault_stats,
+    WzCodegenBackend, enable_ram_body_cache, reset_daemon_state, reset_vault_stats,
 };
 use rustc_session::config::{OutFileName, OutputType, OutputTypes};
 use rustc_session::output::out_filename;
 use rustc_span::def_id::LOCAL_CRATE;
-use wz_runtime::driver_contract::{
-    hashed_delta_dir_for, pruned_incremental_dir, wants_parallel_frontend_with_env,
-};
-use wz_runtime::env_registry::{ChildEnv, EnvRegistry, EnvSource};
+use wz_runtime::driver_contract::{hashed_delta_dir_for, pruned_incremental_dir};
 
 /// Hard maximum payload length per framed daemon message (64 MiB).
 const MAX_FRAME_BYTES: usize = 67_108_864;
@@ -117,8 +114,12 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 /// after the last compile completed (each write is itself bounded by `CLIENT_IO_TIMEOUT`).
 const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle duration after the last command before releasing cached mimalloc pages kept warm
-/// between back-to-back compiles below the soft RSS ceiling.
-const IDLE_MALLOC_PURGE_DELAY: Duration = Duration::from_secs(2);
+/// between back-to-back compiles below the soft RSS ceiling on `< 16 GiB` or unknown-RAM hosts.
+const LOW_RAM_IDLE_MALLOC_PURGE_DELAY: Duration = Duration::from_secs(2);
+/// Idle duration on `>= 16 GiB` hosts so warm workers keep mimalloc pages mapped across
+/// 2–5s gaps between consecutive edit builds (Tier-1/Tier-2 RSS checks still enforce ceilings
+/// immediately after every compile).
+const HIGH_RAM_IDLE_MALLOC_PURGE_DELAY: Duration = Duration::from_secs(30);
 /// Maximum line length accepted before a connection has authenticated.
 const MAX_PREAUTH_LINE_BYTES: usize = 4096;
 /// Default soft RSS ceiling (MiB) on >= 16 GiB hosts for clearing resident daemon caches
@@ -218,6 +219,21 @@ fn default_worker_rss_mb_for_host_ram(total_ram_bytes: Option<u64>) -> (u64, u64
 fn host_default_worker_rss_mb() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| default_worker_rss_mb_for_host_ram(total_host_ram_bytes()))
+}
+
+/// Selects the idle mimalloc purge delay based on host physical RAM (`30s` on `>= 16 GiB`
+/// hosts, `2s` on `< 16 GiB` or unknown-RAM hosts).
+fn idle_malloc_purge_delay_for_host_ram(total_ram_bytes: Option<u64>) -> Duration {
+    if total_ram_bytes.is_some_and(|ram| ram >= HIGH_RAM_THRESHOLD_BYTES) {
+        HIGH_RAM_IDLE_MALLOC_PURGE_DELAY
+    } else {
+        LOW_RAM_IDLE_MALLOC_PURGE_DELAY
+    }
+}
+
+fn host_idle_malloc_purge_delay() -> Duration {
+    static DELAY: OnceLock<Duration> = OnceLock::new();
+    *DELAY.get_or_init(|| idle_malloc_purge_delay_for_host_ram(total_host_ram_bytes()))
 }
 
 /// Reads the current process resident set size (RSS) in bytes using cheap OS APIs.
@@ -1314,6 +1330,199 @@ fn extract_crate_root_rs(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// Removes Cargo's automatic silent `--force-warn=unused_crate_dependencies` on a
+/// speculative pruned compile when `--json=...unused-externs-silent...` is present and no
+/// explicit `-W`/`-D`/`-F` `unused_crate_dependencies` lint flag was requested, so pruning
+/// untouched files that reference external crates does not emit bogus silent `unused_extern`
+/// JSON records.
+fn strip_silent_unused_extern_force_warn(args: &[String]) -> Option<Vec<String>> {
+    let has_silent_json = args.iter().any(|a| {
+        a.starts_with("--json=") && a.contains("unused-externs-silent")
+    }) || args
+        .windows(2)
+        .any(|w| w[0] == "--json" && w[1].contains("unused-externs-silent"));
+    if !has_silent_json {
+        return None;
+    }
+    let has_explicit_unused_dep_lint = args.iter().enumerate().any(|(i, a)| {
+        let matches_lint = |s: &str| {
+            let norm = s.replace('-', "_");
+            norm == "unused_crate_dependencies"
+        };
+        if let Some(rest) = a
+            .strip_prefix("-W")
+            .or_else(|| a.strip_prefix("-D"))
+            .or_else(|| a.strip_prefix("-F"))
+            .or_else(|| a.strip_prefix("--warn="))
+            .or_else(|| a.strip_prefix("--deny="))
+            .or_else(|| a.strip_prefix("--forbid="))
+        {
+            if !rest.is_empty() && matches_lint(rest) {
+                return true;
+            }
+        }
+        matches!(a.as_str(), "-W" | "-D" | "-F" | "--warn" | "--deny" | "--forbid")
+            && args.get(i + 1).is_some_and(|n| matches_lint(n))
+    });
+    if has_explicit_unused_dep_lint {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut removed = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix("--force-warn=")
+            && rest.replace('-', "_") == "unused_crate_dependencies"
+        {
+            removed = true;
+            i += 1;
+            continue;
+        }
+        if a == "--force-warn"
+            && args
+                .get(i + 1)
+                .is_some_and(|n| n.replace('-', "_") == "unused_crate_dependencies")
+        {
+            removed = true;
+            i += 2;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    removed.then_some(out)
+}
+
+/// Lint codes that speculative body pruning can synthetically trigger on untouched
+/// parent modules (e.g. `flags/mod.rs`) when child-module call sites are pruned to
+/// `loop {}`.
+fn is_pruning_artifact_lint(code: &str) -> bool {
+    matches!(
+        code,
+        "dead_code"
+            | "unused_imports"
+            | "unused_variables"
+            | "unused_mut"
+            | "unused_assignments"
+            | "unreachable_code"
+            | "unreachable_patterns"
+            | "unused_unsafe"
+            | "unused_macros"
+    )
+}
+
+/// Filters `stderr` from a speculative pruned compile that succeeded (`exit_code == 0`
+/// and `delta_hit`). Returns `Some(filtered_bytes)` when every stderr line is either:
+/// - a benign empty `unused_extern` JSON notification,
+/// - a `level == "warning"` diagnostic for a [`is_pruning_artifact_lint`] whose spans all
+///   point into untouched files (never in `changed_files`), or
+/// - a `"N warning(s) emitted"` summary diagnostic accompanying suppressed warnings.
+/// Returns `None` (fail closed -> retry unpruned) on any error, non-JSON line, diagnostic
+/// touching a changed file, or non-pruning warning.
+fn filter_speculative_pruned_stderr(
+    stderr: &[u8],
+    cwd: Option<&Path>,
+    changed_files: &[PathBuf],
+) -> Option<Vec<u8>> {
+    if !spec_stderr_has_output(stderr) {
+        return Some(stderr.to_vec());
+    }
+    let cwd_owned = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let changed_canons: HashSet<PathBuf> = changed_files
+        .iter()
+        .flat_map(|p| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd_owned.join(p)
+            };
+            let canon = fs::canonicalize(&abs).ok();
+            [Some(abs), canon].into_iter().flatten()
+        })
+        .collect();
+
+    let mut kept = Vec::new();
+    let mut suppressed_warnings = 0usize;
+    let mut summary_warnings = 0usize;
+
+    for raw_line in stderr.split_inclusive(|&b| b == b'\n') {
+        let line = raw_line.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with(b"{") {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let msg_type = v.get("$message_type").and_then(|t| t.as_str());
+        if msg_type == Some("unused_extern") {
+            if v.get("unused_extern_names")
+                .and_then(|a| a.as_array())
+                .is_some_and(Vec::is_empty)
+            {
+                kept.extend_from_slice(raw_line);
+                continue;
+            }
+            return None;
+        }
+        if msg_type != Some("diagnostic") {
+            return None;
+        }
+        let level = v.get("level").and_then(|l| l.as_str())?;
+        if level != "warning" {
+            return None;
+        }
+        let code = v
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(|c| c.as_str());
+        let spans = v.get("spans").and_then(|s| s.as_array());
+        if code.is_none()
+            && spans.is_some_and(Vec::is_empty)
+            && let Some(msg) = v.get("message").and_then(|m| m.as_str())
+            && msg.contains("warning")
+            && msg.contains("emitted")
+        {
+            summary_warnings += 1;
+            continue;
+        }
+        let code = code?;
+        if !is_pruning_artifact_lint(code) {
+            return None;
+        }
+        let spans = spans?;
+        if spans.is_empty() {
+            return None;
+        }
+        let touches_changed = spans.iter().any(|sp| {
+            let Some(file_name) = sp.get("file_name").and_then(|f| f.as_str()) else {
+                return true;
+            };
+            let p = Path::new(file_name);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd_owned.join(p)
+            };
+            changed_canons.contains(&abs)
+                || fs::canonicalize(&abs).is_ok_and(|c| changed_canons.contains(&c))
+        });
+        if touches_changed {
+            return None;
+        }
+        suppressed_warnings += 1;
+    }
+
+    if summary_warnings > 0 && suppressed_warnings == 0 {
+        return None;
+    }
+    Some(kept)
+}
+
 /// Returns `true` when a speculative pruned compile emitted any stderr line other than
 /// the benign empty `unused_extern` JSON notification (`"unused_extern_names":[]`).
 fn spec_stderr_has_output(stderr: &[u8]) -> bool {
@@ -1610,6 +1819,7 @@ struct DaemonCallbacks<'a> {
     preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
     skip_prune_files: &'a HashSet<PathBuf>,
     pruned_paths: Option<PrunedPathsSink>,
+    read_digests: ReadDigestsSink,
     changed_files: Vec<PathBuf>,
     delta_dir: Option<PathBuf>,
     delta_rlib: Option<PathBuf>,
@@ -1633,31 +1843,10 @@ struct CapturedBaselines {
     pending_driver_baseline: Option<PendingDriverBaseline>,
 }
 
-struct PendingDriverBaseline {
-    artifact: PathBuf,
-    fingerprint: DeltaAbiFingerprint,
-    inputs_record: String,
-}
-
-impl PendingDriverBaseline {
-    fn persist(mut self) -> Result<(), String> {
-        let abi_path = driver_sidecar_path(&self.artifact, DRIVER_ABI_SUFFIX);
-        let inputs_path = driver_sidecar_path(&self.artifact, DRIVER_INPUTS_SUFFIX);
-        self.fingerprint
-            .bind_artifacts(std::slice::from_ref(&self.artifact))
-            .and_then(|()| self.fingerprint.save_to_path(&abi_path))
-            .and_then(|()| save_driver_inputs_record(&inputs_path, &self.inputs_record))
-            .map_err(|e| {
-                let _ = invalidate_delta_abi_sidecar(&abi_path);
-                let _ = invalidate_delta_abi_sidecar(&inputs_path);
-                e
-            })
-    }
-}
-
 struct PendingBaseline {
     dir: PathBuf,
     fingerprint: DeltaAbiFingerprint,
+    json_suffix: Vec<u8>,
     /// Every linked output of this compile; all must exist when the baseline is saved.
     outputs: Vec<PathBuf>,
 }
@@ -1676,7 +1865,11 @@ impl PendingBaseline {
         // link provenance (which compiles' outputs a base binary was linked from).
         self.fingerprint
             .bind_artifacts(&self.outputs)
-            .and_then(|()| self.fingerprint.save_to_dir(&self.dir).map(drop))
+            .and_then(|()| {
+                self.fingerprint
+                    .save_to_dir_with_suffix(&self.dir, &self.json_suffix)
+                    .map(drop)
+            })
             .map_err(|e| match invalidate_delta_abi_baseline(&self.dir) {
                 Ok(()) => e,
                 Err(stale) => format!("{e}; additionally {stale}"),
@@ -1720,9 +1913,12 @@ impl DaemonCallbacks<'_> {
         let slot = Arc::clone(&self.captured_baselines);
         if let Some(dir) = target_dir {
             set_post_codegen_tcx_hook(move |tcx: TyCtxt<'_>| {
+                let fingerprint = compute_crate_abi_fingerprint(tcx);
+                let json_suffix = fingerprint.to_json_suffix_bytes();
                 let pending = PendingBaseline {
                     dir,
-                    fingerprint: compute_crate_abi_fingerprint(tcx),
+                    fingerprint,
+                    json_suffix,
                     outputs: crate_link_outputs(tcx),
                 };
                 slot.lock()
@@ -1731,12 +1927,7 @@ impl DaemonCallbacks<'_> {
             });
         } else if let Some(artifact) = self.delta_rlib.clone() {
             set_post_codegen_tcx_hook(move |tcx: TyCtxt<'_>| {
-                let (fingerprint, inputs_record) = compute_driver_baseline(tcx);
-                let pending = PendingDriverBaseline {
-                    artifact,
-                    fingerprint,
-                    inputs_record,
-                };
+                let pending = PendingDriverBaseline::capture(tcx, artifact);
                 slot.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .pending_driver_baseline = Some(pending);
@@ -1783,9 +1974,15 @@ impl DaemonCallbacks<'_> {
             .pruned_paths
             .as_ref()
             .map(|sink| sink.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let read_digests_snapshot = self
+            .read_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let fast_ctx = DeltaFastContext {
             preloaded_baseline: self.preloaded_baseline,
             pruned_files: pruned_snapshot.as_ref(),
+            read_digests: (!read_digests_snapshot.is_empty()).then_some(&read_digests_snapshot),
         };
         // Direct hot-patch mode when both base binary and output object path are supplied.
         if !self.changed_files.is_empty()
@@ -1892,10 +2089,11 @@ impl Callbacks for DaemonCallbacks<'_> {
             if self.speculative_pruning
                 && let Some(sink) = &self.pruned_paths
             {
-                config.file_loader = Some(make_speculative_pruning_file_loader(
+                config.file_loader = Some(make_speculative_pruning_file_loader_with_digests(
                     &self.changed_files,
                     self.skip_prune_files,
                     Arc::clone(sink),
+                    Arc::clone(&self.read_digests),
                 ));
             } else if self.prune_untouched || !self.changed_files.is_empty() {
                 // Attach `PruningFileLoader` lazily: only when `prune_untouched` or
@@ -1903,7 +2101,10 @@ impl Callbacks for DaemonCallbacks<'_> {
                 // retries). Normal cold builds send neither, saving up to 32 MiB of
                 // `SourceVault` RAM and `canonicalize`/`to_owned` overhead per worker
                 // while keeping every artifact, metadata, and ABI baseline byte-identical.
-                config.file_loader = Some(make_pruning_file_loader(&self.changed_files));
+                config.file_loader = Some(make_pruning_file_loader_with_digests(
+                    &self.changed_files,
+                    Arc::clone(&self.read_digests),
+                ));
             }
         }
     }
@@ -2641,14 +2842,10 @@ fn execute_compile_request(
         req.prewarm,
     );
 
-    // Check parallel frontend eligibility via `wz_runtime::driver_contract`.
-    let env_source = EnvSource::from_pairs(req.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let child_env = ChildEnv::from_source(&env_source, EnvRegistry::global());
-    let pool_limit = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let _use_parallel_frontend =
-        wants_parallel_frontend_with_env(&rustc_args, &child_env, pool_limit);
+    // Frontend parallelism (`-Zthreads=N`) is intentionally controlled solely by the
+    // driver's CPU budget & `Lane::One`/`Lane::Many` berth routing (never overridden
+    // inside resident workers, which would oversubscribe rustc's rayon pool against
+    // Cargo's `-j` concurrency).
 
     let delta_dir = req.delta_base_dir.as_ref().map(|base| {
         let key = req
@@ -2733,6 +2930,7 @@ fn execute_compile_request(
     let preloaded_ref = preloaded_baseline.as_deref();
     let run_once = |speculative: bool, live_sink: Option<LiveFrameSink>| {
         let pruned_paths = speculative.then(|| Arc::new(Mutex::new(HashSet::new())));
+        let read_digests: ReadDigestsSink = Arc::new(Mutex::new(HashMap::new()));
         let mut callbacks = DaemonCallbacks {
             prewarm: req.prewarm,
             prune_untouched: req.prune_untouched,
@@ -2740,6 +2938,7 @@ fn execute_compile_request(
             preloaded_baseline: preloaded_ref,
             skip_prune_files: &skip_prune_files,
             pruned_paths,
+            read_digests,
             changed_files: req.changed_files.clone(),
             delta_dir: delta_dir.clone(),
             delta_rlib: req.delta_rlib.clone(),
@@ -2760,9 +2959,16 @@ fn execute_compile_request(
         #[cfg(not(any(unix, windows)))]
         let _ = live_sink;
 
+        let spec_args_owned = if speculative {
+            strip_silent_unused_extern_force_warn(&rustc_args)
+        } else {
+            None
+        };
+        let run_args: &[String] = spec_args_owned.as_deref().unwrap_or(&rustc_args);
+
         let _post_codegen_guard = PostCodegenHookGuard::new();
         let exit_status = rustc_driver::catch_with_exit_code(|| {
-            rustc_driver::compiler_entrypoint(&rustc_args, &mut callbacks);
+            rustc_driver::compiler_entrypoint(run_args, &mut callbacks);
         });
         drop(_post_codegen_guard);
         let exit_code: i32 = if exit_status == std::process::ExitCode::SUCCESS {
@@ -2796,7 +3002,20 @@ fn execute_compile_request(
     // pruning), OR if pruning emitted any diagnostic/stderr output (JSON or human-format,
     // other than the benign empty `unused_extern` record), remove any speculative delta
     // outputs and re-run unpruned with verbatim sources.
-    let spec_emitted_diag = speculative_pruning && spec_stderr_has_output(&stderr_bytes);
+    let spec_filtered_stderr = if speculative_pruning && exit_code == 0 && callbacks.delta_hit {
+        filter_speculative_pruned_stderr(&stderr_bytes, req.cwd.as_deref(), &req.changed_files)
+    } else {
+        None
+    };
+    let spec_emitted_diag = speculative_pruning
+        && if spec_filtered_stderr.is_some() {
+            false
+        } else {
+            spec_stderr_has_output(&stderr_bytes)
+        };
+    if let Some(filtered) = spec_filtered_stderr {
+        stderr_bytes = filtered;
+    }
     if speculative_pruning && (!callbacks.delta_hit || spec_emitted_diag) {
         clear_speculative_delta_outputs(&req, delta_dir.as_deref());
         let trace = wz_runtime::conductor::env_registry::flag_is_on(
@@ -2828,13 +3047,20 @@ fn execute_compile_request(
                 }
             }
         } else {
+            let spec_diag_snippet = if trace && spec_emitted_diag {
+                let s = String::from_utf8_lossy(&stderr_bytes);
+                let trimmed: String = s.chars().take(400).collect();
+                format!(" diag_sample={trimmed:?}")
+            } else {
+                String::new()
+            };
             reset_vault_stats();
             let retry = run_once(false, stream_sink.clone());
             stdout_bytes = retry.0;
             stderr_bytes = retry.1;
             if trace {
                 let line = format!(
-                    "[whizzler-delta] speculative pruned retry: exit_code={exit_code} diag={spec_emitted_diag} fallback={spec_fallback:?}\n"
+                    "[whizzler-delta] speculative pruned retry: exit_code={exit_code} diag={spec_emitted_diag} fallback={spec_fallback:?}{spec_diag_snippet}\n"
                 );
                 if let Some(ref sink) = stream_sink {
                     let _ = sink.emit_frame(b'E', line.as_bytes());
@@ -3737,12 +3963,13 @@ fn run_accept_loop<S>(
                 if shared.should_idle_exit(idle_timeout) {
                     break;
                 }
+                let idle_purge_delay = host_idle_malloc_purge_delay();
                 if shared.compiles_in_flight.load(Ordering::SeqCst) == 0
-                    && shared.idle_for() >= IDLE_MALLOC_PURGE_DELAY
+                    && shared.idle_for() >= idle_purge_delay
                     && shared.needs_idle_purge.load(Ordering::Acquire)
                     && let Ok(_guard) = shared.compile_lock.try_lock()
                     && shared.compiles_in_flight.load(Ordering::SeqCst) == 0
-                    && shared.idle_for() >= IDLE_MALLOC_PURGE_DELAY
+                    && shared.idle_for() >= idle_purge_delay
                     && shared.needs_idle_purge.swap(false, Ordering::AcqRel)
                 {
                     release_malloc_pages();
@@ -5322,6 +5549,28 @@ mod tests {
         // Hard limit below soft clamps effective threshold to hard.
         assert!(!should_release_malloc_pages(Some(256 * 1024 * 1024), soft, Some(256 * 1024 * 1024)));
         assert!(should_release_malloc_pages(Some(257 * 1024 * 1024), soft, Some(256 * 1024 * 1024)));
+
+        // Idle purge delay scales with host RAM (`30s` on >= 16 GiB, `2s` on < 16 GiB or unknown).
+        assert_eq!(
+            idle_malloc_purge_delay_for_host_ram(None),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            idle_malloc_purge_delay_for_host_ram(Some(8 * 1024 * 1024 * 1024)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            idle_malloc_purge_delay_for_host_ram(Some(HIGH_RAM_THRESHOLD_BYTES - 1)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            idle_malloc_purge_delay_for_host_ram(Some(HIGH_RAM_THRESHOLD_BYTES)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            idle_malloc_purge_delay_for_host_ram(Some(64 * 1024 * 1024 * 1024)),
+            Duration::from_secs(30)
+        );
 
         // Shutdown drain clears `needs_idle_purge`.
         let shared = Arc::new(DaemonShared::new("tok".to_string()));

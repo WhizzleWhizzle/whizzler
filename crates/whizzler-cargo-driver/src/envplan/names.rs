@@ -12,6 +12,10 @@ pub const STRICT: &str = "WHIZZLER_STRICT";
 pub const POOL_OFF: &str = "WHIZZLER_POOL_OFF";
 pub const POOL_SIZE: &str = "WHIZZLER_POOL_SIZE";
 pub const POOL_EXE: &str = "WHIZZLER_POOL_EXE";
+/// Opt-in to route cold (`TREE_FRESH`) builds through the `whizzlerd` pool instead of direct `rustc`.
+pub const POOL_COLD: &str = "WHIZZLER_POOL_COLD";
+/// Path to the baseline artifact passed to direct `rustc` so the plugin writes `.whizzler-abi` / `.whizzler-inputs`.
+pub const DELTA_BASELINE: &str = "WHIZZLER_DELTA_BASELINE";
 pub const HOTEDIT_OFF: &str = "WHIZZLER_HOTEDIT_OFF";
 pub const HOTEDIT_EXPLAIN: &str = "WHIZZLER_HOTEDIT_EXPLAIN";
 pub const HOTEDIT_PRUNE_OFF: &str = "WHIZZLER_HOTEDIT_PRUNE_OFF";
@@ -105,6 +109,9 @@ pub const CPU_QOS: &str = "__WHIZZLER_CPU_QOS";
 pub const TREE_REMAP: &str = "__WHIZZLER_TREE_REMAP";
 pub const TREE_TOP: &str = "__WHIZZLER_TREE_TOP";
 pub const TREE_FRESH: &str = "__WHIZZLER_TREE_FRESH";
+/// Set on every cold shelf build (even when project config specifies `incremental`),
+/// used for cold direct-`rustc` routing and cold `-Zthreads` scaling.
+pub const TREE_COLD: &str = "__WHIZZLER_TREE_COLD";
 /// The resolved target dir of the build (templating and the leak scan of the wrapper).
 pub const TREE_YARD: &str = "__WHIZZLER_TREE_YARD";
 pub const DOC_TOOL: &str = "__WHIZZLER_DOC_TOOL";

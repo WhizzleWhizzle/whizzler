@@ -366,11 +366,23 @@ pub enum GraftVerdict {
 /// copy is the snapshot itself.
 pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots: &[String]) -> GraftVerdict {
     let twin = whizzler_depot::scratch_twin(publish_next_to);
+    let ensure_exec = |path: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    };
     if objects.is_empty() {
         return match whizzler_depot::duplicate_into(&dir.snap, &twin)
             .and_then(|_| whizzler_depot::refresh_mtime(&twin).map(|_| ()))
         {
-            Ok(()) => GraftVerdict::Patched { image: twin, roots: 0 },
+            Ok(()) => {
+                ensure_exec(&twin);
+                GraftVerdict::Patched { image: twin, roots: 0 }
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&twin);
                 GraftVerdict::Refused(format!("cannot copy the snapshot ({e})"))
@@ -378,7 +390,9 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
         };
     }
     let verdict = graft_objects(dir, &twin, objects, roots);
-    if !matches!(verdict, GraftVerdict::Patched { .. }) {
+    if matches!(verdict, GraftVerdict::Patched { .. }) {
+        ensure_exec(&twin);
+    } else {
         let _ = std::fs::remove_file(&twin);
     }
     verdict

@@ -35,6 +35,8 @@ pub struct WzThinData {
     pub import_plans: Vec<Vec<(usize, String)>>,
     /// Symbol names provably `nounwind` globally across all participating modules/partitions.
     pub extern_nounwind: Option<Arc<FxHashSet<String>>>,
+    /// Remaining uncompiled ThinLTO modules for dynamic CGU-aware concurrency leasing.
+    pub remaining_modules: Arc<AtomicUsize>,
 }
 
 /// Computes the globally sound set of symbol names that are provably `nounwind`
@@ -359,6 +361,7 @@ impl WzThinData {
             symbol_owners,
             import_plans: vec![Vec::new(); n],
             extern_nounwind,
+            remaining_modules: Arc::new(AtomicUsize::new(n.max(1))),
         }
     }
 

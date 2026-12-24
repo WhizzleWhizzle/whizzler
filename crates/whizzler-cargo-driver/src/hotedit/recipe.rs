@@ -21,7 +21,7 @@ const RECIPE_FORMAT: u64 = 1;
 
 /// Variables never recorded: per-build diagnostics, per-process session state, the
 /// scheduler seat and the delta mode (re-supplied from the current build on use).
-const UNRECORDED: [&str; 15] = [
+const UNRECORDED: [&str; 16] = [
     names::DELTA,
     names::TIME,
     names::TIMINGS_LOG,
@@ -35,6 +35,7 @@ const UNRECORDED: [&str; 15] = [
     names::RUSTC_WRAPPER,
     names::RUSTC_WORKSPACE_WRAPPER,
     names::TREE_FRESH,
+    names::TREE_COLD,
     names::SPLICE_COLD,
     crate::hotedit::SPLICE_HARNESS_ENV,
 ];
@@ -111,6 +112,14 @@ pub(crate) fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Result of checking a file against a recorded [`SourceStamp`] in a single `stat(2)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampCheck {
+    Match,
+    Changed,
+    Missing,
+}
+
 impl SourceStamp {
     pub fn of(path: &Path) -> Option<SourceStamp> {
         let meta = std::fs::metadata(path).ok()?;
@@ -123,7 +132,32 @@ impl SourceStamp {
     /// Only when `(len, mod_ns)` match and `(dev, ino, ctime_ns)` differ does this lazily
     /// hash `path` and compare against `content_hash`.
     pub fn matches(&self, path: &Path) -> bool {
-        self.matches_allowing_revert(path, || false)
+        self.check_allowing_revert(path, || false) == StampCheck::Match
+    }
+
+    /// Like [`SourceStamp::matches`], returning [`StampCheck::Missing`] when `path`
+    /// cannot be `stat`ed so callers never need a second `std::fs::metadata` syscall.
+    pub fn check_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> StampCheck {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return StampCheck::Missing;
+        };
+        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
+            return StampCheck::Changed;
+        };
+        if len != self.len || mod_ns != self.mod_ns {
+            return StampCheck::Changed;
+        }
+        let has_inode_meta = self.dev != 0 || self.ino != 0 || self.ctime_ns != 0;
+        if has_inode_meta && dev == self.dev && ino == self.ino && ctime_ns == self.ctime_ns {
+            return StampCheck::Match;
+        }
+        if let Some(expected_hash) = self.content_hash {
+            if hash_file(path) != Some(expected_hash) {
+                return StampCheck::Changed;
+            }
+            return if has_live_delta() { StampCheck::Changed } else { StampCheck::Match };
+        }
+        if !has_inode_meta { StampCheck::Match } else { StampCheck::Changed }
     }
 
     /// Like [`SourceStamp::matches`], but when `(len, mod_ns)` match, `(dev, ino, ctime_ns)`
@@ -131,26 +165,23 @@ impl SourceStamp {
     /// so a same-size, same-mtime revert back to baseline bytes while a delta is patched on
     /// disk is still detected as a change (restoring the pristine binary).
     pub fn matches_allowing_revert(&self, path: &Path, has_live_delta: impl FnOnce() -> bool) -> bool {
+        self.check_allowing_revert(path, has_live_delta) == StampCheck::Match
+    }
+
+    /// Returns `true` ONLY when this stamp carries a SHA-256 `content_hash` and the file
+    /// currently on disk has identical length and byte-for-byte identical SHA-256 content
+    /// (regardless of mtime/ctime/inode — used to detect exact reverts back to baseline).
+    pub fn content_matches_file(&self, path: &Path) -> bool {
+        let Some(expected) = self.content_hash else {
+            return false;
+        };
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
-        let Some((len, mod_ns, dev, ino, ctime_ns)) = stat_meta(&meta) else {
-            return false;
-        };
-        if len != self.len || mod_ns != self.mod_ns {
+        if meta.len() != self.len {
             return false;
         }
-        let has_inode_meta = self.dev != 0 || self.ino != 0 || self.ctime_ns != 0;
-        if has_inode_meta && dev == self.dev && ino == self.ino && ctime_ns == self.ctime_ns {
-            return true;
-        }
-        if let Some(expected_hash) = self.content_hash {
-            if hash_file(path) != Some(expected_hash) {
-                return false;
-            }
-            return !has_live_delta();
-        }
-        !has_inode_meta
+        hash_file(path) == Some(expected)
     }
 
     /// Returns `true` ONLY when `stat` shows `(len, mod_ns)` equal to `self`,
@@ -249,6 +280,9 @@ pub struct Recipe {
     pub rlib_stamp: String,
     pub abi_stamp: String,
     pub env_deps: Vec<(String, Option<String>)>,
+    /// Structural digests of `macro_rules!` / `macro` definitions in baseline `.rs`
+    /// sources that define macros (empty for crates without macro definitions).
+    pub macro_hashes: BTreeMap<PathBuf, u64>,
 }
 
 /// `<delta dir>/recipes/<leaf>.recipe.json`.
@@ -283,7 +317,7 @@ impl Recipe {
         let stamps: serde_json::Map<String, Value> =
             self.base_stamps.iter().map(|(p, s)| (p.to_string_lossy().into_owned(), s.render())).collect();
         // Pairs serialise as two-element arrays; an unset env-dep value as `null`.
-        json!({
+        let mut doc = json!({
             "recipe": RECIPE_FORMAT,
             "rlib": self.rlib.to_string_lossy(),
             "depinfo": self.depinfo.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -300,8 +334,16 @@ impl Recipe {
             "rlib_stamp": self.rlib_stamp,
             "abi_stamp": self.abi_stamp,
             "env_deps": self.env_deps,
-        })
-        .to_string()
+        });
+        if !self.macro_hashes.is_empty() {
+            let hashes: serde_json::Map<String, Value> = self
+                .macro_hashes
+                .iter()
+                .map(|(p, h)| (p.to_string_lossy().into_owned(), json!(format!("{h:016x}"))))
+                .collect();
+            doc["macro_hashes"] = Value::Object(hashes);
+        }
+        doc.to_string()
     }
 
     pub fn parse(text: &str) -> Option<Recipe> {
@@ -320,6 +362,14 @@ impl Recipe {
         for (file, stamp) in doc.get("base_stamps")?.as_object()? {
             base_stamps.insert(PathBuf::from(file), SourceStamp::parse(stamp)?);
         }
+        let mut macro_hashes = BTreeMap::new();
+        if let Some(obj) = doc.get("macro_hashes").and_then(Value::as_object) {
+            for (file, val) in obj {
+                let hex = val.as_str()?;
+                let hash = u64::from_str_radix(hex, 16).ok()?;
+                macro_hashes.insert(PathBuf::from(file), hash);
+            }
+        }
         Some(Recipe {
             exe: doc.get("exe")?.as_bool()?,
             krate: word("crate")?.to_owned(),
@@ -336,6 +386,7 @@ impl Recipe {
             envs,
             base_stamps,
             env_deps,
+            macro_hashes,
         })
     }
 
@@ -357,6 +408,26 @@ impl Recipe {
             .collect();
         out.sort_by(|a, b| a.rlib.cmp(&b.rlib));
         out
+    }
+
+    /// Cheaply checks whether at least one executable recipe exists under `delta_dir`
+    /// without parsing every library recipe in `recipes/`.
+    pub fn has_any_exe(delta_dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(delta_dir.join(RECIPES_DIR)) else { return false };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().is_some_and(|n| n.ends_with(RECIPE_SUFFIX)) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+            if text.contains("\"exe\":true") {
+                if Recipe::parse(&text).is_some_and(|r| r.exe) {
+                    return true;
+                }
+            } else if text.contains("\"exe\"") && Recipe::parse(&text).is_some_and(|r| r.exe) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The plugin named by the recorded `-Zcodegen-backend=`.
@@ -398,13 +469,19 @@ impl Recipe {
                 args.push(w.clone());
             }
         }
+        let mut env = self.replay_env();
+        env.remove(names::DELTA);
+        env.remove(names::DELTA_BASELINE);
         Some(CrewOrder {
             cwd: self.cwd.clone(),
             args,
-            env: crate::pool::crew_env(&self.replay_env()),
+            env: crate::pool::crew_env(&env),
+            delta_rlib: None,
+            changed_files: Vec::new(),
+            prune_untouched: false,
             strip_incremental: Some(true),
             prewarm: true,
-            ..CrewOrder::default()
+            ram_cache_mb: None,
         })
     }
 }
@@ -492,6 +569,7 @@ mod tests {
             rlib_stamp: "1 2 3".into(),
             abi_stamp: "4 5".into(),
             env_deps: vec![("FOO".into(), Some("a b".into())), ("BAR".into(), None)],
+            macro_hashes: BTreeMap::new(),
         }
     }
 
@@ -551,9 +629,15 @@ mod tests {
     fn recipe_prewarm_writes_nothing() {
         let mut r = sample();
         r.argv = vec!["--emit=dep-info,metadata,link".into(), "-Zcodegen-backend=/p/plugin.dylib".into()];
+        r.envs.push((names::DELTA.into(), "1".into()));
+        r.envs.push((names::DELTA_BASELINE.into(), "/w/target/debug/deps/libgatelib-1.rlib".into()));
         let order = r.prewarm_order().unwrap();
         assert_eq!(order.args[0], "--emit=metadata");
         assert!(order.prewarm && order.strip_incremental == Some(true));
+        assert!(order.changed_files.is_empty());
+        assert!(!order.prune_untouched);
+        assert!(order.delta_rlib.is_none());
+        assert!(!order.env.iter().any(|(k, _)| k == names::DELTA || k == names::DELTA_BASELINE));
         assert_eq!(r.plugin(), Some(PathBuf::from("/p/plugin.dylib")));
     }
 }

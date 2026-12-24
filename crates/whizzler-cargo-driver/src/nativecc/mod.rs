@@ -96,11 +96,28 @@ fn takes_next_arg(flag: &str) -> bool {
     )
 }
 
+/// True when an `-o` destination path is a non-cacheable probe/throwaway output
+/// (stdout `-`, `/dev/null`, `a.out`, or autoconf `conftest*`).
+#[cfg(unix)]
+fn is_probe_output(out: &str) -> bool {
+    if out == "-" || out == "/dev/null" {
+        return true;
+    }
+    let path = Path::new(out);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && (name == "a.out" || name == "conftest" || name.starts_with("conftest."))
+    {
+        return true;
+    }
+    false
+}
+
 /// True when an invocation must bypass the C/C++ object cache before SDK pinning,
 /// depot setup, or `ready_call`: non-`-c` calls, probe/preprocess/asm-only flags
 /// (`-v`, `--version`, `-E`, `-S`, `-M`, `-MM`, `-dumpversion`, `-dumpmachine`,
-/// `-dumpspecs`, `-fsyntax-only`, `-print-*`), stdout outputs (`-o -`), stdin (`-`),
-/// autoconf probes (`conftest.*`), and CMake probes (`testCCompiler.*`,
+/// `-dumpspecs`, `-fsyntax-only`, `-print-*`), throwaway outputs (`-o -`,
+/// `-o /dev/null`, `-o a.out`, `-o conftest*`), stdin (`-`) or `/dev/null` inputs,
+/// autoconf probes (`conftest`, `conftest.*`), and CMake probes (`testCCompiler.*`,
 /// `testCXXCompiler.*`, `CMakeTmp`, `CMakeScratch`).
 #[cfg(unix)]
 fn should_bypass_cache(args: &[OsString]) -> bool {
@@ -108,7 +125,7 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "-" {
+        if arg == "-" || arg == "/dev/null" {
             return true;
         }
         if let Some(word) = arg.to_str() {
@@ -117,13 +134,21 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
                 i += 1;
                 continue;
             }
-            if word == "-o-" {
-                return true;
-            }
-            if takes_next_arg(word) {
-                if word == "-o" && args.get(i + 1).is_some_and(|v| v == "-") {
+            if let Some(out) = word.strip_prefix("-o") {
+                if !out.is_empty() {
+                    if is_probe_output(out) {
+                        return true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if args.get(i + 1).and_then(|v| v.to_str()).is_some_and(is_probe_output) {
                     return true;
                 }
+                i += 2;
+                continue;
+            }
+            if takes_next_arg(word) {
                 i += 2;
                 continue;
             }
@@ -152,7 +177,8 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
         }
         let path = Path::new(arg);
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && (name.starts_with("conftest.")
+            && (name == "conftest"
+                || name.starts_with("conftest.")
                 || name.starts_with("testCCompiler.")
                 || name.starts_with("testCXXCompiler."))
         {
@@ -214,16 +240,17 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
     }
     #[cfg(unix)]
     {
+        // Non-`-c` calls, probes, stdin/devnull, throwaway outputs (`a.out`, `/dev/null`),
+        // and autoconf/CMake probes pass straight through to the real compiler without
+        // ccache, SDK pinning, depot open, or cache-line parsing.
+        if should_bypass_cache(&args) {
+            return hand_over(&real, &[], &args, &env);
+        }
         if let Some(ccache) = env.present_value(names::CC_CCACHE).map(PathBuf::from) {
             let same = std::fs::canonicalize(&real).ok() == std::fs::canonicalize(&ccache).ok();
             if !same && ccache.is_file() {
                 return hand_over(&ccache, &[real.into_os_string()], &args, &env);
             }
-            return hand_over(&real, &[], &args, &env);
-        }
-        // Non-`-c` calls, probes, stdin, and autoconf/CMake probes pass straight through
-        // without SDK pinning, depot open, or cache-line parsing.
-        if should_bypass_cache(&args) {
             return hand_over(&real, &[], &args, &env);
         }
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
@@ -804,6 +831,14 @@ exit 0
             &["-c", "-print-libgcc-file-name"],
             &["-c", "-o", "-", "src/a.c"],
             &["-c", "-o-", "src/a.c"],
+            &["-c", "-o", "/dev/null", "src/a.c"],
+            &["-c", "-o/dev/null", "src/a.c"],
+            &["-c", "-o", "a.out", "src/a.c"],
+            &["-c", "-oa.out", "src/a.c"],
+            &["-c", "-o", "/tmp/work/a.out", "src/a.c"],
+            &["-c", "-o", "conftest.o", "src/a.c"],
+            &["-c", "-oconftest.o", "src/a.c"],
+            &["-c", "-x", "c", "/dev/null", "-o", "out/a.o"],
             &["-c", "-x", "c", "-", "-o", "out/a.o"],
             &["-c", "conftest.c", "-o", "conftest.o"],
             &["-c", "/tmp/work/conftest.cpp", "-o", "/tmp/work/conftest.o"],
