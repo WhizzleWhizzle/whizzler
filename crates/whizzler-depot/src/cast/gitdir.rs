@@ -136,9 +136,99 @@ pub(crate) fn object_format(place: &GitPlace) -> ObjectFormat {
     if squeezed.contains("objectformat=sha256") { ObjectFormat::Sha256 } else { ObjectFormat::Sha1 }
 }
 
+#[cfg(target_os = "macos")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn first_git_in_path(path_env: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        // Conservative fail-closed: relative/empty PATH entries depend on subprocess CWD.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(GIT_PROGRAM);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn discover_real_macos_git() -> Option<PathBuf> {
+    if let Ok(target) = std::fs::read_link("/var/db/xcode_select_link") {
+        let dev_dir = if target.is_absolute() {
+            target
+        } else {
+            Path::new("/var/db").join(target)
+        };
+        let candidate = dev_dir.join("usr/bin/git");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for candidate in [
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+    ] {
+        let path = PathBuf::from(candidate);
+        if is_executable_file(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_git(
+    path_env: Option<&std::ffi::OsStr>,
+    developer_dir: Option<&std::ffi::OsStr>,
+    real_git: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if GIT_PROGRAM != "git" {
+        return None;
+    }
+    let first = first_git_in_path(path_env?)?;
+    if first != Path::new("/usr/bin/git") {
+        return None;
+    }
+    if let Some(dev_dir) = developer_dir.filter(|v| !v.is_empty()) {
+        let dev_path = Path::new(dev_dir);
+        if !dev_path.is_absolute() {
+            return None;
+        }
+        let candidate = dev_path.join("usr/bin/git");
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    real_git()
+}
+
+/// Builds a `Command` for `git`. On macOS, bypasses the `/usr/bin/git` `xcrun` shim
+/// when `/usr/bin/git` is first on `PATH` and `DEVELOPER_DIR` is not redirecting it
+/// elsewhere, without overriding custom/Homebrew `git` earlier in `PATH`.
+fn git_command() -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        static REAL_MACOS_GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let path_env = std::env::var_os("PATH");
+        let dev_dir = std::env::var_os("DEVELOPER_DIR");
+        if let Some(real) = resolve_macos_git(
+            path_env.as_deref(),
+            dev_dir.as_deref(),
+            || REAL_MACOS_GIT.get_or_init(discover_real_macos_git).clone(),
+        ) {
+            return Command::new(real);
+        }
+    }
+    Command::new(GIT_PROGRAM)
+}
+
 /// Runs `git <args>` in `dir` with stdin and stderr closed; stdout on success.
 pub(crate) fn git_output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new(GIT_PROGRAM)
+    let output = git_command()
         .args(args)
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -156,7 +246,7 @@ pub(crate) fn git_output(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// (Cargo keeps `GIT_OPTIONAL_LOCKS=0`), uses null stdio, and fails open on error or
 /// timeout.
 pub(crate) fn refresh_index(checkout_top: &Path, timeout: Duration) -> bool {
-    let Ok(mut child) = Command::new(GIT_PROGRAM)
+    let Ok(mut child) = git_command()
         .args(["update-index", "-q", "--refresh"])
         .current_dir(checkout_top)
         .env_remove("GIT_OPTIONAL_LOCKS")
@@ -272,5 +362,45 @@ mod tests {
         let index_after = std::fs::read(place.git_dir.join("index")).unwrap();
         assert_ne!(index_after, index_before, "refresh_index must clear GIT_OPTIONAL_LOCKS");
         assert!(index_mtime(&place.git_dir).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_macos_git_respects_path_precedence_and_developer_dir() {
+        let dir = scratch_dir("gitdir-macos-shim");
+        let fake_bin = dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_git = fake_bin.join("git");
+        std::fs::write(&fake_git, b"#!/bin/sh\nexit 0\n").unwrap();
+        crate::fsguard::chmod_path(&fake_git, 0o755).unwrap();
+
+        let dev_dir = dir.join("Dev");
+        let dev_git = dev_dir.join("usr/bin/git");
+        std::fs::create_dir_all(dev_git.parent().unwrap()).unwrap();
+        std::fs::write(&dev_git, b"#!/bin/sh\nexit 0\n").unwrap();
+        crate::fsguard::chmod_path(&dev_git, 0o755).unwrap();
+
+        // Custom git earlier in PATH is never overridden.
+        let custom_path = std::env::join_paths([fake_bin.as_path(), Path::new("/usr/bin")]).unwrap();
+        assert_eq!(
+            resolve_macos_git(Some(custom_path.as_os_str()), None, || Some(dev_git.clone())),
+            None
+        );
+
+        // `/usr/bin/git` first in PATH honors DEVELOPER_DIR override and otherwise uses resolved real git.
+        let shim_path = std::ffi::OsStr::new("/usr/bin");
+        assert_eq!(
+            resolve_macos_git(Some(shim_path), Some(dev_dir.as_os_str()), || None),
+            Some(dev_git.clone())
+        );
+        let missing_dev = dir.join("MissingDev");
+        assert_eq!(
+            resolve_macos_git(Some(shim_path), Some(missing_dev.as_os_str()), || Some(dev_git.clone())),
+            None
+        );
+        assert_eq!(
+            resolve_macos_git(Some(shim_path), None, || Some(dev_git.clone())),
+            Some(dev_git)
+        );
     }
 }

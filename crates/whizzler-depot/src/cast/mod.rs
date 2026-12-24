@@ -43,12 +43,12 @@ use self::key::{
 use crate::cow::{reflink_or_fail, clones_switched_off, duplicate_into};
 use crate::fault::DepotError;
 use crate::fsguard::{
-    has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_regular_unfollowed, open_unfollowed, read_capped,
+    dock_leaf, has_exec_bit, has_quiesced, mint_owner_file, next_seq, open_regular_unfollowed, open_unfollowed, read_capped,
     refresh_mtime, swap_in_owner_note, chmod_path, InodeStamp,
 };
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
-use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_WZ};
+use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_DOCK, AREA_WZ};
 use crate::notices::{
     cast_not_applicable, cast_not_recorded, cast_planned_by_index, cast_planned_by_status, cast_recorded, cast_refused_env,
     cast_refused_input, cast_refused_object, cast_refused_symlink, say_cast_restored, say_cast_trace,
@@ -1334,24 +1334,55 @@ impl Depot {
         Ok(Gathered { seen, env, external, stat_seeds })
     }
 
-    fn store_one_artifact(&self, scene: &CaptureScene, item: &ListedArtifact) -> Result<(CastArtifact, bool), CaptureStop> {
+    fn store_one_artifact(
+        &self,
+        scene: &CaptureScene,
+        item: &ListedArtifact,
+        dock_dir: &Path,
+        bare_root: &Path,
+        readied_shards: &mut HashSet<String>,
+        buf: &mut Vec<u8>,
+    ) -> Result<(CastArtifact, bool), CaptureStop> {
         let meta = std::fs::symlink_metadata(&item.path)
             .map_err(|e| CaptureStop::NotRecorded(format!("{}: {e}", item.path.display())))?;
         if !meta.is_file() {
             return Err(CaptureStop::NotRecorded(format!("{} is not a regular file", item.path.display())));
         }
         let executable = if cfg!(unix) { has_exec_bit(&meta) } else { item.executable };
-        let (key, size, holds_root) = self.stage_object(&item.path, executable, &scene.needles).map_err(CaptureStop::NotRecorded)?;
+        #[cfg(unix)]
+        if !self.verify_reads()
+            && let Some((key, size, holds_root)) =
+                try_reuse_wzid_object(&item.path, &meta, &scene.needles, bare_root, readied_shards, buf)
+        {
+            return Ok((CastArtifact { rel: item.rel.clone(), key, size, executable }, holds_root));
+        }
+        #[cfg(not(unix))]
+        let _ = bare_root;
+        let (key, size, holds_root) = self
+            .stage_object(&item.path, executable, &scene.needles, dock_dir, readied_shards, buf)
+            .map_err(CaptureStop::NotRecorded)?;
         Ok((CastArtifact { rel: item.rel.clone(), key, size, executable }, holds_root))
     }
 
     /// Hashes every artifact into a plain read-only object (§11.8.6 "Objects").
     fn store_artifacts(&self, scene: &CaptureScene, listed: &[ListedArtifact]) -> Result<Stored, CaptureStop> {
+        if listed.is_empty() {
+            return Ok(Stored { artifacts: Vec::new(), bound: false });
+        }
+        let dock_dir = self
+            .ready_dir(&[AREA_DOCK])
+            .map_err(|e| CaptureStop::NotRecorded(e.to_string()))?;
+        let bare_root = self
+            .ready_dir(&[AREA_BARE])
+            .map_err(|e| CaptureStop::NotRecorded(e.to_string()))?;
         if listed.len() <= 1 {
             let mut artifacts = Vec::with_capacity(listed.len());
             let mut bound = false;
+            let mut readied_shards = HashSet::new();
+            let mut buf = Vec::new();
             for item in listed {
-                let (artifact, holds_root) = self.store_one_artifact(scene, item)?;
+                let (artifact, holds_root) =
+                    self.store_one_artifact(scene, item, &dock_dir, &bare_root, &mut readied_shards, &mut buf)?;
                 bound |= holds_root;
                 artifacts.push(artifact);
             }
@@ -1368,12 +1399,21 @@ impl Depot {
             for _ in 0..workers {
                 handles.push(s.spawn(|| {
                     let mut local = Vec::new();
+                    let mut readied_shards = HashSet::new();
+                    let mut buf = Vec::new();
                     while !aborted.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= listed.len() {
                             break;
                         }
-                        let res = self.store_one_artifact(scene, &listed[i]);
+                        let res = self.store_one_artifact(
+                            scene,
+                            &listed[i],
+                            &dock_dir,
+                            &bare_root,
+                            &mut readied_shards,
+                            &mut buf,
+                        );
                         if res.is_err() {
                             aborted.store(true, Ordering::Relaxed);
                         }
@@ -1404,13 +1444,23 @@ impl Depot {
 
     /// Copies (or, on macOS/Linux, clones) `src` into `dock/castcopy.*` while hashing it and
     /// looking for the work-tree root, then publishes it as a bare object.
-    fn stage_object(&self, src: &Path, executable: bool, needles: &[Vec<u8>]) -> Result<(HexKey, u64, bool), String> {
-        let staging = self.dock_path("castcopy").map_err(|e| e.to_string())?;
+    fn stage_object(
+        &self,
+        src: &Path,
+        executable: bool,
+        needles: &[Vec<u8>],
+        dock_dir: &Path,
+        readied_shards: &mut HashSet<String>,
+        buf: &mut Vec<u8>,
+    ) -> Result<(HexKey, u64, bool), String> {
+        let staging = dock_dir.join(dock_leaf("castcopy"));
+        if buf.is_empty() {
+            buf.resize(STREAM_CHUNK_BYTES, 0);
+        }
         let staged = (|| -> Result<(HexKey, u64, bool, bool), String> {
             let mut scan = NeedleScan::new(needles);
             let mut hasher = Sha256::new();
             let mut size = 0u64;
-            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
             let cloned = cfg!(any(target_os = "macos", target_os = "linux"))
                 && !clones_switched_off()
                 && reflink_or_fail(src, &staging).is_ok();
@@ -1418,7 +1468,7 @@ impl Depot {
             if cloned {
                 let mut input = open_unfollowed(&staging).map_err(fail)?;
                 loop {
-                    let n = input.read(&mut buf).map_err(fail)?;
+                    let n = input.read(buf).map_err(fail)?;
                     if n == 0 {
                         break;
                     }
@@ -1430,7 +1480,7 @@ impl Depot {
                 let mut input = open_unfollowed(src).map_err(fail)?;
                 let mut output = mint_owner_file(&staging).map_err(fail)?;
                 loop {
-                    let n = input.read(&mut buf).map_err(fail)?;
+                    let n = input.read(buf).map_err(fail)?;
                     if n == 0 {
                         break;
                     }
@@ -1451,9 +1501,13 @@ impl Depot {
                 return Err(why);
             }
         };
-        if let Err(e) = self.ready_dir(&[AREA_BARE, key.shard()]) {
-            let _ = std::fs::remove_file(&staging);
-            return Err(e.to_string());
+        let shard = key.shard();
+        if !readied_shards.contains(shard) {
+            if let Err(e) = self.ready_dir(&[AREA_BARE, shard]) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(e.to_string());
+            }
+            readied_shards.insert(shard.to_string());
         }
         self.publish_cast_staged(&staging, &key, size, cloned).map_err(|e| e.to_string())?;
         Ok((key, size, holds_root))
@@ -1959,6 +2013,8 @@ impl Depot {
         if self.verify_reads() || clones_switched_off() {
             return SnapshotOutcome::Fallback;
         }
+        let tracing = trace_on();
+        let t_start = tracing.then(Instant::now);
         match std::fs::symlink_metadata(&plan.shelf) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return SnapshotOutcome::Fallback,
@@ -2009,16 +2065,20 @@ impl Depot {
             Ok(None) => return SnapshotOutcome::Missing,
             Err(_) => return SnapshotOutcome::Fallback,
         };
+        let t_after_key = tracing.then(Instant::now);
         if let Err(why) = self.check_cast_env(plan, &found.record) {
             return SnapshotOutcome::Refused(why);
         }
+        let t_after_env = tracing.then(Instant::now);
         let max_seen_mtime_ns = match self.check_cast_inputs_with_max_mtime(plan, &found.key, &found.record, false) {
             Ok((_, max_seen)) => max_seen,
             Err(why) => return SnapshotOutcome::Refused(why),
         };
+        let t_after_inputs = tracing.then(Instant::now);
         if let Err(why) = self.check_cast_artifacts(&found.record.artifacts, false) {
             return SnapshotOutcome::Refused(why);
         }
+        let t_after_artifacts = tracing.then(Instant::now);
         if let Some(parent) = plan.shelf.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return SnapshotOutcome::Refused(format!("restore failed: {} ({e})", parent.display()));
@@ -2037,6 +2097,7 @@ impl Depot {
         if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
             return SnapshotOutcome::Fallback;
         }
+        let t_after_clone = tracing.then(Instant::now);
         let mut max_input_mtime = if plan.tree_top == plan.checkout_top && !plan.git_dir.as_os_str().is_empty() {
             match (plan.max_tracked_mtime_ns, max_seen_mtime_ns) {
                 (Some(tracked), Some(seen)) => Some(tracked.max(seen)),
@@ -2059,6 +2120,20 @@ impl Depot {
             self.refresh_companion_tree_mtimes(&found.key, &plan.shelf, tree_mtimes_bytes.as_deref());
             true
         };
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5)) =
+            (t_start, t_after_key, t_after_env, t_after_inputs, t_after_artifacts, t_after_clone)
+        {
+            let t6 = Instant::now();
+            say_cast_trace(&format!(
+                "snapshot phases: key={:.2}ms env={:.2}ms inputs={:.2}ms artifacts={:.2}ms clone={:.2}ms mtime={:.2}ms (mtimes_refreshed={mtimes_refreshed})",
+                t1.duration_since(t0).as_secs_f64() * 1000.0,
+                t2.duration_since(t1).as_secs_f64() * 1000.0,
+                t3.duration_since(t2).as_secs_f64() * 1000.0,
+                t4.duration_since(t3).as_secs_f64() * 1000.0,
+                t5.duration_since(t4).as_secs_f64() * 1000.0,
+                t6.duration_since(t5).as_secs_f64() * 1000.0,
+            ));
+        }
         SnapshotOutcome::Restored { artifacts: found.record.artifacts.len(), mtimes_refreshed }
     }
 }
@@ -2244,6 +2319,106 @@ pub(crate) fn list_artifacts_for(listing: &[u8], shelf: &Path, include_test_dirs
         return Err("Cargo listed no artifacts in the profile directory".to_string());
     }
     Ok(found.into_values().collect())
+}
+
+#[cfg(unix)]
+fn read_wzid_sha_if_matching(artifact: &Path, expected: &InodeStamp) -> Option<HexKey> {
+    let mut wzid_name = artifact.as_os_str().to_os_string();
+    wzid_name.push(".wzid");
+    let (mut file, meta) = open_regular_unfollowed(&PathBuf::from(wzid_name)).ok()?;
+    if meta.len() > 1024 {
+        return None;
+    }
+    let bytes = read_capped(&mut file, 1024).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "wzid 1" {
+        return None;
+    }
+    let sha = HexKey::parse(lines.next()?.strip_prefix("sha ")?)?;
+    let _unit = lines.next()?.strip_prefix("unit ")?;
+    let _complete = lines.next()?.strip_prefix("complete ")?;
+    let mut fields = lines.next()?.strip_prefix("stamp ")?.split(' ');
+    if lines.next().is_some() {
+        return None;
+    }
+    let dev: u64 = fields.next()?.parse().ok()?;
+    let ino: u64 = fields.next()?.parse().ok()?;
+    let len: u64 = fields.next()?.parse().ok()?;
+    let mod_ns: i128 = fields.next()?.parse().ok()?;
+    let chg_ns: i128 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    (dev == expected.dev
+        && ino == expected.ino
+        && len == expected.len
+        && mod_ns == expected.mtime_ns
+        && chg_ns == expected.ctime_ns)
+        .then_some(sha)
+}
+
+/// Reuses a matching `<artifact>.wzid` bare content SHA-256 when the bare object
+/// already exists, avoiding SHA-256 hashing and `clonefile`/hard-link staging while
+/// still running the full streaming `NeedleScan` for `holds_root`.
+#[cfg(unix)]
+fn try_reuse_wzid_object(
+    src: &Path,
+    meta: &std::fs::Metadata,
+    needles: &[Vec<u8>],
+    bare_root: &Path,
+    readied_shards: &HashSet<String>,
+    buf: &mut Vec<u8>,
+) -> Option<(HexKey, u64, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let expected = InodeStamp::of(meta);
+    let key = read_wzid_sha_if_matching(src, &expected)?;
+    let shard = key.shard();
+    let shard_dir = bare_root.join(shard);
+    if !readied_shards.contains(shard)
+        && !std::fs::symlink_metadata(&shard_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
+        return None;
+    }
+    let dest = shard_dir.join(key.as_str());
+    let dest_meta = std::fs::symlink_metadata(&dest).ok()?;
+    if dest_meta.file_type().is_symlink() || !dest_meta.is_file() || dest_meta.len() != expected.len {
+        return None;
+    }
+    if dest_meta.nlink() == 1 {
+        // Refresh mtime before streaming `src` so a concurrent `depot trim` cannot unlink
+        // `dest` mid-scan; fall back to `stage_object` if the refresh fails.
+        crate::fsguard::refresh_mtime_if_unshared(&dest).ok()?;
+    }
+    let (mut input, open_meta) = open_regular_unfollowed(src).ok()?;
+    if InodeStamp::of(&open_meta) != expected {
+        return None;
+    }
+    if buf.is_empty() {
+        buf.resize(STREAM_CHUNK_BYTES, 0);
+    }
+    let mut scan = NeedleScan::new(needles);
+    let mut total = 0u64;
+    loop {
+        let n = input.read(buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        scan.feed(&buf[..n]);
+        total += n as u64;
+    }
+    let after_meta = input.metadata().ok()?;
+    if total != expected.len || !after_meta.is_file() || InodeStamp::of(&after_meta) != expected {
+        return None;
+    }
+    if dest_meta.nlink() > 1 {
+        let still = std::fs::symlink_metadata(&dest).ok()?;
+        if still.file_type().is_symlink() || !still.is_file() || still.len() != expected.len {
+            return None;
+        }
+    }
+    Some((key, expected.len, scan.found))
 }
 
 /// Zero-allocation streaming multi-needle detector using precompiled `memchr::memmem::Finder`
@@ -3732,5 +3907,74 @@ mod tests {
         let mut bad = record.artifacts.clone();
         bad[50].key = HexKey::parse(&"f".repeat(64)).unwrap();
         assert!(!place_snapshot_artifacts(&fail_dir, &bare_root, &bad));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_artifacts_wzid_reuse_preserves_holds_root_and_rejects_stale_stamp() {
+        let s = scene("cast-store-wzid");
+        let plan = s.plan().expect("clean tree plans");
+        let scene = plan.capture_scene();
+        let shelf = plan.shelf();
+        std::fs::create_dir_all(shelf).unwrap();
+
+        let body = format!("prefix {} suffix", s.repo.display()).into_bytes();
+        let art_path = shelf.join("libfoo.rlib");
+        std::fs::write(&art_path, &body).unwrap();
+        let meta = std::fs::symlink_metadata(&art_path).unwrap();
+        let stamp = InodeStamp::of(&meta);
+        let key = crate::hexkey::hash_of_bytes(&body);
+        let bare_dir = s.depot.ready_dir(&[AREA_BARE, key.shard()]).unwrap();
+        let bare_path = bare_dir.join(key.as_str());
+        std::fs::write(&bare_path, &body).unwrap();
+
+        let wzid_path = shelf.join("libfoo.rlib.wzid");
+        let wzid_text = format!(
+            "wzid 1\nsha {key}\nunit -\ncomplete 0\nstamp {} {} {} {} {}\n",
+            stamp.dev, stamp.ino, stamp.len, stamp.mtime_ns, stamp.ctime_ns
+        );
+        std::fs::write(&wzid_path, wzid_text).unwrap();
+
+        // Direct reuse check proves `.wzid` fast-path actually fires and detects `holds_root`.
+        let bare_root = s.depot.base().join(AREA_BARE);
+        let mut scratch_buf = Vec::new();
+        let direct = try_reuse_wzid_object(
+            &art_path,
+            &meta,
+            &scene.needles,
+            &bare_root,
+            &HashSet::new(),
+            &mut scratch_buf,
+        );
+        assert_eq!(direct, Some((key, body.len() as u64, true)));
+
+        // Matching `.wzid` + existing bare object still detects `holds_root` needle -> bound.
+        let listed = vec![ListedArtifact {
+            rel: "libfoo.rlib".to_string(),
+            path: art_path.clone(),
+            executable: false,
+        }];
+        let stored = s.depot.store_artifacts(&scene, &listed).ok().expect("wzid reuse");
+        assert!(stored.bound, "holds_root must remain true when reusing .wzid sha");
+        assert_eq!(stored.artifacts[0].key, key);
+
+        // `verify_reads = true` must bypass `.wzid` reuse and heal a same-size corrupted bare object.
+        let corrupt = vec![b'X'; body.len()];
+        std::fs::write(&bare_path, &corrupt).unwrap();
+        let verifying_depot = Depot::at(s.depot.root())
+            .with_options(crate::DepotOptions { verify_reads: Some(true), ..crate::DepotOptions::default() });
+        let healed = verifying_depot.store_artifacts(&scene, &listed).ok().expect("verify_reads heal");
+        assert!(healed.bound);
+        assert_eq!(healed.artifacts[0].key, key);
+        assert_eq!(std::fs::read(&bare_path).unwrap(), body, "verify_reads must heal corrupted bare object");
+
+        // Stale `.wzid` (wrong len/sha) falls back to full re-hash and stores real content.
+        let updated = b"clean updated bytes without repo path";
+        std::fs::write(&art_path, updated).unwrap();
+        let real_key = crate::hexkey::hash_of_bytes(updated);
+        let stored2 = s.depot.store_artifacts(&scene, &listed).ok().expect("stale wzid fallback");
+        assert!(!stored2.bound);
+        assert_eq!(stored2.artifacts[0].key, real_key);
+        assert!(s.depot.holds_bare(&real_key, updated.len() as u64));
     }
 }

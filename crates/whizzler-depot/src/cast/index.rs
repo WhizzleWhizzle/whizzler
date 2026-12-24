@@ -1049,6 +1049,14 @@ fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<En
     Some(merged)
 }
 
+fn symlink_mtime_ns(path: &Path, lstat_meta: &std::fs::Metadata) -> Option<i128> {
+    let target_meta = std::fs::metadata(path).ok()?;
+    if !target_meta.is_file() {
+        return None;
+    }
+    Some(meta_mtime_ns(lstat_meta).max(meta_mtime_ns(&target_meta)))
+}
+
 /// Checks one tracked index entry against disk, consulting `IndexBlobCache` for
 /// 2-second-quiesced non-symlink regular files when `!verify_reads`.
 fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch: &mut Vec<u8>) -> Option<EntryCheck> {
@@ -1070,9 +1078,8 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
             seed: None,
         });
     }
-    // Tracked symlinks poison `max_tracked_mtime_ns` (symlink target mtime is not captured).
-    let mtime_ns = if entry.mode == MODE_LINK { None } else { Some(meta_mtime_ns(&meta)) };
     if entry_stat_matches(&meta, entry, ctx.index_mtime) {
+        let mtime_ns = if entry.mode == MODE_LINK { symlink_mtime_ns(&path, &meta) } else { Some(meta_mtime_ns(&meta)) };
         return Some(EntryCheck { outcome: EntryOutcome::StatMatched, mtime_ns, seed: None });
     }
     if entry.mode == MODE_LINK {
@@ -1080,9 +1087,13 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
         let bytes = target.as_os_str().as_bytes();
         let mut hbuf = [0u8; 32];
         let header = blob_hash_header(bytes.len(), &mut hbuf);
-        return (ctx.format.hash(&[header, bytes]) == entry.id)
-            .then_some(EntryCheck { outcome: EntryOutcome::Hashed, mtime_ns: None, seed: None });
+        return (ctx.format.hash(&[header, bytes]) == entry.id).then(|| EntryCheck {
+            outcome: EntryOutcome::Hashed,
+            mtime_ns: symlink_mtime_ns(&path, &meta),
+            seed: None,
+        });
     }
+    let mtime_ns = Some(meta_mtime_ns(&meta));
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
@@ -1132,20 +1143,35 @@ fn build_tracked_sets<'a>(entries: &'a [StagedRow<'a>]) -> (HashSet<&'a [u8]>, H
 enum RootIgnoreRule {
     Literal { path: Vec<u8>, dir_only: bool },
     RootGlob { prefix: Vec<u8>, suffix: Vec<u8>, dir_only: bool },
+    BasenameLiteral { name: Vec<u8>, dir_only: bool },
+    BasenameGlob { prefix: Vec<u8>, suffix: Vec<u8>, dir_only: bool },
 }
 
 impl RootIgnoreRule {
-    fn matches(&self, rel_path: &[u8], base_len: usize, is_dir: bool) -> bool {
+    fn matches(&self, rel_path: &[u8], is_dir: bool) -> bool {
+        let (is_top_level, basename) = match rel_path.iter().rposition(|&b| b == b'/') {
+            Some(pos) => (false, &rel_path[pos + 1..]),
+            None => (true, rel_path),
+        };
         match self {
             RootIgnoreRule::Literal { path, dir_only } => {
                 (!*dir_only || is_dir) && rel_path == path.as_slice()
             }
             RootIgnoreRule::RootGlob { prefix, suffix, dir_only } => {
-                base_len == 0
-                    && (!*dir_only || is_dir)
+                (!*dir_only || is_dir)
+                    && is_top_level
                     && rel_path.len() >= prefix.len() + suffix.len()
                     && rel_path.starts_with(prefix)
                     && rel_path.ends_with(suffix)
+            }
+            RootIgnoreRule::BasenameLiteral { name, dir_only } => {
+                (!*dir_only || is_dir) && basename == name.as_slice()
+            }
+            RootIgnoreRule::BasenameGlob { prefix, suffix, dir_only } => {
+                (!*dir_only || is_dir)
+                    && basename.len() >= prefix.len() + suffix.len()
+                    && basename.starts_with(prefix)
+                    && basename.ends_with(suffix)
             }
         }
     }
@@ -1185,11 +1211,46 @@ impl LazyIgnore {
     }
 }
 
-fn rules_match(rules: &[RootIgnoreRule], rel_path: &[u8], base_len: usize, is_dir: bool) -> bool {
-    rules.iter().any(|rule| rule.matches(rel_path, base_len, is_dir))
+fn rules_match(rules: &[RootIgnoreRule], rel_path: &[u8], is_dir: bool) -> bool {
+    rules.iter().any(|rule| rule.matches(rel_path, is_dir))
+}
+
+fn is_strictly_inside(path: &[u8], dir: &[u8]) -> bool {
+    path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
+}
+
+fn record_nested_gitignore_dir(
+    nested_gitignore_dirs: &mut Vec<Vec<u8>>,
+    ignored_by_root: &[Vec<u8>],
+    ignored_prefixes: &[Vec<u8>],
+    dir: &[u8],
+) -> bool {
+    if nested_gitignore_dirs.iter().any(|d| d.as_slice() == dir) {
+        return true;
+    }
+    if ignored_by_root.iter().chain(ignored_prefixes.iter()).any(|p| is_strictly_inside(p, dir)) {
+        return false;
+    }
+    nested_gitignore_dirs.push(dir.to_vec());
+    true
+}
+
+fn record_root_ignored(
+    nested_gitignore_dirs: &[Vec<u8>],
+    dest: &mut Vec<Vec<u8>>,
+    path: Vec<u8>,
+) -> bool {
+    if nested_gitignore_dirs.iter().any(|d| is_strictly_inside(&path, d)) {
+        return false;
+    }
+    dest.push(path);
+    true
 }
 
 fn parse_root_gitignore(text: &str) -> Option<Vec<RootIgnoreRule>> {
+    if text.starts_with('\u{feff}') {
+        return None;
+    }
     let mut rules = Vec::new();
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -1205,14 +1266,12 @@ fn parse_root_gitignore(text: &str) -> Option<Vec<RootIgnoreRule>> {
         if line.starts_with('!') || line.contains("**") || line.contains(['[', '?', '\\']) {
             return None;
         }
-        let rest = line.strip_prefix('/')?;
-        if rest.is_empty() {
-            return None;
-        }
-        let (pattern, dir_only) = match rest.strip_suffix('/') {
+        let (body, dir_only) = match line.strip_suffix('/') {
             Some(stripped) => (stripped, true),
-            None => (rest, false),
+            None => (line, false),
         };
+        let anchored = body.starts_with('/') || body.contains('/');
+        let pattern = body.strip_prefix('/').unwrap_or(body);
         if pattern.is_empty()
             || pattern
                 .split('/')
@@ -1224,14 +1283,21 @@ fn parse_root_gitignore(text: &str) -> Option<Vec<RootIgnoreRule>> {
             if pattern.contains('/') || pattern[star_pos + 1..].contains('*') {
                 return None;
             }
-            rules.push(RootIgnoreRule::RootGlob {
-                prefix: pattern.as_bytes()[..star_pos].to_vec(),
-                suffix: pattern.as_bytes()[star_pos + 1..].to_vec(),
+            let prefix = pattern.as_bytes()[..star_pos].to_vec();
+            let suffix = pattern.as_bytes()[star_pos + 1..].to_vec();
+            if anchored {
+                rules.push(RootIgnoreRule::RootGlob { prefix, suffix, dir_only });
+            } else {
+                rules.push(RootIgnoreRule::BasenameGlob { prefix, suffix, dir_only });
+            }
+        } else if anchored {
+            rules.push(RootIgnoreRule::Literal {
+                path: pattern.as_bytes().to_vec(),
                 dir_only,
             });
         } else {
-            rules.push(RootIgnoreRule::Literal {
-                path: pattern.as_bytes().to_vec(),
+            rules.push(RootIgnoreRule::BasenameLiteral {
+                name: pattern.as_bytes().to_vec(),
                 dir_only,
             });
         }
@@ -1295,8 +1361,8 @@ fn build_tracked_dirs<'a>(tracked: &HashSet<&'a [u8]>) -> HashSet<&'a [u8]> {
 }
 
 /// True when every file and symlink outside the yard (and outside safely matched
-/// root-anchored `.gitignore` rules) is tracked, nothing is non-regular, there is
-/// no nested `.git`, and every directory is readable.
+/// root `.gitignore` rules without a covering nested `.gitignore`) is tracked, nothing
+/// is non-regular, there is no nested `.git`, and every directory is readable.
 fn walk_is_clean(
     top: &Path,
     git_dir: &Path,
@@ -1309,7 +1375,8 @@ fn walk_is_clean(
     let mut stack: Vec<(std::path::PathBuf, Vec<u8>)> = vec![(top.to_path_buf(), Vec::new())];
     let mut child: Vec<u8> = Vec::new();
     let mut ignore_state = LazyIgnore::Unloaded;
-    let mut saw_nested_gitignore = false;
+    let mut nested_gitignore_dirs: Vec<Vec<u8>> = Vec::new();
+    let mut ignored_by_root: Vec<Vec<u8>> = Vec::new();
     let mut tracked_dirs: Option<HashSet<&[u8]>> = None;
     let mut ignored_prefixes: Vec<Vec<u8>> = Vec::new();
     while let Some((dir, rel)) = stack.pop() {
@@ -1348,11 +1415,16 @@ fn walk_is_clean(
             if check_yard && dir.join(&name) == yard {
                 continue;
             }
-            if base_len > 0 && name_bytes.eq_ignore_ascii_case(b".gitignore") {
-                if ignore_state.loaded_rules().is_some() {
-                    return false;
-                }
-                saw_nested_gitignore = true;
+            if base_len > 0
+                && name_bytes.eq_ignore_ascii_case(b".gitignore")
+                && !record_nested_gitignore_dir(
+                    &mut nested_gitignore_dirs,
+                    &ignored_by_root,
+                    &ignored_prefixes,
+                    &rel,
+                )
+            {
+                return false;
             }
             child.truncate(prefix_len);
             child.extend_from_slice(name_bytes);
@@ -1363,8 +1435,11 @@ fn walk_is_clean(
                 }
                 if let Some(rules) = ignore_state.loaded_rules()
                     && !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice())
-                    && rules_match(rules, child.as_slice(), base_len, true)
+                    && rules_match(rules, child.as_slice(), true)
                 {
+                    if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, child.clone()) {
+                        return false;
+                    }
                     continue;
                 }
                 stack.push((dir.join(&name), child.clone()));
@@ -1373,13 +1448,13 @@ fn walk_is_clean(
                     if tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(child.as_slice()) {
                         return false;
                     }
-                    if saw_nested_gitignore {
-                        return false;
-                    }
                     let Some(rules) = ignore_state.load_if_needed(top, git_dir, common_dir, tracked) else {
                         return false;
                     };
-                    if rules_match(rules, child.as_slice(), base_len, false) {
+                    if rules_match(rules, child.as_slice(), false) {
+                        if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_by_root, child.clone()) {
+                            return false;
+                        }
                         continue;
                     }
                     let mut ignored_anc: Option<Vec<u8>> = None;
@@ -1387,7 +1462,7 @@ fn walk_is_clean(
                     while end > 0 {
                         let anc = &child[..end];
                         let anc_base = anc.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1);
-                        if rules_match(rules, anc, anc_base, true) {
+                        if rules_match(rules, anc, true) {
                             if !tracked_dirs.get_or_insert_with(|| build_tracked_dirs(tracked)).contains(anc) {
                                 ignored_anc = Some(anc.to_vec());
                             }
@@ -1396,7 +1471,9 @@ fn walk_is_clean(
                         end = anc_base.saturating_sub(1);
                     }
                     if let Some(anc) = ignored_anc {
-                        ignored_prefixes.push(anc);
+                        if !record_root_ignored(&nested_gitignore_dirs, &mut ignored_prefixes, anc) {
+                            return false;
+                        }
                         break;
                     }
                     return false;
@@ -1959,11 +2036,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn index_tracked_symlink_poisons_max_tracked_mtime_ns() {
+    fn index_tracked_symlink_reports_regular_target_mtime_and_poisons_dir_or_dangling() {
         let top = crate::testkit::scratch_dir("index-symlink-mtime");
         std::fs::create_dir_all(top.join("src")).unwrap();
         std::fs::write(top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
         let past = SystemTime::now() - Duration::from_secs(3600);
+        let newer = past + Duration::from_secs(600);
         crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), past).unwrap();
         super::super::fixture::git(&top, &["init", "-q"]);
         super::super::fixture::git(&top, &["add", "-A"]);
@@ -1978,22 +2056,55 @@ pub(crate) mod tests {
         assert!(matches!(plain_out.verdict, IndexVerdict::Clean { .. }));
         assert!(plain_out.max_tracked_mtime_ns.is_some());
 
-        // Adding a tracked symlink poisons `max_tracked_mtime_ns` to `None`, both when
-        // stat-matched and when racy/hashed.
+        // Tracked regular-file symlink yields `Some(max(lstat_ns, target_ns))`, both
+        // when stat-matched and when racy/hashed.
         std::os::unix::fs::symlink("src/lib.rs", top.join("link")).unwrap();
         crate::fsguard::set_mtime_unfollowed(&top.join("link"), past).unwrap();
+        crate::fsguard::set_mtime_unfollowed(&top.join("src/lib.rs"), newer).unwrap();
         super::super::fixture::git(&top, &["add", "-A"]);
-        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-link"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-file-link"]);
         let head2 = super::super::gitdir::read_head(&place).unwrap();
         let tree2 = super::super::gitdir::tree_of(&top, &head2).unwrap();
+        let link_ns = meta_mtime_ns(&std::fs::symlink_metadata(top.join("link")).unwrap());
+        let target_ns = meta_mtime_ns(&std::fs::metadata(top.join("src/lib.rs")).unwrap());
+        assert!(target_ns > link_ns);
         let (stat_out, _, _) = check_index_inner(None, &place, &yard, &tree2, false, SystemTime::now());
         assert!(matches!(stat_out.verdict, IndexVerdict::Clean { .. }));
-        assert_eq!(stat_out.max_tracked_mtime_ns, None, "stat-matched symlink must poison max_tracked_mtime_ns");
+        assert_eq!(stat_out.max_tracked_mtime_ns, Some(target_ns), "stat-matched regular-file symlink uses max(lstat, target)");
 
         crate::fsguard::set_mtime_unfollowed(&place.git_dir.join("index"), past - Duration::from_secs(60)).unwrap();
         let (racy_out, _, _) = check_index_inner(None, &place, &yard, &tree2, false, SystemTime::now());
         assert!(matches!(racy_out.verdict, IndexVerdict::Clean { .. }));
-        assert_eq!(racy_out.max_tracked_mtime_ns, None, "racy hashed symlink must poison max_tracked_mtime_ns");
+        assert_eq!(racy_out.max_tracked_mtime_ns, Some(target_ns), "racy hashed regular-file symlink uses max(lstat, target)");
+
+        // When lstat is newer than target, lstat wins.
+        let link_newer = newer + Duration::from_secs(600);
+        crate::fsguard::set_mtime_unfollowed(&top.join("link"), link_newer).unwrap();
+        let link_newer_ns = meta_mtime_ns(&std::fs::symlink_metadata(top.join("link")).unwrap());
+        let (lstat_wins, _, _) = check_index_inner(None, &place, &yard, &tree2, false, SystemTime::now());
+        assert!(matches!(lstat_wins.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(lstat_wins.max_tracked_mtime_ns, Some(link_newer_ns));
+
+        // Tracked directory symlink poisons `max_tracked_mtime_ns` to `None`.
+        std::os::unix::fs::symlink("src", top.join("dir_link")).unwrap();
+        super::super::fixture::git(&top, &["add", "dir_link"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-dir-link"]);
+        let head3 = super::super::gitdir::read_head(&place).unwrap();
+        let tree3 = super::super::gitdir::tree_of(&top, &head3).unwrap();
+        let (dir_out, _, _) = check_index_inner(None, &place, &yard, &tree3, false, SystemTime::now());
+        assert!(matches!(dir_out.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(dir_out.max_tracked_mtime_ns, None, "directory symlink must poison max_tracked_mtime_ns");
+
+        // Tracked dangling symlink poisons `max_tracked_mtime_ns` to `None`.
+        super::super::fixture::git(&top, &["rm", "-q", "dir_link"]);
+        std::os::unix::fs::symlink("does-not-exist", top.join("dangling_link")).unwrap();
+        super::super::fixture::git(&top, &["add", "dangling_link"]);
+        super::super::fixture::git(&top, &["commit", "-q", "-m", "with-dangling-link"]);
+        let head4 = super::super::gitdir::read_head(&place).unwrap();
+        let tree4 = super::super::gitdir::tree_of(&top, &head4).unwrap();
+        let (dangling_out, _, _) = check_index_inner(None, &place, &yard, &tree4, false, SystemTime::now());
+        assert!(matches!(dangling_out.verdict, IndexVerdict::Clean { .. }));
+        assert_eq!(dangling_out.max_tracked_mtime_ns, None, "dangling symlink must poison max_tracked_mtime_ns");
     }
 
     #[test]
@@ -2045,9 +2156,9 @@ pub(crate) mod tests {
         crate::fsguard::set_mtime_unfollowed(&top.join(".gitignore"), past).unwrap();
         super::super::fixture::git(&top, &["init", "-q"]);
         if track_gitignore {
-            super::super::fixture::git(&top, &["add", "src/lib.rs", ".gitignore"]);
+            super::super::fixture::git(&top, &["add", "-f", "src/lib.rs", ".gitignore"]);
         } else {
-            super::super::fixture::git(&top, &["add", "src/lib.rs"]);
+            super::super::fixture::git(&top, &["add", "-f", "src/lib.rs"]);
         }
         super::super::fixture::git(&top, &["commit", "-q", "-m", "init"]);
         let place = super::super::gitdir::discover(&top).unwrap();
@@ -2098,15 +2209,53 @@ pub(crate) mod tests {
         std::fs::write(ut_top.join("Cargo.lock"), b"lock\n").unwrap();
         assert_eq!(check_index(&ut_place, &ut_yard, &ut_tree), IndexVerdict::Unknown);
 
-        // Nested `.gitignore` fails closed when an untracked entry exists.
+        // Nested `.gitignore` fails closed when untracked; tracked nested `.gitignore`
+        // outside the ignored path still allows root `/Cargo.lock`.
         let (nest_top, nest_place, nest_tree, nest_yard) = init_repo_with_gitignore(
             "index-gitignore-nested",
-            b"/Cargo.lock\n",
+            b"/Cargo.lock\n*.log\n",
             true,
         );
-        std::fs::write(nest_top.join("src/.gitignore"), b"/foo\n").unwrap();
+        std::fs::create_dir_all(nest_top.join("cpp")).unwrap();
+        std::fs::write(nest_top.join("cpp/.gitignore"), b"!foo.log\n").unwrap();
         std::fs::write(nest_top.join("Cargo.lock"), b"lock\n").unwrap();
+        // Untracked `cpp/.gitignore` fails closed.
         assert_eq!(check_index(&nest_place, &nest_yard, &nest_tree), IndexVerdict::Unknown);
+
+        // Once tracked, `cpp/.gitignore` does NOT block root `/Cargo.lock` and preserves
+        // `Some(max_tracked_mtime_ns)`.
+        super::super::fixture::git(&nest_top, &["add", "cpp/.gitignore"]);
+        super::super::fixture::git(&nest_top, &["commit", "-q", "-m", "track-cpp-gitignore"]);
+        let nest_head = super::super::gitdir::read_head(&nest_place).unwrap();
+        let nest_tree2 = super::super::gitdir::tree_of(&nest_top, &nest_head).unwrap();
+        let (nest_clean, _, _) = check_index_inner(None, &nest_place, &nest_yard, &nest_tree2, false, SystemTime::now());
+        assert!(matches!(nest_clean.verdict, IndexVerdict::Clean { .. }));
+        assert!(nest_clean.max_tracked_mtime_ns.is_some());
+
+        // Untracked `cpp/foo.log` matching root `*.log` IS strictly inside `cpp/`, so
+        // nested `cpp/.gitignore` forces fail-closed `Unknown`.
+        std::fs::write(nest_top.join("cpp/foo.log"), b"log\n").unwrap();
+        assert_eq!(check_index(&nest_place, &nest_yard, &nest_tree2), IndexVerdict::Unknown);
+        std::fs::remove_file(nest_top.join("cpp/foo.log")).unwrap();
+
+        // Verify both directory visit orders deterministically on the scoping helpers.
+        let mut nested_first = Vec::new();
+        let mut ignored_first = Vec::new();
+        assert!(record_nested_gitignore_dir(&mut nested_first, &[], &[], b"cpp"));
+        assert!(record_root_ignored(&nested_first, &mut ignored_first, b"Cargo.lock".to_vec()));
+        assert!(!record_root_ignored(&nested_first, &mut ignored_first, b"cpp/foo.log".to_vec()));
+        assert!(!record_root_ignored(&nested_first, &mut ignored_first, b"cpp/sub/dir".to_vec()));
+        assert!(record_root_ignored(&nested_first, &mut ignored_first, b"cpp2/foo.log".to_vec()));
+
+        let mut nested_second = Vec::new();
+        let mut ignored_second = Vec::new();
+        assert!(record_root_ignored(&nested_second, &mut ignored_second, b"Cargo.lock".to_vec()));
+        assert!(record_nested_gitignore_dir(&mut nested_second, &ignored_second, &[], b"cpp"));
+        let mut nested_conflict = Vec::new();
+        let mut ignored_conflict = Vec::new();
+        assert!(record_root_ignored(&nested_conflict, &mut ignored_conflict, b"cpp/foo.log".to_vec()));
+        assert!(!record_nested_gitignore_dir(&mut nested_conflict, &ignored_conflict, &[], b"cpp"));
+        assert!(!record_nested_gitignore_dir(&mut nested_conflict, &[], &ignored_conflict, b"cpp"));
 
         // Negation (`!`) fails closed.
         let (neg_top, neg_place, neg_tree, neg_yard) = init_repo_with_gitignore(
@@ -2117,8 +2266,70 @@ pub(crate) mod tests {
         std::fs::write(neg_top.join("Cargo.lock"), b"lock\n").unwrap();
         assert_eq!(check_index(&neg_place, &neg_yard, &neg_tree), IndexVerdict::Unknown);
 
-        // Parser rejects unsupported constructs (`**`, `[`, `?`, `\`, non-root-anchored).
-        for bad in ["Cargo.lock", "/**/*.perf", "/a[b]", "/a?b", r"/a\ b", "/a/*/b", "/a*b*c", "/"] {
+        // Unrooted patterns (`Cargo.lock`, `target/`, `*.swp`) match at depth 0 and depth > 0,
+        // enforce `dir_only`, never skip tracked files, and keep tracked-dir symlink rejection.
+        let (unr_top, unr_place, unr_tree, unr_yard) = init_repo_with_gitignore(
+            "index-gitignore-unrooted",
+            b"Cargo.lock\nout/\n*.swp\n",
+            true,
+        );
+        std::fs::write(unr_top.join("Cargo.lock"), b"root lock\n").unwrap();
+        std::fs::write(unr_top.join("src/Cargo.lock"), b"nested lock\n").unwrap();
+        std::fs::write(unr_top.join("root.swp"), b"s\n").unwrap();
+        std::fs::write(unr_top.join("src/nested.swp"), b"s\n").unwrap();
+        std::fs::create_dir_all(unr_top.join("out")).unwrap();
+        std::fs::write(unr_top.join("out/a.bin"), b"a\n").unwrap();
+        std::fs::create_dir_all(unr_top.join("src/out/deep")).unwrap();
+        std::fs::write(unr_top.join("src/out/deep/b.bin"), b"b\n").unwrap();
+        assert!(matches!(check_index(&unr_place, &unr_yard, &unr_tree), IndexVerdict::Clean { .. }));
+
+        // `out/` (`dir_only = true`) must NOT ignore a regular file or symlink named `out`.
+        std::fs::remove_dir_all(unr_top.join("src/out")).unwrap();
+        std::fs::write(unr_top.join("src/out"), b"not a dir\n").unwrap();
+        assert_eq!(check_index(&unr_place, &unr_yard, &unr_tree), IndexVerdict::Unknown);
+        std::fs::remove_file(unr_top.join("src/out")).unwrap();
+        assert!(matches!(check_index(&unr_place, &unr_yard, &unr_tree), IndexVerdict::Clean { .. }));
+
+        // Tracked file matching an unrooted rule is never ignored when modified, and
+        // a symlink shadowing a tracked dir is still rejected.
+        let (tr_top, tr_place, tr_tree, tr_yard) = init_repo_with_gitignore(
+            "index-gitignore-tracked-and-shadow",
+            b"lib.rs\nsrc\n",
+            true,
+        );
+        let (tr_clean, _, _) = check_index_inner(None, &tr_place, &tr_yard, &tr_tree, false, SystemTime::now());
+        assert!(matches!(tr_clean.verdict, IndexVerdict::Clean { .. }));
+        std::fs::write(tr_top.join("src/lib.rs"), b"pub fn dirty() {}\n").unwrap();
+        assert_eq!(check_index(&tr_place, &tr_yard, &tr_tree), IndexVerdict::Unknown);
+        std::fs::write(tr_top.join("src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        std::fs::remove_dir_all(tr_top.join("src")).unwrap();
+        std::fs::create_dir_all(tr_top.join("real_src")).unwrap();
+        std::fs::write(tr_top.join("real_src/lib.rs"), b"pub fn x() {}\n").unwrap();
+        std::os::unix::fs::symlink("real_src", tr_top.join("src")).unwrap();
+        assert_eq!(check_index(&tr_place, &tr_yard, &tr_tree), IndexVerdict::Unknown);
+
+        // Interior `/` anchors the pattern (per gitignore(5)), so `a/b` matches only `a/b`, not `x/a/b`.
+        let anchored_rules = parse_root_gitignore("a/b\n").expect("interior slash parses");
+        assert!(rules_match(&anchored_rules, b"a/b", false));
+        assert!(!rules_match(&anchored_rules, b"x/a/b", false));
+
+        // Parser rejects unsupported constructs (`!`, `**`, `[`, `?`, `\`, BOM, interior `*`, >1 `*`).
+        for bad in [
+            "!Cargo.lock",
+            "/**/*.perf",
+            "**/foo",
+            "/a[b]",
+            "/a?b",
+            r"/a\ b",
+            "/a/*/b",
+            "build/*.o",
+            "/a*b*c",
+            "*.a.*",
+            "/",
+            ".git",
+            "a/.GIT/b",
+            "\u{feff}Cargo.lock",
+        ] {
             assert!(parse_root_gitignore(bad).is_none(), "must reject {bad:?}");
         }
     }
