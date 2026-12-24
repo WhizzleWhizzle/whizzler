@@ -407,8 +407,7 @@ impl IndexStatSidecar {
     }
 }
 
-fn index_sidecar_paths(depot_base: &Path, git_dir: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
-    let canonical = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+fn index_sidecar_paths_from_canonical(depot_base: &Path, canonical: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
     let mut sha = Sha256::new();
     sha.update(canonical.as_os_str().as_encoded_bytes());
     let hash = sha.finish();
@@ -416,6 +415,29 @@ fn index_sidecar_paths(depot_base: &Path, git_dir: &Path) -> (PathBuf, PathBuf, 
     let dir = depot_base.join(AREA_WZ).join(INDEX_STAT_CACHE_DIR);
     let stem = &hex[..32];
     (dir.join(format!("{stem}.idx")), dir.join(format!("{stem}.blobs")), hash)
+}
+
+fn index_sidecar_paths_for_place(
+    depot_base: &Path,
+    place: &GitPlace,
+    checkout_top_canonical: bool,
+) -> (PathBuf, PathBuf, [u8; 32]) {
+    let canonical = if checkout_top_canonical
+        && place.git_dir.as_os_str() == place.checkout_top.join(".git").as_os_str()
+        && std::fs::symlink_metadata(&place.git_dir)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        Cow::Borrowed(place.git_dir.as_path())
+    } else {
+        Cow::Owned(std::fs::canonicalize(&place.git_dir).unwrap_or_else(|_| place.git_dir.clone()))
+    };
+    index_sidecar_paths_from_canonical(depot_base, &canonical)
+}
+
+#[cfg(test)]
+fn index_sidecar_paths(depot_base: &Path, git_dir: &Path) -> (PathBuf, PathBuf, [u8; 32]) {
+    let canonical = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    index_sidecar_paths_from_canonical(depot_base, &canonical)
 }
 
 #[cfg(test)]
@@ -668,6 +690,7 @@ pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) ->
 /// caches verified non-symlink regular file `(rel_path, blob_oid, mode) -> InodeStamp`).
 /// Always reads index entries (checking flags/safety), always runs live `symlink_metadata`
 /// on every tracked entry, and always runs the full live worktree walk.
+/// Callers must pass a canonical `place.checkout_top`.
 pub(crate) fn check_index_cached(
     depot_base: &Path,
     place: &GitPlace,
@@ -694,7 +717,7 @@ fn check_index_inner(
     let stamp = InodeStamp::of(&meta);
     let quiesced = meta_is_quiesced_2s(&meta, now);
     let sidecar_target = if !verify_reads {
-        depot_base.map(|base| index_sidecar_paths(base, &place.git_dir))
+        depot_base.map(|base| index_sidecar_paths_for_place(base, place, true))
     } else {
         None
     };
@@ -807,6 +830,7 @@ fn check_index_inner(
 /// Pre-populates `<hash>.idx` and `<hash>.blobs` during `record_cast` (after
 /// `verify_clean_head_tree` succeeded) so even the first replay after a cold build
 /// hits the stat cache without re-hashing unchanged 2-second-quiesced regular files.
+/// Callers must pass a canonical `place.checkout_top`.
 pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: SystemTime) {
     let index_path = place.git_dir.join("index");
     let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return };
@@ -820,7 +844,7 @@ pub(crate) fn prepopulate_blob_cache(depot_base: &Path, place: &GitPlace, now: S
     }
     let Ok(entries) = decode_git_index_inner(&bytes, format, true) else { return };
     let Some(id) = tree_id_of(&entries, format) else { return };
-    let (idx_path, blobs_path, git_dir_hash) = index_sidecar_paths(depot_base, &place.git_dir);
+    let (idx_path, blobs_path, git_dir_hash) = index_sidecar_paths_for_place(depot_base, place, true);
     if meta_is_quiesced_2s(&meta, now) && id.len() == format.id_bytes() {
         let mut tree_oid = [0u8; 32];
         tree_oid[..id.len()].copy_from_slice(&id);
@@ -1025,7 +1049,15 @@ fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<En
         }
         return Some(acc);
     }
-    let cursor = AtomicUsize::new(0);
+    // Probe `entries[0]` before spawning workers: warm/stat-matched repos never open
+    // `.blobs`, while a racy/stale index loads `.blobs` once on this thread before the
+    // remaining workers start (and fails fast before spawning if entry 0 is dirty).
+    let mut merged = EntriesChecked { hashed: 0, blob_hits: 0, max_mtime_ns: Some(i128::MIN), new_seeds: Vec::new() };
+    let mut probe_scratch = Vec::new();
+    if ctx.failed.load(Ordering::Relaxed) || !run_one(&entries[0], &mut probe_scratch, &mut merged) {
+        return None;
+    }
+    let cursor = AtomicUsize::new(1);
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let threads = worker_thread_count(entries.len(), cpus);
     let locals: Vec<EntriesChecked> = std::thread::scope(|scope| {
@@ -1054,7 +1086,6 @@ fn check_entries(ctx: &BlobCheckCtx<'_>, entries: &[StagedRow<'_>]) -> Option<En
     if ctx.failed.load(Ordering::Relaxed) {
         return None;
     }
-    let mut merged = EntriesChecked { hashed: 0, blob_hits: 0, max_mtime_ns: Some(i128::MIN), new_seeds: Vec::new() };
     for local in locals {
         merged.hashed += local.hashed;
         merged.blob_hits += local.blob_hits;
@@ -1405,6 +1436,7 @@ fn walk_is_clean(
     let mut ignored_by_root: Vec<Vec<u8>> = Vec::new();
     let mut tracked_dirs: Option<HashSet<&[u8]>> = None;
     let mut ignored_prefixes: Vec<Vec<u8>> = Vec::new();
+    let yard_direct_leaf = (yard.parent() == Some(top)).then(|| yard.file_name()).flatten();
     while let Some((dir, rel)) = stack.pop() {
         if failed.load(Ordering::Relaxed) {
             return false;
@@ -1416,9 +1448,10 @@ fn walk_is_clean(
         {
             continue;
         }
-        let check_yard = yard.starts_with(&dir);
         let Ok(listing) = std::fs::read_dir(&dir) else { return false };
         let base_len = rel.len();
+        let check_yard_leaf = if base_len == 0 { yard_direct_leaf } else { None };
+        let check_yard_nested = yard_direct_leaf.is_none() && yard.starts_with(&dir);
         child.clear();
         child.extend_from_slice(&rel);
         if base_len > 0 {
@@ -1438,7 +1471,7 @@ fn walk_is_clean(
             if name_bytes.eq_ignore_ascii_case(b".git") {
                 return false;
             }
-            if check_yard && dir.join(&name) == yard {
+            if check_yard_leaf == Some(name.as_os_str()) || (check_yard_nested && dir.join(&name) == yard) {
                 continue;
             }
             if base_len > 0
@@ -2489,5 +2522,84 @@ pub(crate) mod tests {
         // Non-empty (initialized) submodule dir returns Unknown.
         std::fs::write(top.join("sub/README.md"), b"initialized\n").unwrap();
         assert_eq!(check_index(&place, &yard, &tree), IndexVerdict::Unknown);
+    }
+
+    #[test]
+    fn index_sidecar_paths_for_place_matches_canonical_across_git_dir_shapes() {
+        let root = crate::testkit::scratch_dir("index-sidecar-shapes");
+        let depot_base = crate::testkit::scratch_dir("index-sidecar-shapes-depot");
+
+        // 1. Direct real `.git` directory with canonical `checkout_top`.
+        let direct = root.join("direct");
+        std::fs::create_dir_all(direct.join(".git")).unwrap();
+        let direct_place = GitPlace {
+            checkout_top: direct.clone(),
+            git_dir: direct.join(".git"),
+            common_dir: direct.join(".git"),
+        };
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &direct_place, true),
+            index_sidecar_paths(&depot_base, &direct_place.git_dir)
+        );
+
+        // 2. Symlinked `.git` directory must still canonicalize to the target.
+        let sym_repo = root.join("sym-repo");
+        let real_git = root.join("real-git-dir");
+        std::fs::create_dir_all(&sym_repo).unwrap();
+        std::fs::create_dir_all(&real_git).unwrap();
+        std::os::unix::fs::symlink(&real_git, sym_repo.join(".git")).unwrap();
+        let sym_place = GitPlace {
+            checkout_top: sym_repo.clone(),
+            git_dir: sym_repo.join(".git"),
+            common_dir: sym_repo.join(".git"),
+        };
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &sym_place, true),
+            index_sidecar_paths(&depot_base, &sym_place.git_dir)
+        );
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &sym_place, true),
+            index_sidecar_paths(&depot_base, &real_git)
+        );
+
+        // 3. Worktree gitfile pointing outside `checkout_top/.git`.
+        let wt_repo = root.join("wt-repo");
+        let wt_git = root.join("main/.git/worktrees/wt");
+        std::fs::create_dir_all(&wt_repo).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_repo.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        let wt_place = GitPlace {
+            checkout_top: wt_repo.clone(),
+            git_dir: wt_git.clone(),
+            common_dir: root.join("main/.git"),
+        };
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &wt_place, true),
+            index_sidecar_paths(&depot_base, &wt_git)
+        );
+
+        // 4. Trailing slash on `place.git_dir` falls back to canonicalization and matches.
+        let trailing_place = GitPlace {
+            checkout_top: direct.clone(),
+            git_dir: PathBuf::from(format!("{}/", direct.join(".git").display())),
+            common_dir: direct.join(".git"),
+        };
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &trailing_place, true),
+            index_sidecar_paths(&depot_base, &trailing_place.git_dir)
+        );
+
+        // 5. Non-canonical parent with `checkout_top_canonical = false` matches canonical path.
+        let alias_parent = root.join("alias-parent");
+        std::os::unix::fs::symlink(&direct, &alias_parent).unwrap();
+        let alias_place = GitPlace {
+            checkout_top: alias_parent.clone(),
+            git_dir: alias_parent.join(".git"),
+            common_dir: alias_parent.join(".git"),
+        };
+        assert_eq!(
+            index_sidecar_paths_for_place(&depot_base, &alias_place, false),
+            index_sidecar_paths(&depot_base, &direct_place.git_dir)
+        );
     }
 }

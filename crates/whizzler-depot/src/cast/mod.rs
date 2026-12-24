@@ -15,11 +15,13 @@ mod recorder;
 mod scriptfeeds;
 mod status;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime};
 
 use wz_runtime::conductor::env_registry::{default_on_flag_is_on, env_flag};
@@ -72,6 +74,8 @@ const CAST_SNAPSHOT_META_MAGIC: &[u8; 8] = b"WZSS\x01\0\0\0";
 pub(crate) const CAST_SNAPSHOT_META_BYTES: usize = 96;
 const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
 const RESTORE_THREADS_COUNT: usize = 8;
+const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 16;
+const INPUT_CHECK_THREADS_COUNT: usize = 4;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
 const BUILD_WORDS: [&str; 2] = ["build", "b"];
@@ -673,12 +677,62 @@ impl Depot {
     }
 }
 
-/// Depot-local (non-portable) stat cache mapping `(absolute path, expected file print)`
+/// Inline single-or-many slot per path so one path can hold multiple expected digests
+/// without allocating a `Vec` in the common single-digest case or allocating on lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StatCacheSlot {
+    One([u8; 32], InodeStamp),
+    Many(Vec<([u8; 32], InodeStamp)>),
+}
+
+impl StatCacheSlot {
+    fn get(&self, digest: &[u8; 32]) -> Option<InodeStamp> {
+        match self {
+            StatCacheSlot::One(d, stamp) => (d == digest).then_some(*stamp),
+            StatCacheSlot::Many(list) => list.iter().find_map(|(d, stamp)| (d == digest).then_some(*stamp)),
+        }
+    }
+
+    /// Inserts `(digest, stamp)` and returns `true` if the cache changed, plus `true`
+    /// in the second element if a brand-new `(path, digest)` pair was added.
+    fn insert(&mut self, digest: [u8; 32], stamp: InodeStamp) -> (bool, bool) {
+        match self {
+            StatCacheSlot::One(d, cur) => {
+                if *d == digest {
+                    if *cur == stamp {
+                        (false, false)
+                    } else {
+                        *cur = stamp;
+                        (true, false)
+                    }
+                } else {
+                    *self = StatCacheSlot::Many(vec![(*d, *cur), (digest, stamp)]);
+                    (true, true)
+                }
+            }
+            StatCacheSlot::Many(list) => {
+                if let Some((_, cur)) = list.iter_mut().find(|(d, _)| *d == digest) {
+                    if *cur == stamp {
+                        (false, false)
+                    } else {
+                        *cur = stamp;
+                        (true, false)
+                    }
+                } else {
+                    list.push((digest, stamp));
+                    (true, true)
+                }
+            }
+        }
+    }
+}
+
+/// Depot-local (non-portable) stat cache mapping `(absolute path, expected file digest)`
 /// to `(dev, ino, len, mtime_ns, ctime_ns)` so repeat whole-tree restores avoid reopening
 /// and SHA-256 hashing unchanged, quiesced regular files in `record.seen` / `record.external`.
 #[derive(Default)]
 struct CastStatCache {
-    entries: HashMap<(String, String), InodeStamp>,
+    entries: HashMap<PathBuf, StatCacheSlot>,
 }
 
 /// Returns `(stamp, quiesced)` for a non-symlink regular file without issuing
@@ -717,6 +771,24 @@ pub(super) fn read_i128_le(bytes: &[u8], at: &mut usize) -> Option<i128> {
 }
 
 impl CastStatCache {
+    fn get(&self, path: &Path, digest: &[u8; 32]) -> Option<InodeStamp> {
+        self.entries.get(path)?.get(digest)
+    }
+
+    fn insert(&mut self, path: PathBuf, digest: [u8; 32], stamp: InodeStamp) -> bool {
+        self.insert_tracked(path, digest, stamp).0
+    }
+
+    fn insert_tracked(&mut self, path: PathBuf, digest: [u8; 32], stamp: InodeStamp) -> (bool, bool) {
+        match self.entries.get_mut(&path) {
+            Some(slot) => slot.insert(digest, stamp),
+            None => {
+                self.entries.insert(path, StatCacheSlot::One(digest, stamp));
+                (true, true)
+            }
+        }
+    }
+
     fn decode(bytes: &[u8]) -> CastStatCache {
         if bytes.starts_with(CAST_STAT_CACHE_MAGIC) {
             Self::decode_binary(bytes)
@@ -731,7 +803,7 @@ impl CastStatCache {
             return CastStatCache::default();
         };
         let cap = (count as usize).min(CAST_STAT_CACHE_MAX_ENTRIES).min(bytes.len() / 92);
-        let mut entries = HashMap::with_capacity(cap);
+        let mut cache = CastStatCache { entries: HashMap::with_capacity(cap) };
         for _ in 0..count.min(CAST_STAT_CACHE_MAX_ENTRIES as u32) {
             let Some(path_len) = read_u32_le(bytes, &mut at) else {
                 return CastStatCache::default();
@@ -765,10 +837,9 @@ impl CastStatCache {
             ) else {
                 return CastStatCache::default();
             };
-            let key = HexKey::from_digest(&digest);
-            entries.insert((path.to_string(), key.as_str().to_string()), InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
+            cache.insert(PathBuf::from(path), digest, InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
         }
-        CastStatCache { entries }
+        cache
     }
 
     fn decode_text(bytes: &[u8]) -> CastStatCache {
@@ -779,9 +850,10 @@ impl CastStatCache {
         if lines.next() != Some(CAST_STAT_CACHE_HEADER) {
             return CastStatCache::default();
         }
-        let mut entries = HashMap::new();
+        let mut cache = CastStatCache::default();
+        let mut pair_count = 0usize;
         for line in lines {
-            if entries.len() >= CAST_STAT_CACHE_MAX_ENTRIES {
+            if pair_count >= CAST_STAT_CACHE_MAX_ENTRIES {
                 break;
             }
             let fields: Vec<&str> = line.split(' ').collect();
@@ -799,27 +871,41 @@ impl CastStatCache {
             ) else {
                 continue;
             };
-            entries.insert((path, key.as_str().to_string()), InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
+            let (_, added) = cache.insert_tracked(PathBuf::from(path), key.digest(), InodeStamp { dev, ino, len, mtime_ns, ctime_ns });
+            if added {
+                pair_count += 1;
+            }
         }
-        CastStatCache { entries }
+        cache
     }
 
     fn encode_binary(&self) -> Vec<u8> {
-        let mut rows: Vec<(&(String, String), &InodeStamp)> = self.entries.iter().collect();
+        let mut rows: Vec<(&Path, &[u8; 32], &InodeStamp)> = Vec::with_capacity(self.entries.len());
+        for (path, slot) in &self.entries {
+            match slot {
+                StatCacheSlot::One(digest, stamp) => rows.push((path.as_path(), digest, stamp)),
+                StatCacheSlot::Many(list) => {
+                    for (digest, stamp) in list {
+                        rows.push((path.as_path(), digest, stamp));
+                    }
+                }
+            }
+        }
         if rows.len() > CAST_STAT_CACHE_MAX_ENTRIES {
-            rows.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.ctime_ns));
+            rows.sort_by_key(|(_, _, stamp)| std::cmp::Reverse(stamp.ctime_ns));
             rows.truncate(CAST_STAT_CACHE_MAX_ENTRIES);
         }
         let mut out = Vec::with_capacity(12 + rows.len() * 128);
         out.extend_from_slice(CAST_STAT_CACHE_MAGIC);
         out.extend_from_slice(&0u32.to_le_bytes());
         let mut written = 0u32;
-        for ((path, hex), stamp) in rows {
-            let Some(key) = HexKey::parse(hex) else { continue };
-            let Ok(path_len) = u32::try_from(path.len()) else { continue };
+        for (path, digest, stamp) in rows {
+            let Some(path_str) = path.to_str() else { continue };
+            let path_bytes = path_str.as_bytes();
+            let Ok(path_len) = u32::try_from(path_bytes.len()) else { continue };
             out.extend_from_slice(&path_len.to_le_bytes());
-            out.extend_from_slice(path.as_bytes());
-            out.extend_from_slice(&key.digest());
+            out.extend_from_slice(path_bytes);
+            out.extend_from_slice(digest);
             out.extend_from_slice(&stamp.dev.to_le_bytes());
             out.extend_from_slice(&stamp.ino.to_le_bytes());
             out.extend_from_slice(&stamp.len.to_le_bytes());
@@ -877,9 +963,9 @@ impl Depot {
         }
         let mut cache = self.load_cast_stat_sidecar(cast_key).unwrap_or_default();
         let mut dirty = false;
-        for (cache_key, stamp) in seeds {
-            if cache.entries.get(&cache_key) != Some(&stamp) {
-                cache.entries.insert(cache_key, stamp);
+        for ((path, hex), stamp) in seeds {
+            let Some(key) = HexKey::parse(&hex) else { continue };
+            if cache.insert(PathBuf::from(path), key.digest(), stamp) {
                 dirty = true;
             }
         }
@@ -986,78 +1072,187 @@ impl Depot {
         record: &CastRecord,
         verify: bool,
     ) -> Result<(StatCheckTally, Option<i128>), String> {
-        if record.seen.is_empty() && record.external.is_empty() {
+        struct OneCheck {
+            stat_hit: bool,
+            hashed: bool,
+            mtime_ns: Option<i128>,
+            seed: Option<(PathBuf, [u8; 32], InodeStamp)>,
+        }
+        let seen_len = record.seen.len();
+        let total = seen_len + record.external.len();
+        if total == 0 {
             return Ok((StatCheckTally::default(), Some(i128::MIN)));
         }
         let now = SystemTime::now();
         let sidecar = if !verify { self.load_cast_stat_sidecar(cast_key) } else { None };
         let sidecar_present = sidecar.is_some();
         let mut stat_cache = sidecar.unwrap_or_default();
-        let mut legacy_loaded = false;
-        let mut legacy_cache = CastStatCache::default();
-        let mut stat_dirty = false;
-        let mut tally = StatCheckTally::default();
-        let mut max_mtime_ns: Option<i128> = if verify { None } else { Some(i128::MIN) };
-        let mut check_input = |path: &Path, expected: &SeenPrint, label: &str| -> Result<(), String> {
+        let legacy_cache: OnceLock<CastStatCache> = OnceLock::new();
+        let fold_mtime = |acc: Option<i128>, next: Option<i128>| match (acc, next) {
+            (Some(cur), Some(val)) => Some(cur.max(val)),
+            _ => None,
+        };
+        let check_one = |idx: usize| -> Result<OneCheck, String> {
+            let (path, expected, label): (Cow<'_, Path>, &SeenPrint, &str) = if idx < seen_len {
+                let input = &record.seen[idx];
+                (Cow::Owned(seen_path(&plan.checkout_top, &input.path)), &input.print, input.path.as_str())
+            } else {
+                let input = &record.external[idx - seen_len];
+                (Cow::Borrowed(Path::new(&input.path)), &input.print, input.path.as_str())
+            };
             if !verify && let SeenPrint::File(expected_key) = expected {
-                let cache_key = (path.to_string_lossy().into_owned(), expected_key.as_str().to_string());
+                let expected_digest = expected_key.digest();
                 // Only non-symlink regular files may hit the stat cache; symlinks fall back
                 // to `print_of`, matching compiler symlink-following semantics. Reuse the
                 // single `symlink_metadata` call on Unix; keep `InodeStamp::at` on Windows.
-                let regular_stamp = regular_inode_stamp(path, now);
-                if let Some((stamp, _)) = regular_stamp {
-                    max_mtime_ns = max_mtime_ns.map(|m| m.max(stamp.mtime_ns));
-                } else {
-                    max_mtime_ns = None;
-                }
+                let regular_stamp = regular_inode_stamp(&path, now);
+                let mtime_ns = regular_stamp.map(|(stamp, _)| stamp.mtime_ns);
                 if let Some((stamp, true)) = regular_stamp {
-                    if stat_cache.entries.get(&cache_key) == Some(&stamp) {
-                        tally.stat_hits += 1;
-                        return Ok(());
+                    if stat_cache.get(&path, &expected_digest) == Some(stamp) {
+                        return Ok(OneCheck { stat_hit: true, hashed: false, mtime_ns, seed: None });
                     }
-                    if !sidecar_present {
-                        if !legacy_loaded {
-                            legacy_cache = self.load_cast_stat_cache();
-                            legacy_loaded = true;
-                        }
-                        if legacy_cache.entries.get(&cache_key) == Some(&stamp) {
-                            stat_cache.entries.insert(cache_key, stamp);
-                            stat_dirty = true;
-                            tally.stat_hits += 1;
-                            return Ok(());
-                        }
+                    if !sidecar_present
+                        && legacy_cache
+                            .get_or_init(|| self.load_cast_stat_cache())
+                            .get(&path, &expected_digest)
+                            == Some(stamp)
+                    {
+                        return Ok(OneCheck {
+                            stat_hit: true,
+                            hashed: false,
+                            mtime_ns,
+                            seed: Some((path.into_owned(), expected_digest, stamp)),
+                        });
                     }
                 }
-                tally.hashed += 1;
-                if print_of(path, &plan.yard).ok().as_ref() != Some(expected) {
+                if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
                     return Err(cast_refused_input(label));
                 }
-                if let Some((stamp, true)) = regular_stamp
-                    && stat_cache.entries.get(&cache_key) != Some(&stamp)
-                    && regular_inode_stamp(path, now).map(|(s, _)| s) == Some(stamp)
+                let seed = if let Some((stamp, true)) = regular_stamp
+                    && stat_cache.get(&path, &expected_digest) != Some(stamp)
+                    && regular_inode_stamp(&path, now).map(|(s, _)| s) == Some(stamp)
                 {
-                    stat_cache.entries.insert(cache_key, stamp);
-                    stat_dirty = true;
-                }
-                return Ok(());
+                    Some((path.into_owned(), expected_digest, stamp))
+                } else {
+                    None
+                };
+                return Ok(OneCheck { stat_hit: false, hashed: true, mtime_ns, seed });
             }
-            if matches!(expected, SeenPrint::Dir(_)) {
-                max_mtime_ns = None;
-            }
-            if matches!(expected, SeenPrint::File(_)) {
-                tally.hashed += 1;
-            }
-            if print_of(path, &plan.yard).ok().as_ref() != Some(expected) {
+            let mtime_ns = if verify || matches!(expected, SeenPrint::Dir(_)) {
+                None
+            } else {
+                Some(i128::MIN)
+            };
+            let hashed = matches!(expected, SeenPrint::File(_));
+            if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
                 return Err(cast_refused_input(label));
             }
-            Ok(())
+            Ok(OneCheck { stat_hit: false, hashed, mtime_ns, seed: None })
         };
-        for input in &record.seen {
-            let path = seen_path(&plan.checkout_top, &input.path);
-            check_input(&path, &input.print, &input.path)?;
+
+        type IndexedSeed = (usize, (PathBuf, [u8; 32], InodeStamp));
+        let mut tally = StatCheckTally::default();
+        let mut max_mtime_ns: Option<i128> = if verify { None } else { Some(i128::MIN) };
+        let mut pending_seeds: Vec<IndexedSeed> = Vec::new();
+        let workers = if total >= INPUT_CHECK_PARALLEL_FROM_COUNT {
+            let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+            total.min(INPUT_CHECK_THREADS_COUNT).min(cpus.max(1))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for idx in 0..total {
+                let one = check_one(idx)?;
+                if one.stat_hit {
+                    tally.stat_hits += 1;
+                }
+                if one.hashed {
+                    tally.hashed += 1;
+                }
+                max_mtime_ns = fold_mtime(max_mtime_ns, one.mtime_ns);
+                if let Some(seed) = one.seed {
+                    pending_seeds.push((idx, seed));
+                }
+            }
+        } else {
+            let cursor = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let mut panicked = false;
+            let locals = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local_tally = StatCheckTally::default();
+                            let mut local_max: Option<i128> = if verify { None } else { Some(i128::MIN) };
+                            let mut local_seeds: Vec<IndexedSeed> = Vec::new();
+                            let mut local_err: Option<(usize, String)> = None;
+                            while !failed.load(Ordering::Relaxed) {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                if idx >= total {
+                                    break;
+                                }
+                                match check_one(idx) {
+                                    Ok(one) => {
+                                        if one.stat_hit {
+                                            local_tally.stat_hits += 1;
+                                        }
+                                        if one.hashed {
+                                            local_tally.hashed += 1;
+                                        }
+                                        local_max = fold_mtime(local_max, one.mtime_ns);
+                                        if let Some(seed) = one.seed {
+                                            local_seeds.push((idx, seed));
+                                        }
+                                    }
+                                    Err(msg) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        local_err = Some((idx, msg));
+                                        break;
+                                    }
+                                }
+                            }
+                            (local_tally, local_max, local_seeds, local_err)
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(local) => out.push(local),
+                        Err(_) => {
+                            failed.store(true, Ordering::Relaxed);
+                            panicked = true;
+                        }
+                    }
+                }
+                out
+            });
+            let mut first_err: Option<(usize, String)> = None;
+            for (local_tally, local_max, local_seeds, local_err) in locals {
+                if let Some(err) = local_err
+                    && first_err.as_ref().is_none_or(|(best, _)| err.0 < *best)
+                {
+                    first_err = Some(err);
+                }
+                tally.stat_hits += local_tally.stat_hits;
+                tally.hashed += local_tally.hashed;
+                max_mtime_ns = fold_mtime(max_mtime_ns, local_max);
+                pending_seeds.extend(local_seeds);
+            }
+            if let Some((_, msg)) = first_err {
+                return Err(msg);
+            }
+            if panicked || failed.load(Ordering::Relaxed) {
+                return Err("input check worker panicked".to_string());
+            }
+            // Merge seeds in deterministic index order before saving.
+            pending_seeds.sort_by_key(|(idx, _)| *idx);
         }
-        for input in &record.external {
-            check_input(Path::new(&input.path), &input.print, &input.path)?;
+        let mut stat_dirty = false;
+        for (_, (path, digest, stamp)) in pending_seeds {
+            if stat_cache.insert(path, digest, stamp) {
+                stat_dirty = true;
+            }
         }
         if stat_dirty {
             self.save_cast_stat_sidecar(cast_key, &stat_cache);
@@ -1845,12 +2040,15 @@ impl Depot {
         cast_key: &HexKey,
         record_digest: &HexKey,
         plan: &CastPlan,
-        shelf_missing_yard_exists: bool,
+        shelf_missing_yard_checked: bool,
     ) -> Option<(HexKey, bool, Option<Vec<u8>>)> {
         let (companion_digest, snapshot_safe, tree_mtimes_bytes) =
             self.snapshot_companion_state_digest(cast_key, self.verify_reads())?;
         let direct_child_of_yard = plan.shelf.parent() == Some(plan.yard.as_path());
-        let canonical_shelf = if shelf_missing_yard_exists
+        // When the caller already verified `plan.shelf` is missing and `plan.yard` is either
+        // a real directory or `NotFound`, `plan.yard` is already canonical (or longest-existing
+        // canonical from `plan_inner`), so a direct child matches `canonical_longest_existing`.
+        let canonical_shelf = if shelf_missing_yard_checked
             && direct_child_of_yard
             && let Ok(rel) = plan.shelf.strip_prefix(&plan.yard)
         {
@@ -2036,12 +2234,12 @@ impl Depot {
             _ => return SnapshotOutcome::Fallback,
         }
         // Refuse symlinked yard or intermediate target/<triple> directories before hashing or writing.
-        let yard_exists = match std::fs::symlink_metadata(&plan.yard) {
+        let yard_checked_missing_or_dir = match std::fs::symlink_metadata(&plan.yard) {
             Ok(m) if !m.is_dir() => {
                 return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
             }
             Ok(_) => true,
-            Err(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
         if let Some(parent) = plan.shelf.parent()
             && parent != plan.yard
@@ -2051,7 +2249,7 @@ impl Depot {
             return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
         }
         let Some((snap_key, snapshot_safe, tree_mtimes_bytes)) =
-            self.snapshot_key_for_plan_with(&found.key, &found.record_digest, plan, yard_exists)
+            self.snapshot_key_for_plan_with(&found.key, &found.record_digest, plan, yard_checked_missing_or_dir)
         else {
             return SnapshotOutcome::Fallback;
         };
@@ -4099,20 +4297,6 @@ mod tests {
         assert!(!top_sym_dst.exists());
         std::fs::remove_file(src.join("top-link")).unwrap();
 
-        // Symlink inside fanned-out `build/` is rejected and destination is cleaned up.
-        std::os::unix::fs::symlink(&outside, src.join("build/evil-link")).unwrap();
-        let build_sym_dst = dir.join("build-sym-dst");
-        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &build_sym_dst).is_err());
-        assert!(!build_sym_dst.exists());
-        std::fs::remove_file(src.join("build/evil-link")).unwrap();
-
-        // Symlink inside fanned-out `.fingerprint/` is rejected and destination is cleaned up.
-        std::os::unix::fs::symlink(&outside, src.join(".fingerprint/evil-link")).unwrap();
-        let fp_sym_dst = dir.join("fp-sym-dst");
-        assert!(crate::cow::clone_dir_parallel_or_fail(&src, &fp_sym_dst).is_err());
-        assert!(!fp_sym_dst.exists());
-        std::fs::remove_file(src.join(".fingerprint/evil-link")).unwrap();
-
         // Fewer than 3 top-level entries still matches sequential clone.
         let small_src = dir.join("small");
         std::fs::create_dir_all(&small_src).unwrap();
@@ -4123,5 +4307,141 @@ mod tests {
         crate::cow::clone_dir_or_fail(&small_src, &small_seq).expect("small seq");
         crate::cow::clone_dir_parallel_or_fail(&small_src, &small_par).expect("small par");
         assert_trees_equal(&small_seq, &small_par);
+
+        // Cargo 1.102 2-entry `[bin, build/<3+ crates>]` matches sequential clone and keeps modes.
+        let two_src = dir.join("two-entry-build");
+        std::fs::create_dir_all(two_src.join("build")).unwrap();
+        std::fs::write(two_src.join("app"), b"\x7fELFtwo").unwrap();
+        chmod_path(&two_src.join("app"), RESTORED_EXEC_MODE).unwrap();
+        for i in 0..4 {
+            let sub = two_src.join(format!("build/dep-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("stamp"), format!("{i}")).unwrap();
+        }
+        let two_seq = dir.join("two-seq");
+        let two_par = dir.join("two-par");
+        crate::cow::clone_dir_or_fail(&two_src, &two_seq).expect("two seq");
+        crate::cow::clone_dir_parallel_or_fail(&two_src, &two_par).expect("two par");
+        assert_trees_equal(&two_seq, &two_par);
+    }
+
+    #[test]
+    fn cast_stat_cache_parallel_check_and_multi_key_roundtrip() {
+        let s = scene("cast-stat-parallel");
+        let plan = s.plan().expect("clean tree plans");
+        let ext_dir = s.scratch.join("outside/many");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(60);
+
+        let mut record = CastRecord {
+            tree: String::new(),
+            seen: Vec::new(),
+            external: Vec::new(),
+            env: Vec::new(),
+            artifacts: Vec::new(),
+        };
+        let mut expected_max_mtime: Option<i128> = None;
+        for i in 0..20usize {
+            let file = ext_dir.join(format!("in-{i:02}.rs"));
+            let body = format!("pub const V: usize = {i};\n");
+            std::fs::write(&file, body.as_bytes()).unwrap();
+            let mtime = past + std::time::Duration::from_secs(i as u64);
+            let _ = crate::fsguard::set_mtime_unfollowed(&file, mtime);
+            let stamp = regular_inode_stamp(&file, SystemTime::now()).expect("stamp").0;
+            expected_max_mtime = Some(expected_max_mtime.map_or(stamp.mtime_ns, |cur| cur.max(stamp.mtime_ns)));
+            record.external.push(SeenInput {
+                path: file.to_string_lossy().into_owned(),
+                print: SeenPrint::File(crate::hexkey::hash_of_bytes(body.as_bytes())),
+            });
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        // First parallel pass hashes all 20 quiesced files and persists the binary sidecar.
+        let (first_tally, first_max) = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
+            .expect("first parallel check");
+        assert_eq!(first_tally, StatCheckTally { stat_hits: 0, hashed: 20 });
+        assert_eq!(first_max, expected_max_mtime);
+
+        // Second parallel pass hits every entry from the binary sidecar with zero hashes.
+        let (warm_tally, warm_max) = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
+            .expect("warm parallel check");
+        assert_eq!(warm_tally, StatCheckTally { stat_hits: 20, hashed: 0 });
+        assert_eq!(warm_max, expected_max_mtime);
+
+        // `verify == true` bypasses the stat cache and clears `max_mtime_ns`.
+        let (ver_tally, ver_max) = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, true)
+            .expect("verified parallel check");
+        assert_eq!(ver_tally, StatCheckTally { stat_hits: 0, hashed: 20 });
+        assert_eq!(ver_max, None);
+
+        // A `SeenPrint::Dir` input forces `max_mtime_ns` to `None`.
+        let dir_in = ext_dir.join("dir-input");
+        std::fs::create_dir_all(&dir_in).unwrap();
+        let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard).expect("dir print") else {
+            panic!("expected dir print");
+        };
+        let mut with_dir = record.clone();
+        with_dir.external.push(SeenInput {
+            path: dir_in.to_string_lossy().into_owned(),
+            print: SeenPrint::Dir(dir_key),
+        });
+        let (dir_tally, dir_max) = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_dir, false)
+            .expect("dir check");
+        assert_eq!(dir_tally, StatCheckTally { stat_hits: 20, hashed: 0 });
+        assert_eq!(dir_max, None);
+
+        // A symlink input forces `max_mtime_ns` to `None`.
+        #[cfg(unix)]
+        {
+            let link_in = ext_dir.join("link-input.rs");
+            std::os::unix::fs::symlink(ext_dir.join("in-00.rs"), &link_in).unwrap();
+            let link_print = print_of(&link_in, &plan.yard).expect("link print");
+            let mut with_link = record.clone();
+            with_link.external.push(SeenInput {
+                path: link_in.to_string_lossy().into_owned(),
+                print: link_print,
+            });
+            let (link_tally, link_max) = s
+                .depot
+                .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_link, false)
+                .expect("link check");
+            assert_eq!(link_tally, StatCheckTally { stat_hits: 20, hashed: 1 });
+            assert_eq!(link_max, None);
+        }
+
+        // Same-size edit with preserved mtime on one file is caught and fails closed.
+        let edited = ext_dir.join("in-07.rs");
+        let orig_mtime = past + std::time::Duration::from_secs(7);
+        std::fs::write(&edited, b"pub const V: usize = 9;\n").unwrap();
+        let _ = crate::fsguard::set_mtime_unfollowed(&edited, orig_mtime);
+        let err = s
+            .depot
+            .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &record, false)
+            .unwrap_err();
+        assert!(err.contains("in-07.rs"), "unexpected error: {err}");
+
+        // Multiple expected digests for the same path survive binary encode/decode.
+        let mut multi = CastStatCache::default();
+        let shared = PathBuf::from("/tmp/shared-path.rs");
+        let d1 = crate::hexkey::hash_of_bytes(b"one").digest();
+        let d2 = crate::hexkey::hash_of_bytes(b"two").digest();
+        let s1 = InodeStamp { dev: 1, ino: 2, len: 3, mtime_ns: 4, ctime_ns: 5 };
+        let s2 = InodeStamp { dev: 1, ino: 2, len: 3, mtime_ns: 6, ctime_ns: 7 };
+        assert!(multi.insert(shared.clone(), d1, s1));
+        assert!(multi.insert(shared.clone(), d2, s2));
+        assert!(!multi.insert(shared.clone(), d1, s1));
+        let round = CastStatCache::decode(&multi.encode_binary());
+        assert_eq!(round.get(&shared, &d1), Some(s1));
+        assert_eq!(round.get(&shared, &d2), Some(s2));
+        assert_eq!(round.get(&shared, &crate::hexkey::hash_of_bytes(b"three").digest()), None);
     }
 }

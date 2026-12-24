@@ -172,17 +172,58 @@ pub(crate) fn clone_dir_or_fail(_src: &Path, _dst: &Path) -> io::Result<()> {
 }
 
 /// Parallel copy-on-write directory tree clone on macOS APFS.
-/// Rejects top-level symlinks via `symlink_metadata`, falls back to a single
-/// `clonefile(CLONE_NOFOLLOW)` when `src` has fewer than 3 immediate entries, and
-/// otherwise populates a hidden sibling staging directory in parallel (fanning out
-/// `build/` and `.fingerprint/` one level deeper when they hold 3+ entries), applies
-/// final directory permissions after workers finish, and atomically publishes `dst`
-/// via `renamex_np(RENAME_EXCL)`. Never modifies or erases an already-existing `dst`.
+/// Rejects top-level symlinks via `symlink_metadata`. When `src` has fewer than 3
+/// immediate entries or fewer than 2 immediate subdirectories (such as Cargo's
+/// `[bin, build/]` layout), uses a single kernel-side recursive
+/// `clonefile(CLONE_NOFOLLOW)` so APFS clones the tree without parent-directory
+/// vnode lock contention. When `src` has 3+ top-level entries including 2+ disjoint
+/// subdirectories (e.g. `deps/`, `.fingerprint/`, `build/`), clones each immediate
+/// top-level entry into a hidden sibling staging directory in parallel (never fanning
+/// out children inside a shared parent directory), applies the root mode after
+/// workers finish, and atomically publishes `dst` via `renamex_np(RENAME_EXCL)`.
+/// Never modifies or erases an already-existing `dst`.
+#[cfg(target_os = "macos")]
+enum CloneDirPlan {
+    Sequential,
+    Parallel {
+        src_mode: u32,
+        tasks: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    },
+}
+
+#[cfg(target_os = "macos")]
+fn plan_clone_dir_tasks(src: &Path, src_meta: &std::fs::Metadata, staging: &Path) -> io::Result<CloneDirPlan> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    let src_mode = src_meta.permissions().mode() & 0o7777;
+    let mut top_dirs = 0usize;
+    let mut tasks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink or special entry in snapshot"));
+        }
+        if meta.is_dir() {
+            top_dirs += 1;
+        }
+        tasks.push((path, staging.join(entry.file_name())));
+    }
+    // Fanning out hundreds of sibling entries inside one directory (`build/*` or
+    // `deps/*`) contends on APFS's parent-directory vnode lock (3x-4x slower than
+    // a single recursive `clonefile(2)`). Only parallelize disjoint top-level trees.
+    if tasks.len() < 3 || top_dirs < 2 {
+        return Ok(CloneDirPlan::Sequential);
+    }
+    tasks.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(CloneDirPlan::Parallel { src_mode, tasks })
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::ffi::OsString;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::path::PathBuf;
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     if clones_switched_off() {
@@ -196,44 +237,11 @@ pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<(
     if std::fs::symlink_metadata(dst).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"));
     }
-    let src_mode = src_meta.permissions().mode() & 0o7777;
-    let mut top_entries: Vec<(OsString, PathBuf, std::fs::Metadata)> = Vec::new();
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink or special entry in snapshot"));
-        }
-        top_entries.push((entry.file_name(), path, meta));
-    }
-    if top_entries.len() < 3 {
-        return reflink_or_fail(src, dst);
-    }
-
     let staging = crate::fsguard::scratch_twin(dst);
-    let mut subdirs_to_create: Vec<(PathBuf, u32)> = Vec::new();
-    let mut tasks: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(top_entries.len());
-    for (name, src_path, meta) in top_entries {
-        let dst_path = staging.join(&name);
-        if meta.is_dir() && (name == "build" || name == ".fingerprint") {
-            let mut children: Vec<(OsString, PathBuf)> = Vec::new();
-            for child in std::fs::read_dir(&src_path)? {
-                let child = child?;
-                children.push((child.file_name(), child.path()));
-            }
-            if children.len() >= 3 {
-                let mode = meta.permissions().mode() & 0o7777;
-                subdirs_to_create.push((dst_path.clone(), mode));
-                for (child_name, child_src) in children {
-                    tasks.push((child_src, dst_path.join(child_name)));
-                }
-                continue;
-            }
-        }
-        tasks.push((src_path, dst_path));
-    }
-    tasks.sort_by(|a, b| a.1.cmp(&b.1));
+    let (src_mode, tasks) = match plan_clone_dir_tasks(src, &src_meta, &staging)? {
+        CloneDirPlan::Sequential => return reflink_or_fail(src, dst),
+        CloneDirPlan::Parallel { src_mode, tasks } => (src_mode, tasks),
+    };
 
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
@@ -241,21 +249,11 @@ pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<(
 
     let run = (|| -> io::Result<()> {
         crate::fsguard::chmod_path(&staging, 0o700)?;
-        for (subdir, _) in &subdirs_to_create {
-            let mut sb = std::fs::DirBuilder::new();
-            sb.mode(0o700);
-            sb.create(subdir)?;
-            crate::fsguard::chmod_path(subdir, 0o700)?;
-        }
-        let clone_one = |task_src: &Path, task_dst: &Path| -> io::Result<()> {
-            let meta = std::fs::symlink_metadata(task_src)?;
-            if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink or special entry in snapshot"));
-            }
-            reflink_or_fail(task_src, task_dst)
-        };
+        // Every top-level entry was verified non-symlink via `symlink_metadata`, and
+        // `reflink_or_fail` passes `CLONE_NOFOLLOW`.
+        let clone_one = |task_src: &Path, task_dst: &Path| -> io::Result<()> { reflink_or_fail(task_src, task_dst) };
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let workers = tasks.len().min(6).min(cpus.max(1));
+        let workers = tasks.len().min(4).min(cpus.max(1));
         if workers <= 1 {
             for (task_src, task_dst) in &tasks {
                 clone_one(task_src, task_dst)?;
@@ -306,18 +304,12 @@ pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<(
                 return Err(err);
             }
         }
-        // Apply final directory modes only after all parallel child clones succeed (supports `0o555`).
-        for (subdir, mode) in &subdirs_to_create {
-            crate::fsguard::chmod_path(subdir, *mode)?;
-        }
+        // Apply final root directory mode only after all parallel clones succeed (supports `0o555`).
         crate::fsguard::chmod_path(&staging, src_mode)?;
         crate::sickbay::shift_into_ward(&staging, dst)
     })();
     if run.is_err() {
         let _ = crate::fsguard::chmod_path(&staging, 0o700);
-        for (subdir, _) in &subdirs_to_create {
-            let _ = crate::fsguard::chmod_path(subdir, 0o700);
-        }
         let _ = crate::fsguard::erase_path(&staging);
     }
     run
@@ -419,5 +411,72 @@ mod tests {
         assert!(frozen_exec_leaf(OsStr::new("libfoo.dylib")));
         assert!(!frozen_exec_leaf(OsStr::new("libfoo.rlib")));
         assert!(!frozen_exec_leaf(OsStr::new("app")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cow_parallel_clone_avoids_single_subdir_fanout_and_parallelizes_disjoint_top_dirs() {
+        if clones_switched_off() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        // 2-entry `[bin, build/<4>]` stays on the single kernel recursive `clonefile(2)`
+        // path to avoid APFS parent-directory vnode lock contention.
+        let dir = scratch_dir("cow-top-dir-plan");
+        let src = dir.join("release");
+        std::fs::create_dir_all(src.join("build")).unwrap();
+        std::fs::write(src.join("bat"), b"\x7fELFbat").unwrap();
+        crate::fsguard::chmod_path(&src.join("bat"), 0o755).unwrap();
+        for i in 0..4 {
+            let crate_dir = src.join(format!("build/pkg-{i}"));
+            std::fs::create_dir_all(&crate_dir).unwrap();
+            std::fs::write(crate_dir.join("out.rs"), format!("const V: usize = {i};")).unwrap();
+        }
+        let staging = dir.join("staging-check");
+        let src_meta = std::fs::symlink_metadata(&src).unwrap();
+        assert!(matches!(plan_clone_dir_tasks(&src, &src_meta, &staging).unwrap(), CloneDirPlan::Sequential));
+
+        let seq_dst = dir.join("seq");
+        clone_dir_parallel_or_fail(&src, &seq_dst).expect("single recursive clone");
+        assert_eq!(std::fs::read(seq_dst.join("bat")).unwrap(), b"\x7fELFbat");
+        for i in 0..4 {
+            assert_eq!(
+                std::fs::read(seq_dst.join(format!("build/pkg-{i}/out.rs"))).unwrap(),
+                format!("const V: usize = {i};").as_bytes()
+            );
+        }
+
+        // 3+ top-level entries with 2+ disjoint subdirectories parallelize at top level
+        // only (no child fan-out) and preserve read-only root modes and symlink checks.
+        let multi = dir.join("multi");
+        std::fs::create_dir_all(multi.join("deps")).unwrap();
+        std::fs::create_dir_all(multi.join("build")).unwrap();
+        std::fs::write(multi.join("app"), b"bin").unwrap();
+        std::fs::write(multi.join("deps/liba.rlib"), b"rlib").unwrap();
+        std::fs::write(multi.join("build/out.rs"), b"out").unwrap();
+        crate::fsguard::chmod_path(&multi, 0o555).unwrap();
+
+        let multi_meta = std::fs::symlink_metadata(&multi).unwrap();
+        match plan_clone_dir_tasks(&multi, &multi_meta, &staging).expect("multi plan") {
+            CloneDirPlan::Parallel { src_mode, tasks } => {
+                assert_eq!(src_mode, 0o555);
+                assert_eq!(tasks.len(), 3, "only top-level entries are scheduled");
+            }
+            CloneDirPlan::Sequential => panic!("3-entry multi-subdir snapshot must parallelize top-level trees"),
+        }
+        let multi_dst = dir.join("multi-dst");
+        clone_dir_parallel_or_fail(&multi, &multi_dst).expect("parallel top-level clone");
+        assert_eq!(std::fs::symlink_metadata(&multi_dst).unwrap().permissions().mode() & 0o777, 0o555);
+        assert_eq!(std::fs::read(multi_dst.join("deps/liba.rlib")).unwrap(), b"rlib");
+        assert_eq!(std::fs::read(multi_dst.join("build/out.rs")).unwrap(), b"out");
+        crate::fsguard::chmod_path(&multi, 0o755).unwrap();
+        crate::fsguard::chmod_path(&multi_dst, 0o755).unwrap();
+
+        // Top-level symlink is rejected without leaving `dst`.
+        std::os::unix::fs::symlink(multi.join("app"), multi.join("evil-link")).unwrap();
+        let bad_dst = dir.join("bad-dst");
+        assert!(clone_dir_parallel_or_fail(&multi, &bad_dst).is_err());
+        assert!(!bad_dst.exists());
     }
 }
