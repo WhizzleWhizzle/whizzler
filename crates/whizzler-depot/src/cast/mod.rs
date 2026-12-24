@@ -1607,7 +1607,6 @@ enum SnapshotOutcome {
     Fallback,
 }
 
-#[cfg(target_os = "macos")]
 fn canonical_longest_existing(path: &Path) -> PathBuf {
     if let Ok(real) = std::fs::canonicalize(path) {
         return real;
