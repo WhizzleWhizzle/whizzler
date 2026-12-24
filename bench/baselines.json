@@ -4,7 +4,7 @@
   "tolerance_pct": 10.0,
   "macos_arm64": {
     "assembly": {
-      "compile_ms": 46.07,
+      "compile_ms": 44.18,
       "max_compile_ms": 53.0,
       "required_checks": 30312,
       "required_simd_kernels": [
@@ -17,13 +17,13 @@
         "wz_min_plus"
       ],
       "kernel_ns": {
-        "wz_bit_distance": 789.3,
-        "wz_sum": 759.2,
-        "wz_count": 516.6,
-        "wz_digits": 784.1,
-        "wz_find": 585.0,
-        "wz_delimiters": 1556.9,
-        "wz_min_plus": 7252.0
+        "wz_bit_distance": 747.0,
+        "wz_sum": 742.2,
+        "wz_count": 525.1,
+        "wz_digits": 766.1,
+        "wz_find": 557.0,
+        "wz_delimiters": 1496.9,
+        "wz_min_plus": 6814.9
       }
     },
     "bfs_maze": {

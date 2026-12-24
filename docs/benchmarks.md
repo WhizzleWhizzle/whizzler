@@ -4,8 +4,8 @@ Every number behind the [README](../README.md). Each section states its hardware
 
 > **Measurement Baseline Status (Whizzler v2.0.0)**
 >
-> - **Whizzler v1.0.4 (measured) — Multi-Tool 4-Way Suite & Wave 2B (Apple M4 Pro & Docker Linux x86-64, Dec 2026):** Freshly measured 4-way comparison pitting **Whizzler v1.0.4** against **Cargo (`1.102.0-nightly`)**, **Kache `2.5.1`**, **Forge `v0.2.3` (`1a743bd24ca2`)**, and **Rattle** on Apple M4 Pro (14 cores · 24 GB RAM · macOS `27.2.1`) and pinned-core Docker `linux/amd64` (`taskset -c 0`) via `bench/multi_tool.py` and `bench/runtime_arena.py`. Covers 4 public repo tiers (`omp-diff`, `ripgrep`, `just`, `helix`), Debug + Release cold builds (**4/4 faster than Cargo in cold release** including `helix` `34.72 s` vs `42.56 s` / `1.23×` and `just` `10.64 s` vs `39.90 s` / `3.75×`, plus `ripgrep` binary `6.48 MB` matching Cargo `6.46 MB`), `mr-boxington`-style worktree/agent workflows (**52/52 Whizzler PASS**, **0 LLVM fallbacks**, `#1` on both `omp-diff` `0.196 s` & `ripgrep` `0.636 s` fresh worktrees, **only tool to PASS `same_size_mtime`** on `ripgrep`), **4/4 `#1` clean sweep** on Track B runtime races (14–20 measured + 2 warmup, 100% SHA-256 bit-identical parity: ARM64 Levenshtein `163.62 ms` / `2.99×`, ARM64 BFS `68.30 ms` / `1.58×`, Linux x86-64 BFS `75.73 ms` / `2.38×` beating Rattle `83.73 ms`, Linux x86-64 Levenshtein `362.19 ms` / `2.74×`), Wave 2B real-world release runtimes (`ripgrep 16.0.0` beating Cargo LLVM overall `580.1` vs `585.7 ms`; `serde_json` `canada.json` Struct stringify `+6.8%`), and the 9-kernel assembly suite (`46.07 ms` vs `62.24 ms` / `1.35×`, **7/7 SIMD kernels sweeping 12/12 paired wins**: `wz_find` `27.9×`, `wz_count` `15.4×`, `wz_delimiters` `13.3×`, `wz_digits` `10.6×`, `wz_min_plus` `7.0×`, `wz_sum` `4.1×`). Raw datasets: [`bench/out/multi_tool/summary.tsv`](../bench/out/multi_tool/summary.tsv) and [`bench/out/multi_tool/runtime_summary.tsv`](../bench/out/multi_tool/runtime_summary.tsv); interactive Swiss-monochrome report: [`bench/report/index.html`](../bench/report/index.html).
-> - **Whizzler v1.0.4+ (measured) — Flagship CLI Crates (Apple M4 Pro, `b612093`, Dec 2026):** Freshly measured on Apple M4 Pro (`aarch64-apple-darwin`, 14 cores · 24 GB RAM · macOS 27.2.1) via `python3 bench/crates.py --projects serde_json ripgrep just bat` (501 crates, **0 LLVM fallbacks**): **2.16× faster cold release overall (`52.76 s` vs `113.82 s` Cargo — 53.6% faster)** winning **4/4** projects (`serde_json` `15.38 s`, `ripgrep` `5.21 s` / `1.65×` with `6.23 MB` binary smaller than Cargo's `6.74 MB`, `just` `11.30 s` / `3.61×`, `bat` `20.87 s` / `2.32×`), **`0.01–0.03 s`** whole-tree clean replays across all 4 projects (up to **`3,097.6×`**), **`1.11×` faster cold debug** (`37.37 s` vs `41.34 s`), `serde_json` beating LLVM by up to **`+43.2%`** (`canada.json` Struct stringify `1,260` vs `880 MB/s`) and `ripgrep` winning **7/8** workloads. Earlier Apple M1 Max paired warm-edit (`bench/edit_paths.py 15 --control`, `116.1 ms` / `1.82×`), 9-kernel (`bench/assembly`), and Levenshtein (`3.57×`) tables are preserved below.
+> - **Whizzler v1.0.4 (measured) — Multi-Tool 4-Way Suite (Apple M4 Pro & Docker Linux x86-64, Dec 2026):** Freshly measured 4-way comparison pitting **Whizzler v1.0.4** against **Cargo (`1.102.0-nightly`)**, **Kache `2.5.1`**, **Forge `v0.2.3` (`1a743bd24ca2`)**, and **Rattle** on Apple M4 Pro (14 cores · 24 GB RAM · macOS `27.2.1`) and pinned-core Docker `linux/amd64` (`taskset -c 0`) via `bench/multi_tool.py` and `bench/runtime_arena.py`. Covers 4 public repo tiers (`omp-diff`, `ripgrep`, `just`, `helix`), Debug + Release cold builds (**4/4 faster than Cargo in cold release** including `helix` `34.72 s` vs `42.56 s` / `1.23×` and `just` `10.64 s` vs `39.90 s` / `3.75×`, plus `ripgrep` binary `6.48 MB` matching Cargo `6.46 MB`), `mr-boxington`-style worktree/agent workflows (**52/52 Whizzler PASS**, **0 LLVM fallbacks**, `#1` on both `omp-diff` `0.196 s` & `ripgrep` `0.636 s` fresh worktrees, **only tool to PASS `same_size_mtime`** on `ripgrep`), and **4/4 `#1` clean sweep** on Track B runtime races (14–20 measured + 2 warmup, 100% SHA-256 bit-identical parity: ARM64 Levenshtein `163.62 ms` / `2.99×`, ARM64 BFS `68.30 ms` / `1.58×`, Linux x86-64 BFS `75.73 ms` / `2.38×` beating Rattle `83.73 ms`, Linux x86-64 Levenshtein `362.19 ms` / `2.74×`). Raw datasets: [`bench/out/multi_tool/summary.tsv`](../bench/out/multi_tool/summary.tsv) and [`bench/out/multi_tool/runtime_summary.tsv`](../bench/out/multi_tool/runtime_summary.tsv); interactive Swiss-monochrome report: [`bench/report/index.html`](../bench/report/index.html).
+> - **Whizzler v1.0.4+ (measured) — Flagship CLI Crates, Kernels & Fast-Patch (Apple M4 Pro, `b612093`, Dec 2026):** Freshly measured on Apple M4 Pro (`aarch64-apple-darwin`, 14 cores · 24 GB RAM · macOS 27.2.1) via `bench/crates.py`, `bench/assembly`, and `bench/edit_paths.py 15 --control`: **2.16× faster cold release overall (`52.76 s` vs `113.82 s` Cargo — 53.6% faster)** winning **4/4** projects (`serde_json` `15.38 s`, `ripgrep` `5.21 s` / `1.65×` with `6.23 MB` binary smaller than Cargo's `6.74 MB`, `just` `11.30 s` / `3.61×`, `bat` `20.87 s` / `2.32×`), **`0.01–0.03 s`** whole-tree clean replays (up to **`3,097.6×`**), **`1.11×` faster cold debug** (`37.37 s` vs `41.34 s`), `serde_json` beating LLVM by up to **`+43.2%`** (`canada.json` Struct stringify `1,260` vs `880 MB/s`), `ripgrep` winning **7/8** workloads, Mach-O ARM64 zero-Cargo fast edits at **`21.4 ms`** (**`4.38×`** vs `93.7 ms` regular, `1.8 ms` patch time), and the 9-kernel assembly suite at **`44.18 ms`** vs `61.70 ms` (**`1.40×`** faster compile, **7/7 SIMD kernels sweeping 12/12 paired wins** up to **`-96.4%` / `27.7×`** on `wz_find`).
 > - **Whizzler v2.0.0 (measured) — Windows x86-64:** Freshly measured on Intel Core i5-13500 (`x86_64-pc-windows-msvc`, 14 physical / 20 logical cores · 63.8 GB RAM · Windows 11 Pro 10.0.26300 · MSVC `14.44.35207`) using release v2.0.0 binaries (`whizzler.exe`, `rustc_codegen_whizzler_v2.dll`, `whizzlerd-v2.exe`) on `nightly-2026-11-13` — including all 6 CLI crates (`serde_json`, `ripgrep 16.0.0`, `just 1.59.0`, `bat v0.27.0`, `helix 25.07.1`, `nushell 0.117.0` — 1,655 crates, **0 release LLVM fallbacks**; 4 flagship crates **2.16×** faster cold release and **1.26×** faster cold debug), Bevy `v0.18.1` (`3d_scene`, 440 crates, **1.21×** cold debug), PE64 zero-Cargo fast edits (`bench/edit_paths.py 15`, **`118.4 ms` / `3.01×`**), the 9-kernel assembly suite (`bench/assembly`, **`1.44×`** compile, **`12/12`** wins on all 7 SIMD kernels up to **`-98.6%`**), and Levenshtein (`bench/levenshtein.py 20`, **`2.82×`** faster than Cargo).
 
 [Multi-Tool 4-Way Suite](#multi-tool-4-way-suite--apple-m4-pro--docker-linux-x86-64-whizzler-v200-measured) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)
@@ -112,35 +112,34 @@ All six CLI crates (**1,655 crates total**) compile, link, and execute cold rele
 
 Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`), built with `python3 bench/assembly` (`python bench/assembly` on Windows).
 
-| Host | Baseline | LLVM | Whizzler v2.0.0 | vs LLVM |
+| Host | Baseline | LLVM | Whizzler | vs LLVM |
 |---|---|---:|---:|---:|
-| **macOS ARM64 (Apple M4 Pro)** | **Whizzler v1.0.4 (measured)** | 62.24 ms | **46.07 ms** | **1.35×** |
-| **macOS ARM64 (Apple M1 Max)** | **Whizzler v2.0.0 (measured)** | 76.43 ms | **68.64 ms** | **1.11×** |
+| **macOS ARM64 (Apple M4 Pro)** | **Whizzler v1.0.4+ (`b612093`, measured)** | 61.70 ms | **44.18 ms** | **1.40×** |
 | **Windows x86_64 (Core i5-13500)** | **Whizzler v2.0.0 (measured)** | 130.53 ms | **90.69 ms** | **1.44×** |
 
-<sub>**macOS ARM64 (Apple M4 Pro) Whizzler v1.0.4 (measured)** compiled all 9 kernels in **`46.07 ms`** vs LLVM's `62.24 ms` (**`1.35×` faster**) with **`2,540 B`** selected code vs LLVM's `2,564 B`, zero LLVM fallback, all 30,312 checks/build bit-identical, and **all 7/7 vector kernels sweeping 12/12 paired wins**. **macOS ARM64 (Apple M1 Max) Whizzler v2.0.0 (measured)** paired stock LLVM (`rustc 1.102.0-nightly 8eb778d04`, LLVM `23.1.5`) against release `librustc_codegen_whizzler_v2.dylib` across 6 interleaved builds (zero LLVM fallback, all 30,312 output checks bit-identical, `SHA-256: 868983bc...`). **Windows x86_64 Whizzler v2.0.0 (measured)** paired stock LLVM against release `rustc_codegen_whizzler_v2.dll` across 6 interleaved builds (`90.69 ms` vs `130.53 ms` LLVM, `1.44×` faster; zero LLVM fallback, `5,984 B` selected kernel bytes, all 30,312 output checks bit-identical).</sub>
+<sub>**macOS ARM64 (Apple M4 Pro) Whizzler v1.0.4+ (measured)** compiled all 9 kernels in **`44.18 ms`** vs LLVM's `61.70 ms` (**`1.40×` faster**) with **`2,604 B`** selected code vs LLVM's `2,564 B`, zero LLVM fallback, all 30,312 checks/build bit-identical, and **all 7/7 vector kernels sweeping 12/12 paired wins**. **Windows x86_64 Whizzler v2.0.0 (measured)** paired stock LLVM against release `rustc_codegen_whizzler_v2.dll` across 6 interleaved builds (`90.69 ms` vs `130.53 ms` LLVM, `1.44×` faster; zero LLVM fallback, `5,984 B` selected kernel bytes, all 30,312 output checks bit-identical).</sub>
 
 ---
 
 ## Binary Sizes
 
 <details open>
-<summary><strong>Compiled kernel sizes — macOS ARM64 (Apple M4 Pro &amp; M1 Max, Whizzler v2.0.0 measured)</strong></summary>
+<summary><strong>Compiled kernel sizes — macOS ARM64 (Apple M4 Pro, Whizzler v1.0.4+ measured)</strong></summary>
 
-> **Whizzler v2.0.0 (measured · Apple M4 Pro, Wave 2B)** via `python3 bench/assembly` (`aarch64-apple-darwin`, `nightly-2026-11-13`): Total across all 9 selected kernel symbols is **`1,856 B`** vs **`2,564 B`** for LLVM (**`28% smaller`**), compiled in **`53.69 ms`** vs `66.04 ms` (**`1.23×` faster**) with 30,312 bit-identical checks/build. Earlier per-kernel M1 Max breakdown below: total **2,760 B** vs **2,564 B** (`+7.6%`), with Whizzler smaller than LLVM on `wz_count` (`-47.9%`), `wz_sum` (`-44.1%`), and `wz_digits` (`-41.7%`).
+> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** via `python3 bench/assembly` on Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 30,312 bit-identical checks/build): Total across all 9 selected kernel symbols is **`2,604 B`** vs **`2,564 B`** for LLVM (`+1.6%`), compiled **`1.40×` faster** (`44.18 ms` vs `61.70 ms`), with Whizzler smaller than LLVM on `wz_count` (**`-52.7%`**), `wz_digits` (**`-49.7%`**), and `wz_sum` (**`-37.8%`**).
 
-| Kernel | LLVM (bytes / inst) | Whizzler v2.0.0 (bytes / inst) | Delta |
+| Kernel | LLVM (bytes / inst) | Whizzler (bytes / inst) | Delta |
 |---|---:|---:|---:|
-| **Total (9 kernels)** | **2,564 B** | **2,760 B** | +7.6% |
-| `wz_count` | 676 B (169) | **352 B (88)** | **-47.9%** |
-| `wz_sum` | 508 B (127) | **284 B (71)** | **-44.1%** |
-| `wz_digits` | 700 B (175) | **408 B (102)** | **-41.7%** |
-| `wz_rotate` | 44 B (11) | 56 B (14) | +27.3% |
-| `wz_bit_distance` | 260 B (65) | 356 B (89) | +36.9% |
-| `wz_min_plus` | 208 B (52) | 320 B (79) | +53.8% |
+| **Total (9 kernels)** | **2,564 B** | **2,604 B** | +1.6% |
+| `wz_count` | 676 B (169) | **320 B (80)** | **-52.7%** |
+| `wz_digits` | 700 B (175) | **352 B (88)** | **-49.7%** |
+| `wz_sum` | 508 B (127) | **316 B (79)** | **-37.8%** |
+| `wz_bit_distance` | 260 B (65) | 352 B (88) | +35.4% |
+| `wz_rotate` | 44 B (11) | 60 B (15) | +36.4% |
+| `wz_min_plus` | 208 B (52) | 304 B (75) | +46.2% |
 | `wz_hash` | 40 B (10) | 64 B (16) | +60.0% |
-| `wz_delimiters` | 72 B (18) | 456 B (114) | +533.3% |
-| `wz_find` | 56 B (14) | 464 B (114) | +728.6% |
+| `wz_delimiters` | 72 B (18) | 436 B (109) | +505.6% |
+| `wz_find` | 56 B (14) | 400 B (98) | +614.3% |
 
 </details>
 
@@ -168,17 +167,17 @@ Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`),
 
 ## Edits & Replays
 
-### Paired Warm Edit & Mach-O ARM64 Fast-Patch — macOS ARM64 (Whizzler v2.0.0 Measured)
+### Paired Warm Edit & Mach-O ARM64 Fast-Patch — macOS ARM64 (Whizzler v1.0.4+ Measured)
 
-> **Whizzler v2.0.0 (measured)** · `python3 bench/edit_paths.py 15 --control` on Apple M1 Max (`aarch64-apple-darwin`, `nightly-2026-11-13`, 512 unchanged helper functions + 1 edited constant, 15 interleaved rounds verified for route, RAM publication, and executable output). Uses the live driver↔`whizzlerd-v2` delta sidecar bridge and Mach-O ARM64 in-place binary patcher (`2.6 ms` median patch time).
+> **Whizzler v1.0.4+ (measured · `b612093`, 2026-12-24)** · `python3 bench/edit_paths.py 15 --control` on Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`, 512 unchanged helper functions + 1 edited constant, 15 interleaved rounds verified for route, RAM publication, and executable output). Uses the live driver↔`whizzlerd-v2` delta sidecar bridge and Mach-O ARM64 in-place binary patcher (**`1.8 ms`** median patch time).
 
 | Path | Median | p95 | Breakdown | Speedup |
 |---|---:|---:|---|---:|
-| Regular edit (`WHIZZLER_HOTEDIT_OFF=1`) | 211.4 ms | 258.2 ms | Cargo + `whizzlerd-v2` backend (`41.2 ms`) + Apple `ld` (`72.6 ms`) | 1.00× |
-| Control (`CARGO_INCREMENTAL=0`, `WHIZZLER_HOTEDIT_OFF=1`) | 214.7 ms | 236.6 ms | Cargo + `whizzlerd-v2` backend (`37.2 ms`) + Apple `ld` (`70.2 ms`) | 0.98× |
-| **Zero-Cargo Mach-O ARM64 delta fast-patch** | **116.1 ms** | **125.2 ms** | `62.6 ms` delta compile (`17.6 ms` diff, `58 µs` lower, `14.4 ms` codegen) + **`2.6 ms` Mach-O patch** | **1.82×** |
+| Regular edit (`WHIZZLER_HOTEDIT_OFF=1`) | 93.7 ms | 109.4 ms | Cargo + `whizzlerd-v2` backend (`10.7 ms`) + Apple `ld` (`45.7 ms`) | 1.00× |
+| Control (`CARGO_INCREMENTAL=0`, `WHIZZLER_HOTEDIT_OFF=1`) | 98.9 ms | 109.7 ms | Cargo + `whizzlerd-v2` backend (`9.5 ms`) + Apple `ld` (`46.1 ms`) | 0.95× |
+| **Zero-Cargo Mach-O ARM64 delta fast-patch** | **21.4 ms** | **24.5 ms** | `13.1 ms` delta compile (`320 µs` diff, `108 µs` lower, `447 µs` codegen) + **`1.8 ms` Mach-O patch** | **4.38×** |
 
-<sub>Whole-tree clean-tree release replays on macOS ARM64 v2.0.0 are measured in the [Flagship CLI Crates — macOS ARM64 table above](#flagship-cli-crates--macos-arm64-whizzler-v200-measured) (`serde_json` `0.08 s` / `406.2×`, `ripgrep` `0.07 s` / `197.8×`, `just` `0.08 s` / `792.7×`).</sub>
+<sub>Whole-tree clean-tree release replays on macOS ARM64 are measured in the [Flagship CLI Crates — macOS ARM64 table above](#flagship-cli-crates--macos-arm64-whizzler-v104-measured) (`serde_json` `0.01 s` / `1,935.4×`, `ripgrep` `0.01 s` / `663.6×`, `just` `0.01 s` / `3,097.6×`, `bat` `0.03 s` / `1,453.3×`).</sub>
 
 ### Paired Warm Edit & PE64 Fast-Patch — Windows x86_64 (Whizzler v2.0.0 Measured)
 
@@ -284,23 +283,21 @@ Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`),
 
 </details>
 
-### Kernel Runtimes — macOS ARM64 (30,312 Output Checks, Whizzler v2.0.0 Measured)
+### Kernel Runtimes — macOS ARM64 (30,312 Output Checks, Whizzler v1.0.4+ Measured)
 
-> **Whizzler v1.0.4 (measured · Apple M4 Pro)** via `python3 bench/assembly` (`aarch64-apple-darwin`, `nightly-2026-11-13`, 30,312 checks/build bit-identical, zero LLVM fallbacks): compiles the 9-kernel library **`1.35×` faster** than LLVM (**`46.07 ms`** vs `62.24 ms`) with **`2,540 B`** vs `2,564 B` selected code, sweeping **12/12 paired wins on all 7/7 SIMD kernels**: **`585.0 ns` (`27.9×`)** on `wz_find`, **`516.6 ns` (`15.4×`)** on `wz_count`, **`1,556.9 ns` (`13.3×`)** on `wz_delimiters`, **`784.1 ns` (`10.6×`)** on `wz_digits`, **`7,252.0 ns` (`7.0×`)** on `wz_min_plus`, **`759.2 ns` (`4.1×`)** on `wz_sum`, and **`789.3 ns` (`-23.9%`)** on `wz_bit_distance`.
->
-> **Full 9-kernel paired table — Apple M1 Max (`aarch64-apple-darwin`, `nightly-2026-11-13`):** Paired comparison between stock LLVM (`23.1.5`) and release `librustc_codegen_whizzler_v2.dylib` (12 paired runs of 512 calls each over 65,536-byte inputs; **all 30,312 output checks bit-identical**, `SHA-256: 868983bc6d0e9d24...`). Times are median nanoseconds per call; negative change is faster. Whizzler compiles `1.11×` faster (`68.64 ms` vs `76.43 ms`) and beats LLVM on 8 of 9 kernels (12/12 paired wins on all 7 NEON kernels).
+> **Whizzler v1.0.4+ (measured · Apple M4 Pro, `b612093`, 2026-12-24)** via `python3 bench/assembly` (`aarch64-apple-darwin`, `nightly-2026-11-13`, 12 paired runs of 512 calls each over 65,536-byte inputs; **all 30,312 output checks bit-identical**, zero LLVM fallbacks). Times are median nanoseconds per call; negative change is faster. Whizzler compiles **`1.40×` faster** than LLVM (**`44.18 ms`** vs `61.70 ms`) and **beats LLVM on 8 of 9 kernels**, sweeping **12/12 paired wins on all 7/7 SIMD kernels** (`wz_find` **`27.7×`**, `wz_count` **`14.4×`**, `wz_delimiters` **`13.7×`**, `wz_digits` **`10.6×`**, `wz_min_plus` **`7.1×`**, `wz_sum` **`4.0×`**, `wz_bit_distance` **`-24.6%`**).
 
-| Kernel | LLVM (ns) | Whizzler v2.0.0 (ns) | vs LLVM | Paired Wins |
+| Kernel | LLVM (ns) | Whizzler (ns) | vs LLVM | Paired Wins |
 |---|---:|---:|---:|---:|
-| `wz_find` | 21,178.5 | **791.6** | **-96.3%** | **12/12** |
-| `wz_delimiters` | 35,156.0 | **2,302.1** | **-93.5%** | **12/12** |
-| `wz_count` | 10,324.5 | **1,011.3** | **-90.2%** | **12/12** |
-| `wz_min_plus` | 68,114.3 | **9,185.2** | **-86.5%** | **12/12** |
-| `wz_digits` | 10,766.4 | **1,657.8** | **-84.6%** | **12/12** |
-| `wz_sum` | 3,984.0 | **959.2** | **-75.9%** | **12/12** |
-| `wz_bit_distance` | 1,337.0 | **1,005.3** | **-24.8%** | **12/12** |
-| `wz_hash` | 84,406.9 | **84,268.9** | **-0.2%** | 7/12 |
-| `wz_rotate` | 5,203.3 | 5,235.9 | +0.6% | 6/12 |
+| `wz_find` | 15,449.0 | **557.0** | **-96.4%** | **12/12** |
+| `wz_count` | 7,570.2 | **525.1** | **-93.1%** | **12/12** |
+| `wz_delimiters` | 20,511.8 | **1,496.9** | **-92.7%** | **12/12** |
+| `wz_digits` | 8,150.9 | **766.1** | **-90.6%** | **12/12** |
+| `wz_min_plus` | 48,136.8 | **6,814.9** | **-85.8%** | **12/12** |
+| `wz_sum` | 2,986.1 | **742.2** | **-75.1%** | **12/12** |
+| `wz_bit_distance` | 991.1 | **747.0** | **-24.6%** | **12/12** |
+| `wz_hash` | 61,732.1 | **61,401.8** | **-0.5%** | 6/12 |
+| `wz_rotate` | 3,889.2 | 3,920.6 | +0.8% | 2/12 |
 
 ### Kernel Runtimes — Windows x86_64 (30,312 Output Checks, Whizzler v2.0.0 Measured)
 
@@ -323,12 +320,12 @@ Nine-kernel library (`-Copt-level=3 -Cpanic=abort -Ccodegen-units=1 -Clto=off`),
 ### Levenshtein Distance (`bddicken/languages`, macOS ARM64 & Windows x86_64)
 
 > Release binary runtime over 7,656 word pairs ([`bench/levenshtein.sh`](../bench/levenshtein.sh) / [`bench/levenshtein.py`](../bench/levenshtein.py), pinned to `48fce55eef1a`, bit-identical `times: 7656 / min_distance: 7`).
-> - **macOS ARM64 — Whizzler v2.0.0 (measured, n=20):** Paired run on Apple M1 Max (`aarch64-apple-darwin`, `nightly-2026-11-13`) with zero LLVM fallback: Whizzler v2.0.0 median **`211.2 ms`** (min `208.1 ms`) vs Cargo (LLVM) median **`754.0 ms`** (min `704.0 ms`, **`3.57×` faster**) and `clang -O3 (C)` median **`738.7 ms`** (min `735.3 ms`, **`3.50×` faster**). `wz-opt`'s Hillis-Steele prefix-scan vectorization emits native AArch64 NEON `umin.4s` / `add.4s` / `ext.16b` directly without fallback.
+> - **macOS ARM64 — Whizzler v1.0.4 (measured, n=20):** Paired run on Apple M4 Pro (`aarch64-apple-darwin`, `nightly-2026-11-13`) with zero LLVM fallback: Whizzler median **`163.62 ms`** (min `156.27 ms`) vs Cargo (LLVM) median **`489.43 ms`** (min `437.76 ms`, **`2.99×` faster**) and `clang -O3 (C)` median **`446.80 ms`** (min `445.18 ms`, **`2.73×` faster**). `wz-opt`'s Hillis-Steele prefix-scan vectorization emits native AArch64 NEON `umin.4s` / `add.4s` / `ext.16b` directly without fallback.
 > - **Windows x86_64 — Whizzler v2.0.0 (measured, n=20):** Paired run on Intel Core i5-13500 (`x86_64-pc-windows-msvc`, `nightly-2026-11-13`, commit `5a1c4c4`) with zero LLVM fallback: Whizzler v2.0.0 median **`266.7 ms`** (min `251.8 ms`) vs Cargo (LLVM) median **`752.4 ms`** (min `622.2 ms`, **`2.82×` faster**). `wz-opt`'s Hillis-Steele prefix-scan vectorization combined with `MultiversionX86Pass` runtime CPUID AVX2 dispatch (`vpminud`) and loop-field LICM yields a **`3.67×`** speedup over earlier baseline-SSE2 v2.0.0 codegen (`978.4 ms`).
 
-| Platform | Baseline | Cargo (LLVM) | C (`clang -O3`) | Whizzler v2.0.0 | vs Cargo | vs C |
+| Platform | Baseline | Cargo (LLVM) | C (`clang -O3`) | Whizzler | vs Cargo | vs C |
 |---|---|---:|---:|---:|---:|---:|
-| **macOS ARM64 (Apple M1 Max)** | **Whizzler v2.0.0 (measured, n=20)** | 754.0 ms (min 704.0) | 738.7 ms | **211.2 ms** (min 208.1) | **3.57×** | **3.50×** |
+| **macOS ARM64 (Apple M4 Pro)** | **Whizzler v1.0.4 (measured, n=20)** | 489.43 ms (min 437.76) | 446.80 ms | **163.62 ms** (min 156.27) | **2.99×** | **2.73×** |
 | **Windows x86_64 (Core i5-13500)** | **Whizzler v2.0.0 (measured, n=20)** | 752.4 ms (min 622.2) | — | **266.7 ms** (min 251.8) | **2.82×** | — |
 
 ---
