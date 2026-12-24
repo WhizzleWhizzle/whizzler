@@ -1,209 +1,209 @@
 repo	tier	profile	mode	workflow	tool	elapsed_s	cpu_s	cpu_daemon_s	cpu_total_s	peak_rss_mb	disk_dedup_mb	disk_logical_mb	binary_size_mb	llvm_fallbacks	status
-omp-diff	small	debug	defaults	cold_debug	cargo	1.1385	1.8989	0.0	1.8989	302.02	7.85	7.85			PASS
-omp-diff	small	debug	defaults	cold_debug	kache	1.8246	1.9911	0.5955	2.5866	338.16	10.87	17.08			PASS
-omp-diff	small	debug	defaults	cold_debug	forge	0.838	1.6385	0.0	1.6385	296.8	7.38	14.26			PASS
-omp-diff	small	debug	defaults	cold_debug	whizzler	1.2576	0.3045	2.2006	2.5051	264.64	8.19	15.92		0	PASS
-omp-diff	small	debug	matched	cold_debug	cargo	1.1448	1.9096	0.0	1.9096	306.05	7.85	7.85			PASS
-omp-diff	small	debug	matched	cold_debug	kache	1.8346	1.9775	0.5997	2.5772	334.58	11.12	17.33			PASS
-omp-diff	small	debug	matched	cold_debug	forge	0.8412	1.6316	0.0	1.6316	304.67	7.38	14.26			PASS
-omp-diff	small	debug	matched	cold_debug	whizzler	1.2753	0.3147	2.1957	2.5103	264.75	8.19	15.92		0	PASS
-omp-diff	small	release	defaults	cold_release	cargo	1.3724	1.5266	0.0	1.5266	265.06	5.06	5.06			PASS
-omp-diff	small	release	defaults	cold_release	kache	2.0801	1.6201	0.5923	2.2124	299.69	8.09	13.07			PASS
-omp-diff	small	release	defaults	cold_release	forge	0.7628	1.588	0.0	1.588	281.92	5.36	10.45			PASS
-omp-diff	small	release	defaults	cold_release	whizzler	1.3865	0.2918	2.4584	2.7503	269.19	18.55	36.96		0	PASS
-omp-diff	small	release	matched	cold_release	cargo	1.3901	1.5357	0.0	1.5357	262.19	5.06	5.06			PASS
-omp-diff	small	release	matched	cold_release	kache	2.0862	1.6373	0.6012	2.2385	299.33	8.27	13.25			PASS
-omp-diff	small	release	matched	cold_release	forge	0.7911	1.6627	0.0	1.6627	279.33	5.36	10.45			PASS
-omp-diff	small	release	matched	cold_release	whizzler	1.3761	0.2904	2.4703	2.7607	269.22	18.55	36.96		0	PASS
-ripgrep	medium	debug	defaults	cold_debug	cargo	3.4577	15.2133	0.0	15.2133	386.81	164.13	179.09	14.962		PASS
-ripgrep	medium	debug	defaults	cold_debug	kache	5.577	17.0639	0.8516	17.9154	417.81	238.93	395.98	14.913		PASS
-ripgrep	medium	debug	defaults	cold_debug	forge	2.8311	13.0989	0.0	13.0989	401.62	111.14	230.92	12.436		PASS
-ripgrep	medium	debug	defaults	cold_debug	whizzler	4.4765	1.5501	6.5951	8.1451	383.72	147.19	288.94	14.723	0	PASS
-ripgrep	medium	debug	matched	cold_debug	cargo	3.5438	15.2941	0.0	15.2941	387.53	164.13	179.09	14.961		PASS
-ripgrep	medium	debug	matched	cold_debug	kache	5.6123	16.9499	0.825	17.7749	419.39	238.92	395.96	14.913		PASS
-ripgrep	medium	debug	matched	cold_debug	forge	2.8337	13.3001	0.0	13.3001	400.16	111.14	230.91	12.436		PASS
-ripgrep	medium	debug	matched	cold_debug	whizzler	4.1245	1.5108	6.4513	7.9622	385.81	147.18	288.93	14.723	0	PASS
-ripgrep	medium	release	defaults	cold_release	cargo	6.7527	50.6147	0.0	50.6147	716.17	118.24	124.69	6.444		PASS
-ripgrep	medium	release	defaults	cold_release	kache	8.3469	51.968	0.8888	52.8568	752.28	175.2	280.58	6.411		PASS
-ripgrep	medium	release	defaults	cold_release	forge	3.64	19.49	0.0	19.49	580.62	62.78	119.43	3.981		PASS
-ripgrep	medium	release	defaults	cold_release	whizzler	6.898	1.9745	28.3992	30.3736	399.64	327.61	639.12	9.995	0	PASS
-ripgrep	medium	release	matched	cold_release	cargo	6.7557	50.378	0.0	50.378	741.42	118.22	124.67	6.444		PASS
-ripgrep	medium	release	matched	cold_release	kache	8.1237	52.8558	0.9084	53.7642	770.62	174.97	280.35	6.411		PASS
-ripgrep	medium	release	matched	cold_release	forge	3.4831	19.4523	0.0	19.4523	574.05	62.78	119.43	3.981		PASS
-ripgrep	medium	release	matched	cold_release	whizzler	6.831	1.9092	26.454	28.3632	398.69	327.6	639.11	9.995	0	PASS
-just	large	debug	defaults	cold_debug	cargo	6.7372	38.386	0.0	38.386	779.42	370.14	395.79	25.637		PASS
-just	large	debug	defaults	cold_debug	kache	9.5492	40.3404	2.0485	42.389	878.06	502.24	854.15	25.593		PASS
-just	large	debug	defaults	cold_debug	forge	4.5542	34.4645	0.0	34.4645	673.7	250.91	480.71	20.289		PASS
-just	large	debug	defaults	cold_debug	whizzler	6.7449	4.2534	18.6727	22.9262	415.34	270.48	552.81	25.792	0	PASS
-just	large	debug	matched	cold_debug	cargo	6.6727	38.5711	0.0	38.5711	776.81	370.13	395.77	25.637		PASS
-just	large	debug	matched	cold_debug	kache	9.4035	40.5149	2.0699	42.5848	871.28	503.84	855.75	25.593		PASS
-just	large	debug	matched	cold_debug	forge	4.8608	34.9097	0.0	34.9097	685.8	250.89	480.7	20.289		PASS
-just	large	debug	matched	cold_debug	whizzler	6.5297	4.3339	19.8461	24.18	412.8	270.43	552.76	25.792	0	PASS
-just	large	release	defaults	cold_release	cargo	37.7042	77.9218	0.0	77.9218	1007.48	133.84	138.74	4.9		PASS
-just	large	release	defaults	cold_release	kache	38.9106	77.9198	1.9797	79.8995	1096.42	186.94	321.68	4.884		PASS
-just	large	release	defaults	cold_release	forge	6.2939	45.7085	0.0	45.7085	858.89	136.38	246.2	5.009		PASS
-just	large	release	defaults	cold_release	whizzler	14.3765	4.1873	17.986	22.1733	400.53	473.73	942.01	11.27	0	PASS
-just	large	release	matched	cold_release	cargo	37.6088	77.7019	0.0	77.7019	1008.33	133.83	138.73	4.9		PASS
-just	large	release	matched	cold_release	kache	38.7689	78.8691	1.9654	80.8345	1098.88	186.1	320.84	4.884		PASS
-just	large	release	matched	cold_release	forge	6.3772	45.7444	0.0	45.7444	871.53	136.36	246.18	5.009		PASS
-just	large	release	matched	cold_release	whizzler	14.9492	5.2056	17.2678	22.4734	559.34	473.72	942.0	11.27	0	PASS
-helix	heavy	debug	defaults	cold_debug	cargo	20.8166	118.3405	0.0	118.3405	1243.86	1540.93	1652.59	111.667		PASS
-helix	heavy	debug	defaults	cold_debug	kache	27.7881	122.6413	5.8748	128.5162	1788.77	1921.15	3324.58	111.512		PASS
-helix	heavy	debug	defaults	cold_debug	forge	13.4312	96.6331	0.0	96.6331	1452.16	969.35	1899.55	86.359		PASS
-helix	heavy	debug	defaults	cold_debug	whizzler	17.4042	11.1921	50.4427	61.6348	474.97	1070.13	2398.95	113.953	0	PASS
-helix	heavy	debug	matched	cold_debug	cargo	19.584	118.9567	0.0	118.9567	1243.38	1540.87	1652.54	111.666		PASS
-helix	heavy	debug	matched	cold_debug	kache	27.2127	121.9745	5.7498	127.7242	1880.44	1920.92	3324.35	111.512		PASS
-helix	heavy	debug	matched	cold_debug	forge	13.3289	96.8988	0.0	96.8988	1441.88	969.27	1899.43	86.359		PASS
-helix	heavy	debug	matched	cold_debug	whizzler	17.0653	10.9533	50.5177	61.4711	486.27	1070.09	2398.87	113.953	0	PASS
-helix	heavy	release	defaults	cold_release	cargo	36.9999	347.5607	0.0	347.5607	1749.89	485.58	512.07	26.482		PASS
-helix	heavy	release	defaults	cold_release	kache	39.3781	344.5752	5.6139	350.1891	1751.66	527.2	1027.48	26.419		PASS
-helix	heavy	release	defaults	cold_release	forge	19.4222	151.0653	0.0	151.0653	1776.81	461.91	783.2	16.093		PASS
-helix	heavy	release	defaults	cold_release	whizzler	45.0532	16.0601	230.8039	246.864	453.97	1756.05	3499.86	53.267	0	PASS
-helix	heavy	release	matched	cold_release	cargo	37.111	348.7923	0.0	348.7923	1734.55	485.57	512.05	26.482		PASS
-helix	heavy	release	matched	cold_release	kache	39.6785	347.2293	5.6263	352.8557	1783.66	527.18	1027.46	26.419		PASS
-helix	heavy	release	matched	cold_release	forge	19.3553	150.4345	0.0	150.4345	1757.83	461.9	783.18	16.093		PASS
-helix	heavy	release	matched	cold_release	whizzler	43.3052	15.3794	224.6669	240.0463	385.94	1756.0	3499.78	53.267	0	PASS
-omp-diff	small	debug	defaults	worktree_seed	cargo	1.7659	2.1241	0.0	2.1241	304.92	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	fresh_worktree	cargo	1.3463	2.0719	0.0	2.0719	307.67	34.3	34.3	1.637		PASS
-omp-diff	small	debug	defaults	unchanged_test	cargo	0.1554	0.1425	0.0	0.1425	121.27	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	single_edit	cargo	0.3752	0.6377	0.0	0.6377	166.98	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	revert_edit	cargo	0.3794	0.6539	0.0	0.6539	166.83	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	parallel_4_edit	cargo	0.6604	2.7616	0.0	2.7616	649.64	34.3	34.3	1.637		PASS
-omp-diff	small	debug	defaults	parallel_4_revert	cargo	0.7054	2.8506	0.0	2.8506	650.83	34.3	34.3	1.637		PASS
-omp-diff	small	debug	defaults	same_size_mtime_edit	cargo	0.3734	0.6348	0.0	0.6348	168.7	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	same_size_mtime_revert	cargo	0.3867	0.6587	0.0	0.6587	166.66	8.57	8.57	1.637		PASS
-omp-diff	small	debug	defaults	worktree_seed	kache	2.2716	2.3244	0.6315	2.9559	339.44	24.73	37.59	1.63		PASS
-omp-diff	small	debug	defaults	fresh_worktree	kache	0.8577	0.2631	0.5377	0.8008	158.34	24.96	76.46	1.63		PASS
-omp-diff	small	debug	defaults	unchanged_test	kache	0.1965	0.1508	0.0042	0.155	159.05	24.77	37.63	1.63		PASS
-omp-diff	small	debug	defaults	single_edit	kache	0.8157	0.8058	0.2406	1.0464	211.67	33.1	37.65	1.63		PASS
-omp-diff	small	debug	defaults	revert_edit	kache	0.4197	0.1996	0.1844	0.384	164.62	22.48	35.34	1.63		PASS
-omp-diff	small	debug	defaults	parallel_4_edit	kache	1.5861	3.4757	3.0338	6.5095	717.94	88.14	109.17	1.63		PASS
-omp-diff	small	debug	defaults	parallel_4_revert	kache	0.7542	0.8348	1.0671	1.9019	584.47	48.45	99.95	1.63		PASS
-omp-diff	small	debug	defaults	same_size_mtime_edit	kache	0.8051	0.7934	0.233	1.0264	265.5	58.9	71.06	1.63		PASS
-omp-diff	small	debug	defaults	same_size_mtime_revert	kache	0.4716	0.1958	0.2256	0.4215	220.02	55.9	68.76	1.63		PASS
-omp-diff	small	debug	defaults	worktree_seed	forge	0.9663	1.7903	0.0	1.7903	296.33	8.32	16.06	1.6		PASS
-omp-diff	small	debug	defaults	fresh_worktree	forge	0.3261	0.4903	0.0	0.4903	168.45	19.52	40.86	1.6		PASS
-omp-diff	small	debug	defaults	unchanged_test	forge	0.1118	0.1062	0.0	0.1062	121.16	8.38	16.12	1.6		PASS
-omp-diff	small	debug	defaults	single_edit	forge	0.3325	0.4864	0.0	0.4864	167.03	11.61	16.14	1.6		PASS
-omp-diff	small	debug	defaults	revert_edit	forge	0.1499	0.1574	0.0	0.1574	121.33	8.39	16.14	1.6		PASS
-omp-diff	small	debug	defaults	parallel_4_edit	forge	0.5883	1.9678	0.0	1.9678	653.22	22.89	41.02	1.6		PASS
-omp-diff	small	debug	defaults	parallel_4_revert	forge	0.3691	0.8707	0.0	0.8707	491.98	10.03	41.02	1.6		PASS
-omp-diff	small	debug	defaults	same_size_mtime_edit	forge	0.3285	0.5101	0.0	0.5101	166.31	11.76	17.97	1.6		PASS
-omp-diff	small	debug	defaults	same_size_mtime_revert	forge	0.153	0.1613	0.0	0.1613	121.05	10.23	17.97	1.6		PASS
-omp-diff	small	debug	defaults	worktree_seed	whizzler	1.445	0.2456	2.2754	2.521	199.78	12.04	19.09	1.717	0	PASS
-omp-diff	small	debug	defaults	fresh_worktree	whizzler	0.1909	0.2785	0.0005	0.279	203.14	24.3	65.04	1.717	0	PASS
-omp-diff	small	debug	defaults	unchanged_test	whizzler	0.1122	0.1023	0.0004	0.1027	202.92	13.82	27.38	1.717	0	PASS
-omp-diff	small	debug	defaults	single_edit	whizzler	0.3101	0.118	0.4027	0.5207	204.09	13.84	27.39	1.717	0	PASS
-omp-diff	small	debug	defaults	revert_edit	whizzler	0.3096	0.1137	0.3986	0.5123	204.83	13.84	27.39	1.717	0	PASS
-omp-diff	small	debug	defaults	parallel_4_edit	whizzler	0.6837	0.6564	1.6668	2.3231	785.91	38.34	68.34	1.717	0	PASS
-omp-diff	small	debug	defaults	parallel_4_revert	whizzler	0.4921	0.4713	1.1925	1.6639	788.95	38.34	68.34	1.717	0	PASS
-omp-diff	small	debug	defaults	same_size_mtime_edit	whizzler	0.3672	0.1212	0.4151	0.5363	425.78	18.64	27.41	1.717	0	PASS
-omp-diff	small	debug	defaults	same_size_mtime_revert	whizzler	0.3539	0.1199	0.3963	0.5161	426.95	18.64	27.41	1.717	0	PASS
-omp-diff	small	debug	matched	worktree_seed	cargo	1.3366	2.0484	0.0	2.0484	305.0	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	fresh_worktree	cargo	1.3384	2.059	0.0	2.059	306.05	34.3	34.3	1.637		PASS
-omp-diff	small	debug	matched	unchanged_test	cargo	0.1477	0.1389	0.0	0.1389	121.11	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	single_edit	cargo	0.367	0.6204	0.0	0.6204	172.88	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	revert_edit	cargo	0.3754	0.6409	0.0	0.6409	168.61	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	parallel_4_edit	cargo	0.6772	2.7902	0.0	2.7902	646.47	34.3	34.3	1.637		PASS
-omp-diff	small	debug	matched	parallel_4_revert	cargo	0.6439	2.8022	0.0	2.8022	643.91	34.3	34.3	1.637		PASS
-omp-diff	small	debug	matched	same_size_mtime_edit	cargo	0.3707	0.608	0.0	0.608	168.38	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	same_size_mtime_revert	cargo	0.3974	0.6594	0.0	0.6594	167.02	8.57	8.57	1.637		PASS
-omp-diff	small	debug	matched	worktree_seed	kache	2.2158	2.3179	0.6279	2.9458	334.53	23.62	36.48	1.63		PASS
-omp-diff	small	debug	matched	fresh_worktree	kache	0.8614	0.2636	0.5334	0.7971	158.83	23.86	75.36	1.63		PASS
-omp-diff	small	debug	matched	unchanged_test	kache	0.1931	0.152	0.0041	0.156	158.86	23.67	36.53	1.63		PASS
-omp-diff	small	debug	matched	single_edit	kache	0.8246	0.8102	0.2577	1.0679	211.05	32.0	36.55	1.63		PASS
-omp-diff	small	debug	matched	revert_edit	kache	0.4233	0.1979	0.1817	0.3796	164.73	21.38	34.24	1.63		PASS
-omp-diff	small	debug	matched	parallel_4_edit	kache	1.542	3.4827	2.9254	6.408	729.11	87.86	108.89	1.63		PASS
-omp-diff	small	debug	matched	parallel_4_revert	kache	0.8211	0.8567	1.0235	1.8801	587.47	48.18	99.67	1.63		PASS
-omp-diff	small	debug	matched	same_size_mtime_edit	kache	0.8187	0.8088	0.2383	1.0471	269.73	58.62	70.79	1.63		PASS
-omp-diff	small	debug	matched	same_size_mtime_revert	kache	0.4745	0.1976	0.2251	0.4226	224.2	55.62	68.48	1.63		PASS
-omp-diff	small	debug	matched	worktree_seed	forge	0.9696	1.8146	0.0	1.8146	292.12	8.32	16.06	1.6		PASS
-omp-diff	small	debug	matched	fresh_worktree	forge	0.3277	0.4965	0.0	0.4965	167.23	19.52	40.86	1.6		PASS
-omp-diff	small	debug	matched	unchanged_test	forge	0.114	0.1066	0.0	0.1066	121.55	8.38	16.12	1.6		PASS
-omp-diff	small	debug	matched	single_edit	forge	0.3271	0.4738	0.0	0.4738	166.28	11.61	16.14	1.6		PASS
-omp-diff	small	debug	matched	revert_edit	forge	0.1477	0.1585	0.0	0.1585	121.3	8.39	16.14	1.6		PASS
-omp-diff	small	debug	matched	parallel_4_edit	forge	0.5846	1.9684	0.0	1.9684	656.19	22.89	41.02	1.6		PASS
-omp-diff	small	debug	matched	parallel_4_revert	forge	0.38	0.8883	0.0	0.8883	490.61	10.03	41.02	1.6		PASS
-omp-diff	small	debug	matched	same_size_mtime_edit	forge	0.3264	0.4715	0.0	0.4715	166.3	11.76	17.97	1.6		PASS
-omp-diff	small	debug	matched	same_size_mtime_revert	forge	0.1639	0.1639	0.0	0.1639	121.42	10.23	17.97	1.6		PASS
-omp-diff	small	debug	matched	worktree_seed	whizzler	1.4349	0.258	2.3088	2.5668	199.95	12.05	19.1	1.717	0	PASS
-omp-diff	small	debug	matched	fresh_worktree	whizzler	0.8617	0.9324	0.0009	0.9333	203.22	24.29	65.02	1.717	0	PASS
-omp-diff	small	debug	matched	unchanged_test	whizzler	0.1143	0.1046	0.0004	0.105	203.53	13.82	27.38	1.717	0	PASS
-omp-diff	small	debug	matched	single_edit	whizzler	0.3148	0.1241	0.4056	0.5297	203.98	13.84	27.39	1.717	0	PASS
-omp-diff	small	debug	matched	revert_edit	whizzler	0.2625	0.1128	0.3396	0.4524	204.84	13.84	27.39	1.717	0	PASS
-omp-diff	small	debug	matched	parallel_4_edit	whizzler	0.6754	0.6616	1.6417	2.3033	787.7	38.34	68.34	1.717	0	PASS
-omp-diff	small	debug	matched	parallel_4_revert	whizzler	0.4748	0.4717	1.1511	1.6228	789.41	38.34	68.34	1.717	0	PASS
-omp-diff	small	debug	matched	same_size_mtime_edit	whizzler	0.3628	0.1211	0.4105	0.5316	425.62	18.64	27.41	1.717	0	PASS
-omp-diff	small	debug	matched	same_size_mtime_revert	whizzler	0.353	0.1215	0.4156	0.5371	426.7	18.64	27.41	1.717	0	PASS
-ripgrep	medium	debug	defaults	worktree_seed	cargo	3.5106	17.5343	0.0	17.5343	386.75	155.89	155.89	4.078		PASS
-ripgrep	medium	debug	defaults	fresh_worktree	cargo	3.3888	17.7295	0.0	17.7295	386.08	623.55	623.55	4.079		PASS
-ripgrep	medium	debug	defaults	unchanged_test	cargo	0.0969	0.0886	0.0	0.0886	40.58	155.89	155.89	4.078		PASS
-ripgrep	medium	debug	defaults	single_edit	cargo	0.8237	1.2663	0.0	1.2663	303.3	155.89	155.89	4.078		PASS
-ripgrep	medium	debug	defaults	revert_edit	cargo	0.8179	1.2633	0.0	1.2633	302.42	155.89	155.89	4.078		PASS
-ripgrep	medium	debug	defaults	parallel_4_edit	cargo	0.996	5.7243	0.0	5.7243	1217.66	623.55	623.55	4.078		PASS
-ripgrep	medium	debug	defaults	parallel_4_revert	cargo	0.9896	5.7419	0.0	5.7419	1232.44	623.55	623.55	4.078		PASS
-ripgrep	medium	debug	defaults	same_size_mtime_edit	cargo	0.0919	0.0848	0.0	0.0848	40.11	155.89	155.89	4.078		FAIL
-ripgrep	medium	debug	defaults	same_size_mtime_revert	cargo	0.1018	0.0896	0.0	0.0896	40.41	155.89	155.89	4.078		FAIL
-ripgrep	medium	debug	defaults	worktree_seed	kache	5.1017	19.0117	0.9152	19.9268	418.72	202.88	316.05	4.048		PASS
-ripgrep	medium	debug	defaults	fresh_worktree	kache	1.4157	0.2612	0.3579	0.6191	74.36	205.45	846.12	4.048		PASS
-ripgrep	medium	debug	defaults	unchanged_test	kache	0.135	0.0978	0.0043	0.1021	74.2	202.89	316.07	4.048		PASS
-ripgrep	medium	debug	defaults	single_edit	kache	1.3007	1.6912	0.0352	1.7264	335.27	222.46	316.08	4.048		PASS
-ripgrep	medium	debug	defaults	revert_edit	kache	0.2746	0.2107	0.0299	0.2406	125.14	195.66	308.84	4.048		PASS
-ripgrep	medium	debug	defaults	parallel_4_edit	kache	3.6902	7.398	0.3266	7.7247	1253.06	294.32	863.86	4.048		PASS
-ripgrep	medium	debug	defaults	parallel_4_revert	kache	0.466	0.9173	0.1211	1.0384	401.22	194.47	835.14	4.048		PASS
-ripgrep	medium	debug	defaults	same_size_mtime_edit	kache	0.1364	0.0969	0.0041	0.101	76.22	204.4	317.58	4.048		FAIL
-ripgrep	medium	debug	defaults	same_size_mtime_revert	kache	0.1348	0.0963	0.0058	0.1021	76.44	204.4	317.58	4.048		FAIL
-ripgrep	medium	debug	defaults	worktree_seed	forge	2.8466	16.0459	0.0	16.0459	417.77	107.75	211.23	3.571		PASS
-ripgrep	medium	debug	defaults	fresh_worktree	forge	0.865	1.1307	0.0	1.1307	42.03	118.66	532.61	3.571		PASS
-ripgrep	medium	debug	defaults	unchanged_test	forge	0.0541	0.0514	0.0	0.0514	40.53	107.76	211.24	3.571		PASS
-ripgrep	medium	debug	defaults	single_edit	forge	0.4609	0.9659	0.0	0.9659	315.7	115.39	211.25	3.571		PASS
-ripgrep	medium	debug	defaults	revert_edit	forge	0.0817	0.0832	0.0	0.0832	40.62	107.77	211.25	3.571		PASS
-ripgrep	medium	debug	defaults	parallel_4_edit	forge	1.0058	4.7351	0.0	4.7351	1213.09	149.19	532.68	3.571		PASS
-ripgrep	medium	debug	defaults	parallel_4_revert	forge	0.1628	0.5188	0.0	0.5188	161.86	118.71	532.68	3.571		PASS
-ripgrep	medium	debug	defaults	same_size_mtime_edit	forge	0.0543	0.0526	0.0	0.0526	40.03	107.82	211.3	3.571		FAIL
-ripgrep	medium	debug	defaults	same_size_mtime_revert	forge	0.0524	0.0501	0.0	0.0501	40.5	107.82	211.3	3.571		FAIL
-ripgrep	medium	debug	defaults	worktree_seed	whizzler	3.876	1.7146	7.6444	9.3591	388.38	129.36	237.97	4.154	0	PASS
-ripgrep	medium	debug	defaults	fresh_worktree	whizzler	2.2143	0.9446	2.466	3.4107	362.62	260.5	641.93	4.154	0	PASS
-ripgrep	medium	debug	defaults	unchanged_test	whizzler	0.0531	0.0465	0.0014	0.0479	361.09	129.88	240.95	4.154	0	PASS
-ripgrep	medium	debug	defaults	single_edit	whizzler	0.6576	0.1049	0.9466	1.0515	362.41	137.67	240.05	4.088	0	PASS
-ripgrep	medium	debug	defaults	revert_edit	whizzler	0.5886	0.0953	0.9801	1.0754	364.2	137.67	240.05	4.088	0	PASS
-ripgrep	medium	debug	defaults	parallel_4_edit	whizzler	0.7837	0.4315	3.6706	4.102	512.84	285.08	626.69	4.088	0	PASS
-ripgrep	medium	debug	defaults	parallel_4_revert	whizzler	0.7468	0.4544	3.707	4.1613	516.58	285.08	626.69	4.088	0	PASS
-ripgrep	medium	debug	defaults	same_size_mtime_edit	whizzler	1.007	0.1166	0.936	1.0526	396.47	137.78	240.16	4.088	0	PASS
-ripgrep	medium	debug	defaults	same_size_mtime_revert	whizzler	0.9162	0.1299	0.9713	1.1013	398.22	137.78	240.16	4.088	0	PASS
-ripgrep	medium	debug	matched	worktree_seed	cargo	3.3856	17.6886	0.0	17.6886	387.36	155.88	155.88	4.078		PASS
-ripgrep	medium	debug	matched	fresh_worktree	cargo	3.3243	17.8654	0.0	17.8654	388.56	623.54	623.54	4.078		PASS
-ripgrep	medium	debug	matched	unchanged_test	cargo	0.0994	0.089	0.0	0.089	40.44	155.88	155.88	4.078		PASS
-ripgrep	medium	debug	matched	single_edit	cargo	0.8357	1.2845	0.0	1.2845	301.97	155.88	155.88	4.078		PASS
-ripgrep	medium	debug	matched	revert_edit	cargo	0.8225	1.2791	0.0	1.2791	301.86	155.88	155.88	4.078		PASS
-ripgrep	medium	debug	matched	parallel_4_edit	cargo	0.9909	5.7279	0.0	5.7279	1218.61	623.53	623.53	4.078		PASS
-ripgrep	medium	debug	matched	parallel_4_revert	cargo	0.9906	5.7169	0.0	5.7169	1227.47	623.53	623.53	4.078		PASS
-ripgrep	medium	debug	matched	same_size_mtime_edit	cargo	0.0968	0.0862	0.0	0.0862	40.52	155.88	155.88	4.078		FAIL
-ripgrep	medium	debug	matched	same_size_mtime_revert	cargo	0.092	0.0867	0.0	0.0867	40.03	155.88	155.88	4.078		FAIL
-ripgrep	medium	debug	matched	worktree_seed	kache	4.8386	19.0729	0.9345	20.0074	421.39	202.87	316.05	4.048		PASS
-ripgrep	medium	debug	matched	fresh_worktree	kache	1.3805	0.2594	0.3682	0.6276	74.28	205.45	846.11	4.048		PASS
-ripgrep	medium	debug	matched	unchanged_test	kache	0.135	0.0966	0.0041	0.1007	73.97	202.88	316.06	4.048		PASS
-ripgrep	medium	debug	matched	single_edit	kache	1.3172	1.7017	0.0367	1.7383	336.61	222.46	316.08	4.048		PASS
-ripgrep	medium	debug	matched	revert_edit	kache	0.2766	0.2138	0.0181	0.2319	124.83	195.66	308.84	4.048		PASS
-ripgrep	medium	debug	matched	parallel_4_edit	kache	3.5125	7.3661	0.3485	7.7146	1257.97	294.34	863.88	4.048		PASS
-ripgrep	medium	debug	matched	parallel_4_revert	kache	0.4059	0.8992	0.1286	1.0277	400.19	194.48	835.15	4.048		PASS
-ripgrep	medium	debug	matched	same_size_mtime_edit	kache	0.1363	0.0985	0.0042	0.1027	74.84	204.41	317.59	4.048		FAIL
-ripgrep	medium	debug	matched	same_size_mtime_revert	kache	0.1364	0.0963	0.0062	0.1025	75.17	204.41	317.59	4.048		FAIL
-ripgrep	medium	debug	matched	worktree_seed	forge	2.7642	15.8511	0.0	15.8511	398.58	107.75	211.22	3.571		PASS
-ripgrep	medium	debug	matched	fresh_worktree	forge	0.8365	1.1979	0.0	1.1979	42.05	118.64	532.58	3.571		PASS
-ripgrep	medium	debug	matched	unchanged_test	forge	0.0582	0.0527	0.0	0.0527	40.61	107.75	211.23	3.571		PASS
-ripgrep	medium	debug	matched	single_edit	forge	0.4458	0.9548	0.0	0.9548	311.91	115.38	211.24	3.571		PASS
-ripgrep	medium	debug	matched	revert_edit	forge	0.0821	0.082	0.0	0.082	40.38	107.76	211.24	3.571		PASS
-ripgrep	medium	debug	matched	parallel_4_edit	forge	1.012	4.7879	0.0	4.7879	1195.22	149.17	532.64	3.571		PASS
-ripgrep	medium	debug	matched	parallel_4_revert	forge	0.1638	0.517	0.0	0.517	162.14	118.69	532.64	3.571		PASS
-ripgrep	medium	debug	matched	same_size_mtime_edit	forge	0.0587	0.0526	0.0	0.0526	40.08	107.81	211.29	3.571		FAIL
-ripgrep	medium	debug	matched	same_size_mtime_revert	forge	0.0528	0.0505	0.0	0.0505	40.16	107.81	211.29	3.571		FAIL
-ripgrep	medium	debug	matched	worktree_seed	whizzler	4.0388	1.7373	9.1554	10.8927	390.7	129.36	237.97	4.154	0	PASS
-ripgrep	medium	debug	matched	fresh_worktree	whizzler	2.2489	0.936	2.4953	3.4313	364.8	260.5	641.93	4.154	0	PASS
-ripgrep	medium	debug	matched	unchanged_test	whizzler	0.0535	0.0458	0.0011	0.047	363.11	129.88	240.95	4.154	0	PASS
-ripgrep	medium	debug	matched	single_edit	whizzler	0.6642	0.1036	0.9687	1.0723	364.28	137.67	240.05	4.088	0	PASS
-ripgrep	medium	debug	matched	revert_edit	whizzler	0.5915	0.0932	0.9722	1.0653	366.08	137.67	240.05	4.088	0	PASS
-ripgrep	medium	debug	matched	parallel_4_edit	whizzler	0.801	0.4299	3.7627	4.1926	515.62	285.07	626.68	4.088	0	PASS
-ripgrep	medium	debug	matched	parallel_4_revert	whizzler	0.7322	0.4701	3.6948	4.1649	520.33	285.07	626.68	4.088	0	PASS
-ripgrep	medium	debug	matched	same_size_mtime_edit	whizzler	0.978	0.1378	0.9623	1.1001	399.64	137.78	240.16	4.088	0	PASS
-ripgrep	medium	debug	matched	same_size_mtime_revert	whizzler	0.9684	0.1363	1.0206	1.1569	401.84	137.78	240.16	4.088	0	PASS
+omp-diff	small	debug	defaults	cold_debug	cargo	1.2633	2.0451	0.0	2.0451	303.64	7.86	7.86			PASS
+omp-diff	small	debug	defaults	cold_debug	kache	2.1211	2.892	0.0	2.892	305.47	11.89	18.24			PASS
+omp-diff	small	debug	defaults	cold_debug	forge	0.9438	1.8441	0.0	1.8441	305.06	7.39	14.27			PASS
+omp-diff	small	debug	defaults	cold_debug	whizzler	1.2105	0.2933	1.8913	2.1846	268.28	7.64	14.7		0	PASS
+omp-diff	small	debug	matched	cold_debug	cargo	1.2248	2.0347	0.0	2.0347	301.02	7.86	7.86			PASS
+omp-diff	small	debug	matched	cold_debug	kache	2.0768	2.8631	0.0	2.8631	300.33	11.26	18.24			PASS
+omp-diff	small	debug	matched	cold_debug	forge	0.9309	1.8541	0.0	1.8541	306.23	7.39	14.27			PASS
+omp-diff	small	debug	matched	cold_debug	whizzler	1.1763	0.2907	1.8867	2.1773	268.12	7.65	14.71		0	PASS
+omp-diff	small	release	defaults	cold_release	cargo	1.516	1.678	0.0	1.678	265.05	5.07	5.07			PASS
+omp-diff	small	release	defaults	cold_release	kache	2.3474	2.5016	0.0	2.5016	265.3	8.41	14.21			PASS
+omp-diff	small	release	defaults	cold_release	forge	0.8639	1.8192	0.0	1.8192	284.66	5.38	10.46			PASS
+omp-diff	small	release	defaults	cold_release	whizzler	1.2994	0.2382	2.4683	2.7065	282.44	19.19	37.94		0	PASS
+omp-diff	small	release	matched	cold_release	cargo	1.4831	1.6546	0.0	1.6546	265.12	5.07	5.07			PASS
+omp-diff	small	release	matched	cold_release	kache	2.4107	2.5221	0.0	2.5221	265.31	8.75	14.21			PASS
+omp-diff	small	release	matched	cold_release	forge	0.8935	1.8438	0.0	1.8438	302.38	5.38	10.46			PASS
+omp-diff	small	release	matched	cold_release	whizzler	1.319	0.2381	2.5027	2.7408	281.64	19.19	37.94		0	PASS
+ripgrep	medium	debug	defaults	cold_debug	cargo	4.1456	16.0984	0.0	16.0984	384.95	164.32	179.3	14.974		PASS
+ripgrep	medium	debug	defaults	cold_debug	kache	6.1942	19.4282	0.0	19.4282	380.75	235.28	392.39	14.916		PASS
+ripgrep	medium	debug	defaults	cold_debug	forge	2.9856	14.6562	0.0	14.6562	411.62	111.34	210.46	12.438		PASS
+ripgrep	medium	debug	defaults	cold_debug	whizzler	3.4437	1.4931	6.6881	8.1812	379.39	148.07	329.54	14.97	0	PASS
+ripgrep	medium	debug	matched	cold_debug	cargo	3.6068	16.705	0.0	16.705	383.84	164.32	179.29	14.973		PASS
+ripgrep	medium	debug	matched	cold_debug	kache	4.8798	19.9736	0.0	19.9736	384.34	235.03	392.14	14.916		PASS
+ripgrep	medium	debug	matched	cold_debug	forge	2.7812	14.6004	0.0	14.6004	412.84	111.34	210.46	12.438		PASS
+ripgrep	medium	debug	matched	cold_debug	whizzler	3.2119	1.5317	6.3979	7.9296	381.56	148.06	326.47	14.97	0	PASS
+ripgrep	medium	release	defaults	cold_release	cargo	7.5868	54.7735	0.0	54.7735	690.09	118.55	125.0	6.456		PASS
+ripgrep	medium	release	defaults	cold_release	kache	8.594	58.476	0.0	58.476	729.61	171.12	276.55	6.414		PASS
+ripgrep	medium	release	defaults	cold_release	forge	3.881	21.251	0.0	21.251	574.62	62.93	119.62	3.98		PASS
+ripgrep	medium	release	defaults	cold_release	whizzler	6.3232	1.4878	27.5595	29.0473	392.8	131.14	254.39	11.276	0	PASS
+ripgrep	medium	release	matched	cold_release	cargo	7.5114	55.1733	0.0	55.1733	714.02	118.52	124.98	6.456		PASS
+ripgrep	medium	release	matched	cold_release	kache	8.5618	58.785	0.0	58.785	702.44	171.11	276.54	6.414		PASS
+ripgrep	medium	release	matched	cold_release	forge	3.7701	21.1713	0.0	21.1713	583.61	62.93	119.61	3.98		PASS
+ripgrep	medium	release	matched	cold_release	whizzler	6.3567	1.4728	27.6543	29.1271	395.94	130.97	254.22	11.276	0	PASS
+just	large	debug	defaults	cold_debug	cargo	7.5067	42.6046	0.0	42.6046	757.95	370.66	396.34	25.672		PASS
+just	large	debug	defaults	cold_debug	kache	10.4412	46.8583	0.0	46.8583	769.28	489.78	855.61	25.597		PASS
+just	large	debug	defaults	cold_debug	forge	5.422	37.7546	0.0	37.7546	657.92	251.39	481.41	20.308		PASS
+just	large	debug	defaults	cold_debug	whizzler	6.5736	6.4661	17.9974	24.4634	653.17	279.51	608.2	26.293	0	PASS
+just	large	debug	matched	cold_debug	cargo	7.4137	42.4352	0.0	42.4352	760.02	370.64	396.32	25.672		PASS
+just	large	debug	matched	cold_debug	kache	9.8054	47.7352	0.0	47.7352	770.22	489.77	855.61	25.597		PASS
+just	large	debug	matched	cold_debug	forge	5.2524	37.8135	0.0	37.8135	663.25	251.37	481.39	20.308		PASS
+just	large	debug	matched	cold_debug	whizzler	6.5829	5.0462	19.4518	24.498	434.72	279.32	589.08	26.293	0	PASS
+just	large	release	defaults	cold_release	cargo	40.7545	85.1002	0.0	85.1002	1007.77	134.16	139.66	4.9		PASS
+just	large	release	defaults	cold_release	kache	41.9394	88.4034	0.0	88.4034	1007.45	174.23	309.84	4.884		PASS
+just	large	release	defaults	cold_release	forge	7.1886	51.003	0.0	51.003	868.8	136.75	246.69	5.025		PASS
+just	large	release	defaults	cold_release	whizzler	13.3645	4.4144	18.0352	22.4497	442.55	189.14	380.43	10.565	0	PASS
+just	large	release	matched	cold_release	cargo	40.5158	85.1168	0.0	85.1168	1007.28	134.16	139.66	4.9		PASS
+just	large	release	matched	cold_release	kache	41.7993	88.1753	0.0	88.1753	1007.31	174.26	309.65	4.884		PASS
+just	large	release	matched	cold_release	forge	7.1029	49.9621	0.0	49.9621	861.02	136.74	246.68	5.025		PASS
+just	large	release	matched	cold_release	whizzler	13.0655	4.9549	16.6767	21.6316	555.56	191.57	382.85	10.565	0	PASS
+helix	heavy	debug	defaults	cold_debug	cargo	21.7785	128.788	0.0	128.788	1237.42	1542.72	1654.84	111.778		PASS
+helix	heavy	debug	defaults	cold_debug	kache	29.9645	140.3279	0.0	140.3279	1799.56	1917.59	3327.88	111.518		PASS
+helix	heavy	debug	defaults	cold_debug	forge	15.1221	108.0777	0.0	108.0777	1446.53	971.46	1901.38	86.443		PASS
+helix	heavy	debug	defaults	cold_debug	whizzler	18.2491	12.9908	55.697	68.6878	518.97	1078.8	2291.84	115.229	0	PASS
+helix	heavy	debug	matched	cold_debug	cargo	21.9915	127.081	0.0	127.081	1236.48	1542.7	1654.82	111.777		PASS
+helix	heavy	debug	matched	cold_debug	kache	29.3874	143.112	0.0	143.112	1762.5	1917.57	3327.73	111.518		PASS
+helix	heavy	debug	matched	cold_debug	forge	14.8857	107.5985	0.0	107.5985	1430.0	971.41	1901.3	86.443		PASS
+helix	heavy	debug	matched	cold_debug	whizzler	18.3203	13.4803	57.2442	70.7245	529.81	1075.68	2403.93	115.228	0	PASS
+helix	heavy	release	defaults	cold_release	cargo	41.8847	377.5052	0.0	377.5052	1738.25	486.71	513.92	26.53		PASS
+helix	heavy	release	defaults	cold_release	kache	45.7491	392.5951	0.0	392.5951	1730.47	523.85	1025.21	26.419		PASS
+helix	heavy	release	defaults	cold_release	forge	21.7312	167.2689	0.0	167.2689	1773.55	463.26	785.0	16.132		PASS
+helix	heavy	release	defaults	cold_release	whizzler	135.7525	16.216	288.3601	304.5761	485.56	672.57	1329.7	55.209	0	PASS
+helix	heavy	release	matched	cold_release	cargo	43.1608	381.6136	0.0	381.6136	1772.19	486.69	513.89	26.53		PASS
+helix	heavy	release	matched	cold_release	kache	45.3665	390.3643	0.0	390.3643	1745.47	523.8	1024.77	26.419		PASS
+helix	heavy	release	matched	cold_release	forge	21.8921	165.1515	0.0	165.1515	1766.12	463.21	784.92	16.117		PASS
+helix	heavy	release	matched	cold_release	whizzler	135.5787	15.5888	284.1769	299.7657	518.31	676.29	1333.4	55.209	0	PASS
+omp-diff	small	debug	defaults	worktree_seed	cargo	1.8112	2.2565	0.0	2.2565	302.08	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	fresh_worktree	cargo	1.4529	2.2205	0.0	2.2205	307.2	34.34	34.34	1.642		PASS
+omp-diff	small	debug	defaults	unchanged_test	cargo	0.1677	0.1562	0.0	0.1562	121.78	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	single_edit	cargo	0.4055	0.6868	0.0	0.6868	166.92	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	revert_edit	cargo	0.4109	0.6863	0.0	0.6863	167.56	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	parallel_4_edit	cargo	0.724	3.0176	0.0	3.0176	648.67	34.34	34.34	1.641		PASS
+omp-diff	small	debug	defaults	parallel_4_revert	cargo	0.7142	3.0128	0.0	3.0128	643.09	34.34	34.34	1.641		PASS
+omp-diff	small	debug	defaults	same_size_mtime_edit	cargo	0.4074	0.6819	0.0	0.6819	166.06	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	same_size_mtime_revert	cargo	0.4392	0.7115	0.0	0.7115	167.23	8.59	8.59	1.641		PASS
+omp-diff	small	debug	defaults	worktree_seed	kache	2.6228	3.2487	0.0	3.2487	305.33	19.34	32.3	1.63		PASS
+omp-diff	small	debug	defaults	fresh_worktree	kache	1.0683	1.0377	0.0	1.0377	121.81	19.72	71.2	1.63		PASS
+omp-diff	small	debug	defaults	unchanged_test	kache	0.1947	0.1778	0.0	0.1778	121.77	19.45	32.36	1.63		PASS
+omp-diff	small	debug	defaults	single_edit	kache	0.8955	1.1166	0.0	1.1166	166.3	27.78	32.37	1.63		PASS
+omp-diff	small	debug	defaults	revert_edit	kache	0.4774	0.4615	0.0	0.4615	121.56	17.16	30.07	1.63		PASS
+omp-diff	small	debug	defaults	parallel_4_edit	kache	2.0488	7.4602	0.0	7.4602	662.69	75.06	96.06	1.63		PASS
+omp-diff	small	debug	defaults	parallel_4_revert	kache	0.7649	2.1278	0.0	2.1278	490.25	35.38	86.84	1.63		PASS
+omp-diff	small	debug	defaults	same_size_mtime_edit	kache	0.9454	1.1677	0.0	1.1677	166.19	45.74	57.93	1.63		PASS
+omp-diff	small	debug	defaults	same_size_mtime_revert	kache	0.5317	0.5161	0.0	0.5161	121.11	42.74	55.63	1.63		PASS
+omp-diff	small	debug	defaults	worktree_seed	forge	1.0886	2.0646	0.0	2.0646	305.5	8.33	16.07	1.6		PASS
+omp-diff	small	debug	defaults	fresh_worktree	forge	0.3718	0.5566	0.0	0.5566	167.08	19.55	40.89	1.6		PASS
+omp-diff	small	debug	defaults	unchanged_test	forge	0.1279	0.1229	0.0	0.1229	121.97	8.39	16.13	1.6		PASS
+omp-diff	small	debug	defaults	single_edit	forge	0.3631	0.5462	0.0	0.5462	166.5	11.62	16.15	1.6		PASS
+omp-diff	small	debug	defaults	revert_edit	forge	0.1823	0.2003	0.0	0.2003	120.88	8.4	16.15	1.6		PASS
+omp-diff	small	debug	defaults	parallel_4_edit	forge	0.6387	2.1742	0.0	2.1742	654.14	22.93	41.05	1.6		PASS
+omp-diff	small	debug	defaults	parallel_4_revert	forge	0.4409	1.0561	0.0	1.0561	486.95	10.07	41.05	1.6		PASS
+omp-diff	small	debug	defaults	same_size_mtime_edit	forge	0.3711	0.5318	0.0	0.5318	163.53	11.77	17.98	1.6		PASS
+omp-diff	small	debug	defaults	same_size_mtime_revert	forge	0.1829	0.1952	0.0	0.1952	121.12	10.24	17.98	1.6		PASS
+omp-diff	small	debug	defaults	worktree_seed	whizzler	1.3681	0.2262	1.9494	2.1755	202.58	11.57	17.99	1.744	0	PASS
+omp-diff	small	debug	defaults	fresh_worktree	whizzler	0.2061	1.3846	0.0002	1.3849	104.62	11.96	58.88	1.744	0	PASS
+omp-diff	small	debug	defaults	unchanged_test	whizzler	0.1263	0.1174	0.0002	0.1175	202.69	11.61	24.65	1.744	0	PASS
+omp-diff	small	debug	defaults	single_edit	whizzler	0.3344	0.135	0.369	0.5039	202.66	11.65	24.67	1.744	0	PASS
+omp-diff	small	debug	defaults	revert_edit	whizzler	0.3049	0.131	0.319	0.45	204.61	11.64	24.66	1.744	0	PASS
+omp-diff	small	debug	defaults	parallel_4_edit	whizzler	0.6773	0.7169	1.5374	2.2543	784.19	36.4	63.88	1.744	0	PASS
+omp-diff	small	debug	defaults	parallel_4_revert	whizzler	0.612	0.5314	1.1185	1.6499	789.88	36.39	63.87	1.744	0	PASS
+omp-diff	small	debug	defaults	same_size_mtime_edit	whizzler	0.3837	0.1421	0.3811	0.5232	424.42	16.5	24.68	1.744	0	PASS
+omp-diff	small	debug	defaults	same_size_mtime_revert	whizzler	0.387	0.138	0.4122	0.5502	425.22	16.5	24.68	1.744	0	PASS
+omp-diff	small	debug	matched	worktree_seed	cargo	1.4687	2.2443	0.0	2.2443	306.03	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	fresh_worktree	cargo	1.4476	2.2038	0.0	2.2038	304.53	34.34	34.34	1.641		PASS
+omp-diff	small	debug	matched	unchanged_test	cargo	0.1647	0.1555	0.0	0.1555	121.86	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	single_edit	cargo	0.4036	0.6851	0.0	0.6851	166.56	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	revert_edit	cargo	0.4116	0.6885	0.0	0.6885	167.36	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	parallel_4_edit	cargo	0.7042	3.0122	0.0	3.0122	646.94	34.34	34.34	1.641		PASS
+omp-diff	small	debug	matched	parallel_4_revert	cargo	0.7004	3.0183	0.0	3.0183	648.84	34.34	34.34	1.641		PASS
+omp-diff	small	debug	matched	same_size_mtime_edit	cargo	0.4052	0.682	0.0	0.682	165.53	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	same_size_mtime_revert	cargo	0.4133	0.6865	0.0	0.6865	166.53	8.59	8.59	1.641		PASS
+omp-diff	small	debug	matched	worktree_seed	kache	2.492	3.177	0.0	3.177	304.94	19.34	32.3	1.63		PASS
+omp-diff	small	debug	matched	fresh_worktree	kache	1.0468	1.0236	0.0	1.0236	121.75	19.71	71.2	1.63		PASS
+omp-diff	small	debug	matched	unchanged_test	kache	0.1958	0.1823	0.0	0.1823	121.72	19.44	32.36	1.63		PASS
+omp-diff	small	debug	matched	single_edit	kache	0.8942	1.1206	0.0	1.1206	166.53	27.78	32.37	1.63		PASS
+omp-diff	small	debug	matched	revert_edit	kache	0.4799	0.4627	0.0	0.4627	121.7	17.16	30.07	1.63		PASS
+omp-diff	small	debug	matched	parallel_4_edit	kache	1.9525	7.3795	0.0	7.3795	661.98	71.03	92.06	1.63		PASS
+omp-diff	small	debug	matched	parallel_4_revert	kache	1.209	2.5624	0.0	2.5624	487.27	35.05	86.84	1.63		PASS
+omp-diff	small	debug	matched	same_size_mtime_edit	kache	0.9404	1.1632	0.0	1.1632	166.22	45.42	57.93	1.63		PASS
+omp-diff	small	debug	matched	same_size_mtime_revert	kache	0.5275	0.5136	0.0	0.5136	122.03	42.42	55.63	1.63		PASS
+omp-diff	small	debug	matched	worktree_seed	forge	1.047	2.0089	0.0	2.0089	304.14	8.33	16.07	1.6		PASS
+omp-diff	small	debug	matched	fresh_worktree	forge	0.3707	0.5474	0.0	0.5474	166.3	19.55	40.89	1.6		PASS
+omp-diff	small	debug	matched	unchanged_test	forge	0.1245	0.1212	0.0	0.1212	121.52	8.39	16.13	1.6		PASS
+omp-diff	small	debug	matched	single_edit	forge	0.3546	0.5194	0.0	0.5194	167.03	11.62	16.15	1.6		PASS
+omp-diff	small	debug	matched	revert_edit	forge	0.1762	0.1911	0.0	0.1911	121.16	8.4	16.15	1.6		PASS
+omp-diff	small	debug	matched	parallel_4_edit	forge	0.6333	2.1897	0.0	2.1897	654.61	22.93	41.05	1.6		PASS
+omp-diff	small	debug	matched	parallel_4_revert	forge	0.4324	1.0643	0.0	1.0643	485.95	10.07	41.05	1.6		PASS
+omp-diff	small	debug	matched	same_size_mtime_edit	forge	0.3747	0.5301	0.0	0.5301	166.47	11.77	17.98	1.6		PASS
+omp-diff	small	debug	matched	same_size_mtime_revert	forge	0.1789	0.1936	0.0	0.1936	121.39	10.24	17.98	1.6		PASS
+omp-diff	small	debug	matched	worktree_seed	whizzler	1.3403	0.2226	1.9116	2.1342	203.11	11.57	17.99	1.744	0	PASS
+omp-diff	small	debug	matched	fresh_worktree	whizzler	0.1747	1.106	0.0002	1.1062	103.38	11.96	58.88	1.744	0	PASS
+omp-diff	small	debug	matched	unchanged_test	whizzler	0.1268	0.1154	0.0002	0.1156	202.11	11.61	24.65	1.744	0	PASS
+omp-diff	small	debug	matched	single_edit	whizzler	0.3479	0.1372	0.3694	0.5066	203.06	11.65	24.67	1.744	0	PASS
+omp-diff	small	debug	matched	revert_edit	whizzler	0.2863	0.1333	0.2974	0.4307	203.84	11.64	24.66	1.744	0	PASS
+omp-diff	small	debug	matched	parallel_4_edit	whizzler	0.6733	0.7179	1.5412	2.2592	786.48	36.4	63.88	1.744	0	PASS
+omp-diff	small	debug	matched	parallel_4_revert	whizzler	0.6196	0.534	1.1377	1.6717	788.31	36.39	63.87	1.744	0	PASS
+omp-diff	small	debug	matched	same_size_mtime_edit	whizzler	0.3847	0.1417	0.3793	0.521	424.0	16.5	24.68	1.744	0	PASS
+omp-diff	small	debug	matched	same_size_mtime_revert	whizzler	0.3836	0.1369	0.3842	0.5211	424.59	16.5	24.68	1.744	0	PASS
+ripgrep	medium	debug	defaults	worktree_seed	cargo	3.6015	18.6187	0.0	18.6187	381.06	156.08	156.08	4.088		PASS
+ripgrep	medium	debug	defaults	fresh_worktree	cargo	3.505	18.9075	0.0	18.9075	385.7	624.32	624.32	4.089		PASS
+ripgrep	medium	debug	defaults	unchanged_test	cargo	0.1025	0.0952	0.0	0.0952	40.47	156.08	156.08	4.088		PASS
+ripgrep	medium	debug	defaults	single_edit	cargo	0.8953	1.3621	0.0	1.3621	302.27	156.08	156.08	4.088		PASS
+ripgrep	medium	debug	defaults	revert_edit	cargo	0.8965	1.3628	0.0	1.3628	301.55	156.08	156.08	4.088		PASS
+ripgrep	medium	debug	defaults	parallel_4_edit	cargo	1.0906	6.1981	0.0	6.1981	1228.03	624.31	624.31	4.088		PASS
+ripgrep	medium	debug	defaults	parallel_4_revert	cargo	1.0641	6.0771	0.0	6.0771	1236.38	624.31	624.31	4.088		PASS
+ripgrep	medium	debug	defaults	same_size_mtime_edit	cargo	0.1088	0.096	0.0	0.096	40.23	156.08	156.08	4.088		FAIL
+ripgrep	medium	debug	defaults	same_size_mtime_revert	cargo	0.0985	0.0926	0.0	0.0926	40.02	156.08	156.08	4.088		FAIL
+ripgrep	medium	debug	defaults	worktree_seed	kache	5.7053	21.4436	0.0	21.4436	387.58	199.04	312.27	4.05		PASS
+ripgrep	medium	debug	defaults	fresh_worktree	kache	0.9622	1.5739	0.0	1.5739	42.2	207.47	734.82	4.05		PASS
+ripgrep	medium	debug	defaults	unchanged_test	kache	0.1306	0.1158	0.0	0.1158	40.59	199.15	312.34	4.05		PASS
+ripgrep	medium	debug	defaults	single_edit	kache	1.4276	1.8931	0.0	1.8931	301.05	218.72	312.36	4.05		PASS
+ripgrep	medium	debug	defaults	revert_edit	kache	0.2805	0.2604	0.0	0.2604	91.39	191.93	305.12	4.05		PASS
+ripgrep	medium	debug	defaults	parallel_4_edit	kache	3.5513	8.3733	0.0	8.3733	1223.72	260.61	747.66	4.05		PASS
+ripgrep	medium	debug	defaults	parallel_4_revert	kache	0.4656	1.1491	0.0	1.1491	365.61	190.76	718.94	4.05		PASS
+ripgrep	medium	debug	defaults	same_size_mtime_edit	kache	0.1266	0.114	0.0	0.114	40.12	230.86	344.89	4.05		FAIL
+ripgrep	medium	debug	defaults	same_size_mtime_revert	kache	0.1289	0.1148	0.0	0.1148	40.17	230.86	344.89	4.05		FAIL
+ripgrep	medium	debug	defaults	worktree_seed	forge	3.3675	17.1393	0.0	17.1393	392.72	107.97	203.94	3.573		PASS
+ripgrep	medium	debug	defaults	fresh_worktree	forge	1.0741	2.2074	0.0	2.2074	314.73	142.0	525.91	3.573		PASS
+ripgrep	medium	debug	defaults	unchanged_test	forge	0.0678	0.0619	0.0	0.0619	40.47	107.98	203.95	3.573		PASS
+ripgrep	medium	debug	defaults	single_edit	forge	0.5045	1.0744	0.0	1.0744	309.95	107.98	203.95	3.573		PASS
+ripgrep	medium	debug	defaults	revert_edit	forge	0.5015	1.0576	0.0	1.0576	311.44	107.98	203.95	3.573		PASS
+ripgrep	medium	debug	defaults	parallel_4_edit	forge	0.8075	5.0103	0.0	5.0103	1198.69	142.01	525.93	3.573		PASS
+ripgrep	medium	debug	defaults	parallel_4_revert	forge	1.1641	4.6367	0.0	4.6367	1214.58	142.01	525.93	3.573		PASS
+ripgrep	medium	debug	defaults	same_size_mtime_edit	forge	0.0621	0.062	0.0	0.062	40.33	108.0	203.97	3.573		FAIL
+ripgrep	medium	debug	defaults	same_size_mtime_revert	forge	0.0619	0.0588	0.0	0.0588	40.19	108.0	203.97	3.573		FAIL
+ripgrep	medium	debug	defaults	worktree_seed	whizzler	3.3442	1.7855	8.4813	10.2669	404.94	130.68	242.72	4.198	0	PASS
+ripgrep	medium	debug	defaults	fresh_worktree	whizzler	0.6881	0.6826	0.0016	0.6842	338.47	136.57	648.47	4.198	0	PASS
+ripgrep	medium	debug	defaults	unchanged_test	whizzler	0.0639	0.055	0.0011	0.056	362.48	131.96	294.95	4.198	0	PASS
+ripgrep	medium	debug	defaults	single_edit	whizzler	0.9821	0.2055	1.009	1.2145	366.69	145.48	294.06	4.131	0	PASS
+ripgrep	medium	debug	defaults	revert_edit	whizzler	0.6093	0.1463	1.0144	1.1607	368.61	145.48	294.06	4.131	0	PASS
+ripgrep	medium	debug	defaults	parallel_4_edit	whizzler	2.943	3.0595	11.3138	14.3733	563.58	249.36	643.13	4.131	0	PASS
+ripgrep	medium	debug	defaults	parallel_4_revert	whizzler	0.7492	0.6981	3.7313	4.4294	568.11	249.36	643.13	4.131	0	PASS
+ripgrep	medium	debug	defaults	same_size_mtime_edit	whizzler	0.6948	0.1723	1.0379	1.2102	447.55	147.49	296.04	4.131	0	PASS
+ripgrep	medium	debug	defaults	same_size_mtime_revert	whizzler	0.6745	0.1767	1.0006	1.1773	448.89	147.49	296.04	4.131	0	PASS
+ripgrep	medium	debug	matched	worktree_seed	cargo	3.5318	19.2494	0.0	19.2494	391.58	156.07	156.07	4.088		PASS
+ripgrep	medium	debug	matched	fresh_worktree	cargo	3.5006	19.2312	0.0	19.2312	383.02	624.3	624.3	4.088		PASS
+ripgrep	medium	debug	matched	unchanged_test	cargo	0.1027	0.0942	0.0	0.0942	40.7	156.07	156.07	4.088		PASS
+ripgrep	medium	debug	matched	single_edit	cargo	0.883	1.3404	0.0	1.3404	301.58	156.07	156.07	4.088		PASS
+ripgrep	medium	debug	matched	revert_edit	cargo	0.9034	1.362	0.0	1.362	305.95	156.07	156.07	4.088		PASS
+ripgrep	medium	debug	matched	parallel_4_edit	cargo	1.0861	6.1924	0.0	6.1924	1231.38	624.3	624.3	4.088		PASS
+ripgrep	medium	debug	matched	parallel_4_revert	cargo	1.0735	6.183	0.0	6.183	1218.14	624.3	624.3	4.088		PASS
+ripgrep	medium	debug	matched	same_size_mtime_edit	cargo	0.1165	0.097	0.0	0.097	40.52	156.07	156.07	4.088		FAIL
+ripgrep	medium	debug	matched	same_size_mtime_revert	cargo	0.1072	0.097	0.0	0.097	40.23	156.07	156.07	4.088		FAIL
+ripgrep	medium	debug	matched	worktree_seed	kache	4.4175	22.0939	0.0	22.0939	383.64	198.78	312.01	4.05		PASS
+ripgrep	medium	debug	matched	fresh_worktree	kache	0.9014	1.6455	0.0	1.6455	41.94	207.21	734.56	4.05		PASS
+ripgrep	medium	debug	matched	unchanged_test	kache	0.128	0.1167	0.0	0.1167	40.7	198.89	312.09	4.05		PASS
+ripgrep	medium	debug	matched	single_edit	kache	1.4085	1.8753	0.0	1.8753	300.94	218.68	312.32	4.05		PASS
+ripgrep	medium	debug	matched	revert_edit	kache	0.2726	0.2569	0.0	0.2569	91.34	191.89	305.09	4.05		PASS
+ripgrep	medium	debug	matched	parallel_4_edit	kache	3.3174	8.3847	0.0	8.3847	1217.97	260.55	747.62	4.05		PASS
+ripgrep	medium	debug	matched	parallel_4_revert	kache	0.4704	1.1454	0.0	1.1454	365.72	190.7	718.89	4.05		PASS
+ripgrep	medium	debug	matched	same_size_mtime_edit	kache	0.1257	0.1121	0.0	0.1121	40.17	230.8	344.84	4.05		FAIL
+ripgrep	medium	debug	matched	same_size_mtime_revert	kache	0.1243	0.1127	0.0	0.1127	39.98	230.8	344.84	4.05		FAIL
+ripgrep	medium	debug	matched	worktree_seed	forge	2.7142	17.1742	0.0	17.1742	406.03	107.96	203.92	3.573		PASS
+ripgrep	medium	debug	matched	fresh_worktree	forge	0.9235	2.215	0.0	2.215	313.28	141.97	525.86	3.573		PASS
+ripgrep	medium	debug	matched	unchanged_test	forge	0.0669	0.0638	0.0	0.0638	40.28	107.96	203.93	3.573		PASS
+ripgrep	medium	debug	matched	single_edit	forge	0.4962	1.0675	0.0	1.0675	314.3	107.96	203.93	3.573		PASS
+ripgrep	medium	debug	matched	revert_edit	forge	0.5064	1.0946	0.0	1.0946	311.78	107.96	203.93	3.573		PASS
+ripgrep	medium	debug	matched	parallel_4_edit	forge	0.7704	4.7477	0.0	4.7477	1205.34	141.98	525.89	3.573		PASS
+ripgrep	medium	debug	matched	parallel_4_revert	forge	1.168	4.6046	0.0	4.6046	1214.3	141.98	525.89	3.573		PASS
+ripgrep	medium	debug	matched	same_size_mtime_edit	forge	0.0673	0.0616	0.0	0.0616	40.03	107.98	203.95	3.573		FAIL
+ripgrep	medium	debug	matched	same_size_mtime_revert	forge	0.0594	0.06	0.0	0.06	40.59	107.98	203.95	3.573		FAIL
+ripgrep	medium	debug	matched	worktree_seed	whizzler	3.2383	1.7365	9.0947	10.8312	412.42	130.53	242.57	4.198	0	PASS
+ripgrep	medium	debug	matched	fresh_worktree	whizzler	0.6959	0.686	0.0015	0.6875	346.0	136.41	648.3	4.198	0	PASS
+ripgrep	medium	debug	matched	unchanged_test	whizzler	0.0638	0.0543	0.0009	0.0552	370.39	131.79	294.79	4.198	0	PASS
+ripgrep	medium	debug	matched	single_edit	whizzler	1.0284	0.22	1.0219	1.2419	374.2	145.32	293.89	4.131	0	PASS
+ripgrep	medium	debug	matched	revert_edit	whizzler	0.6206	0.169	1.0414	1.2104	375.84	145.32	293.89	4.131	0	PASS
+ripgrep	medium	debug	matched	parallel_4_edit	whizzler	3.1771	4.0974	9.9219	14.0192	834.47	243.64	649.18	4.131	0	PASS
+ripgrep	medium	debug	matched	parallel_4_revert	whizzler	0.7406	0.662	3.7494	4.4114	606.77	243.64	649.18	4.131	0	PASS
+ripgrep	medium	debug	matched	same_size_mtime_edit	whizzler	0.6888	0.1792	1.0343	1.2135	485.78	153.53	302.09	4.131	0	PASS
+ripgrep	medium	debug	matched	same_size_mtime_revert	whizzler	0.6841	0.1809	1.0354	1.2164	487.12	153.53	302.09	4.131	0	PASS

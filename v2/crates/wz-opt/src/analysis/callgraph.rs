@@ -128,7 +128,8 @@ impl ColdTierMap {
             };
         }
 
-        let mut direct_cold = vec![false; n];
+        let mut hard_cold = vec![false; n];
+        let mut callee_cold = vec![false; n];
         let mut unreachable_blocks: Vec<BlockId> = Vec::new();
 
         // Pass 1: direct block metadata, regions, instructions, unwind targets, and Unreachable exits.
@@ -137,7 +138,7 @@ impl ColdTierMap {
             let blk = &func.blocks[bb_idx];
 
             if blk.cold || is_in_cold_or_eh_region(func, blk.region) {
-                direct_cold[bb_idx] = true;
+                hard_cold[bb_idx] = true;
             }
 
             for inst_id in func.block_insts(bb) {
@@ -150,7 +151,7 @@ impl ColdTierMap {
                         Opcode::Resume | Opcode::CatchRet | Opcode::CleanupRet | Opcode::Trap
                     )
                 {
-                    direct_cold[bb_idx] = true;
+                    hard_cold[bb_idx] = true;
                 }
 
                 // Mark unwind destinations of terminators as directly cold.
@@ -159,7 +160,7 @@ impl ColdTierMap {
                         if let Some(&unwind_raw) = ops.get(1) {
                             let unwind_bb = BlockId::new(unwind_raw);
                             if unwind_bb.is_valid() && unwind_bb.index() < n {
-                                direct_cold[unwind_bb.index()] = true;
+                                hard_cold[unwind_bb.index()] = true;
                             }
                         }
                     }
@@ -172,14 +173,14 @@ impl ColdTierMap {
                         {
                             for &h in handlers {
                                 if h.is_valid() && h.index() < n {
-                                    direct_cold[h.index()] = true;
+                                    hard_cold[h.index()] = true;
                                 }
                             }
                             if let Some(u) = *unwind_dest
                                 && u.is_valid()
                                 && u.index() < n
                             {
-                                direct_cold[u.index()] = true;
+                                hard_cold[u.index()] = true;
                             }
                         }
                     }
@@ -187,7 +188,7 @@ impl ColdTierMap {
                         if let Some(&unwind_raw) = ops.get(1) {
                             let unwind_bb = BlockId::new(unwind_raw);
                             if unwind_bb.is_valid() && unwind_bb.index() < n {
-                                direct_cold[unwind_bb.index()] = true;
+                                hard_cold[unwind_bb.index()] = true;
                             }
                         }
                     }
@@ -196,13 +197,16 @@ impl ColdTierMap {
                         if let Some(asm) = func.aux_asm.get(inst.aux as usize)
                             && asm.options.noreturn
                         {
-                            direct_cold[bb_idx] = true;
+                            hard_cold[bb_idx] = true;
                         }
                     }
                     _ => {}
                 }
 
                 // Check direct calls (Call / TailCall / Invoke) for cold/noreturn/panic/abort callees.
+                // Record these separately from `hard_cold` so a returning `#[cold]` one-time init call
+                // (e.g., `VecDeque::grow` or `RawVec::grow_one` on an unconditional path before a hot
+                // loop) stays `Tier::Cold` itself without poisoning every subsequent hot loop in Pass 3.
                 if matches!(inst.op, Opcode::Call | Opcode::TailCall | Opcode::Invoke)
                     && let Some(call_data) = func.aux_calls.get(inst.aux as usize)
                     && let CallTarget::Direct(callee) = call_data.target
@@ -211,7 +215,7 @@ impl ColdTierMap {
                         |set| set.contains(&callee),
                     )
                 {
-                    direct_cold[bb_idx] = true;
+                    callee_cold[bb_idx] = true;
                 }
             }
 
@@ -221,14 +225,14 @@ impl ColdTierMap {
                 && let Some(term) = func.insts.get(blk.last_inst.index())
                 && term.op == Opcode::Unreachable
             {
-                direct_cold[bb_idx] = true;
+                hard_cold[bb_idx] = true;
                 unreachable_blocks.push(bb);
             }
         }
 
-        // Pass 2: blocks post-dominated by any reachable `Unreachable` block are cold.
+        // Pass 2: blocks post-dominated by any reachable `Unreachable` block are hard-cold.
         if !unreachable_blocks.is_empty() {
-            for (bb_idx, cold_flag) in direct_cold.iter_mut().enumerate() {
+            for (bb_idx, cold_flag) in hard_cold.iter_mut().enumerate() {
                 if *cold_flag {
                     continue;
                 }
@@ -243,10 +247,11 @@ impl ColdTierMap {
             }
         }
 
-        // Pass 3: warm-path BFS from entry `bb0`, excluding directly-cold blocks and `< 1%`
-        // conditional branch edges. Any block not reachable along a warm path is `Cold`.
+        // Pass 3: warm-path BFS from entry `bb0`, excluding hard-cold blocks and `< 1%`
+        // conditional branch edges. Returning `#[cold]` call blocks do not block reachability
+        // to their normal continuation (their unwind edges are already `hard_cold`).
         let mut warm = vec![false; n];
-        if !direct_cold[0] {
+        if !hard_cold[0] {
             let mut queue = VecDeque::new();
             warm[0] = true;
             queue.push_back(BlockId::new(0));
@@ -256,7 +261,7 @@ impl ColdTierMap {
                     if v.is_invalid() || v.index() >= n {
                         continue;
                     }
-                    if warm[v.index()] || direct_cold[v.index()] {
+                    if warm[v.index()] || hard_cold[v.index()] {
                         continue;
                     }
                     if is_cold_branch_edge(func, u, v) {
@@ -272,7 +277,7 @@ impl ColdTierMap {
         let mut tiers = vec![Tier::Default; n];
         for (bb_idx, tier_slot) in tiers.iter_mut().enumerate() {
             let bb = BlockId::from_usize(bb_idx);
-            if !warm[bb_idx] {
+            if !warm[bb_idx] || hard_cold[bb_idx] || callee_cold[bb_idx] {
                 *tier_slot = Tier::Cold;
             } else if loops.loop_depth(bb) > 0 {
                 *tier_slot = Tier::Hot;
@@ -759,5 +764,77 @@ mod tests {
         assert_eq!(tiers.tier(unwind_bb), Tier::Cold);
         assert_eq!(tiers.tier(invoke_bb), Tier::Default);
         assert_eq!(tiers.tier(normal_bb), Tier::Default);
+    }
+
+    #[test]
+    fn cold_returning_init_call_does_not_poison_following_hot_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers_fn = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let mut cold_meta = FunctionMeta::new(target.features);
+        cold_meta.cold = true;
+        let grow_fn = mb.declare_function_with_meta(
+            "vec_deque_grow",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+            cold_meta,
+        );
+        {
+            let mut fb = mb.build_function(grow_fn);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let main_fn = mb.declare_function(
+            "main_with_cold_init",
+            vec![TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        let (entry, init_grow_bb, loop_hdr, ret_bb, unwind_bb);
+        {
+            let mut fb = mb.build_function(main_fn);
+            let cond = fb.param(0);
+            entry = fb.create_block();
+            init_grow_bb = fb.create_block();
+            loop_hdr = fb.create_block();
+            ret_bb = fb.create_block();
+            unwind_bb = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.jump(init_grow_bb);
+
+            fb.switch_to_block(init_grow_bb);
+            fb.invoke(grow_fn, &[], TypeId::VOID, loop_hdr, unwind_bb, None, None);
+
+            fb.switch_to_block(loop_hdr);
+            fb.branch(cond, loop_hdr, ret_bb);
+
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[]);
+
+            fb.switch_to_block(unwind_bb);
+            let exn_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+            let (_, exn) = fb.landingpad(exn_ty, pers_fn, true, vec![EhClause::CatchAll]);
+            fb.resume(exn);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let mf = module.defined_func(main_fn).unwrap();
+        let cfg = CfgInfo::compute(mf);
+        let dom = DomTree::compute(mf, &cfg);
+        let pdom = PostDomTree::compute(mf, &cfg);
+        let loops = LoopForest::compute(mf, &cfg, &dom);
+        let tiers = ColdTierMap::compute(mf, Some(&module), &cfg, &pdom, &loops);
+
+        assert_eq!(tiers.tier(entry), Tier::Default);
+        assert_eq!(tiers.tier(init_grow_bb), Tier::Cold);
+        assert_eq!(tiers.tier(loop_hdr), Tier::Hot);
+        assert_eq!(tiers.tier(ret_bb), Tier::Default);
+        assert_eq!(tiers.tier(unwind_bb), Tier::Cold);
     }
 }

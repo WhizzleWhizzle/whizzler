@@ -4326,7 +4326,7 @@ fn try_promote_cold_call_slot(
             let unwind_bb = BlockId::new(ops[1]);
 
             let reload_bb = func.create_block();
-            func.blocks[reload_bb.index()].cold = true;
+            func.blocks[reload_bb.index()].cold = func.blocks[call_bb.index()].cold;
             func.blocks[reload_bb.index()].region = func.blocks[call_bb.index()].region;
             let base_r = append_slot_addr(func, reload_bb, slot);
             for k in 0..num_fields {

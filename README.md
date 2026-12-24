@@ -1,17 +1,17 @@
 <p align="center">
-  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0: 3.14× faster than LLVM, 2.30× BFS beating Rattle, 67% faster incremental builds, 0.20 s fresh worktrees." width="100%" />
+  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.3: 2.93× faster than LLVM, 2.38× BFS beating Rattle, 67% faster incremental builds, 0.21 s fresh worktrees." width="100%" />
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-446da0.svg?style=flat-square" alt="Platforms" />
-  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/release-v1.0.2-303743.svg?style=flat-square" alt="Release v1.0.2" /></a>
+  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/release-v1.0.3-303743.svg?style=flat-square" alt="Release v1.0.3" /></a>
 </p>
 
 <p align="center">
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2">Downloads (v1.0.2)</a>
+  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.3">Downloads (v1.0.3)</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
   &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
   &nbsp;·&nbsp; <a href="docs/compiler-internals.md">Internals</a>
@@ -39,15 +39,15 @@ curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/i
 irm https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.ps1 | iex
 ```
 
-### Direct Binary Downloads (`v1.0.2`)
+### Direct Binary Downloads (`v1.0.3`)
 
 | Platform | Target | Archive |
 |---|---|---|
-| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.2-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-aarch64-apple-darwin.tar.gz) |
-| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.2-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-x86_64-unknown-linux-gnu.tar.gz) |
-| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.2-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/whizzler-v1.0.2-x86_64-pc-windows-msvc.tar.gz) |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.3-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.3/whizzler-v1.0.3-aarch64-apple-darwin.tar.gz) |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.3-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.3/whizzler-v1.0.3-x86_64-unknown-linux-gnu.tar.gz) |
+| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.3-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.3/whizzler-v1.0.3-x86_64-pc-windows-msvc.tar.gz) |
 
-Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.2/SHA256SUMS.txt) · [All v1.0.2 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.2).
+Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.3/SHA256SUMS.txt) · [All v1.0.3 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.3).
 
 Run Whizzler in any existing Rust workspace — your `Cargo.toml` and `Cargo.lock` stay untouched:
 
@@ -72,10 +72,10 @@ whizzler timeline build --release  # depot hits, phases, and critical path per c
 
 Whizzler takes the cheapest exact path on every build:
 
-1. **Replay:** Restores fresh worktrees in **0.19 s** on `omp-diff` (**7.05× faster** than Cargo, **1.71×** vs Forge), runs 4 parallel `ripgrep` edits in **0.78 s** (**#1 of 4** on both speed and RAM: **513 MB** vs 1.21 GB Forge / 1.22 GB Cargo), and replays clean `rm -rf target` release builds in **40–80 ms**.
+1. **Replay:** Restores fresh worktrees in **0.21 s** on `omp-diff` (**7.05× faster** than Cargo, **1.80×** vs Forge) and **0.69 s** on `ripgrep` (**#1 of 4**, **5.09×** vs Cargo, **1.56×** vs Forge, **-78% disk**), and replays clean `rm -rf target` release builds in **40–80 ms**.
 2. **Patch in place:** Recompiles only the changed function and patches Mach-O or PE64 binaries directly — up to **67% faster** incremental edits (`3.01×` on Windows, **2.6 ms** patch time on macOS).
-3. **Exact correctness:** Content-hashed change detection passes **52/52** Track A workflows — including `same_size_mtime` edits where Cargo, Kache, and Forge ship stale binaries.
-4. **Shared depot & resident daemon:** Deduplicates artifacts across worktrees via APFS/reflink (**up to 81% less disk**), while `whizzlerd-v2` handles true misses natively without LLVM.
+3. **Exact correctness:** Content-hashed change detection passes **52/52** Track A workflows — including `same_size_mtime` edits (`0.69 s`) where Cargo, Kache, and Forge ship stale binaries.
+4. **Shared depot & resident daemon:** Deduplicates artifacts across worktrees via APFS/reflink (**up to 78% less disk**), while `whizzlerd-v2` handles true misses natively without LLVM.
 
 ---
 
@@ -83,9 +83,9 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Generated code speed vs. LLVM](docs/assets/bench-runtime-races.png)
 
-![Track B generated code runtime comparison table: Whizzler v2.0.0 vs Cargo LLVM and Forge v0.2.3 across Levenshtein and BFS Maze on Apple M4 ARM64 and Linux x86-64](docs/assets/table-runtime-races.png)
+![Track B generated code runtime comparison table: Whizzler v1.0.3 vs Cargo LLVM and Forge v0.2.3 across Levenshtein and BFS Maze on Apple M4 ARM64 and Linux x86-64](docs/assets/table-runtime-races.png)
 
-- **4/4 `#1` clean sweep:** Beats LLVM, `clang -O3`, Forge, and Rattle across every workload and architecture — up to **3.14× faster** than LLVM on Apple M4, **2.80×** on Linux x86-64, and **2.30×** on BFS Maze (beating Rattle).
+- **4/4 `#1` clean sweep:** Beats LLVM, `clang -O3`, Forge, and Rattle across every workload and architecture — **2.93× faster** than LLVM (**2.98×** vs `clang -O3`, `151.6 ms`) on Apple M4 Levenshtein, **2.74×** on Linux x86-64, and **2.38×** on Linux x86-64 BFS Maze (`75.7 ms`, **1.11× faster than Rattle**).
 - **Real-world release speed:** On Apple M4 Pro with zero fallbacks, Whizzler's `ripgrep 16.0.0` beats Cargo LLVM across all 8 workloads (**580.1 ms** vs 585.7 ms), and `serde_json` Struct stringify is **+6.8% faster**.
 - **Native SSA optimizer:** Whole-program LTO, prefix-scan vectorization, recurrence lowering, GVN, and LICM emit tight ARM64 NEON and x86-64 code without touching LLVM.
 - **Bit-exact parity:** Compiles end-to-end with zero LLVM fallbacks (`WHIZZLER_STRICT=1`) and matches Cargo's SHA-256 outputs byte for byte.
@@ -100,8 +100,8 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Native SIMD auto-vectorization comparison table across 6 fastest kernels on macOS ARM64 and Windows x86-64, 12/12 paired wins and 30,312/30,312 bit-identical checks](docs/assets/table-simd-kernels.png)
 
-- **Sweeps every vectorized kernel:** Up to **25.5× faster** than LLVM on Apple M4 Pro (`wz_find` 25.5×, `wz_count` 10.7×, `wz_digits` 7.8×) and **12/12 paired wins** on Windows x86-64 (up to **71.4× faster**).
-- **Faster compiles, smaller code:** Builds the 9-kernel library **1.23× faster** than LLVM on Apple M4 Pro (**1.44×** on Windows) with **28% smaller** machine code.
+- **Sweeps vectorized kernels:** Up to **28.2× faster** than LLVM on Apple M4 Pro (`wz_find` 28.2×, `wz_count` 10.3×, `wz_digits` 8.1×, `wz_min_plus` 6.9×) and **12/12 paired wins** across all 7 SIMD kernels on Windows x86-64 (up to **71.4× faster**).
+- **Faster compiles, smaller code:** Builds the 9-kernel library **1.40× faster** than LLVM on Apple M4 Pro (`43.27 ms` vs `60.69 ms`, **1.44×** on Windows) with **11% smaller** machine code.
 - **Bit-exact verification:** Checks all 30,312 edge-case inputs against LLVM 23.1.5 for identical byte output.
 
 ---
@@ -110,10 +110,10 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Cold debug build speed vs. Cargo](docs/assets/bench-cold-debug.png)
 
-![Track A 4-way cold debug build table on Apple M4 Pro and Windows x86-64: Whizzler v2.0.0 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
+![Track A 4-way cold debug build table on Apple M4 Pro: Whizzler v1.0.3 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
 
-- **#1 lowest peak RAM (4/4 sweep):** Uses **475 MB** peak RSS on `helix` cold debug (**62% less** than Cargo's 1,244 MB, **67% less** than Forge's 1,452 MB, **73% less** than Kache's 1,789 MB) and **454 MB** on cold release (**74% less** than Cargo/Forge/Kache's 1.75–1.78 GB).
-- **Faster heavy workspaces with less CPU & disk:** Builds Helix in **17.40 s** (**1.20×** vs Cargo's 20.82 s, **1.60×** vs Kache) using **48% less CPU** than Cargo (**61.6 s** vs 118.3 s) and **31% less APFS disk** (`1.07 GB` vs 1.54 GB), with zero LLVM fallbacks.
+- **4/4 faster than Cargo & `#1` lowest peak RAM:** Beats Cargo across all 4 cold-debug repos (`omp-diff` **1.21 s**, `ripgrep` **3.44 s / 1.20×**, `just` **6.57 s / 1.14×**, `helix` **18.25 s / 1.19×**) while using **519 MB** peak RSS on `helix` (**58% less** than Cargo's 1,237 MB, **64% less** than Forge's 1,447 MB, **71% less** than Kache's 1,800 MB) and **486 MB** on cold release (**72% less** than Cargo/Forge/Kache's 1.73–1.77 GB).
+- **Less CPU & disk on heavy workspaces:** Builds Helix (358 crates) using **47% less CPU** than Cargo (**68.7 s** vs 128.8 s) and **30% less APFS disk** (`1.08 GB` vs 1.54 GB), and builds `just` cold release **3.05× faster** than Cargo (**13.36 s** vs 40.75 s), with zero LLVM fallbacks.
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
 Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md)
