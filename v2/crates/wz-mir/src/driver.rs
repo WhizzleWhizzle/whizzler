@@ -357,6 +357,20 @@ pub trait CodegenEmitter: Send + Sync {
         self.emit_wz_object_with_wzir_and_threads(module, target, opts, wzir, threads)
     }
 
+    /// Same as [`Self::emit_wz_object_with_mono_and_threads`], for callers that already
+    /// ran `demote_available_externally_in_place(&mut module.ir)`.
+    fn emit_wz_object_with_mono_and_threads_demoted(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_and_threads(module, target, opts, wzir, mono, threads)
+    }
+
     fn emit_assembly(
         &self,
         _module: &IrModule,
@@ -594,6 +608,20 @@ impl CodegenEmitter for NoMachineBackendEmitter {
         threads: usize,
     ) -> Result<Vec<u8>, String> {
         self.emit_wz_object_with_wzir_and_threads(module, target, opts, wzir, threads)
+    }
+
+    /// Same as [`Self::emit_wz_object_with_mono_and_threads`], for callers that already
+    /// ran `demote_available_externally_in_place(&mut module.ir)`.
+    fn emit_wz_object_with_mono_and_threads_demoted(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_and_threads(module, target, opts, wzir, mono, threads)
     }
 
     fn emit_assembly(
@@ -1397,6 +1425,7 @@ fn build_object_module_with_meta(
             && !used_set.contains(d.name.as_str())
             && (d.name.starts_with("__wz_str_")
                 || d.name.starts_with("__wz_rodata_")
+                || d.name.starts_with("__wz_lut_")
                 || d.name.starts_with("__wz_typeid_"));
         if used_set.contains(d.name.as_str()) {
             obj.retained_symbols.push(id);
@@ -1939,6 +1968,7 @@ impl Arm64Emitter {
         threads: usize,
         wzir: Option<&[u8]>,
         mono_info: Option<&MonoEmitInfo>,
+        already_demoted: bool,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -1975,7 +2005,22 @@ impl Arm64Emitter {
             })
             .unwrap_or_default();
 
-        let module = demote_available_externally(module);
+        let module = if already_demoted {
+            debug_assert!(
+                !module
+                    .functions
+                    .iter()
+                    .any(|f| f.meta.linkage == IrLinkage::AvailableExternally)
+                    && !module
+                        .aliases
+                        .iter()
+                        .any(|a| a.linkage == IrLinkage::AvailableExternally),
+                "emit_with_debug called with already_demoted=true on undemoted module"
+            );
+            std::borrow::Cow::Borrowed(module)
+        } else {
+            demote_available_externally(module)
+        };
         let module: &IrModule = &module;
         let mono_cache_handle = if mono_info.is_some() && is_mono_cache_enabled() {
             active_content_cache()
@@ -2185,6 +2230,7 @@ impl CodegenEmitter for Arm64Emitter {
             1,
             None,
             None,
+            false,
         )
     }
 
@@ -2228,6 +2274,31 @@ impl CodegenEmitter for Arm64Emitter {
             threads.max(1),
             wzir,
             mono,
+            false,
+        )
+    }
+
+    fn emit_wz_object_with_mono_and_threads_demoted(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        let meta = WzLinkMeta::from_module(module);
+        self.emit_with_debug(
+            &module.ir,
+            &module.extern_data,
+            Some(&module.debug),
+            Some(&meta),
+            target,
+            opts,
+            threads.max(1),
+            wzir,
+            mono,
+            true,
         )
     }
 }
@@ -3421,6 +3492,7 @@ impl X86_64Emitter {
         threads: usize,
         wzir: Option<&[u8]>,
         mono_info: Option<&MonoEmitInfo>,
+        already_demoted: bool,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -3457,7 +3529,22 @@ impl X86_64Emitter {
             })
             .unwrap_or_default();
 
-        let module = demote_available_externally(module);
+        let module = if already_demoted {
+            debug_assert!(
+                !module
+                    .functions
+                    .iter()
+                    .any(|f| f.meta.linkage == IrLinkage::AvailableExternally)
+                    && !module
+                        .aliases
+                        .iter()
+                        .any(|a| a.linkage == IrLinkage::AvailableExternally),
+                "emit_with_debug called with already_demoted=true on undemoted module"
+            );
+            std::borrow::Cow::Borrowed(module)
+        } else {
+            demote_available_externally(module)
+        };
         let module: &IrModule = &module;
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
@@ -3667,6 +3754,7 @@ impl CodegenEmitter for X86_64Emitter {
             1,
             None,
             None,
+            false,
         )
     }
 
@@ -3710,6 +3798,31 @@ impl CodegenEmitter for X86_64Emitter {
             threads.max(1),
             wzir,
             mono,
+            false,
+        )
+    }
+
+    fn emit_wz_object_with_mono_and_threads_demoted(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+    ) -> Result<Vec<u8>, String> {
+        let meta = WzLinkMeta::from_module(module);
+        self.emit_with_debug(
+            &module.ir,
+            &module.extern_data,
+            Some(&module.debug),
+            Some(&meta),
+            target,
+            opts,
+            threads.max(1),
+            wzir,
+            mono,
+            true,
         )
     }
 }
@@ -5200,7 +5313,7 @@ impl WzTargetMachine {
     /// Emission options for a module optimized at `opt_level`.
     pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
         let object_options = ObjectOptions {
-            fold_identical: opt_level.optimize_for_size(),
+            fold_identical: opt_level != OptLevel::None,
             fold_rodata: opt_level.is_optimized(),
             cold_section_split: matches!(
                 opt_level,
@@ -6148,22 +6261,24 @@ fn emit_module_artifacts(
                     let payload = eff_wzir.expect("LazyStubWithWzir always carries WZLT bytes");
                     emit_lazy_stub_object(&module.name, &module.ir.target, payload)
                 }
-                ObjectArtifactKind::NativeWithWzir => emitter.emit_wz_object_with_mono_and_threads(
-                    module,
-                    &module.ir.target,
-                    opts,
-                    eff_wzir,
-                    mono_info.as_ref(),
-                    threads,
-                ),
-                ObjectArtifactKind::NativeOnly => emitter.emit_wz_object_with_mono_and_threads(
-                    module,
-                    &module.ir.target,
-                    opts,
-                    None,
-                    mono_info.as_ref(),
-                    threads,
-                ),
+                ObjectArtifactKind::NativeWithWzir => emitter
+                    .emit_wz_object_with_mono_and_threads_demoted(
+                        module,
+                        &module.ir.target,
+                        opts,
+                        eff_wzir,
+                        mono_info.as_ref(),
+                        threads,
+                    ),
+                ObjectArtifactKind::NativeOnly => emitter
+                    .emit_wz_object_with_mono_and_threads_demoted(
+                        module,
+                        &module.ir.target,
+                        opts,
+                        None,
+                        mono_info.as_ref(),
+                        threads,
+                    ),
             };
             match emit_res {
                 Ok(bytes) => {
@@ -7346,7 +7461,7 @@ fn write_native_object_cached(
     } else {
         None
     };
-    let obj_bytes = emitter.emit_wz_object_with_mono_and_threads(
+    let obj_bytes = emitter.emit_wz_object_with_mono_and_threads_demoted(
         wz_mod,
         &wz_mod.ir.target,
         opts,
@@ -8144,7 +8259,7 @@ fn acquire_codegen_lease(
     cgu_count: usize,
 ) -> Option<wz_runtime::codegen_threads::ThreadLease> {
     if matches!(config.emit_obj, EmitObj::ObjectCode(_))
-        && module_parallel_eligible(module, 24, 4096)
+        && module_parallel_eligible(module, 16, 1024)
     {
         Some(wz_runtime::codegen_threads::acquire_module_threads(
             cgu_count,

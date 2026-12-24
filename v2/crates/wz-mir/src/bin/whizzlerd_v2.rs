@@ -60,8 +60,8 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustc_data_structures::base_n::{CASE_INSENSITIVE, ToBaseN};
 use rustc_driver::{Callbacks, Compilation};
@@ -551,6 +551,7 @@ fn maybe_recycle_worker(
     let initial_rss = current_rss_bytes();
     let action = evaluate_two_tier_rss(initial_rss, soft_rss_bytes, hard_rss_bytes, || {
         reset_daemon_state();
+        clear_delta_abi_cache();
         release_malloc_pages();
         current_rss_bytes()
     });
@@ -1207,6 +1208,209 @@ fn delta_fallback_never_hits_unpruned(reason: Option<&DeltaFallbackReason>) -> b
     )
 }
 
+/// Maximum number of parsed [`DeltaAbiFingerprint`] sidecars retained in RAM.
+const DELTA_ABI_CACHE_CAP: usize = 64;
+/// Minimum age required for a sidecar's mtime before trusting or inserting a cached parse,
+/// preventing stale reads across same-tick overwrites.
+const DELTA_ABI_MTIME_QUIESCENCE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbiFileFingerprint {
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    dev: u64,
+    ino: u64,
+}
+
+impl AbiFileFingerprint {
+    fn capture_with_quiescence(path: &Path, now: SystemTime) -> Option<(Self, bool)> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok();
+        let quiesced = modified
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= DELTA_ABI_MTIME_QUIESCENCE);
+        #[cfg(unix)]
+        let (mtime_ns, ctime_ns, dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+                meta.dev(),
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (mtime_ns, ctime_ns, dev, ino) = {
+            let Some(m) = modified else {
+                return None;
+            };
+            let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) else {
+                return None;
+            };
+            (d.as_nanos() as i128, 0i128, 0u64, 0u64)
+        };
+        Some((
+            Self {
+                len: meta.len(),
+                mtime_ns,
+                ctime_ns,
+                dev,
+                ino,
+            },
+            quiesced,
+        ))
+    }
+}
+
+struct DeltaAbiCacheEntry {
+    fingerprint: AbiFileFingerprint,
+    value: Arc<DeltaAbiFingerprint>,
+    last_used: u64,
+}
+
+struct DeltaAbiCache {
+    cap: usize,
+    next_ticket: u64,
+    entries: HashMap<PathBuf, DeltaAbiCacheEntry>,
+}
+
+impl DeltaAbiCache {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            cap,
+            next_ticket: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn alloc_ticket(&mut self) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        self.next_ticket
+    }
+
+    fn get(&mut self, path: &Path, expected: AbiFileFingerprint) -> Option<Arc<DeltaAbiFingerprint>> {
+        let matched = self
+            .entries
+            .get(path)
+            .is_some_and(|e| e.fingerprint == expected);
+        if !matched {
+            return None;
+        }
+        let ticket = self.alloc_ticket();
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = ticket;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn insert(&mut self, path: PathBuf, fingerprint: AbiFileFingerprint, value: Arc<DeltaAbiFingerprint>) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.entries.len() >= self.cap
+            && !self.entries.contains_key(&path)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        let ticket = self.alloc_ticket();
+        self.entries.insert(
+            path,
+            DeltaAbiCacheEntry {
+                fingerprint,
+                value,
+                last_used: ticket,
+            },
+        );
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.next_ticket = 0;
+    }
+}
+
+static DELTA_ABI_CACHE: OnceLock<Mutex<DeltaAbiCache>> = OnceLock::new();
+
+fn shared_delta_abi_cache() -> &'static Mutex<DeltaAbiCache> {
+    DELTA_ABI_CACHE.get_or_init(|| Mutex::new(DeltaAbiCache::with_capacity(DELTA_ABI_CACHE_CAP)))
+}
+
+fn clear_delta_abi_cache() {
+    shared_delta_abi_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn load_delta_abi_cached_with_now(
+    cache: &Mutex<DeltaAbiCache>,
+    path: &Path,
+    now: SystemTime,
+) -> Result<Arc<DeltaAbiFingerprint>, String> {
+    let canonical = match fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(canon_parent) = fs::canonicalize(parent)
+            {
+                guard.remove(&canon_parent.join(name));
+            }
+            guard.remove(path);
+            drop(guard);
+            return DeltaAbiFingerprint::load_from_path(path).map(Arc::new);
+        }
+    };
+    let Some((pre_fp, pre_quiesced)) = AbiFileFingerprint::capture_with_quiescence(&canonical, now)
+    else {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&canonical);
+        return Err(format!(
+            "baseline sidecar `{}` is missing or unreadable",
+            path.display()
+        ));
+    };
+    if pre_quiesced
+        && let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&canonical, pre_fp)
+    {
+        return Ok(hit);
+    }
+
+    let parsed = Arc::new(DeltaAbiFingerprint::load_from_path(&canonical)?);
+    let post = AbiFileFingerprint::capture_with_quiescence(&canonical, now);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((post_fp, post_quiesced)) = post
+        && pre_fp == post_fp
+        && post_quiesced
+    {
+        guard.insert(canonical, post_fp, Arc::clone(&parsed));
+    } else {
+        guard.remove(&canonical);
+    }
+    Ok(parsed)
+}
+
+fn load_delta_abi_cached(path: &Path) -> Result<Arc<DeltaAbiFingerprint>, String> {
+    load_delta_abi_cached_with_now(shared_delta_abi_cache(), path, SystemTime::now())
+}
+
 /// Resolves the baseline ABI sidecar path for a request that actively asks for a delta.
 fn locate_baseline_sidecar(req: &DaemonRequest, delta_dir: Option<&Path>) -> Option<PathBuf> {
     if req.changed_files.is_empty() {
@@ -1697,15 +1901,84 @@ fn stream_pipe_bounded(mut file: fs::File, tag: u8, sink: LiveFrameSink, max_byt
     }
 }
 
-/// Captures process stdout and stderr during a single serialized in-process rustc invocation
-/// (on Unix via RAII `OwnedFd` `dup`/`pipe`/`dup2`), with panic-safe `Drop` restoration so
-/// FDs never leak and stdio is always restored even across unwinding panics.
+/// Creates an immediately-unlinked temporary file for buffered Unix stdio capture,
+/// avoiding spawning two reader threads and preventing pipe deadlocks on large output.
+/// Falls back to `/tmp` if `TMPDIR` (which may come from `req.env`) is invalid or unwritable.
+#[cfg(unix)]
+fn create_unlinked_temp_file() -> io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let try_dir = |dir: &Path| -> io::Result<fs::File> {
+        let path = dir.join("wz-cap-XXXXXX");
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut template = c_path.into_bytes_with_nul();
+        // SAFETY: `template` is a mutable NUL-terminated buffer ending in `XXXXXX`.
+        let raw = unsafe { libc::mkstemp(template.as_mut_ptr().cast::<libc::c_char>()) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Unlink immediately so the OS reclaims the inode on close even across crashes.
+        // SAFETY: `template` holds the NUL-terminated path created by `mkstemp`.
+        unsafe {
+            libc::unlink(template.as_ptr().cast::<libc::c_char>());
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        // SAFETY: `raw` is a valid newly-owned descriptor returned by `mkstemp`.
+        Ok(unsafe { fs::File::from_raw_fd(raw) })
+    };
+
+    let tmp_dir = std::env::temp_dir();
+    match try_dir(&tmp_dir) {
+        Ok(f) => Ok(f),
+        Err(first_err) => {
+            let fallback = Path::new("/tmp");
+            if tmp_dir == fallback {
+                Err(first_err)
+            } else {
+                try_dir(fallback)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_temp_file_bounded(mut file: fs::File, max_bytes: usize) -> Vec<u8> {
+    use std::io::Seek;
+
+    let len = match file.metadata() {
+        Ok(m) => usize::try_from(m.len()).unwrap_or(usize::MAX),
+        Err(_) => return Vec::new(),
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    if file.seek(io::SeekFrom::Start(0)).is_err() {
+        return Vec::new();
+    }
+    let cap = len.min(max_bytes);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let _ = (&mut file).take(cap as u64).read_to_end(&mut buf);
+    buf
+}
+
+/// Captures process stdout and stderr during a single serialized in-process rustc invocation.
+/// On Unix, buffered capture (`start`) redirects FDs 1 & 2 into unlinked temp files with zero
+/// spawned threads, while live-streaming capture (`start_streaming`) uses pipes and bounded
+/// reader threads. Panic-safe `Drop` always restores original FDs without leaking descriptors.
 #[cfg(unix)]
 struct CapturedStdio {
     saved_stdout: Option<std::os::fd::OwnedFd>,
     saved_stderr: Option<std::os::fd::OwnedFd>,
     out_reader: Option<std::thread::JoinHandle<Vec<u8>>>,
     err_reader: Option<std::thread::JoinHandle<Vec<u8>>>,
+    out_file: Option<fs::File>,
+    err_file: Option<fs::File>,
 }
 
 #[cfg(unix)]
@@ -1748,14 +2021,44 @@ impl CapturedStdio {
     fn start_inner(sink: Option<LiveFrameSink>) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
-        // Flush any buffered Rust stdio bytes BEFORE redirecting FDs 1 & 2.
+        // Flush any buffered Rust and C stdio bytes BEFORE redirecting FDs 1 & 2.
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
+        // SAFETY: `fflush(NULL)` flushes all open C stdio output streams safely.
+        unsafe {
+            libc::fflush(std::ptr::null_mut());
+        }
 
-        // Wrap every descriptor in `OwnedFd` immediately so any error path closes
+        // Wrap every descriptor in `OwnedFd`/`File` immediately so any error path closes
         // all previously opened descriptors automatically with zero FD leaks.
         let saved_stdout = Self::dup_fd(libc::STDOUT_FILENO)?;
         let saved_stderr = Self::dup_fd(libc::STDERR_FILENO)?;
+
+        if sink.is_none()
+            && let (Ok(out_file), Ok(err_file)) =
+                (create_unlinked_temp_file(), create_unlinked_temp_file())
+        {
+            // SAFETY: `out_file` and `err_file` are valid open descriptors.
+            if unsafe { libc::dup2(out_file.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { libc::dup2(err_file.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::dup2(saved_stdout.as_raw_fd(), libc::STDOUT_FILENO);
+                }
+                return Err(err);
+            }
+            return Ok(Self {
+                saved_stdout: Some(saved_stdout),
+                saved_stderr: Some(saved_stderr),
+                out_reader: None,
+                err_reader: None,
+                out_file: Some(out_file),
+                err_file: Some(err_file),
+            });
+        }
+
         let (out_read, out_write) = Self::create_pipe()?;
         let (err_read, err_write) = Self::create_pipe()?;
 
@@ -1783,46 +2086,50 @@ impl CapturedStdio {
             saved_stderr: Some(saved_stderr),
             out_reader: None,
             err_reader: None,
+            out_file: None,
+            err_file: None,
         };
 
         let out_file = fs::File::from(out_read);
         let err_file = fs::File::from(err_read);
+        let out_sink = sink.clone();
 
-        let out_reader = match sink.clone() {
-            Some(s) => std::thread::Builder::new()
-                .name("wz-cap-stdout".to_string())
-                .spawn(move || {
+        let out_reader = std::thread::Builder::new()
+            .name("wz-cap-stdout".to_string())
+            .spawn(move || match out_sink {
+                Some(s) => {
                     stream_pipe_bounded(out_file, b'O', s, MAX_FRAME_BYTES);
                     Vec::new()
-                })?,
-            None => std::thread::Builder::new()
-                .name("wz-cap-stdout".to_string())
-                .spawn(move || read_pipe_bounded(out_file, MAX_FRAME_BYTES))?,
-        };
+                }
+                None => read_pipe_bounded(out_file, MAX_FRAME_BYTES),
+            })?;
         guard.out_reader = Some(out_reader);
 
-        let err_reader = match sink {
-            Some(s) => std::thread::Builder::new()
-                .name("wz-cap-stderr".to_string())
-                .spawn(move || {
+        let err_reader = std::thread::Builder::new()
+            .name("wz-cap-stderr".to_string())
+            .spawn(move || match sink {
+                Some(s) => {
                     stream_pipe_bounded(err_file, b'E', s, MAX_FRAME_BYTES);
                     Vec::new()
-                })?,
-            None => std::thread::Builder::new()
-                .name("wz-cap-stderr".to_string())
-                .spawn(move || read_pipe_bounded(err_file, MAX_FRAME_BYTES))?,
-        };
+                }
+                None => read_pipe_bounded(err_file, MAX_FRAME_BYTES),
+            })?;
         guard.err_reader = Some(err_reader);
 
         Ok(guard)
     }
 
-    fn restore_and_collect(&mut self) -> (Vec<u8>, Vec<u8>) {
+    fn restore_and_collect(&mut self, read_back: bool) -> (Vec<u8>, Vec<u8>) {
         use std::os::fd::AsRawFd;
 
         if self.saved_stdout.is_some() || self.saved_stderr.is_some() {
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
+            // SAFETY: flush C stdio buffers before restoring FDs 1 & 2 so `_IOFBF`
+            // regular-file buffered output never bleeds into the next request.
+            unsafe {
+                libc::fflush(std::ptr::null_mut());
+            }
             if let Some(saved_out) = self.saved_stdout.take() {
                 // SAFETY: `saved_out` is the valid duplicated original stdout FD.
                 unsafe {
@@ -1839,28 +2146,40 @@ impl CapturedStdio {
             }
         }
 
-        let out = self
-            .out_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let err = self
-            .err_reader
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let out = if let Some(h) = self.out_reader.take() {
+            h.join().unwrap_or_default()
+        } else if let Some(f) = self.out_file.take() {
+            if read_back {
+                read_temp_file_bounded(f, MAX_FRAME_BYTES)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let err = if let Some(h) = self.err_reader.take() {
+            h.join().unwrap_or_default()
+        } else if let Some(f) = self.err_file.take() {
+            if read_back {
+                read_temp_file_bounded(f, MAX_FRAME_BYTES)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         (out, err)
     }
 
     fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
-        self.restore_and_collect()
+        self.restore_and_collect(true)
     }
 }
 
 #[cfg(unix)]
 impl Drop for CapturedStdio {
     fn drop(&mut self) {
-        let _ = self.restore_and_collect();
+        let _ = self.restore_and_collect(false);
     }
 }
 
@@ -2134,6 +2453,7 @@ fn execute_compile_request(
 
     if req.reset_caches {
         reset_daemon_state();
+        clear_delta_abi_cache();
     }
     if let Some(mb) = req.ram_cache_mb {
         enable_ram_body_cache(mb.saturating_mul(1024 * 1024));
@@ -2198,10 +2518,9 @@ fn execute_compile_request(
         std::env::var_os("WHIZZLER_HOTEDIT_PRUNE_OFF").as_deref(),
     );
     let baseline_path = locate_baseline_sidecar(&req, delta_dir.as_deref());
-    let preloaded_baseline = baseline_path
+    let preloaded_baseline: Option<Arc<DeltaAbiFingerprint>> = baseline_path
         .as_deref()
-        .filter(|p| p.is_file())
-        .and_then(|p| DeltaAbiFingerprint::load_from_path(p).ok());
+        .and_then(|p| load_delta_abi_cached(p).ok());
     let crate_root_rs = extract_crate_root_rs(&rustc_args);
     let speculative_pruning = !req.prewarm
         && req.prune_untouched
@@ -2227,7 +2546,7 @@ fn execute_compile_request(
         skip_prune_files.insert(root_rs.clone());
     }
 
-    let preloaded_ref = preloaded_baseline.as_ref();
+    let preloaded_ref = preloaded_baseline.as_deref();
     let run_once = |speculative: bool, live_sink: Option<LiveFrameSink>| {
         let pruned_paths = speculative.then(|| Arc::new(Mutex::new(HashSet::new())));
         let mut callbacks = DaemonCallbacks {
@@ -4916,5 +5235,152 @@ mod tests {
         assert!(!args_are_o0(&s(&["rustc", "--target=x86_64-apple-darwin"])));
         assert!(args_are_o0(&s(&["rustc", "--target", "aarch64-apple-darwin"])));
         assert!(args_are_o0(&s(&["rustc", "--target=arm64e-apple-darwin"])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_stdio_buffered_temp_file_handles_empty_large_and_panic_restore() {
+        let _stdio_guard = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        fn fd_identity(fd: libc::c_int) -> (u64, u64) {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::fstat(fd, &mut st) };
+            assert_eq!(rc, 0, "fstat on fd {fd} must succeed");
+            (st.st_dev as u64, st.st_ino as u64)
+        }
+
+        let orig_out_id = fd_identity(libc::STDOUT_FILENO);
+        let orig_err_id = fd_identity(libc::STDERR_FILENO);
+
+        // 1. Empty capture uses unlinked temp files with zero reader threads.
+        let cap = CapturedStdio::start().expect("start buffered capture");
+        assert!(cap.out_reader.is_none());
+        assert!(cap.err_reader.is_none());
+        assert!(cap.out_file.is_some());
+        assert!(cap.err_file.is_some());
+        let (_out, err) = cap.finish();
+        assert!(err.is_empty());
+
+        // 2. Output larger than typical 64 KiB pipe buffers completes without deadlock.
+        let big = vec![b'B'; 256 * 1024];
+        let cap = CapturedStdio::start().expect("start large buffered capture");
+        io::stderr().write_all(&big).expect("write 256 KiB to stderr");
+        let (_out, err) = cap.finish();
+        assert_eq!(err.len(), big.len());
+        assert!(err.iter().all(|&b| b == b'B'));
+
+        // 3. Panic unwind restores original stdout/stderr FDs cleanly.
+        let panicked = std::panic::catch_unwind(|| {
+            let _cap = CapturedStdio::start().expect("start capture before panic");
+            let _ = io::stderr().write_all(b"discarded-on-panic");
+            panic!("simulated panic in buffered capture");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(fd_identity(libc::STDOUT_FILENO), orig_out_id);
+        assert_eq!(fd_identity(libc::STDERR_FILENO), orig_err_id);
+    }
+
+    #[test]
+    fn delta_abi_cache_hits_when_quiesced_and_invalidates_on_change() {
+        use rustc_codegen_whizzler_v2::delta_compile::{
+            BaselineArtifact, DELTA_ABI_SCHEMA_VERSION,
+        };
+
+        fn make_fp(crate_name: &str, artifact_hash: &str) -> DeltaAbiFingerprint {
+            let items = BTreeMap::new();
+            let body_hashes = BTreeMap::new();
+            let inline_dependents = BTreeMap::new();
+            let source_files = BTreeMap::new();
+            let inline_callee_files = std::collections::BTreeSet::new();
+            let target_triple = "aarch64-apple-darwin".to_string();
+            let crate_abi_hash = DeltaAbiFingerprint::compute_crate_abi_hash(
+                DELTA_ABI_SCHEMA_VERSION,
+                crate_name,
+                &target_triple,
+                &items,
+            );
+            let source_files_hash = DeltaAbiFingerprint::compute_source_files_hash(
+                &source_files,
+                &inline_callee_files,
+            );
+            DeltaAbiFingerprint {
+                schema_version: DELTA_ABI_SCHEMA_VERSION,
+                crate_name: crate_name.to_string(),
+                target_triple,
+                crate_abi_hash,
+                items,
+                body_hashes,
+                inline_dependents,
+                source_files,
+                inline_callee_files,
+                source_files_hash,
+                artifacts: vec![BaselineArtifact {
+                    path: PathBuf::from("/ws/target/libdemo.rlib"),
+                    size: 42,
+                    blake3: artifact_hash.to_string(),
+                }],
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wz_delta_abi_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let p1 = dir.join("one.whizzler-abi");
+        let p2 = dir.join("two.whizzler-abi");
+        let p3 = dir.join("three.whizzler-abi");
+
+        make_fp("crate_one", "aa11").save_to_path(&p1).expect("save p1");
+        make_fp("crate_two", "bb22").save_to_path(&p2).expect("save p2");
+        make_fp("crate_three", "cc33").save_to_path(&p3).expect("save p3");
+
+        let cache = Mutex::new(DeltaAbiCache::with_capacity(2));
+        let now = SystemTime::now();
+        let quiesced_now = now + Duration::from_secs(10);
+
+        // Non-quiesced file parses cleanly without populating cache.
+        let unq = load_delta_abi_cached_with_now(&cache, &p1, now).expect("unquiesced load");
+        assert_eq!(unq.crate_name, "crate_one");
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Quiesced load populates cache; second lookup returns the exact same `Arc`.
+        let first = load_delta_abi_cached_with_now(&cache, &p1, quiesced_now).expect("load 1");
+        let second = load_delta_abi_cached_with_now(&cache, &p1, quiesced_now).expect("load 2");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Overwriting the file invalidates the cached `Arc` immediately.
+        make_fp("crate_one", "dd44").save_to_path(&p1).expect("overwrite p1");
+        let updated = load_delta_abi_cached_with_now(&cache, &p1, now).expect("reload p1");
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert_eq!(updated.artifacts[0].blake3, "dd44");
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        // Capacity eviction drops the least-recently-used entry.
+        let _ = load_delta_abi_cached_with_now(&cache, &p1, quiesced_now).expect("cache p1");
+        let _ = load_delta_abi_cached_with_now(&cache, &p2, quiesced_now).expect("cache p2");
+        let _ = load_delta_abi_cached_with_now(&cache, &p1, quiesced_now).expect("touch p1");
+        let _ = load_delta_abi_cached_with_now(&cache, &p3, quiesced_now).expect("cache p3");
+        let canon1 = fs::canonicalize(&p1).expect("canon p1");
+        let canon2 = fs::canonicalize(&p2).expect("canon p2");
+        let canon3 = fs::canonicalize(&p3).expect("canon p3");
+        {
+            let guard = cache.lock().unwrap();
+            assert_eq!(guard.entries.len(), 2);
+            assert!(guard.entries.contains_key(&canon1));
+            assert!(!guard.entries.contains_key(&canon2));
+            assert!(guard.entries.contains_key(&canon3));
+        }
+
+        // Removing a file evicts it from the cache and fails closed.
+        fs::remove_file(&p3).expect("remove p3");
+        assert!(load_delta_abi_cached_with_now(&cache, &p3, quiesced_now).is_err());
+        assert!(!cache.lock().unwrap().entries.contains_key(&canon3));
+
+        // Clearing drops all remaining entries.
+        cache.lock().unwrap().clear();
+        assert!(cache.lock().unwrap().entries.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

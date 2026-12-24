@@ -1881,18 +1881,6 @@ impl DedupEncoder {
         self.buf.extend_from_slice(b);
     }
 
-    fn opt_level(&mut self, level: OptLevel) {
-        let tag = match level {
-            OptLevel::None => 0u8,
-            OptLevel::Less => 1,
-            OptLevel::Default => 2,
-            OptLevel::Aggressive => 3,
-            OptLevel::Size => 4,
-            OptLevel::MinSize => 5,
-        };
-        self.u8(tag);
-    }
-
     fn visibility(&mut self, vis: Visibility) {
         let tag = match vis {
             Visibility::Default => 0u8,
@@ -2230,15 +2218,12 @@ fn canonicalize_func_for_dedup(
 ) -> Option<Vec<u8>> {
     let mut enc = DedupEncoder::new();
 
-    // 1. Exact signature, metadata (ignoring only `linkage`), alignment, param deref, param flags.
+    // 1. Exact signature, metadata (ignoring only `linkage` and optimization/inlining hints),
+    //    alignment, param deref, param flags.
     enc.signature(&func.sig);
-    enc.opt_level(func.meta.opt_level);
     enc.calling_conv(func.meta.calling_conv);
     enc.cpu_features(func.meta.target_features);
     enc.bool(func.meta.cold);
-    enc.bool(func.meta.inline_hint);
-    enc.bool(func.meta.no_inline);
-    enc.bool(func.meta.always_inline);
     enc.visibility(func.meta.visibility);
     enc.bool(func.meta.address_significant);
     match func.meta.personality {

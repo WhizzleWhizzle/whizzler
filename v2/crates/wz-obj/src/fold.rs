@@ -681,6 +681,8 @@ fn hash_itanium_lsda(h: &mut blake3::Hasher, lsda: Option<&ItaniumLsda>, self_id
             for entry in &l.type_table {
                 hash_opt_sym(h, *entry, self_id);
             }
+            h.update(&(l.filter_table.len() as u64).to_le_bytes());
+            h.update(&l.filter_table);
         }
     }
 }

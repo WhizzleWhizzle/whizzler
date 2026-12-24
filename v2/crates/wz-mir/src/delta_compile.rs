@@ -2306,7 +2306,7 @@ fn verify_untouched_sources_and_deps<'tcx>(
         if changed.contains(p) {
             continue;
         }
-        let current_digest = match hash_file(p) {
+        let current_digest = match crate::pruning_loader::cached_file_blake3_or_hash(p) {
             Ok((sz, h)) => format!("{sz}:{h}"),
             Err(_) => "absent".to_string(),
         };

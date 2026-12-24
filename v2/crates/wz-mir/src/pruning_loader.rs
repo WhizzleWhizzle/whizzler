@@ -61,32 +61,50 @@ pub fn snapshot_vault_stats() -> VaultStats {
 /// Upper bound on total UTF-8 byte weight held in the process-wide source vault (32 MiB).
 const MAX_VAULT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Minimum age required for a file's mtime before caching or trusting a cached BLAKE3
+/// digest, protecting against same-tick overwrites on filesystems with coarse timestamps.
+const BLAKE3_MTIME_QUIESCENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Metadata snapshot used to confirm that a cached source file still matches disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileFingerprint {
     modified: Option<SystemTime>,
     byte_len: u64,
-    /// On Unix, `(ino, ctime, ctime_nsec)` detects rename-over replacements whose
-    /// size and mtime match the previous file. Non-Unix targets store zeroes.
-    unix_identity: (u64, i64, i64),
+    /// On Unix, `(dev, ino, mtime_ns, ctime_ns)` detects cross-device replacements,
+    /// rename-over replacements, and sub-tick metadata updates. Non-Unix targets store zeroes.
+    unix_identity: (u64, u64, i128, i128),
 }
 
 impl FileFingerprint {
-    fn capture(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
+    fn from_meta(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         let unix_identity = {
             use std::os::unix::fs::MetadataExt;
-            (meta.ino(), meta.ctime(), meta.ctime_nsec())
+            let mtime_ns =
+                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            let ctime_ns =
+                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            (meta.dev(), meta.ino(), mtime_ns, ctime_ns)
         };
         #[cfg(not(unix))]
-        let unix_identity = (0, 0, 0);
+        let unix_identity = (0, 0, 0, 0);
 
-        Some(Self {
+        Self {
             modified: meta.modified().ok(),
             byte_len: meta.len(),
             unix_identity,
-        })
+        }
+    }
+
+    fn capture(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_meta(&meta))
+    }
+
+    fn is_quiesced(&self, now: SystemTime) -> bool {
+        self.modified
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= BLAKE3_MTIME_QUIESCENCE)
     }
 }
 
@@ -94,6 +112,8 @@ struct VaultEntry {
     fingerprint: FileFingerprint,
     verbatim: Option<sync::Arc<str>>,
     pruned: Option<sync::Arc<str>>,
+    /// Lazily cached lowercase BLAKE3 hex digest for a quiesced `fingerprint`.
+    blake3: Option<sync::Arc<str>>,
     /// `true` once `prune_rust_bodies` ran on this fingerprint (`pruned: None` then means
     /// the file had no eligible bodies to prune, so callers should use `verbatim`).
     prune_computed: bool,
@@ -105,10 +125,15 @@ struct VaultEntry {
 }
 
 impl VaultEntry {
-    fn compute_weight(verbatim: &Option<sync::Arc<str>>, pruned: &Option<sync::Arc<str>>) -> usize {
+    fn compute_weight(
+        verbatim: &Option<sync::Arc<str>>,
+        pruned: &Option<sync::Arc<str>>,
+        blake3: &Option<sync::Arc<str>>,
+    ) -> usize {
         let v = verbatim.as_ref().map_or(0, |s| s.len());
         let p = pruned.as_ref().map_or(0, |s| s.len());
-        v.saturating_add(p).max(1)
+        let b = blake3.as_ref().map_or(0, |s| s.len());
+        v.saturating_add(p).saturating_add(b).max(1)
     }
 }
 
@@ -163,6 +188,16 @@ impl SourceVault {
         if let Some(removed) = self.by_path.remove(path) {
             self.recency.remove(&removed.indexed_ticket);
             self.used_bytes = self.used_bytes.saturating_sub(removed.weight);
+        }
+    }
+
+    fn evict_if_stale(&mut self, path: &Path, current: &FileFingerprint) {
+        if self
+            .by_path
+            .get(path)
+            .is_some_and(|entry| &entry.fingerprint != current)
+        {
+            self.evict_path(path);
         }
     }
 
@@ -227,6 +262,18 @@ impl SourceVault {
         PrunedSlot::Miss
     }
 
+    /// Read-lock fast path for a cached BLAKE3 digest matching `expected`.
+    fn get_blake3(&self, path: &Path, expected: &FileFingerprint) -> Option<(u64, String)> {
+        let entry = self.by_path.get(path)?;
+        if &entry.fingerprint != expected {
+            return None;
+        }
+        let digest = entry.blake3.as_ref()?;
+        let ticket = self.alloc_ticket();
+        entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
+        Some((expected.byte_len, digest.as_ref().to_owned()))
+    }
+
     #[cfg(test)]
     fn retrieve(&mut self, path: &Path, expected: &FileFingerprint) -> Option<sync::Arc<str>> {
         if let Some(arc) = self.get_arc(path, expected) {
@@ -238,25 +285,33 @@ impl SourceVault {
 
     fn record(&mut self, path: PathBuf, fingerprint: FileFingerprint, text: impl Into<sync::Arc<str>>) {
         let text: sync::Arc<str> = text.into();
-        // Preserve a matching pruned slot if one is already cached for the same fingerprint.
-        let preserved_pruned = match self.by_path.get(&path) {
-            Some(entry) if entry.fingerprint == fingerprint && entry.prune_computed => {
-                (true, entry.pruned.clone())
-            }
-            _ => (false, None),
+        // Preserve matching pruned/blake3 slots if already cached for the same fingerprint.
+        let (preserved_pruned, preserved_blake3) = match self.by_path.get(&path) {
+            Some(entry) if entry.fingerprint == fingerprint => (
+                (entry.prune_computed, entry.pruned.clone()),
+                entry.blake3.clone(),
+            ),
+            _ => ((false, None), None),
         };
         self.evict_path(&path);
 
         let verbatim = Some(text);
         let (prune_computed, pruned) = {
-            let total = VaultEntry::compute_weight(&verbatim, &preserved_pruned.1);
+            let total = VaultEntry::compute_weight(&verbatim, &preserved_pruned.1, &None);
             if total <= self.cap_bytes {
                 preserved_pruned
             } else {
                 (false, None)
             }
         };
-        let weight = VaultEntry::compute_weight(&verbatim, &pruned);
+        let blake3 = if VaultEntry::compute_weight(&verbatim, &pruned, &preserved_blake3)
+            <= self.cap_bytes
+        {
+            preserved_blake3
+        } else {
+            None
+        };
+        let weight = VaultEntry::compute_weight(&verbatim, &pruned, &blake3);
         if weight > self.cap_bytes {
             return;
         }
@@ -272,6 +327,7 @@ impl SourceVault {
                 fingerprint,
                 verbatim,
                 pruned,
+                blake3,
                 prune_computed,
                 weight,
                 ticket: sync::atomic::AtomicU64::new(ticket),
@@ -287,11 +343,15 @@ impl SourceVault {
         verbatim: sync::Arc<str>,
         pruned: Option<sync::Arc<str>>,
     ) {
+        let preserved_blake3 = match self.by_path.get(&path) {
+            Some(entry) if entry.fingerprint == fingerprint => entry.blake3.clone(),
+            _ => None,
+        };
         self.evict_path(&path);
 
         let verbatim_opt = Some(verbatim);
-        let (keep_verbatim, weight) = {
-            let both = VaultEntry::compute_weight(&verbatim_opt, &pruned);
+        let (keep_verbatim, mut weight) = {
+            let both = VaultEntry::compute_weight(&verbatim_opt, &pruned, &None);
             if both <= self.cap_bytes {
                 (verbatim_opt, both)
             } else if let Some(ref p) = pruned {
@@ -305,6 +365,14 @@ impl SourceVault {
                 return;
             }
         };
+        let blake3 = if VaultEntry::compute_weight(&keep_verbatim, &pruned, &preserved_blake3)
+            <= self.cap_bytes
+        {
+            weight = VaultEntry::compute_weight(&keep_verbatim, &pruned, &preserved_blake3);
+            preserved_blake3
+        } else {
+            None
+        };
 
         self.evict_for_weight(weight);
 
@@ -317,7 +385,55 @@ impl SourceVault {
                 fingerprint,
                 verbatim: keep_verbatim,
                 pruned,
+                blake3,
                 prune_computed: true,
+                weight,
+                ticket: sync::atomic::AtomicU64::new(ticket),
+                indexed_ticket: ticket,
+            },
+        );
+    }
+
+    fn record_blake3(&mut self, path: PathBuf, fingerprint: FileFingerprint, blake3_hex: &str) {
+        let blake3_arc: sync::Arc<str> = sync::Arc::from(blake3_hex);
+        let blake3_opt = Some(blake3_arc);
+
+        let (verbatim, pruned, prune_computed) = match self.by_path.get(&path) {
+            Some(entry) if entry.fingerprint == fingerprint => {
+                if entry.blake3.is_some() {
+                    let ticket = self.alloc_ticket();
+                    entry.ticket.fetch_max(ticket, sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                let combined =
+                    VaultEntry::compute_weight(&entry.verbatim, &entry.pruned, &blake3_opt);
+                if combined > self.cap_bytes {
+                    // Keep existing verbatim/pruned slots intact rather than evicting them.
+                    return;
+                }
+                (entry.verbatim.clone(), entry.pruned.clone(), entry.prune_computed)
+            }
+            _ => (None, None, false),
+        };
+        self.evict_path(&path);
+
+        let weight = VaultEntry::compute_weight(&verbatim, &pruned, &blake3_opt);
+        if weight > self.cap_bytes {
+            return;
+        }
+        self.evict_for_weight(weight);
+
+        let ticket = self.alloc_ticket();
+        self.recency.insert(ticket, path.clone());
+        self.used_bytes = self.used_bytes.saturating_add(weight);
+        self.by_path.insert(
+            path,
+            VaultEntry {
+                fingerprint,
+                verbatim,
+                pruned,
+                blake3: blake3_opt,
+                prune_computed,
                 weight,
                 ticket: sync::atomic::AtomicU64::new(ticket),
                 indexed_ticket: ticket,
@@ -343,6 +459,108 @@ fn write_unpoisoned(lock: &sync::RwLock<SourceVault>) -> sync::RwLockWriteGuard<
 /// Drops every entry from the process-wide source vault.
 pub fn clear_prune_cache() {
     write_unpoisoned(shared_vault()).clear();
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn cached_file_blake3_with_now(
+    vault: &sync::RwLock<SourceVault>,
+    path: &Path,
+    now: SystemTime,
+) -> Option<(u64, String)> {
+    let canonical = canonicalize_best_effort(path);
+    let fp = FileFingerprint::capture(&canonical)?;
+    if !fp.is_quiesced(now) {
+        return None;
+    }
+    read_unpoisoned(vault).get_blake3(&canonical, &fp)
+}
+
+/// Returns the cached `(size, blake3_hex)` for `path` if the process-wide vault holds a
+/// quiesced entry whose exact metadata fingerprint `(len, mtime_ns, ctime_ns, dev, ino)`
+/// still matches disk. Returns `None` fail-closed on any miss, mismatch, or recent mtime.
+pub fn cached_file_blake3(path: &Path) -> Option<(u64, String)> {
+    cached_file_blake3_with_now(shared_vault(), path, SystemTime::now())
+}
+
+fn cached_file_blake3_or_hash_with_now(
+    vault: &sync::RwLock<SourceVault>,
+    path: &Path,
+    now: SystemTime,
+) -> Result<(u64, String), String> {
+    let canonical = canonicalize_best_effort(path);
+    let pre_fp = match FileFingerprint::capture(&canonical) {
+        Some(fp) => fp,
+        None => {
+            let mut guard = write_unpoisoned(vault);
+            guard.evict_path(&canonical);
+            if canonical != path {
+                guard.evict_path(path);
+            }
+            return Err(format!(
+                "failed to stat baseline artifact `{}`",
+                path.display()
+            ));
+        }
+    };
+    let pre_quiesced = pre_fp.is_quiesced(now);
+    if pre_quiesced
+        && let Some(hit) = read_unpoisoned(vault).get_blake3(&canonical, &pre_fp)
+    {
+        return Ok(hit);
+    }
+
+    let mut f = match fs::File::open(&canonical) {
+        Ok(file) => file,
+        Err(e) => {
+            write_unpoisoned(vault).evict_path(&canonical);
+            return Err(format!(
+                "failed to open baseline artifact `{}`: {e}",
+                path.display()
+            ));
+        }
+    };
+    let mut hasher = blake3::Hasher::new();
+    let size = io::copy(&mut f, &mut hasher).map_err(|e| {
+        format!(
+            "failed to hash baseline artifact `{}`: {e}",
+            path.display()
+        )
+    })?;
+    let digest = hasher.finalize().to_hex().to_string();
+
+    let post_fp = FileFingerprint::capture(&canonical);
+    if let Some(after) = post_fp
+        && pre_fp == after
+        && size == after.byte_len
+    {
+        if after.is_quiesced(now) {
+            write_unpoisoned(vault).record_blake3(canonical, after, &digest);
+        } else {
+            write_unpoisoned(vault).evict_if_stale(&canonical, &after);
+        }
+    } else {
+        write_unpoisoned(vault).evict_path(&canonical);
+    }
+
+    Ok((size, digest))
+}
+
+/// Returns `(size, blake3_hex)` for `path`, serving a verified quiesced entry from the
+/// process-wide [`SourceVault`] when possible and falling back fail-closed to a streaming
+/// BLAKE3 read otherwise.
+pub fn cached_file_blake3_or_hash(path: &Path) -> Result<(u64, String), String> {
+    cached_file_blake3_or_hash_with_now(shared_vault(), path, SystemTime::now())
 }
 
 pub(crate) const PRUNED_FILE_ALLOW_ATTR: &str = "#![allow(dead_code,unused_variables,unused_imports,unused_mut,unused_assignments,unreachable_code,unreachable_patterns,unused_unsafe)]\n";
@@ -1386,10 +1604,11 @@ mod tests {
     }
 
     fn synthetic_fp(secs: u64, byte_len: u64, ino: u64) -> FileFingerprint {
+        let ns = i128::from(secs) * 1_000_000_000;
         FileFingerprint {
             modified: Some(UNIX_EPOCH + Duration::from_secs(secs)),
             byte_len,
-            unix_identity: (ino, secs as i64, 0),
+            unix_identity: (0, ino, ns, ns),
         }
     }
 
@@ -1918,5 +2137,87 @@ pub fn plain_ok(x: u64) -> u64 {
                 "nested LocalDefId body `{kept}` must stay unpruned:\n{pruned}"
             );
         }
+    }
+
+    #[test]
+    fn cached_file_blake3_hits_when_quiesced_and_invalidates_on_change() {
+        let dir = EphemeralDir::new("blake3_cache");
+        let file = dir.0.join("stable.rs");
+        let v1 = "pub fn stable(x: u64) -> u64 { x.wrapping_add(1) }\n";
+        let v2 = "pub fn stable(x: u64) -> u64 { x.wrapping_add(2) }\n";
+        fs::write(&file, v1).expect("write v1");
+        let canon = fs::canonicalize(&file).expect("canonicalize stable.rs");
+        let expected_v1 = (v1.len() as u64, blake3::hash(v1.as_bytes()).to_hex().to_string());
+        let expected_v2 = (v2.len() as u64, blake3::hash(v2.as_bytes()).to_hex().to_string());
+
+        let vault = RwLock::new(SourceVault::with_capacity(64 * 1024));
+        let now = SystemTime::now();
+        let quiesced_now = now + Duration::from_secs(10);
+
+        // Non-quiesced mtime fails closed: neither reads from nor populates the cache.
+        assert_eq!(cached_file_blake3_with_now(&vault, &file, now), None);
+        assert_eq!(
+            cached_file_blake3_or_hash_with_now(&vault, &file, now).expect("unquiesced hash"),
+            expected_v1
+        );
+        assert!(read_unpoisoned(&vault).by_path.is_empty());
+
+        // Seed verbatim text for the same fingerprint and confirm blake3 coexists with it.
+        let fp_v1 = FileFingerprint::capture(&canon).expect("fp v1");
+        write_unpoisoned(&vault).record(canon.clone(), fp_v1, v1);
+
+        // Quiesced miss computes and caches BLAKE3 while preserving verbatim text.
+        assert_eq!(cached_file_blake3_with_now(&vault, &file, quiesced_now), None);
+        assert_eq!(
+            cached_file_blake3_or_hash_with_now(&vault, &file, quiesced_now).expect("quiesced hash"),
+            expected_v1
+        );
+        assert_eq!(
+            cached_file_blake3_with_now(&vault, &file, quiesced_now),
+            Some(expected_v1.clone())
+        );
+        assert_eq!(
+            read_unpoisoned(&vault).get_arc(&canon, &fp_v1).as_deref(),
+            Some(v1)
+        );
+
+        // Re-recording verbatim for the same fingerprint preserves the cached BLAKE3 digest.
+        write_unpoisoned(&vault).record(canon.clone(), fp_v1, v1);
+        assert_eq!(
+            cached_file_blake3_with_now(&vault, &file, quiesced_now),
+            Some(expected_v1)
+        );
+
+        // Same-length overwrite invalidates the cached digest immediately (mtime/ctime changed).
+        fs::write(&file, v2).expect("write v2");
+        assert_eq!(cached_file_blake3_with_now(&vault, &file, quiesced_now), None);
+        assert_eq!(
+            cached_file_blake3_or_hash_with_now(&vault, &file, now).expect("rehash v2"),
+            expected_v2
+        );
+        assert!(
+            !read_unpoisoned(&vault).by_path.contains_key(&canon),
+            "stale entry must be evicted after overwrite"
+        );
+
+        // Public helpers against the process-wide vault with a backdated quiesced file.
+        let _guard = GLOBAL_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_prune_cache();
+        let f = fs::File::options().write(true).open(&file).expect("open for set_modified");
+        f.set_modified(SystemTime::now() - Duration::from_secs(10))
+            .expect("backdate mtime");
+        drop(f);
+        assert_eq!(cached_file_blake3(&file), None);
+        assert_eq!(cached_file_blake3_or_hash(&file).expect("global hash"), expected_v2);
+        assert_eq!(cached_file_blake3(&file), Some(expected_v2));
+
+        // Deletion fails closed and evicts the entry.
+        fs::remove_file(&file).expect("remove file");
+        assert_eq!(cached_file_blake3(&file), None);
+        assert!(cached_file_blake3_or_hash(&file).is_err());
+        assert!(!read_unpoisoned(shared_vault()).by_path.contains_key(&canon));
+        clear_prune_cache();
     }
 }
