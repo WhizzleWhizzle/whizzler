@@ -99,6 +99,7 @@ impl ModulePass for SwitchLutPass {
                                 if obj.section == DataSection::Rodata
                                     && !obj.writable
                                     && obj.relocs.is_empty()
+                                    && matches!(obj.linkage, Linkage::Internal | Linkage::Private)
                                 {
                                     let hash = *blake3::hash(&obj.bytes).as_bytes();
                                     map.entry(hash).or_default().push(obj.id);
@@ -956,6 +957,7 @@ fn intern_rodata_lut(
                 && obj.section == DataSection::Rodata
                 && !obj.writable
                 && obj.relocs.is_empty()
+                && matches!(obj.linkage, Linkage::Internal | Linkage::Private)
                 && obj.bytes == bytes
             {
                 if obj.align < align {

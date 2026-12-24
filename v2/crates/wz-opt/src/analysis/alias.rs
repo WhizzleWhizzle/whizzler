@@ -1579,7 +1579,8 @@ pub fn compute_module_effects_with_extern_nounwind(
             Some(kind @ (AllocatorKind::Alloc | AllocatorKind::AllocZeroed)) => FnEffectSummary {
                 readnone: false,
                 readonly: false,
-                nounwind: false,
+                // Rust declares `__rust_alloc` / `__rust_alloc_zeroed` with `#[rustc_nounwind]`.
+                nounwind: true,
                 willreturn: false,
                 nocapture_params: vec![false; ext.sig.params.len()],
                 param_write_end: vec![None; ext.sig.params.len()],
@@ -1593,7 +1594,8 @@ pub fn compute_module_effects_with_extern_nounwind(
                 FnEffectSummary {
                     readnone: false,
                     readonly: false,
-                    nounwind: false,
+                    // Rust declares `__rust_dealloc` / `__rust_realloc` with `#[rustc_nounwind]`.
+                    nounwind: true,
                     willreturn: false,
                     nocapture_params: nocap,
                     param_write_end: vec![None; ext.sig.params.len()],
@@ -3541,8 +3543,9 @@ mod tests {
         assert_eq!(effects[&shim_fn].alloc_kind, Some(AllocatorKind::NoAllocShimMarker));
         assert!(effects[&shim_fn].readnone && effects[&shim_fn].nounwind && effects[&shim_fn].willreturn);
         assert_eq!(effects[&alloc_fn].alloc_kind, Some(AllocatorKind::Alloc));
-        assert!(!effects[&alloc_fn].willreturn && !effects[&alloc_fn].readonly);
+        assert!(effects[&alloc_fn].nounwind && !effects[&alloc_fn].willreturn && !effects[&alloc_fn].readonly);
         assert_eq!(effects[&dealloc_fn].alloc_kind, Some(AllocatorKind::Dealloc));
+        assert!(effects[&dealloc_fn].nounwind);
         assert_eq!(effects[&dealloc_fn].nocapture_params, vec![true, false, false]);
 
         let func = module.defined_func(caller).unwrap();

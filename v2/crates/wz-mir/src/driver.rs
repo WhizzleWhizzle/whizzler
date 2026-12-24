@@ -92,10 +92,12 @@ use crate::cx::{WzCodegenCx, WzModule};
 use crate::debuginfo::{COVERAGE_UNSUPPORTED_MSG, DebugUnitInfo};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
-    LtoInputModule, WzThinData, compute_cross_partition_refs, gc_dead_module_items,
-    import_thin_functions, internalize_partition_module, internalize_thin_module_with_keep,
-    is_object_member_name, merge_lto_modules, module_inst_weight, parse_ar_members,
-    partition_modules_balanced_disambiguated, select_reachable_modules,
+    LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_identical_functions,
+    gc_dead_module_items, import_immutable_rodata_into_partitions, import_thin_functions,
+    internalize_partition_module, internalize_thin_module_with_keep, is_object_member_name,
+    merge_lto_modules, module_inst_weight, parse_ar_members,
+    partition_modules_balanced_disambiguated, recompute_partitions_extern_nounwind,
+    select_reachable_modules, select_reachable_modules_with_dedup,
 };
 use crate::pre_lto::{
     ModuleSymbolSummary, WzModuleBuffer, WzModuleMeta, WzSymbolSummary, decode_wzlt_bundle_full,
@@ -792,14 +794,15 @@ impl WzIrObjectEmitter {
     }
 }
 
-/// Demotes `AvailableExternally` function definitions (kept alive through `wz-opt`
-/// solely for cross-CGU inlining) into external declarations in place and GCs any
-/// unreachable ThinLTO helper clones so they are never compiled or emitted as duplicate
-/// definitions in the output object file.
+/// Demotes `AvailableExternally` function definitions and aliases (kept alive through
+/// `wz-opt` solely for cross-CGU inlining) into external declarations in place and GCs
+/// any unreachable ThinLTO helper clones, while keeping `AvailableExternally` `.rodata`
+/// `DataObject` bytes intact so late passes (`ScanUnrollPass`, `InstCombinePass`,
+/// `ByteReductionsPass`, `GvnPass`) can optimize against them before backend emission.
 ///
 /// `FuncId` indices in `module.func_index` are preserved in place so no IR operands
 /// or data relocations need to be rewritten.
-fn demote_available_externally_in_place(module: &mut IrModule) {
+fn demote_available_externally_funcs_in_place(module: &mut IrModule) {
     let has_avail_fn = module
         .functions
         .iter()
@@ -853,6 +856,20 @@ fn demote_available_externally_in_place(module: &mut IrModule) {
     }
     if has_thin_clones {
         crate::lto::gc_unreachable_thin_clones(module);
+    }
+}
+
+/// Demotes all `AvailableExternally` functions, aliases, and `.rodata` `DataObject`s
+/// into external declarations in place and GCs any unreachable ThinLTO helper clones
+/// so zero duplicate definitions are ever emitted into the output object file.
+fn demote_available_externally_in_place(module: &mut IrModule) {
+    demote_available_externally_funcs_in_place(module);
+    for d in &mut module.data_objects {
+        if d.linkage == IrLinkage::AvailableExternally {
+            d.bytes.clear();
+            d.relocs.clear();
+            d.linkage = IrLinkage::External;
+        }
     }
 }
 
@@ -961,12 +978,17 @@ fn demote_available_externally<'a>(module: &'a IrModule) -> std::borrow::Cow<'a,
         .aliases
         .iter()
         .any(|a| a.linkage == IrLinkage::AvailableExternally);
+    let has_avail_data = module
+        .data_objects
+        .iter()
+        .any(|d| d.linkage == IrLinkage::AvailableExternally);
     let has_thin_clones = module
         .functions
         .iter()
         .any(|f| f.name.starts_with(crate::lto::THIN_CLONED_FN_PREFIX));
     if !has_avail_fn
         && !has_avail_alias
+        && !has_avail_data
         && (!has_thin_clones || !has_unreachable_thin_clones(module))
     {
         return std::borrow::Cow::Borrowed(module);
@@ -2089,7 +2111,11 @@ impl Arm64Emitter {
                     && !module
                         .aliases
                         .iter()
-                        .any(|a| a.linkage == IrLinkage::AvailableExternally),
+                        .any(|a| a.linkage == IrLinkage::AvailableExternally)
+                    && !module
+                        .data_objects
+                        .iter()
+                        .any(|d| d.linkage == IrLinkage::AvailableExternally),
                 "emit_with_debug called with already_demoted=true on undemoted module"
             );
             std::borrow::Cow::Borrowed(module)
@@ -3613,7 +3639,11 @@ impl X86_64Emitter {
                     && !module
                         .aliases
                         .iter()
-                        .any(|a| a.linkage == IrLinkage::AvailableExternally),
+                        .any(|a| a.linkage == IrLinkage::AvailableExternally)
+                    && !module
+                        .data_objects
+                        .iter()
+                        .any(|d| d.linkage == IrLinkage::AvailableExternally),
                 "emit_with_debug called with already_demoted=true on undemoted module"
             );
             std::borrow::Cow::Borrowed(module)
@@ -7315,16 +7345,25 @@ fn materialize_cross_crate_lto(
     let t_reach = std::time::Instant::now();
     let input_mods = lto_inputs.len();
     let input_funcs: usize = lto_inputs.iter().map(|m| m.ir.functions.len()).sum();
-    let mut reachable = select_reachable_modules(lto_inputs, &external_roots);
-    let total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
     let mode = lto_mode_opt.unwrap_or(WzLtoMode::Auto);
     let opts = tm.emit_options(tm.opt_level);
+    // Defer cross-module Rust function dedup when `optimize_pre_lto` is enabled so dead
+    // functions are stripped first and identical post-opt helpers (`RawVec::drop`,
+    // `Vec::drop`, `drop_glue`, `fmt`) collapse together before ThinLTO partitioning.
+    let mut reachable = select_reachable_modules_with_dedup(
+        lto_inputs,
+        &external_roots,
+        tm.opt_level == OptLevel::None,
+    );
+    let mut total_live_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
     let reach_ms = t_reach.elapsed().as_millis();
     // Lazy `.rlib`s and deferred local CGUs skip pre-LTO canonicalization so unreachable
     // upstream functions incur zero optimizer work. Run lean pre-LTO canonicalization in
     // parallel strictly over live unoptimized modules (skipping modules that already set
     // `WZLT_FLAG_PRE_LTO_DONE` during rlib compilation).
     let mut pre_opt_skipped = 0usize;
+    let mut dedup_removed = 0usize;
+    let mut dedup_ms = 0u128;
     if !reachable.is_empty() && tm.opt_level != OptLevel::None {
         let mut already_done: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
         let mut need_pre_opt: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
@@ -7383,10 +7422,14 @@ fn materialize_cross_crate_lto(
         }
         already_done.sort_by_key(|(i, _)| *i);
         reachable = already_done.into_iter().map(|(_, im)| im).collect();
+        let t_dedup = std::time::Instant::now();
+        dedup_removed = dedup_identical_functions(&mut reachable);
+        dedup_ms = t_dedup.elapsed().as_millis();
+        total_live_funcs = reachable.iter().map(|m| m.ir.functions.len()).sum();
     }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms}",
         reachable.len(),
         external_roots.len(),
     ));
@@ -7415,13 +7458,13 @@ fn materialize_cross_crate_lto(
         let fat_threads = num_cpus.clamp(1, 16);
         tm.optimize_module_post_lto_early_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
             .map_err(|e| format!("FatLTO early optimization failed: {e}"))?;
-        demote_available_externally_in_place(&mut wz_mod.ir);
-        let mut mid_meta = WzModuleMeta::from_module(&wz_mod);
+        demote_available_externally_funcs_in_place(&mut wz_mod.ir);
+        let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
         gc_dead_module_items(&mut wz_mod.ir, &mut mid_meta, Some(&external_roots));
         mid_meta.apply_to(&mut wz_mod);
         tm.optimize_module_post_lto_late_with_threads(&mut wz_mod, tm.opt_level, fat_threads)
             .map_err(|e| format!("FatLTO late optimization failed: {e}"))?;
-        let mut post_meta = WzModuleMeta::from_module(&wz_mod);
+        let mut post_meta = WzModuleMeta::take_from_module(&mut wz_mod);
         gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
         post_meta.apply_to(&mut wz_mod);
 
@@ -8183,11 +8226,34 @@ fn emit_partitions_parallel(
         }
     }
 
+    // Phase A2: import small immutable reloc-free `.rodata` objects (e.g. 256-byte LUTs
+    // such as `serde_json::ser::ESCAPE`) across partitions as `AvailableExternally` so
+    // `ScanUnrollPass`, `InstCombinePass`, `ByteReductionsPass`, and `GvnPass` see their
+    // constant bytes during post-LTO optimization (cleared back to empty `External`
+    // declarations right before backend object emission).
+    if thin_ctx.is_some() && tm.opt_level != OptLevel::None && n >= 2 {
+        import_immutable_rodata_into_partitions(&mut partitions);
+    }
+
     // Phase B: schedule owned partitions largest-first onto a dynamic work-stealing pool
     // leased through cross-process codegen tokens so heavy partitions start immediately
     // at t=0 without oversubscribing concurrent link steps. As workers retire when the
     // queue drains, remaining heavy tail partitions dynamically receive more intra-partition
     // threads (clamped to `1..=8`, bounded by `total_budget / active_workers`).
+    //
+    // When optimizing across multiple ThinLTO partitions, split Phase B into:
+    //   B1: internalize + `early` opt + demote `AvailableExternally` funcs (keeping
+    //       `.rodata` bytes intact for `late`) + mid-LTO GC,
+    //   B1.5: recompute `extern_nounwind` over the actual post-`early` partitions so
+    //       newly collapsed `Invoke`s propagate `nounwind` to callers in `late`,
+    //   B2: `late` opt + post-LTO GC + full `AvailableExternally` demotion + object emit.
+    struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
+    impl Drop for ActiveWorkerGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, AtomicOrdering::Release);
+        }
+    }
+
     let mut work_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = partitions
         .into_iter()
         .enumerate()
@@ -8198,8 +8264,100 @@ fn emit_partitions_parallel(
         .collect();
     work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
+    let post_early_nounwind: Option<Arc<FxHashSet<String>>>;
+    let ready_for_emit: Vec<(usize, usize, IrModule, WzModuleMeta)> =
+        if tm.opt_level != OptLevel::None {
+            let pre_early_nounwind = thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
+            let pending_early = Mutex::new(
+                work_items
+                    .into_iter()
+                    .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
+                    .collect::<VecDeque<_>>(),
+            );
+            let active_workers = AtomicUsize::new(worker_count);
+            let early_done: Mutex<Vec<(usize, Result<(IrModule, WzModuleMeta), String>)>> =
+                Mutex::new(Vec::with_capacity(n));
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| {
+                        let _guard = ActiveWorkerGuard(&active_workers);
+                        loop {
+                            let next_item = pending_early
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .pop_front();
+                            let Some((orig_idx, mut ir, meta)) = next_item else {
+                                break;
+                            };
+                            let active = active_workers.load(AtomicOrdering::Acquire).max(1);
+                            let intra_threads = (total_budget / active).clamp(1, 8);
+                            let part_name = format!("{krate}.{prefix}{orig_idx}");
+                            let res = (|| -> Result<(IrModule, WzModuleMeta), String> {
+                                if let Some((thin_data, roots, cross_refs)) = thin_ctx {
+                                    internalize_partition_module(
+                                        &mut ir,
+                                        &meta,
+                                        roots,
+                                        &thin_data.keep_external,
+                                        cross_refs,
+                                    );
+                                }
+                                let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
+                                meta.apply_to(&mut wz_mod);
+                                tm.optimize_module_post_lto_early_with_extern_nounwind(
+                                    &mut wz_mod,
+                                    tm.opt_level,
+                                    intra_threads,
+                                    pre_early_nounwind.clone(),
+                                )
+                                .map_err(|e| {
+                                    format!("partition `{part_name}` early optimization failed: {e}")
+                                })?;
+                                demote_available_externally_funcs_in_place(&mut wz_mod.ir);
+                                let mut mid_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+                                gc_dead_module_items(
+                                    &mut wz_mod.ir,
+                                    &mut mid_meta,
+                                    exact_roots_post_dce,
+                                );
+                                Ok((wz_mod.ir, mid_meta))
+                            })();
+                            early_done
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((orig_idx, res));
+                        }
+                    });
+                }
+            });
+            let mut early_pairs = early_done.into_inner().unwrap_or_else(|e| e.into_inner());
+            early_pairs.sort_by_key(|(orig_idx, _)| *orig_idx);
+            let mut post_early: Vec<(IrModule, WzModuleMeta)> = Vec::with_capacity(n);
+            for (_, res) in early_pairs {
+                post_early.push(res?);
+            }
+            post_early_nounwind = if thin_ctx.is_some() && n >= 2 {
+                recompute_partitions_extern_nounwind(&post_early, &[], 8)
+            } else {
+                pre_early_nounwind
+            };
+            let mut items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_early
+                .into_iter()
+                .enumerate()
+                .map(|(orig_idx, (ir, meta))| {
+                    let weight = module_inst_weight(&ir);
+                    (weight, orig_idx, ir, meta)
+                })
+                .collect();
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            items
+        } else {
+            post_early_nounwind = None;
+            work_items
+        };
+
     let pending = Mutex::new(
-        work_items
+        ready_for_emit
             .into_iter()
             .map(|(_, orig_idx, ir, meta)| (orig_idx, ir, meta))
             .collect::<VecDeque<_>>(),
@@ -8207,13 +8365,6 @@ fn emit_partitions_parallel(
     let active_workers = AtomicUsize::new(worker_count);
     let completed: Mutex<Vec<(usize, Result<CompiledModule, String>)>> =
         Mutex::new(Vec::with_capacity(n));
-
-    struct ActiveWorkerGuard<'a>(&'a AtomicUsize);
-    impl Drop for ActiveWorkerGuard<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, AtomicOrdering::Release);
-        }
-    }
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
@@ -8224,7 +8375,7 @@ fn emit_partitions_parallel(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .pop_front();
-                    let Some((orig_idx, mut ir, meta)) = next_item else {
+                    let Some((orig_idx, ir, meta)) = next_item else {
                         break;
                     };
                     let active = active_workers.load(AtomicOrdering::Acquire).max(1);
@@ -8232,47 +8383,19 @@ fn emit_partitions_parallel(
                     let part_name = format!("{krate}.{prefix}{orig_idx}");
                     let out_path = outputs.temp_path_for_cgu(OutputType::Object, &part_name);
                     let res = (|| -> Result<CompiledModule, String> {
-                        if let Some((thin_data, roots, cross_refs)) = thin_ctx {
-                            internalize_partition_module(
-                                &mut ir,
-                                &meta,
-                                roots,
-                                &thin_data.keep_external,
-                                cross_refs,
-                            );
-                        }
                         let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
                         meta.apply_to(&mut wz_mod);
                         if tm.opt_level != OptLevel::None {
-                            let extern_nounwind =
-                                thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
-                            tm.optimize_module_post_lto_early_with_extern_nounwind(
-                                &mut wz_mod,
-                                tm.opt_level,
-                                intra_threads,
-                                extern_nounwind.clone(),
-                            )
-                            .map_err(|e| {
-                                format!("partition `{part_name}` early optimization failed: {e}")
-                            })?;
-                            demote_available_externally_in_place(&mut wz_mod.ir);
-                            let mut mid_meta = WzModuleMeta::from_module(&wz_mod);
-                            gc_dead_module_items(
-                                &mut wz_mod.ir,
-                                &mut mid_meta,
-                                exact_roots_post_dce,
-                            );
-                            mid_meta.apply_to(&mut wz_mod);
                             tm.optimize_module_post_lto_late_with_extern_nounwind(
                                 &mut wz_mod,
                                 tm.opt_level,
                                 intra_threads,
-                                extern_nounwind,
+                                post_early_nounwind.clone(),
                             )
                             .map_err(|e| {
                                 format!("partition `{part_name}` late optimization failed: {e}")
                             })?;
-                            let mut post_meta = WzModuleMeta::from_module(&wz_mod);
+                            let mut post_meta = WzModuleMeta::take_from_module(&mut wz_mod);
                             gc_dead_module_items(
                                 &mut wz_mod.ir,
                                 &mut post_meta,
@@ -10400,5 +10523,141 @@ mod tests {
 
         assert_eq!(ka, kb, "partition name must not perturb object cache key");
         assert_ne!(ka, kc, "metadata change must invalidate object cache key");
+    }
+
+    #[test]
+    fn demote_available_externally_preserves_rodata_until_emit_and_clears_bytes() {
+        use wz_ir::{CallingConv, ModuleBuilder, Signature, TypeId};
+
+        let target = host_target();
+        let sig = Signature::new(vec![], vec![TypeId::I64], CallingConv::C);
+        let mut mb = ModuleBuilder::new(target);
+
+        let escape_bytes: Vec<u8> = (0u8..=255).collect();
+        let esc_did = mb.add_data("ESCAPE", 16, IrDataSection::Rodata, escape_bytes.clone());
+        mb.module_mut().data_objects[esc_did.index()].linkage = IrLinkage::AvailableExternally;
+
+        let thin_clone_fid = mb.declare_function_sig(
+            format!("{}0_1_0", crate::lto::THIN_CLONED_FN_PREFIX),
+            sig.clone(),
+        );
+        mb.module_mut()
+            .defined_func_mut(thin_clone_fid)
+            .unwrap()
+            .meta
+            .linkage = IrLinkage::Internal;
+        {
+            let mut fb = mb.build_function(thin_clone_fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c = fb.const_int(TypeId::I64, 1);
+            fb.ret(&[c]);
+            fb.finish();
+        }
+
+        let avail_fid = mb.declare_function_sig("avail_fn", sig.clone());
+        mb.module_mut()
+            .defined_func_mut(avail_fid)
+            .unwrap()
+            .meta
+            .linkage = IrLinkage::AvailableExternally;
+        {
+            let mut fb = mb.build_function(avail_fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r = fb.call(thin_clone_fid, &[], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let entry_fid = mb.declare_function_sig("entry", sig);
+        {
+            let mut fb = mb.build_function(entry_fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p = fb.addr_of_data(esc_did);
+            let b = fb.load(p, TypeId::I8, 1);
+            let ext = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            fb.ret(&[ext]);
+            fb.finish();
+        }
+        mb.add_alias(
+            "avail_alias",
+            entry_fid,
+            IrLinkage::AvailableExternally,
+            IrVisibility::Default,
+        );
+
+        let mut ir = mb.finish();
+        verify_module(&ir).expect("initial module must verify");
+
+        // 1. Mid-LTO demotion drops AvailableExternally funcs/aliases + unreachable thin clones
+        //    while retaining AvailableExternally `.rodata` bytes for late passes.
+        demote_available_externally_funcs_in_place(&mut ir);
+        verify_module(&ir).expect("post-func-demote module must verify");
+        assert!(ir.functions.iter().all(|f| f.name != "avail_fn"));
+        assert!(
+            !ir.functions
+                .iter()
+                .any(|f| f.name.starts_with(crate::lto::THIN_CLONED_FN_PREFIX))
+        );
+        assert!(ir.aliases.is_empty());
+        assert_eq!(
+            ir.data_objects[esc_did.index()].linkage,
+            IrLinkage::AvailableExternally
+        );
+        assert_eq!(ir.data_objects[esc_did.index()].bytes, escape_bytes);
+
+        // 2. Non-mutating `demote_available_externally` detects `has_avail_data` and clears bytes
+        //    only in the returned owned clone.
+        let demoted_cow = demote_available_externally(&ir);
+        assert!(matches!(demoted_cow, std::borrow::Cow::Owned(_)));
+        assert!(demoted_cow.data_objects[esc_did.index()].bytes.is_empty());
+        assert!(demoted_cow.data_objects[esc_did.index()].relocs.is_empty());
+        assert_eq!(
+            demoted_cow.data_objects[esc_did.index()].linkage,
+            IrLinkage::External
+        );
+        assert_eq!(ir.data_objects[esc_did.index()].bytes.len(), 256);
+
+        // 3. Pre-emission `demote_available_externally_in_place` clears bytes and emits ESCAPE
+        //    strictly as an undefined external symbol (zero duplicate `.rodata`).
+        demote_available_externally_in_place(&mut ir);
+        verify_module(&ir).expect("post-full-demote module must verify");
+        assert!(ir.data_objects[esc_did.index()].bytes.is_empty());
+        assert!(ir.data_objects[esc_did.index()].relocs.is_empty());
+        assert_eq!(
+            ir.data_objects[esc_did.index()].linkage,
+            IrLinkage::External
+        );
+        assert!(matches!(
+            demote_available_externally(&ir),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let mut ext_data = FxHashSet::default();
+        ext_data.insert(esc_did);
+        let obj = WzIrObjectEmitter::build_object_module_with_externs(
+            &ir,
+            &ext_data,
+            &target,
+            &EmitOptions::default(),
+        )
+        .expect("object build with demoted ESCAPE must succeed");
+        assert!(obj.data.iter().all(|d| d.symbol.name != "ESCAPE"));
+        assert!(obj.extern_symbols.iter().any(|s| s.name == "ESCAPE"));
+
+        // 4. `WzModuleMeta::take_from_module` moves side tables out without cloning.
+        let mut wz_mod = WzModule::from_ir("meta_take_test".to_owned(), ir);
+        wz_mod.extern_data.insert(esc_did);
+        wz_mod.used_symbols.push("entry".to_owned());
+        let taken = WzModuleMeta::take_from_module(&mut wz_mod);
+        assert!(wz_mod.extern_data.is_empty());
+        assert!(wz_mod.used_symbols.is_empty());
+        assert!(taken.extern_data.contains(&esc_did));
+        assert_eq!(taken.used_symbols, vec!["entry".to_owned()]);
+        taken.apply_to(&mut wz_mod);
+        assert!(wz_mod.extern_data.contains(&esc_did));
+        assert_eq!(wz_mod.used_symbols, vec!["entry".to_owned()]);
     }
 }

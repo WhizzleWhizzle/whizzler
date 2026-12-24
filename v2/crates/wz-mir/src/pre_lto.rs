@@ -53,6 +53,27 @@ impl WzModuleMeta {
         out
     }
 
+    /// Moves all side-table metadata out of `module` in place without cloning its
+    /// hash tables or vectors (pair with [`Self::apply_to`] after in-place passes
+    /// such as `gc_dead_module_items`).
+    pub fn take_from_module(module: &mut WzModule) -> Self {
+        let is_deferred_lazy = module.ir.global_asm.is_empty()
+            && module
+                .target_machine
+                .as_ref()
+                .is_some_and(|tm| tm.lazy_rlib || tm.defer_local_codegen);
+        Self {
+            module_name: module.name.clone(),
+            extern_data: std::mem::take(&mut module.extern_data),
+            fn_link_sections: std::mem::take(&mut module.fn_link_sections),
+            data_link_sections: std::mem::take(&mut module.data_link_sections),
+            fn_aligns: std::mem::take(&mut module.fn_aligns),
+            data_aliases: std::mem::take(&mut module.data_aliases),
+            used_symbols: std::mem::take(&mut module.used_symbols),
+            pre_lto_optimized: module.pre_lto_only && !is_deferred_lazy,
+        }
+    }
+
     fn new_from_tables(
         name: &str,
         extern_data: &FxHashSet<DataId>,
@@ -253,7 +274,10 @@ impl ModuleSymbolSummary {
         for entry in &ir.func_index {
             match *entry {
                 FuncEntry::Defined(fi) => {
-                    defined_funcs.push(ir.functions[fi as usize].name.clone());
+                    let f = &ir.functions[fi as usize];
+                    if f.meta.linkage != Linkage::AvailableExternally {
+                        defined_funcs.push(f.name.clone());
+                    }
                 }
                 FuncEntry::Extern(ei) => {
                     extern_funcs.push(ir.extern_funcs[ei as usize].name.clone());
