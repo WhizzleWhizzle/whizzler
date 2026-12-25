@@ -31,15 +31,53 @@ pub fn splices_on(host: &str) -> bool {
 
 /// The redirect for a dev executable unit; `None` means "link normally".
 pub fn redirect_for(shape: &UnitShape<'_>) -> Option<LinkerRedirect> {
+    let env = crate::envplan::child::ConductorEnv::inherit();
+    redirect_for_with_ld64(shape, &env, None)
+}
+
+/// Like [`redirect_for`], coordinating direct macOS `ld64` linking when `direct_ld64`
+/// carries a validated `ld` path from `direct_macos_ld64_eligible`.
+pub(crate) fn redirect_for_with_ld64(
+    shape: &UnitShape<'_>,
+    env: &crate::envplan::child::ConductorEnv,
+    direct_ld64: Option<&Path>,
+) -> Option<LinkerRedirect> {
     if !shape.dev_exe || shape.user_linker || shape.opt || shape.stripped || shape.target != shape.host || !splices_on(shape.host) {
         return None;
     }
-    let env = crate::envplan::child::ConductorEnv::inherit();
-    if wz_runtime::conductor::env_registry::flag_is_on(env.get(names::SPLICE_OFF)) {
+    let splice_off = match env.get(names::SPLICE_OFF) {
+        Some(v) => wz_runtime::conductor::env_registry::flag_is_on(Some(v)),
+        None => wz_runtime::conductor::env_registry::flag_is_on(std::env::var_os(names::SPLICE_OFF).as_deref()),
+    };
+    if splice_off {
         return None;
     }
     let self_exe = std::env::current_exe().and_then(std::fs::canonicalize).ok()?;
-    let real = locate_real_linker(shape.host, &env, &self_exe)?;
+    if shape.host.contains("-apple-")
+        && let Some(ld) = direct_ld64
+    {
+        let rustc_args = vec![
+            format!("-Clinker={}", self_exe.to_str()?),
+            "-Clinker-flavor=ld".to_string(),
+            "-Clink-arg=-headerpad".to_string(),
+            "-Clink-arg=0x200".to_string(),
+        ];
+        return Some(LinkerRedirect {
+            rustc_args,
+            env: vec![
+                (OsString::from(names::ROLE_LINK), OsString::from("1")),
+                (OsString::from(names::REAL_LINKER), ld.to_path_buf().into_os_string()),
+            ],
+        });
+    }
+    let inherited;
+    let search_env = if env.get(names::PATH).is_some() {
+        env
+    } else {
+        inherited = crate::envplan::child::ConductorEnv::inherit();
+        &inherited
+    };
+    let real = locate_real_linker(shape.host, search_env, &self_exe)?;
     let mut rustc_args = vec![format!("-Clinker={}", self_exe.to_str()?)];
     if shape.host.contains("-apple-") {
         rustc_args.push("-Clink-arg=-Wl,-headerpad,0x200".to_string());
@@ -601,5 +639,45 @@ mod harness_ticket_tests {
             ..LinkLine::default()
         };
         assert!(!links_rust_test_crate(&line_without_test));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn splice_redirect_with_direct_ld64_sets_real_linker_and_raw_headerpad() {
+        use crate::envplan::child::ConductorEnv;
+
+        let shape = UnitShape {
+            target: "aarch64-apple-darwin",
+            host: "aarch64-apple-darwin",
+            dev_exe: true,
+            user_linker: false,
+            opt: false,
+            stripped: false,
+        };
+        let ld = Path::new("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld");
+        let env = ConductorEnv::default();
+
+        let redirect = redirect_for_with_ld64(&shape, &env, Some(ld)).expect("direct ld64 splice redirect");
+        assert!(redirect.rustc_args.iter().any(|a| a.starts_with("-Clinker=")));
+        assert!(redirect.rustc_args.contains(&"-Clinker-flavor=ld".to_string()));
+        assert!(!redirect.rustc_args.iter().any(|a| a.contains("-syslibroot") || a.contains("-lSystem")), "{:?}", redirect.rustc_args);
+        let hp_idx = redirect
+            .rustc_args
+            .iter()
+            .position(|a| a == "-Clink-arg=-headerpad")
+            .expect("raw -headerpad");
+        assert_eq!(redirect.rustc_args.get(hp_idx + 1).map(String::as_str), Some("-Clink-arg=0x200"));
+        assert!(!redirect.rustc_args.iter().any(|a| a.contains("-Wl,")), "{:?}", redirect.rustc_args);
+        assert!(redirect.env.contains(&(OsString::from(names::ROLE_LINK), OsString::from("1"))));
+        assert!(redirect.env.contains(&(OsString::from(names::REAL_LINKER), ld.as_os_str().to_os_string())));
+
+        // When `direct_ld64` is `None`, falls back to `cc` + `-Wl,-headerpad,0x200`.
+        let fallback = redirect_for_with_ld64(&shape, &env, None).expect("fallback cc splice redirect");
+        assert!(fallback.rustc_args.contains(&"-Clink-arg=-Wl,-headerpad,0x200".to_string()));
+        assert!(!fallback.rustc_args.contains(&"-Clinker-flavor=ld".to_string()));
+
+        // `WHIZZLER_SPLICE_OFF=1` disables splice redirect even when direct ld64 is eligible.
+        let off_env = ConductorEnv::from_text_pairs(&[(names::SPLICE_OFF, "1")]);
+        assert!(redirect_for_with_ld64(&shape, &off_env, Some(ld)).is_none());
     }
 }

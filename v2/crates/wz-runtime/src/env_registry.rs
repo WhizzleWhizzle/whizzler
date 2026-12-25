@@ -463,6 +463,12 @@ const STANDARD_VARS: &[EnvSpec] = &[
         disables_lto_object_cache: false,
         description: "Driver-resolved macOS Xcode/CLT clang path bypassing xcrun and cc-alias",
     },
+    EnvSpec {
+        name: "__WHIZZLER_MACOS_LD",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Driver-resolved macOS Xcode/CLT ld64 path bypassing clang driver overhead",
+    },
 ];
 
 /// Backing storage for `conductor::env_registry::REGISTRY`, projected from [`WHIZZLER_VARS`].
@@ -951,6 +957,9 @@ mod tests {
         assert_eq!(class_of("__WHIZZLER_MACOS_LINKER"), Some(EnvClass::CacheKeyNeutral));
         assert!(!affects_codegen("__WHIZZLER_MACOS_LINKER"));
         assert!(!disables_lto_object_cache("__WHIZZLER_MACOS_LINKER"));
+        assert_eq!(class_of("__WHIZZLER_MACOS_LD"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("__WHIZZLER_MACOS_LD"));
+        assert!(!disables_lto_object_cache("__WHIZZLER_MACOS_LD"));
         assert!(!affects_codegen("UNREGISTERED_VAR"));
         assert_eq!(lookup("UNREGISTERED_VAR"), None);
 
