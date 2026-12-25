@@ -554,6 +554,27 @@ pub enum VecBinOp {
     Udot,
 }
 
+/// Advanced SIMD vector-by-indexed-element operations.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VecIndexedOp {
+    /// `mul vD.{4h,8h,2s,4s}, vN.{4h,8h,2s,4s}, vM.{h,s}[idx]`.
+    Mul,
+    /// `mla vD.{4h,8h,2s,4s}, vN.{4h,8h,2s,4s}, vM.{h,s}[idx]`.
+    Mla,
+    /// `mls vD.{4h,8h,2s,4s}, vN.{4h,8h,2s,4s}, vM.{h,s}[idx]`.
+    Mls,
+    /// `sqdmulh vD.{4h,8h,2s,4s}, vN.{4h,8h,2s,4s}, vM.{h,s}[idx]`.
+    Sqdmulh,
+    /// `sqrdmulh vD.{4h,8h,2s,4s}, vN.{4h,8h,2s,4s}, vM.{h,s}[idx]`.
+    Sqrdmulh,
+    /// `fmul vD.{2s,4s,2d}, vN.{2s,4s,2d}, vM.{s,d}[idx]`.
+    Fmul,
+    /// `fmla vD.{2s,4s,2d}, vN.{2s,4s,2d}, vM.{s,d}[idx]`.
+    Fmla,
+    /// `fmls vD.{2s,4s,2d}, vN.{2s,4s,2d}, vM.{s,d}[idx]`.
+    Fmls,
+}
+
 /// Advanced SIMD two-register miscellaneous operations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum VecUnOp {
@@ -1077,6 +1098,16 @@ pub enum A64Inst {
         rd: VReg,
         rn: VReg,
         rm: VReg,
+    },
+    /// Vector by indexed element (`vD.<arr>, vN.<arr>, vM.<e>[index]`).
+    /// Note: `.4h`/`.8h` integer forms restrict `rm` to `v0..=v15`.
+    VecIndexed {
+        op: VecIndexedOp,
+        arr: VArr,
+        rd: VReg,
+        rn: VReg,
+        rm: VReg,
+        index: u8,
     },
     /// Two-register vector op.
     VecUnary {

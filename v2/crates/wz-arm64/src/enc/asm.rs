@@ -2163,6 +2163,59 @@ impl Assembler {
             }
             false
         };
+        let try_rewrite_zero_use = |w: u32, r: usize| -> Option<u32> {
+            let rd = (w & 0x1F) as usize;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            // Unsigned-offset int store `str{b,h,w,x} r, [rn, #imm]`
+            if (w & 0x3FC0_0000) == 0x3900_0000 && rd == r && rn != r {
+                return Some((w & !0x1F) | 31);
+            }
+            // Unscaled / pre-index / post-index int store `st{u}r{b,h,w,x} r, [rn, #simm9]`
+            if (w & 0x3FE0_0000) == 0x3800_0000
+                && matches!((w >> 10) & 3, 0 | 1 | 3)
+                && rd == r
+                && rn != r
+            {
+                return Some((w & !0x1F) | 31);
+            }
+            // Offset / pre-index / post-index `stp {w,x} rt, rt2, [rn, #imm]`
+            if matches!(w & 0x7FC0_0000, 0x2900_0000 | 0x2880_0000 | 0x2980_0000) && rn != r {
+                let rt2 = ((w >> 10) & 0x1F) as usize;
+                if rd == r || rt2 == r {
+                    let mut out = w;
+                    if rd == r {
+                        out = (out & !0x1F) | 31;
+                    }
+                    if rt2 == r {
+                        out = (out & !(0x1F << 10)) | (31 << 10);
+                    }
+                    return Some(out);
+                }
+            }
+            // Shifted-reg `cmp {w,x} rN, r` (LSL #0) -> `cmp {w,x} rN, #0`.
+            if (w & 0x7FE0_FC1F) == 0x6B00_001F
+                && rn < 31
+                && rn != r
+                && ((w >> 16) & 0x1F) as usize == r
+            {
+                return Some((w & 0x8000_0000) | 0x7100_001F | ((rn as u32) << 5));
+            }
+            // Conditional select `csel/csinc/csinv/csneg {w,x} rD, rN, rM, cond`.
+            if (w & 0x3FE0_0800) == 0x1A80_0000 {
+                let rm = ((w >> 16) & 0x1F) as usize;
+                if rn == r || rm == r {
+                    let mut out = w;
+                    if rn == r {
+                        out = (out & !(0x1F << 5)) | (31 << 5);
+                    }
+                    if rm == r {
+                        out = (out & !(0x1F << 16)) | (31 << 16);
+                    }
+                    return Some(out);
+                }
+            }
+            None
+        };
 
         // Zero-overhead fast pre-scan.
         let mut maybe_edit = false;
@@ -2362,17 +2415,57 @@ impl Assembler {
                 i += 2;
                 continue;
             }
-            // 4. Dead `mov r, #0` immediately before `str zr, [...]` / `stp zr, zr, [...]`.
-            if i + 1 < n
-                && let Item::Word(w_mov) = self.items[i]
+            // 4. `mov r, #0` followed (within 0..=4 words) by zero-replaceable uses
+            //    (`str`/`stur`/`stp`/`cmp`/`csel`) or dead before `str zr` / `stp zr, zr`.
+            if let Item::Word(w_mov) = self.items[i]
                 && let Some(rd) = is_mov_zero(w_mov)
-                && let Item::Word(w_str) = self.items[i + 1]
-                && is_store_zr_no_use(w_str, rd)
-                && reg_dead_at(&self.items, i + 2, rd, 12)
             {
-                changed = true;
-                i += 1;
-                continue;
+                if i + 1 < n
+                    && let Item::Word(w_str) = self.items[i + 1]
+                    && is_store_zr_no_use(w_str, rd)
+                    && reg_dead_at(&self.items, i + 2, rd, 12)
+                {
+                    changed = true;
+                    i += 1;
+                    continue;
+                }
+                let mut k = i + 1;
+                let limit = (i + 9).min(n);
+                let mut rewrote_any = false;
+                let mut last_rw = i;
+                let mut dead_after = false;
+                while k < limit {
+                    let Item::Word(wk) = self.items[k] else {
+                        break;
+                    };
+                    if let Some(new_wk) = try_rewrite_zero_use(wk, rd) {
+                        if matches!(word_gpr_effect(new_wk, rd), RegEffect::Read) {
+                            break;
+                        }
+                        self.items[k] = Item::Word(new_wk);
+                        rewrote_any = true;
+                        last_rw = k;
+                        changed = true;
+                        if matches!(word_gpr_effect(new_wk, rd), RegEffect::Kill) {
+                            dead_after = true;
+                            break;
+                        }
+                        k += 1;
+                        continue;
+                    }
+                    match word_gpr_effect(wk, rd) {
+                        RegEffect::None => k += 1,
+                        RegEffect::Kill => {
+                            dead_after = true;
+                            break;
+                        }
+                        RegEffect::Read | RegEffect::Unknown => break,
+                    }
+                }
+                if rewrote_any && (dead_after || reg_dead_at(&self.items, last_rw + 1, rd, 16)) {
+                    i += 1;
+                    continue;
+                }
             }
             // 5. Same-slot `[sp, #off]` store immediately followed by load.
             if i + 1 < n
@@ -2568,6 +2661,12 @@ impl Assembler {
         let and_1_x_base = encode(
             &A64Inst::logic_imm(LogicImmOp::And, Size::X, Gpr::new(0), Gpr::new(0), 1).unwrap(),
         );
+        let tst_1_w_base = encode(
+            &A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, Gpr::new(0), 1).unwrap(),
+        );
+        let tst_1_x_base = encode(
+            &A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, Gpr::new(0), 1).unwrap(),
+        );
         let decode_sxt_b_h = |w: u32| -> Option<(u8, bool, usize, usize)> {
             let rd = (w & 0x1F) as usize;
             let rn = ((w >> 5) & 0x1F) as usize;
@@ -2619,12 +2718,26 @@ impl Assembler {
             }
             None
         };
+        let is_tst_1 = |w: u32| -> Option<(Size, usize)> {
+            let m = w & 0xFFFF_FC1F;
+            if m == tst_1_w_base {
+                let rn = ((w >> 5) & 0x1F) as usize;
+                return (rn < 31).then_some((Size::W, rn));
+            }
+            if m == tst_1_x_base {
+                let rn = ((w >> 5) & 0x1F) as usize;
+                return (rn < 31).then_some((Size::X, rn));
+            }
+            None
+        };
         // Fast pre-scan: exit immediately when nothing can match.
         let has_cand = self.items.iter().any(|it| match *it {
             Item::Word(w) => {
                 decode_sxt_b_h(w).is_some()
                     || is_and_1(w).is_some()
+                    || is_tst_1(w).is_some()
                     || is_mov_w_self(w).is_some()
+                    || is_mov_x_self(w)
             }
             _ => false,
         });
@@ -2673,13 +2786,17 @@ impl Assembler {
             if rd >= 31 {
                 return;
             }
+            let is_ubfx_1bit = ((w & 0xFFC0_0000) == 0x5300_0000
+                && ((w >> 16) & 0x3F) == ((w >> 10) & 0x3F)
+                && ((w >> 16) & 0x3F) < 32)
+                || ((w & 0xFFC0_0000) == 0xD340_0000
+                    && ((w >> 16) & 0x3F) == ((w >> 10) & 0x3F));
             let produces_bool = (w & 0x7FFF_FFC0) == 0x5280_0000 // movz w/x, #0|#1
                 || (w & 0x7FFF_FFE0) == 0x2A1F_03E0              // mov w/x, zr
-                || ((w & 0x7FFF_0FE0) == 0x1A9F_07E0 && ((w >> 12) & 0xF) < 14) // cset w/x
+                || ((w & 0x7FFF_0FE0) == 0x1A9F_07E0 && ((w >> 12) & 0xF) < 14) // cset/csinc w/x, zr, zr
                 || (w & 0xFFFF_FC00) == and_1_w_base             // and w, _, #1
                 || (w & 0xFFFF_FC00) == and_1_x_base             // and x, _, #1
-                || (w & 0xFFFF_FC00) == 0x531F_7C00              // lsr w, _, #31
-                || (w & 0xFFFF_FC00) == 0xD37F_FC00;             // lsr x, _, #63
+                || is_ubfx_1bit;                                 // ubfx w/x, _, #lsb, #1 (incl. lsr #31/#63)
             if produces_bool {
                 *bool_mask |= 1u32 << rd;
                 return;
@@ -2845,17 +2962,68 @@ impl Assembler {
                     _ => {}
                 }
             }
-            // 4. Redundant `and wD/xD, rD, #1` when `rD` is already `0 | 1`.
+            // 4. `tst rN, #1; b.eq/b.ne L` on known `{0,1}` reg -> `cbz/cbnz rN, L`.
+            if i + 1 < n
+                && let Item::Word(w_tst) = self.items[i]
+                && let Some((size, rn)) = is_tst_1(w_tst)
+                && ((bool_mask >> rn) & 1) != 0
+                && let Item::Branch {
+                    kind: BranchKind::BCond(bcond @ (Cond::Eq | Cond::Ne)),
+                    target,
+                } = self.items[i + 1]
+                && flags_dead_at(&self.items, i + 2, 16)
+                && lbl_idx
+                    .get(target.0 as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|tidx| flags_dead_at(&self.items, tidx, 16))
+            {
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                }
+                new_items.push(Item::Branch {
+                    kind: BranchKind::Cbz {
+                        nonzero: bcond == Cond::Ne,
+                        size,
+                        rt: Gpr::new(rn as u8),
+                    },
+                    target,
+                });
+                bool_mask = 0;
+                zext32_mask = 0;
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // 5. Redundant `and wD/xD, rN, #1` when `rN` is already `{0,1}` (drop if `rd == rn`,
+            //    else simplify to `mov wD, wN`).
             if let Item::Word(w) = self.items[i] {
                 if let Some((rd, rn)) = is_and_1(w)
-                    && rd == rn
                     && ((bool_mask >> rn) & 1) != 0
                 {
+                    if rd == rn {
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    let mov_w = encode(&A64Inst::mov(
+                        Size::W,
+                        Gpr::new(rd as u8),
+                        Gpr::new(rn as u8),
+                    ));
+                    update_masks(mov_w, &mut bool_mask, &mut zext32_mask);
+                    new_items.push(Item::Word(mov_w));
                     changed = true;
                     i += 1;
                     continue;
                 }
-                // 5. Redundant `mov wD, wD` when upper 32 bits of `xD` are already zeroed.
+                // 6. Drop stray `mov xD, xD`.
+                if is_mov_x_self(w) {
+                    changed = true;
+                    i += 1;
+                    continue;
+                }
+                // 7. Redundant `mov wD, wD` when upper 32 bits of `xD` are already zeroed.
                 if let Some(target) = is_mov_w_self(w) {
                     if ((zext32_mask >> target) & 1) != 0 {
                         changed = true;
@@ -5454,5 +5622,158 @@ mod debug_anchor_tests {
         assert_eq!(out_d.code.len(), 16, "adrp; add; mov x10, x9; ret");
         let w2 = u32::from_le_bytes(out_d.code[8..12].try_into().unwrap());
         assert_eq!(w2, encode(&A64Inst::mov(Size::X, x10, x9)));
+    }
+
+    #[test]
+    fn peephole_zero_rewrite_and_extended_bool_cleanup() {
+        use crate::enc::inst::{BitfieldOp, CondSelOp, LogicImmOp, PairMode, PairOp};
+
+        let (x0, x9, x10, x11) = (Gpr::new(0), Gpr::new(9), Gpr::new(10), Gpr::new(11));
+
+        // 1. `movz r, #0` rewritten to `zr` across `str`, `stur`, `stp`, `cmp` (-> `cbz`), `csel`.
+        let mut a = Assembler::new();
+        let l_eq = a.new_label();
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x9, imm16: 0, shift: 0 });
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x11, x11, 1));
+        a.emit(A64Inst::ldst(LdStOp::StrX, x9, Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, x9, Gpr::SP, AddrMode::Unscaled(-8)));
+        a.emit(A64Inst::LoadStorePair { op: PairOp::StpX, rt: x9, rt2: x10, rn: Gpr::SP, mode: PairMode::Offset, offset: 32 });
+        a.emit(A64Inst::CondSelect { op: CondSelOp::Csel, size: Size::X, rd: x10, rn: x0, rm: x9, cond: Cond::Eq });
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x9, imm16: 0, shift: 0 });
+        a.emit(A64Inst::cmp(Size::X, x0, x9));
+        a.b_cond(Cond::Eq, l_eq);
+        // Negative guard: `x9` used as base register `[x9, #0]` must NOT become `[xzr, #0]`.
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::X, rd: x9, imm16: 0, shift: 0 });
+        a.emit(A64Inst::ldst(LdStOp::StrX, x10, x9, AddrMode::Scaled(0)));
+        a.bind(l_eq);
+        a.emit(A64Inst::ret());
+        a.peephole_misc_cleanup();
+        let ws_a: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // First `movz x9, #0` deleted; `str`, `stur`, `stp`, `csel` rewritten to `xzr`.
+        assert_eq!(ws_a[1], encode(&A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::SP, AddrMode::Scaled(16))));
+        assert_eq!(ws_a[2], encode(&A64Inst::ldst(LdStOp::StrX, Gpr::ZR, Gpr::SP, AddrMode::Unscaled(-8))));
+        assert_eq!(
+            ws_a[3],
+            encode(&A64Inst::LoadStorePair { op: PairOp::StpX, rt: Gpr::ZR, rt2: x10, rn: Gpr::SP, mode: PairMode::Offset, offset: 32 })
+        );
+        assert_eq!(
+            ws_a[4],
+            encode(&A64Inst::CondSelect { op: CondSelOp::Csel, size: Size::X, rd: x10, rn: x0, rm: Gpr::ZR, cond: Cond::Eq })
+        );
+        // `cmp x0, x9` -> `cmp x0, #0` -> `cbz x0, l_eq`!
+        assert_eq!(ws_a[6], encode(&A64Inst::Cbz { nonzero: false, size: Size::X, rt: x0, offset: 12 }));
+        // Negative guard preserved verbatim.
+        assert_eq!(ws_a[8], encode(&A64Inst::ldst(LdStOp::StrX, x10, x9, AddrMode::Scaled(0))));
+
+        // 2. Extended bool cleanup: `ubfx #1`, `rd != rn` `and #1 -> mov w`, `tst #1; b.cond -> cbz/cbnz`, `mov x, x`.
+        let mut b = Assembler::new();
+        let l_hit = b.new_label();
+        // ubfx w9, w0, #5, #1; and w9, w9, #1 -> drop `and`
+        b.emit(A64Inst::Bitfield { op: BitfieldOp::Ubfm, size: Size::W, rd: x9, rn: x0, immr: 5, imms: 5 });
+        b.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x9, x9, 1).unwrap());
+        // and w10, w9, #1 (rd != rn) -> mov w10, w9
+        b.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x10, x9, 1).unwrap());
+        // mov x10, x10 -> dropped
+        b.emit(A64Inst::mov(Size::X, x10, x10));
+        // tst w10, #1; b.ne l_hit -> cbnz w10, l_hit (flags killed by cmp below)
+        b.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x10, 1).unwrap());
+        b.b_cond(Cond::Ne, l_hit);
+        // Negative guard: unknown `w0` `tst w0, #1; b.eq l_hit` must NOT become `cbz`.
+        b.emit(A64Inst::cmp_imm(Size::X, x0, 0));
+        b.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x0, 1).unwrap());
+        b.b_cond(Cond::Eq, l_hit);
+        b.bind(l_hit);
+        b.emit(A64Inst::ret());
+        b.peephole_size_and_bool_cleanup();
+        let ws_b: Vec<u32> = b
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Kept: ubfx (0), mov w10, w9 (1), cbnz w10 (2), cmp (3), tst w0, #1 (4), b.eq (5), ret (6) = 7 insns.
+        assert_eq!(ws_b.len(), 7, "unexpected insn count in extended bool cleanup: {ws_b:#x?}");
+        assert_eq!(ws_b[1], encode(&A64Inst::mov(Size::W, x10, x9)));
+        assert_eq!(ws_b[2], encode(&A64Inst::Cbz { nonzero: true, size: Size::W, rt: x10, offset: 16 }));
+        assert_eq!(ws_b[4], encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x0, 1).unwrap()));
+        assert_eq!(ws_b[5], encode(&A64Inst::BCond { cond: Cond::Eq, offset: 4 }));
+
+        // 3. Negative guard: `movz x9, #0; cmp x9, x9` must NOT delete `movz x9, #0`.
+        let mut a2 = Assembler::new();
+        let movz_x9_0 = encode(&A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: Size::X,
+            rd: x9,
+            imm16: 0,
+            shift: 0,
+        });
+        let cmp_x9_x9 = encode(&A64Inst::cmp(Size::X, x9, x9));
+        a2.emit(A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: Size::X,
+            rd: x9,
+            imm16: 0,
+            shift: 0,
+        });
+        a2.emit(A64Inst::cmp(Size::X, x9, x9));
+        a2.emit(A64Inst::ret());
+        a2.peephole_misc_cleanup();
+        let ws_a2: Vec<u32> = a2
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_a2.len(), 3, "movz x9, #0; cmp x9, x9 must not delete movz: {ws_a2:#x?}");
+        assert_eq!(ws_a2[0], movz_x9_0);
+        assert_eq!(ws_a2[1], cmp_x9_x9);
+
+        // 4. Negative guard: `tst w9, #1; b.eq L` must NOT fold when `L:` reads NZCV via `csel`.
+        let mut b2 = Assembler::new();
+        let l_csel = b2.new_label();
+        b2.emit(A64Inst::cset(Size::W, x9, Cond::Eq));
+        b2.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x9, 1).unwrap());
+        b2.b_cond(Cond::Eq, l_csel);
+        b2.emit(A64Inst::cmp_imm(Size::X, x0, 0));
+        b2.bind(l_csel);
+        b2.emit(A64Inst::CondSelect {
+            op: CondSelOp::Csel,
+            size: Size::X,
+            rd: x10,
+            rn: x0,
+            rm: x11,
+            cond: Cond::Eq,
+        });
+        b2.emit(A64Inst::ret());
+        b2.peephole_size_and_bool_cleanup();
+        let ws_b2: Vec<u32> = b2
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_b2.len(), 6, "tst #1; b.eq L must not fold when L reads NZCV via csel: {ws_b2:#x?}");
+        assert_eq!(
+            ws_b2[1],
+            encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x9, 1).unwrap())
+        );
+        assert_eq!(ws_b2[2], encode(&A64Inst::BCond { cond: Cond::Eq, offset: 8 }));
     }
 }

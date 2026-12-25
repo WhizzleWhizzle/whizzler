@@ -181,9 +181,11 @@ impl Lower<'_> {
     pub(crate) fn vconst(&mut self, bytes: [u8; 16]) -> VReg {
         if !self.is_o0
             && !self.cfg.blocks[self.cur as usize].cold
-            && let Some(&(def_mb, r)) = self.hoisted_vconsts.get(&bytes)
-            && (self.cur == def_mb || self.cfg.blocks[self.cur as usize].loop_depth > 0)
-            && self.cfg.dominates(def_mb, self.cur)
+            && let Some(entries) = self.hoisted_vconsts.get(&bytes)
+            && let Some(&(_, r, _)) = entries.iter().find(|(def_mb, _, allowed)| {
+                (self.cur == *def_mb || allowed.contains(&self.cur))
+                    && self.cfg.dominates(*def_mb, self.cur)
+            })
         {
             return r;
         }

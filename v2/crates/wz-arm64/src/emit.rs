@@ -18,8 +18,8 @@ use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
     LogicImmOp, LogicOp, MemSize, PairMode, PairOp, PoolDst, RegExtend, RelocKind, Shift, Size,
-    SymAccess, SymRef, VArr, VReg, VecBinOp, VecUnOp, fp_imm8_from_f32, fp_imm8_from_f64,
-    materialize_imm64,
+    SymAccess, SymRef, VArr, VReg, VecBinOp, VecIndexedOp, VecUnOp, fp_imm8_from_f32,
+    fp_imm8_from_f64, materialize_imm64,
 };
 use crate::frame::FrameLayout;
 use crate::isel::{HelperId, Lowered, ModuleInfo};
@@ -1342,6 +1342,7 @@ impl Emitter<'_> {
             | A64Inst::FmovFromGprHigh { .. }
             | A64Inst::IntToFp { .. }
             | A64Inst::VecBinary { .. }
+            | A64Inst::VecIndexed { .. }
             | A64Inst::VecUnary { .. }
             | A64Inst::VecAcross { .. }
             | A64Inst::VecShiftImm { .. }
@@ -2224,7 +2225,7 @@ impl Emitter<'_> {
             MKind::InlineFill { len, byte } => {
                 self.x17_sp_base = None;
                 let d = gpr(self.op_reg(i, 0));
-                if *byte == Some(0) && *len >= 64 && self.vc.inst_ops(i).len() > 1 {
+                if *byte == Some(0) && *len >= 32 && self.vc.inst_ops(i).len() > 1 {
                     let q = vreg(self.op_reg(i, 1));
                     self.inline_fill_zero_q(d, q, *len);
                 } else {
@@ -2826,6 +2827,29 @@ impl Emitter<'_> {
                     rt: q2,
                     rt2: q3,
                     rn: X17,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                return;
+            }
+            if len == 32 {
+                let q0 = vreg(self.op_reg(inst_idx, 2));
+                let q1 = vreg(self.op_reg(inst_idx, 3));
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: s,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                });
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: d,
                     mode: PairMode::Offset,
                     offset: 0,
                 });
@@ -3549,6 +3573,29 @@ impl Emitter<'_> {
                     let rm = self.resolve_asm_fpr(i, rm);
                     self.a.emit(A64Inst::vec(op, arr, rd, rn, rm));
                 }
+                AsmStep::VecIndexed(op, arr, rd, rn, rm, index) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    let rm = self.resolve_asm_fpr(i, rm);
+                    self.a.emit(A64Inst::VecIndexed {
+                        op,
+                        arr,
+                        rd,
+                        rn,
+                        rm,
+                        index,
+                    });
+                }
+                AsmStep::VecDupElem(arr, rd, rn, index) => {
+                    let rd = self.resolve_asm_fpr(i, rd);
+                    let rn = self.resolve_asm_fpr(i, rn);
+                    self.a.emit(A64Inst::VecDupElement {
+                        arr,
+                        rd,
+                        rn,
+                        index,
+                    });
+                }
                 AsmStep::VecUn(op, arr, rd, rn) => {
                     let rd = self.resolve_asm_fpr(i, rd);
                     let rn = self.resolve_asm_fpr(i, rn);
@@ -3986,6 +4033,7 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
         | A64Inst::FmovFromGprHigh { .. }
         | A64Inst::IntToFp { .. }
         | A64Inst::VecBinary { .. }
+        | A64Inst::VecIndexed { .. }
         | A64Inst::VecUnary { .. }
         | A64Inst::VecAcross { .. }
         | A64Inst::VecShiftImm { .. }
@@ -4911,6 +4959,21 @@ fn extract_inst_effects(
                             | VecBinOp::Bsl
                             | VecBinOp::Bit
                             | VecBinOp::Bif
+                    ) {
+                        eff.read_fp(rd);
+                    }
+                    eff.write_fp(rd);
+                    Some(eff)
+                }
+                I::VecIndexed { op, rd, rn, rm, .. } => {
+                    eff.read_fp(rn);
+                    eff.read_fp(rm);
+                    if matches!(
+                        op,
+                        VecIndexedOp::Mla
+                            | VecIndexedOp::Mls
+                            | VecIndexedOp::Fmla
+                            | VecIndexedOp::Fmls
                     ) {
                         eff.read_fp(rd);
                     }

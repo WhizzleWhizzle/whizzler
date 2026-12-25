@@ -18,9 +18,9 @@ use crate::enc::{A64Inst, Gpr, Size, SysReg, VReg as PhysVReg, materialize_imm64
 use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
 use crate::enc::{AtomicPairOp, BarrierKind, BarrierOpt, DataProc1Op, DataProc2Op, PstateField};
 use crate::enc::{LdStOp, LogicImmOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
-use crate::enc::{Crypto2Op, Crypto3Op, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
-use crate::enc::{VArr, VecBinOp, VecShiftOp, VecUnOp};
-use crate::regs::{pv, px};
+use crate::enc::{Crypto2Op, Crypto3Op, ElemSize, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
+use crate::enc::{VArr, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp};
+use crate::regs::{is_vec, pv, px, vreg};
 use crate::vcode::{
     AsmDataReg, AsmFpr, AsmGpr, AsmMemOff, AsmRhs, AsmStep, AsmUnOp, InlineAsmData, MKind, MemOp,
     OpList,
@@ -354,6 +354,24 @@ impl Lower<'_> {
         }
 
         let (steps, label_count) = parse_template(&asm.template, &arg_slots)?;
+        for step in &steps {
+            if let AsmStep::VecIndexed(_, VArr::H4 | VArr::H8, _, _, AsmFpr::Op(op_idx), _) = *step
+            {
+                let ok = matches!(
+                    o.get(usize::from(op_idx)),
+                    Some(
+                        Operand::Use(_, Constraint::Fixed(p))
+                            | Operand::Def(_, Constraint::Fixed(p))
+                            | Operand::EarlyClobber(_, Constraint::Fixed(p))
+                    ) if is_vec(p) && vreg(p).hw() < 16
+                );
+                if !ok {
+                    return Err(CodegenError::unsupported(
+                        "inline asm halfword indexed operand requires `vreg_low16` or fixed `v0..=v15`",
+                    ));
+                }
+            }
+        }
         self.emit(
             MKind::InlineAsm(Box::new(InlineAsmData {
                 steps,
@@ -365,6 +383,9 @@ impl Lower<'_> {
             })),
             o,
         );
+        if super::inline_asm_may_clobber_vec(&asm) {
+            self.block_vconst_cache.clear();
+        }
 
         if inst.result.is_valid() {
             let ty = self.ty(inst.result);
@@ -1001,8 +1022,29 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
         "sqdmulh" | "sqrdmulh" if ops.len() == 3 => {
             let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
             let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            if a0 != a1 || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4) {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires matching 4h/8h/2s/4s arrangements"
+                )));
+            }
+            if ops[2].contains('[') {
+                let (rm, elem, idx) = parse_vec_indexed_operand(ops[2], slots)?;
+                if a0.elem() != elem {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `{mnemonic}` indexed operand element mismatch"
+                    )));
+                }
+                let op = if mnemonic == "sqdmulh" {
+                    VecIndexedOp::Sqdmulh
+                } else {
+                    VecIndexedOp::Sqrdmulh
+                };
+                return Ok(ParsedStmt::Step(AsmStep::VecIndexed(
+                    op, a0, rd, rn, rm, idx,
+                )));
+            }
             let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
-            if a0 != a1 || a0 != a2 || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4) {
+            if a0 != a2 {
                 return Err(CodegenError::unsupported(&format!(
                     "inline asm `{mnemonic}` requires matching 4h/8h/2s/4s arrangements"
                 )));
@@ -1013,6 +1055,30 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 VecBinOp::Sqrdmulh
             };
             Ok(AsmStep::VecBin(op, a0, rd, rn, rm))
+        }
+        "mul" if ops.len() == 3 && ops[2].contains('[') => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            let (rm, elem, idx) = parse_vec_indexed_operand(ops[2], slots)?;
+            if a0 != a1
+                || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4)
+                || a0.elem() != elem
+            {
+                return Err(CodegenError::unsupported(
+                    "inline asm indexed `mul` requires matching 4h/8h/2s/4s and `.h[i]`/`.s[i]`",
+                ));
+            }
+            Ok(AsmStep::VecIndexed(VecIndexedOp::Mul, a0, rd, rn, rm, idx))
+        }
+        "dup" if ops.len() == 2 && ops[1].contains('[') => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, elem, idx) = parse_vec_indexed_operand(ops[1], slots)?;
+            if a0.elem() != elem {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `dup` arrangement/element mismatch for `{stmt}`"
+                )));
+            }
+            Ok(AsmStep::VecDupElem(a0, rd, rn, idx))
         }
         "umaxp" | "uminp" | "smaxp" | "sminp" | "addp" if ops.len() == 3 => {
             let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
@@ -1202,6 +1268,25 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
         "mla" | "mls" if ops.len() == 3 => {
             let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
             let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            if ops[2].contains('[') {
+                let (rm, elem, idx) = parse_vec_indexed_operand(ops[2], slots)?;
+                if a0 != a1
+                    || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4)
+                    || a0.elem() != elem
+                {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm indexed `{mnemonic}` requires matching 4h/8h/2s/4s and `.h[i]`/`.s[i]`"
+                    )));
+                }
+                let op = if mnemonic == "mla" {
+                    VecIndexedOp::Mla
+                } else {
+                    VecIndexedOp::Mls
+                };
+                return Ok(ParsedStmt::Step(AsmStep::VecIndexed(
+                    op, a0, rd, rn, rm, idx,
+                )));
+            }
             let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
             let valid_arr = matches!(
                 a0,
@@ -1835,10 +1920,47 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 rn,
             })
         }
+        "fmla" | "fmls" if ops.len() == 3 && ops[2].contains('[') => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            let (rm, elem, idx) = parse_vec_indexed_operand(ops[2], slots)?;
+            if a0 != a1 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) || a0.elem() != elem {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm indexed `{mnemonic}` requires matching 2s/4s/2d and `.s[i]`/`.d[i]`"
+                )));
+            }
+            let op = if mnemonic == "fmla" {
+                VecIndexedOp::Fmla
+            } else {
+                VecIndexedOp::Fmls
+            };
+            Ok(AsmStep::VecIndexed(op, a0, rd, rn, rm, idx))
+        }
         "fadd" | "fsub" | "fmul" | "fdiv" | "fmax" | "fmin" | "fmaxnm" | "fminnm" | "fnmul"
         | "frecps" | "frsqrts" | "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp"
             if ops.len() == 3 =>
         {
+            if mnemonic == "fmul" && ops[2].contains('[') {
+                let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+                let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+                let (rm, elem, idx) = parse_vec_indexed_operand(ops[2], slots)?;
+                if a0 != a1
+                    || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2)
+                    || a0.elem() != elem
+                {
+                    return Err(CodegenError::unsupported(
+                        "inline asm indexed `fmul` requires matching 2s/4s/2d and `.s[i]`/`.d[i]`",
+                    ));
+                }
+                return Ok(ParsedStmt::Step(AsmStep::VecIndexed(
+                    VecIndexedOp::Fmul,
+                    a0,
+                    rd,
+                    rn,
+                    rm,
+                    idx,
+                )));
+            }
             if ops[0].contains('.') {
                 let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
                 let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
@@ -2480,6 +2602,69 @@ fn parse_vec_arranged_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, V
     )))
 }
 
+fn parse_vec_indexed_operand(
+    tok: &str,
+    slots: &[ArgSlot],
+) -> Result<(AsmFpr, ElemSize, u8), CodegenError> {
+    let t = tok.trim();
+    let Some(lb) = t.find('[') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm indexed vector operand `{tok}` missing `[index]`"
+        )));
+    };
+    let Some(inner) = t[lb + 1..].strip_suffix(']') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm indexed vector operand `{tok}` malformed `[index]`"
+        )));
+    };
+    let head = t[..lb].trim();
+    let Some((base, suffix)) = head.split_once('.') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm indexed vector operand `{tok}` requires `.b`/`.h`/`.s`/`.d`"
+        )));
+    };
+    let elem = match suffix.to_ascii_lowercase().as_str() {
+        "b" => ElemSize::B,
+        "h" => ElemSize::H,
+        "s" => ElemSize::S,
+        "d" => ElemSize::D,
+        other => {
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm indexed vector element `.{other}`"
+            )));
+        }
+    };
+    let max_lanes = 16i128 >> elem.log2();
+    let idx = parse_imm(inner, slots)?;
+    if !(0..max_lanes).contains(&idx) {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm vector lane index `{idx}` out of 0..{max_lanes} for `{tok}`"
+        )));
+    }
+    if let Some((op_slot, modifier)) = parse_placeholder(base) {
+        let Some(&slot) = slots.get(op_slot) else {
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm operand index `{op_slot}` out of bounds"
+            )));
+        };
+        if let ArgSlot::Vec { op_idx, .. } = slot {
+            return match modifier {
+                None | Some("v" | "V") => Ok((AsmFpr::Op(op_idx), elem, idx as u8)),
+                Some(m) => Err(CodegenError::unsupported(&format!(
+                    "inline asm vector modifier `:{m}` requires `:v`"
+                ))),
+            };
+        }
+    }
+    let low = base.to_ascii_lowercase();
+    if let Some((n, VecMod::V)) = parse_vec_reg_name(&low) {
+        return Ok((AsmFpr::Fixed(PhysVReg::new(n)), elem, idx as u8));
+    }
+    Err(CodegenError::unsupported(&format!(
+        "inline asm indexed vector operand `{tok}`"
+    )))
+}
+
 fn parse_vec_16b_operand(tok: &str, slots: &[ArgSlot]) -> Result<AsmFpr, CodegenError> {
     let t = tok.trim();
     let Some((base, suffix)) = t.split_once('.') else {
@@ -2800,6 +2985,20 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
         AsmStep::VecBin(op, arr, rd, rn, rm) => {
             check(&A64Inst::vec(op, arr, dummy_f(rd), dummy_f(rn), dummy_f(rm)))
         }
+        AsmStep::VecIndexed(op, arr, rd, rn, rm, index) => check(&A64Inst::VecIndexed {
+            op,
+            arr,
+            rd: dummy_f(rd),
+            rn: dummy_f(rn),
+            rm: dummy_f(rm),
+            index,
+        }),
+        AsmStep::VecDupElem(arr, rd, rn, index) => check(&A64Inst::VecDupElement {
+            arr,
+            rd: dummy_f(rd),
+            rn: dummy_f(rn),
+            index,
+        }),
         AsmStep::VecUn(op, arr, rd, rn) => {
             check(&A64Inst::vec_un(op, arr, dummy_f(rd), dummy_f(rn)))
         }
@@ -5216,5 +5415,233 @@ mod tests {
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5EE1_D800), "missing scalar frecpe d");
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E21_A800), "missing scalar fcvtns s");
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E61_A800), "missing scalar fcvtns d");
+    }
+
+    #[test]
+    fn neon_indexed_element_and_dup_encodings_match_clang() {
+        use super::parse_template_for_test;
+        use crate::enc::{A64Inst, try_encode};
+        use crate::vcode::{AsmFpr, AsmStep};
+
+        let encode_step = |stmt: &str| -> u32 {
+            let steps = parse_template_for_test(stmt)
+                .unwrap_or_else(|e| panic!("failed to parse `{stmt}`: {e:?}"));
+            assert_eq!(steps.len(), 1, "expected 1 step for `{stmt}`");
+            match steps[0] {
+                AsmStep::VecIndexed(
+                    op,
+                    arr,
+                    AsmFpr::Fixed(rd),
+                    AsmFpr::Fixed(rn),
+                    AsmFpr::Fixed(rm),
+                    index,
+                ) => try_encode(&A64Inst::VecIndexed {
+                    op,
+                    arr,
+                    rd,
+                    rn,
+                    rm,
+                    index,
+                })
+                .unwrap_or_else(|e| panic!("failed to encode `{stmt}`: {e:?}")),
+                AsmStep::VecDupElem(arr, AsmFpr::Fixed(rd), AsmFpr::Fixed(rn), index) => {
+                    try_encode(&A64Inst::VecDupElement {
+                        arr,
+                        rd,
+                        rn,
+                        index,
+                    })
+                    .unwrap_or_else(|e| panic!("failed to encode `{stmt}`: {e:?}"))
+                }
+                AsmStep::VecShiftImm(op, arr, AsmFpr::Fixed(rd), AsmFpr::Fixed(rn), shift) => {
+                    try_encode(&A64Inst::VecShiftImm {
+                        op,
+                        arr,
+                        rd,
+                        rn,
+                        shift,
+                    })
+                    .unwrap_or_else(|e| panic!("failed to encode `{stmt}`: {e:?}"))
+                }
+                ref other => panic!("unexpected step for `{stmt}`: {other:?}"),
+            }
+        };
+
+        // All 38 words verified verbatim against `clang -target arm64-apple-darwin` + `objdump -d`.
+        let cases: &[(&str, u32)] = &[
+            ("sqdmulh v5.4h, v13.4h, v11.h[5]", 0x0f5b_c9a5),
+            ("sqdmulh v5.8h, v13.8h, v11.h[6]", 0x4f6b_c9a5),
+            ("sqdmulh v5.2s, v13.2s, v29.s[3]", 0x0fbd_c9a5),
+            ("sqdmulh v5.4s, v13.4s, v29.s[1]", 0x4fbd_c1a5),
+            ("sqrdmulh v5.4h, v13.4h, v11.h[5]", 0x0f5b_d9a5),
+            ("sqrdmulh v5.8h, v13.8h, v11.h[6]", 0x4f6b_d9a5),
+            ("sqrdmulh v5.2s, v13.2s, v29.s[3]", 0x0fbd_d9a5),
+            ("sqrdmulh v5.4s, v13.4s, v29.s[1]", 0x4fbd_d1a5),
+            ("mul v5.4h, v13.4h, v11.h[5]", 0x0f5b_89a5),
+            ("mul v5.8h, v13.8h, v11.h[6]", 0x4f6b_89a5),
+            ("mul v5.2s, v13.2s, v29.s[3]", 0x0fbd_89a5),
+            ("mul v5.4s, v13.4s, v29.s[1]", 0x4fbd_81a5),
+            ("mla v5.4h, v13.4h, v11.h[5]", 0x2f5b_09a5),
+            ("mla v5.8h, v13.8h, v11.h[6]", 0x6f6b_09a5),
+            ("mla v5.2s, v13.2s, v29.s[3]", 0x2fbd_09a5),
+            ("mla v5.4s, v13.4s, v29.s[1]", 0x6fbd_01a5),
+            ("mls v5.4h, v13.4h, v11.h[5]", 0x2f5b_49a5),
+            ("mls v5.8h, v13.8h, v11.h[6]", 0x6f6b_49a5),
+            ("mls v5.2s, v13.2s, v29.s[3]", 0x2fbd_49a5),
+            ("mls v5.4s, v13.4s, v29.s[1]", 0x6fbd_41a5),
+            ("fmul v5.2s, v13.2s, v29.s[3]", 0x0fbd_99a5),
+            ("fmul v5.4s, v13.4s, v29.s[1]", 0x4fbd_91a5),
+            ("fmul v5.2d, v13.2d, v29.d[1]", 0x4fdd_99a5),
+            ("fmla v5.2s, v13.2s, v29.s[3]", 0x0fbd_19a5),
+            ("fmla v5.4s, v13.4s, v29.s[1]", 0x4fbd_11a5),
+            ("fmla v5.2d, v13.2d, v29.d[1]", 0x4fdd_19a5),
+            ("fmls v5.2s, v13.2s, v29.s[3]", 0x0fbd_59a5),
+            ("fmls v5.4s, v13.4s, v29.s[1]", 0x4fbd_51a5),
+            ("fmls v5.2d, v13.2d, v29.d[1]", 0x4fdd_59a5),
+            ("dup v5.8b, v29.b[11]", 0x0e17_07a5),
+            ("dup v5.16b, v29.b[11]", 0x4e17_07a5),
+            ("dup v5.4h, v29.h[5]", 0x0e16_07a5),
+            ("dup v5.8h, v29.h[5]", 0x4e16_07a5),
+            ("dup v5.2s, v29.s[3]", 0x0e1c_07a5),
+            ("dup v5.4s, v29.s[3]", 0x4e1c_07a5),
+            ("dup v5.2d, v29.d[1]", 0x4e18_07a5),
+            ("ushr v5.4s, v13.4s, #13", 0x6f33_05a5),
+            ("sshr v5.2s, v13.2s, #7", 0x0f39_05a5),
+        ];
+        for &(stmt, want) in cases {
+            let got = encode_step(stmt);
+            assert_eq!(got, want, "encoding mismatch for `{stmt}`: got {got:#010x}, want {want:#010x}");
+        }
+
+        // Halfword indexed forms MUST fail closed for `rm >= 16`.
+        for bad in [
+            "sqdmulh v5.4h, v13.4h, v16.h[0]",
+            "sqrdmulh v5.8h, v13.8h, v20.h[3]",
+            "mul v5.4h, v13.4h, v31.h[7]",
+            "mla v5.8h, v13.8h, v16.h[1]",
+            "mls v5.4h, v13.4h, v29.h[2]",
+            "sqdmulh v5.4h, v13.4h, v11.h[8]",
+            "mul v5.4s, v13.4s, v11.s[4]",
+            "fmul v5.2d, v13.2d, v11.d[2]",
+            "dup v5.16b, v11.b[16]",
+        ] {
+            assert!(
+                parse_template_for_test(bad).is_err(),
+                "expected `{bad}` to fail closed"
+            );
+        }
+
+        // End-to-end compile using `${N:v}` templates with `vreg_low16` for `.h[i]` and `vreg` for `.s[i]`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::V128_I32, TypeId::V128_I16, TypeId::V128_I16],
+            vec![TypeId::V128_I32],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("asm_indexed_neon_templates", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (ps, ph, pk) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let out_v = b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "sqdmulh ${0:v}.4s, ${1:v}.4s, ${1:v}.s[2]\n",
+                        "sqrdmulh ${0:v}.8h, ${2:v}.8h, ${3:v}.h[5]\n",
+                        "mla ${0:v}.4s, ${1:v}.4s, ${1:v}.s[0]\n",
+                        "dup ${0:v}.4s, ${1:v}.s[3]\n"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I32,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: ps,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: ph,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg_low16".to_owned(),
+                            value: pk,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::V128_I32,
+            )
+            .unwrap();
+        b.ret(&[out_v]);
+        verify_module(&m).expect("indexed neon template module must verify");
+        let ctx = ModuleCtx {
+            func_syms: &[crate::enc::SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        compile_module(&m, &ctx).expect("wz-arm64 must compile indexed NEON templates");
+
+        // Negative guard: unrestricted `vreg` on `.h[idx]` must fail closed in `lower_inline_asm`.
+        let mut bad_m = Module::new(target);
+        let bad_sig = Signature::new(
+            vec![TypeId::V128_I16, TypeId::V128_I16],
+            vec![TypeId::V128_I16],
+            CallingConv::AppleAapcs64,
+        );
+        let bad_fid = bad_m.define_function("asm_indexed_h_unrestricted", bad_sig, None);
+        let bad_f = bad_m.defined_func_mut(bad_fid).unwrap();
+        let bad_bb = bad_f.create_block();
+        let (bh0, bh1) = (bad_f.params[0], bad_f.params[1]);
+        let mut bad_b = FunctionBuilder::new(bad_f);
+        bad_b.switch_to_block(bad_bb);
+        let bad_out = bad_b
+            .inline_asm(
+                AsmData {
+                    template: "sqdmulh ${0:v}.8h, ${1:v}.8h, ${2:v}.h[0]".to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I16,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: bh0,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: bh1,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions::default(),
+                },
+                TypeId::V128_I16,
+            )
+            .unwrap();
+        bad_b.ret(&[bad_out]);
+        assert!(
+            compile_module(&bad_m, &ctx).is_err(),
+            "unrestricted vreg on `.h[idx]` must fail closed"
+        );
     }
 }

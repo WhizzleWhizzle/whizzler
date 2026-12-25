@@ -45,22 +45,24 @@ struct TailKey {
 }
 
 #[inline]
-fn candidate_net_saved(framed_bl: bool, words_len: usize, site_count: usize) -> usize {
-    let min_sites = if framed_bl && words_len < 4 { 4 } else { 2 };
-    if site_count < min_sites {
+fn candidate_net_saved(
+    framed_bl: bool,
+    words_len: usize,
+    sites: &[(usize, usize, usize, bool)],
+) -> usize {
+    if sites.len() < 2 {
         return 0;
     }
-    let seq_bytes = words_len * 4;
-    let (call_site_bytes, stub_overhead_bytes) = if framed_bl {
-        (8usize, 8usize)
-    } else {
-        (4usize, 0usize)
-    };
-    if seq_bytes <= call_site_bytes {
-        return 0;
+    let mut gross_saved = 0usize;
+    for &(_fi, cut, end, emit_brk) in sites {
+        let orig_bytes = (end - cut) * 4;
+        let repl_bytes = if framed_bl && emit_brk { 8 } else { 4 };
+        if orig_bytes > repl_bytes {
+            gross_saved += orig_bytes - repl_bytes;
+        }
     }
-    let gross_saved = site_count * (seq_bytes - call_site_bytes);
-    let stub_cost = seq_bytes + stub_overhead_bytes;
+    let stub_overhead_bytes = if framed_bl { 8usize } else { 0usize };
+    let stub_cost = words_len * 4 + stub_overhead_bytes;
     gross_saved.saturating_sub(stub_cost)
 }
 
@@ -811,6 +813,7 @@ pub fn outline_module_tails(
         patchable_min_prefix,
         false,
         &empty,
+        &empty,
     )
 }
 
@@ -834,9 +837,11 @@ pub fn outline_module_cold_tails(
         patchable_min_prefix,
         true,
         &empty,
+        &empty,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn outline_module_cold_tails_with_noreturn<S: std::hash::BuildHasher>(
     functions: &mut [CompiledFunction],
     metas: &[OutlineFuncMeta],
@@ -844,6 +849,31 @@ pub(crate) fn outline_module_cold_tails_with_noreturn<S: std::hash::BuildHasher>
     next_sym: &mut u32,
     patchable_min_prefix: usize,
     noreturn_panic_syms: &HashSet<u32, S>,
+) -> Vec<OutlinedFunction> {
+    let empty = HashSet::new();
+    outline_module_tails_impl(
+        functions,
+        metas,
+        format,
+        next_sym,
+        patchable_min_prefix,
+        true,
+        noreturn_panic_syms,
+        &empty,
+    )
+}
+
+pub(crate) fn outline_module_cold_tails_with_syms<
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+>(
+    functions: &mut [CompiledFunction],
+    metas: &[OutlineFuncMeta],
+    format: ObjectFormat,
+    next_sym: &mut u32,
+    patchable_min_prefix: usize,
+    noreturn_panic_syms: &HashSet<u32, S1>,
+    no_stack_arg_syms: &HashSet<u32, S2>,
 ) -> Vec<OutlinedFunction> {
     outline_module_tails_impl(
         functions,
@@ -853,17 +883,20 @@ pub(crate) fn outline_module_cold_tails_with_noreturn<S: std::hash::BuildHasher>
         patchable_min_prefix,
         true,
         noreturn_panic_syms,
+        no_stack_arg_syms,
     )
 }
 
-fn outline_module_tails_impl<S: std::hash::BuildHasher>(
+#[allow(clippy::too_many_arguments)]
+fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHasher>(
     functions: &mut [CompiledFunction],
     metas: &[OutlineFuncMeta],
     format: ObjectFormat,
     next_sym: &mut u32,
     patchable_min_prefix: usize,
     cold_tails_only: bool,
-    noreturn_panic_syms: &HashSet<u32, S>,
+    noreturn_panic_syms: &HashSet<u32, S1>,
+    no_stack_arg_syms: &HashSet<u32, S2>,
 ) -> Vec<OutlinedFunction> {
     let mut outlined = Vec::new();
     // Each edit: `(cut_word, end_word, sym, framed_bl, emit_brk)`.
@@ -1144,7 +1177,6 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
         //      replaced by 4-byte `bl __wz_out_N`, stub appends `brk #1` so both forms deduplicate).
         let allow_interior = cold_tails_only
             && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
-            && !meta.has_out_args
             && !bad_unrelocated_ref
             && all_relocs_aligned_and_shiftable
             && !bad_internal_branch
@@ -1211,6 +1243,12 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
                     continue;
                 };
                 if bl_ri == usize::MAX || cf.relocs[bl_ri].kind != RelocKind::Arm64Call26 {
+                    continue;
+                }
+                if meta.has_out_args
+                    && (!no_stack_arg_syms.contains(&cf.relocs[bl_ri].symbol.0)
+                        || cf.relocs[bl_ri].addend != 0)
+                {
                     continue;
                 }
                 let earliest = end
@@ -1303,7 +1341,7 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
                     candidates
                         .entry(key)
                         .or_default()
-                        .push((fi, cut, end, has_trailing_trap));
+                        .push((fi, cut, end, false));
                 }
             }
         }
@@ -1318,7 +1356,7 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
         .filter_map(|(key, mut sites)| {
             let kept = filter_non_overlapping_sites(&mut sites);
             sites.truncate(kept);
-            (candidate_net_saved(key.framed_bl, key.words.len(), sites.len()) > 0)
+            (candidate_net_saved(key.framed_bl, key.words.len(), &sites) > 0)
                 .then_some((key, sites))
         })
         .collect();
@@ -1326,7 +1364,7 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
 
     let mut heap: BinaryHeap<(usize, usize, Reverse<usize>)> = BinaryHeap::with_capacity(pool.len());
     for (cid, (key, sites)) in pool.iter().enumerate() {
-        let net = candidate_net_saved(key.framed_bl, key.words.len(), sites.len());
+        let net = candidate_net_saved(key.framed_bl, key.words.len(), sites);
         heap.push((net, key.words.len(), Reverse(cid)));
     }
 
@@ -1340,7 +1378,7 @@ fn outline_module_tails_impl<S: std::hash::BuildHasher>(
             });
             let kept = filter_non_overlapping_sites(sites);
             sites.truncate(kept);
-            candidate_net_saved(key.framed_bl, words_len, sites.len())
+            candidate_net_saved(key.framed_bl, words_len, sites)
         };
         if actual_net == 0 {
             pool[cid].1.clear();
@@ -2675,25 +2713,24 @@ mod tests {
         assert_eq!(out.len(), 1, "expected 1 shared interior cold stub");
         assert_eq!(out[0].bytes.len(), 24, "8B frame prologue + 16B body");
         for cf in &funcs {
-            // Each function shrinks from 12 words (48B) to 8 words (32B):
-            // 0:nop, 1:b.eq ->4 (+12B), 2:bl stub, 3:brk #1, 4:b.eq ->7 (+12B), 5:bl stub, 6:brk #1, 7:ret
-            assert_eq!(cf.bytes.len(), 32);
+            // Each function shrinks from 12 words (48B) to 6 words (24B):
+            // 0:nop, 1:b.eq ->3 (+8B), 2:bl stub, 3:b.eq ->5 (+8B), 4:bl stub, 5:ret
+            // (trailing `brk #1` omitted at interior `bl __wz_out_*` sites while LR < code_end).
+            assert_eq!(cf.bytes.len(), 24);
             let ws = words_of(&cf.bytes).unwrap();
-            assert_eq!(ws[1], encode(&A64Inst::BCond { cond: crate::enc::Cond::Eq, offset: 12 }));
+            assert_eq!(ws[1], encode(&A64Inst::BCond { cond: crate::enc::Cond::Eq, offset: 8 }));
             assert_eq!(ws[2], encode(&A64Inst::Bl { offset: 0 }));
-            assert_eq!(ws[3], brk_1);
-            assert_eq!(ws[4], encode(&A64Inst::BCond { cond: crate::enc::Cond::Eq, offset: 12 }));
-            assert_eq!(ws[5], encode(&A64Inst::Bl { offset: 0 }));
-            assert_eq!(ws[6], brk_1);
-            assert_eq!(ws[7], RET_WORD);
+            assert_eq!(ws[3], encode(&A64Inst::BCond { cond: crate::enc::Cond::Eq, offset: 8 }));
+            assert_eq!(ws[4], encode(&A64Inst::Bl { offset: 0 }));
+            assert_eq!(ws[5], RET_WORD);
             assert_eq!(cf.relocs.len(), 2);
             assert_eq!(cf.relocs[0].offset, 8);
-            assert_eq!(cf.relocs[1].offset, 20);
-            assert_eq!(cf.inst_offsets, vec![(1, 0), (2, 8), (3, 28)]);
+            assert_eq!(cf.relocs[1].offset, 16);
+            assert_eq!(cf.inst_offsets, vec![(1, 0), (2, 8), (3, 20)]);
             if let UnwindRecord::MachoCompact { lsda: Some(l), .. } = &cf.unwind {
-                assert_eq!(l.call_sites[0].landing_pad, 28);
+                assert_eq!(l.call_sites[0].landing_pad, 20);
                 assert_eq!(l.call_sites[1].start, 8);
-                assert_eq!(l.call_sites[1].length, 24);
+                assert_eq!(l.call_sites[1].length, 16);
             } else {
                 panic!("expected MachoCompact LSDA");
             }
@@ -2813,7 +2850,10 @@ mod tests {
                 lsda: l,
                 personality: None,
             },
-            inst_offsets: vec![(1, 0), (2, 16), (3, 40)],
+            inst_offsets: vec![(1, 0), (2, 16), (3, 40)]
+                .into_iter()
+                .filter(|&(_, off)| (off as usize) <= ws.len() * 4)
+                .collect(),
         };
         let mut funcs = vec![
             mk_fn(0, &words, relocs.clone(), Some(lsda.clone())),
@@ -2839,17 +2879,16 @@ mod tests {
         assert_eq!(out.len(), 1, "trapless and trapped panic sites must share 1 stub");
         assert_eq!(out[0].bytes.len(), 24, "8B frame prolog + 16B (adrp; add; bl; brk #1)");
         for cf in &funcs {
-            // 0:nop, 1:b.eq->3, 2:bl stub, 3:b.eq->6, 4:bl stub, 5:brk#1, 6:ret = 7 words (28B)
-            assert_eq!(cf.bytes.len(), 28);
+            // 0:nop, 1:b.eq->3, 2:bl stub, 3:b.eq->5, 4:bl stub, 5:ret = 6 words (24B)
+            assert_eq!(cf.bytes.len(), 24);
             let ws = words_of(&cf.bytes).unwrap();
             assert_eq!(ws[2], encode(&A64Inst::Bl { offset: 0 }));
             assert_eq!(ws[4], encode(&A64Inst::Bl { offset: 0 }));
-            assert_eq!(ws[5], brk_1);
-            assert_eq!(ws[6], RET_WORD);
+            assert_eq!(ws[5], RET_WORD);
             if let UnwindRecord::MachoCompact { lsda: Some(l), .. } = &cf.unwind {
                 assert_eq!(l.call_sites[0].start, 0);
-                assert_eq!(l.call_sites[0].length, 28);
-                assert_eq!(l.call_sites[0].landing_pad, 24);
+                assert_eq!(l.call_sites[0].length, 24);
+                assert_eq!(l.call_sites[0].landing_pad, 20);
                 assert_eq!(l.call_sites[0].action, 1);
             } else {
                 panic!("expected MachoCompact LSDA");
@@ -2919,6 +2958,79 @@ mod tests {
             &noreturn_syms,
         );
         assert_eq!(jt_out.len(), 1, "interior panic strictly after jump table must outline");
-        assert_eq!(jt_funcs[0].bytes.len(), 40, "5 prefix words + 2*(bl; brk) + ret = 10 words");
+        assert_eq!(jt_funcs[0].bytes.len(), 32, "5 prefix words + 2*bl + ret = 8 words");
+
+        // 4. `has_out_args = true` allows interior outlining when callee is in `no_stack_arg_syms`
+        //    and tail has no SP-relative loads/stores; also verifies 3-inst interior sites outline
+        //    at `min_sites = 3` (saving 3*(12-4) - 20 = 4B).
+        let mov_x0_1 = encode(&A64Inst::MovWide {
+            op: crate::enc::MovWideOp::Movz,
+            size: Size::X,
+            rd: Gpr::new(0),
+            imm16: 1,
+            shift: 0,
+        });
+        let site3_words = [
+            nop,
+            mov_x0_1,
+            bl_word,
+            brk_1, // words 1..4 (3-inst trapped interior site)
+            RET_WORD,
+        ];
+        let site3_relocs = vec![Relocation {
+            offset: 8,
+            symbol: panic_sym,
+            kind: RelocKind::Arm64Call26,
+            addend: 0,
+        }];
+        let mut no_stack_args = HashSet::new();
+        no_stack_args.insert(panic_sym.0);
+        let mut outarg3_funcs: Vec<CompiledFunction> = (0..3)
+            .map(|id| mk_fn(id, &site3_words, site3_relocs.clone(), None))
+            .collect();
+        let outarg3_metas = vec![
+            OutlineFuncMeta {
+                code_end: 20,
+                prolog_end: 4,
+                has_out_args: true,
+                ..OutlineFuncMeta::default()
+            };
+            3
+        ];
+        let outarg3_out = outline_module_cold_tails_with_syms(
+            &mut outarg3_funcs,
+            &outarg3_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+            &noreturn_syms,
+            &no_stack_args,
+        );
+        assert_eq!(outarg3_out.len(), 1, "3-inst interior panic in has_out_args fn must outline at 3 sites");
+        for cf in &outarg3_funcs {
+            let ws = words_of(&cf.bytes).unwrap();
+            assert_eq!(ws.len(), 3, "nop; bl stub; ret (no interior brk #1)");
+            assert_eq!(ws[1], encode(&A64Inst::Bl { offset: 0 }));
+            assert_eq!(ws[2], RET_WORD);
+        }
+
+        // Negative guard: `has_out_args = true` rejects callee NOT in `no_stack_arg_syms`.
+        let mut blocked_funcs: Vec<CompiledFunction> = (0..3)
+            .map(|id| mk_fn(id, &site3_words, site3_relocs.clone(), None))
+            .collect();
+        let empty_no_stack: HashSet<u32> = HashSet::new();
+        assert!(
+            outline_module_cold_tails_with_syms(
+                &mut blocked_funcs,
+                &outarg3_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+                &noreturn_syms,
+                &empty_no_stack,
+            )
+            .is_empty(),
+            "has_out_args caller must reject callee not proven stack-arg-free"
+        );
     }
 }

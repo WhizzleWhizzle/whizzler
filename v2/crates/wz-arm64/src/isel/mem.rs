@@ -23,7 +23,7 @@ const INLINE_MEMSET_MAX_OPT: u64 = 128;
 /// Largest non-cold zero `memset` expanded inline at `-O2`/`-O3` via `stp q, q` (<= 16 insns).
 const INLINE_MEMSET_ZERO_MAX_OPT: u64 = 512;
 /// Largest constant-length `memmove` expanded inline at `-O0`/`-O1`/`-Os`.
-const INLINE_MOVE_MAX: u64 = 16;
+const INLINE_MOVE_MAX: u64 = 32;
 /// Largest constant-length `memmove` expanded inline at `-O2`/`-O3` (overlap-safe Q-reg sequence).
 const INLINE_MOVE_MAX_OPT: u64 = 64;
 
@@ -1001,7 +1001,7 @@ impl Lower<'_> {
                     None
                 }
             };
-            if b == Some(0) && n >= 64 {
+            if b == Some(0) && n >= 32 {
                 let q = self.new_f();
                 o.raw(Operand::EarlyClobber(q, Constraint::AnyReg));
             }
@@ -2179,5 +2179,107 @@ mod tests {
             })
             .collect();
         assert_eq!(mems32, vec![(true, 0), (true, 16), (false, 0), (false, 16)]);
+    }
+
+    #[test]
+    fn neon_ldp_stp_q_for_32b_memmove_and_32b_48b_zero_memset() {
+        let compile_fn = |opt: OptLevel, build: &dyn Fn(&mut wz_ir::FunctionBuilder<'_>, wz_ir::ValueId, wz_ir::ValueId)| -> Vec<u32> {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut m = wz_ir::Module::new(target);
+            let fid = m.define_function(
+                "mem_q_32",
+                wz_ir::Signature::new(
+                    vec![TypeId::PTR, TypeId::PTR],
+                    vec![],
+                    wz_ir::CallingConv::Aapcs64,
+                ),
+                Some(wz_ir::FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let b0 = f.create_block();
+                let (dst, src) = (f.params[0], f.params[1]);
+                let mut fb = wz_ir::FunctionBuilder::new(f);
+                fb.switch_to_block(b0);
+                build(&mut fb, dst, src);
+                fb.ret(&[]);
+            }
+            let ctx = ModuleCtx {
+                func_syms: &[SymRef(0)],
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            let compiled = crate::compile_module_with_opt(&m, &ctx, opt).expect("compile mem_q_32");
+            compiled.functions[0]
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect()
+        };
+
+        let movi_zero_2d = crate::enc::encode(&A64Inst::VecMovi {
+            arr: crate::enc::VArr::D2,
+            rd: crate::enc::VReg::new(0),
+            imm8: 0,
+            shift: 0,
+            invert: false,
+        });
+
+        // 1. 32B `memmove` at `-Os` emits 1 `ldp q` strictly before 1 `stp q` (no call).
+        let mv32_ws = compile_fn(OptLevel::Size, &|fb, dst, src| {
+            let n = fb.const_int(TypeId::I64, 32);
+            fb.memmove(dst, src, n, 1, false);
+        });
+        let ldp_pos = mv32_ws
+            .iter()
+            .position(|&w| (w & 0xFFC0_0000) == 0xAD40_0000)
+            .expect("32B memmove must emit ldp q");
+        let stp_pos = mv32_ws
+            .iter()
+            .position(|&w| (w & 0xFFC0_0000) == 0xAD00_0000)
+            .expect("32B memmove must emit stp q");
+        assert!(ldp_pos < stp_pos, "32B memmove must load before store: {mv32_ws:#x?}");
+
+        // 2. 32B `memset(0)` emits `movi.2d v, #0; stp q, q, [dst, #0]`.
+        let ms32_ws = compile_fn(OptLevel::Default, &|fb, dst, _src| {
+            let z = fb.const_int(TypeId::I8, 0);
+            let n = fb.const_int(TypeId::I64, 32);
+            fb.memset(dst, z, n, 1, false);
+        });
+        assert!(
+            ms32_ws.iter().any(|&w| (w & 0xFFFF_FFE0) == movi_zero_2d),
+            "32B memset(0) must emit movi.2d v, #0: {ms32_ws:#x?}"
+        );
+        assert_eq!(
+            ms32_ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD00_0000).count(),
+            1,
+            "32B memset(0) must emit 1 stp q: {ms32_ws:#x?}"
+        );
+
+        // 3. 48B `memset(0)` emits `movi.2d v, #0; stp q, q, [dst, #0]; str q, [dst, #32]`.
+        let ms48_ws = compile_fn(OptLevel::Default, &|fb, dst, _src| {
+            let z = fb.const_int(TypeId::I8, 0);
+            let n = fb.const_int(TypeId::I64, 48);
+            fb.memset(dst, z, n, 1, false);
+        });
+        assert_eq!(
+            ms48_ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD00_0000).count(),
+            1,
+            "48B memset(0) must emit 1 stp q: {ms48_ws:#x?}"
+        );
+        assert_eq!(
+            ms48_ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0x3D80_0000).count(),
+            1,
+            "48B memset(0) must emit 1 str q tail: {ms48_ws:#x?}"
+        );
     }
 }

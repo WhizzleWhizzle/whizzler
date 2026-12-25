@@ -609,13 +609,41 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 noreturn_panic_syms.insert(mi.func_syms[f.id.index()].0);
             }
         }
-        outline::outline_module_cold_tails_with_noreturn(
+        let mut no_stack_arg_syms = FxHashSet::default();
+        for ext in &module.extern_funcs {
+            if !ext.sig.variadic
+                && abi::plan_args_for_os(
+                    module.target.os,
+                    &ext.sig,
+                    &ext.sig.params,
+                    ext.sig.params.len(),
+                )
+                .is_ok_and(|p| p.stack_size == 0)
+            {
+                no_stack_arg_syms.insert(mi.func_syms[ext.id.index()].0);
+            }
+        }
+        for f in &module.functions {
+            if !f.sig.variadic
+                && abi::plan_args_for_os(
+                    module.target.os,
+                    &f.sig,
+                    &f.sig.params,
+                    f.sig.params.len(),
+                )
+                .is_ok_and(|p| p.stack_size == 0)
+            {
+                no_stack_arg_syms.insert(mi.func_syms[f.id.index()].0);
+            }
+        }
+        outline::outline_module_cold_tails_with_syms(
             &mut functions,
             &outline_metas,
             module.target.object_format(),
             &mut next_sym,
             0,
             &noreturn_panic_syms,
+            &no_stack_arg_syms,
         )
     } else {
         Vec::new()
