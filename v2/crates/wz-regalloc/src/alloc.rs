@@ -571,6 +571,29 @@ impl<'a> Allocator<'a> {
         }
     }
 
+    fn is_trivial_remat_no_loop_uses(&self, id: u32) -> bool {
+        let a = self.a;
+        let b = &self.bundles[id as usize];
+        !b.ranges.is_empty()
+            && b.ranges.iter().all(|r| {
+                let vi = &a.vregs[r.vreg as usize];
+                let cheap = match vi.remat {
+                    Some(RematKind::ConstInt(v)) => v <= 0xffff || (!v) <= 0xffff,
+                    Some(RematKind::ConstF32(0) | RematKind::ConstF64(0)) => true,
+                    Some(RematKind::ConstVecByte(_)) => true,
+                    _ => false,
+                };
+                if !cheap {
+                    return false;
+                }
+                let s = vi.occ.partition_point(|o| o.0 < r.from);
+                let e = vi.occ.partition_point(|o| o.0 < r.to);
+                vi.occ[s..e]
+                    .iter()
+                    .all(|o| a.depth[a.block_of_point(o.0)] == 0)
+            })
+    }
+
     fn assign(&mut self, id: u32, p: PReg) {
         let b = &mut self.bundles[id as usize];
         b.state = BState::Reg(p);
@@ -590,6 +613,11 @@ impl<'a> Allocator<'a> {
         if let BState::Reg(p) = b.state {
             for r in &b.ranges {
                 self.bmap[p.index()].remove(r.from);
+            }
+            // Clear sticky dirty mark once no bundle occupies this CSR so evicted
+            // high CSRs (e.g. x27/x28) do not stay preferred over lower CSRs (x19..x26).
+            if self.info.callee_saved.contains(p) && self.bmap[p.index()].0.is_empty() {
+                self.dirty_callee.remove(p);
             }
             if self.group_reg[g] == Some(p) {
                 self.group_reg[g] = None;
@@ -648,6 +676,16 @@ impl<'a> Allocator<'a> {
                     }
                     continue;
                 }
+            }
+            // Avoid burning callee-saved registers on single-instruction constants
+            // (e.g. small imm16 / 0.0 / byte-splat) that cross a call outside loops.
+            if !self.fast_o0
+                && !self.bundles[id as usize].minimal
+                && self.crosses_call(id)
+                && self.is_trivial_remat_no_loop_uses(id)
+            {
+                self.spill(id);
+                continue;
             }
             if let Some(&p) = cands.iter().find(|&&p| self.is_free(id, p)) {
                 self.assign(id, p);
@@ -1622,5 +1660,53 @@ mod tests {
         t.inst(b0, vec![Use(v, AnyReg)]);
         let bs = bundles_of(&t.finish());
         assert_eq!(bs, vec![vec![c42.0], vec![v.0]], "ConstInt(42) must not coalesce: {bs:?}");
+    }
+
+    #[test]
+    fn non_loop_trivial_const_crossing_call_avoids_csr_and_unassign_clears_dirty_csr() {
+        // 1. Non-loop `ConstInt(5)` live across a call must rematerialize without dirtying a CSR.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let c5 = t.remat_vreg(Gpr64, RematKind::ConstInt(5));
+        t.inst(b0, vec![Def(c5, AnyReg)]);
+        t.call(b0, vec![]);
+        t.inst(b0, vec![Use(c5, Fixed(PReg(0)))]);
+        t.call(b0, vec![]);
+        t.inst(b0, vec![Use(c5, Fixed(PReg(0)))]);
+        let f = t.finish();
+        let env = test_env();
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+        assert!(
+            out.clobbered_callee_saved.is_empty(),
+            "non-loop trivial const crossing call must not allocate a CSR: {:?}",
+            out.clobbered_callee_saved
+        );
+
+        // 2. Unassigning the sole bundle on a high CSR clears `dirty_callee` so later
+        //    call-crossing bundles pack compactly from `callee[0]`.
+        let info = EnvInfo::new(&env);
+        let mut t2 = TFunc::new();
+        let b = t2.block(0);
+        let v = t2.vreg(Gpr64);
+        t2.inst(b, vec![Def(v, AnyReg)]);
+        t2.call(b, vec![]);
+        t2.inst(b, vec![Use(v, AnyReg)]);
+        let f2 = t2.finish();
+        let a2 = analyze(&f2, &info).unwrap();
+        let mut al = Allocator::new(&a2, &info).unwrap();
+        let high_csr = *info.callee[RegClass::Gpr64.index()].last().unwrap();
+        let low_csr = info.callee[RegClass::Gpr64.index()][0];
+        assert_ne!(high_csr, low_csr);
+        al.assign(0, high_csr);
+        assert!(al.dirty_callee.contains(high_csr));
+        al.unassign(0);
+        assert!(
+            !al.dirty_callee.contains(high_csr),
+            "evicting sole bundle on high CSR must clear dirty_callee"
+        );
+        let mut cands = Vec::new();
+        al.candidates_into(0, &mut cands);
+        assert_eq!(cands[0], low_csr, "call-crossing bundle must prefer lowest CSR: {cands:?}");
     }
 }

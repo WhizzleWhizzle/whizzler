@@ -377,6 +377,27 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     mono_cache: Option<&dyn MonoBodyHook>,
     threads: usize,
 ) -> Result<CompiledModule, CodegenError> {
+    compile_module_with_opt_mono_cache_threads_and_nounwind(
+        module,
+        ctx,
+        opt_level,
+        mono_cache,
+        threads,
+        None,
+    )
+}
+
+/// Compiles every defined function of `module` to AArch64 machine code at `opt_level` with an
+/// optional per-function post-optimization [`MonoBodyHook`], up to `threads` worker threads, and
+/// an optional cross-partition set of provably-nounwind external symbol names.
+pub fn compile_module_with_opt_mono_cache_threads_and_nounwind(
+    module: &Module,
+    ctx: &ModuleCtx<'_>,
+    opt_level: OptLevel,
+    mono_cache: Option<&dyn MonoBodyHook>,
+    threads: usize,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> Result<CompiledModule, CodegenError> {
     if module.target.arch != Arch::AArch64
         || !matches!(module.target.os, Os::MacOs | Os::Linux | Os::Windows)
     {
@@ -396,21 +417,12 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     let nounwind_syms = if skip_nounwind {
         None
     } else {
-        let nounwind_funcs = compute_nounwind_funcs(module);
+        let nounwind_by_fid = compute_nounwind_by_func_id(module, extern_nounwind);
         let max_sym = (mi.next_free_sym as usize).max(mi.func_syms.len());
         let mut syms = NounwindSyms::with_max_sym(max_sym);
-        for (di, &is_nw) in nounwind_funcs.iter().enumerate() {
+        for (fid_idx, &is_nw) in nounwind_by_fid.iter().enumerate() {
             if is_nw {
-                syms.insert(mi.func_syms[module.functions[di].id.index()]);
-            }
-        }
-        for ext in &module.extern_funcs {
-            if !matches!(
-                ext.linkage,
-                IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
-            ) && is_known_nounwind_symbol(&ext.name)
-            {
-                syms.insert(mi.func_syms[ext.id.index()]);
+                syms.insert(mi.func_syms[fid_idx]);
             }
         }
         for h in [
@@ -430,6 +442,42 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         Some(syms)
     };
     let nounwind_ref = nounwind_syms.as_ref();
+    let noreturn_panic_syms = if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
+        && ctx.patchable_min_prefix == 0
+    {
+        let mut set = FxHashSet::default();
+        for ext in &module.extern_funcs {
+            if !matches!(
+                ext.linkage,
+                IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+            ) && is_known_noreturn_panic_symbol(&ext.name)
+            {
+                set.insert(mi.func_syms[ext.id.index()].0);
+            }
+        }
+        for f in &module.functions {
+            if !matches!(
+                f.meta.linkage,
+                IrLinkage::WeakAny
+                    | IrLinkage::LinkOnceAny
+                    | IrLinkage::WeakOdr
+                    | IrLinkage::LinkOnceOdr
+                    | IrLinkage::Common
+                    | IrLinkage::AvailableExternally
+            ) && is_known_noreturn_panic_symbol(&f.name)
+                && !f
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, wz_ir::Opcode::Return | wz_ir::Opcode::TailCall))
+            {
+                set.insert(mi.func_syms[f.id.index()].0);
+            }
+        }
+        Some(set)
+    } else {
+        None
+    };
+    let noreturn_ref = noreturn_panic_syms.as_ref();
     let prepared_env = cached_prepared_env(module.target.os)?;
     // Disable mono_cache when `-Os`/`-Oz` tail outlining is active so outlining always
     // receives full per-function `OutlineFuncMeta`. At `-O2`/`-O3`, keep mono_cache active:
@@ -478,6 +526,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 ctx,
                 opt_level,
                 nounwind_ref,
+                noreturn_ref,
                 alloc,
                 o0_scratch,
                 lower_scratch,
@@ -578,37 +627,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             &mut next_sym,
             ctx.patchable_min_prefix,
         )
-    } else if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
-        && ctx.patchable_min_prefix == 0
-    {
-        let mut noreturn_panic_syms = FxHashSet::default();
-        for ext in &module.extern_funcs {
-            if !matches!(
-                ext.linkage,
-                IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
-            ) && is_known_noreturn_panic_symbol(&ext.name)
-            {
-                noreturn_panic_syms.insert(mi.func_syms[ext.id.index()].0);
-            }
-        }
-        for f in &module.functions {
-            if !matches!(
-                f.meta.linkage,
-                IrLinkage::WeakAny
-                    | IrLinkage::LinkOnceAny
-                    | IrLinkage::WeakOdr
-                    | IrLinkage::LinkOnceOdr
-                    | IrLinkage::Common
-                    | IrLinkage::AvailableExternally
-            ) && is_known_noreturn_panic_symbol(&f.name)
-                && !f
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i.op, wz_ir::Opcode::Return | wz_ir::Opcode::TailCall))
-            {
-                noreturn_panic_syms.insert(mi.func_syms[f.id.index()].0);
-            }
-        }
+    } else if let Some(ref noreturn_panic_syms) = noreturn_panic_syms {
         let mut no_stack_arg_syms = FxHashSet::default();
         for ext in &module.extern_funcs {
             if !ext.sig.variadic
@@ -642,7 +661,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             module.target.object_format(),
             &mut next_sym,
             0,
-            &noreturn_panic_syms,
+            noreturn_panic_syms,
             &no_stack_arg_syms,
         )
     } else {
@@ -911,6 +930,14 @@ fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, Code
     }
 }
 
+#[inline]
+fn is_extern_nounwind(
+    name: &str,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> bool {
+    is_known_nounwind_symbol(name) || extern_nounwind.is_some_and(|set| set.contains(name))
+}
+
 /// Returns `true` for external symbols known never to unwind via Itanium EH.
 fn is_known_nounwind_symbol(name: &str) -> bool {
     let stripped = name.strip_prefix('_').unwrap_or(name);
@@ -921,6 +948,8 @@ fn is_known_nounwind_symbol(name: &str) -> bool {
             | "__chkstk"
             | "_Unwind_GetIP"
             | "__wz_copy_dyn_32"
+            | "_exit"
+            | "__exit"
             | "__rust_alloc"
             | "__rust_dealloc"
             | "__rust_realloc"
@@ -1112,7 +1141,10 @@ fn is_known_noreturn_panic_symbol(name: &str) -> bool {
 /// Computes the exact, conservative set of defined functions in `module` that can
 /// never unwind (fixed-point via reverse-call-graph worklist in `O(V + E)` time),
 /// indexed by defined-function index (`0..module.functions.len()`).
-fn compute_nounwind_funcs(module: &Module) -> Vec<bool> {
+fn compute_nounwind_funcs(
+    module: &Module,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> Vec<bool> {
     let n = module.functions.len();
     let mut nounwind = vec![true; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1168,7 +1200,7 @@ fn compute_nounwind_funcs(module: &Module) -> Vec<bool> {
                                 !matches!(
                                     e.linkage,
                                     IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
-                                ) && is_known_nounwind_symbol(&e.name)
+                                ) && is_extern_nounwind(&e.name, extern_nounwind)
                             }) {
                                 ok = false;
                                 break;
@@ -1201,6 +1233,39 @@ fn compute_nounwind_funcs(module: &Module) -> Vec<bool> {
     nounwind
 }
 
+/// Returns a `FuncId`-indexed bitvec matching the exact set of defined and external
+/// functions that [`compile_module_with_opt_mono_cache_threads_and_nounwind`] inserts
+/// into `nounwind_syms` (transitively proved local functions plus non-interposable
+/// known/external `nounwind` declarations).
+pub fn compute_nounwind_by_func_id(
+    module: &Module,
+    extern_nounwind: Option<&rustc_hash::FxHashSet<String>>,
+) -> Vec<bool> {
+    let mut by_fid = vec![false; module.func_index.len()];
+    let nounwind_funcs = compute_nounwind_funcs(module, extern_nounwind);
+    for (di, &is_nw) in nounwind_funcs.iter().enumerate() {
+        if is_nw {
+            let idx = module.functions[di].id.index();
+            if idx < by_fid.len() {
+                by_fid[idx] = true;
+            }
+        }
+    }
+    for ext in &module.extern_funcs {
+        if !matches!(
+            ext.linkage,
+            IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+        ) && is_extern_nounwind(&ext.name, extern_nounwind)
+        {
+            let idx = ext.id.index();
+            if idx < by_fid.len() {
+                by_fid[idx] = true;
+            }
+        }
+    }
+    by_fid
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_one(
     mi: &isel::ModuleInfo<'_>,
@@ -1209,6 +1274,7 @@ fn compile_one(
     ctx: &ModuleCtx<'_>,
     opt_level: OptLevel,
     nounwind_syms: Option<&NounwindSyms>,
+    noreturn_syms: Option<&FxHashSet<u32>>,
     alloc: &mut wz_regalloc::AllocOutput,
     o0_scratch: &mut wz_regalloc::O0Scratch,
     lower_scratch: &mut isel::LowerScratch,
@@ -1232,7 +1298,7 @@ fn compile_one(
         opt_level,
         f.meta.cold,
     );
-    let emitted = emit::emit_function_with_opt_and_nounwind(
+    let emitted = emit::emit_function_with_opt_and_syms(
         mi,
         &lowered,
         alloc,
@@ -1241,6 +1307,7 @@ fn compile_one(
         ctx.patchable_min_prefix,
         opt_level,
         nounwind_syms,
+        noreturn_syms,
     )?;
 
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()
@@ -1936,5 +2003,110 @@ mod parallel_tests {
         }
         assert!(!syms.contains(SymRef(limit + 2)));
         assert!(!syms.contains(SymRef(limit - 2)));
+    }
+
+    #[test]
+    fn extern_nounwind_suppresses_lsda_gap_for_cross_partition_call() {
+        use wz_ir::{FunctionBuilder, FunctionMeta, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let void_sig = Signature::new(vec![], vec![], CallingConv::C);
+        let pers = m.declare_extern_func("rust_eh_personality", void_sig.clone());
+        let may_unwind = m.declare_extern_func("external_may_unwind", void_sig.clone());
+        let ext_leaf = m.declare_extern_func("ext_leaf", void_sig.clone());
+
+        let local_wrap = m.define_function(
+            "local_wrap_ext_leaf",
+            void_sig.clone(),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(local_wrap).unwrap();
+            let mut fb = FunctionBuilder::new(f);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.call(ext_leaf, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+        }
+
+        let lp_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+        let mut meta = FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let caller_fid = m.define_function("caller_with_ext_leaf", void_sig, Some(meta));
+        {
+            let f = m.defined_func_mut(caller_fid).unwrap();
+            let mut fb = FunctionBuilder::new(f);
+            let entry = fb.create_block();
+            let mid = fb.create_block();
+            let done = fb.create_block();
+            let lp = fb.create_block();
+
+            fb.switch_to_block(entry);
+            fb.invoke(may_unwind, &[], TypeId::VOID, mid, lp, None, None);
+
+            fb.switch_to_block(mid);
+            fb.call(ext_leaf, &[], TypeId::VOID, None, None);
+            fb.call(local_wrap, &[], TypeId::VOID, None, None);
+            fb.invoke(may_unwind, &[], TypeId::VOID, done, lp, None, None);
+
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+
+            fb.switch_to_block(lp);
+            let _ = fb.landingpad(lp_ty, pers, true, Vec::new());
+            fb.ret(&[]);
+        }
+
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+
+        let invoking_sites = |compiled: &CompiledModule| -> usize {
+            let cf = compiled.functions.iter().find(|c| c.func == caller_fid).unwrap();
+            match &cf.unwind {
+                UnwindRecord::MachoCompact { lsda: Some(lsda), .. } => {
+                    lsda.call_sites.iter().filter(|cs| cs.landing_pad != 0).count()
+                }
+                other => panic!("expected MachoCompact LSDA, got {other:?}"),
+            }
+        };
+
+        // Without extern_nounwind: `ext_leaf` (and local wrapper calling it) splits the LSDA.
+        let without = compile_module_with_opt_mono_cache_threads_and_nounwind(
+            &m,
+            &ctx,
+            OptLevel::Default,
+            None,
+            1,
+            None,
+        )
+        .expect("compile without extern_nounwind");
+        assert_eq!(invoking_sites(&without), 2);
+
+        // With extern_nounwind = {"ext_leaf"}: both `ext_leaf` and `local_wrap_ext_leaf` are
+        // treated as nounwind, coalescing the two invokes into 1 LSDA call-site entry.
+        let mut ext_nw = rustc_hash::FxHashSet::default();
+        ext_nw.insert("ext_leaf".to_string());
+        let with = compile_module_with_opt_mono_cache_threads_and_nounwind(
+            &m,
+            &ctx,
+            OptLevel::Default,
+            None,
+            1,
+            Some(&ext_nw),
+        )
+        .expect("compile with extern_nounwind");
+        assert_eq!(invoking_sites(&with), 1);
     }
 }

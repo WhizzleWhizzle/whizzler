@@ -766,6 +766,53 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Returns immutable initial bytes from a non-weak, non-TLS, reloc-free global
+    /// `DataObject` reached by `AddrOfGlobal` plus optional constant `PtrOffset` chain.
+    fn const_rodata_bytes(&self, src: ValueId, n: usize) -> Option<Vec<u8>> {
+        let mut off: i64 = 0;
+        let mut cur = src;
+        for _ in 0..4 {
+            let def = self.def_inst(cur)?;
+            match def.op {
+                Opcode::AddrOfGlobal => {
+                    if def.flags.contains(wz_ir::InstFlags::GLOBAL_IS_FUNC) {
+                        return None;
+                    }
+                    let idx = self.f.inst_raw_operands(def)[0] as usize;
+                    let data = self.mi.m.data_objects.get(idx)?;
+                    if self.mi.data_is_extern(idx)
+                        || data.writable
+                        || data.section != wz_ir::DataSection::Rodata
+                        || !data.relocs.is_empty()
+                        || matches!(
+                            data.linkage,
+                            wz_ir::Linkage::WeakAny
+                                | wz_ir::Linkage::LinkOnceAny
+                                | wz_ir::Linkage::Common
+                                | wz_ir::Linkage::AvailableExternally
+                        )
+                    {
+                        return None;
+                    }
+                    let start = usize::try_from(off).ok()?;
+                    let end = start.checked_add(n)?;
+                    if end > data.bytes.len() {
+                        return None;
+                    }
+                    return Some(data.bytes[start..end].to_vec());
+                }
+                Opcode::PtrOffset => {
+                    let ops = self.f.inst_raw_operands(def);
+                    let c = self.const_offset(ValueId::new(ops[1]))?;
+                    off = off.checked_add(c)?;
+                    cur = ValueId::new(ops[0]);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn lower_memcpy(
         &mut self,
         overlap: bool,
@@ -792,6 +839,46 @@ impl Lower<'_> {
             && n <= u128::from(limit)
         {
             if n == 0 {
+                return Ok(());
+            }
+            // Const-source small copies (`1..=8` B, e.g. `"true"` / `"false"`) materialize
+            // immediate stores directly, avoiding rodata `adrp`/`add`/`ldr` and `bl _memcpy`.
+            if !volatile
+                && (1..=8).contains(&n)
+                && let Some(bytes) = self.const_rodata_bytes(src, n as usize)
+            {
+                let daddr = self.addr_of(dst)?;
+                let mut emit_chunk = |off: usize, width: usize| {
+                    let (op, val) = match width {
+                        1 => (LdStOp::Strb, u64::from(bytes[off])),
+                        2 => (
+                            LdStOp::Strh,
+                            u64::from(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap())),
+                        ),
+                        4 => (
+                            LdStOp::StrW,
+                            u64::from(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())),
+                        ),
+                        8 => (
+                            LdStOp::StrX,
+                            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    if val == 0 {
+                        self.mem_zero(op, &daddr, off as i64, false);
+                    } else {
+                        let r = self.iconst(val);
+                        self.mem_with_volatile(false, MemOp::Int(op), r, &daddr, off as i64, false);
+                    }
+                };
+                let mut off = 0usize;
+                for w in [8usize, 4, 2, 1] {
+                    if bytes.len() - off >= w {
+                        emit_chunk(off, w);
+                        off += w;
+                    }
+                }
                 return Ok(());
             }
             // Single-register power-of-two copies (`1, 2, 4, 8` bytes) are inherently
@@ -920,6 +1007,11 @@ impl Lower<'_> {
             if overlap && n > 16 {
                 let q_count = if n <= 32 { 2 } else { 4 };
                 for _ in 0..q_count {
+                    let q = self.new_f();
+                    o.raw(Operand::EarlyClobber(q, Constraint::AnyReg));
+                }
+            } else if !overlap && n >= 32 {
+                for _ in 0..2 {
                     let q = self.new_f();
                     o.raw(Operand::EarlyClobber(q, Constraint::AnyReg));
                 }
@@ -2281,5 +2373,98 @@ mod tests {
             1,
             "48B memset(0) must emit 1 str q tail: {ms48_ws:#x?}"
         );
+    }
+
+    #[test]
+    fn const_rodata_small_memcpy_and_extern_call_inline_true_false_and_byval_ldp_q() {
+        use wz_ir::DataSection;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = wz_ir::Module::new(target);
+        let d_true = m.add_data_object("s_true", 1, DataSection::Rodata, b"true".to_vec());
+        let d_false = m.add_data_object("s_false", 1, DataSection::Rodata, b"false".to_vec());
+        let memcpy_ext = m.declare_extern_func(
+            "memcpy",
+            wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::PTR],
+                wz_target::CallingConv::C,
+            ),
+        );
+        let fid_true = m.define_function(
+            "copy_true",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![TypeId::PTR], wz_target::CallingConv::C),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid_true).unwrap();
+            let mut fb = wz_ir::FunctionBuilder::new(f);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let dst = fb.param(0);
+            let src = fb.addr_of_data(d_true);
+            let len = fb.const_int(TypeId::I64, 4);
+            let r = fb.call(memcpy_ext, &[dst, src, len], TypeId::PTR, None, None).unwrap();
+            fb.ret(&[r]);
+        }
+        let fid_false = m.define_function(
+            "copy_false",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![], wz_target::CallingConv::C),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid_false).unwrap();
+            let mut fb = wz_ir::FunctionBuilder::new(f);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let dst = fb.param(0);
+            let src = fb.addr_of_data(d_false);
+            let len = fb.const_int(TypeId::I64, 5);
+            fb.memcpy(dst, src, len, 1, false);
+            fb.ret(&[]);
+        }
+        for f in &mut m.functions {
+            f.meta.opt_level = wz_ir::OptLevel::Default;
+        }
+        let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let data_syms: Vec<SymRef> = (0..m.data_objects.len())
+            .map(|i| SymRef((func_syms.len() + i) as u32))
+            .collect();
+        let ctx = crate::ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &data_syms,
+            extern_data: &[false, false],
+            first_free_sym: (func_syms.len() + data_syms.len()) as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = crate::compile_module_with_opt(&m, &ctx, OptLevel::Default).unwrap();
+        for (fid, want_strb) in [(fid_true, false), (fid_false, true)] {
+            let cf = compiled.functions.iter().find(|c| c.func == fid).unwrap();
+            assert!(
+                !cf.relocs.iter().any(|r| r.kind == wz_obj::RelocKind::Arm64Call26),
+                "const small memcpy must not call _memcpy: {:?}",
+                cf.relocs
+            );
+            assert!(
+                !cf.relocs.iter().any(|r| matches!(r.kind, wz_obj::RelocKind::Arm64Page21)),
+                "immutable rodata copy must materialize immediate store without adrp: {:?}",
+                cf.relocs
+            );
+            let ws: Vec<u32> = cf.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            assert!(
+                ws.iter().any(|&w| (w & 0xFFC0_0000) == 0xB900_0000),
+                "expected str w for 4/5B copy: {ws:#x?}"
+            );
+            assert_eq!(
+                ws.iter().any(|&w| (w & 0xFFC0_0000) == 0x3900_0000),
+                want_strb,
+                "unexpected strb presence for copy: {ws:#x?}"
+            );
+        }
     }
 }

@@ -13,7 +13,7 @@ use wz_regalloc::{
 };
 use wz_target::{ObjectFormat, OptLevel, Os};
 
-use crate::{CodegenError, FxHashMap, NounwindSyms, OutlinedFunction};
+use crate::{CodegenError, FxHashMap, FxHashSet, NounwindSyms, OutlinedFunction};
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
@@ -84,6 +84,7 @@ struct Emitter<'a> {
     pair_inst: Vec<Option<A64Inst>>,
     copy_dyn_32_sym: Option<SymRef>,
     nounwind_syms: Option<&'a NounwindSyms>,
+    noreturn_syms: Option<&'a FxHashSet<u32>>,
     has_inline_asm: bool,
     dedup_traps: bool,
     opt_cache_enabled: bool,
@@ -153,6 +154,31 @@ pub fn emit_function_with_opt_and_nounwind(
     patchable_min_prefix: usize,
     opt_level: OptLevel,
     nounwind_syms: Option<&NounwindSyms>,
+) -> Result<EmitOutput, CodegenError> {
+    emit_function_with_opt_and_syms(
+        mi,
+        l,
+        alloc,
+        layout,
+        emit_debug,
+        patchable_min_prefix,
+        opt_level,
+        nounwind_syms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_function_with_opt_and_syms(
+    mi: &ModuleInfo<'_>,
+    l: &Lowered,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    emit_debug: bool,
+    patchable_min_prefix: usize,
+    opt_level: OptLevel,
+    nounwind_syms: Option<&NounwindSyms>,
+    noreturn_syms: Option<&FxHashSet<u32>>,
 ) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
     let skip_opts = matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0;
@@ -494,6 +520,7 @@ pub fn emit_function_with_opt_and_nounwind(
         pair_inst,
         copy_dyn_32_sym: mi.copy_dyn_32_sym,
         nounwind_syms,
+        noreturn_syms,
         has_inline_asm: l.has_inline_asm,
         dedup_traps: true,
         opt_cache_enabled: true,
@@ -817,6 +844,7 @@ pub fn emit_function_with_opt_and_nounwind(
     if !skip_opts && patchable_min_prefix == 0 {
         e.a.peephole_ushr_xtn_to_shrn();
         e.a.peephole_elide_shrn_tst_0x8888_with_cfg(e.invoke_sites.is_empty());
+        e.a.peephole_neon_popcnt_mask();
     }
     if patchable_min_prefix == 0
         && format != ObjectFormat::Coff
@@ -832,7 +860,12 @@ pub fn emit_function_with_opt_and_nounwind(
         let allow_b_to_ret = format != ObjectFormat::Coff
             && e.layout.shrink_wrap.is_none()
             && !e.has_inline_asm;
-        e.a.peephole_branch_folding(allow_b_to_ret);
+        let allow_elide_noreturn_brk = e.layout.shrink_wrap.is_none();
+        e.a.peephole_branch_folding_with_noreturn(
+            allow_b_to_ret,
+            allow_elide_noreturn_brk,
+            e.noreturn_syms,
+        );
         e.a.peephole_misc_cleanup();
         e.a.peephole_size_and_bool_cleanup();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
@@ -2222,9 +2255,18 @@ impl Emitter<'_> {
                                 idx += 1;
                                 continue;
                             }
-                            self.emit_a64(A64Inst::mov(Size::X, g_to, g_from));
-                            if g_to.hw() < 31 {
-                                self.gpr_imm_cache[g_to.hw() as usize] = cached;
+                            if self.can_opt_cache()
+                                && !self.a.is_pinned()
+                                && cached == Some(0)
+                                && g_to.hw() < 31
+                            {
+                                self.emit_a64(A64Inst::mov(Size::X, g_to, Gpr::ZR));
+                                self.gpr_imm_cache[g_to.hw() as usize] = Some(0);
+                            } else {
+                                self.emit_a64(A64Inst::mov(Size::X, g_to, g_from));
+                                if g_to.hw() < 31 {
+                                    self.gpr_imm_cache[g_to.hw() as usize] = cached;
+                                }
                             }
                         } else {
                             self.emit_a64(A64Inst::vmov(vreg(to), vreg(from)));
@@ -3410,6 +3452,49 @@ impl Emitter<'_> {
             return;
         }
         let mut off = 0i64;
+        if len >= 32 && self.vc.inst_ops(inst_idx).len() >= 4 {
+            let q0 = vreg(self.op_reg(inst_idx, 2));
+            let q1 = vreg(self.op_reg(inst_idx, 3));
+            while len - off >= 32 && off <= 1008 {
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: true,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: s,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+                self.a.emit(A64Inst::LoadStorePairFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rt2: q1,
+                    rn: d,
+                    mode: PairMode::Offset,
+                    offset: off as i16,
+                });
+                off += 32;
+            }
+            if len - off >= 16 {
+                let m = self.addr_simple(16, off);
+                self.a.emit(A64Inst::LoadStoreFp {
+                    load: true,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rn: s,
+                    mode: m,
+                });
+                self.a.emit(A64Inst::LoadStoreFp {
+                    load: false,
+                    size: FpMemSize::Q,
+                    rt: q0,
+                    rn: d,
+                    mode: m,
+                });
+                off += 16;
+            }
+        }
         while len - off >= 16 {
             self.a.emit(A64Inst::LoadStorePair {
                 op: PairOp::LdpX,
@@ -6301,6 +6386,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6409,6 +6495,7 @@ mod tests {
             pair_inst: pair_inst.clone(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6656,6 +6743,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -6828,6 +6916,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -7018,6 +7107,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -7060,6 +7150,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,
@@ -8603,6 +8694,7 @@ mod tests {
                 pair_inst: Vec::new(),
                 copy_dyn_32_sym: None,
                 nounwind_syms: None,
+                noreturn_syms: None,
                 has_inline_asm: false,
                 dedup_traps: true,
                 opt_cache_enabled: true,
@@ -8827,6 +8919,7 @@ mod tests {
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
             nounwind_syms: None,
+            noreturn_syms: None,
             has_inline_asm: false,
             dedup_traps: true,
             opt_cache_enabled: true,

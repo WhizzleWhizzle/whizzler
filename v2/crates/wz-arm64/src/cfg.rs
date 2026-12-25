@@ -514,7 +514,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                 })
         })
         .collect();
-    let has_loop_exit_or_call: Vec<bool> = (0..mcount)
+    let mut has_loop_exit_or_call: Vec<bool> = (0..mcount)
         .map(|b| {
             let d = blocks[b].loop_depth;
             if d == 0 {
@@ -526,6 +526,33 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                     && raw_exit_or_call[blocks[b].succs[0] as usize])
         })
         .collect();
+    // Propagate exit/call detour status backward through non-header, non-latch blocks
+    // at the same or deeper loop depth in O(B + E) time so multi-block candidate-verify
+    // detours (like `memchr::searcher_kind_neon`) lose to direct fast latches at the header.
+    let mut detour_wl: Vec<usize> = (0..mcount)
+        .filter(|&b| {
+            blocks[b].loop_depth > 0
+                && has_loop_exit_or_call[b]
+                && !is_loop_header[b]
+                && !is_direct_backedge_or_latch[b]
+        })
+        .collect();
+    while let Some(ti) = detour_wl.pop() {
+        let td = blocks[ti].loop_depth;
+        for &p in &blocks[ti].preds {
+            let pi = p as usize;
+            let pd = blocks[pi].loop_depth;
+            if pd > 0
+                && td >= pd
+                && !has_loop_exit_or_call[pi]
+                && !is_loop_header[pi]
+                && !is_direct_backedge_or_latch[pi]
+            {
+                has_loop_exit_or_call[pi] = true;
+                detour_wl.push(pi);
+            }
+        }
+    }
     let max_in_weight = |b: usize| -> u32 {
         blocks[b]
             .preds
@@ -575,6 +602,39 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                         && blocks[pi].preds.len() == 1
                         && (has_loop_exit_or_call[blocks[pi].preds[0] as usize]
                             || blocks[blocks[pi].preds[0] as usize].loop_depth > d))
+            })
+        {
+            return false;
+        }
+        // Keep a compact direct fast latch adjacent to its loop header (including across a
+        // critical-edge split block `hdr -> S_fast -> fast_latch`) even when a multi-block
+        // candidate-verify detour's mismatch tail also merges into `fast_latch`.
+        let header_for_cur = if is_loop_header[cur_b] {
+            Some(cur_b)
+        } else if blocks[cur_b].ir.is_none()
+            && blocks[cur_b].preds.len() == 1
+            && is_loop_header[blocks[cur_b].preds[0] as usize]
+        {
+            Some(blocks[cur_b].preds[0] as usize)
+        } else {
+            None
+        };
+        if d > 0
+            && is_direct_backedge_or_latch[s]
+            && ir_is_small[s]
+            && let Some(h) = header_for_cur
+            && blocks[h].loop_depth == d
+            && blocks[h].succs.len() >= 2
+            && blocks[h].succs.iter().all(|&alt| {
+                let ai = alt as usize;
+                ai == cur_b
+                    || ai == s
+                    || (!is_direct_backedge_or_latch[ai]
+                        && !(blocks[ai].preds.len() == 1
+                            && blocks[ai].succs.len() == 1
+                            && blocks[ai].succs[0] == s as u32
+                            && ir_is_small[ai]
+                            && !has_loop_exit_or_call[ai]))
             })
         {
             return false;
@@ -1423,6 +1483,89 @@ mod tests {
         assert!(
             m_latch < m_ov,
             "fast_latch ({m_latch}) must precede overflow_check ({m_ov})"
+        );
+        for b in (m_hdr as usize + 1)..(m_latch as usize) {
+            assert!(
+                cfg.blocks[b].ir.is_none(),
+                "unexpected real IR block {b} placed between hdr ({m_hdr}) and fast_latch ({m_latch})"
+            );
+        }
+    }
+
+    #[test]
+    fn searcher_kind_neon_multi_block_verify_places_fast_latch_adjacent_to_header() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Reproduces `memchr::memmem::searcher::searcher_kind_neon`:
+        // `hdr` branches to `verify_pre` (which jumps to `verify_check` -> `{match_ret,
+        // verify_mismatch -> fast_latch}`) vs `fast_latch` (via split edge).
+        // `verify_mismatch` does not itself exit or call, yet `fast_latch` must still be
+        // laid out immediately adjacent to `hdr` so the hot no-hit loop stays in 1 cache line.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("searcher_kind_neon_layout", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let hdr = f.create_block();
+        let verify_pre = f.create_block();
+        let verify_check = f.create_block();
+        let verify_mismatch = f.create_block();
+        let match_ret = f.create_block();
+        let fast_latch = f.create_block();
+        let exit = f.create_block();
+        let [n, mask] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let sixteen = fb.const_int(TypeId::I64, 16);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let hit = fb.icmp(ICmpPred::Ne, mask, zero);
+            fb.branch(hit, verify_pre, fast_latch);
+
+            fb.switch_to_block(verify_pre);
+            let v1 = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            fb.jump(verify_check);
+
+            fb.switch_to_block(verify_check);
+            let found = fb.icmp(ICmpPred::Eq, v1, n);
+            fb.branch(found, match_ret, verify_mismatch);
+
+            fb.switch_to_block(match_ret);
+            fb.ret(&[v1]);
+
+            fb.switch_to_block(verify_mismatch);
+            let _v2 = fb.binop(Opcode::Add, InstFlags::NONE, v1, one);
+            fb.jump(fast_latch);
+
+            fb.switch_to_block(fast_latch);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, sixteen);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(i_phi, fast_latch, next_i);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[zero]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_latch = cfg.ir_to_m[fast_latch.index()].unwrap();
+        let m_vp = cfg.ir_to_m[verify_pre.index()].unwrap();
+        let m_vc = cfg.ir_to_m[verify_check.index()].unwrap();
+        let m_vm = cfg.ir_to_m[verify_mismatch.index()].unwrap();
+        assert!(
+            m_latch < m_vp && m_latch < m_vc && m_latch < m_vm,
+            "fast_latch ({m_latch}) must precede verify detour ({m_vp}, {m_vc}, {m_vm})"
         );
         for b in (m_hdr as usize + 1)..(m_latch as usize) {
             assert!(
