@@ -616,9 +616,11 @@ fn walk_names(root: &Path, names: &[OsString], create: bool) -> DepotResult<bool
         let c_name = std::ffi::CString::new(name.as_bytes())
             .map_err(|_| DepotError::BadName(walked.display().to_string()))?;
         let mut attempt = open_dir_at(current.as_raw_fd(), &c_name, true);
-        if let Err(e) = &attempt
-            && e.kind() == io::ErrorKind::NotFound
-        {
+        for _ in 0..3 {
+            let Err(e) = &attempt else { break };
+            if e.kind() != io::ErrorKind::NotFound {
+                break;
+            }
             if !create {
                 return Ok(false);
             }
@@ -654,21 +656,23 @@ fn walk_names(root: &Path, names: &[OsString], create: bool) -> DepotResult<bool
     let mut walked = root.to_path_buf();
     for name in names {
         walked.push(name);
-        let meta = match std::fs::symlink_metadata(&walked) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !create {
-                    return Ok(false);
-                }
-                if let Err(e) = std::fs::create_dir(&walked)
-                    && e.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(DepotError::io("create directory", &walked, e));
-                }
-                std::fs::symlink_metadata(&walked).map_err(|e| DepotError::io("inspect", &walked, e))?
+        let mut attempt = std::fs::symlink_metadata(&walked);
+        for _ in 0..3 {
+            let Err(e) = &attempt else { break };
+            if e.kind() != io::ErrorKind::NotFound {
+                break;
             }
-            Err(e) => return Err(DepotError::io("inspect", &walked, e)),
-        };
+            if !create {
+                return Ok(false);
+            }
+            if let Err(e) = std::fs::create_dir(&walked)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(DepotError::io("create directory", &walked, e));
+            }
+            attempt = std::fs::symlink_metadata(&walked);
+        }
+        let meta = attempt.map_err(|e| DepotError::io("inspect", &walked, e))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(DepotError::UnsafePath(walked));
         }

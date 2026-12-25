@@ -115,14 +115,28 @@ impl<'a> NeedleScanner<'a> {
     }
 }
 
+/// Sets permission bits directly on an open file descriptor (no-op off Unix),
+/// avoiding a redundant path-walk `chmod` syscall after staging.
+#[cfg(unix)]
+fn fchmod_file(file: &std::fs::File, mode: u32) -> io::Result<()> {
+    let bits = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(mode);
+    file.set_permissions(bits)
+}
+
+#[cfg(not(unix))]
+fn fchmod_file(_file: &std::fs::File, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
 /// Streams a regular file (unfollowed) once through SHA-256 and an optional needle check.
+/// Returns the still-open file descriptor so callers can `fchmod` without a path walk.
 /// When `reject_if_dirty` is true, returns `Ok(None)` immediately on the first match.
-/// Otherwise continues hashing to completion and returns `Ok(Some((key, size, clean)))`.
+/// Otherwise continues hashing to completion and returns `Ok(Some((file, key, size, clean)))`.
 fn digest_file_checked(
     path: &Path,
     forbidden: &[&[u8]],
     reject_if_dirty: bool,
-) -> io::Result<Option<(HexKey, u64, bool)>> {
+) -> io::Result<Option<(std::fs::File, HexKey, u64, bool)>> {
     let (mut file, _meta) = open_regular_unfollowed(path)?;
     let mut hasher = Sha256::new();
     let mut scanner = NeedleScanner::new(forbidden);
@@ -146,7 +160,7 @@ fn digest_file_checked(
         hasher.update(chunk);
         total += n as u64;
     }
-    Ok(Some((HexKey::from_digest(&hasher.finish()), total, !dirty)))
+    Ok(Some((file, HexKey::from_digest(&hasher.finish()), total, !dirty)))
 }
 
 /// Copies `input` into `output` in a single streaming pass while hashing and scanning for
@@ -593,8 +607,17 @@ impl Depot {
         }
 
         let (key, actual_size, clean, method) = if let Some(method) = linked_method {
+            let mode = if executable || method == Duplication::HardLinked { OBJECT_EXEC_MODE } else { OBJECT_MODE };
             match digest_file_checked(&staging, forbidden, reject_if_dirty) {
-                Ok(Some((key, actual_size, clean))) => (key, actual_size, clean, method),
+                Ok(Some((file, key, actual_size, clean))) => {
+                    if let Err(e) = fchmod_file(&file, mode) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&staging);
+                        return Err(DepotError::io("protect", &staging, e));
+                    }
+                    drop(file);
+                    (key, actual_size, clean, method)
+                }
                 Ok(None) => {
                     let _ = std::fs::remove_file(&staging);
                     return Ok(None);
@@ -612,47 +635,45 @@ impl Depot {
                 }
             }
         } else {
-            // Single-pass copy + hash + needle check into staging.
-            let mut input = open_unfollowed(path).map_err(|e| {
+            // Single-pass copy + hash + needle check into staging, skipping `fcntl`
+            // flags toggling on the source and redundant `fchmod` + path `chmod` on staging.
+            let (mut input, _meta) = open_regular_unfollowed(path).map_err(|e| {
                 let _ = std::fs::remove_file(&staging);
                 match e {
                     #[cfg(unix)]
                     e if e.raw_os_error() == Some(libc::ELOOP) => DepotError::integrity(path, IntegrityFault::NotRegular),
+                    e if e.kind() == io::ErrorKind::InvalidInput => DepotError::integrity(path, IntegrityFault::NotRegular),
                     e => DepotError::io("open", path, e),
                 }
             })?;
-            let meta = input.metadata().map_err(|e| {
-                let _ = std::fs::remove_file(&staging);
-                DepotError::io("inspect", path, e)
-            })?;
-            if !meta.is_file() {
-                let _ = std::fs::remove_file(&staging);
-                return Err(DepotError::integrity(path, IntegrityFault::NotRegular));
-            }
-            let mut output = crate::cow::create_exclusive_like(&staging, &meta).map_err(|e| {
+            let mut output = mint_owner_file(&staging).map_err(|e| {
                 let _ = std::fs::remove_file(&staging);
                 DepotError::io("stage", path, e)
             })?;
-            let pumped = pump_and_hash_checked(&mut input, &mut output, forbidden, reject_if_dirty);
-            drop(output);
-            match pumped {
-                Ok(Some((key, actual_size, clean))) => (key, actual_size, clean, Duplication::Copied),
+            let mode = if executable { OBJECT_EXEC_MODE } else { OBJECT_MODE };
+            match pump_and_hash_checked(&mut input, &mut output, forbidden, reject_if_dirty) {
+                Ok(Some((key, actual_size, clean))) => {
+                    if let Err(e) = fchmod_file(&output, mode) {
+                        drop(output);
+                        let _ = std::fs::remove_file(&staging);
+                        return Err(DepotError::io("protect", &staging, e));
+                    }
+                    drop(output);
+                    (key, actual_size, clean, Duplication::Copied)
+                }
                 Ok(None) => {
+                    drop(output);
                     let _ = std::fs::remove_file(&staging);
                     return Ok(None);
                 }
                 Err(e) => {
+                    drop(output);
                     let _ = std::fs::remove_file(&staging);
                     return Err(DepotError::io("stage", path, e));
                 }
             }
         };
 
-        let mode = if executable || method == Duplication::HardLinked { OBJECT_EXEC_MODE } else { OBJECT_MODE };
-        if let Err(e) = chmod_path(&staging, mode) {
-            let _ = std::fs::remove_file(&staging);
-            return Err(DepotError::io("protect", &staging, e));
-        }
         if let Err(e) = self.ready_dir(&[AREA_BARE, key.shard()]) {
             let _ = std::fs::remove_file(&staging);
             return Err(e);
@@ -921,7 +942,17 @@ impl Depot {
                 return (CloneCapability::Unsupported, false);
             };
             let pair = (src_meta.dev(), depot_dev);
-            match reflink_or_fail(src, staging) {
+            let mut res = reflink_or_fail(src, staging);
+            if let Err(ref e) = res
+                && e.kind() == io::ErrorKind::NotFound
+                && staging.parent().is_some_and(|p| !p.exists())
+                && self
+                    .ready_dir(&[crate::layout::AREA_DOCK, crate::layout::dock_shard()])
+                    .is_ok()
+            {
+                res = reflink_or_fail(src, staging);
+            }
+            match res {
                 Ok(()) => {
                     self.inner.clone_memo.remember(pair, CloneCapability::Works);
                     (CloneCapability::Works, true)
@@ -930,6 +961,11 @@ impl Depot {
                     let _ = std::fs::remove_file(staging);
                     self.inner.clone_memo.remember(pair, CloneCapability::CrossDevice);
                     (CloneCapability::CrossDevice, false)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(staging);
+                    // Never poison `clone_memo` on transient ENOENT.
+                    (CloneCapability::Unsupported, false)
                 }
                 Err(_) => {
                     let _ = std::fs::remove_file(staging);
@@ -1076,7 +1112,11 @@ mod tests {
     fn dock_is_empty(depot: &Depot) -> bool {
         match depot.seek_dir(&["dock"]).unwrap() {
             None => true,
-            Some(dock) => std::fs::read_dir(dock).unwrap().next().is_none(),
+            Some(dock) => std::fs::read_dir(dock).unwrap().all(|entry| {
+                let entry = entry.unwrap();
+                let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                meta.file_type().is_dir() && std::fs::read_dir(entry.path()).unwrap().next().is_none()
+            }),
         }
     }
 
@@ -1389,6 +1429,37 @@ mod tests {
             assert!(dock_is_empty(&depot));
             drop(env);
         }
+    }
+
+    #[test]
+    fn hoard_put_file_digest_sets_modes_and_uses_sharded_dock() {
+        let mut env = EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, Some("1"));
+        env.put(ENV_STORE_PACK, Some("0"));
+        let (_root, depot) = scratch_depot("hoard-digest-dock");
+        let work = scratch_dir("hoard-digest-dock-work");
+        let staging = depot.dock_path("ingest").unwrap();
+        assert_eq!(staging.parent(), Some(depot.base().join("dock").join(crate::layout::dock_shard()).as_path()));
+        let (plain, plain_key) = plant_file(&work, "plain.o", b"non-exec payload");
+        let plain_rec = depot.put_file_digest(&plain).unwrap();
+        assert_eq!(plain_rec.key, plain_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(depot.bare_path(&plain_key)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, OBJECT_MODE);
+        }
+        let (exec, exec_key) = plant_file(&work, "exec.bin", b"exec payload");
+        chmod_path(&exec, 0o755).unwrap();
+        let exec_rec = depot.put_file_digest(&exec).unwrap();
+        assert_eq!(exec_rec.key, exec_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(depot.bare_path(&exec_key)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, OBJECT_EXEC_MODE);
+        }
+        assert!(dock_is_empty(&depot));
+        drop(env);
     }
 
     #[test]

@@ -857,9 +857,8 @@ fn open_regular_unfollowed(path: &Path) -> std::io::Result<(std::fs::File, std::
     Ok((file, meta))
 }
 
-fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
-    let path = hdr_memo_path(memo_root, header_path);
-    let (file, meta) = open_regular_unfollowed(&path).ok()?;
+fn read_hdr_memo_at(path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
+    let (file, meta) = open_regular_unfollowed(path).ok()?;
     // SAFETY: `geteuid` has no preconditions.
     if meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
@@ -873,14 +872,52 @@ fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStam
     (memo.stamp == expected).then_some(memo)
 }
 
-fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
-    let Some(bytes) = encode_hdr_memo(memo) else { return };
-    let path = hdr_memo_path(memo_root, header_path);
-    if let Some(parent) = path.parent()
-        && whizzler_depot::mint_owner_dirs(parent).is_ok()
+#[cfg(test)]
+fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
+    read_hdr_memo_at(&hdr_memo_path(memo_root, header_path), expected)
+}
+
+fn existing_memo_matches(path: &Path, expected_bytes: &[u8]) -> bool {
+    let Ok((file, meta)) = open_regular_unfollowed(path) else { return false };
+    // SAFETY: `geteuid` has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() != expected_bytes.len() as u64
     {
-        let _ = whizzler_depot::swap_in_owner_note(&path, &bytes);
+        return false;
     }
+    let mut existing = Vec::with_capacity(expected_bytes.len());
+    file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut existing).is_ok()
+        && existing == expected_bytes
+}
+
+/// Writes `memo` to `path`, creating its shard parent only once per `ensured_dirs`
+/// set. When `check_existing` is true, skips rewriting if an owner-only regular file
+/// with identical bytes already exists at `path`. Returns `true` if the file was written.
+fn write_hdr_memo_cached(
+    path: &Path,
+    memo: &HeaderMemo,
+    ensured_dirs: &mut HashSet<PathBuf>,
+    check_existing: bool,
+) -> bool {
+    let Some(bytes) = encode_hdr_memo(memo) else { return false };
+    if check_existing && existing_memo_matches(path, &bytes) {
+        return false;
+    }
+    let Some(parent) = path.parent() else { return false };
+    if !ensured_dirs.contains(parent) {
+        if whizzler_depot::mint_owner_dirs(parent).is_err() {
+            return false;
+        }
+        ensured_dirs.insert(parent.to_path_buf());
+    }
+    whizzler_depot::swap_in_owner_note(path, &bytes).is_ok()
+}
+
+#[cfg(test)]
+fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
+    let mut ensured = HashSet::new();
+    let _ = write_hdr_memo_cached(&hdr_memo_path(memo_root, header_path), memo, &mut ensured, false);
 }
 
 fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeStamp> {
@@ -986,6 +1023,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     let hdr_memo_root = depot.root().join(HDR_MEMO_DIR);
     let verify_reads = whizzler_depot::verify_on_read_requested();
     let mut sealed_parent_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut ensured_memo_dirs: HashSet<PathBuf> = HashSet::new();
     for input in depfile_inputs(&dep_text) {
         if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
             continue;
@@ -1015,10 +1053,12 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             } else {
                 None
             };
+            let memo_path = before_stamp.map(|_| hdr_memo_path(&hdr_memo_root, &real));
             let memo_hit = if !verify_reads
                 && let Some(stamp) = before_stamp
+                && let Some(ref path) = memo_path
             {
-                read_hdr_memo(&hdr_memo_root, &real, stamp)
+                read_hdr_memo_at(path, stamp)
             } else {
                 None
             };
@@ -1038,12 +1078,14 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                 if let Some(taint) = text_taint(&bytes, false) {
                     if !memo_was_tainted
                         && let Some(stamp) = before_stamp
+                        && let Some(ref path) = memo_path
                         && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
                     {
-                        write_hdr_memo(
-                            &hdr_memo_root,
-                            &real,
+                        write_hdr_memo_cached(
+                            path,
                             &HeaderMemo { stamp, sha256: [0u8; 32], tainted: true, probes: Vec::new() },
+                            &mut ensured_memo_dirs,
+                            verify_reads,
                         );
                     }
                     return Err(format!("{input} uses {taint}"));
@@ -1063,13 +1105,15 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                 let sha = hash_of_bytes(&bytes);
                 if after_regular
                     && let Some(stamp) = before_stamp
+                    && let Some(ref path) = memo_path
                     && HeaderInodeStamp::from_meta(&after_link_meta) == stamp
                 {
                     let encoded_probes = hdr_probes.iter().map(encode_probe).collect();
-                    write_hdr_memo(
-                        &hdr_memo_root,
-                        &real,
+                    write_hdr_memo_cached(
+                        path,
                         &HeaderMemo { stamp, sha256: sha.digest(), tainted: false, probes: encoded_probes },
+                        &mut ensured_memo_dirs,
+                        verify_reads,
                     );
                 }
                 probes.extend(hdr_probes);
@@ -1680,6 +1724,57 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&decoy, &path).unwrap();
         assert_eq!(read_hdr_memo(&memo_root, &header, qstamp), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_hdr_memo_caches_ensured_dirs_and_skips_identical_rewrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("hdr-memo-dedup");
+        let memo_root = dir.join("hdr-memo");
+        let shard = memo_root.join("aa");
+        let path = shard.join("aa00");
+        let stamp = HeaderInodeStamp {
+            dev: 1,
+            ino: 2,
+            len: 2048,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 10,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 20,
+        };
+        let memo = HeaderMemo { stamp, sha256: [0x11; 32], tainted: false, probes: Vec::new() };
+        let mut ensured = HashSet::new();
+
+        // First write creates the shard dir once and writes the memo.
+        assert!(write_hdr_memo_cached(&path, &memo, &mut ensured, true));
+        assert!(ensured.contains(&shard));
+        assert_eq!(ensured.len(), 1);
+        let first_meta = std::fs::symlink_metadata(&path).unwrap();
+        let first_id = (first_meta.dev(), first_meta.ino());
+
+        // Identical write with check_existing=true skips temp+rename completely.
+        assert!(!write_hdr_memo_cached(&path, &memo, &mut ensured, true));
+        let second_meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!((second_meta.dev(), second_meta.ino()), first_id);
+
+        // Changed content rewrites atomically.
+        let updated = HeaderMemo { sha256: [0x22; 32], ..memo.clone() };
+        assert!(write_hdr_memo_cached(&path, &updated, &mut ensured, true));
+        assert_eq!(read_hdr_memo_at(&path, stamp), Some(updated.clone()));
+
+        // A second memo in the same shard reuses `ensured` without adding entries.
+        let sibling = shard.join("aa01");
+        assert!(write_hdr_memo_cached(&sibling, &updated, &mut ensured, false));
+        assert_eq!(ensured.len(), 1);
+        assert_eq!(read_hdr_memo_at(&sibling, stamp), Some(updated.clone()));
+
+        // World-readable identical file is NOT skipped; it is replaced with 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_hdr_memo_cached(&path, &updated, &mut ensured, true));
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().mode() & 0o077, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

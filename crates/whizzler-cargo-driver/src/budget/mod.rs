@@ -307,9 +307,10 @@ pub fn plan_cpu(budget: CpuBudget, knobs: &Knobs, load: &HostLoad) -> CpuPlan {
 ///   `parallel_4_edit` always share the same prewarmed `Lane::Many` workers.
 /// - **Cold builds (`cold = true`):** Direct `rustc` runs without pool workers. On solo
 ///   unclamped (`!qos_clamp`) Adaptive builds, use full logical cores (`seats = cores`)
-///   with proportional parallel frontend threads `(cores / 2).clamp(2, 6)` on `>= 4`-core
-///   hosts (scaling down to `(cores / (active_builds * 2)).clamp(1, 3)` when concurrent
-///   builds share the machine).
+///   and scale frontend threads by `jobs`: full parallelism (`cores.clamp(1, 6)`) when
+///   `jobs <= 1`, `(cores / 2).clamp(2, 6)` when `jobs < 4`, `3` when `jobs >= 4 &&
+///   cores >= 12`, and `2` when `jobs >= 4 && cores < 12` (scaling down to
+///   `(cores / (active_builds * 2)).clamp(1, 2)` when concurrent builds share the machine).
 pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, cold: bool) -> CpuPlan {
     let cores = load.logical_cores.max(1);
     let quarter = (cores / 4).max(1);
@@ -348,10 +349,18 @@ pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, col
             if cores < 4 {
                 1
             } else if load.active_builds <= 1 {
-                (cores / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)
+                if jobs <= 1 {
+                    cores.clamp(1, COLD_FRONTEND_THREADS_LIMIT)
+                } else if jobs < 4 {
+                    (cores / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)
+                } else if cores >= 12 {
+                    3
+                } else {
+                    2
+                }
             } else {
                 let builds = u32::try_from(load.active_builds).unwrap_or(u32::MAX).max(1);
-                (cores / builds.saturating_mul(2)).clamp(1, 3)
+                (cores / builds.saturating_mul(2)).clamp(1, 2)
             }
         } else if !qos_clamp && solo_seats >= 4 && !matches!(budget, CpuBudget::Cores(_)) {
             if load.active_builds <= 1 {
@@ -677,12 +686,12 @@ mod tests {
 
     #[test]
     fn budget_cold_direct_rustc_uses_full_cores_and_scales_zthreads() {
-        // Solo cold builds on 14-core macOS AC use all 14 logical cores and -Zthreads=6.
+        // Solo cold builds on 14-core macOS AC use all 14 logical cores and -Zthreads=3 at -j 14.
         let cold14 = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(14, true, false), true);
-        assert_eq!((cold14.seats, cold14.jobs, cold14.frontend_threads), (14, 14, 6));
+        assert_eq!((cold14.seats, cold14.jobs, cold14.frontend_threads), (14, 14, 3));
 
-        // Proportional scaling across core counts on solo cold builds.
-        for (cores, want_z) in [(2, 1), (4, 2), (8, 4), (10, 5), (12, 6), (16, 6), (32, 6)] {
+        // Job-scaled frontend threads across core counts when Cargo runs full parallelism.
+        for (cores, want_z) in [(2, 1), (4, 2), (8, 2), (10, 2), (12, 3), (16, 3), (32, 3)] {
             let plan = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(cores, true, false), true);
             assert_eq!((plan.seats, plan.jobs, plan.frontend_threads), (cores, cores, want_z), "cold {cores} cores");
         }
@@ -694,7 +703,7 @@ mod tests {
             &HostLoad { active_builds: 2, ..load(14, true, false) },
             true,
         );
-        assert_eq!(conc2.frontend_threads, 3);
+        assert_eq!(conc2.frontend_threads, 2);
         let conc4 = plan_cpu_for_build(
             CpuBudget::Adaptive,
             &Knobs::default(),
@@ -709,5 +718,80 @@ mod tests {
         let explicit = Knobs { cpu_frontend: Some(2), ..Knobs::default() };
         let pinned = plan_cpu_for_build(CpuBudget::Adaptive, &explicit, &load(14, true, false), true);
         assert_eq!(pinned.frontend_threads, 2);
+    }
+
+    #[test]
+    fn budget_cold_scales_frontend_threads_by_jobs() {
+        let ten_j10 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(10), ..load(10, true, false) },
+            true,
+        );
+        assert_eq!((ten_j10.seats, ten_j10.jobs, ten_j10.frontend_threads), (10, 10, 2));
+
+        let fourteen_j14 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(14), ..load(14, true, false) },
+            true,
+        );
+        assert_eq!((fourteen_j14.seats, fourteen_j14.jobs, fourteen_j14.frontend_threads), (14, 14, 3));
+
+        // Solo job (`jobs == 1`) gets full frontend parallelism capped at COLD_FRONTEND_THREADS_LIMIT (6).
+        let ten_j1 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(1), ..load(10, true, false) },
+            true,
+        );
+        assert_eq!((ten_j1.seats, ten_j1.jobs, ten_j1.frontend_threads), (10, 1, COLD_FRONTEND_THREADS_LIMIT));
+
+        // Low-job builds (`2..=3`) get `(cores / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)`.
+        let ten_j2 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(2), ..load(10, true, false) },
+            true,
+        );
+        assert_eq!((ten_j2.seats, ten_j2.jobs, ten_j2.frontend_threads), (10, 2, 5));
+        let fourteen_j3 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(3), ..load(14, true, false) },
+            true,
+        );
+        assert_eq!((fourteen_j3.seats, fourteen_j3.jobs, fourteen_j3.frontend_threads), (14, 3, COLD_FRONTEND_THREADS_LIMIT));
+
+        let four_j1 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(1), ..load(4, true, false) },
+            true,
+        );
+        assert_eq!((four_j1.seats, four_j1.jobs, four_j1.frontend_threads), (4, 1, 4));
+        let two_j1 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(1), ..load(2, true, false) },
+            true,
+        );
+        assert_eq!((two_j1.seats, two_j1.jobs, two_j1.frontend_threads), (2, 1, 1));
+
+        // Concurrent cold builds cap at 2 and drop to 1 under higher contention.
+        let ten_conc2 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { active_builds: 2, explicit_jobs: Some(1), ..load(10, true, false) },
+            true,
+        );
+        assert_eq!((ten_conc2.seats, ten_conc2.jobs, ten_conc2.frontend_threads), (8, 1, 2));
+        let ten_conc3 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { active_builds: 3, ..load(10, true, false) },
+            true,
+        );
+        assert_eq!((ten_conc3.seats, ten_conc3.jobs, ten_conc3.frontend_threads), (8, 8, 1));
     }
 }

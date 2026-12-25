@@ -5,7 +5,6 @@
 //! treatment, with their present/absent state recorded.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::nativecc::argscan::{LineRoot, RungFlavor};
@@ -254,22 +253,57 @@ fn probe_prefix(full: &Path) -> PrefixState {
     }
 }
 
+/// Joins `mark` onto `cwd` while eliding `.` components (never collapsing `..` across
+/// potential symlinks) so spellings such as `./inc/sys`, `inc/sys`, and `<cwd>/inc/sys`
+/// share one `PrefixCollapser` metadata cache entry.
+fn join_strip_curdir(cwd: &Path, mark: &Path) -> PathBuf {
+    let mut out = if mark.is_absolute() { PathBuf::new() } else { cwd.to_path_buf() };
+    for comp in mark.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    out
+}
+
 struct PrefixCollapser<'a> {
     cwd: &'a Path,
     cache: HashMap<PathBuf, PrefixState>,
+    full_cache: HashMap<PathBuf, PrefixState>,
     absent: BTreeSet<String>,
+    #[cfg(test)]
+    probe_count: usize,
 }
 
 impl<'a> PrefixCollapser<'a> {
     fn new(cwd: &'a Path) -> Self {
-        Self { cwd, cache: HashMap::new(), absent: BTreeSet::new() }
+        Self {
+            cwd,
+            cache: HashMap::new(),
+            full_cache: HashMap::new(),
+            absent: BTreeSet::new(),
+            #[cfg(test)]
+            probe_count: 0,
+        }
     }
 
     fn check_prefix(&mut self, mark: &Path) -> PrefixState {
         if let Some(&state) = self.cache.get(mark) {
             return state;
         }
-        let mut state = probe_prefix(&self.cwd.join(mark));
+        let full = join_strip_curdir(self.cwd, mark);
+        let probed = if let Some(&state) = self.full_cache.get(&full) {
+            state
+        } else {
+            #[cfg(test)]
+            {
+                self.probe_count += 1;
+            }
+            let state = probe_prefix(&full);
+            self.full_cache.insert(full, state);
+            state
+        };
+        let mut state = probed;
         if state == PrefixState::Absent {
             if let Some(text) = mark.to_str() {
                 self.absent.insert(text.to_string());
@@ -313,19 +347,17 @@ impl<'a> PrefixCollapser<'a> {
             &dir.dir
         };
 
-        // 2. Walk subdirectory prefixes top-down and collapse at the first absent prefix.
+        // 2. Walk subdirectory prefixes top-down and collapse at the first absent prefix
+        //    without allocating a component `Vec` per candidate.
         let mut cur = PathBuf::from(base_str);
         if let Some((fw_name, inner)) = fw_split {
-            let inner_normals: Vec<&OsStr> = Path::new(inner)
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(p) => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if inner_normals.is_empty() {
+            let mut parts = Path::new(inner).components().filter_map(|c| match c {
+                Component::Normal(p) => Some(p),
+                _ => None,
+            });
+            let Some(mut prev) = parts.next() else {
                 return false;
-            }
+            };
             cur.push(format!("{fw_name}.framework"));
             match self.check_prefix(&cur) {
                 PrefixState::Absent => return true,
@@ -338,32 +370,31 @@ impl<'a> PrefixCollapser<'a> {
                 PrefixState::Other => return false,
                 PrefixState::PresentDir => {}
             }
-            for &part in &inner_normals[..inner_normals.len() - 1] {
-                cur.push(part);
+            for next in parts {
+                cur.push(prev);
                 match self.check_prefix(&cur) {
                     PrefixState::Absent => return true,
                     PrefixState::Other => return false,
                     PrefixState::PresentDir => {}
                 }
+                prev = next;
             }
         } else {
-            let normals: Vec<&OsStr> = Path::new(spelling)
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(p) => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if normals.is_empty() {
+            let mut parts = Path::new(spelling).components().filter_map(|c| match c {
+                Component::Normal(p) => Some(p),
+                _ => None,
+            });
+            let Some(mut prev) = parts.next() else {
                 return false;
-            }
-            for &part in &normals[..normals.len() - 1] {
-                cur.push(part);
+            };
+            for next in parts {
+                cur.push(prev);
                 match self.check_prefix(&cur) {
                     PrefixState::Absent => return true,
                     PrefixState::Other => return false,
                     PrefixState::PresentDir => {}
                 }
+                prev = next;
             }
         }
         false
@@ -852,5 +883,38 @@ End of search list.\n";
         let project = vec![inc.clone(), fw_inc.clone(), late.clone()];
         let earlier = earlier_shadow_dirs(&[], &[], &before, &project, false);
         assert_eq!(earlier, vec![&inc, &fw_inc, &late]);
+    }
+
+    #[test]
+    fn nativecc_prefix_collapser_deduplicates_equivalent_spellings() {
+        let dir = temp_case_dir("prefix-dedup");
+        let inc = dir.join("inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        let abs_inc = inc.to_string_lossy().into_owned();
+
+        let mut collapser = PrefixCollapser::new(&dir);
+        assert!(collapser.try_collapse(&plain("inc"), "sys/a.h", true));
+        assert_eq!(collapser.probe_count, 2, "only `inc` and `inc/sys` should be probed");
+
+        assert!(collapser.try_collapse(&plain("./inc"), "sys/b.h", true));
+        assert!(collapser.try_collapse(&plain(&abs_inc), "sys/c.h", true));
+        assert_eq!(collapser.probe_count, 2, "equivalent spellings must reuse full_cache");
+
+        assert!(collapser.absent.contains("inc/sys"));
+        assert!(collapser.absent.contains("./inc/sys"));
+        assert!(collapser.absent.contains(&format!("{abs_inc}/sys")));
+
+        // `..` is never collapsed across potential symlinks.
+        assert_eq!(
+            join_strip_curdir(&dir, Path::new("link/../real")),
+            dir.join("link").join("..").join("real")
+        );
+
+        // Framework spelling without normal inner component returns false without probing.
+        let mut fw_collapser = PrefixCollapser::new(&dir);
+        assert!(!fw_collapser.try_collapse(&LadderDir { dir: "inc".into(), framework: true }, "Foo/.", true));
+        assert_eq!(fw_collapser.probe_count, 1, "only `inc` is probed before returning false");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

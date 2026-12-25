@@ -832,18 +832,39 @@ impl TrimJob<'_> {
                 self.drop_path(&path);
             }
         }
+        let prune_empty_shards = self.plan.everything && self.plan.grace.is_zero();
         for inst in 0..self.instances.len() {
             let depot = self.instances[inst].clone();
             if let Some(dock) = area_dir(&depot, &[AREA_DOCK]) {
                 for entry in list_entries(&dock).unwrap_or_default() {
-                    if self.graced(&entry.meta) {
+                    if entry.names_plain_dir() {
+                        for child in list_entries(&entry.path).unwrap_or_default() {
+                            if self.graced(&child.meta) {
+                                self.drop_path(&child.path);
+                            }
+                        }
+                        if prune_empty_shards {
+                            self.drop_empty_dir(&entry.path);
+                        }
+                    } else if self.graced(&entry.meta) {
                         self.drop_path(&entry.path);
                     }
                 }
             }
             if let Some(latches) = area_dir(&depot, &[AREA_LATCHES]) {
                 for entry in list_entries(&latches).unwrap_or_default() {
-                    if self.old_leftover(&entry.meta)
+                    if entry.names_plain_dir() {
+                        for child in list_entries(&entry.path).unwrap_or_default() {
+                            if self.old_leftover(&child.meta)
+                                && let Some(freed) = remove_unheld_latch(&child.path)
+                            {
+                                self.report.bytes_freed += freed;
+                            }
+                        }
+                        if prune_empty_shards {
+                            self.drop_empty_dir(&entry.path);
+                        }
+                    } else if self.old_leftover(&entry.meta)
                         && let Some(freed) = remove_unheld_latch(&entry.path)
                     {
                         self.report.bytes_freed += freed;
@@ -1235,6 +1256,14 @@ mod tests {
         age(&old_stage, 2 * HOUR);
         let new_stage = dock.join("ingest.1.2.4");
         std::fs::write(&new_stage, b"x").unwrap();
+        let dock_shard_dir = depot.ready_dir(&["dock", "ab"]).unwrap();
+        let old_sharded_stage = dock_shard_dir.join("ingest.1.2.5");
+        std::fs::write(&old_sharded_stage, b"x").unwrap();
+        age(&old_sharded_stage, 2 * HOUR);
+        let new_sharded_stage = dock_shard_dir.join("ingest.1.2.6");
+        std::fs::write(&new_sharded_stage, b"x").unwrap();
+        let empty_dock_shard = depot.ready_dir(&["dock", "ef"]).unwrap();
+        age(&empty_dock_shard, 2 * HOUR);
         let shard = depot.ready_dir(&["bare", "abc"]).unwrap();
         let twin = shard.join(".wz~thing.1.1");
         std::fs::write(&twin, b"x").unwrap();
@@ -1248,12 +1277,27 @@ mod tests {
         let crashed = latches.join("cast-cc");
         std::fs::write(&crashed, b"").unwrap();
         age(&crashed, 2 * HOUR);
+        let latch_shard = depot.ready_dir(&["latches", "dd"]).unwrap();
+        let crashed_sharded = latch_shard.join("cast-dd-ee");
+        std::fs::write(&crashed_sharded, b"").unwrap();
+        age(&crashed_sharded, 2 * HOUR);
         report(&depot, &plan());
         assert!(!old_stage.exists() && new_stage.exists());
+        assert!(!old_sharded_stage.exists() && new_sharded_stage.exists() && dock_shard_dir.exists());
+        assert!(
+            empty_dock_shard.exists(),
+            "normal trim keeps empty dock shard dirs to avoid concurrent writer ENOENT races"
+        );
         assert!(!twin.exists() && !marker_temp.exists());
         assert!(!crashed.exists());
+        assert!(!crashed_sharded.exists() && latch_shard.exists());
         assert!(held.path().exists(), "a held latch is never removed");
+        assert!(held.path().ends_with("ed1/latches/aa/unit-aa-bb"));
         drop(held);
+        let all = TrimPlan { everything: true, grace: Duration::ZERO, shrink_to: Some(0), unused_for: None };
+        report(&depot, &all);
+        assert!(!empty_dock_shard.exists(), "--all --grace 0 prunes empty dock shard dirs");
+        assert!(!latch_shard.exists(), "--all --grace 0 prunes empty latch shard dirs");
     }
 
     #[cfg(unix)]

@@ -54,7 +54,7 @@ use crate::fsguard::{
 };
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
-use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_DOCK, AREA_WZ};
+use crate::layout::{dock_shard, sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_DOCK, AREA_WZ};
 use crate::notices::{
     cast_not_applicable, cast_not_recorded, cast_planned_by_index, cast_planned_by_status, cast_recorded, cast_refused_env,
     cast_refused_input, cast_refused_object, cast_refused_symlink, say_cast_restored, say_cast_trace,
@@ -1803,7 +1803,7 @@ impl Depot {
             return Ok(Stored { artifacts: Vec::new(), bound: false });
         }
         let dock_dir = self
-            .ready_dir(&[AREA_DOCK])
+            .ready_dir(&[AREA_DOCK, dock_shard()])
             .map_err(|e| CaptureStop::NotRecorded(e.to_string()))?;
         let bare_root = self
             .ready_dir(&[AREA_BARE])
@@ -1875,7 +1875,7 @@ impl Depot {
         Ok(Stored { artifacts, bound })
     }
 
-    /// Copies (or, on macOS/Linux, clones) `src` into `dock/castcopy.*` while hashing it and
+    /// Copies (or, on macOS/Linux, clones) `src` into `dock/<xx>/castcopy.*` while hashing it and
     /// looking for the work-tree root, then publishes it as a bare object.
     fn stage_object(
         &self,

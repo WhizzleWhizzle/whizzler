@@ -50,9 +50,28 @@ impl Depot {
         if name.is_empty() || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-')) {
             return Err(DepotError::BadName(name.to_string()));
         }
-        let dir = self.ready_dir(&[AREA_LATCHES])?;
-        let path = dir.join(format!("{}-{name}", kind.prefix()));
-        acquire(path)
+        let shard = (name.len() >= 2
+            && name.as_bytes()[..2]
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| &name[..2]);
+        let file_name = format!("{}-{name}", kind.prefix());
+        for attempt in 0..3 {
+            let dir = match shard {
+                Some(prefix) => self.ready_dir(&[AREA_LATCHES, prefix]),
+                None => self.ready_dir(&[AREA_LATCHES]),
+            };
+            let res = dir.and_then(|d| acquire(d.join(&file_name)));
+            match res {
+                Err(DepotError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::NotFound && attempt < 2 =>
+                {
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("loop always returns on final attempt")
     }
 }
 
@@ -204,7 +223,7 @@ mod tests {
         let (_root, depot) = scratch_depot("latch-busy");
         let held = depot.try_latch(LatchKind::Unit, "aa-bb").unwrap();
         assert!(held.path().exists());
-        assert!(held.path().ends_with("ed1/latches/unit-aa-bb"));
+        assert!(held.path().ends_with("ed1/latches/aa/unit-aa-bb"));
         assert!(matches!(depot.try_latch(LatchKind::Unit, "aa-bb"), Err(DepotError::Busy)));
         let other = depot.try_latch(LatchKind::Cast, "aa-bb").unwrap();
         let path = held.path().to_path_buf();
@@ -213,6 +232,11 @@ mod tests {
         drop(other);
         let again = depot.try_latch(LatchKind::Unit, "aa-bb").unwrap();
         drop(again);
+        let short = depot.try_latch(LatchKind::Unit, "a").unwrap();
+        assert!(short.path().ends_with("ed1/latches/unit-a"));
+        let short_path = short.path().to_path_buf();
+        drop(short);
+        assert!(!short_path.exists());
         assert!(matches!(depot.try_latch(LatchKind::Unit, "../x"), Err(DepotError::BadName(_))));
     }
 
@@ -248,7 +272,7 @@ mod tests {
     fn latch_windows_other_open_errors_are_io() {
         let (root, depot) = scratch_depot("latch-win-io");
         // A directory where the lock file should be cannot be opened as a file.
-        std::fs::create_dir_all(root.join("ed1/latches/unit-cd")).unwrap();
+        std::fs::create_dir_all(root.join("ed1/latches/cd/unit-cd")).unwrap();
         assert!(matches!(depot.try_latch(LatchKind::Unit, "cd"), Err(DepotError::Io { .. })));
     }
 }
