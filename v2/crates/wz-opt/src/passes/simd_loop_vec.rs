@@ -21,6 +21,7 @@ use wz_ir::{
 };
 use wz_target::Arch;
 
+use crate::Tier;
 use crate::analysis::{
     AliasResult, CfgInfo, ColdTierMap, EffectKind, LoopInfo, alias, classify_inst_effect,
     compute_escape_map,
@@ -1006,33 +1007,34 @@ fn value_feeds_branch_in_loop(
     seed: ValueId,
     loop_set: &FxHashSet<BlockId>,
 ) -> bool {
+    let mut users: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();
+    for &bb in loop_set {
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            for_each_inst_value_use(func, &inst, |u| {
+                users.entry(u).or_default().push(iid);
+            });
+        }
+    }
     let mut work = vec![seed];
     let mut visited: FxHashSet<ValueId> = FxHashSet::default();
     visited.insert(seed);
     while let Some(v) = work.pop() {
-        for &bb in loop_set {
-            for iid in func.block_insts(bb) {
-                let inst = func.insts[iid.index()];
-                let mut uses_v = false;
-                for_each_inst_value_use(func, &inst, |u| {
-                    if u == v {
-                        uses_v = true;
-                    }
-                });
-                if !uses_v {
-                    continue;
-                }
-                if inst.op == Opcode::Branch {
-                    return true;
-                }
-                if matches!(
-                    inst.op,
-                    Opcode::ICmp | Opcode::Not | Opcode::And | Opcode::Or | Opcode::Trunc
-                ) && inst.result.is_valid()
-                    && visited.insert(inst.result)
-                {
-                    work.push(inst.result);
-                }
+        let Some(use_insts) = users.get(&v) else {
+            continue;
+        };
+        for &iid in use_insts {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Branch {
+                return true;
+            }
+            if matches!(
+                inst.op,
+                Opcode::ICmp | Opcode::Not | Opcode::And | Opcode::Or | Opcode::Trunc
+            ) && inst.result.is_valid()
+                && visited.insert(inst.result)
+            {
+                work.push(inst.result);
             }
         }
     }
@@ -1161,7 +1163,11 @@ fn analyze_peel_const_backedge_loop(
             trigger = true;
             break;
         }
-        let max_const_trip = if total_insts <= 36 { 6 } else { 4 };
+        let max_const_trip = if tier == Tier::Hot && total_insts <= 36 {
+            6
+        } else {
+            4
+        };
         if let Some((init_c, init_bits)) = const_int_of(func, init_v)
             && init_bits >= 8
             && is_step_one_of(func, back_v, inst.result)
@@ -1175,10 +1181,11 @@ fn analyze_peel_const_backedge_loop(
             )
             && trip <= max_const_trip
             && u64::from(total_insts) * u64::from(trip) <= 260
+            && allow_loop_expansion(cfg.level, tier, orig_est, orig_est.saturating_mul(trip))
         {
             trigger = true;
             fold_consts = true;
-            repeat_peel = trip >= 1;
+            repeat_peel = trip >= 1 && (trip <= 4 || tier == Tier::Hot);
             break;
         }
         if func.value_type(inst.result) == Some(TypeId::PTR)
@@ -1194,10 +1201,11 @@ fn analyze_peel_const_backedge_loop(
             )
             && trip <= max_const_trip
             && u64::from(total_insts) * u64::from(trip) <= 260
+            && allow_loop_expansion(cfg.level, tier, orig_est, orig_est.saturating_mul(trip))
         {
             trigger = true;
             fold_consts = true;
-            repeat_peel = trip >= 1;
+            repeat_peel = trip >= 1 && (trip <= 4 || tier == Tier::Hot);
             break;
         }
     }

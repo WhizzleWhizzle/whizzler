@@ -37,6 +37,9 @@ use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, Pr
 /// Maximum number of active killing stores tracked during intra-block backward DSE.
 const MAX_KILLING_STORES: usize = 64;
 
+/// Maximum number of active slots tracked during intra-block slot-copy forwarding.
+const MAX_DIRTY_SLOTS: usize = 64;
+
 /// Combined Dead Store Elimination and Aggressive Dead Code Elimination pass (`06-wz-opt.md` §3.7).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DseAdcePass;
@@ -948,13 +951,17 @@ fn forward_noescape_slot_copies(
                             && slot_sz > 0
                             && len_c == slot_sz
                         {
-                            if slot_content[s.index()].is_none() {
-                                dirty_slots.push(s.index());
+                            if slot_content[s.index()].is_some()
+                                || dirty_slots.len() < MAX_DIRTY_SLOTS
+                            {
+                                if slot_content[s.index()].is_none() {
+                                    dirty_slots.push(s.index());
+                                }
+                                slot_content[s.index()] = Some(SlotContent::Fill {
+                                    byte: byte_v,
+                                    sz: slot_sz,
+                                });
                             }
-                            slot_content[s.index()] = Some(SlotContent::Fill {
-                                byte: byte_v,
-                                sz: slot_sz,
-                            });
                         }
                     }
                 }
@@ -1072,7 +1079,10 @@ fn forward_noescape_slot_copies(
                             } else {
                                 None
                             };
-                            if let Some(nc) = new_content {
+                            if let Some(nc) = new_content
+                                && (slot_content[dst_s.index()].is_some()
+                                    || dirty_slots.len() < MAX_DIRTY_SLOTS)
+                            {
                                 if slot_content[dst_s.index()].is_none() {
                                     dirty_slots.push(dst_s.index());
                                 }
@@ -1275,7 +1285,7 @@ fn inst_uses_slot_real(func: &Function, inst: &wz_ir::Inst, origins: &EscapeAndO
 /// reachability (`dst_s` is never used on any path from entry before or bypassing `copy_iid`, and
 /// `src_s` is never used after `copy_iid` or on any backedge looping through `copy_iid`).
 fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) -> bool {
-    if func.slots.len() < 2 || func.blocks.is_empty() {
+    if func.slots.len() < 2 || func.blocks.is_empty() || func.blocks.len() > 256 {
         return false;
     }
 
@@ -1333,7 +1343,44 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
         return false;
     }
 
+    // Precompute per-slot real-use block masks in a single linear pass over the function
+    // so each candidate BFS checks block touches in O(1) instead of rescanning instructions.
     let num_blocks = func.blocks.len();
+    let mut cand_slot_idx: FxHashMap<SlotId, usize> = FxHashMap::default();
+    for &(_, _, src_s, dst_s) in &candidates {
+        let next = cand_slot_idx.len();
+        cand_slot_idx.entry(src_s).or_insert(next);
+        let next = cand_slot_idx.len();
+        cand_slot_idx.entry(dst_s).or_insert(next);
+    }
+    let mut slot_touch_masks: Vec<[u64; 4]> = vec![[0u64; 4]; cand_slot_idx.len()];
+    for bi in 0..num_blocks {
+        let word = bi / 64;
+        let bit = 1u64 << (bi % 64);
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if matches!(
+                inst.op,
+                Opcode::AddrOfSlot
+                    | Opcode::PtrOffset
+                    | Opcode::Bitcast
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd
+            ) {
+                continue;
+            }
+            for_each_inst_value_use(func, &inst, |v| {
+                if v.is_valid() {
+                    origins.val_slots.for_each_slot(v.index(), |s| {
+                        if let Some(&ci) = cand_slot_idx.get(&s) {
+                            slot_touch_masks[ci][word] |= bit;
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     let mut touched_slots: FxHashSet<SlotId> = FxHashSet::default();
     let mut visited = vec![false; num_blocks];
     let mut queue: VecDeque<BlockId> = VecDeque::new();
@@ -1346,6 +1393,12 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
         if !func.inst_links[copy_iid.index()].block.is_valid() {
             continue;
         }
+        let dst_mask = slot_touch_masks[cand_slot_idx[&dst_s]];
+        let src_mask = slot_touch_masks[cand_slot_idx[&src_s]];
+        let touches = |mask: &[u64; 4], b: BlockId| -> bool {
+            let idx = b.index();
+            ((mask[idx / 64] >> (idx % 64)) & 1) != 0
+        };
 
         // Check 1: No real use of `dst_s` anywhere reachable from `bb0` before or bypassing `copy_iid`.
         visited.fill(false);
@@ -1359,28 +1412,25 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
         while let Some(b) = queue.pop_front() {
             if b == copy_bb {
                 copy_bb_reachable = true;
-                for iid in func.block_insts(b) {
-                    if iid == copy_iid {
+                if touches(&dst_mask, b) {
+                    for iid in func.block_insts(b) {
+                        if iid == copy_iid {
+                            break;
+                        }
+                        if inst_uses_slot_real(func, &func.insts[iid.index()], origins, dst_s) {
+                            dst_used_before = true;
+                            break;
+                        }
+                    }
+                    if dst_used_before {
                         break;
                     }
-                    if inst_uses_slot_real(func, &func.insts[iid.index()], origins, dst_s) {
-                        dst_used_before = true;
-                        break;
-                    }
-                }
-                if dst_used_before {
-                    break;
                 }
                 // Do not traverse past `copy_bb` (all accesses after `copy_iid` are allowed).
                 continue;
             }
-            for iid in func.block_insts(b) {
-                if inst_uses_slot_real(func, &func.insts[iid.index()], origins, dst_s) {
-                    dst_used_before = true;
-                    break;
-                }
-            }
-            if dst_used_before {
+            if touches(&dst_mask, b) {
+                dst_used_before = true;
                 break;
             }
             for &succ in func.block_succs(b) {
@@ -1397,16 +1447,18 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
         // Check 2: No real use of `src_s` after `copy_iid` in `copy_bb` or in any block
         // reachable from `copy_bb`'s successors (including `copy_bb` itself if in a loop!).
         let mut src_used_after = false;
-        let mut cur = func.inst_links[copy_iid.index()].next;
-        while cur.is_valid() {
-            if inst_uses_slot_real(func, &func.insts[cur.index()], origins, src_s) {
-                src_used_after = true;
-                break;
+        if touches(&src_mask, copy_bb) {
+            let mut cur = func.inst_links[copy_iid.index()].next;
+            while cur.is_valid() {
+                if inst_uses_slot_real(func, &func.insts[cur.index()], origins, src_s) {
+                    src_used_after = true;
+                    break;
+                }
+                cur = func.inst_links[cur.index()].next;
             }
-            cur = func.inst_links[cur.index()].next;
-        }
-        if src_used_after {
-            continue;
+            if src_used_after {
+                continue;
+            }
         }
 
         visited.fill(false);
@@ -1418,13 +1470,8 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
             }
         }
         while let Some(b) = queue.pop_front() {
-            for iid in func.block_insts(b) {
-                if inst_uses_slot_real(func, &func.insts[iid.index()], origins, src_s) {
-                    src_used_after = true;
-                    break;
-                }
-            }
-            if src_used_after {
+            if touches(&src_mask, b) {
+                src_used_after = true;
                 break;
             }
             for &succ in func.block_succs(b) {

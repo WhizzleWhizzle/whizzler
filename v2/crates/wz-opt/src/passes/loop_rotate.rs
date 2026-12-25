@@ -80,16 +80,51 @@ impl FunctionPass for LoopRotatePass {
             }
             // Expand only small scalar counter loops left by the vectorizers.
             // Their original top test still gives us the exact trip bound.
-            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+            let has_large_candidate = cfg_opt.cold_tier_enabled && {
+                let (_, _, loops) = analyses.cfg_dom_loops(func);
+                loops.loops.iter().any(|lp| {
+                    lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && lp
+                            .blocks
+                            .iter()
+                            .map(|&bb| func.block_insts(bb).count())
+                            .sum::<usize>()
+                            > 20
+                })
+            };
             let mut expanded = 0;
-            for lp in &loops.loops {
-                if lp.children.is_empty()
-                    && !func.blocks[lp.header.index()].cold
-                    && unroll::counter_loop(func, cfg, dom, lp).is_some()
-                {
-                    expanded += 1;
-                    if expanded == 8 {
-                        break;
+            if has_large_candidate {
+                let (cfg, dom, loops, cold_tiers) =
+                    analyses.cfg_dom_loops_cold_tiers(func, module);
+                for lp in &loops.loops {
+                    let loop_body_insts: usize = lp
+                        .blocks
+                        .iter()
+                        .map(|&bb| func.block_insts(bb).count())
+                        .sum();
+                    if lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && (cold_tiers.tier(lp.header) == Tier::Hot || loop_body_insts <= 20)
+                        && unroll::counter_loop(func, cfg, dom, lp).is_some()
+                    {
+                        expanded += 1;
+                        if expanded == 8 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                for lp in &loops.loops {
+                    if lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && unroll::counter_loop(func, cfg, dom, lp).is_some()
+                    {
+                        expanded += 1;
+                        if expanded == 8 {
+                            break;
+                        }
                     }
                 }
             }

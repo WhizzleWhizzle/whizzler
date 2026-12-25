@@ -63,8 +63,10 @@ pub const fn allow_loop_expansion(
 ) -> bool {
     if optimize_for_size(level) || matches!(block_tier, Tier::Cold) {
         new_est_bytes <= orig_est_bytes
-    } else {
+    } else if matches!(block_tier, Tier::Hot) {
         true
+    } else {
+        new_est_bytes <= orig_est_bytes.saturating_add(64)
     }
 }
 

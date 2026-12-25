@@ -845,8 +845,9 @@ fn inline_into_caller(
             if !callee.meta.always_inline {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
+                let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
                 if call_site_tier != Tier::Hot
-                    && caller_non_cold_insts <= 12
+                    && caller_non_cold_insts <= fmt_thunk_limit
                     && callee_inst_count > 80
                     && !summary.is_drop_glue
                     && is_fmt_debug_display_name(&callee.name)
@@ -888,11 +889,11 @@ fn inline_into_caller(
                         counts
                     };
                 accepted_callee_non_cold = Some(non_cold_insts);
+                let is_cold_heavy = cold_insts > non_cold_insts;
                 let is_single_caller_internal = caller_site_count == 1
                     && !is_same_scc
                     && !summary.is_drop_glue
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private);
-                let is_cold_heavy = cold_insts > non_cold_insts;
                 let is_rec_hint_helper = caller_is_recursive
                     && !is_same_scc
                     && !recursive_funcs.contains(&callee_id)
@@ -1299,16 +1300,25 @@ fn inline_into_caller(
                     } else {
                         0
                     };
+                let penalty_insts = if callee.meta.inline_hint
+                    && non_cold_insts <= 35
+                    && callee_inst_count <= 115
+                    && !recursive_funcs.contains(&callee_id)
+                {
+                    non_cold_insts as u32
+                } else {
+                    cost_insts
+                };
                 let apply_multi_caller_penalty = !is_tiny_cold_call_leaf
                     && ((caller_site_count >= 3
-                        && cost_insts > 80
-                        && (is_cold_heavy || cost_insts > 180))
+                        && penalty_insts > 80
+                        && (is_cold_heavy || penalty_insts > 180))
                         || (call_site_tier == Tier::Default
                             && !is_rec_hint_helper
-                            && ((caller_site_count >= 5 && cost_insts > 55)
+                            && ((caller_site_count >= 5 && penalty_insts > 55)
                                 || (!callee.meta.inline_hint
                                     && caller_site_count >= 4
-                                    && cost_insts > 40))));
+                                    && penalty_insts > 40))));
                 let bloat_penalty: u32 = if is_bloat_callee { 240 } else { 0 };
                 // Cap repetitive non-hot non-hint inlining bloat in very large callers
                 // (gated on `caller_non_cold_insts`, ignoring cold error blocks).

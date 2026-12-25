@@ -7625,7 +7625,8 @@ fn is_zero_ptr_const(func: &Function, v: ValueId) -> bool {
 fn is_provably_nonnull_ptr(func: &Function, cfg: &CfgInfo, v: ValueId) -> bool {
     let mut in_stack = FxHashSet::default();
     let mut proven = FxHashSet::default();
-    is_provably_nonnull_ptr_rec(func, cfg, v, 0, &mut in_stack, &mut proven)
+    let mut budget = 64usize;
+    is_provably_nonnull_ptr_rec(func, cfg, v, 0, &mut in_stack, &mut proven, &mut budget)
 }
 
 /// Returns `true` if unsigned integer `val` is provably `<= limit` at `at_bb`, using
@@ -7818,13 +7819,15 @@ fn is_provably_nonnull_int_rec(
     depth: u32,
     in_stack: &mut FxHashSet<ValueId>,
     proven: &mut FxHashSet<ValueId>,
+    budget: &mut usize,
 ) -> bool {
     if proven.contains(&v) {
         return true;
     }
-    if depth > 12 || !in_stack.insert(v) {
+    if *budget == 0 || depth > 12 || !in_stack.insert(v) {
         return false;
     }
+    *budget -= 1;
     let res = (|| {
         let Some(meta) = func.value_meta(v) else {
             return false;
@@ -7846,6 +7849,7 @@ fn is_provably_nonnull_int_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
                 })
             }
@@ -7859,6 +7863,7 @@ fn is_provably_nonnull_int_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
                     && is_provably_nonnull_int_rec(
                         func,
@@ -7867,6 +7872,7 @@ fn is_provably_nonnull_int_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
             }
             Opcode::Phi => {
@@ -7877,7 +7883,15 @@ fn is_provably_nonnull_int_rec(
                         return;
                     }
                     any_base = true;
-                    if !is_provably_nonnull_int_rec(func, cfg, iv, depth + 1, in_stack, proven) {
+                    if !is_provably_nonnull_int_rec(
+                        func,
+                        cfg,
+                        iv,
+                        depth + 1,
+                        in_stack,
+                        proven,
+                        budget,
+                    ) {
                         all_ok = false;
                     }
                 });
@@ -7900,13 +7914,15 @@ fn is_provably_nonnull_ptr_rec(
     depth: u32,
     in_stack: &mut FxHashSet<ValueId>,
     proven: &mut FxHashSet<ValueId>,
+    budget: &mut usize,
 ) -> bool {
     if proven.contains(&v) {
         return true;
     }
-    if depth > 12 || !in_stack.insert(v) {
+    if *budget == 0 || depth > 12 || !in_stack.insert(v) {
         return false;
     }
+    *budget -= 1;
     let res = (|| {
         let Some(meta) = func.value_meta(v) else {
             return false;
@@ -7940,6 +7956,7 @@ fn is_provably_nonnull_ptr_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
                 })
             }
@@ -7953,6 +7970,7 @@ fn is_provably_nonnull_ptr_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
                 })
             }
@@ -7999,6 +8017,7 @@ fn is_provably_nonnull_ptr_rec(
                             depth + 1,
                             in_stack,
                             proven,
+                            budget,
                         ))
             }
             Opcode::Select => {
@@ -8011,6 +8030,7 @@ fn is_provably_nonnull_ptr_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
                     && is_provably_nonnull_ptr_rec(
                         func,
@@ -8019,6 +8039,7 @@ fn is_provably_nonnull_ptr_rec(
                         depth + 1,
                         in_stack,
                         proven,
+                        budget,
                     )
             }
             Opcode::Phi => {
@@ -8029,7 +8050,15 @@ fn is_provably_nonnull_ptr_rec(
                         return;
                     }
                     any_base = true;
-                    if !is_provably_nonnull_ptr_rec(func, cfg, iv, depth + 1, in_stack, proven) {
+                    if !is_provably_nonnull_ptr_rec(
+                        func,
+                        cfg,
+                        iv,
+                        depth + 1,
+                        in_stack,
+                        proven,
+                        budget,
+                    ) {
                         all_ok = false;
                     }
                 });
