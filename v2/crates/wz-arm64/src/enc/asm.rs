@@ -2865,6 +2865,7 @@ impl Assembler {
         let mut new_items: Vec<Item> = Vec::with_capacity(n);
         let mut bool_mask = 0u32;
         let mut zext32_mask = 0u32;
+        let mut last_word_src: Option<usize> = None;
         let mut i = 0usize;
         let mut changed = false;
 
@@ -2930,6 +2931,14 @@ impl Assembler {
                 || (matches!(w & 0x7FE0_FC00, 0x2A00_0000 | 0x4A00_0000) && rn_bool && rm_bool)
             {
                 *bool_mask |= 1u32 << rd;
+                return;
+            }
+            // `csel rD, rN, rM, cond` preserves `{0,1}` when both arms are `{0,1}`;
+            // `csinc rD, rN, zr, cond` preserves `{0,1}` when `rN` is `{0,1}` (since `zr + 1 == 1`).
+            if ((w & 0x7FE0_0C00) == 0x1A80_0000 && rn_bool && rm_bool)
+                || ((w & 0x7FFF_0C00) == 0x1A9F_0400 && rn_bool)
+            {
+                *bool_mask |= 1u32 << rd;
             }
         };
 
@@ -2973,6 +2982,7 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                last_word_src = None;
                 changed = true;
                 i += 3;
                 continue;
@@ -3007,6 +3017,7 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                last_word_src = None;
                 changed = true;
                 i += 2;
                 continue;
@@ -3034,6 +3045,7 @@ impl Assembler {
                             }
                             new_items.push(Item::Word(fused));
                             update_masks(fused, &mut bool_mask, &mut zext32_mask);
+                            last_word_src = None;
                             changed = true;
                             i += 2;
                             continue;
@@ -3069,6 +3081,7 @@ impl Assembler {
                             });
                             bool_mask = 0;
                             zext32_mask = 0;
+                            last_word_src = None;
                             changed = true;
                             i += 2;
                             continue;
@@ -3106,17 +3119,41 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                last_word_src = None;
                 changed = true;
                 i += 2;
                 continue;
             }
             // 5. Redundant `and wD/xD, rN, #1` when `rN` is already `{0,1}` (drop if `rd == rn`,
-            //    else simplify to `mov wD, wN`).
+            //    retarget `cset rN, cc` -> `cset rD, cc` if immediately adjacent without an
+            //    intervening `Item::Bind` and `rN` is dead, else simplify to `mov wD, wN`).
             if let Item::Word(w) = self.items[i] {
                 if let Some((rd, rn)) = is_and_1(w)
                     && ((bool_mask >> rn) & 1) != 0
                 {
                     if rd == rn {
+                        last_word_src = None;
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    if i > 0
+                        && last_word_src == Some(i - 1)
+                        && let Some(&Item::Word(pw)) = new_items.last()
+                        && (pw & 0x7FFF_0FE0) == 0x1A9F_07E0
+                        && ((pw >> 12) & 0xF) < 14
+                        && (pw & 0x1F) as usize == rn
+                        && reg_dead_at(&self.items, i + 1, rn, 12)
+                    {
+                        let new_cset = (pw & !0x1F) | (rd as u32);
+                        *new_items.last_mut().unwrap() = Item::Word(new_cset);
+                        if has_anchors {
+                            idx_map[i] = new_items.len().saturating_sub(1) as u32;
+                        }
+                        bool_mask &= !(1u32 << rn);
+                        zext32_mask &= !(1u32 << rn);
+                        update_masks(new_cset, &mut bool_mask, &mut zext32_mask);
+                        last_word_src = None;
                         changed = true;
                         i += 1;
                         continue;
@@ -3128,12 +3165,14 @@ impl Assembler {
                     ));
                     update_masks(mov_w, &mut bool_mask, &mut zext32_mask);
                     new_items.push(Item::Word(mov_w));
+                    last_word_src = None;
                     changed = true;
                     i += 1;
                     continue;
                 }
                 // 6. Drop stray `mov xD, xD`.
                 if is_mov_x_self(w) {
+                    last_word_src = None;
                     changed = true;
                     i += 1;
                     continue;
@@ -3141,17 +3180,20 @@ impl Assembler {
                 // 7. Redundant `mov wD, wD` when upper 32 bits of `xD` are already zeroed.
                 if let Some(target) = is_mov_w_self(w) {
                     if ((zext32_mask >> target) & 1) != 0 {
+                        last_word_src = None;
                         changed = true;
                         i += 1;
                         continue;
                     }
                     zext32_mask |= 1u32 << target;
                     new_items.push(Item::Word(w));
+                    last_word_src = Some(i);
                     i += 1;
                     continue;
                 }
                 update_masks(w, &mut bool_mask, &mut zext32_mask);
                 new_items.push(Item::Word(w));
+                last_word_src = Some(i);
                 i += 1;
                 continue;
             }
@@ -3175,6 +3217,7 @@ impl Assembler {
                 bool_mask = 0;
                 zext32_mask = 0;
             }
+            last_word_src = None;
             new_items.push(self.items[i].clone());
             i += 1;
         }
@@ -5782,6 +5825,55 @@ mod debug_anchor_tests {
         assert_eq!(ws[3], encode(&A64Inst::Tbz { nonzero: true, rt: x0, bit: 7, offset: 48 }));
         assert_eq!(ws[4], encode(&A64Inst::Tbz { nonzero: false, rt: x0, bit: 15, offset: 44 }));
         assert_eq!(ws[14], encode(&A64Inst::mov(Size::W, x9, x9)));
+    }
+
+    #[test]
+    fn peephole_size_and_bool_cleanup_retargets_cset_and_propagates_csel() {
+        use crate::enc::inst::LogicImmOp;
+
+        let mut a = Assembler::new();
+        let l_mid = a.new_label();
+        let (x0, x9, x10, x11) = (Gpr::new(0), Gpr::new(9), Gpr::new(10), Gpr::new(11));
+        // 1. `cset w9, eq; and w10, w9, #1` with `w9` dead -> `cset w10, eq`.
+        a.emit(A64Inst::cset(Size::W, x9, Cond::Eq));
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x10, x9, 1).unwrap());
+        a.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::W, rd: x9, imm16: 0, shift: 0 });
+        // 2. `cset w9, ne; and w11, w9, #1` with `w9` live -> `cset w9, ne; mov w11, w9`.
+        a.emit(A64Inst::cset(Size::W, x9, Cond::Ne));
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x11, x9, 1).unwrap());
+        a.emit(A64Inst::add_reg(AddSubOp::Add, Size::W, x0, x0, x9));
+        // 3. `csel w9, w10, w11, eq; and w9, w9, #1` (both bool) -> drop `and #1`.
+        a.emit(A64Inst::CondSelect {
+            op: crate::enc::CondSelOp::Csel,
+            size: Size::W,
+            rd: x9,
+            rn: x10,
+            rm: x11,
+            cond: Cond::Eq,
+        });
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x9, x9, 1).unwrap());
+        // 4. Negative guard: never cross an `Item::Bind`.
+        a.emit(A64Inst::cset(Size::W, x9, Cond::Gt));
+        a.bind(l_mid);
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x10, x9, 1).unwrap());
+        a.emit(A64Inst::ret());
+
+        a.peephole_size_and_bool_cleanup();
+        let ws: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1 = 9 insns (down from 11)
+        assert_eq!(ws.len(), 9, "unexpected insn count: {ws:#x?}");
+        assert_eq!(ws[0], encode(&A64Inst::cset(Size::W, x10, Cond::Eq)));
+        assert_eq!(ws[2], encode(&A64Inst::cset(Size::W, x9, Cond::Ne)));
+        assert_eq!(ws[3], encode(&A64Inst::mov(Size::W, x11, x9)));
+        assert_eq!(ws[7], encode(&A64Inst::logic_imm(LogicImmOp::And, Size::W, x10, x9, 1).unwrap()));
     }
 
     #[test]

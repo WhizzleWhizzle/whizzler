@@ -426,8 +426,76 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
     // unplaced `keep_early` block is always ready — so the loop can never deadlock.
     let early_count = keep_early.iter().filter(|&&k| k).count();
     let has_loops = blocks.iter().any(|b| b.loop_depth > 0);
+    let mut is_loop_header = vec![false; mcount];
+    for (u, blk) in blocks.iter().enumerate() {
+        for &s in &blk.succs {
+            if dominates(&idom, s, u as u32) {
+                is_loop_header[s as usize] = true;
+            }
+        }
+    }
+    let enters_deeper_loop: Vec<bool> = (0..mcount)
+        .map(|b| {
+            let d = blocks[b].loop_depth;
+            blocks[b].succs.iter().any(|&t| {
+                let ti = t as usize;
+                blocks[ti].loop_depth > d
+                    || (blocks[ti].ir.is_none()
+                        && blocks[ti].succs.len() == 1
+                        && blocks[blocks[ti].succs[0] as usize].loop_depth > d)
+            })
+        })
+        .collect();
+    let max_in_weight = |b: usize| -> u32 {
+        blocks[b]
+            .preds
+            .iter()
+            .filter_map(|&p| edge_weights.get(&(p, b as u32)).copied())
+            .max()
+            .unwrap_or(0)
+    };
     let is_leaf_exit =
         |b: usize| has_loops && blocks[b].loop_depth == 0 && blocks[b].succs.is_empty();
+    let is_ret_exit = |b: usize| -> bool {
+        blocks[b].loop_depth == 0
+            && blocks[b].succs.is_empty()
+            && !blocks[b].cold
+            && blocks[b].ir.is_some_and(|ir| {
+                let last = f.blocks[ir.index()].last_inst;
+                last.is_valid() && f.insts[last.index()].op == Opcode::Return
+            })
+    };
+    let is_deferred_merge = |s: usize, cur_b: usize, placed: &[bool]| -> bool {
+        let d = blocks[s].loop_depth;
+        if blocks[s].cold
+            || is_loop_header[s]
+            || enters_deeper_loop[s]
+            || d > blocks[cur_b].loop_depth
+        {
+            return false;
+        }
+        // Keep inner-loop exit fallthrough intact when leaving a deeper loop via a split edge.
+        if blocks[cur_b].ir.is_none()
+            && blocks[cur_b].preds.len() == 1
+            && blocks[blocks[cur_b].preds[0] as usize].loop_depth > d
+        {
+            return false;
+        }
+        let cur_in_w = if cur_b == s { 0 } else { max_in_weight(cur_b) };
+        let mut warm_preds_at_depth = 0usize;
+        let mut has_unplaced = false;
+        for &p in &blocks[s].preds {
+            let pi = p as usize;
+            if pi == s || !keep_early[pi] || blocks[pi].cold || blocks[pi].loop_depth != d {
+                continue;
+            }
+            warm_preds_at_depth += 1;
+            if !placed[pi] && (cur_in_w == 0 || max_in_weight(pi) >= cur_in_w) {
+                has_unplaced = true;
+            }
+        }
+        warm_preds_at_depth > 1 && has_unplaced
+    };
     let mut placed = vec![false; mcount];
     let mut new_order: Vec<usize> = Vec::with_capacity(mcount);
     placed[0] = true;
@@ -445,10 +513,13 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
 
         let has_ready_in_cur_loop = cur_depth > 0
             && (1..mcount).any(|b| blocks[b].loop_depth >= cur_depth && is_ready(b, &placed));
+        let has_ready_warm_non_exit =
+            (1..mcount).any(|b| is_ready(b, &placed) && !blocks[b].cold && !is_ret_exit(b));
 
         // 1. Try to extend the current hot trace through a ready successor of `cur`,
-        //    deferring non-loop leaf `ret` exit blocks until after loops so compact loops
-        //    do not pay extra jumps over early returns.
+        //    deferring non-loop `ret` exit blocks while warm non-exit work remains and
+        //    deferring unweighted non-loop-header merge blocks until sibling warm arms
+        //    at the same loop depth are placed so arms jump forward into the merge.
         let next_on_trace = blocks[cur]
             .succs
             .iter()
@@ -458,6 +529,8 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             .max_by_key(|&s| {
                 let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
                 let in_loop = cur_depth > 0 && blocks[s].loop_depth >= cur_depth;
+                let defer_merge = w == 0 && is_deferred_merge(s, cur, &placed);
+                let defer_ret = w == 0 && has_ready_warm_non_exit && is_ret_exit(s);
                 // For an unweighted triangle `cur -> {arm, merge}` where `arm` is a
                 // single-predecessor block jumping straight to `merge`, place `arm`
                 // inline before `merge` so the `arm` path executes with 0 taken branches
@@ -470,11 +543,19 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                     !blocks[s].cold,
                     w,
                     in_loop,
+                    !defer_ret,
+                    !defer_merge,
                     !is_leaf_exit(s),
                     blocks[s].loop_depth,
                     is_triangle_arm,
                     std::cmp::Reverse(s),
                 )
+            })
+            .filter(|&s| {
+                let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
+                w > 0
+                    || (!is_deferred_merge(s, cur, &placed)
+                        && !(has_ready_warm_non_exit && is_ret_exit(s)))
             });
 
         let chosen = if let Some(s) = next_on_trace {
@@ -496,8 +577,9 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                 None
             };
             // 2. Trace ended: pick the highest-priority ready seed in `keep_early`,
-            //    staying within the current loop nesting depth while work remains and
-            //    placing loops before non-loop leaf `ret` exits.
+            //    staying within the current loop nesting depth while work remains,
+            //    placing sibling arms before deferred merges, and placing non-exit
+            //    work before non-loop `ret` exits.
             (1..mcount)
                 .filter(|&b| is_ready(b, &placed))
                 .max_by_key(|&b| {
@@ -511,11 +593,15 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                         .filter_map(|&p| edge_weights.get(&(p, b as u32)).copied())
                         .max()
                         .unwrap_or(0);
+                    let defer_merge = max_in_w == 0 && is_deferred_merge(b, b, &placed);
+                    let defer_ret = max_in_w == 0 && is_ret_exit(b);
                     (
                         stay_in_loop,
                         !blocks[b].cold,
                         is_latch_exit,
                         max_in_w,
+                        !defer_ret,
+                        !defer_merge,
                         !is_leaf_exit(b),
                         blocks[b].loop_depth,
                         std::cmp::Reverse(b),
@@ -987,5 +1073,106 @@ mod tests {
                 "unexpected real IR block {b} placed between inner loop ({m_inner}) and its exit ({m_inner_exit})"
             );
         }
+    }
+
+    #[test]
+    fn diamond_defers_merge_until_all_warm_arms_placed() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("unweighted_diamond", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let arm_a = f.create_block();
+        let arm_b = f.create_block();
+        let arm_b2 = f.create_block();
+        let merge = f.create_block();
+        let [cond, x] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let ya = fb.binop(Opcode::Add, InstFlags::NONE, x, c1);
+            fb.jump(merge);
+
+            fb.switch_to_block(arm_b);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let t = fb.binop(Opcode::Add, InstFlags::NONE, x, c2);
+            fb.jump(arm_b2);
+
+            fb.switch_to_block(arm_b2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let yb = fb.binop(Opcode::Add, InstFlags::NONE, t, c3);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(arm_a, ya), (arm_b2, yb)]);
+            fb.ret(&[res]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_arm_a = cfg.ir_to_m[arm_a.index()].unwrap();
+        let m_arm_b = cfg.ir_to_m[arm_b.index()].unwrap();
+        let m_arm_b2 = cfg.ir_to_m[arm_b2.index()].unwrap();
+        let m_merge = cfg.ir_to_m[merge.index()].unwrap();
+        assert!(m_arm_a < m_merge, "arm_a ({m_arm_a}) must precede merge ({m_merge})");
+        assert!(m_arm_b < m_merge, "arm_b ({m_arm_b}) must precede merge ({m_merge})");
+        assert!(m_arm_b2 < m_merge, "arm_b2 ({m_arm_b2}) must precede merge ({m_merge})");
+    }
+
+    #[test]
+    fn acyclic_layout_defers_early_ret_until_after_work() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("acyclic_early_ret", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let early_ret = f.create_block();
+        let work = f.create_block();
+        let work2 = f.create_block();
+        let [cond, x] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, early_ret, work);
+
+            fb.switch_to_block(early_ret);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+
+            fb.switch_to_block(work);
+            let one = fb.const_int(TypeId::I64, 1);
+            let y = fb.binop(Opcode::Add, InstFlags::NONE, x, one);
+            fb.jump(work2);
+
+            fb.switch_to_block(work2);
+            let two = fb.const_int(TypeId::I64, 2);
+            let res = fb.binop(Opcode::Add, InstFlags::NONE, y, two);
+            fb.ret(&[res]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_early = cfg.ir_to_m[early_ret.index()].unwrap();
+        let m_work = cfg.ir_to_m[work.index()].unwrap();
+        let m_work2 = cfg.ir_to_m[work2.index()].unwrap();
+        assert_eq!(m_work, 1, "work block must follow entry ahead of early return");
+        assert_eq!(m_work2, 2, "work2 must follow work ahead of early return");
+        assert!(m_early > m_work2, "early return ({m_early}) must be placed after work2 ({m_work2})");
     }
 }

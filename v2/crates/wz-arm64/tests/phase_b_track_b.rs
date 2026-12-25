@@ -1458,12 +1458,64 @@ fn outline_preserves_jump_tables_prologues_returning_bl_and_shrink_wrap() {
 
         let no_out = compile_mod(&m, false, 0);
         let with_out = compile_mod(&m, true, 0);
-        assert!(
-            with_out.outlined_functions.is_empty(),
-            "jump-table functions must not be outlined"
-        );
-        for (a, b) in no_out.functions.iter().zip(&with_out.functions) {
-            assert_eq!(a.bytes, b.bytes, "jump-table function bytes must remain untouched");
+        // `outline_module_tails` may only outline a pure post-`bl` epilogue strictly AFTER
+        // the inline jump table, all switch target blocks, and `bl jt_ext` — never cutting
+        // into or truncating the jump table or any case/default target.
+        for stub in &with_out.outlined_functions {
+            let sws = words(&stub.bytes);
+            assert!(
+                !sws.iter().any(|&w| (w & 0xFC00_0000) == 0x9400_0000),
+                "outlined jump-table tail `{}` must not contain `bl`: {sws:#x?}",
+                stub.name
+            );
+            assert!(
+                stub.relocs.is_empty(),
+                "outlined jump-table tail `{}` must not carry relocations: {:?}",
+                stub.name,
+                stub.relocs
+            );
+            assert_eq!(sws.last().copied(), Some(0xD65F_03C0), "stub must end in `ret`");
+        }
+        for (orig, out) in no_out.functions.iter().zip(&with_out.functions) {
+            let bl_off = orig
+                .relocs
+                .iter()
+                .find(|r| r.kind == wz_obj::RelocKind::Arm64Call26)
+                .expect("jt_fn must retain `bl jt_ext`")
+                .offset as usize;
+            let protected_end = bl_off + 4;
+            assert!(
+                out.bytes.len() >= protected_end,
+                "jump-table prefix and `bl jt_ext` must never be truncated"
+            );
+            assert_eq!(
+                &out.bytes[..protected_end],
+                &orig.bytes[..protected_end],
+                "prologue, jump table, switch targets, and `bl jt_ext` must remain byte-identical"
+            );
+            if out.bytes != orig.bytes {
+                let cut_byte = out.bytes.len() - 4;
+                assert!(
+                    cut_byte >= protected_end,
+                    "outlining cut ({cut_byte}) must lie strictly after jump table and `bl jt_ext` ({protected_end})"
+                );
+                assert_eq!(&out.bytes[..cut_byte], &orig.bytes[..cut_byte]);
+                let tail_reloc = out
+                    .relocs
+                    .iter()
+                    .find(|r| r.offset as usize == cut_byte)
+                    .expect("outlined jump-table tail must end with a branch relocation");
+                let stub = with_out
+                    .outlined_functions
+                    .iter()
+                    .find(|s| s.sym.0 == tail_reloc.symbol.0)
+                    .expect("tail branch must target an outlined stub");
+                assert_eq!(
+                    stub.bytes.as_slice(),
+                    &orig.bytes[cut_byte..],
+                    "outlined stub must match removed post-`bl` epilogue bytes verbatim"
+                );
+            }
         }
     }
 
