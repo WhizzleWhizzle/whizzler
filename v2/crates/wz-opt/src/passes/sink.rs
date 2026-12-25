@@ -39,11 +39,22 @@ impl FunctionPass for SinkColdDefsPass {
         }
 
         // Fast pre-scan: skip CfgInfo/DomTree/LoopForest computation when no sinkable
-        // address materialization or loop-exit-only pure candidate exists in the function.
+        // address materialization, conditional pure ALU def, or loop-exit-only pure
+        // candidate exists in the function.
         let mut has_addr_candidate = false;
         let mut has_exit_candidate = false;
+        let mut has_cond_pure_candidate = false;
+        let mut has_cond_branch = false;
         for bi in 0..func.blocks.len() {
-            for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let bb = BlockId::from_usize(bi);
+            let last = func.blocks[bi].last_inst;
+            if last.is_valid() {
+                let term = &func.insts[last.index()];
+                if matches!(term.op, Opcode::Branch | Opcode::Switch) {
+                    has_cond_branch = true;
+                }
+            }
+            for iid in func.block_insts(bb) {
                 let inst = &func.insts[iid.index()];
                 if !inst.result.is_valid() {
                     continue;
@@ -53,24 +64,34 @@ impl FunctionPass for SinkColdDefsPass {
                         has_addr_candidate = true;
                         has_exit_candidate = true;
                     }
-                    Opcode::Add
-                    | Opcode::Sub
-                    | Opcode::ICmp
-                    | Opcode::Select
-                    | Opcode::ZExt
-                    | Opcode::SExt
-                    | Opcode::Trunc
-                    | Opcode::Bitcast => {
-                        has_exit_candidate = true;
+                    op if is_sinkable_pure_alu(op) => {
+                        has_cond_pure_candidate = true;
+                        if matches!(
+                            op,
+                            Opcode::Add
+                                | Opcode::Sub
+                                | Opcode::ICmp
+                                | Opcode::Select
+                                | Opcode::ZExt
+                                | Opcode::SExt
+                                | Opcode::Trunc
+                                | Opcode::Bitcast
+                        ) {
+                            has_exit_candidate = true;
+                        }
                     }
                     _ => {}
                 }
             }
-            if has_addr_candidate {
+            if has_addr_candidate && has_cond_pure_candidate && has_cond_branch {
                 break;
             }
         }
-        if !has_addr_candidate && (func.blocks.len() < 2 || !has_exit_candidate) {
+        let want_cond_pure = matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive)
+            && func.blocks.len() >= 3
+            && has_cond_pure_candidate
+            && has_cond_branch;
+        if !has_addr_candidate && !want_cond_pure && (func.blocks.len() < 2 || !has_exit_candidate) {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -110,6 +131,16 @@ impl FunctionPass for SinkColdDefsPass {
                             analyses.invalidate(PreservedAnalyses::CALL_GRAPH);
                         }
                     }
+                }
+            }
+
+            if want_cond_pure {
+                let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                for _ in 0..2 {
+                    if !sink_conditional_pure_defs(func, cfg, dom, loops) {
+                        break;
+                    }
+                    any_changed = true;
                 }
             }
         }
@@ -404,6 +435,244 @@ fn sink_one_round(
 
         move_inst_before(func, iid, insert_before);
         // Update operand use-block tracking so producers can sink into `lca` immediately.
+        for &op in &op_buf {
+            if let Some(ubs) = use_blocks.get_mut(&op) {
+                for ub in ubs {
+                    if *ub == def_bb {
+                        *ub = lca;
+                        break;
+                    }
+                }
+            }
+        }
+        moved_any = true;
+    }
+
+    moved_any
+}
+
+#[inline]
+fn is_sinkable_pure_alu(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Shl
+            | Opcode::LShr
+            | Opcode::AShr
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Trunc
+            | Opcode::Bitcast
+            | Opcode::ICmp
+            | Opcode::Select
+    )
+}
+
+#[inline]
+fn is_call_like_barrier(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Call
+            | Opcode::TailCall
+            | Opcode::IndirectCall
+            | Opcode::Invoke
+            | Opcode::InlineAsm
+    )
+}
+
+/// Returns `Some(hops)` when `lca` is strictly dominated by `def_bb` (`1..=8` idom hops),
+/// passes through at least one single-predecessor conditional branch arm (so `lca` is not
+/// unconditionally executed from `def_bb`), and crosses no call-like instruction in any
+/// intermediate block strictly between `def_bb` and `lca`.
+fn conditional_sink_hops(
+    def_bb: BlockId,
+    lca: BlockId,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    block_has_call: &[bool],
+) -> Option<usize> {
+    let mut cur = lca;
+    let mut saw_branch_arm = false;
+    let mut hops = 0usize;
+    while cur != def_bb {
+        hops += 1;
+        if hops > 8 {
+            return None;
+        }
+        if cur != lca && block_has_call[cur.index()] {
+            return None;
+        }
+        let preds = cfg.preds(cur);
+        if preds.len() == 1 {
+            let p = preds[0];
+            if cfg.succs(p).len() >= 2 {
+                saw_branch_arm = true;
+            }
+        }
+        let idom = dom.idom(cur)?;
+        if idom == cur || idom.is_invalid() {
+            return None;
+        }
+        cur = idom;
+    }
+    saw_branch_arm.then_some(hops)
+}
+
+/// Sinks pure integer ALU / bitfield / cast expressions out of branching blocks into
+/// strictly conditional dominated branch arms (never into deeper loops and never across
+/// calls). Eliminates speculative unpack work on miss paths (e.g. `Table::get` unpacking
+/// an entry before checking `k == key`).
+fn sink_conditional_pure_defs(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    loops: &LoopForest,
+) -> bool {
+    // Quick check: at least one reachable block must be a single-predecessor branch arm.
+    let has_branch_arm = cfg.rpo().iter().any(|&bb| {
+        let preds = cfg.preds(bb);
+        preds.len() == 1 && cfg.succs(preds[0]).len() >= 2 && is_non_eh_block(func, bb)
+    });
+    if !has_branch_arm {
+        return false;
+    }
+
+    // Precompute per-block call presence and collect candidates from blocks that have
+    // a multi-successor branch/switch terminator (stopping backwards at the first call
+    // barrier in each block so no candidate ever sinks across a call inside `def_bb`).
+    let mut block_has_call = vec![false; func.blocks.len()];
+    let mut candidates: Vec<InstId> = Vec::new();
+    let mut use_blocks: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
+
+    for &bb in cfg.rpo().iter().rev() {
+        let can_branch_out = cfg.succs(bb).len() >= 2;
+        let mut saw_call = false;
+        let mut iid = func.blocks[bb.index()].last_inst;
+        while iid.is_valid() {
+            let prev = func.inst_links[iid.index()].prev;
+            let inst = &func.insts[iid.index()];
+            if is_call_like_barrier(inst.op) {
+                saw_call = true;
+                block_has_call[bb.index()] = true;
+            } else if can_branch_out
+                && !saw_call
+                && inst.result.is_valid()
+                && is_sinkable_pure_alu(inst.op)
+            {
+                candidates.push(iid);
+                use_blocks.entry(inst.result).or_default();
+            }
+            iid = prev;
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    for &bb in cfg.rpo() {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = func.inst_raw_operands(inst);
+                let mut i = 0;
+                while i + 1 < ops.len() {
+                    let pred = BlockId::new(ops[i]);
+                    let val = ValueId::new(ops[i + 1]);
+                    if cfg.is_reachable(pred)
+                        && let Some(ubs) = use_blocks.get_mut(&val)
+                    {
+                        ubs.push(pred);
+                    }
+                    i += 2;
+                }
+            } else if matches!(
+                inst.op,
+                Opcode::LandingPad | Opcode::CatchPad | Opcode::CleanupPad
+            ) {
+                let req_bb = dom.idom(bb).unwrap_or(bb);
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(req_bb);
+                    }
+                });
+            } else {
+                for_each_safe_inst_use(func, inst, |v| {
+                    if let Some(ubs) = use_blocks.get_mut(&v) {
+                        ubs.push(bb);
+                    }
+                });
+            }
+        }
+    }
+
+    let mut moved_any = false;
+    let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
+    let mut ext_ops: Vec<ValueId> = Vec::with_capacity(4);
+    for iid in candidates {
+        let def_bb = func.inst_links[iid.index()].block;
+        if def_bb.is_invalid() || !cfg.is_reachable(def_bb) {
+            continue;
+        }
+        let inst = func.insts[iid.index()];
+        let res = inst.result;
+        let Some(ublocks) = use_blocks.get(&res) else {
+            continue;
+        };
+        if ublocks.is_empty() {
+            continue;
+        }
+
+        let mut lca = ublocks[0];
+        for &ub in &ublocks[1..] {
+            lca = dom_lca(dom, lca, ub);
+            if lca.is_invalid() {
+                break;
+            }
+        }
+        if lca.is_invalid() || lca == def_bb || !dom.dominates(def_bb, lca) {
+            continue;
+        }
+        if loops.loop_depth(lca) > loops.loop_depth(def_bb) || !is_non_eh_block(func, lca) {
+            continue;
+        }
+        let Some(hops) = conditional_sink_hops(def_bb, lca, cfg, dom, &block_has_call) else {
+            continue;
+        };
+
+        let Some(insert_before) = find_insert_point(func, lca, res) else {
+            continue;
+        };
+        if insert_before == iid {
+            continue;
+        }
+
+        op_buf.clear();
+        ext_ops.clear();
+        for_each_safe_inst_use(func, &inst, |v| {
+            op_buf.push(v);
+            let is_const = func
+                .value_meta(v)
+                .is_some_and(|m| m.flags.contains(ValueFlags::CONST));
+            if !is_const && !use_blocks.contains_key(&v) && !ext_ops.contains(&v) {
+                ext_ops.push(v);
+            }
+        });
+        // Guard live-range expansion: allow at most 2 distinct external non-candidate live
+        // inputs across a direct branch (`hops == 1`), and at most 1 across multi-hop sinks
+        // (sibling pure-ALU candidates in `def_bb` sink right behind `iid` in reverse order).
+        if (hops == 1 && ext_ops.len() > 2) || (hops > 1 && ext_ops.len() > 1) {
+            continue;
+        }
+        if !inst_operands_dominate_block(func, dom, &op_buf, lca, Some(insert_before)) {
+            continue;
+        }
+
+        move_inst_before(func, iid, insert_before);
         for &op in &op_buf {
             if let Some(ubs) = use_blocks.get_mut(&op) {
                 for ub in ubs {
@@ -1912,5 +2181,80 @@ mod tests {
         assert!(!block_ops(f, bb_hdr).contains(&Opcode::PtrOffset));
         assert!(block_ops(f, exit_a).contains(&Opcode::PtrOffset));
         assert!(block_ops(f, exit_b).contains(&Opcode::PtrOffset));
+    }
+
+    #[test]
+    fn sinks_pure_unpack_chain_into_conditional_match_arm() {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function(
+            "tt_probe_sink",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let (bb_probe, bb_match, bb_pack, bb_miss);
+        {
+            let mut fb = mb.build_function(fid);
+            let raw = fb.param(0);
+            let key = fb.param(1);
+            let target = fb.param(2);
+            bb_probe = fb.create_block();
+            bb_match = fb.create_block();
+            bb_pack = fb.create_block();
+            bb_miss = fb.create_block();
+
+            fb.switch_to_block(bb_probe);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c40 = fb.const_int(TypeId::I64, 40);
+            let m3 = fb.const_int(TypeId::I64, 3);
+            let m16 = fb.const_int(TypeId::I64, 0xffff);
+            let x = fb.binop(Opcode::Xor, InstFlags::NONE, raw, key);
+            // Speculative unpack before checking `x == target` (matches `Table::get`).
+            let shr_b = fb.binop(Opcode::LShr, InstFlags::NONE, raw, c40);
+            let bound = fb.binop(Opcode::And, InstFlags::NONE, shr_b, m3);
+            let lo = fb.binop(Opcode::And, InstFlags::NONE, raw, m16);
+            let shr_hi = fb.binop(Opcode::LShr, InstFlags::NONE, raw, c16);
+            let hi = fb.binop(Opcode::And, InstFlags::NONE, shr_hi, m16);
+            let shl_hi = fb.binop(Opcode::Shl, InstFlags::NONE, hi, c16);
+            let packed = fb.binop(Opcode::Or, InstFlags::NONE, lo, shl_hi);
+            let eq = fb.icmp(ICmpPred::Eq, x, target);
+            fb.branch(eq, bb_match, bb_miss);
+
+            fb.switch_to_block(bb_match);
+            let has_bound = fb.icmp(ICmpPred::Ne, bound, c0);
+            fb.branch(has_bound, bb_pack, bb_miss);
+
+            fb.switch_to_block(bb_pack);
+            let out = fb.binop(Opcode::Or, InstFlags::NONE, packed, bound);
+            fb.ret(&[out]);
+
+            fb.switch_to_block(bb_miss);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target.clone());
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        // Only the key XOR and equality check should remain in `bb_probe`.
+        let probe_ops = block_ops(f, bb_probe);
+        assert!(
+            !probe_ops.contains(&Opcode::LShr)
+                && !probe_ops.contains(&Opcode::And)
+                && !probe_ops.contains(&Opcode::Or)
+                && !probe_ops.contains(&Opcode::Shl),
+            "speculative unpack ops should sink out of bb_probe: {probe_ops:?}"
+        );
+        // `bound` extraction sinks into `bb_match`, while `packed` sinks all the way into `bb_pack`.
+        let match_ops = block_ops(f, bb_match);
+        assert!(match_ops.contains(&Opcode::LShr) && match_ops.contains(&Opcode::And));
+        assert!(!match_ops.contains(&Opcode::Shl) && !match_ops.contains(&Opcode::Or));
+        let pack_ops = block_ops(f, bb_pack);
+        assert!(pack_ops.contains(&Opcode::Shl) && pack_ops.contains(&Opcode::Or));
     }
 }

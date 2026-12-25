@@ -3469,6 +3469,60 @@ fn try_combine_inst(
                     });
                 }
             }
+            // `Select(cond, ZExt(Select(cond, x, _)), f)` -> `Select(cond, existing_zext, f)`
+            // when `cond` is an `ICmp` that already holds `existing_zext = ZExt(x)` with the
+            // same result type (collapses Rust `Kind::ALL.get(b as usize).map_or(0, |k| k.idx())`).
+            let match_zext_nested_select = |arm: ValueId, take_true_arm: bool| -> Option<ValueId> {
+                let arm_ty = func.value_type(arm)?;
+                let zdef = defining_inst(func, arm)?;
+                if zdef.op != Opcode::ZExt {
+                    return None;
+                }
+                let inner = ValueId::new(*func.inst_raw_operands(&zdef).first()?);
+                let sdef = defining_inst(func, inner)?;
+                if sdef.op != Opcode::Select {
+                    return None;
+                }
+                let sops = func.inst_raw_operands(&sdef);
+                if sops.len() < 3 || ValueId::new(sops[0]) != cond {
+                    return None;
+                }
+                let x = ValueId::new(if take_true_arm { sops[1] } else { sops[2] });
+                let cdef = defining_inst(func, cond)?;
+                if cdef.op != Opcode::ICmp {
+                    return None;
+                }
+                let cops = func.inst_raw_operands(&cdef);
+                for &raw in cops.iter().take(2) {
+                    let cand = ValueId::new(raw);
+                    if func.value_type(cand) == Some(arm_ty)
+                        && defining_inst(func, cand).is_some_and(|d| {
+                            d.op == Opcode::ZExt
+                                && func
+                                    .inst_raw_operands(&d)
+                                    .first()
+                                    .is_some_and(|&r| ValueId::new(r) == x)
+                        })
+                    {
+                        return Some(cand);
+                    }
+                }
+                None
+            };
+            if let Some(new_t) = match_zext_nested_select(t_val, true) {
+                return Some(Action::RewriteSelect {
+                    cond,
+                    t_val: new_t,
+                    f_val,
+                });
+            }
+            if let Some(new_f) = match_zext_nested_select(f_val, false) {
+                return Some(Action::RewriteSelect {
+                    cond,
+                    t_val,
+                    f_val: new_f,
+                });
+            }
             // Redundant zero-select folds (`Select(x == 0, 0, x) -> x`, including `PtrToInt(p)`).
             if let Some(act) = try_fold_zero_select(func, cond, t_val, f_val, ptr_int_ty) {
                 return Some(act);

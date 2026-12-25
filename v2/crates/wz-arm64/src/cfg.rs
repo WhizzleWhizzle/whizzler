@@ -480,6 +480,21 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         let chosen = if let Some(s) = next_on_trace {
             s
         } else {
+            // If the trace ended at a loop backedge split block `S_backedge` (`ir == None`,
+            // sole pred `latch`, sole succ already placed), prefer `latch`'s ready non-cold
+            // exit successor ahead of unrelated earlier-RPO blocks. When `S_backedge` has
+            // no phi copies, `emit.rs` then sees the exit as `next_emitted[latch]` and folds
+            // `b.eq exit; b header` into a single `b.ne header` fallthrough.
+            let latch_pred = if cur_depth > 0
+                && blocks[cur].ir.is_none()
+                && blocks[cur].preds.len() == 1
+                && blocks[cur].succs.len() == 1
+                && placed[blocks[cur].succs[0] as usize]
+            {
+                Some(blocks[cur].preds[0] as usize)
+            } else {
+                None
+            };
             // 2. Trace ended: pick the highest-priority ready seed in `keep_early`,
             //    staying within the current loop nesting depth while work remains and
             //    placing loops before non-loop leaf `ret` exits.
@@ -487,6 +502,8 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                 .filter(|&b| is_ready(b, &placed))
                 .max_by_key(|&b| {
                     let stay_in_loop = cur_depth > 0 && blocks[b].loop_depth >= cur_depth;
+                    let is_latch_exit = latch_pred
+                        .is_some_and(|lp| blocks[lp].succs.contains(&(b as u32)));
                     let max_in_w = blocks[b]
                         .preds
                         .iter()
@@ -497,6 +514,7 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
                     (
                         stay_in_loop,
                         !blocks[b].cold,
+                        is_latch_exit,
                         max_in_w,
                         !is_leaf_exit(b),
                         blocks[b].loop_depth,
@@ -881,5 +899,93 @@ mod tests {
         assert_eq!(m_hdr, 2, "loop header should immediately follow preheader");
         assert!(m_early > m_hdr, "early leaf ret must be placed after loop: early={m_early}, hdr={m_hdr}");
         assert!(m_exit > m_hdr, "loop exit ret must be placed after loop: exit={m_exit}, hdr={m_hdr}");
+    }
+
+    #[test]
+    fn inner_loop_backedge_split_falls_through_to_exit_before_outer_sibling_arm() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Reproduces nested outer loop with an if/else before a rotated single-block inner
+        // loop (e.g. `Picker::next`): the inner loop's critical backedge split must yield
+        // immediately to the inner loop's exit block before returning to the unplaced outer
+        // `else` arm so `emit.rs` folds `b.eq exit; b inner` into a single `b.ne inner`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("nested_latch_exit_fallthrough", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let outer_hdr = f.create_block();
+        let arm_a = f.create_block();
+        let arm_b = f.create_block();
+        let merge = f.create_block();
+        let inner = f.create_block();
+        let inner_exit = f.create_block();
+        let ret_bb = f.create_block();
+        let [n, flag] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(outer_hdr);
+
+            fb.switch_to_block(outer_hdr);
+            let (outer_phi, oi) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let is_zero = fb.icmp(ICmpPred::Eq, flag, zero);
+            fb.branch(is_zero, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            let va = fb.binop(Opcode::Add, InstFlags::NONE, oi, one);
+            fb.jump(merge);
+
+            fb.switch_to_block(arm_b);
+            let vb = fb.binop(Opcode::Add, InstFlags::NONE, oi, n);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, init_v) = fb.phi(TypeId::I64, &[(arm_a, va), (arm_b, vb)]);
+            let skip = fb.icmp(ICmpPred::Eq, init_v, n);
+            fb.branch(skip, inner_exit, inner);
+
+            fb.switch_to_block(inner);
+            let (inner_phi, iv) = fb.phi(TypeId::I64, &[(merge, init_v)]);
+            let next_iv = fb.binop(Opcode::Add, InstFlags::NONE, iv, one);
+            let done_inner = fb.icmp(ICmpPred::Eq, next_iv, n);
+            fb.branch(done_inner, inner_exit, inner);
+            fb.add_phi_incoming(inner_phi, inner, next_iv);
+
+            fb.switch_to_block(inner_exit);
+            let (_, out_v) = fb.phi(TypeId::I64, &[(merge, init_v), (inner, next_iv)]);
+            let next_oi = fb.binop(Opcode::Add, InstFlags::NONE, oi, one);
+            let done_outer = fb.icmp(ICmpPred::Sge, next_oi, n);
+            fb.branch(done_outer, ret_bb, outer_hdr);
+            fb.add_phi_incoming(outer_phi, inner_exit, next_oi);
+
+            fb.switch_to_block(ret_bb);
+            fb.ret(&[out_v]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Aggressive).expect("build cfg");
+        let m_inner = cfg.ir_to_m[inner.index()].unwrap();
+        let m_inner_exit = cfg.ir_to_m[inner_exit.index()].unwrap();
+        let m_arm_a = cfg.ir_to_m[arm_a.index()].unwrap();
+        let m_arm_b = cfg.ir_to_m[arm_b.index()].unwrap();
+        let deferred_arm = m_arm_a.max(m_arm_b);
+        assert!(
+            m_inner_exit < deferred_arm,
+            "inner loop exit ({m_inner_exit}) must precede deferred outer sibling arm ({deferred_arm}) right after inner ({m_inner})"
+        );
+        // Every block strictly between `m_inner` and `m_inner_exit` must be a split block (`ir.is_none()`).
+        for b in (m_inner as usize + 1)..(m_inner_exit as usize) {
+            assert!(
+                cfg.blocks[b].ir.is_none(),
+                "unexpected real IR block {b} placed between inner loop ({m_inner}) and its exit ({m_inner_exit})"
+            );
+        }
     }
 }

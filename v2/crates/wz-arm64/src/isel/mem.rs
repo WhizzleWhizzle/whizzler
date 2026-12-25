@@ -1082,7 +1082,6 @@ impl Lower<'_> {
             return Ok(());
         }
         let bits = self.atomic_bits(res)?;
-        let p = self.reg(ptr)?;
         let d = self.new_g();
         let size = mem_size(bits);
         if order == AtomicOrder::Relaxed {
@@ -1092,14 +1091,17 @@ impl Lower<'_> {
                 MemSize::W => LdStOp::LdrW,
                 MemSize::X => LdStOp::LdrX,
             };
-            self.real(|o| A64Inst::ldst(op, o.dg(d), o.ug(p), AddrMode::Scaled(0)));
+            let addr = self.addr_of(ptr)?;
+            self.mem_with_volatile(true, MemOp::Int(op), d, &addr, 0, true);
         } else if order == AtomicOrder::Acquire && self.features.rcpc {
+            let p = self.reg(ptr)?;
             self.real(|o| A64Inst::LoadAcquireRcpc {
                 size,
                 rt: o.dg(d),
                 rn: o.ug(p),
             });
         } else {
+            let p = self.reg(ptr)?;
             self.real(|o| A64Inst::LoadAcquire {
                 size,
                 rt: o.dg(d),
@@ -1126,7 +1128,6 @@ impl Lower<'_> {
             return Ok(());
         }
         let bits = self.atomic_bits(val)?;
-        let p = self.reg(ptr)?;
         let v = self.reg(val)?;
         let size = mem_size(bits);
         if order == AtomicOrder::Relaxed {
@@ -1136,8 +1137,10 @@ impl Lower<'_> {
                 MemSize::W => LdStOp::StrW,
                 MemSize::X => LdStOp::StrX,
             };
-            self.real(|o| A64Inst::ldst(op, o.ug(v), o.ug(p), AddrMode::Scaled(0)));
+            let addr = self.addr_of(ptr)?;
+            self.mem_with_volatile(false, MemOp::Int(op), v, &addr, 0, true);
         } else {
+            let p = self.reg(ptr)?;
             self.real(|o| A64Inst::StoreRelease {
                 size,
                 rt: o.ug(v),

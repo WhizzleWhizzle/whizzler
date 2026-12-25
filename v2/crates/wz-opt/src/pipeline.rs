@@ -1217,11 +1217,13 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(
                 TinyConstLoopUnrollPass,
                 vec![
+                    Box::new(CfgSimplifyPass),
                     Box::new(SroaMem2RegPass),
-                    Box::new(LicmPass),
                     Box::new(InstCombinePass),
+                    Box::new(LicmPass),
                     Box::new(GvnPass),
                     Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
                 ],
             );
             pipe.add_function_then_cleanup(

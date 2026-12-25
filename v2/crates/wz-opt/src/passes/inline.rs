@@ -91,27 +91,40 @@ impl ModulePass for InlinePass {
                 }
             }
         }
-        let first_hop_rec: Vec<FuncId> = called_by_recursive.iter().copied().collect();
-        for wf in first_hop_rec {
-            let is_tiny_wrapper = module.defined_func(wf).is_some_and(|f| {
-                f.meta.inline_hint
-                    && !recursive_funcs.contains(&wf)
-                    && f.insts.len() <= 64
-            });
-            if is_tiny_wrapper
-                && let Some(sites) = cg.edges.get(&wf)
-            {
-                for site in sites {
-                    if site.callee != wf {
-                        called_by_recursive.insert(site.callee);
-                    }
-                }
-            }
-        }
-
         let mut any_inlined = false;
         let mut callee_summaries: FxHashMap<FuncId, CalleeSummary> = FxHashMap::default();
         let mut interposable_tainted: Option<FxHashSet<FuncId>> = None;
+
+        // Propagate up to 3 hops through tiny non-recursive forwarding/lazy-init wrappers
+        // (e.g. `Option::get_or_insert_with` -> `FnOnce::call_once` -> closure `|| board.check_info()`),
+        // measuring live instructions (ignoring dead unlinked slots in `f.insts`).
+        let mut frontier: Vec<FuncId> = called_by_recursive.iter().copied().collect();
+        for _ in 0..3 {
+            let mut next_frontier = Vec::new();
+            for wf in frontier {
+                if recursive_funcs.contains(&wf) {
+                    continue;
+                }
+                let is_tiny_wrapper = module.defined_func(wf).is_some_and(|f| {
+                    (f.meta.inline_hint || total_callers.get(&wf).copied().unwrap_or(0) == 1)
+                        && get_callee_summary(module, wf, &mut callee_summaries)
+                            .is_some_and(|s| s.live_insts <= 80)
+                });
+                if is_tiny_wrapper
+                    && let Some(sites) = cg.edges.get(&wf)
+                {
+                    for site in sites {
+                        if site.callee != wf && called_by_recursive.insert(site.callee) {
+                            next_frontier.push(site.callee);
+                        }
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+        }
 
         // Bottom-up topological SCC order: callees are processed before callers.
         for scc in &cg.sccs {
@@ -159,6 +172,7 @@ impl ModulePass for InlinePass {
 struct CalleeSummary {
     basic_ok: bool,
     has_calls: bool,
+    has_returning_call: bool,
     has_invoke_or_dealloc: bool,
     is_drop_glue: bool,
     has_may_unwind_asm: bool,
@@ -286,6 +300,7 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
     let fail = CalleeSummary {
         basic_ok: false,
         has_calls: false,
+        has_returning_call: false,
         has_invoke_or_dealloc: false,
         is_drop_glue: false,
         has_may_unwind_asm: false,
@@ -325,6 +340,7 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
     }
 
     let mut has_calls = false;
+    let mut has_returning_call = false;
     let mut has_invoke_or_dealloc = false;
     let mut has_may_unwind_asm = false;
     let mut has_itanium_eh = false;
@@ -426,11 +442,15 @@ fn summarize_callee(module: &Module, callee: &Function) -> CalleeSummary {
         if is_trap_exit || (blk.cold && block_has_call) {
             cold_panic_blocks = cold_panic_blocks.saturating_add(1);
         }
+        if block_has_call && !is_trap_exit {
+            has_returning_call = true;
+        }
     }
 
     CalleeSummary {
         basic_ok: true,
         has_calls,
+        has_returning_call,
         has_invoke_or_dealloc,
         is_drop_glue: is_drop_glue_name(&callee.name),
         has_may_unwind_asm,
@@ -915,7 +935,7 @@ fn inline_into_caller(
                 } else {
                     false
                 };
-                if caller_is_rec_wrapper
+                if (caller_is_recursive || caller_is_rec_wrapper)
                     && callee_has_loop
                     && !callee.meta.inline_hint
                     && callee_inst_count > 100
@@ -973,7 +993,8 @@ fn inline_into_caller(
                     && callee_inst_count <= 130;
                 let is_dual_caller_cold_call_leaf = cfg.level == OptLevel::Aggressive
                     && (call_site_tier == Tier::Hot
-                        || (call_site_tier == Tier::Default && caller_site_count == 1))
+                        || (call_site_tier == Tier::Default
+                            && (caller_site_count == 1 || !summary.has_returning_call)))
                     && !caller.meta.cold
                     && summary.has_calls
                     && !has_non_cold_calls

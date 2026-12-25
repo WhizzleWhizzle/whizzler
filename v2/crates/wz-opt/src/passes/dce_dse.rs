@@ -65,6 +65,11 @@ impl FunctionPass for DseAdcePass {
         if run_adce(func, effects, &live_insts, dse_changed) {
             changed = true;
         }
+        if matches!(cfg.level, crate::OptLevel::Default | crate::OptLevel::Aggressive)
+            && sink_single_block_iv_increments(func)
+        {
+            changed = true;
+        }
 
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::EFFECTS))
@@ -72,6 +77,175 @@ impl FunctionPass for DseAdcePass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+/// In single-block self-loops (e.g. Rust `.enumerate()` loops after `LoopRotate`),
+/// sinks pure integer IV increments (`i_next = Add/Sub(i, loop_inv)`) whose sole use
+/// in the entire function is `i`'s backedge PHI incoming past later uses of `i`
+/// (e.g. `Select(s > top, i, best)`), right before the latch `ICmp`/`Branch`.
+/// This eliminates live-range interference between `i` and `i_next`, avoiding a forced
+/// backedge copy and an inverted two-branch latch on AArch64/x86-64.
+fn sink_single_block_iv_increments(func: &mut Function) -> bool {
+    let mut candidates: Vec<(BlockId, InstId, ValueId, ValueId, InstId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let last = func.blocks[bi].last_inst;
+        if !last.is_valid() {
+            continue;
+        }
+        let term = func.insts[last.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let tops = func.inst_raw_operands(&term);
+        if tops.len() < 3 {
+            continue;
+        }
+        let bt = BlockId::new(tops[1]);
+        let bf = BlockId::new(tops[2]);
+        if !((bt == bb && bf != bb) || (bf == bb && bt != bb)) {
+            continue;
+        }
+        // Prefer inserting right before the latch `ICmp` (if defined in `bb`) so
+        // `cmp + b.cc` remains adjacent for hardware macro-fusion.
+        let cond_v = ValueId::new(tops[0]);
+        let insert_before = func
+            .value_meta(cond_v)
+            .filter(|m| !m.flags.contains(wz_ir::ValueFlags::IS_PARAM))
+            .and_then(|m| {
+                let cid = InstId::new(m.def);
+                let ci = func.insts.get(cid.index())?;
+                (ci.op == Opcode::ICmp
+                    && func.inst_links[cid.index()].block == bb
+                    && func.inst_links[cid.index()].next == last)
+                    .then_some(cid)
+            })
+            .unwrap_or(last);
+
+        for phi_id in func.block_insts(bb) {
+            let phi = func.insts[phi_id.index()];
+            if phi.op != Opcode::Phi {
+                break;
+            }
+            let phi_val = phi.result;
+            let Some(back_v) = func
+                .phi_incomings(&phi)
+                .into_iter()
+                .find_map(|(pred, v)| (pred == bb).then_some(v))
+            else {
+                continue;
+            };
+            if back_v == phi_val {
+                continue;
+            }
+            let Some(bm) = func.value_meta(back_v) else {
+                continue;
+            };
+            if bm.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                continue;
+            }
+            let inc_id = InstId::new(bm.def);
+            if inc_id == insert_before
+                || inc_id == last
+                || func.inst_links[inc_id.index()].block != bb
+            {
+                continue;
+            }
+            let inc = func.insts[inc_id.index()];
+            if !matches!(inc.op, Opcode::Add | Opcode::Sub) {
+                continue;
+            }
+            let iops = func.inst_raw_operands(&inc);
+            if iops.len() < 2 {
+                continue;
+            }
+            let (a, b) = (ValueId::new(iops[0]), ValueId::new(iops[1]));
+            let other = if a == phi_val {
+                b
+            } else if b == phi_val && inc.op == Opcode::Add {
+                a
+            } else {
+                continue;
+            };
+            // `other` must be loop-invariant (const, param, or defined outside `bb`).
+            let other_inv = func.value_meta(other).is_some_and(|m| {
+                m.flags.contains(wz_ir::ValueFlags::CONST)
+                    || m.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+                    || func
+                        .inst_links
+                        .get(m.def as usize)
+                        .is_some_and(|l| l.block.is_valid() && l.block != bb)
+            });
+            if !other_inv {
+                continue;
+            }
+            // Only worth sinking if `phi_val` is used strictly after `inc_id` (and before `insert_before`).
+            let mut cur = func.inst_links[inc_id.index()].next;
+            let mut phi_used_after = false;
+            let mut seen_target = false;
+            while cur.is_valid() {
+                if cur == insert_before {
+                    seen_target = true;
+                    break;
+                }
+                let ci = &func.insts[cur.index()];
+                crate::passes::util::for_each_inst_value_use(func, ci, |u| {
+                    if u == phi_val {
+                        phi_used_after = true;
+                    }
+                });
+                cur = func.inst_links[cur.index()].next;
+            }
+            if seen_target && phi_used_after {
+                candidates.push((bb, inc_id, phi_val, back_v, insert_before));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    // Count exact uses of each candidate `back_v` across the entire function; sink only
+    // when its sole use is the backedge PHI incoming `(bb, back_v)`.
+    let mut use_counts: rustc_hash::FxHashMap<ValueId, u32> = rustc_hash::FxHashMap::default();
+    for &(_, _, _, back_v, _) in &candidates {
+        use_counts.insert(back_v, 0);
+    }
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = &func.insts[iid.index()];
+            crate::passes::util::for_each_inst_value_use(func, inst, |u| {
+                if let Some(c) = use_counts.get_mut(&u) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+    }
+
+    let mut moved = false;
+    for (bb, inc_id, _, back_v, insert_before) in candidates {
+        if use_counts.get(&back_v).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        if inc_id == insert_before || func.inst_links[inc_id.index()].next == insert_before {
+            continue;
+        }
+        func.unlink_inst(inc_id);
+        let prev = func.inst_links[insert_before.index()].prev;
+        func.inst_links[inc_id.index()] = wz_ir::InstLink {
+            prev,
+            next: insert_before,
+            block: bb,
+        };
+        func.inst_links[insert_before.index()].prev = inc_id;
+        if prev.is_valid() {
+            func.inst_links[prev.index()].next = inc_id;
+        } else {
+            func.blocks[bb.index()].first_inst = inc_id;
+        }
+        moved = true;
+    }
+    moved
 }
 
 // ---------------------------------------------------------------------------

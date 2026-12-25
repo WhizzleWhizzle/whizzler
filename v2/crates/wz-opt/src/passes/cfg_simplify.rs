@@ -2691,12 +2691,33 @@ fn convert_tiny_diamonds_to_select(
             continue;
         }
 
-        let Some((t_body, t_jump, m_t)) = inspect_tiny_diamond_arm(func, t_bb) else {
+        let Some((t_body, t_jump, m_t, t_cheap_int, t_alu)) = inspect_tiny_diamond_arm(func, t_bb) else {
             continue;
         };
-        let Some((f_body, f_jump, m_f)) = inspect_tiny_diamond_arm(func, f_bb) else {
+        let Some((f_body, f_jump, m_f, f_cheap_int, f_alu)) = inspect_tiny_diamond_arm(func, f_bb) else {
             continue;
         };
+        // Keep the original `<= 2` per-arm cap for arbitrary speculatable ops (FP, addresses),
+        // and allow up to `10` total pure integer ALU/cast/select ops (`<= 7` non-cast ops) when
+        // the branch is not heavily skewed (eliminates mispredicting bitfield diamonds like
+        // `if e.bound == None { -1000 } else { e.depth - if e.age == age { 0 } else { 256 } }`).
+        if t_body.len() > 2 || f_body.len() > 2 {
+            let lopsided = func.branch_weights.iter().any(|&(bb, tw, fw)| {
+                if bb != a {
+                    return false;
+                }
+                let tot = u64::from(tw) + u64::from(fw);
+                tot > 0 && u64::from(tw.min(fw)).saturating_mul(20) < tot
+            });
+            if lopsided
+                || !t_cheap_int
+                || !f_cheap_int
+                || t_body.len() + f_body.len() > 10
+                || t_alu + f_alu > 7
+            {
+                continue;
+            }
+        }
         if m_t != m_f
             || m_t == a
             || m_t == t_bb
@@ -2722,6 +2743,20 @@ fn convert_tiny_diamonds_to_select(
                 .is_some_and(|ty| ty.is_valid() && !ty.is_void() && !ty.is_token())
         });
         if !phis_selectable {
+            continue;
+        }
+        // Leave `I1`/`I8` short-circuit boolean merges feeding a branch in `M` for jump
+        // threading when an arm exceeds the 2-inst tiny diamond limit.
+        if (t_body.len() > 2 || f_body.len() > 2)
+            && func.blocks[m_bb.index()].last_inst.is_valid()
+            && func.insts[func.blocks[m_bb.index()].last_inst.index()].op == Opcode::Branch
+            && m_phis.iter().any(|&pid| {
+                matches!(
+                    func.value_type(func.insts[pid.index()].result),
+                    Some(TypeId::I1 | TypeId::I8)
+                )
+            })
+        {
             continue;
         }
 
@@ -2778,10 +2813,34 @@ fn convert_tiny_diamonds_to_select(
     changed
 }
 
+fn is_cheap_pure_int_alu(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::ConstInt
+            | Opcode::ConstZero
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::Shl
+            | Opcode::LShr
+            | Opcode::AShr
+            | Opcode::Neg
+            | Opcode::Not
+            | Opcode::ICmp
+            | Opcode::Select
+            | Opcode::Trunc
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Bitcast
+    )
+}
+
 fn inspect_tiny_diamond_arm(
     func: &Function,
     bb: BlockId,
-) -> Option<(Vec<InstId>, InstId, BlockId)> {
+) -> Option<(Vec<InstId>, InstId, BlockId, bool, usize)> {
     let insts: Vec<InstId> = func.block_insts(bb).collect();
     let &last = insts.last()?;
     let last_inst = func.insts[last.index()];
@@ -2791,16 +2850,35 @@ fn inspect_tiny_diamond_arm(
     let target = BlockId::new(*func.inst_raw_operands(&last_inst).first()?);
 
     let body = &insts[..insts.len() - 1];
-    if body.len() > 2 {
+    if body.len() > 10 {
         return None;
     }
+    let mut all_cheap_int = true;
+    let mut non_cast_alu = 0usize;
     for &iid in body {
         let inst = func.insts[iid.index()];
         if inst.op == Opcode::Phi || inst.op.is_eh_pad() || !is_safe_to_speculate(func, &inst) {
             return None;
         }
+        if !is_cheap_pure_int_alu(inst.op) {
+            all_cheap_int = false;
+        }
+        if !matches!(
+            inst.op,
+            Opcode::ConstInt
+                | Opcode::ConstZero
+                | Opcode::Trunc
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Bitcast
+        ) {
+            non_cast_alu += 1;
+        }
     }
-    Some((body.to_vec(), last, target))
+    if body.len() > 2 && (!all_cheap_int || non_cast_alu > 7) {
+        return None;
+    }
+    Some((body.to_vec(), last, target, all_cheap_int, non_cast_alu))
 }
 
 /// Moves an already-linked instruction `iid` out of its block and re-inserts it immediately
@@ -5609,6 +5687,7 @@ fn fold_dominated_branch_conds(
 
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
     let mut facts: Vec<(BlockId, InstId, ValueId, BlockId, bool)> = Vec::new();
+    let mut edge_phi_changed = false;
     for &src_bb in cfg.rpo() {
         let src_term = func.blocks[src_bb.index()].last_inst;
         if src_term.is_invalid() {
@@ -5637,9 +5716,76 @@ fn fold_dominated_branch_conds(
         if else_bb != src_bb && cfg.preds(else_bb) == [src_bb] {
             facts.push((src_bb, src_term, cond, else_bb, false));
         }
+        // For multi-predecessor targets with Phis (e.g., unrolled `Iterator::find` merging
+        // `select(cond, k, 255)` on each early-exit arm), simplify any Phi incoming from
+        // `src_bb` driven by `cond` (or its negation / inverted `ICmp`) along this exact edge.
+        for (target_bb, known_bool) in [(then_bb, true), (else_bb, false)] {
+            if cfg.preds(target_bb).len() <= 1 {
+                continue;
+            }
+            let first = func.blocks[target_bb.index()].first_inst;
+            if first.is_invalid() || func.insts[first.index()].op != Opcode::Phi {
+                continue;
+            }
+            let mut phi_updates: Vec<(InstId, Vec<u32>)> = Vec::new();
+            for iid in func.block_insts(target_bb) {
+                let pinst = func.insts[iid.index()];
+                if pinst.op != Opcode::Phi {
+                    break;
+                }
+                let pops = func.inst_raw_operands(&pinst);
+                let mut updated: Option<Vec<u32>> = None;
+                for (pair_idx, pair) in pops.as_chunks::<2>().0.iter().enumerate() {
+                    if BlockId::new(pair[0]) != src_bb {
+                        continue;
+                    }
+                    let inc_v = ValueId::new(pair[1]);
+                    let Some(im) = func.value_meta(inc_v) else {
+                        continue;
+                    };
+                    if im.flags.contains(ValueFlags::IS_PARAM) {
+                        continue;
+                    }
+                    let sinst = func.insts[im.def as usize];
+                    if sinst.op != Opcode::Select {
+                        continue;
+                    }
+                    let sops = func.inst_raw_operands(&sinst);
+                    if sops.len() < 3 {
+                        continue;
+                    }
+                    if let Some(same_pol) =
+                        match_same_or_inverted_cond(func, cond, ValueId::new(sops[0]))
+                    {
+                        let eff_bool = if same_pol { known_bool } else { !known_bool };
+                        let chosen = if eff_bool {
+                            ValueId::new(sops[1])
+                        } else {
+                            ValueId::new(sops[2])
+                        };
+                        if chosen != inc_v {
+                            let buf = updated.get_or_insert_with(|| pops.to_vec());
+                            buf[pair_idx * 2 + 1] = chosen.raw();
+                        }
+                    }
+                }
+                if let Some(new_ops) = updated {
+                    phi_updates.push((iid, new_ops));
+                }
+            }
+            for (iid, new_ops) in phi_updates {
+                let (ops_start, ops_len) = func.push_operands(&new_ops);
+                func.insts[iid.index()].ops_start = ops_start;
+                func.insts[iid.index()].ops_len = ops_len;
+                edge_phi_changed = true;
+            }
+        }
+    }
+    if edge_phi_changed {
+        shared_val_uses.invalidate();
     }
     if facts.is_empty() {
-        return false;
+        return edge_phi_changed;
     }
 
     // Extract known-constant equality facts (`icmp.eq(x, const_v)` on `then_bb`, or
@@ -5733,7 +5879,7 @@ fn fold_dominated_branch_conds(
         && dom_select_facts.is_empty()
         && !has_duplicate_branch_cond_use(func, &facts)
     {
-        return false;
+        return edge_phi_changed;
     }
     let uses = shared_val_uses.get_or_build(func);
     facts.retain(|&(_, _, cond, _, _)| {
@@ -5755,7 +5901,7 @@ fn fold_dominated_branch_conds(
                 .is_some_and(|list| !list.is_empty())
     });
     if facts.is_empty() && eq_facts.is_empty() && dom_select_facts.is_empty() {
-        return false;
+        return edge_phi_changed;
     }
 
     // Clone only the candidate use lists so we can insert constants and rewrite uses cleanly.
@@ -5778,7 +5924,7 @@ fn fold_dominated_branch_conds(
     let mut select_repls: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut dead_selects: Vec<InstId> = Vec::new();
     let mut rewritten_selects: FxHashSet<InstId> = FxHashSet::default();
-    let mut changed = false;
+    let mut changed = edge_phi_changed;
 
     for ((src_bb, sel_v, chosen_v, target_bb), use_list) in
         dom_select_facts.into_iter().zip(dom_select_uses)
@@ -8866,10 +9012,31 @@ fn const_along_pred_with_term(
         }
         Opcode::ICmp if ops.len() >= 2 && meta.ty == wz_ir::TypeId::I1 => {
             let cmp_pred = ICmpPred::from_u16(inst.aux)?;
-            let (a, wa) =
-                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1)?;
-            let (b, wb) =
-                const_along_pred_with_term(func, m, pred, p_term, ValueId::new(ops[1]), depth + 1)?;
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            if func.value_type(lhs) == Some(wz_ir::TypeId::PTR)
+                && func.value_type(rhs) == Some(wz_ir::TypeId::PTR)
+                && matches!(cmp_pred, ICmpPred::Eq | ICmpPred::Ne)
+            {
+                let ln = ptr_nullness_along_pred(func, m, pred, p_term, lhs, depth + 1, true);
+                let rn = ptr_nullness_along_pred(func, m, pred, p_term, rhs, depth + 1, true);
+                let eq_res = match (ln, rn) {
+                    (Some(true), Some(true)) => Some(true),
+                    (Some(true), Some(false)) | (Some(false), Some(true)) => Some(false),
+                    _ => None,
+                };
+                if let Some(is_eq) = eq_res {
+                    let res = if cmp_pred == ICmpPred::Eq {
+                        is_eq
+                    } else {
+                        !is_eq
+                    };
+                    return Some((u128::from(res), 1));
+                }
+                return None;
+            }
+            let (a, wa) = const_along_pred_with_term(func, m, pred, p_term, lhs, depth + 1)?;
+            let (b, wb) = const_along_pred_with_term(func, m, pred, p_term, rhs, depth + 1)?;
             if wa != wb {
                 return None;
             }
@@ -8893,6 +9060,161 @@ fn const_along_pred_with_term(
         }
         _ => None,
     }
+}
+
+fn is_const_null_ptr(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.ty != wz_ir::TypeId::PTR || meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    func.insts
+        .get(meta.def as usize)
+        .is_some_and(|i| i.op == Opcode::ConstZero)
+}
+
+fn branch_arm_ptr_nullness_for(
+    func: &Function,
+    m: BlockId,
+    p_term: Option<&Inst>,
+    v: ValueId,
+) -> Option<bool> {
+    let pt = p_term?;
+    if pt.op != Opcode::Branch {
+        return None;
+    }
+    let p_ops = func.inst_raw_operands(pt);
+    if p_ops.len() < 3 {
+        return None;
+    }
+    let bc = ValueId::new(p_ops[0]);
+    let t_bb = BlockId::new(p_ops[1]);
+    let f_bb = BlockId::new(p_ops[2]);
+    let arm_true = if t_bb == m && f_bb != m {
+        true
+    } else if f_bb == m && t_bb != m {
+        false
+    } else {
+        return None;
+    };
+    let cm = func.value_meta(bc)?;
+    if cm.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let ci = func.insts.get(cm.def as usize)?;
+    if ci.op != Opcode::ICmp {
+        return None;
+    }
+    let cmp_pred = ICmpPred::from_u16(ci.aux)?;
+    let cops = func.inst_raw_operands(ci);
+    if cops.len() < 2 {
+        return None;
+    }
+    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    let compares_v_to_null =
+        (cl == v && is_const_null_ptr(func, cr)) || (cr == v && is_const_null_ptr(func, cl));
+    if !compares_v_to_null {
+        return None;
+    }
+    match cmp_pred {
+        ICmpPred::Eq => Some(arm_true),
+        ICmpPred::Ne => Some(!arm_true),
+        _ => None,
+    }
+}
+
+/// Evaluates whether a `PTR`-typed value `v` is guaranteed null (`Some(true)`) or guaranteed
+/// non-null (`Some(false)`) along incoming edge `pred -> m`.
+/// `allow_m_phi` is disabled after peeling a `Phi` in `m` so loop-carried `Phi` swaps never
+/// conflate the previous iteration's value with the current incoming edge.
+fn ptr_nullness_along_pred(
+    func: &Function,
+    m: BlockId,
+    pred: BlockId,
+    p_term: Option<&Inst>,
+    v: ValueId,
+    depth: u32,
+    allow_m_phi: bool,
+) -> Option<bool> {
+    if depth > 8 {
+        return None;
+    }
+    let meta = func.value_meta(v)?;
+    if meta.ty != wz_ir::TypeId::PTR || is_undef_or_poison_val(func, v) {
+        return None;
+    }
+    if meta.flags.contains(ValueFlags::NON_NULL) {
+        return Some(false);
+    }
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return branch_arm_ptr_nullness_for(func, m, p_term, v);
+    }
+    let def_iid = InstId::new(meta.def);
+    let inst = func.insts.get(def_iid.index())?;
+    if inst.op == Opcode::ConstZero {
+        return Some(true);
+    }
+    if matches!(inst.op, Opcode::AddrOfSlot | Opcode::AddrOfGlobal) {
+        return Some(false);
+    }
+    let def_bb = func.inst_links.get(def_iid.index())?.block;
+    let ops = func.inst_raw_operands(inst);
+    if def_bb == m {
+        match inst.op {
+            Opcode::Phi if allow_m_phi && pred != m => {
+                let mut inc_v = None;
+                func.for_each_phi_incoming(inst, |p, val| {
+                    if inc_v.is_none() && p == pred {
+                        inc_v = Some(val);
+                    }
+                });
+                let inc_v = inc_v?;
+                return ptr_nullness_along_pred(func, m, pred, p_term, inc_v, depth + 1, false);
+            }
+            Opcode::Select if ops.len() >= 3 => {
+                let (cb, _) = const_along_pred_with_term(
+                    func,
+                    m,
+                    pred,
+                    p_term,
+                    ValueId::new(ops[0]),
+                    depth + 1,
+                )?;
+                let chosen = if (cb & 1) != 0 {
+                    ValueId::new(ops[1])
+                } else {
+                    ValueId::new(ops[2])
+                };
+                return ptr_nullness_along_pred(
+                    func,
+                    m,
+                    pred,
+                    p_term,
+                    chosen,
+                    depth + 1,
+                    allow_m_phi,
+                );
+            }
+            Opcode::Bitcast if !ops.is_empty() => {
+                return ptr_nullness_along_pred(
+                    func,
+                    m,
+                    pred,
+                    p_term,
+                    ValueId::new(ops[0]),
+                    depth + 1,
+                    allow_m_phi,
+                );
+            }
+            _ => {}
+        }
+    } else if inst.op == Opcode::Bitcast && !ops.is_empty() {
+        if let Some(n) = ptr_nullness_along_pred(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1, false) {
+            return Some(n);
+        }
+    }
+    branch_arm_ptr_nullness_for(func, m, p_term, v)
 }
 
 fn block_has_eh_pad(func: &Function, bb: BlockId) -> bool {

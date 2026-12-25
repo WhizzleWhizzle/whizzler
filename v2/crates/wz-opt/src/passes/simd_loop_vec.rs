@@ -415,7 +415,7 @@ impl FunctionPass for TinyConstLoopUnrollPass {
                 for lp in loops.loops.iter().rev() {
                     if !lp.children.is_empty()
                         || lp.header.index() >= orig_blocks
-                        || peel_counts.get(&lp.header).copied().unwrap_or(0) >= 5
+                        || peel_counts.get(&lp.header).copied().unwrap_or(0) >= 7
                     {
                         continue;
                     }
@@ -437,14 +437,14 @@ impl FunctionPass for TinyConstLoopUnrollPass {
             };
             match p {
                 UnrollOrPeel::TinyPtr(tp) => {
-                    peel_counts.insert(tp.hdr, 5);
+                    peel_counts.insert(tp.hdr, 7);
                     emit_unrolled_tiny_ptr_loop(func, &tp);
                 }
                 UnrollOrPeel::Peel(pp) => {
                     if pp.repeat_peel {
                         *peel_counts.entry(pp.hdr).or_insert(0) += 1;
                     } else {
-                        peel_counts.insert(pp.hdr, 5);
+                        peel_counts.insert(pp.hdr, 7);
                     }
                     emit_peel_const_backedge_loop(func, &pp);
                 }
@@ -985,6 +985,10 @@ struct PeelConstBackedgePlan {
     /// in `loop_set` or exit blocks in `exit_set` with `preds(e) ⊆ loop_set` (e.g.
     /// `quiet_history`'s `bb12` reached from `bb9` directly and `bb1 -> bb10 -> bb12`).
     merged_exit_uses: Vec<(BlockId, Vec<BlockId>, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
+    /// Outside PHIs whose incoming predecessor `merge_pred` is itself a merged exit block
+    /// (all preds of `merge_pred` in `loop_set ∪ pure_exits`, e.g. `Searcher::order`'s
+    /// inlined `quiet_history` return merge feeding `Searcher::order`'s shared return PHI).
+    phi_merged_trampolines: Vec<(BlockId, Vec<BlockId>, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
     /// True for tiny (`1..=4` trip) constant-init loops where peeling should continue.
     repeat_peel: bool,
     /// True for tiny constant-init loops (including the final `0`-trip exit peel) where
@@ -1157,11 +1161,19 @@ fn analyze_peel_const_backedge_loop(
             trigger = true;
             break;
         }
+        let max_const_trip = if total_insts <= 36 { 6 } else { 4 };
         if let Some((init_c, init_bits)) = const_int_of(func, init_v)
             && init_bits >= 8
             && is_step_one_of(func, back_v, inst.result)
-            && let Some(trip) = find_tiny_const_int_trip(func, inst.result, init_c, &loop_set)
-            && trip <= 4
+            && let Some(trip) = find_tiny_const_int_trip(
+                func,
+                inst.result,
+                back_v,
+                init_c,
+                max_const_trip,
+                &loop_set,
+            )
+            && trip <= max_const_trip
             && u64::from(total_insts) * u64::from(trip) <= 260
         {
             trigger = true;
@@ -1171,9 +1183,16 @@ fn analyze_peel_const_backedge_loop(
         }
         if func.value_type(inst.result) == Some(TypeId::PTR)
             && let Some(stride) = is_const_stride_ptr_step(func, back_v, inst.result)
-            && let Some(trip) =
-                find_tiny_const_ptr_trip(func, inst.result, back_v, init_v, stride, &loop_set)
-            && trip <= 4
+            && let Some(trip) = find_tiny_const_ptr_trip(
+                func,
+                inst.result,
+                back_v,
+                init_v,
+                stride,
+                max_const_trip,
+                &loop_set,
+            )
+            && trip <= max_const_trip
             && u64::from(total_insts) * u64::from(trip) <= 260
         {
             trigger = true;
@@ -1239,6 +1258,8 @@ fn analyze_peel_const_backedge_loop(
         FxHashMap::default();
     let mut per_merged: FxHashMap<BlockId, (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>)> =
         FxHashMap::default();
+    let mut per_phi_merged: FxHashMap<BlockId, (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>)> =
+        FxHashMap::default();
 
     for (v, users) in direct_uses {
         for (ubb, uid) in users {
@@ -1286,6 +1307,24 @@ fn analyze_peel_const_backedge_loop(
                     .entry(v)
                     .or_default()
                     .push(uid);
+            } else if !cfg_info.preds(pred).is_empty()
+                && cfg_info
+                    .preds(pred)
+                    .iter()
+                    .all(|&p| loop_set.contains(&p) || is_pure_exit(p))
+            {
+                let entry = per_phi_merged.entry(pred).or_insert_with(|| {
+                    let mut ep: Vec<BlockId> = cfg_info
+                        .preds(pred)
+                        .iter()
+                        .copied()
+                        .filter(|&p| !loop_set.contains(&p))
+                        .collect();
+                    ep.sort_by_key(|b| b.raw());
+                    ep.dedup();
+                    (ep, FxHashMap::default())
+                });
+                entry.1.entry(v).or_default().push(uid);
             } else {
                 let target_exit = single_normal?;
                 if !is_pure_exit(target_exit) {
@@ -1331,6 +1370,16 @@ fn analyze_peel_const_backedge_loop(
         merged_exit_uses.push((ubb, exit_preds, list));
     }
 
+    let mut phi_merged_trampolines = Vec::with_capacity(per_phi_merged.len());
+    for (pred, (exit_preds, vmap_users)) in per_phi_merged {
+        let mut list = Vec::with_capacity(vmap_users.len());
+        for (v, users) in vmap_users {
+            let ty = func.value_type(v)?;
+            list.push((v, ty, users));
+        }
+        phi_merged_trampolines.push((pred, exit_preds, list));
+    }
+
     Some(PeelConstBackedgePlan {
         ph,
         hdr,
@@ -1340,6 +1389,7 @@ fn analyze_peel_const_backedge_loop(
         direct_outside_uses,
         phi_exit_trampolines,
         merged_exit_uses,
+        phi_merged_trampolines,
         repeat_peel,
         fold_consts,
     })
@@ -1384,15 +1434,30 @@ fn is_step_one_of(func: &Function, back_v: ValueId, phi: ValueId) -> bool {
     }
 }
 
-/// Detects a small remaining trip count (`1..=4`) from an exit branch inside `loop_set`
-/// comparing `phi` against a constant upper bound (`phi > bound` for `RangeInclusive`,
-/// `phi >= bound` / `phi == bound` / `phi != bound` for `Range`).
+/// Detects a small remaining trip count (`0..=max_trip`) from an exit branch inside `loop_set`
+/// comparing `phi` (top-tested) or `back_v = phi + 1` (bottom-tested) against a constant upper
+/// bound (`phi > bound` for `RangeInclusive`, `phi >= bound` / `phi == bound` / `back_v == bound`
+/// / `back_v >= bound` for `Range` and `IntoIter`).
 fn find_tiny_const_int_trip(
     func: &Function,
     phi: ValueId,
+    back_v: ValueId,
     init_c: u128,
+    max_trip: u32,
     loop_set: &FxHashSet<BlockId>,
 ) -> Option<u32> {
+    let swap_pred = |pred: ICmpPred| match pred {
+        ICmpPred::Eq => ICmpPred::Eq,
+        ICmpPred::Ne => ICmpPred::Ne,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+    };
     for &bb in loop_set {
         let term = func.blocks[bb.index()].last_inst;
         if !term.is_valid() || func.insts[term.index()].op != Opcode::Branch {
@@ -1433,45 +1498,55 @@ fn find_tiny_const_int_trip(
             continue;
         }
         let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-        let (exit_pred, bound_c) = if cl == phi {
+        let (exit_pred, bound_c, is_top_tested) = if cl == phi {
             let Some((bc, _)) = const_int_of(func, cr) else {
                 continue;
             };
-            (pred, bc)
+            (pred, bc, true)
         } else if cr == phi {
             let Some((bc, _)) = const_int_of(func, cl) else {
                 continue;
             };
-            let swapped = match pred {
-                ICmpPred::Eq => ICmpPred::Eq,
-                ICmpPred::Ne => ICmpPred::Ne,
-                ICmpPred::Ult => ICmpPred::Ugt,
-                ICmpPred::Ule => ICmpPred::Uge,
-                ICmpPred::Ugt => ICmpPred::Ult,
-                ICmpPred::Uge => ICmpPred::Ule,
-                ICmpPred::Slt => ICmpPred::Sgt,
-                ICmpPred::Sle => ICmpPred::Sge,
-                ICmpPred::Sgt => ICmpPred::Slt,
-                ICmpPred::Sge => ICmpPred::Sle,
+            (swap_pred(pred), bc, true)
+        } else if cl == back_v {
+            let Some((bc, _)) = const_int_of(func, cr) else {
+                continue;
             };
-            (swapped, bc)
+            (pred, bc, false)
+        } else if cr == back_v {
+            let Some((bc, _)) = const_int_of(func, cl) else {
+                continue;
+            };
+            (swap_pred(pred), bc, false)
         } else {
             continue;
         };
         // `exit_pred` holds when the loop EXITS:
-        // - `phi > bound_c` (`RangeInclusive(init..=bound_c)`): exits after `bound_c - init + 1` steps
-        //   (or `0` when `init_c > bound_c`, allowing one final exit peel to disconnect the dead loop).
-        // - `phi >= bound_c` or `phi == bound_c` (`Range(init..bound_c)`): exits after `bound_c - init` steps
-        //   (or `0` when `init_c >= bound_c` / `init_c == bound_c`).
-        let trip = match exit_pred {
-            ICmpPred::Ugt if init_c <= bound_c => (bound_c - init_c).checked_add(1)?,
-            ICmpPred::Ugt if init_c > bound_c => 0,
-            ICmpPred::Uge if init_c < bound_c => bound_c - init_c,
-            ICmpPred::Uge if init_c >= bound_c => 0,
-            ICmpPred::Eq if init_c <= bound_c => bound_c - init_c,
-            _ => continue,
+        // - Top-tested (`phi`):
+        //   - `phi > bound_c` (`RangeInclusive(init..=bound_c)`): exits after `bound_c - init + 1` steps
+        //     (or `0` when `init_c > bound_c`, allowing one final exit peel to disconnect the dead loop).
+        //   - `phi >= bound_c` or `phi == bound_c` (`Range(init..bound_c)`): exits after `bound_c - init`
+        //     steps (or `0` when `init_c >= bound_c` / `init_c == bound_c`).
+        // - Bottom-tested (`back_v = phi + 1`, with `init_c < bound_c` guaranteeing no unsigned wrap
+        //   before reaching `bound_c` since `bound_c` fits in the IV's integer width):
+        //   - `back_v == bound_c` or `back_v >= bound_c`: exits on iteration `bound_c - init_c - 1`,
+        //     so `bound_c - init_c` peels completely unroll and disconnect the loop.
+        let trip = if is_top_tested {
+            match exit_pred {
+                ICmpPred::Ugt if init_c <= bound_c => (bound_c - init_c).checked_add(1)?,
+                ICmpPred::Ugt if init_c > bound_c => 0,
+                ICmpPred::Uge if init_c < bound_c => bound_c - init_c,
+                ICmpPred::Uge if init_c >= bound_c => 0,
+                ICmpPred::Eq if init_c <= bound_c => bound_c - init_c,
+                _ => continue,
+            }
+        } else {
+            match exit_pred {
+                ICmpPred::Eq | ICmpPred::Uge if init_c < bound_c => bound_c - init_c,
+                _ => continue,
+            }
         };
-        if trip <= 4 {
+        if trip <= u128::from(max_trip) {
             return Some(trip as u32);
         }
     }
@@ -1533,6 +1608,7 @@ fn find_tiny_const_ptr_trip(
     back_v: ValueId,
     init_v: ValueId,
     stride: i64,
+    max_trip: u32,
     loop_set: &FxHashSet<BlockId>,
 ) -> Option<u32> {
     let (init_root, init_off) = decompose_ptr_const_off(func, init_v);
@@ -1602,7 +1678,7 @@ fn find_tiny_const_ptr_trip(
         }
         if delta > 0 && delta % stride == 0 {
             let trip = delta / stride;
-            if (1..=4).contains(&trip) {
+            if trip >= 1 && trip <= i64::from(max_trip) {
                 return Some(trip as u32);
             }
         }
@@ -1990,30 +2066,68 @@ fn emit_peel_const_backedge_loop(func: &mut Function, p: &PeelConstBackedgePlan)
         }
     }
 
-    // Insert LCSSA PHIs in exit-trampoline preds + merge block for non-PHI uses in merge
-    // blocks reached only from `loop_set` and pure exit blocks.
-    for (merge_bb, exit_preds, list) in &p.merged_exit_uses {
+    // Helper: create or reuse a merged-exit LCSSA PHI at `merge_bb` combining direct
+    // in-loop exit edges into `merge_bb` plus LCSSA PHIs at each pure exit pred `ep`.
+    let mut merge_lcssa_cache: FxHashMap<(BlockId, ValueId), ValueId> = FxHashMap::default();
+    let mut get_or_insert_merge_lcssa = |func: &mut Function,
+                                         merge_bb: BlockId,
+                                         exit_preds: &[BlockId],
+                                         orig_v: ValueId,
+                                         ty: TypeId|
+     -> ValueId {
+        if let Some(&existing) = merge_lcssa_cache.get(&(merge_bb, orig_v)) {
+            return existing;
+        }
         let mut direct_loop_srcs: Vec<BlockId> = p
             .exit_edges
             .iter()
-            .filter_map(|&(u, eb)| (eb == *merge_bb).then_some(u))
+            .filter_map(|&(u, eb)| (eb == merge_bb).then_some(u))
             .collect();
         direct_loop_srcs.sort_by_key(|b| b.raw());
         direct_loop_srcs.dedup();
+        let mapped = vmap.get(&orig_v).copied().unwrap_or(orig_v);
+        let mut merge_incs = Vec::with_capacity(direct_loop_srcs.len() * 2 + exit_preds.len());
+        for &u in &direct_loop_srcs {
+            merge_incs.push((u, orig_v));
+            merge_incs.push((block_map[&u], mapped));
+        }
+        for &ep in exit_preds {
+            let ep_lcssa = get_or_insert_exit_lcssa(func, ep, orig_v, ty);
+            merge_incs.push((ep, ep_lcssa));
+        }
+        let (_, merge_v) = insert_phi_at_top(func, merge_bb, ty, &merge_incs);
+        merge_lcssa_cache.insert((merge_bb, orig_v), merge_v);
+        merge_v
+    };
+
+    // Insert LCSSA PHIs in exit-trampoline preds + merge block for non-PHI uses in merge
+    // blocks reached only from `loop_set` and pure exit blocks.
+    for (merge_bb, exit_preds, list) in &p.merged_exit_uses {
         for (orig_v, ty, users) in list {
-            let mapped = vmap.get(orig_v).copied().unwrap_or(*orig_v);
-            let mut merge_incs = Vec::with_capacity(direct_loop_srcs.len() * 2 + exit_preds.len());
-            for &u in &direct_loop_srcs {
-                merge_incs.push((u, *orig_v));
-                merge_incs.push((block_map[&u], mapped));
-            }
-            for &ep in exit_preds {
-                let ep_lcssa = get_or_insert_exit_lcssa(func, ep, *orig_v, *ty);
-                merge_incs.push((ep, ep_lcssa));
-            }
-            let (_, merge_v) = insert_phi_at_top(func, *merge_bb, *ty, &merge_incs);
+            let merge_v = get_or_insert_merge_lcssa(func, *merge_bb, exit_preds, *orig_v, *ty);
             for &uid in users {
                 replace_use_in_inst(func, uid, *orig_v, merge_v);
+            }
+        }
+    }
+
+    // Insert LCSSA PHIs at merged-exit trampoline preds referenced by outside PHIs,
+    // updating only the `(merge_pred, orig_v)` incoming edge on each outside PHI.
+    for (merge_pred, exit_preds, list) in &p.phi_merged_trampolines {
+        for (orig_v, ty, phi_users) in list {
+            let merge_v = get_or_insert_merge_lcssa(func, *merge_pred, exit_preds, *orig_v, *ty);
+            for &pid in phi_users {
+                let (start, len) = operand_pool_span(func, &func.insts[pid.index()]);
+                let end = start + len;
+                let mut k = start;
+                while k + 1 < end {
+                    if BlockId::new(func.operand_pool[k]) == *merge_pred
+                        && ValueId::new(func.operand_pool[k + 1]) == *orig_v
+                    {
+                        func.operand_pool[k + 1] = merge_v.raw();
+                    }
+                    k += 2;
+                }
             }
         }
     }
