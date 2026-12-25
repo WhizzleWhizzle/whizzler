@@ -821,11 +821,41 @@ impl Lower<'_> {
                 }
                 return Ok(());
             }
-            // Non-volatile constant-length `memcpy` of 16..=128 bytes lowers to NEON Q
+            // Non-volatile 16-byte copy (including `memmove`) lowers to a single NEON Q
+            // load strictly followed by a single Q store (2 instructions, overlap-safe).
+            if !volatile && n == 16 {
+                let saddr = self.addr_of(src)?;
+                let daddr = self.addr_of(dst)?;
+                let q = self.new_f();
+                self.mem(true, MemOp::Fp(FpMemSize::Q), q, &saddr, 0);
+                self.mem(false, MemOp::Fp(FpMemSize::Q), q, &daddr, 0);
+                return Ok(());
+            }
+            // Small non-volatile copies (`3, 5..=7, 9..=15`) lower to two overlapping
+            // load-before-store scalar ops (overlap-safe, avoids `x16`/`x17`, folds offsets).
+            let overlap_pair = match n {
+                3 => Some((LdStOp::Ldrh, LdStOp::Strh, 2i64)),
+                5..=7 => Some((LdStOp::LdrW, LdStOp::StrW, 4i64)),
+                9..=15 => Some((LdStOp::LdrX, LdStOp::StrX, 8i64)),
+                _ => None,
+            };
+            if !volatile && let Some((ld_op, st_op, w)) = overlap_pair {
+                let tail = n as i64 - w;
+                let saddr = self.addr_of(src)?;
+                let daddr = self.addr_of(dst)?;
+                let t0 = self.new_g();
+                let t1 = self.new_g();
+                self.mem(true, MemOp::Int(ld_op), t0, &saddr, 0);
+                self.mem(true, MemOp::Int(ld_op), t1, &saddr, tail);
+                self.mem(false, MemOp::Int(st_op), t0, &daddr, 0);
+                self.mem(false, MemOp::Int(st_op), t1, &daddr, tail);
+                return Ok(());
+            }
+            // Non-volatile constant-length `memcpy` of 17..=128 bytes lowers to NEON Q
             // loads strictly followed by Q stores in waves of up to 4 Q registers
             // (paired into `ldp q`/`stp q` by `peephole_pair_ldst`), keeping FP pressure
             // bounded while avoiding scalar GPR traffic on 32..=128-byte copies.
-            if !overlap && !volatile && (16..=128).contains(&n) {
+            if !overlap && !volatile && (17..=128).contains(&n) {
                 let bytes = n as i64;
                 let saddr = self.addr_of(src)?;
                 let daddr = self.addr_of(dst)?;
@@ -1996,5 +2026,122 @@ mod tests {
             .collect();
         let ldp_q = ws.iter().filter(|&&w| (w & 0xFFC0_0000) == 0xAD40_0000).count();
         assert_eq!(ldp_q, 2, "expected 2 paired ldp q instructions from shared base: {ws:#x?}");
+    }
+
+    #[test]
+    fn memcpy_16b_memmove_and_small_unaligned_overlap_copies() {
+        let lower_ops = |len: u64, overlap: bool| -> Vec<MKind> {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut m = wz_ir::Module::new(target);
+            let fid = m.define_function(
+                "copy_test",
+                wz_ir::Signature::new(
+                    vec![TypeId::PTR, TypeId::PTR],
+                    vec![],
+                    wz_ir::CallingConv::Aapcs64,
+                ),
+                Some(wz_ir::FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let b0 = f.create_block();
+                let (dst, src) = (f.params[0], f.params[1]);
+                let mut fb = wz_ir::FunctionBuilder::new(f);
+                fb.switch_to_block(b0);
+                let n = fb.const_int(TypeId::I64, u128::from(len));
+                if overlap {
+                    fb.memmove(dst, src, n, 1, false);
+                } else {
+                    fb.memcpy(dst, src, n, 1, false);
+                }
+                fb.ret(&[]);
+            }
+            let ctx = ModuleCtx {
+                func_syms: &[SymRef(0)],
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            };
+            let mi = crate::isel::ModuleInfo::new(&m, &ctx);
+            let lowered =
+                crate::isel::lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+                    .expect("lower copy_test");
+            lowered.vcode.insts.iter().map(|vi| vi.kind.clone()).collect()
+        };
+
+        // 16-byte memmove -> 1 Q load strictly before 1 Q store (no InlineCopy).
+        let mv16 = lower_ops(16, true);
+        assert!(
+            !mv16.iter().any(|k| matches!(k, MKind::InlineCopy { .. })),
+            "16B memmove must use Q load/store: {mv16:?}"
+        );
+        let q_ld = mv16
+            .iter()
+            .position(|k| matches!(k, MKind::Mem { load: true, op: MemOp::Fp(FpMemSize::Q), off: 0, .. }))
+            .unwrap();
+        let q_st = mv16
+            .iter()
+            .position(|k| matches!(k, MKind::Mem { load: false, op: MemOp::Fp(FpMemSize::Q), off: 0, .. }))
+            .unwrap();
+        assert!(q_ld < q_st);
+
+        // 15-byte memcpy -> 2 X loads (0, 7) strictly before 2 X stores (0, 7).
+        let cp15 = lower_ops(15, false);
+        assert!(
+            !cp15.iter().any(|k| matches!(k, MKind::InlineCopy { .. })),
+            "15B memcpy must use overlapping X loads/stores: {cp15:?}"
+        );
+        let mems15: Vec<(bool, LdStOp, i64)> = cp15
+            .iter()
+            .filter_map(|k| match *k {
+                MKind::Mem { load, op: MemOp::Int(o), off, .. } => Some((load, o, off)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mems15,
+            vec![
+                (true, LdStOp::LdrX, 0),
+                (true, LdStOp::LdrX, 7),
+                (false, LdStOp::StrX, 0),
+                (false, LdStOp::StrX, 7),
+            ]
+        );
+
+        // 7-byte memcpy -> 2 W loads (0, 3) strictly before 2 W stores (0, 3).
+        let cp7 = lower_ops(7, false);
+        let mems7: Vec<(bool, LdStOp, i64)> = cp7
+            .iter()
+            .filter_map(|k| match *k {
+                MKind::Mem { load, op: MemOp::Int(o), off, .. } => Some((load, o, off)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mems7,
+            vec![
+                (true, LdStOp::LdrW, 0),
+                (true, LdStOp::LdrW, 3),
+                (false, LdStOp::StrW, 0),
+                (false, LdStOp::StrW, 3),
+            ]
+        );
+
+        // Unaligned 32-byte memcpy -> 2 Q loads strictly before 2 Q stores.
+        let cp32 = lower_ops(32, false);
+        let mems32: Vec<(bool, i64)> = cp32
+            .iter()
+            .filter_map(|k| match *k {
+                MKind::Mem { load, op: MemOp::Fp(FpMemSize::Q), off, .. } => Some((load, off)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mems32, vec![(true, 0), (true, 16), (false, 0), (false, 16)]);
     }
 }

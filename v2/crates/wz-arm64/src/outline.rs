@@ -12,7 +12,7 @@
 //! (`RelocKind::Arm64Branch26` / `RelocKind::CoffArm64Branch26`).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use wz_obj::{
     CfiOp, ItaniumLsda, ObjSymbolId, RelocKind, Relocation, UNWIND_ARM64_MODE_FRAME,
@@ -68,6 +68,10 @@ fn candidate_net_saved(framed_bl: bool, words_len: usize, site_count: usize) -> 
 /// for 3-inst tails; the exact `gross_saved > stub_cost` check still prevents
 /// break-even or code-growing outlines).
 const MIN_FRAMED_BL_TAIL_INSTS: usize = 3;
+
+/// Maximum instruction length scanned backward for each trailing tail site (keeps
+/// discovery strictly `O(n)` while capturing all profitable epilogues and panic tails).
+const MAX_TRAILING_TAIL_INSTS: usize = 32;
 
 /// Maximum instruction length scanned backward for each interior `...; bl <sym>; brk/udf`
 /// panic site (keeps discovery strictly `O(n)`).
@@ -463,6 +467,55 @@ fn decode_internal_branch_target(w: u32, idx: usize) -> Option<isize> {
     }
 }
 
+fn decode_unrelocated_pc_rel_target_end(w: u32, idx: usize, n: usize) -> Option<usize> {
+    let sign_ext = |val: u32, bits: u32| -> isize {
+        let shift = 32 - bits;
+        (((val << shift) as i32) >> shift) as isize
+    };
+    if (w & 0x9F00_0000) == 0x1000_0000 {
+        // `adr` (21-bit signed byte offset).
+        let immhi = (w >> 5) & 0x7_FFFF;
+        let immlo = (w >> 29) & 3;
+        let off_bytes = sign_ext((immhi << 2) | immlo, 21);
+        let tgt_byte = (idx as isize) * 4 + off_bytes;
+        if tgt_byte < 0 || tgt_byte >= (n as isize) * 4 {
+            return None;
+        }
+        return Some(((tgt_byte as usize) / 4 + 1).min(n));
+    }
+    if (w & 0x3B00_0000) == 0x1800_0000 {
+        // `ldr (literal)` int/FP/SIMD (19-bit signed word offset; up to 16B `ldr q`).
+        let off_words = sign_ext((w >> 5) & 0x7_FFFF, 19);
+        let tgt_word = idx as isize + off_words;
+        if tgt_word < 0 || tgt_word >= n as isize {
+            return None;
+        }
+        let is_vec = (w & 0x0400_0000) != 0;
+        let opc = (w >> 30) & 3;
+        let span_words = if is_vec {
+            match opc {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            }
+        } else {
+            match opc {
+                0 | 2 => 1,
+                1 => 2,
+                _ => return None,
+            }
+        };
+        let end_w = (tgt_word as usize).checked_add(span_words)?;
+        if end_w > n {
+            return None;
+        }
+        return Some(end_w);
+    }
+    // Unrelocated `adrp` (or anything else): fail closed.
+    None
+}
+
 fn is_unrelocated_pc_rel_data_ref(w: u32) -> bool {
     // `adr` / `adrp` or `ldr (literal)` (int & FP/SIMD).
     (w & 0x1F00_0000) == 0x1000_0000 || (w & 0x3B00_0000) == 0x1800_0000
@@ -531,7 +584,7 @@ fn lsda_is_sorted_nonoverlapping(lsda: &ItaniumLsda, code_end: u32) -> bool {
         let Some(end) = cs.start.checked_add(cs.length) else {
             return false;
         };
-        if end > code_end || cs.start < prev_end {
+        if end > code_end || cs.landing_pad > code_end || cs.start < prev_end {
             return false;
         }
         prev_end = end;
@@ -539,7 +592,7 @@ fn lsda_is_sorted_nonoverlapping(lsda: &ItaniumLsda, code_end: u32) -> bool {
     true
 }
 
-fn lsda_gap_covers(
+fn lsda_site_covers(
     lsda: &ItaniumLsda,
     sorted_lps: &[u32],
     cut_byte: u32,
@@ -553,10 +606,11 @@ fn lsda_gap_covers(
     let Some(cs_end) = cs.start.checked_add(cs.length) else {
         return false;
     };
-    if cs.landing_pad != 0 || cs.action != 0 || cs_end < end_byte {
+    if cs_end < end_byte {
         return false;
     }
-    let lp_pos = sorted_lps.partition_point(|&lp| lp <= cut_byte);
+    // Reject if any landing pad entry point lies inside `[cut_byte, end_byte)`.
+    let lp_pos = sorted_lps.partition_point(|&lp| lp < cut_byte);
     !sorted_lps.get(lp_pos).is_some_and(|&lp| lp < end_byte)
 }
 
@@ -600,17 +654,17 @@ fn page_pairs_valid(words: &[u32], relocs: &[Relocation], reloc_by_word: &[Optio
     true
 }
 
-fn filter_non_overlapping_sites(sites: &mut [(usize, usize, usize)]) -> usize {
+fn filter_non_overlapping_sites(sites: &mut [(usize, usize, usize, bool)]) -> usize {
     sites.sort_unstable();
     let mut kept = 0usize;
     let mut prev_fi = usize::MAX;
     let mut prev_end = 0usize;
     for idx in 0..sites.len() {
-        let (fi, cut, end) = sites[idx];
+        let (fi, cut, end, emit_brk) = sites[idx];
         if fi == prev_fi && cut < prev_end {
             continue;
         }
-        sites[kept] = (fi, cut, end);
+        sites[kept] = (fi, cut, end, emit_brk);
         kept += 1;
         prev_fi = fi;
         prev_end = end;
@@ -748,13 +802,22 @@ pub fn outline_module_tails(
     next_sym: &mut u32,
     patchable_min_prefix: usize,
 ) -> Vec<OutlinedFunction> {
-    outline_module_tails_impl(functions, metas, format, next_sym, patchable_min_prefix, false)
+    let empty = HashSet::new();
+    outline_module_tails_impl(
+        functions,
+        metas,
+        format,
+        next_sym,
+        patchable_min_prefix,
+        false,
+        &empty,
+    )
 }
 
 /// Runs post-emission tail outlining restricted strictly to cold / noreturn
-/// panic and trap tails (`...; bl sym; brk/udf` and `...; brk/udf`), plus
-/// returning epilogues (`...; ret`) strictly for functions marked `is_cold`.
-/// Non-cold returning epilogues are never modified.
+/// panic and trap tails (`...; bl sym; brk/udf`, `...; bl <noreturn_panic>`,
+/// and `...; brk/udf`), plus returning epilogues (`...; ret`) strictly for
+/// functions marked `is_cold`. Non-cold returning epilogues are never modified.
 pub fn outline_module_cold_tails(
     functions: &mut [CompiledFunction],
     metas: &[OutlineFuncMeta],
@@ -762,27 +825,59 @@ pub fn outline_module_cold_tails(
     next_sym: &mut u32,
     patchable_min_prefix: usize,
 ) -> Vec<OutlinedFunction> {
-    outline_module_tails_impl(functions, metas, format, next_sym, patchable_min_prefix, true)
+    let empty = HashSet::new();
+    outline_module_tails_impl(
+        functions,
+        metas,
+        format,
+        next_sym,
+        patchable_min_prefix,
+        true,
+        &empty,
+    )
 }
 
-fn outline_module_tails_impl(
+pub(crate) fn outline_module_cold_tails_with_noreturn<S: std::hash::BuildHasher>(
+    functions: &mut [CompiledFunction],
+    metas: &[OutlineFuncMeta],
+    format: ObjectFormat,
+    next_sym: &mut u32,
+    patchable_min_prefix: usize,
+    noreturn_panic_syms: &HashSet<u32, S>,
+) -> Vec<OutlinedFunction> {
+    outline_module_tails_impl(
+        functions,
+        metas,
+        format,
+        next_sym,
+        patchable_min_prefix,
+        true,
+        noreturn_panic_syms,
+    )
+}
+
+fn outline_module_tails_impl<S: std::hash::BuildHasher>(
     functions: &mut [CompiledFunction],
     metas: &[OutlineFuncMeta],
     format: ObjectFormat,
     next_sym: &mut u32,
     patchable_min_prefix: usize,
     cold_tails_only: bool,
+    noreturn_panic_syms: &HashSet<u32, S>,
 ) -> Vec<OutlinedFunction> {
     let mut outlined = Vec::new();
-    let mut accepted_edits: Vec<Vec<(usize, usize, SymRef, bool)>> = vec![Vec::new(); functions.len()];
+    // Each edit: `(cut_word, end_word, sym, framed_bl, emit_brk)`.
+    type OutlineEdit = (usize, usize, SymRef, bool, bool);
+    let mut accepted_edits: Vec<Vec<OutlineEdit>> = vec![Vec::new(); functions.len()];
     let mut epil_counter = 0u32;
     let mut out_counter = 0u32;
     let min_keep_bytes = patchable_min_prefix.next_multiple_of(4).max(4);
+    let brk_1_word = encode(&A64Inst::Brk { imm: 1 });
 
     // Single-pass candidate discovery over all functions: each candidate site is
-    // `(fi, cut_word, end_word)` where `end_word == n` for trailing tails and
-    // `end_word < n` for interior cold/noreturn `...; bl sym; brk/udf` sequences.
-    let mut candidates: HashMap<TailKey, Vec<(usize, usize, usize)>> = HashMap::new();
+    // `(fi, cut_word, end_word, emit_brk)` where `end_word == n` for trailing tails
+    // and `end_word < n` for interior cold/noreturn panic sequences.
+    let mut candidates: HashMap<TailKey, Vec<(usize, usize, usize, bool)>> = HashMap::new();
 
     for (fi, cf) in functions.iter().enumerate() {
         let meta = &metas[fi];
@@ -833,7 +928,9 @@ fn outline_module_tails_impl(
         // Collect all internal branch targets once in `O(n)`.
         let mut branches: Vec<(usize, usize)> = Vec::new();
         let mut has_incoming_branch = vec![false; n];
+        let has_pc_rel_meta = !meta.non_code_ranges.is_empty() || !meta.pc_rel_targets.is_empty();
         let mut bad_unrelocated_ref = false;
+        let mut last_unrelocated_pc_rel_cut = 0usize;
         let mut bad_internal_branch = false;
         for (idx, &w) in words.iter().enumerate() {
             let byte_off = (idx * 4) as u32;
@@ -848,7 +945,14 @@ fn outline_module_tails_impl(
                 continue;
             }
             if is_unrelocated_pc_rel_data_ref(w) {
-                bad_unrelocated_ref = true;
+                if has_pc_rel_meta
+                    && let Some(tgt_end) = decode_unrelocated_pc_rel_target_end(w, idx, n)
+                {
+                    last_unrelocated_pc_rel_cut =
+                        last_unrelocated_pc_rel_cut.max(idx + 1).max(tgt_end);
+                } else {
+                    bad_unrelocated_ref = true;
+                }
             }
             if let Some(tgt) = decode_internal_branch_target(w, idx) {
                 if tgt >= 0 && (tgt as usize) < n {
@@ -859,6 +963,21 @@ fn outline_module_tails_impl(
                     bad_internal_branch = true;
                 }
             }
+        }
+
+        // Precompute non-code / PC-relative floor words once in `O(non_code + pc_rel)`.
+        let mut max_non_code_end_cut = 0usize;
+        for &(rs, re) in &meta.non_code_ranges {
+            if rs < meta.code_end {
+                max_non_code_end_cut = max_non_code_end_cut.max((re as usize).div_ceil(4));
+            }
+        }
+        let mut max_pc_rel_target_cut = 0usize;
+        let mut max_pc_rel_target_after_cut = 0usize;
+        for &t_off in &meta.pc_rel_targets {
+            let t = t_off as usize;
+            max_pc_rel_target_cut = max_pc_rel_target_cut.max(t.div_ceil(4));
+            max_pc_rel_target_after_cut = max_pc_rel_target_after_cut.max(t / 4 + 1);
         }
 
         // --- 1. Trailing tail discovery (`end == n`) ---
@@ -926,48 +1045,67 @@ fn outline_module_tails_impl(
                     }
                     safe_start = idx;
                 }
-                let cut_lo = safe_start
+                let mut cut_lo = safe_start
                     .max(min_keep_bytes.div_ceil(4).saturating_sub(1))
-                    .max(min_cut_bytes.div_ceil(4));
-                if cut_lo <= n - min_tail {
-                    for cut in cut_lo..=(n - min_tail) {
-                        let cut_byte = (cut * 4) as u32;
-                        let end_byte = meta.code_end;
-                        if meta
-                            .non_code_ranges
-                            .iter()
-                            .any(|&(rs, re)| rs < end_byte && re > cut_byte)
-                        {
-                            continue;
+                    .max(min_cut_bytes.div_ceil(4))
+                    .max(max_non_code_end_cut)
+                    .max(max_pc_rel_target_cut)
+                    .max(n.saturating_sub(MAX_TRAILING_TAIL_INSTS));
+                if format == ObjectFormat::Coff
+                    && let UnwindRecord::WinArm64Unwind {
+                        packed_or_xdata:
+                            WinArm64UnwindData::Extended {
+                                ref epilog_scopes, ..
+                            },
+                        ..
+                    } = cf.unwind
+                {
+                    for s in epilog_scopes {
+                        cut_lo = cut_lo.max((s.start_offset as usize) / 4 + 1);
+                    }
+                }
+                let cut_hi = n - min_tail;
+                if cut_lo <= cut_hi {
+                    // Difference array over `[cut_lo..=cut_hi]` (length <= 33) marks cuts
+                    // straddled by any internal branch `src < cut < tgt < n` in `O(B)`.
+                    let span = cut_hi - cut_lo + 1;
+                    let mut branch_diff = [0i32; MAX_TRAILING_TAIL_INSTS + 2];
+                    for &(src, tgt) in &branches {
+                        if tgt < n && tgt > cut_lo && src < cut_hi {
+                            let lo = (src + 1).max(cut_lo);
+                            let hi = tgt.min(cut_hi + 1);
+                            if lo < hi {
+                                branch_diff[lo - cut_lo] += 1;
+                                branch_diff[hi - cut_lo] -= 1;
+                            }
                         }
-                        if meta.pc_rel_targets.iter().any(|&t_off| t_off > cut_byte) {
-                            continue;
-                        }
-                        if branches
-                            .iter()
-                            .any(|&(src, tgt)| src < cut && tgt > cut && tgt < n)
-                        {
+                    }
+                    let mut branch_blocked = [false; MAX_TRAILING_TAIL_INSTS + 1];
+                    let mut active = 0i32;
+                    for (diff, blocked) in
+                        branch_diff[..span].iter().zip(&mut branch_blocked[..span])
+                    {
+                        active += *diff;
+                        *blocked = active > 0;
+                    }
+                    // Walk backwards from `cut_hi` to `cut_lo` (`<= 32` steps total).
+                    for cut in (cut_lo..=cut_hi).rev() {
+                        if branch_blocked[cut - cut_lo] {
                             continue;
                         }
                         if !page_pairs_valid(&words, &cf.relocs, &reloc_by_word, cut, n) {
                             continue;
                         }
-                        if format == ObjectFormat::Coff
-                            && let UnwindRecord::WinArm64Unwind {
-                                packed_or_xdata:
-                                    WinArm64UnwindData::Extended {
-                                        ref epilog_scopes, ..
-                                    },
-                                ..
-                            } = cf.unwind
-                            && epilog_scopes.iter().any(|s| s.start_offset >= cut_byte)
-                        {
-                            continue;
-                        }
+                        let cut_byte = (cut * 4) as u32;
                         let mut relocs = Vec::new();
                         let mut bad_reloc = false;
-                        for r in &cf.relocs {
-                            if r.offset >= cut_byte {
+                        for &maybe_ri in &reloc_by_word[cut..n] {
+                            if let Some(ri) = maybe_ri {
+                                if ri == usize::MAX {
+                                    bad_reloc = true;
+                                    break;
+                                }
+                                let r = &cf.relocs[ri];
                                 let Some(tag) = reloc_kind_tag(r.kind) else {
                                     bad_reloc = true;
                                     break;
@@ -990,22 +1128,25 @@ fn outline_module_tails_impl(
                             words: words[cut..n].to_vec(),
                             relocs,
                         };
-                        candidates.entry(key).or_default().push((fi, cut, n));
+                        candidates
+                            .entry(key)
+                            .or_default()
+                            .push((fi, cut, n, framed_bl));
                     }
                 }
             }
         }
 
-        // --- 2. Interior cold/noreturn panic discovery (`...; bl sym; brk/udf`, `end < n`) ---
+        // --- 2. Interior cold/noreturn panic discovery (`end < n`) ---
+        // Recognizes both:
+        //  (a) `...; bl sym; brk/udf` (`emit_brk = true`, replaced by `bl __wz_out_N; brk #1`),
+        //  (b) `...; bl <noreturn_panic_sym>` without trailing trap (`emit_brk = false`,
+        //      replaced by 4-byte `bl __wz_out_N`, stub appends `brk #1` so both forms deduplicate).
         let allow_interior = cold_tails_only
             && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
             && !meta.has_out_args
-            && meta.non_code_ranges.is_empty()
-            && meta.pc_rel_targets.is_empty()
-            && !meta.has_jump_table
-            && !meta.has_literal_pool
-            && all_relocs_aligned_and_shiftable
             && !bad_unrelocated_ref
+            && all_relocs_aligned_and_shiftable
             && !bad_internal_branch
             && !matches!(
                 cf.unwind,
@@ -1035,32 +1176,52 @@ fn outline_module_tails_impl(
                 .div_ceil(4)
                 .saturating_sub(1)
                 .max(base_min_cut_bytes.div_ceil(4))
+                .max(max_non_code_end_cut)
+                .max(max_pc_rel_target_after_cut)
+                .max(last_unrelocated_pc_rel_cut)
                 .max(1);
-            for end in (MIN_FRAMED_BL_TAIL_INSTS..n).rev() {
-                if !is_noreturn_trap(words[end - 1])
-                    || !is_bl(words[end - 2])
-                    || has_incoming_branch[end - 1]
-                {
-                    continue;
+            for end in (2..n).rev() {
+                if end <= interior_min_cut {
+                    break;
                 }
-                let Some(bl_ri) = reloc_by_word[end - 2] else {
+                let (bl_idx, has_trailing_trap, min_len) = if end >= MIN_FRAMED_BL_TAIL_INSTS
+                    && is_noreturn_trap(words[end - 1])
+                    && is_bl(words[end - 2])
+                    && !has_incoming_branch[end - 1]
+                    && reloc_by_word[end - 1].is_none()
+                {
+                    (end - 2, true, MIN_FRAMED_BL_TAIL_INSTS)
+                } else if is_bl(words[end - 1])
+                    && !(is_noreturn_trap(words[end]) && !has_incoming_branch[end])
+                {
+                    let Some(bl_ri) = reloc_by_word[end - 1] else {
+                        continue;
+                    };
+                    if bl_ri == usize::MAX
+                        || cf.relocs[bl_ri].kind != RelocKind::Arm64Call26
+                        || !noreturn_panic_syms.contains(&cf.relocs[bl_ri].symbol.0)
+                    {
+                        continue;
+                    }
+                    (end - 1, false, MIN_FRAMED_BL_TAIL_INSTS - 1)
+                } else {
+                    continue;
+                };
+                let Some(bl_ri) = reloc_by_word[bl_idx] else {
                     continue;
                 };
                 if bl_ri == usize::MAX || cf.relocs[bl_ri].kind != RelocKind::Arm64Call26 {
                     continue;
                 }
-                if reloc_by_word[end - 1].is_some() {
-                    continue;
-                }
                 let earliest = end
                     .saturating_sub(MAX_INTERIOR_PANIC_INSTS)
                     .max(interior_min_cut);
-                if earliest > end - MIN_FRAMED_BL_TAIL_INSTS {
+                if earliest > end - min_len {
                     continue;
                 }
-                // Walk backward from `end - 2` collecting safe cuts for this interior panic site.
-                let mut safe_start = end - 2;
-                let mut idx = end - 2;
+                // Walk backward from `bl_idx` collecting safe cuts for this interior panic site.
+                let mut safe_start = bl_idx;
+                let mut idx = bl_idx;
                 while idx > earliest {
                     let prev = idx - 1;
                     // Never pull an interior branch target strictly inside `(cut, end)`.
@@ -1092,14 +1253,14 @@ fn outline_module_tails_impl(
                     safe_start = prev;
                     idx = prev;
                 }
-                if safe_start > end - MIN_FRAMED_BL_TAIL_INSTS {
+                if safe_start > end - min_len {
                     continue;
                 }
                 let end_byte = (end * 4) as u32;
-                for cut in safe_start..=(end - MIN_FRAMED_BL_TAIL_INSTS) {
+                for cut in safe_start..=(end - min_len) {
                     let cut_byte = (cut * 4) as u32;
                     if let Some(lsda) = lsda_opt
-                        && !lsda_gap_covers(lsda, &sorted_lps, cut_byte, end_byte)
+                        && !lsda_site_covers(lsda, &sorted_lps, cut_byte, end_byte)
                     {
                         continue;
                     }
@@ -1127,13 +1288,22 @@ fn outline_module_tails_impl(
                         continue;
                     }
                     relocs.sort();
+                    let mut site_words = words[cut..end].to_vec();
+                    if !has_trailing_trap {
+                        // Append `brk #1` to the shared stub so trapless and trapped sites share
+                        // a single `__wz_out_N` stub and satisfy `candidate_net_saved` uniformly.
+                        site_words.push(brk_1_word);
+                    }
                     let key = TailKey {
                         is_epilogue: false,
                         framed_bl: true,
-                        words: words[cut..end].to_vec(),
+                        words: site_words,
                         relocs,
                     };
-                    candidates.entry(key).or_default().push((fi, cut, end));
+                    candidates
+                        .entry(key)
+                        .or_default()
+                        .push((fi, cut, end, has_trailing_trap));
                 }
             }
         }
@@ -1142,7 +1312,7 @@ fn outline_module_tails_impl(
     // Drain only profitable candidates into a sorted pool so `cid` order is isomorphic to
     // ascending `TailKey` order; tie-breaking on `(net_saved, words_len, Reverse(cid))`
     // matches ascending `BTreeMap` iteration bit-for-bit without cloning keys in the heap.
-    type PoolEntry = (TailKey, Vec<(usize, usize, usize)>);
+    type PoolEntry = (TailKey, Vec<(usize, usize, usize, bool)>);
     let mut pool: Vec<PoolEntry> = candidates
         .into_iter()
         .filter_map(|(key, mut sites)| {
@@ -1163,10 +1333,10 @@ fn outline_module_tails_impl(
     while let Some((cached_net, words_len, Reverse(cid))) = heap.pop() {
         let actual_net = {
             let (key, sites) = &mut pool[cid];
-            sites.retain(|&(fi, cut, end)| {
+            sites.retain(|&(fi, cut, end, _)| {
                 accepted_edits[fi]
                     .iter()
-                    .all(|&(ac, ae, _, _)| end <= ac || cut >= ae)
+                    .all(|&(ac, ae, _, _, _)| end <= ac || cut >= ae)
             });
             let kept = filter_non_overlapping_sites(sites);
             sites.truncate(kept);
@@ -1239,8 +1409,8 @@ fn outline_module_tails_impl(
             unwind: stub_unwind,
         });
 
-        for (fi, cut, end) in sites {
-            accepted_edits[fi].push((cut, end, sym, best_key.framed_bl));
+        for (fi, cut, end, emit_brk) in sites {
+            accepted_edits[fi].push((cut, end, sym, best_key.framed_bl, emit_brk));
         }
     }
 
@@ -1251,7 +1421,7 @@ fn outline_module_tails_impl(
         if edits.is_empty() {
             continue;
         }
-        edits.sort_unstable_by_key(|&(cut, end, _, _)| (cut, end));
+        edits.sort_unstable_by_key(|&(cut, end, _, _, _)| (cut, end));
         let cf = &mut functions[fi];
         let Some(words) = words_of(&cf.bytes) else {
             continue;
@@ -1259,7 +1429,7 @@ fn outline_module_tails_impl(
         let n = words.len();
         // Fast path: single trailing tail edit (identical truncation behavior).
         if edits.len() == 1 && edits[0].1 == n {
-            let (cut, _end, sym, framed_bl) = edits[0];
+            let (cut, _end, sym, framed_bl, _emit_brk) = edits[0];
             let cut_byte = (cut * 4) as u32;
             let site_reloc_kind = if framed_bl {
                 RelocKind::Arm64Call26
@@ -1314,7 +1484,7 @@ fn outline_module_tails_impl(
         let mut word_remap = vec![0usize; n + 1];
         let mut orig = 0usize;
         let mut new_w = 0usize;
-        for &(cut, end, _, framed_bl) in edits.iter() {
+        for &(cut, end, _, framed_bl, emit_brk) in edits.iter() {
             for slot in &mut word_remap[orig..cut] {
                 *slot = new_w;
                 new_w += 1;
@@ -1323,7 +1493,7 @@ fn outline_module_tails_impl(
             for slot in &mut word_remap[(cut + 1)..end] {
                 *slot = new_w;
             }
-            new_w += if framed_bl { 2 } else { 1 };
+            new_w += if framed_bl && emit_brk { 2 } else { 1 };
             orig = end;
         }
         for slot in &mut word_remap[orig..=n] {
@@ -1334,12 +1504,20 @@ fn outline_module_tails_impl(
         for r in &cf.relocs {
             has_reloc[(r.offset as usize) / 4] = true;
         }
+        let mut is_non_code = vec![false; n];
+        for &(rs, re) in &metas[fi].non_code_ranges {
+            let sw = (rs as usize) / 4;
+            let ew = (re as usize).div_ceil(4).min(n);
+            for slot in &mut is_non_code[sw.min(n)..ew] {
+                *slot = true;
+            }
+        }
         let mut new_bytes = Vec::with_capacity(word_remap[n] * 4);
         let mut cursor = 0usize;
-        for &(cut, end, _, framed_bl) in edits.iter() {
+        for &(cut, end, _, framed_bl, emit_brk) in edits.iter() {
             for wi in cursor..cut {
                 let w = words[wi];
-                let out_w = if !has_reloc[wi] {
+                let out_w = if !has_reloc[wi] && !is_non_code[wi] {
                     reencode_internal_branch(w, wi, word_remap[wi], &word_remap).unwrap_or(w)
                 } else {
                     w
@@ -1348,7 +1526,9 @@ fn outline_module_tails_impl(
             }
             if framed_bl {
                 new_bytes.extend_from_slice(&bl_word.to_le_bytes());
-                new_bytes.extend_from_slice(&brk_word.to_le_bytes());
+                if emit_brk {
+                    new_bytes.extend_from_slice(&brk_word.to_le_bytes());
+                }
             } else {
                 new_bytes.extend_from_slice(&b_word.to_le_bytes());
             }
@@ -1356,7 +1536,7 @@ fn outline_module_tails_impl(
         }
         for wi in cursor..n {
             let w = words[wi];
-            let out_w = if !has_reloc[wi] {
+            let out_w = if !has_reloc[wi] && !is_non_code[wi] {
                 reencode_internal_branch(w, wi, word_remap[wi], &word_remap).unwrap_or(w)
             } else {
                 w
@@ -1366,7 +1546,9 @@ fn outline_module_tails_impl(
         cf.bytes = new_bytes;
 
         let in_any_edit = |wi: usize| -> bool {
-            edits.iter().any(|&(cut, end, _, _)| wi >= cut && wi < end)
+            edits
+                .iter()
+                .any(|&(cut, end, _, _, _)| wi >= cut && wi < end)
         };
         let mut new_relocs = Vec::with_capacity(cf.relocs.len() + edits.len());
         for r in &cf.relocs {
@@ -1378,7 +1560,7 @@ fn outline_module_tails_impl(
             nr.offset = (word_remap[wi] * 4) as u32;
             new_relocs.push(nr);
         }
-        for &(cut, _end, sym, framed_bl) in edits.iter() {
+        for &(cut, _end, sym, framed_bl, _emit_brk) in edits.iter() {
             new_relocs.push(Relocation {
                 offset: (word_remap[cut] * 4) as u32,
                 symbol: ObjSymbolId(sym.0),
@@ -2560,5 +2742,183 @@ mod tests {
                 .is_empty(),
             "unrelocated adr must block interior compaction"
         );
+    }
+
+    #[test]
+    fn cold_tails_outlines_trapless_noreturn_panic_and_lp_nonzero_and_after_jump_table() {
+        use wz_obj::{ItaniumCallSite, ItaniumLsda};
+
+        let nop = encode(&A64Inst::Nop);
+        let adrp_x0 = encode(&A64Inst::Adrp {
+            rd: Gpr::new(0),
+            pages: 0,
+        });
+        let add_x0 = encode(&A64Inst::add_imm(
+            crate::enc::AddSubOp::Add,
+            Size::X,
+            Gpr::new(0),
+            Gpr::new(0),
+            0,
+        ));
+        let bl_word = 0x9400_0000u32;
+        let brk_1 = encode(&A64Inst::Brk { imm: 1 });
+        let panic_sym = ObjSymbolId(50);
+        let unknown_sym = ObjSymbolId(51);
+        let loc_sym = ObjSymbolId(77);
+        let mut noreturn_syms = HashSet::new();
+        noreturn_syms.insert(panic_sym.0);
+
+        // 1. Mix of trapless `bl <noreturn>` (3 words -> 1 word) and trapped `bl <noreturn>; brk #1`
+        //    (4 words -> 2 words) inside a SINGLE `lp != 0, action == 1` LSDA call-site range.
+        let b_eq_3 = encode(&A64Inst::BCond {
+            cond: crate::enc::Cond::Eq,
+            offset: 16,
+        });
+        let b_eq_4 = encode(&A64Inst::BCond {
+            cond: crate::enc::Cond::Eq,
+            offset: 20,
+        });
+        let words = [
+            nop, b_eq_3, adrp_x0, add_x0, bl_word, // 2..5 (trapless, 3 words)
+            b_eq_4, adrp_x0, add_x0, bl_word, brk_1, // 6..10 (trapped, 4 words)
+            RET_WORD, // 10 (byte 40)
+        ];
+        let relocs = vec![
+            Relocation { offset: 8, symbol: loc_sym, kind: RelocKind::Arm64Page21, addend: 0 },
+            Relocation { offset: 12, symbol: loc_sym, kind: RelocKind::Arm64PageOff12, addend: 0 },
+            Relocation { offset: 16, symbol: panic_sym, kind: RelocKind::Arm64Call26, addend: 0 },
+            Relocation { offset: 24, symbol: loc_sym, kind: RelocKind::Arm64Page21, addend: 0 },
+            Relocation { offset: 28, symbol: loc_sym, kind: RelocKind::Arm64PageOff12, addend: 0 },
+            Relocation { offset: 32, symbol: panic_sym, kind: RelocKind::Arm64Call26, addend: 0 },
+        ];
+        let lsda = ItaniumLsda {
+            call_sites: vec![ItaniumCallSite {
+                start: 0,
+                length: 44,
+                landing_pad: 40,
+                action: 1,
+            }],
+            actions: Vec::new(),
+            type_table: Vec::new(),
+            filter_table: Vec::new(),
+        };
+        let mk_fn = |id: u32, ws: &[u32], rs: Vec<Relocation>, l: Option<ItaniumLsda>| CompiledFunction {
+            func: FuncId::new(id),
+            bytes: ws.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            relocs: rs,
+            align: 4,
+            unwind: UnwindRecord::MachoCompact {
+                encoding: UNWIND_ARM64_MODE_FRAME,
+                fallback_cfi: None,
+                lsda: l,
+                personality: None,
+            },
+            inst_offsets: vec![(1, 0), (2, 16), (3, 40)],
+        };
+        let mut funcs = vec![
+            mk_fn(0, &words, relocs.clone(), Some(lsda.clone())),
+            mk_fn(1, &words, relocs.clone(), Some(lsda.clone())),
+        ];
+        let metas = vec![
+            OutlineFuncMeta {
+                code_end: 44,
+                prolog_end: 4,
+                ..OutlineFuncMeta::default()
+            };
+            2
+        ];
+        let mut next_sym = 700u32;
+        let out = outline_module_cold_tails_with_noreturn(
+            &mut funcs,
+            &metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+            &noreturn_syms,
+        );
+        assert_eq!(out.len(), 1, "trapless and trapped panic sites must share 1 stub");
+        assert_eq!(out[0].bytes.len(), 24, "8B frame prolog + 16B (adrp; add; bl; brk #1)");
+        for cf in &funcs {
+            // 0:nop, 1:b.eq->3, 2:bl stub, 3:b.eq->6, 4:bl stub, 5:brk#1, 6:ret = 7 words (28B)
+            assert_eq!(cf.bytes.len(), 28);
+            let ws = words_of(&cf.bytes).unwrap();
+            assert_eq!(ws[2], encode(&A64Inst::Bl { offset: 0 }));
+            assert_eq!(ws[4], encode(&A64Inst::Bl { offset: 0 }));
+            assert_eq!(ws[5], brk_1);
+            assert_eq!(ws[6], RET_WORD);
+            if let UnwindRecord::MachoCompact { lsda: Some(l), .. } = &cf.unwind {
+                assert_eq!(l.call_sites[0].start, 0);
+                assert_eq!(l.call_sites[0].length, 28);
+                assert_eq!(l.call_sites[0].landing_pad, 24);
+                assert_eq!(l.call_sites[0].action, 1);
+            } else {
+                panic!("expected MachoCompact LSDA");
+            }
+        }
+
+        // 2. Non-noreturn `bl <unknown_sym>` without trailing `brk #1` must NOT be outlined.
+        let mut unk_relocs = relocs.clone();
+        unk_relocs[2].symbol = unknown_sym;
+        unk_relocs[5].symbol = unknown_sym;
+        let mut unk_funcs = vec![
+            mk_fn(0, &words, unk_relocs.clone(), Some(lsda.clone())),
+            mk_fn(1, &words, unk_relocs.clone(), Some(lsda.clone())),
+        ];
+        // Note: word 6..10 still has brk #1 (2 sites * 8 = 16 <= 24 stub cost -> unprofitable).
+        assert!(
+            outline_module_cold_tails_with_noreturn(
+                &mut unk_funcs,
+                &metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+                &noreturn_syms,
+            )
+            .is_empty(),
+            "trapless call to unknown non-noreturn symbol must not be outlined"
+        );
+
+        // 3. Function with jump table metadata: site strictly AFTER jump table & targets outlines.
+        let adr_x16 = encode(&A64Inst::Adr { rd: Gpr::new(16), offset: 8 });
+        let jt_words = [
+            nop, adr_x16, nop, 0u32, // word 3 is jump-table data (byte 12..16)
+            nop, // word 4 is pc_rel_target (byte 16)
+            adrp_x0, add_x0, bl_word, brk_1, // 5..9 (after table & target)
+            adrp_x0, add_x0, bl_word, brk_1, // 9..13
+            RET_WORD,
+        ];
+        let jt_relocs = vec![
+            Relocation { offset: 20, symbol: loc_sym, kind: RelocKind::Arm64Page21, addend: 0 },
+            Relocation { offset: 24, symbol: loc_sym, kind: RelocKind::Arm64PageOff12, addend: 0 },
+            Relocation { offset: 28, symbol: panic_sym, kind: RelocKind::Arm64Call26, addend: 0 },
+            Relocation { offset: 36, symbol: loc_sym, kind: RelocKind::Arm64Page21, addend: 0 },
+            Relocation { offset: 40, symbol: loc_sym, kind: RelocKind::Arm64PageOff12, addend: 0 },
+            Relocation { offset: 44, symbol: panic_sym, kind: RelocKind::Arm64Call26, addend: 0 },
+        ];
+        let mut jt_funcs = vec![
+            mk_fn(0, &jt_words, jt_relocs.clone(), None),
+            mk_fn(1, &jt_words, jt_relocs.clone(), None),
+        ];
+        let jt_metas = vec![
+            OutlineFuncMeta {
+                code_end: 56,
+                prolog_end: 4,
+                has_jump_table: true,
+                non_code_ranges: vec![(12, 16)],
+                pc_rel_targets: vec![16],
+                ..OutlineFuncMeta::default()
+            };
+            2
+        ];
+        let jt_out = outline_module_cold_tails_with_noreturn(
+            &mut jt_funcs,
+            &jt_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+            &noreturn_syms,
+        );
+        assert_eq!(jt_out.len(), 1, "interior panic strictly after jump table must outline");
+        assert_eq!(jt_funcs[0].bytes.len(), 40, "5 prefix words + 2*(bl; brk) + ret = 10 words");
     }
 }

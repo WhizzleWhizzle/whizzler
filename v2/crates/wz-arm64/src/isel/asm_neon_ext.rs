@@ -317,25 +317,26 @@ fn try_parse_int_neon(
     }
 
     // SQRDMLAH / SQRDMLSH (Advanced SIMD 3-same-extra: `0Q101110_size_0_Rm_1000_01/11_Rn_Rd`)
-    if matches!(mnemonic, "sqrdmlah" | "sqrdmlsh") && ops.len() == 3 {
-        if let (Some((rd, a0)), Some((rn, a1)), Some((rm, a2))) = (
+    if matches!(mnemonic, "sqrdmlah" | "sqrdmlsh")
+        && ops.len() == 3
+        && let (Some((rd, a0)), Some((rn, a1)), Some((rm, a2))) = (
             parse_vreg_arr(ops[0]),
             parse_vreg_arr(ops[1]),
             parse_vreg_arr(ops[2]),
-        ) {
-            if a0 != a1
-                || a0 != a2
-                || !matches!(a0, ExtVArr::H4 | ExtVArr::H8 | ExtVArr::S2 | ExtVArr::S4)
-            {
-                return Some(Err(CodegenError::unsupported(&format!(
-                    "inline asm `{mnemonic}` requires .4h/.8h/.2s/.4s"
-                ))));
-            }
-            let q = a0.is_q() as u32;
-            let op_bit = if mnemonic == "sqrdmlsh" { 1u32 << 11 } else { 0 };
-            let base = 0x2e00_8400 | (q << 30) | (a0.size_code() << 22) | op_bit;
-            return Some(raw_step(enc_rd_rn_rm(base, rd, rn, rm)));
+        )
+    {
+        if a0 != a1
+            || a0 != a2
+            || !matches!(a0, ExtVArr::H4 | ExtVArr::H8 | ExtVArr::S2 | ExtVArr::S4)
+        {
+            return Some(Err(CodegenError::unsupported(&format!(
+                "inline asm `{mnemonic}` requires .4h/.8h/.2s/.4s"
+            ))));
         }
+        let q = a0.is_q() as u32;
+        let op_bit = if mnemonic == "sqrdmlsh" { 1u32 << 11 } else { 0 };
+        let base = 0x2e00_8400 | (q << 30) | (a0.size_code() << 22) | op_bit;
+        return Some(raw_step(enc_rd_rn_rm(base, rd, rn, rm)));
     }
 
     // 3-different integer: raddhn, rsubhn, sqdmull (vec & scalar), pmull
@@ -1051,19 +1052,18 @@ fn try_parse_fp_2op(mnemonic: &str, ops: &[&str]) -> Option<Result<AsmStep, Code
     }
 
     // FRECPX h/s/d
-    if mnemonic == "frecpx" {
-        if let (Some((rd, s0)), Some((rn, s1))) =
+    if mnemonic == "frecpx"
+        && let (Some((rd, s0)), Some((rn, s1))) =
             (parse_scalar_vreg(ops[0]), parse_scalar_vreg(ops[1]))
-            && s0 == s1
-        {
-            let base = match s0 {
-                ScalarVSize::H => 0x5ef9_f800u32,
-                ScalarVSize::S => 0x5ea1_f800u32,
-                ScalarVSize::D => 0x5ee1_f800u32,
-                _ => return None,
-            };
-            return Some(raw_step(enc_rd_rn(base, rd, rn)));
-        }
+        && s0 == s1
+    {
+        let base = match s0 {
+            ScalarVSize::H => 0x5ef9_f800u32,
+            ScalarVSize::S => 0x5ea1_f800u32,
+            ScalarVSize::D => 0x5ee1_f800u32,
+            _ => return None,
+        };
+        return Some(raw_step(enc_rd_rn(base, rd, rn)));
     }
 
     // FP16 2-reg misc: frecpe, frsqrte, fcvtas/u, fcvtms/u, fcvtns/u, fcvtps/u, fcvtzs/u

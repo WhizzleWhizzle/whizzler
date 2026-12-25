@@ -581,12 +581,41 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     } else if matches!(opt_level, OptLevel::Default | OptLevel::Aggressive)
         && ctx.patchable_min_prefix == 0
     {
-        outline::outline_module_cold_tails(
+        let mut noreturn_panic_syms = FxHashSet::default();
+        for ext in &module.extern_funcs {
+            if !matches!(
+                ext.linkage,
+                IrLinkage::WeakAny | IrLinkage::LinkOnceAny | IrLinkage::Common
+            ) && is_known_noreturn_panic_symbol(&ext.name)
+            {
+                noreturn_panic_syms.insert(mi.func_syms[ext.id.index()].0);
+            }
+        }
+        for f in &module.functions {
+            if !matches!(
+                f.meta.linkage,
+                IrLinkage::WeakAny
+                    | IrLinkage::LinkOnceAny
+                    | IrLinkage::WeakOdr
+                    | IrLinkage::LinkOnceOdr
+                    | IrLinkage::Common
+                    | IrLinkage::AvailableExternally
+            ) && is_known_noreturn_panic_symbol(&f.name)
+                && !f
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, wz_ir::Opcode::Return | wz_ir::Opcode::TailCall))
+            {
+                noreturn_panic_syms.insert(mi.func_syms[f.id.index()].0);
+            }
+        }
+        outline::outline_module_cold_tails_with_noreturn(
             &mut functions,
             &outline_metas,
             module.target.object_format(),
             &mut next_sym,
             0,
+            &noreturn_panic_syms,
         )
     } else {
         Vec::new()
@@ -907,6 +936,149 @@ fn is_known_nounwind_symbol(name: &str) -> bool {
     // symbols (never arbitrary substrings like `__rust_alloc_error_handler`).
     name.contains("4core9panicking")
         && (name.contains("16panic_in_cleanup") || name.contains("19panic_cannot_unwind"))
+}
+
+/// Parses a length-prefixed Rust identifier segment (`<decimal_len><bytes>`) from `s`.
+fn parse_len_prefixed_ident(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut len = 0usize;
+    let mut digits = 0usize;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        len = len.checked_mul(10)?.checked_add((bytes[digits] - b'0') as usize)?;
+        digits += 1;
+    }
+    if digits == 0 || len == 0 {
+        return None;
+    }
+    let rest = &s[digits..];
+    if rest.len() < len || !rest.is_char_boundary(len) {
+        return None;
+    }
+    Some((&rest[..len], &rest[len..]))
+}
+
+/// Strictly parses the defining `(crate, mod1, mod2_opt, fn_name)` path of a Rust symbol
+/// (v0 `_R`/`__R`, legacy `_ZN`/`__ZN`, or unmangled `core::...`/`alloc::...`), never
+/// scanning inside generic type arguments.
+fn parse_rust_panic_path(name: &str) -> Option<(&str, &str, Option<&str>, &str)> {
+    let s = name.strip_prefix('_').unwrap_or(name);
+    if let Some(mut v0) = s.strip_prefix("_R") {
+        // Optional generic instantiation prefix `I`.
+        if let Some(after_i) = v0.strip_prefix('I') {
+            v0 = after_i;
+        }
+        // Defining item must be a value `Nv` nested under 1 or 2 `Nt` modules inside crate `Cs`.
+        v0 = v0.strip_prefix("Nv")?;
+        let mut nt_count = 0usize;
+        while let Some(after_nt) = v0.strip_prefix("Nt") {
+            nt_count += 1;
+            v0 = after_nt;
+            if nt_count > 2 {
+                return None;
+            }
+        }
+        if nt_count == 0 {
+            return None;
+        }
+        v0 = v0.strip_prefix("Cs")?;
+        // Skip base-62 crate disambiguator up to `_`.
+        let us = v0.find('_')?;
+        let after_dis = &v0[us + 1..];
+        let (krate, r1) = parse_len_prefixed_ident(after_dis)?;
+        let (mod1, r2) = parse_len_prefixed_ident(r1)?;
+        if nt_count == 1 {
+            let (fn_name, _) = parse_len_prefixed_ident(r2)?;
+            return Some((krate, mod1, None, fn_name));
+        }
+        let (mod2, r3) = parse_len_prefixed_ident(r2)?;
+        let (fn_name, _) = parse_len_prefixed_ident(r3)?;
+        return Some((krate, mod1, Some(mod2), fn_name));
+    }
+    if let Some(leg) = s.strip_prefix("_ZN") {
+        let (krate, r1) = parse_len_prefixed_ident(leg)?;
+        let (mod1, r2) = parse_len_prefixed_ident(r1)?;
+        let (s3, r3) = parse_len_prefixed_ident(r2)?;
+        if r3.starts_with("17h") || r3 == "E" {
+            return Some((krate, mod1, None, s3));
+        }
+        let (s4, r4) = parse_len_prefixed_ident(r3)?;
+        if r4.starts_with("17h") || r4 == "E" {
+            return Some((krate, mod1, Some(s3), s4));
+        }
+        return None;
+    }
+    // Unmangled path (e.g. unit tests / synthetic symbols): strip any generic suffix `<...>`.
+    let head = name.split('<').next()?;
+    let mut parts = head.split("::");
+    let krate = parts.next()?;
+    let mod1 = parts.next()?;
+    let third = parts.next()?;
+    match parts.next() {
+        None => Some((krate, mod1, None, third)),
+        Some(fourth) if parts.next().is_none() => Some((krate, mod1, Some(third), fourth)),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `name` is a known Rust/C `-> !` noreturn panic or abort symbol.
+/// These functions may unwind under `panic=unwind`, so callers must still preserve LSDA
+/// call-site metadata covering the outlined `bl __wz_out_*` site.
+fn is_known_noreturn_panic_symbol(name: &str) -> bool {
+    let stripped = name.strip_prefix('_').unwrap_or(name);
+    if matches!(
+        stripped,
+        "abort"
+            | "rust_begin_unwind"
+            | "__rust_start_panic"
+            | "__rust_alloc_error_handler"
+            | "___rust_alloc_error_handler"
+            | "panic_in_cleanup"
+            | "panic_cannot_unwind"
+    ) {
+        return true;
+    }
+    let Some((krate, mod1, mod2, fn_name)) = parse_rust_panic_path(name) else {
+        return false;
+    };
+    match (krate, mod1, mod2, fn_name) {
+        (
+            "core" | "std",
+            "panicking",
+            None,
+            "panic"
+            | "panic_in_cleanup"
+            | "panic_cannot_unwind"
+            | "panic_bounds_check"
+            | "panic_nounwind_fmt"
+            | "panic_nounwind"
+            | "panic_explicit"
+            | "panic_fmt"
+            | "assert_failed"
+            | "panic_misaligned_pointer_dereference",
+        ) => true,
+        ("core" | "std", "panicking", Some("panic_const"), f) => f.starts_with("panic_const_"),
+        (
+            "core" | "std",
+            "slice",
+            Some("index"),
+            "slice_index_fail"
+            | "slice_start_index_len_fail"
+            | "slice_end_index_len_fail"
+            | "slice_index_order_fail"
+            | "slice_start_index_fail"
+            | "slice_end_index_fail",
+        ) => true,
+        ("core" | "std", "str", None, "slice_error_fail" | "slice_error_fail_rt") => true,
+        (
+            "core" | "std",
+            "option" | "result",
+            None,
+            "unwrap_failed" | "expect_failed" | "unwrap_none_failed" | "expect_none_failed",
+        ) => true,
+        ("alloc", "alloc", None, "handle_alloc_error") => true,
+        ("alloc", "raw_vec", None, "capacity_overflow") => true,
+        _ => false,
+    }
 }
 
 /// Computes the exact, conservative set of defined functions in `module` that can

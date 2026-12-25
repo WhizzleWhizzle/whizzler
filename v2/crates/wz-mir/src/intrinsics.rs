@@ -1266,7 +1266,38 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         self.emit_void_inst(Opcode::Trap, &[], TrapCode::Abort as u16, InstFlags::NONE);
     }
 
-    fn assume(&mut self, _val: WzValue) {}
+    fn assume(&mut self, val: WzValue) {
+        let is_const_false = match val {
+            WzValue::Const(cid) => {
+                let st = self.cx.state.borrow();
+                st.consts.get(cid.0 as usize).is_some_and(is_const_false_def)
+            }
+            WzValue::Ssa { func, val, .. } if func == self.func => {
+                let st = self.cx.state.borrow();
+                st.module
+                    .defined_func(self.func)
+                    .is_some_and(|f| is_const_false_ssa(f, val))
+            }
+            _ => false,
+        };
+        if is_const_false {
+            let already_terminated = {
+                let st = self.cx.state.borrow();
+                st.module.defined_func(self.func).is_some_and(|f| {
+                    let last = f.blocks[self.block.index()].last_inst;
+                    last.is_valid() && f.insts[last.index()].op.is_terminator()
+                })
+            };
+            if !already_terminated {
+                self.emit_void(Opcode::Unreachable, InstFlags::NONE, &[], 0);
+            }
+            // Isolate trailing dead statements (such as release-mode `precondition_check`
+            // calls and the block terminator) in a fresh zero-predecessor block so
+            // `prune_dead_blocks_and_eh_pads` / `CfgSimplify` deletes them completely.
+            let dead = self.cx.state.borrow_mut().append_block(self.func);
+            self.block = dead;
+        }
+    }
 
     fn expect(&mut self, cond: WzValue, expected: bool) -> WzValue {
         if let WzValue::Ssa { func, val, .. } = cond
@@ -1433,5 +1464,79 @@ fn fallback_or_fail<'a, 'tcx>(
             instance
         ),
     )
+}
+
+fn is_const_false_def(def: &ConstDef) -> bool {
+    matches!(def, ConstDef::Int { bits: 0, .. } | ConstDef::Zero(_))
+}
+
+fn is_const_false_ssa(f: &wz_ir::Function, val: ValueId) -> bool {
+    let Some(meta) = f.value_meta(val) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = f.insts.get(meta.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstInt => matches!(
+            f.aux_consts.get(inst.ops_start as usize),
+            Some(wz_ir::ConstData::Int(0))
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_const_false_def, is_const_false_ssa};
+    use crate::repr::{ConstDef, WzType};
+    use wz_ir::{CallingConv, InstFlags, ModuleBuilder, Opcode, TypeId};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn assume_const_false_detection_handles_consts_and_ssa() {
+        assert!(is_const_false_def(&ConstDef::Int {
+            ty: TypeId::I1,
+            bits: 0,
+        }));
+        assert!(is_const_false_def(&ConstDef::Zero(WzType::Ir(TypeId::I1))));
+        assert!(!is_const_false_def(&ConstDef::Int {
+            ty: TypeId::I1,
+            bits: 1,
+        }));
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").expect("parse target");
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "assume_check",
+            vec![TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        let (param_v, c_zero, c_int0, c_int1, non_const);
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            param_v = fb.param(0);
+            c_zero = fb.const_zero(TypeId::I1);
+            c_int0 = fb.const_int(TypeId::I1, 0);
+            c_int1 = fb.const_int(TypeId::I1, 1);
+            non_const = fb.binop(Opcode::Xor, InstFlags::NONE, param_v, c_int1);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        let f = m.defined_func(fid).expect("defined func");
+        assert!(is_const_false_ssa(f, c_zero));
+        assert!(is_const_false_ssa(f, c_int0));
+        assert!(!is_const_false_ssa(f, c_int1));
+        assert!(!is_const_false_ssa(f, param_v));
+        assert!(!is_const_false_ssa(f, non_const));
+    }
 }
 

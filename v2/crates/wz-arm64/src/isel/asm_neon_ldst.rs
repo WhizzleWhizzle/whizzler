@@ -1213,8 +1213,10 @@ mod tests {
         let code = &compiled.functions[0].bytes;
         // Verify emitted code contains `fabd v0.8h, v1.8h, v2.8h` (`0x6ec2_1420`)
         let words: Vec<u32> = code
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         assert!(
             words.contains(&0x6ec2_1420),

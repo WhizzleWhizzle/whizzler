@@ -317,6 +317,16 @@ impl<'a> LtoEnvelopeRef<'a> {
         Ok(None)
     }
 
+    /// Reads the 32-byte BLAKE3 payload digest stored in the `WZLT` v1 header
+    /// (`bytes[20..52]`) without re-hashing the payload.
+    ///
+    /// Returns `None` if `bytes` fails `WZLT` v1 header validation (length, magic,
+    /// version, payload length, or record count bounds).
+    pub fn header_digest(bytes: &'a [u8]) -> Option<Digest> {
+        let (_, _, digest, _) = Self::parse_header(bytes).ok()?;
+        Some(digest)
+    }
+
     /// Decodes and verifies a `WZLT` v1 envelope with strict bounds and BLAKE3 integrity checks.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, LtoEnvelopeError> {
         let (flags, record_count, expected_digest, payload) = Self::parse_header(bytes)?;
@@ -641,5 +651,22 @@ mod tests {
             ),
             Err(LtoEnvelopeError::PayloadLengthMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn header_digest_matches_decoded_digest_without_rehashing() {
+        let mut builder = LtoEnvelopeBuilder::new();
+        builder.add_record(RecordKind::WzirBitcode, 0, vec![0x55; 64]);
+        let mut encoded = builder.encode().unwrap();
+        let expected = LtoEnvelopeRef::decode(&encoded).unwrap().digest();
+        assert_eq!(LtoEnvelopeRef::header_digest(&encoded), Some(expected));
+
+        // Mutating payload bytes does not change the header digest read (no re-hash).
+        encoded[WZLT_HEADER_SIZE + WZLT_RECORD_HEADER_SIZE] ^= 0xFF;
+        assert_eq!(LtoEnvelopeRef::header_digest(&encoded), Some(expected));
+
+        // Invalid magic or truncated header returns None.
+        assert_eq!(LtoEnvelopeRef::header_digest(b"WZIR\x02\x00\x00\x00"), None);
+        assert_eq!(LtoEnvelopeRef::header_digest(&encoded[..encoded.len() - 1]), None);
     }
 }

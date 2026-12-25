@@ -21,8 +21,8 @@
 //!   - Rejects any narrowing requiring more than `4` typed `Load` + `Store` pairs.
 
 use wz_ir::{
-    Align, BlockId, DataId, DataSection, FuncId, Function, Inst, InstFlags, InstId, Module, Opcode,
-    OptLevel, SlotId, TypeId, ValueFlags, ValueId,
+    Align, BlockId, DataId, DataSection, FuncId, Function, Inst, InstFlags, InstId, Linkage,
+    Module, Opcode, OptLevel, SlotId, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::{
@@ -84,14 +84,16 @@ impl FunctionPass for NarrowCopiesPass {
                         }
                         let ops = func.inst_raw_operands(&inst);
                         if ops.len() >= 4
-                            && const_int_of(func, ValueId::new(ops[2]))
-                                .is_some_and(|(l, _)| (1..=u128::from(MAX_COPY_LEN)).contains(&l))
+                            && let Some((l, _)) = const_int_of(func, ValueId::new(ops[2]))
+                            && l >= 1
                         {
                             if has_slots && ptr_traces_to_slot(func, ValueId::new(ops[0])) {
                                 has_candidate = true;
                                 break 'scan;
                             }
-                            seen_copy_in_block = true;
+                            if l <= u128::from(MAX_COPY_LEN) {
+                                seen_copy_in_block = true;
+                            }
                         }
                     }
                     Opcode::Memset if seen_copy_in_block => {
@@ -155,12 +157,21 @@ impl FunctionPass for NarrowCopiesPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let rodata_changed = eliminate_rodata_stack_memcpys(func, module, analyses, ptr_bytes);
+
         let cfg_info = analyses.cfg(func);
         if cfg_info.rpo().is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if rodata_changed {
+                PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::COLD_TIER)
+                    .union(PreservedAnalyses::EFFECTS)
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
-        let changed = run_narrow_copies(func, module, cfg_info, ptr_bytes);
+        let changed = run_narrow_copies(func, module, cfg_info, ptr_bytes) || rodata_changed;
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)
@@ -787,6 +798,422 @@ struct CopyCandidate {
     len: u64,
     src_align: Align,
     dst_align: Align,
+}
+
+fn is_immutable_rodata_for_len(
+    module: &Module,
+    did: DataId,
+    copy_len: u64,
+) -> Option<&wz_ir::DataObject> {
+    let obj = module.data_object(did)?;
+    if obj.section != DataSection::Rodata || obj.writable {
+        return None;
+    }
+    if matches!(
+        obj.linkage,
+        Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+    ) {
+        return None;
+    }
+    if (obj.bytes.len() as u64) < copy_len {
+        return None;
+    }
+    Some(obj)
+}
+
+#[derive(Copy, Clone)]
+struct RodataReadUse {
+    iid: InstId,
+    req_align: u32,
+    off_opt: Option<u64>,
+    len_opt: Option<u64>,
+}
+
+/// Eliminates read-only `.rodata` -> local stack-slot `Memcpy` copies of ANY length
+/// (including tables larger than `MAX_COPY_LEN`, e.g. `pulldown_cmark::scanners::scan_entity`'s
+/// 68,000 B `ENTITIES` array) when the stack slot is initialized by one single non-volatile
+/// `Memcpy(AddrOfSlot(S), AddrOfGlobal(data_id), const_N)` that strictly dominates every read
+/// use, and every transitive pointer derived from `AddrOfSlot(S)` via `PtrOffset`/`Bitcast`
+/// flows solely into non-volatile `Load`s or `Memcpy`/`Memmove` `src` operands (never escaping
+/// or mutating `S`).
+fn eliminate_rodata_stack_memcpys(
+    func: &mut Function,
+    module: Option<&Module>,
+    analyses: &mut FunctionAnalysisCache,
+    ptr_bytes: u32,
+) -> bool {
+    let Some(module) = module else {
+        return false;
+    };
+    if func.slots.is_empty() {
+        return false;
+    }
+
+    // Fast pre-scan: find candidate single-slot initializers `(slot -> (init_iid, data_id, len))`.
+    let num_slots = func.slots.len();
+    let mut init_for_slot: Vec<Option<(InstId, DataId, u64)>> = vec![None; num_slots];
+    let mut slot_disqualified: Vec<bool> = vec![false; num_slots];
+    let mut found_any = false;
+
+    let mut live_insts: Vec<InstId> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            live_insts.push(iid);
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Memcpy || inst.flags.contains(InstFlags::VOLATILE) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 4 {
+                continue;
+            }
+            let dst = ValueId::new(ops[0]);
+            let src = ValueId::new(ops[1]);
+            let Some((len_u128, _)) = const_int_of(func, ValueId::new(ops[2])) else {
+                continue;
+            };
+            let Ok(len) = u64::try_from(len_u128) else {
+                continue;
+            };
+            if len == 0 {
+                continue;
+            }
+            let dst_aff = decompose_affine_ptr(func, dst);
+            let BaseObj::Slot(sid) = dst_aff.base else {
+                continue;
+            };
+            if sid.index() >= num_slots
+                || !dst_aff.exact
+                || !dst_aff.terms.is_empty()
+                || dst_aff.const_off != 0
+            {
+                continue;
+            }
+            let src_aff = decompose_affine_ptr(func, src);
+            let BaseObj::GlobalData(did) = src_aff.base else {
+                continue;
+            };
+            if !src_aff.exact || !src_aff.terms.is_empty() || src_aff.const_off != 0 {
+                continue;
+            }
+            if is_immutable_rodata_for_len(module, did, len).is_none() {
+                continue;
+            }
+            if init_for_slot[sid.index()].is_some() {
+                // More than one initializer writes to this slot: disqualify it.
+                slot_disqualified[sid.index()] = true;
+            } else {
+                init_for_slot[sid.index()] = Some((iid, did, len));
+                found_any = true;
+            }
+        }
+    }
+
+    if !found_any {
+        return false;
+    }
+
+    let cand_slots: Vec<(SlotId, InstId, DataId, u64)> = init_for_slot
+        .into_iter()
+        .enumerate()
+        .filter_map(|(si, opt)| {
+            if slot_disqualified[si] {
+                None
+            } else {
+                opt.map(|(iid, did, len)| (SlotId::from_usize(si), iid, did, len))
+            }
+        })
+        .collect();
+    if cand_slots.is_empty() {
+        return false;
+    }
+
+    let num_vals = func.values.len();
+    let mut is_cand_slot = vec![false; num_slots];
+    let mut slot_cand_idx = vec![usize::MAX; num_slots];
+    for (ci, &(sid, _, _, _)) in cand_slots.iter().enumerate() {
+        is_cand_slot[sid.index()] = true;
+        slot_cand_idx[sid.index()] = ci;
+    }
+
+    // Track `val -> (slot_idx, exact_const_offset_or_none)` for all transitive `PtrOffset`
+    // and ptr->ptr `Bitcast` derivations from each candidate slot's `AddrOfSlot`.
+    let mut val_slot: Vec<u32> = vec![u32::MAX; num_vals];
+    let mut val_off: Vec<Option<u64>> = vec![None; num_vals];
+    let mut addr_insts: Vec<Vec<InstId>> = vec![Vec::new(); cand_slots.len()];
+    let mut lifetime_insts: Vec<Vec<InstId>> = vec![Vec::new(); cand_slots.len()];
+    let mut reads: Vec<Vec<RodataReadUse>> = vec![Vec::new(); cand_slots.len()];
+    let mut has_dyn_off: Vec<bool> = vec![false; cand_slots.len()];
+    let mut bad: Vec<bool> = vec![false; cand_slots.len()];
+
+    for &iid in &live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::AddrOfSlot
+            && inst.result.is_valid()
+            && inst.result.index() < num_vals
+            && let Some(&raw) = func.inst_raw_operands(&inst).first()
+        {
+            let si = SlotId::new(raw).index();
+            if si < num_slots && is_cand_slot[si] {
+                let ci = slot_cand_idx[si];
+                val_slot[inst.result.index()] = si as u32;
+                val_off[inst.result.index()] = Some(0);
+                addr_insts[ci].push(iid);
+            }
+        } else if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+            && let Some(&raw) = func.inst_raw_operands(&inst).first()
+        {
+            let si = SlotId::new(raw).index();
+            if si < num_slots && is_cand_slot[si] {
+                lifetime_insts[slot_cand_idx[si]].push(iid);
+            }
+        }
+    }
+
+    // Fixed-point propagate through `PtrOffset` (base operand only) and ptr->ptr `Bitcast`.
+    let mut prop_changed = true;
+    while prop_changed {
+        prop_changed = false;
+        for &iid in &live_insts {
+            let inst = func.insts[iid.index()];
+            if inst.result.is_invalid() || inst.result.index() >= num_vals {
+                continue;
+            }
+            let dst = inst.result.index();
+            if val_slot[dst] != u32::MAX {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::PtrOffset if ops.len() >= 2 => {
+                    let base = ValueId::new(ops[0]).index();
+                    if base < num_vals && val_slot[base] != u32::MAX {
+                        let si = val_slot[base] as usize;
+                        let ci = slot_cand_idx[si];
+                        let off_v = ValueId::new(ops[1]);
+                        let new_off = match (val_off[base], const_int_of(func, off_v)) {
+                            (Some(bo), Some((bits, width))) => {
+                                let signed = sign_extend_bits(bits, width);
+                                i128::from(bo)
+                                    .checked_add(signed)
+                                    .and_then(|s| u64::try_from(s).ok())
+                            }
+                            _ => None,
+                        };
+                        if new_off.is_none() {
+                            has_dyn_off[ci] = true;
+                        }
+                        val_slot[dst] = si as u32;
+                        val_off[dst] = new_off;
+                        prop_changed = true;
+                    }
+                }
+                Opcode::Bitcast
+                    if !ops.is_empty() && func.value_type(inst.result) == Some(TypeId::PTR) =>
+                {
+                    let src_v = ValueId::new(ops[0]);
+                    let src = src_v.index();
+                    if src < num_vals
+                        && val_slot[src] != u32::MAX
+                        && func.value_type(src_v) == Some(TypeId::PTR)
+                    {
+                        val_slot[dst] = val_slot[src];
+                        val_off[dst] = val_off[src];
+                        prop_changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Verify strict whitelist on EVERY live instruction referencing any derived pointer.
+    for &iid in &live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        let mark_bad = |v: ValueId, bad: &mut [bool]| {
+            let vi = v.index();
+            if v.is_valid() && vi < num_vals && val_slot[vi] != u32::MAX {
+                bad[slot_cand_idx[val_slot[vi] as usize]] = true;
+            }
+        };
+        match inst.op {
+            Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                // Base operand is allowed; offset operand must not be a slot pointer.
+                mark_bad(ValueId::new(ops[1]), &mut bad);
+            }
+            Opcode::Bitcast if !ops.is_empty() => {
+                let src_v = ValueId::new(ops[0]);
+                if func.value_type(inst.result) != Some(TypeId::PTR)
+                    || func.value_type(src_v) != Some(TypeId::PTR)
+                {
+                    mark_bad(src_v, &mut bad);
+                }
+            }
+            Opcode::Load if ops.len() >= 2 => {
+                let ptr = ValueId::new(ops[0]);
+                let pi = ptr.index();
+                if ptr.is_valid() && pi < num_vals && val_slot[pi] != u32::MAX {
+                    let ci = slot_cand_idx[val_slot[pi] as usize];
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        bad[ci] = true;
+                    } else {
+                        let req_align = ops[1].max(1);
+                        let len_opt = func
+                            .value_type(inst.result)
+                            .and_then(|t| t.byte_size(ptr_bytes))
+                            .map(u64::from);
+                        reads[ci].push(RodataReadUse {
+                            iid,
+                            req_align,
+                            off_opt: val_off[pi],
+                            len_opt,
+                        });
+                    }
+                }
+            }
+            Opcode::Memcpy | Opcode::Memmove if ops.len() >= 4 => {
+                let dst = ValueId::new(ops[0]);
+                let src = ValueId::new(ops[1]);
+                let len_v = ValueId::new(ops[2]);
+                let req_align = ops[3].max(1);
+                mark_bad(len_v, &mut bad);
+
+                let dst_i = dst.index();
+                if dst.is_valid() && dst_i < num_vals && val_slot[dst_i] != u32::MAX {
+                    let ci = slot_cand_idx[val_slot[dst_i] as usize];
+                    let is_init = inst.op == Opcode::Memcpy
+                        && cand_slots[ci].1 == iid
+                        && !inst.flags.contains(InstFlags::VOLATILE);
+                    if !is_init {
+                        bad[ci] = true;
+                    }
+                }
+
+                let src_i = src.index();
+                if src.is_valid() && src_i < num_vals && val_slot[src_i] != u32::MAX {
+                    let ci = slot_cand_idx[val_slot[src_i] as usize];
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        bad[ci] = true;
+                    } else {
+                        let len_opt = const_int_of(func, len_v)
+                            .and_then(|(l, _)| u64::try_from(l).ok());
+                        reads[ci].push(RodataReadUse {
+                            iid,
+                            req_align,
+                            off_opt: val_off[src_i],
+                            len_opt,
+                        });
+                    }
+                }
+            }
+            _ => {
+                crate::passes::util::for_each_inst_value_use(func, &inst, |v| {
+                    mark_bad(v, &mut bad);
+                });
+            }
+        }
+    }
+
+    // Filter to candidates passing alignment and size checks before touching DomTree.
+    let mut ready: Vec<usize> = Vec::new();
+    for (ci, &(sid, _, did, init_len)) in cand_slots.iter().enumerate() {
+        if bad[ci] || addr_insts[ci].is_empty() {
+            continue;
+        }
+        let slot = &func.slots[sid.index()];
+        let Some(data) = is_immutable_rodata_for_len(module, did, init_len) else {
+            continue;
+        };
+        if has_dyn_off[ci] && data.align < slot.align {
+            continue;
+        }
+        let align_ok = reads[ci].iter().all(|r| {
+            if data.align < r.req_align {
+                return false;
+            }
+            match r.off_opt {
+                Some(off) => off.is_multiple_of(u64::from(r.req_align)),
+                None => data.align >= slot.align,
+            }
+        });
+        if !align_ok {
+            continue;
+        }
+        let size_ok = init_len >= u64::from(slot.size)
+            || reads[ci].iter().all(|r| {
+                if let (Some(off), Some(len)) = (r.off_opt, r.len_opt) {
+                    off.checked_add(len).is_some_and(|end| end <= init_len)
+                } else {
+                    false
+                }
+            });
+        if !size_ok {
+            continue;
+        }
+        ready.push(ci);
+    }
+
+    if ready.is_empty() {
+        return false;
+    }
+
+    let (_, dom) = analyses.cfg_and_dom(func);
+    let mut changed = false;
+    for ci in ready {
+        let (_, init_iid, did, _) = cand_slots[ci];
+        let init_bb = func.inst_links[init_iid.index()].block;
+        if init_bb.is_invalid() {
+            continue;
+        }
+        let dom_ok = reads[ci].iter().all(|r| {
+            let read_bb = func.inst_links[r.iid.index()].block;
+            if read_bb.is_invalid() {
+                return false;
+            }
+            if read_bb == init_bb {
+                // Verify `r.iid` appears strictly after `init_iid` in `init_bb`.
+                let mut cur = func.inst_links[init_iid.index()].next;
+                while cur.is_valid() {
+                    if cur == r.iid {
+                        return true;
+                    }
+                    cur = func.inst_links[cur.index()].next;
+                }
+                false
+            } else {
+                dom.strictly_dominates(init_bb, read_bb)
+            }
+        });
+        if !dom_ok {
+            continue;
+        }
+
+        // Rewrite every `AddrOfSlot(S)` in place to `AddrOfGlobal(data_id)` (preserving its
+        // `result` `ValueId` and SSA dominance even when derived `PtrOffset`s precede `init_iid`).
+        for &addr_iid in &addr_insts[ci] {
+            if func.inst_links[addr_iid.index()].block.is_invalid() {
+                continue;
+            }
+            let (ops_start, ops_len) = func.push_operands(&[did.raw()]);
+            let slot_inst = &mut func.insts[addr_iid.index()];
+            slot_inst.op = Opcode::AddrOfGlobal;
+            slot_inst.flags = InstFlags::NONE;
+            slot_inst.aux = 0;
+            slot_inst.ops_start = ops_start;
+            slot_inst.ops_len = ops_len;
+        }
+        unlink_inst_clean(func, init_iid);
+        for &lt_iid in &lifetime_insts[ci] {
+            if func.inst_links[lt_iid.index()].block.is_valid() {
+                unlink_inst_clean(func, lt_iid);
+            }
+        }
+        changed = true;
+    }
+
+    changed
 }
 
 fn run_narrow_copies(
@@ -1465,7 +1892,7 @@ mod tests {
         // Source global: 32 bytes with 0x1122334455667788 at offset 0..8 and padding after.
         let mut src_bytes = vec![0xAAu8; 32];
         src_bytes[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        let src_data = mb.add_data("src_struct", 8, DataSection::Rodata, src_bytes);
+        let src_data = mb.add_data("src_struct", 8, DataSection::Rodata, src_bytes.clone());
 
         let fid = mb.declare_function("case1", vec![], vec![TypeId::I64], CallingConv::Rust);
         {
@@ -1506,8 +1933,8 @@ mod tests {
             "32B memcpy without module context must narrow to an 8B memcpy preserving align 8"
         );
 
-        // With `Some(&module)`, the immutable relocation-free `.rodata` source is provably
-        // initialized and provenance-free, so the 32B memcpy narrows to a single typed i64 load+store.
+        // With `Some(&module)`, the read-only `.rodata` -> stack memcpy is eliminated completely
+        // (loads forward straight to immutable `.rodata` with 0 stack stores).
         let after_ro = run_with_module_and_diff_check(&module, fid, &[]);
         let f = after_ro.defined_func(fid).unwrap();
         let has_memcpy = f
@@ -1515,16 +1942,61 @@ mod tests {
             .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy);
         assert!(
             !has_memcpy,
-            "32B rodata memcpy with module context should narrow to single i64 load+store"
+            "32B rodata memcpy with module context should be eliminated"
         );
-
         let stores: Vec<_> = f
             .block_insts(BlockId::new(0))
             .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
             .collect();
-        assert_eq!(stores.len(), 1, "expected exactly 1 narrowed i64 store");
-        let st_ops = f.inst_raw_operands(&f.insts[stores[0].index()]);
-        assert_eq!(f.value_type(ValueId::new(st_ops[1])), Some(TypeId::I64));
+        assert_eq!(stores.len(), 0, "read-only rodata slot forwarding leaves 0 stack stores");
+
+        // When the stack slot IS mutated (e.g. a second field is written after the memcpy),
+        // read-only forwarding cannot eliminate the slot, so Case 1 narrows the 32B rodata
+        // memcpy to a single typed i64 load+store preserving align 8.
+        let mut mb_mut = ModuleBuilder::new(TargetSpec::host());
+        let src_data_mut = mb_mut.add_data("src32_mut", 8, DataSection::Rodata, src_bytes.clone());
+        let fid_mut = mb_mut.declare_function(
+            "case1_narrow_mut",
+            vec![],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb_mut.build_function(fid_mut);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let dst_slot = fb.create_slot(32, 8);
+            let dst = fb.addr_of_slot(dst_slot);
+            let src = fb.addr_of_data(src_data_mut);
+            let len = fb.const_int(TypeId::I64, 32);
+            let off8 = fb.const_int(TypeId::I64, 8);
+            let dst_f1 = fb.ptr_offset(dst, off8);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.lifetime_start(dst_slot);
+            fb.memcpy(dst, src, len, 8, false);
+            fb.store(dst_f1, one, 8);
+            let field0 = fb.load(dst, TypeId::I64, 8);
+            let field1 = fb.load(dst_f1, TypeId::I64, 8);
+            let sum = fb.add(field0, field1);
+            fb.lifetime_end(dst_slot);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let module_mut = mb_mut.finish();
+        let after_mut = run_with_module_and_diff_check(&module_mut, fid_mut, &[]);
+        let fm = after_mut.defined_func(fid_mut).unwrap();
+        assert!(
+            !fm.block_insts(BlockId::new(0))
+                .any(|iid| fm.insts[iid.index()].op == Opcode::Memcpy),
+            "mutated 32B rodata memcpy should still narrow to single i64 load+store"
+        );
+        let mut_stores: Vec<_> = fm
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| fm.insts[iid.index()].op == Opcode::Store)
+            .collect();
+        assert_eq!(mut_stores.len(), 2, "expected 1 narrowed i64 store + 1 explicit store");
+        let st_ops = fm.inst_raw_operands(&fm.insts[mut_stores[0].index()]);
+        assert_eq!(fm.value_type(ValueId::new(st_ops[1])), Some(TypeId::I64));
         assert_eq!(st_ops[2], 8, "alignment 8 must be preserved");
     }
 
@@ -1924,5 +2396,142 @@ mod tests {
         assert!(!propagate_slots(&mut val_slots, ValueId::new(0), 1));
         assert!(propagate_slots(&mut val_slots, ValueId::new(1), 0));
         assert_eq!(val_slots[0], vec![SlotId::new(1), SlotId::new(3), SlotId::new(2)]);
+    }
+
+    #[test]
+    fn eliminates_large_rodata_to_stack_memcpy_over_64kb_and_relro() {
+        const BIG_LEN: usize = 68_000;
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let mut bytes = vec![0u8; BIG_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let ro_big = mb.add_data("ENTITIES", 8, DataSection::Rodata, bytes);
+        let fid = mb.declare_function(
+            "scan_entity_like",
+            vec![TypeId::I64],
+            vec![TypeId::I8],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let idx = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let slot = fb.create_slot(BIG_LEN as u32, 8);
+            let dst = fb.addr_of_slot(slot);
+            let src = fb.addr_of_data(ro_big);
+            let len = fb.const_int(TypeId::I64, BIG_LEN as u128);
+            fb.lifetime_start(slot);
+            fb.memcpy(dst, src, len, 8, false);
+            let p = fb.ptr_offset(dst, idx);
+            let out = fb.load(p, TypeId::I8, 1);
+            fb.lifetime_end(slot);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let after = run_with_module_and_diff_check(&module, fid, &[InterpValue::i64(12345)]);
+        let f = after.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Memcpy | Opcode::AddrOfSlot)),
+            "68KB rodata->stack memcpy and AddrOfSlot must be eliminated"
+        );
+        assert!(
+            f.block_insts(BlockId::new(0))
+                .any(|iid| f.insts[iid.index()].op == Opcode::AddrOfGlobal),
+            "reads must be rewritten directly to AddrOfGlobal"
+        );
+
+        // Relocated immutable `.rodata` (DataRelRo equivalent) must also be eliminated.
+        let mut mb2 = ModuleBuilder::new(TargetSpec::host());
+        let target_ro = mb2.add_data("target_str", 1, DataSection::Rodata, b"hello".to_vec());
+        let rel_ro = mb2.add_data("relro_tbl", 8, DataSection::Rodata, vec![0u8; 16]);
+        mb2.add_data_reloc(rel_ro, 0, wz_ir::GlobalRef::Data(target_ro), 0);
+        let fid2 = mb2.declare_function("relro_copy", vec![], vec![TypeId::I8], CallingConv::Rust);
+        {
+            let mut fb = mb2.build_function(fid2);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let slot = fb.create_slot(16, 8);
+            let dst = fb.addr_of_slot(slot);
+            let src = fb.addr_of_data(rel_ro);
+            let len = fb.const_int(TypeId::I64, 16);
+            fb.memcpy(dst, src, len, 8, false);
+            let p = fb.load(dst, TypeId::PTR, 8);
+            let v = fb.load(p, TypeId::I8, 1);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let mod2 = mb2.finish();
+        let after2 = run_with_module_and_diff_check(&mod2, fid2, &[]);
+        let f2 = after2.defined_func(fid2).unwrap();
+        assert!(
+            !f2.block_insts(BlockId::new(0))
+                .any(|iid| f2.insts[iid.index()].op == Opcode::Memcpy),
+            "relocated immutable .rodata->stack memcpy must be eliminated"
+        );
+    }
+
+    #[test]
+    fn rodata_stack_memcpy_elimination_rejects_mutated_before_init_or_underaligned() {
+        // 1. Slot mutated by Store must NOT forward to rodata.
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let ro = mb.add_data("ro_mut", 8, DataSection::Rodata, vec![1u8; 16]);
+        let fid = mb.declare_function("mut_slot", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let slot = fb.create_slot(16, 8);
+            let dst = fb.addr_of_slot(slot);
+            let src = fb.addr_of_data(ro);
+            let len = fb.const_int(TypeId::I64, 16);
+            fb.memcpy(dst, src, len, 8, false);
+            fb.store(dst, x, 8);
+            let v = fb.load(dst, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let mod1 = mb.finish();
+        let after1 = run_with_module_and_diff_check(&mod1, fid, &[InterpValue::i64(77)]);
+        assert!(
+            after1
+                .defined_func(fid)
+                .unwrap()
+                .block_insts(BlockId::new(0))
+                .any(|iid| after1.defined_func(fid).unwrap().insts[iid.index()].op == Opcode::AddrOfSlot),
+            "mutated stack slot must NOT be rewritten to AddrOfGlobal"
+        );
+
+        // 2. Under-aligned rodata (`data.align = 4 < load align = 8`) must NOT be forwarded.
+        let mut mb2 = ModuleBuilder::new(TargetSpec::host());
+        let ro_align4 = mb2.add_data("ro_a4", 4, DataSection::Rodata, vec![2u8; 16]);
+        let fid2 = mb2.declare_function("underalign", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb2.build_function(fid2);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let slot = fb.create_slot(16, 8);
+            let dst = fb.addr_of_slot(slot);
+            let src = fb.addr_of_data(ro_align4);
+            let len = fb.const_int(TypeId::I64, 16);
+            fb.memcpy(dst, src, len, 4, false);
+            let v = fb.load(dst, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let mod2 = mb2.finish();
+        let after2 = run_with_module_and_diff_check(&mod2, fid2, &[]);
+        assert!(
+            after2
+                .defined_func(fid2)
+                .unwrap()
+                .block_insts(BlockId::new(0))
+                .any(|iid| after2.defined_func(fid2).unwrap().insts[iid.index()].op == Opcode::AddrOfSlot),
+            "under-aligned .rodata must NOT replace an 8B-aligned Load on a stack slot"
+        );
     }
 }

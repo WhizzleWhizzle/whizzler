@@ -1818,7 +1818,9 @@ pub fn decode_wzlt_bundle_full(bytes: &[u8]) -> Result<(Module, WzModuleMeta), S
         let rec = env
             .first_of_kind(RecordKind::WzirBitcode)
             .ok_or_else(|| "WZLT v1 envelope missing WzirBitcode record".to_string())?;
-        let ir = decode_module(rec.payload)
+        // Outer `WZLT` BLAKE3 digest was just verified by `LtoEnvelopeRef::decode`, so skip
+        // the redundant inner `WZIR` trailer hash while keeping all structural checks.
+        let ir = wz_ir::codec::decode_module_unchecked(rec.payload)
             .map_err(|e| format!("invalid WZIR v2 payload inside WZLT: {e}"))?;
         let mut meta = WzModuleMeta {
             pre_lto_optimized: (env.flags() & WZLT_FLAG_PRE_LTO_DONE) != 0,
