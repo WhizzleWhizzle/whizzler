@@ -155,7 +155,8 @@ fn ready_call(call: &CcCall) -> Result<Readied, String> {
 /// True when every recorded input still matches.
 pub fn records_hold(records: &[(String, String)], masks: &PathMasks, cwd: &Path) -> bool {
     records.iter().all(|(path, want)| {
-        let real = cwd.join(masks.unmask(path));
+        let unmasked = masks.unmask(path);
+        let real = if unmasked == "." { cwd.to_path_buf() } else { cwd.join(&unmasked) };
         if let Some(want_dir) = want.strip_prefix(DIR_ENTRIES_PREFIX) {
             return dir_entries_digest(&real).is_some_and(|now| now == want_dir);
         }
@@ -1035,9 +1036,6 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if ready.tool.gnu {
             collapsed.leaf_shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
-        for prefix in collapsed.absent_prefixes {
-            records.push((prefix, ABSENT.into()));
-        }
         let mut presence_cache = PresenceCache::for_probes(cwd, &collapsed.leaf_shadows, &collapsed.leaf_asked);
         let mut dir_absent: HashMap<String, (String, Vec<String>)> = HashMap::new();
         for spot in collapsed.leaf_shadows {
@@ -1045,14 +1043,15 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             let (present, dir_digest) = presence_cache.presence_with_dir_digest(&full);
             match present {
                 Some(false) => {
-                    if let Some(digest) = dir_digest
+                    if !spot.contains(MASK_MARK)
+                        && let Some(digest) = dir_digest
                         && let Some(dir_mark) = dir_mark_for_shadow_leaf(&spot)
                         && !dir_mark.contains(MASK_MARK)
                     {
                         let entry = dir_absent
                             .entry(dir_mark)
                             .or_insert_with(|| (digest.to_string(), Vec::new()));
-                        if entry.1.len() < DIR_COLLAPSE_THRESHOLD {
+                        if entry.1.len() < DIR_COLLAPSE_THRESHOLD && !entry.1.contains(&spot) {
                             entry.1.push(spot);
                         }
                     } else {
@@ -1063,14 +1062,25 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                 None => return Err(format!("{spot} is a dangling link")),
             }
         }
+        let mut collapsed_dirs: HashSet<String> = HashSet::new();
         for (dir_mark, (digest, spots)) in dir_absent {
             if spots.len() >= DIR_COLLAPSE_THRESHOLD {
-                records.push((dir_mark, format!("{DIR_ENTRIES_PREFIX}{digest}")));
+                records.push((dir_mark.clone(), format!("{DIR_ENTRIES_PREFIX}{digest}")));
+                collapsed_dirs.insert(dir_mark);
             } else {
                 for spot in spots {
                     records.push((spot, ABSENT.into()));
                 }
             }
+        }
+        for prefix in collapsed.absent_prefixes {
+            if !prefix.contains(MASK_MARK)
+                && let Some(parent_mark) = dir_mark_for_shadow_leaf(&prefix)
+                && collapsed_dirs.contains(&parent_mark)
+            {
+                continue;
+            }
+            records.push((prefix, ABSENT.into()));
         }
         for spot in collapsed.leaf_asked {
             match presence_cache.presence(&cwd.join(&spot)) {
