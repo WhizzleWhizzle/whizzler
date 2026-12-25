@@ -5643,5 +5643,73 @@ mod tests {
             compile_module(&bad_m, &ctx).is_err(),
             "unrestricted vreg on `.h[idx]` must fail closed"
         );
+
+        // `"vreg_low16"` produces valid clang-verified `sqdmulh.8h` and `mla.8h` encodings.
+        let mut lo_m = Module::new(target);
+        let lo_sig = Signature::new(
+            vec![TypeId::V128_I16, TypeId::V128_I16],
+            vec![TypeId::V128_I16],
+            CallingConv::AppleAapcs64,
+        );
+        let lo_fid = lo_m.define_function("asm_vreg_low16_h6", lo_sig, None);
+        let lo_f = lo_m.defined_func_mut(lo_fid).unwrap();
+        let lo_bb = lo_f.create_block();
+        let (lh0, lh1) = (lo_f.params[0], lo_f.params[1]);
+        let mut lo_b = FunctionBuilder::new(lo_f);
+        lo_b.switch_to_block(lo_bb);
+        let lo_out = lo_b
+            .inline_asm(
+                AsmData {
+                    template: concat!(
+                        "sqdmulh ${0:v}.8h, ${1:v}.8h, ${2:v}.h[6]\n",
+                        "mla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[6]"
+                    )
+                    .to_owned(),
+                    operands: vec![
+                        AsmOperandKind::LateOut {
+                            constraint: "vreg".to_owned(),
+                            ty: TypeId::V128_I16,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg".to_owned(),
+                            value: lh0,
+                        },
+                        AsmOperandKind::In {
+                            constraint: "vreg_low16".to_owned(),
+                            value: lh1,
+                        },
+                    ],
+                    clobbers: Vec::new(),
+                    options: AsmOptions {
+                        pure_asm: true,
+                        nomem: true,
+                        nostack: true,
+                        preserves_flags: true,
+                        ..AsmOptions::default()
+                    },
+                },
+                TypeId::V128_I16,
+            )
+            .unwrap();
+        lo_b.ret(&[lo_out]);
+        verify_module(&lo_m).expect("vreg_low16 inline asm module must verify");
+        let lo_compiled =
+            compile_module(&lo_m, &ctx).expect("wz-arm64 must compile vreg_low16 inline asm");
+        let lo_ws: Vec<u32> = lo_compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Mask Rd/Rn/Rm[3:0] (index=6 keeps H=1, L=1, M=0); Rm[3:0] encodes v0..=v15.
+        assert!(
+            lo_ws.iter().any(|&w| (w & 0xFFF0_FC00) == 0x4F60_C800),
+            "missing valid sqdmulh.8h [6] with vreg_low16: {lo_ws:#x?}"
+        );
+        assert!(
+            lo_ws.iter().any(|&w| (w & 0xFFF0_FC00) == 0x6F60_0800),
+            "missing valid mla.8h [6] with vreg_low16: {lo_ws:#x?}"
+        );
     }
 }

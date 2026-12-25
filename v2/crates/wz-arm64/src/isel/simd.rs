@@ -14,8 +14,8 @@ use wz_regalloc::{Constraint, Operand, RematKind, VReg};
 use super::Lower;
 use crate::CodegenError;
 use crate::enc::{
-    A64Inst, Cond, ElemSize, FpSize, LogicOp, Shift, Size, VArr, VReg as PhysVReg, VecAcrossOp,
-    VecBinOp, VecShiftOp, VecUnOp,
+    A64Inst, Cond, ElemSize, FpSize, FpUnaryOp, LogicOp, Shift, Size, VArr, VReg as PhysVReg,
+    VecAcrossOp, VecBinOp, VecShiftOp, VecUnOp,
 };
 use crate::regs::{VEC_TBL2_HI, VEC_TBL2_LO};
 use crate::vcode::{MKind, OpList, use_fixed};
@@ -331,14 +331,51 @@ impl Lower<'_> {
         d
     }
 
-    /// Detects if `v` is a splat of a compile-time integer constant (via `VecSplat`
-    /// or `ConstVec` with all lanes equal).
+    /// Detects if `v` is a splat of a compile-time integer constant (via `VecSplat`,
+    /// `ConstVec` with all lanes equal, or `Bitcast` wrapping one).
     fn const_splat_u64(&self, v: ValueId, lane: LaneType) -> Option<u64> {
+        self.const_splat_u64_depth(v, lane, 0)
+    }
+
+    fn const_splat_u64_depth(&self, v: ValueId, lane: LaneType, depth: u32) -> Option<u64> {
+        if depth > 4 {
+            return None;
+        }
         let def = self.def_inst(v)?;
         match def.op {
+            Opcode::Bitcast => {
+                let inner = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                if self.ty(inner).is_vec() {
+                    self.const_splat_u64_depth(inner, lane, depth + 1)
+                } else {
+                    None
+                }
+            }
             Opcode::VecSplat => {
-                let s = ValueId::new(self.f.inst_raw_operands(def)[0]);
-                self.const_int(s).map(|c| c as u64)
+                let s = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                let c = self.const_int(s)? as u64;
+                let (_, src_lane, _, _, _) = vec_storage_info(self.ty(v)).ok()?;
+                let src_lb = src_lane.bytes() as usize;
+                let dst_lb = lane.bytes() as usize;
+                if src_lb == 0 || src_lb > 8 || dst_lb == 0 || dst_lb > 8 {
+                    return None;
+                }
+                if src_lb == dst_lb {
+                    return Some(c);
+                }
+                let src_bytes = c.to_le_bytes();
+                let mut buf = [0u8; 16];
+                for chunk in buf.chunks_exact_mut(src_lb) {
+                    chunk.copy_from_slice(&src_bytes[..src_lb]);
+                }
+                let first = &buf[..dst_lb];
+                if buf.chunks_exact(dst_lb).all(|ch| ch == first) {
+                    let mut tmp = [0u8; 8];
+                    tmp[..dst_lb].copy_from_slice(first);
+                    Some(u64::from_le_bytes(tmp))
+                } else {
+                    None
+                }
             }
             Opcode::ConstZero | Opcode::ConstUndef | Opcode::ConstPoison => Some(0),
             Opcode::ConstVec => {
@@ -362,6 +399,162 @@ impl Lower<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Detects if a 128-bit vector `v` holds a constant splat in its low 64 bits
+    /// (with zeros in bits `64..127`), e.g. `Bitcast(VecInsertLane(ConstZero, ConstInt(packed), 0), _)`.
+    fn const_splat_low64_u64(&self, v: ValueId, lane: LaneType) -> Option<u64> {
+        let mut cur = v;
+        for _ in 0..4 {
+            let def = self.def_inst(cur)?;
+            match def.op {
+                Opcode::Bitcast => {
+                    let inner = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                    if self.ty(inner).is_vec() {
+                        cur = inner;
+                    } else {
+                        return None;
+                    }
+                }
+                Opcode::VecInsertLane if def.aux == 0 => {
+                    let ops = self.f.inst_raw_operands(def);
+                    if ops.len() < 2 {
+                        return None;
+                    }
+                    let base = ValueId::new(ops[0]);
+                    let scalar = ValueId::new(ops[1]);
+                    if !self.is_vec_const_zero(base) {
+                        return None;
+                    }
+                    let Some((VecWidth::V128, LaneType::I64, _)) = self.ty(base).vec_info() else {
+                        return None;
+                    };
+                    let packed = self.const_int(scalar)? as u64;
+                    let lb = lane.bytes() as usize;
+                    if lb == 0 || lb > 8 || 8 % lb != 0 {
+                        return None;
+                    }
+                    let lo64 = packed.to_le_bytes();
+                    let first = &lo64[..lb];
+                    if lo64.chunks_exact(lb).all(|ch| ch == first) {
+                        let mut tmp = [0u8; 8];
+                        tmp[..lb].copy_from_slice(first);
+                        return Some(u64::from_le_bytes(tmp));
+                    }
+                    return None;
+                }
+                Opcode::ConstVec => {
+                    let ConstData::Vec { bytes, len } = self.f.aux_consts[def.ops_start as usize]
+                    else {
+                        return None;
+                    };
+                    if usize::from(len) != 16 || !bytes[8..16].iter().all(|&b| b == 0) {
+                        return None;
+                    }
+                    let lb = lane.bytes() as usize;
+                    if lb == 0 || lb > 8 || 8 % lb != 0 {
+                        return None;
+                    }
+                    let first = &bytes[..lb];
+                    if bytes[..8].chunks_exact(lb).all(|ch| ch == first) {
+                        let mut tmp = [0u8; 8];
+                        tmp[..lb].copy_from_slice(first);
+                        return Some(u64::from_le_bytes(tmp));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Conservatively returns `true` when bits `64..127` of a 128-bit vector are provably zero.
+    fn is_vec_upper_64_zero(&self, v: ValueId) -> bool {
+        self.is_vec_upper_64_zero_depth(v, 0)
+    }
+
+    fn is_vec_upper_64_zero_depth(&self, v: ValueId, depth: u32) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Some((VecWidth::V128, _, _)) = self.ty(v).vec_info() else {
+            return false;
+        };
+        let Some(def) = self.def_inst(v) else {
+            return false;
+        };
+        match def.op {
+            Opcode::ConstZero => true,
+            Opcode::ConstVec => matches!(
+                self.f.aux_consts.get(def.ops_start as usize),
+                Some(ConstData::Vec { bytes, len })
+                    if usize::from(*len) == 16 && bytes[8..16].iter().all(|&b| b == 0)
+            ),
+            Opcode::Bitcast => self
+                .f
+                .inst_raw_operands(def)
+                .first()
+                .is_some_and(|&r| self.is_vec_upper_64_zero_depth(ValueId::new(r), depth + 1)),
+            Opcode::VecInsertLane if def.aux == 0 => self
+                .f
+                .inst_raw_operands(def)
+                .first()
+                .is_some_and(|&r| self.is_vec_const_zero(ValueId::new(r))),
+            Opcode::And => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.len() >= 2
+                    && (self.is_vec_upper_64_zero_depth(ValueId::new(ops[0]), depth + 1)
+                        || self.is_vec_upper_64_zero_depth(ValueId::new(ops[1]), depth + 1))
+            }
+            Opcode::Shl | Opcode::LShr | Opcode::AShr => self
+                .f
+                .inst_raw_operands(def)
+                .first()
+                .is_some_and(|&r| self.is_vec_upper_64_zero_depth(ValueId::new(r), depth + 1)),
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Or | Opcode::Xor => {
+                let ops = self.f.inst_raw_operands(def);
+                ops.len() >= 2
+                    && self.is_vec_upper_64_zero_depth(ValueId::new(ops[0]), depth + 1)
+                    && self.is_vec_upper_64_zero_depth(ValueId::new(ops[1]), depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// O(1) check for the `wrap_v128_low64` pattern where a single-use `V128` result is
+    /// consumed solely by `VecExtractLane(Bitcast*(res, V128_I64), 0)` in the same block.
+    fn res_only_low64_used_in_block(&self, res: ValueId) -> bool {
+        if self.use_count(res) != 1 {
+            return false;
+        }
+        let def_idx = self.f.values[res.index()].def as usize;
+        let Some(start_link) = self.f.inst_links.get(def_idx) else {
+            return false;
+        };
+        let mut cur = res;
+        let mut iid = start_link.next;
+        for _ in 0..8 {
+            if !iid.is_valid() {
+                return false;
+            }
+            let inst = &self.f.insts[iid.index()];
+            let ops = self.f.inst_raw_operands(inst);
+            if inst.op == Opcode::Bitcast && ops.first() == Some(&cur.raw()) {
+                if !inst.result.is_valid() || self.use_count(inst.result) != 1 {
+                    return false;
+                }
+                cur = inst.result;
+            } else if inst.op == Opcode::VecExtractLane
+                && inst.aux == 0
+                && ops.first() == Some(&cur.raw())
+                && matches!(self.ty(cur).vec_info(), Some((VecWidth::V128, LaneType::I64, _)))
+            {
+                return true;
+            }
+            iid = self.f.inst_links[iid.index()].next;
+        }
+        false
     }
 
     // --------------------------------------------------- constants & lanes
@@ -505,13 +698,56 @@ impl Lower<'_> {
             if self.const_int(scalar) == Some(0) {
                 return self.alias(res, vec);
             }
-            let rs = self.reg(scalar)?;
-            let d = self.new_f();
             let (fp_size, int_size) = if lane == LaneType::I32 {
                 (FpSize::S, Size::W)
             } else {
                 (FpSize::D, Size::X)
             };
+            // Avoid GPR<->FP round-trip when inserting lane 0 extracted from a vector of matching
+            // lane width: reuse the register directly if high 64 bits are already zero (for i64),
+            // or emit a single zero-extending FP-to-FP `fmov d/s`.
+            if let Some(def) = self.def_inst(scalar)
+                && def.op == Opcode::VecExtractLane
+                && let Some(&sv_raw) = self.f.inst_raw_operands(def).first()
+            {
+                let sv = ValueId::new(sv_raw);
+                if !self.is_fused(sv)
+                    && let Ok((_, src_lane, src_lanes, src_cl, _)) = vec_storage_info(self.ty(sv))
+                    && src_lane.bytes() == lane.bytes()
+                    && def.aux < u16::from(src_lanes)
+                {
+                    let s_chunk = (def.aux / u16::from(src_cl)) as usize;
+                    let s_idx = (def.aux % u16::from(src_cl)) as u8;
+                    if s_idx == 0 {
+                        let src_rv = self.regs(sv)?[s_chunk];
+                        if chunks == 1
+                            && lane == LaneType::I64
+                            && s_chunk == 0
+                            && self.is_vec_upper_64_zero(sv)
+                        {
+                            self.set1(res, src_rv);
+                            return Ok(());
+                        }
+                        let d = self.new_f();
+                        self.real(|o| A64Inst::FpUnary {
+                            op: FpUnaryOp::Fmov,
+                            size: fp_size,
+                            rd: o.dv(d),
+                            rn: o.uv(src_rv),
+                        });
+                        if chunks == 1 {
+                            self.set1(res, d);
+                        } else {
+                            let mut rvs = self.regs(vec)?;
+                            rvs[chunk] = d;
+                            self.set(res, rvs);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            let rs = self.reg(scalar)?;
+            let d = self.new_f();
             self.real(|o| A64Inst::FmovFromGpr {
                 size: fp_size,
                 int_size,
@@ -833,27 +1069,52 @@ impl Lower<'_> {
             self.set(res, out);
             return Ok(());
         }
-        if matches!(op, Opcode::Shl | Opcode::LShr | Opcode::AShr)
-            && let Some(c) = self.const_splat_u64(b, lane)
-        {
+        if matches!(op, Opcode::Shl | Opcode::LShr | Opcode::AShr) {
             let lbits = lane.bits() as u64;
-            let k = (c & (lbits - 1)) as u8;
-            if k == 0 {
-                return self.alias(res, a);
-            }
             let sop = match op {
                 Opcode::Shl => VecShiftOp::Shl,
                 Opcode::LShr => VecShiftOp::Ushr,
                 _ => VecShiftOp::Sshr,
             };
-            let ras = self.regs(a)?;
-            let out: Vec<VReg> = ras
-                .into_iter()
-                .take(chunks)
-                .map(|ra| self.vshift_imm(sop, arr, ra, k))
-                .collect();
-            self.set(res, out);
-            return Ok(());
+            if let Some(c) = self.const_splat_u64(b, lane) {
+                let k = (c & (lbits - 1)) as u8;
+                if k == 0 {
+                    return self.alias(res, a);
+                }
+                let ras = self.regs(a)?;
+                let out: Vec<VReg> = ras
+                    .into_iter()
+                    .take(chunks)
+                    .map(|ra| self.vshift_imm(sop, arr, ra, k))
+                    .collect();
+                self.set(res, out);
+                return Ok(());
+            }
+            // Low-64 splat shift with zeroed upper 64 bits (e.g. `pack_aarch64_vec64_to_v128`):
+            // emit 64-bit `Q=0` immediate shift (`ushr.2s`/`ushr.4h`/`ushr.8b`, etc.) only when
+            // input upper 64 bits are zero or only the low 64 bits of `res` are consumed.
+            if chunks == 1
+                && let Some(c) = self.const_splat_low64_u64(b, lane)
+            {
+                let k = (c & (lbits - 1)) as u8;
+                if k == 0 {
+                    return self.alias(res, a);
+                }
+                let half_arr = match arr {
+                    VArr::B16 => Some(VArr::B8),
+                    VArr::H8 => Some(VArr::H4),
+                    VArr::S4 => Some(VArr::S2),
+                    _ => None,
+                };
+                if let Some(harr) = half_arr
+                    && (self.is_vec_upper_64_zero(a) || self.res_only_low64_used_in_block(res))
+                {
+                    let ra = self.regs(a)?[0];
+                    let d = self.vshift_imm(sop, harr, ra, k);
+                    self.set1(res, d);
+                    return Ok(());
+                }
+            }
         }
         let ras = self.regs(a)?;
         let rbs = self.regs(b)?;
@@ -2379,5 +2640,215 @@ impl Lower<'_> {
         };
         self.set1(res, out);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{CallingConv, FunctionBuilder, FunctionMeta, InstFlags, Module, Opcode, Signature, TypeId};
+    use wz_target::{OptLevel, TargetSpec};
+
+    use crate::ModuleCtx;
+    use crate::enc::{A64Inst, FpSize, FpUnaryOp, SymRef, VArr, VReg as PhysVReg, VecShiftOp, encode};
+
+    fn compile_words(m: &Module) -> Vec<u32> {
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled =
+            crate::compile_module_with_opt(m, &ctx, OptLevel::Default).expect("compile simd test");
+        compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    }
+
+    #[test]
+    fn low64_packed_shift_emits_ushr_2s_and_insert_lane0_uses_fmov_d() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+
+        // 1. `lshr(a, bitcast(vec_insert(zero, 0x0000_0009_0000_0009, 0), v4i32))`
+        //    with `wrap_v128_low64` consumer emits `ushr.2s #9` (no GPR mov / fmov / neg / ushl).
+        let mut m1 = Module::new(target);
+        let fid1 = m1.define_function(
+            "low64_ushr_2s",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::I64], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m1.defined_func_mut(fid1).unwrap();
+            let b0 = f.create_block();
+            let a = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(b0);
+            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
+            let sh = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
+            let packed = fb.vec_insert_lane(z, 0, sh);
+            let sh_vec = fb.cast(Opcode::Bitcast, packed, TypeId::V128_I32);
+            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
+            let as_i64 = fb.cast(Opcode::Bitcast, shifted, TypeId::V128_I64);
+            let out = fb.vec_extract_lane(as_i64, 0);
+            fb.ret(&[out]);
+        }
+        let ws1 = compile_words(&m1);
+        let ushr_2s_9_mask = encode(&A64Inst::VecShiftImm {
+            op: VecShiftOp::Ushr,
+            arr: VArr::S2,
+            rd: PhysVReg::new(0),
+            rn: PhysVReg::new(0),
+            shift: 9,
+        }) & 0xFFFF_FC00;
+        assert!(
+            ws1.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_2s_9_mask),
+            "expected ushr.2s #9 for packed low-64 shift: {ws1:#x?}"
+        );
+
+        // 2. Negative guard: full 128-bit return value with non-zero-proven upper 64 bits
+        //    must NOT emit `ushr.2s` or `ushr.4s`.
+        let mut m2 = Module::new(target);
+        let fid2 = m2.define_function(
+            "low64_ushr_full_used",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m2.defined_func_mut(fid2).unwrap();
+            let b0 = f.create_block();
+            let a = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(b0);
+            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
+            let sh = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
+            let packed = fb.vec_insert_lane(z, 0, sh);
+            let sh_vec = fb.cast(Opcode::Bitcast, packed, TypeId::V128_I32);
+            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
+            fb.ret(&[shifted]);
+        }
+        let ws2 = compile_words(&m2);
+        let ushr_4s_9_mask = encode(&A64Inst::VecShiftImm {
+            op: VecShiftOp::Ushr,
+            arr: VArr::S4,
+            rd: PhysVReg::new(0),
+            rn: PhysVReg::new(0),
+            shift: 9,
+        }) & 0xFFFF_FC00;
+        assert!(
+            !ws2.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_2s_9_mask
+                || (w & 0xFFFF_FC00) == ushr_4s_9_mask),
+            "full 128-bit return must not fold high-64-zero shift to ushr.2s/4s: {ws2:#x?}"
+        );
+
+        // 3. `vec_insert(zero, vec_extract(bitcast(v, v2i64), 0), 0)` emits single FP-to-FP
+        //    `fmov d, d` (no cross-bank `fmov x, d` / `fmov d, x`).
+        let mut m3 = Module::new(target);
+        let fid3 = m3.define_function(
+            "insert_lane0_fmov_d",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I64], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m3.defined_func_mut(fid3).unwrap();
+            let b0 = f.create_block();
+            let v = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(b0);
+            let z = fb.const_vec(TypeId::V128_I64, &[0u8; 16]);
+            let v64 = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
+            let lo = fb.vec_extract_lane(v64, 0);
+            let out = fb.vec_insert_lane(z, 0, lo);
+            fb.ret(&[out]);
+        }
+        let ws3 = compile_words(&m3);
+        let fmov_d_mask = encode(&A64Inst::FpUnary {
+            op: FpUnaryOp::Fmov,
+            size: FpSize::D,
+            rd: PhysVReg::new(0),
+            rn: PhysVReg::new(0),
+        }) & 0xFFFF_FC00;
+        let fmov_x_d_mask = encode(&A64Inst::FmovToGpr {
+            size: FpSize::D,
+            int_size: crate::enc::Size::X,
+            rd: crate::enc::Gpr::new(0),
+            rn: PhysVReg::new(0),
+        }) & 0xFFFF_FC00;
+        assert!(
+            ws3.iter().any(|&w| (w & 0xFFFF_FC00) == fmov_d_mask),
+            "expected FP-to-FP fmov d, d: {ws3:#x?}"
+        );
+        assert!(
+            !ws3.iter().any(|&w| (w & 0xFFFF_FC00) == fmov_x_d_mask),
+            "must not emit cross-bank fmov x, d: {ws3:#x?}"
+        );
+
+        // 4. Regression guard: `Bitcast(VecSplat(i64 0x0000_0002_0000_0001, v2i64), v4i32)`
+        //    has non-uniform i32 lanes `[1, 2, 1, 2]` and must NOT fold to immediate `ushr.4s #1`.
+        let mut m4 = Module::new(target);
+        let fid4 = m4.define_function(
+            "nonuniform_bitcast_splat_shift",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m4.defined_func_mut(fid4).unwrap();
+            let b0 = f.create_block();
+            let a = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(b0);
+            let k = fb.const_int(TypeId::I64, 0x0000_0002_0000_0001);
+            let sp = fb.vec_splat(k, TypeId::V128_I64);
+            let sh_vec = fb.cast(Opcode::Bitcast, sp, TypeId::V128_I32);
+            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
+            fb.ret(&[shifted]);
+        }
+        let ws4 = compile_words(&m4);
+        let ushr_4s_1_mask = encode(&A64Inst::VecShiftImm {
+            op: VecShiftOp::Ushr,
+            arr: VArr::S4,
+            rd: PhysVReg::new(0),
+            rn: PhysVReg::new(0),
+            shift: 1,
+        }) & 0xFFFF_FC00;
+        assert!(
+            !ws4.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_4s_1_mask),
+            "non-uniform Bitcast(VecSplat) must not fold to ushr.4s #1: {ws4:#x?}"
+        );
+
+        // 5. Positive case: uniform `Bitcast(VecSplat(i64 0x0000_0009_0000_0009, v2i64), v4i32)`
+        //    has uniform i32 lanes `[9, 9, 9, 9]` and folds to immediate `ushr.4s #9`.
+        let mut m5 = Module::new(target);
+        let fid5 = m5.define_function(
+            "uniform_bitcast_splat_shift",
+            Signature::new(vec![TypeId::V128_I32], vec![TypeId::V128_I32], CallingConv::Aapcs64),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m5.defined_func_mut(fid5).unwrap();
+            let b0 = f.create_block();
+            let a = f.params[0];
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(b0);
+            let k = fb.const_int(TypeId::I64, 0x0000_0009_0000_0009);
+            let sp = fb.vec_splat(k, TypeId::V128_I64);
+            let sh_vec = fb.cast(Opcode::Bitcast, sp, TypeId::V128_I32);
+            let shifted = fb.binop(Opcode::LShr, InstFlags::NONE, a, sh_vec);
+            fb.ret(&[shifted]);
+        }
+        let ws5 = compile_words(&m5);
+        assert!(
+            ws5.iter().any(|&w| (w & 0xFFFF_FC00) == ushr_4s_9_mask),
+            "uniform Bitcast(VecSplat) should fold to ushr.4s #9: {ws5:#x?}"
+        );
     }
 }

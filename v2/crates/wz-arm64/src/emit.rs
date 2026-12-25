@@ -97,6 +97,9 @@ struct Emitter<'a> {
     x17_sp_base: Option<i64>,
     /// Per-block GPR immediate cache (`x0..=x30`) for immediate reuse and `xzr` zero stores.
     gpr_imm_cache: [Option<u64>; 31],
+    /// Per-block spill-slot reload cache `(sp_offset, byte_size, reg)` exclusively for
+    /// dedicated regalloc `Edit::Spill` / `Edit::Reload` edits (never user stack slots).
+    sp_reload_cache: [Option<(i32, u8, PReg)>; 8],
 }
 
 #[allow(dead_code)]
@@ -501,6 +504,7 @@ pub fn emit_function_with_opt_and_nounwind(
         has_jump_table: false,
         x17_sp_base: None,
         gpr_imm_cache: [None; 31],
+        sp_reload_cache: [None; 8],
     };
     let mut raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
     let mut trap_tail_labels: Vec<Option<Label>> = vec![None; nb];
@@ -635,6 +639,7 @@ pub fn emit_function_with_opt_and_nounwind(
         e.last_trap_imm = None;
         e.last_was_call = false;
         e.gpr_imm_cache = [None; 31];
+        e.sp_reload_cache = [None; 8];
         if let Some(sw) = layout.shrink_wrap
             && b == sw.slow_bb as usize
         {
@@ -654,6 +659,7 @@ pub fn emit_function_with_opt_and_nounwind(
                 e.last_trap_imm = None;
                 e.last_was_call = false;
                 e.gpr_imm_cache = [None; 31];
+                e.sp_reload_cache = [None; 8];
             }
             let vi = &l.vcode.insts[i as usize];
             if emit_debug
@@ -821,6 +827,7 @@ impl Emitter<'_> {
     fn prologue(&mut self, chkstk: SymRef) -> usize {
         self.x17_sp_base = None;
         self.gpr_imm_cache = [None; 31];
+        self.sp_reload_cache = [None; 8];
         if self.layout.frameless {
             if self.layout.locals_size > 0 {
                 self.a.emit(A64Inst::add_imm(
@@ -1051,6 +1058,7 @@ impl Emitter<'_> {
     fn epilogue_teardown(&mut self, b: usize) -> Option<Label> {
         self.x17_sp_base = None;
         self.gpr_imm_cache = [None; 31];
+        self.sp_reload_cache = [None; 8];
         if let Some(sw) = self.layout.shrink_wrap
             && b == sw.ret_bb as usize
         {
@@ -1203,6 +1211,7 @@ impl Emitter<'_> {
         self.a.emit(A64Inst::ret());
         self.x17_sp_base = None;
         self.gpr_imm_cache = [None; 31];
+        self.sp_reload_cache = [None; 8];
         if let Some(ep_lbl) = sw_ep_lbl {
             let ep_end = self.a.new_label();
             self.a.bind(ep_end);
@@ -1236,7 +1245,291 @@ impl Emitter<'_> {
             self.x17_sp_base = None;
         }
         self.invalidate_gpr_imm_cache(&inst);
+        self.invalidate_sp_reload_cache(&inst);
         self.a.emit(inst);
+    }
+
+    #[inline]
+    fn sp_reload_cache_clear_reg(&mut self, reg: PReg) {
+        for slot in &mut self.sp_reload_cache {
+            if let Some((_, _, r)) = *slot
+                && r == reg
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn sp_reload_cache_clear_gpr(&mut self, r: Gpr) {
+        if r.is_sp() {
+            self.sp_reload_cache = [None; 8];
+        } else if r.index() < 31 {
+            self.sp_reload_cache_clear_reg(crate::regs::px(r.index()));
+        }
+    }
+
+    #[inline]
+    fn sp_reload_cache_clear_vec(&mut self, r: VReg) {
+        self.sp_reload_cache_clear_reg(crate::regs::pv(r.hw() as u8));
+    }
+
+    #[inline]
+    fn sp_reload_cache_evict_range(&mut self, off: i32, sz: u8) {
+        let b0 = i64::from(off);
+        let b1 = b0 + i64::from(sz);
+        for slot in &mut self.sp_reload_cache {
+            if let Some((c_off, c_sz, _)) = *slot {
+                let a0 = i64::from(c_off);
+                let a1 = a0 + i64::from(c_sz);
+                if a0 < b1 && b0 < a1 {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn sp_reload_cache_record(&mut self, off: i32, sz: u8, reg: PReg) {
+        self.sp_reload_cache_evict_range(off, sz);
+        if !self.can_opt_cache() || self.a.is_pinned() {
+            return;
+        }
+        if !crate::regs::is_vec(reg) && (reg.0 == X17.index() || reg.0 >= 31) {
+            return;
+        }
+        self.sp_reload_cache_clear_reg(reg);
+        if let Some(empty) = self.sp_reload_cache.iter_mut().find(|s| s.is_none()) {
+            *empty = Some((off, sz, reg));
+        } else {
+            self.sp_reload_cache.rotate_left(1);
+            self.sp_reload_cache[7] = Some((off, sz, reg));
+        }
+    }
+
+    #[inline]
+    fn sp_reload_cache_lookup(&self, off: i32, sz: u8, dst: PReg) -> Option<PReg> {
+        if !self.can_opt_cache() || self.a.is_pinned() {
+            return None;
+        }
+        let want_vec = crate::regs::is_vec(dst);
+        if !want_vec && dst.0 >= 31 {
+            return None;
+        }
+        for entry in self.sp_reload_cache.iter().flatten() {
+            let (c_off, c_sz, c_reg) = *entry;
+            if c_off == off && c_sz == sz && crate::regs::is_vec(c_reg) == want_vec {
+                return Some(c_reg);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn is_frame_or_sp_base(rn: Gpr) -> bool {
+        rn.is_sp() || rn == Gpr::FP || rn == X17
+    }
+
+    fn invalidate_sp_reload_cache(&mut self, inst: &A64Inst) {
+        match *inst {
+            A64Inst::AddSubImm { rd, .. }
+            | A64Inst::AddSubShifted { rd, .. }
+            | A64Inst::AddSubExtended { rd, .. }
+            | A64Inst::AddSubCarry { rd, .. }
+            | A64Inst::LogicalShifted { rd, .. }
+            | A64Inst::LogicalImm { rd, .. }
+            | A64Inst::MovWide { rd, .. }
+            | A64Inst::DataProc3 { rd, .. }
+            | A64Inst::DataProc2 { rd, .. }
+            | A64Inst::DataProc1 { rd, .. }
+            | A64Inst::Bitfield { rd, .. }
+            | A64Inst::Extr { rd, .. }
+            | A64Inst::CondSelect { rd, .. }
+            | A64Inst::Adr { rd, .. }
+            | A64Inst::Adrp { rd, .. }
+            | A64Inst::LoadLiteral { rt: rd, .. }
+            | A64Inst::FmovToGpr { rd, .. }
+            | A64Inst::FmovToGprHigh { rd, .. }
+            | A64Inst::FpToInt { rd, .. }
+            | A64Inst::VecUmov { rd, .. }
+            | A64Inst::VecSmov { rd, .. }
+            | A64Inst::Mrs { rt: rd, .. } => self.sp_reload_cache_clear_gpr(rd),
+            A64Inst::LoadStore { op, rt, rn, mode } => {
+                let is_store = matches!(
+                    op,
+                    LdStOp::Strb | LdStOp::Strh | LdStOp::StrW | LdStOp::StrX
+                );
+                if is_store && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if !is_store {
+                    self.sp_reload_cache_clear_gpr(rt);
+                }
+                if matches!(mode, AddrMode::PreIndex(_) | AddrMode::PostIndex(_)) {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::LoadStoreFp {
+                load,
+                rt,
+                rn,
+                mode,
+                ..
+            } => {
+                if !load && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if load {
+                    self.sp_reload_cache_clear_vec(rt);
+                }
+                if matches!(mode, AddrMode::PreIndex(_) | AddrMode::PostIndex(_)) {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::Prfm { .. } => {}
+            A64Inst::LoadStorePair {
+                op,
+                rt,
+                rt2,
+                rn,
+                mode,
+                ..
+            } => {
+                let is_store = matches!(op, PairOp::StpW | PairOp::StpX);
+                if is_store && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if !is_store {
+                    self.sp_reload_cache_clear_gpr(rt);
+                    self.sp_reload_cache_clear_gpr(rt2);
+                }
+                if matches!(mode, PairMode::PreIndex | PairMode::PostIndex) {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::LoadStorePairFp {
+                load,
+                rt,
+                rt2,
+                rn,
+                mode,
+                ..
+            } => {
+                if !load && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if load {
+                    self.sp_reload_cache_clear_vec(rt);
+                    self.sp_reload_cache_clear_vec(rt2);
+                }
+                if matches!(mode, PairMode::PreIndex | PairMode::PostIndex) {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::LoadExclusive { rt, .. }
+            | A64Inst::LoadAcquire { rt, .. }
+            | A64Inst::LoadAcquireRcpc { rt, .. } => {
+                self.sp_reload_cache_clear_gpr(rt);
+            }
+            A64Inst::StoreExclusive { rs, rn, .. }
+            | A64Inst::StoreExclusivePair { rs, rn, .. } => {
+                if Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                self.sp_reload_cache_clear_gpr(rs);
+            }
+            A64Inst::StoreRelease { rn, .. } => {
+                if Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                }
+            }
+            A64Inst::LoadExclusivePair { rt, rt2, .. } => {
+                self.sp_reload_cache_clear_gpr(rt);
+                self.sp_reload_cache_clear_gpr(rt2);
+            }
+            A64Inst::VecLdSt1 {
+                load,
+                rt,
+                regs,
+                rn,
+                post,
+                ..
+            } => {
+                if !load && Self::is_frame_or_sp_base(rn) {
+                    self.sp_reload_cache = [None; 8];
+                    return;
+                }
+                if load {
+                    for k in 0..regs {
+                        self.sp_reload_cache_clear_reg(crate::regs::pv(
+                            ((rt.hw() + u32::from(k)) % 32) as u8,
+                        ));
+                    }
+                }
+                if post.is_some() {
+                    self.sp_reload_cache_clear_gpr(rn);
+                }
+            }
+            A64Inst::LoadLiteralFp { rt: rd, .. }
+            | A64Inst::FpUnary { rd, .. }
+            | A64Inst::FpCvt { rd, .. }
+            | A64Inst::FpBinary { rd, .. }
+            | A64Inst::FpTernary { rd, .. }
+            | A64Inst::FpCsel { rd, .. }
+            | A64Inst::FpMovImm { rd, .. }
+            | A64Inst::FmovFromGpr { rd, .. }
+            | A64Inst::FmovFromGprHigh { rd, .. }
+            | A64Inst::IntToFp { rd, .. }
+            | A64Inst::VecBinary { rd, .. }
+            | A64Inst::VecIndexed { rd, .. }
+            | A64Inst::VecUnary { rd, .. }
+            | A64Inst::VecAcross { rd, .. }
+            | A64Inst::VecShiftImm { rd, .. }
+            | A64Inst::VecDupElement { rd, .. }
+            | A64Inst::VecDupGpr { rd, .. }
+            | A64Inst::VecInsGpr { rd, .. }
+            | A64Inst::VecInsElement { rd, .. }
+            | A64Inst::VecExt { rd, .. }
+            | A64Inst::VecTbl { rd, .. }
+            | A64Inst::VecMovi { rd, .. }
+            | A64Inst::VecFmovImm { rd, .. }
+            | A64Inst::Crypto2 { rd, .. }
+            | A64Inst::Crypto3 { rd, .. } => self.sp_reload_cache_clear_vec(rd),
+            A64Inst::CondCompare { .. }
+            | A64Inst::Clrex
+            | A64Inst::Barrier { .. }
+            | A64Inst::Isb
+            | A64Inst::Sb
+            | A64Inst::FpCmp { .. }
+            | A64Inst::Nop
+            | A64Inst::Hint { .. }
+            | A64Inst::Msr { .. }
+            | A64Inst::MsrImm { .. } => {}
+            A64Inst::Cas { .. }
+            | A64Inst::Casp { .. }
+            | A64Inst::AtomicRmw { .. }
+            | A64Inst::LoadStorePairOrdered { .. }
+            | A64Inst::AtomicPair128 { .. }
+            | A64Inst::B { .. }
+            | A64Inst::Bl { .. }
+            | A64Inst::Br { .. }
+            | A64Inst::Blr { .. }
+            | A64Inst::Ret { .. }
+            | A64Inst::BCond { .. }
+            | A64Inst::Cbz { .. }
+            | A64Inst::Tbz { .. }
+            | A64Inst::Brk { .. }
+            | A64Inst::Udf { .. }
+            | A64Inst::Svc { .. }
+            | A64Inst::RawWord(_) => {
+                self.sp_reload_cache = [None; 8];
+            }
+        }
     }
 
     fn invalidate_gpr_imm_cache(&mut self, inst: &A64Inst) {
@@ -1491,6 +1784,7 @@ impl Emitter<'_> {
             }
             self.x17_sp_base = Some(base_off);
             self.gpr_imm_cache[X17.index() as usize] = None;
+            self.sp_reload_cache_clear_gpr(X17);
             (X17, AddrMode::Unscaled(delta as i16))
         } else {
             self.imm(X17, off as u64);
@@ -1548,6 +1842,7 @@ impl Emitter<'_> {
     }
 
     fn fconst(&mut self, rd: VReg, size: FpSize, bits: u64) {
+        self.sp_reload_cache_clear_vec(rd);
         if size == FpSize::H {
             let bits16 = bits & 0xffff;
             if bits16 == 0 {
@@ -1600,6 +1895,7 @@ impl Emitter<'_> {
         if rd.index() < 31 {
             self.gpr_imm_cache[rd.index() as usize] = None;
         }
+        self.sp_reload_cache_clear_gpr(rd);
         if got && self.format != ObjectFormat::Coff {
             self.a.sym_addr(rd, sym, 0, SymAccess::Got);
             if addend != 0 {
@@ -1628,6 +1924,7 @@ impl Emitter<'_> {
             RematKind::ConstF64(b) => self.fconst(vreg(dst), FpSize::D, b),
             RematKind::ConstVecByte(b) => {
                 let rd = vreg(dst);
+                self.sp_reload_cache_clear_vec(rd);
                 if b == 0 {
                     self.a.emit(A64Inst::VecMovi {
                         arr: VArr::D2,
@@ -1675,7 +1972,20 @@ impl Emitter<'_> {
         if min_off % sz != 0 || !(-64 * sz..=63 * sz).contains(&min_off) {
             return false;
         }
-        if class == RegClass::Gpr64 {
+        let want_sz = sz as u8;
+        if load {
+            if let Ok(off1) = i32::try_from(o1)
+                && self.sp_reload_cache_lookup(off1, want_sz, r1) == Some(r1)
+            {
+                return false;
+            }
+            if let Ok(off2) = i32::try_from(o2)
+                && self.sp_reload_cache_lookup(off2, want_sz, r2) == Some(r2)
+            {
+                return false;
+            }
+        }
+        let inst = if class == RegClass::Gpr64 {
             let mut r_lo = gpr(lo);
             let mut r_hi = gpr(hi);
             if !load && self.can_opt_cache() && !self.a.is_pinned() {
@@ -1686,16 +1996,16 @@ impl Emitter<'_> {
                     r_hi = Gpr::ZR;
                 }
             }
-            self.emit_a64(A64Inst::LoadStorePair {
+            A64Inst::LoadStorePair {
                 op: if load { PairOp::LdpX } else { PairOp::StpX },
                 rt: r_lo,
                 rt2: r_hi,
                 rn: Gpr::SP,
                 mode: PairMode::Offset,
                 offset: min_off as i16,
-            });
+            }
         } else {
-            self.emit_a64(A64Inst::LoadStorePairFp {
+            A64Inst::LoadStorePairFp {
                 load,
                 size: FpMemSize::Q,
                 rt: vreg(lo),
@@ -1703,7 +2013,20 @@ impl Emitter<'_> {
                 rn: Gpr::SP,
                 mode: PairMode::Offset,
                 offset: min_off as i16,
-            });
+            }
+        };
+        if load {
+            self.emit_a64(inst);
+        } else {
+            debug_assert!(!is_a64_call(&inst) && !a64_writes_x17_or_sp(&inst));
+            self.invalidate_gpr_imm_cache(&inst);
+            self.a.emit(inst);
+        }
+        if let (Ok(off1), Ok(off2)) = (i32::try_from(o1), i32::try_from(o2)) {
+            self.sp_reload_cache_record(off1, want_sz, r1);
+            self.sp_reload_cache_record(off2, want_sz, r2);
+        } else {
+            self.sp_reload_cache = [None; 8];
         }
         true
     }
@@ -1789,11 +2112,71 @@ impl Emitter<'_> {
                 }
                 Edit::Spill { src, slot, class } => {
                     let off = self.spill_off(slot);
-                    self.ldst(Self::class_memop(class, false), false, src, Gpr::SP, off);
+                    let sz: u8 = if class == RegClass::Gpr64 { 8 } else { 16 };
+                    let op = Self::class_memop(class, false);
+                    let (eff_base, mode) = self.addr(Gpr::SP, op.bytes(), off);
+                    let inst = match op {
+                        MemOp::Int(o) => {
+                            let mut rt = gpr(src);
+                            if self.can_opt_cache()
+                                && !self.a.is_pinned()
+                                && rt.index() < 31
+                                && self.gpr_imm_cache[rt.index() as usize] == Some(0)
+                            {
+                                rt = Gpr::ZR;
+                            }
+                            A64Inst::ldst(o, rt, eff_base, mode)
+                        }
+                        MemOp::Fp(size) => A64Inst::LoadStoreFp {
+                            load: false,
+                            size,
+                            rt: vreg(src),
+                            rn: eff_base,
+                            mode,
+                        },
+                    };
+                    debug_assert!(!is_a64_call(&inst) && !a64_writes_x17_or_sp(&inst));
+                    self.invalidate_gpr_imm_cache(&inst);
+                    self.a.emit(inst);
+                    if let Ok(off32) = i32::try_from(off) {
+                        self.sp_reload_cache_record(off32, sz, src);
+                    } else {
+                        self.sp_reload_cache = [None; 8];
+                    }
                 }
                 Edit::Reload { slot, dst, class } => {
                     let off = self.spill_off(slot);
+                    let sz: u8 = if class == RegClass::Gpr64 { 8 } else { 16 };
+                    if let Ok(off32) = i32::try_from(off)
+                        && let Some(cached_reg) = self.sp_reload_cache_lookup(off32, sz, dst)
+                    {
+                        if cached_reg == dst {
+                            idx += 1;
+                            continue;
+                        }
+                        if class == RegClass::Gpr64 {
+                            let g_from = gpr(cached_reg);
+                            let g_to = gpr(dst);
+                            let imm_cached = if g_from.hw() < 31 {
+                                self.gpr_imm_cache[g_from.hw() as usize]
+                            } else {
+                                None
+                            };
+                            self.emit_a64(A64Inst::mov(Size::X, g_to, g_from));
+                            if g_to.hw() < 31 {
+                                self.gpr_imm_cache[g_to.hw() as usize] = imm_cached;
+                            }
+                        } else {
+                            self.emit_a64(A64Inst::vmov(vreg(dst), vreg(cached_reg)));
+                        }
+                        self.sp_reload_cache_record(off32, sz, dst);
+                        idx += 1;
+                        continue;
+                    }
                     self.ldst(Self::class_memop(class, true), true, dst, Gpr::SP, off);
+                    if let Ok(off32) = i32::try_from(off) {
+                        self.sp_reload_cache_record(off32, sz, dst);
+                    }
                 }
                 Edit::Remat { kind, dst, .. } => self.remat(kind, dst),
             }
@@ -1843,11 +2226,13 @@ impl Emitter<'_> {
         if !keep_imm_cache {
             self.opt_cache_enabled = false;
             self.gpr_imm_cache = [None; 31];
+            self.sp_reload_cache = [None; 8];
         }
         let res = self.inst_inner(i, b, prev_was_call);
         if !keep_imm_cache {
             self.opt_cache_enabled = saved_opt_cache;
             self.gpr_imm_cache = [None; 31];
+            self.sp_reload_cache = [None; 8];
         }
         res
     }
@@ -1883,6 +2268,7 @@ impl Emitter<'_> {
             }
             MKind::VConst { bytes } => {
                 let d = vreg(self.op_reg(i, 0));
+                self.sp_reload_cache_clear_vec(d);
                 if let Some((arr, imm8, shift, invert)) = crate::isel::match_vec_movi_bytes(*bytes) {
                     self.a.emit(A64Inst::VecMovi {
                         arr,
@@ -1897,6 +2283,7 @@ impl Emitter<'_> {
             }
             MKind::VecTbl2 => {
                 let dst = vreg(self.op_reg(i, 0));
+                self.sp_reload_cache_clear_vec(dst);
                 let t0 = vreg(self.op_reg(i, 1));
                 let t1 = vreg(self.op_reg(i, 2));
                 let idx = vreg(self.op_reg(i, 3));
@@ -5786,6 +6173,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
         e.edits(pt).expect("edits emission");
         let asm = e.a.finish().expect("asm finish");
@@ -5893,6 +6281,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
         for (i, &skipped) in pi_plan.skip_inst.iter().enumerate() {
             if !skipped {
@@ -6139,6 +6528,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
         // 4 unaligned loads in [0x200..=0x2ff] plus 1 negative-delta load at 0x1f9 (0x1f9 - 0x200 = -7).
         for (reg, off) in [
@@ -6310,6 +6700,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
 
         // 1. Establish cache for 0x200.
@@ -6499,6 +6890,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
         let setup_nops = prolog_e.prologue(SymRef(0));
         assert_eq!(setup_nops, 0);
@@ -6540,6 +6932,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
         };
         epilog_e.epilogue(0);
         let e_words: Vec<u32> = epilog_e
@@ -8071,6 +8464,7 @@ mod tests {
                 has_jump_table: false,
                 x17_sp_base: None,
                 gpr_imm_cache: [None; 31],
+                sp_reload_cache: [None; 8],
             };
             let _ = e.prologue(SymRef(42));
             let out = e.a.finish().expect("chkstk finish");
@@ -8109,5 +8503,374 @@ mod tests {
         assert_eq!(ws_unaligned.len(), 6, "expected 6 prologue instructions: {ws_unaligned:#x?}");
         assert_eq!(ws_unaligned[5], expected_unaligned_sub, "expected sub sp, sp, x17");
         let _ = mi;
+    }
+
+    #[test]
+    fn sp_reload_cache_elides_reuses_and_invalidates_cleanly() {
+        let mut vc = VCode::default();
+        let x0 = vc.new_vreg(RegClass::Gpr64);
+        // 0: Call sym 0 (invalidates cache)
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Call {
+                tgt: CallTgt::Sym(SymRef(0)),
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: true,
+            is_move: None,
+            ir_inst: None,
+        });
+        // 1: Frame/SP store `str x0, [sp, #0]` (invalidates cache)
+        vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Mem {
+                load: false,
+                op: MemOp::Int(LdStOp::StrX),
+                base: MBase::OutArg,
+                off: 0,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 0,
+            ops_len: 1,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        // 2: Def `mov x10, x11` (invalidates only x10, not x9)
+        vc.insts.push(crate::vcode::VInst {
+            kind: MKind::Real(A64Inst::mov(Size::X, Gpr::new(0), Gpr::new(1))),
+            ops_start: 1,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 3,
+            ..crate::vcode::VBlock::default()
+        });
+        let pt0 = InstPoint::use_pt(Inst(0));
+        let pt1 = InstPoint::use_pt(Inst(1));
+        let pt2 = InstPoint::use_pt(Inst(2));
+        let spill_slots = SpillSlotTable {
+            slots: vec![
+                SpillSlotDesc {
+                    offset: 0,
+                    size: 8,
+                    align: 8,
+                    class: RegClass::Gpr64,
+                },
+                SpillSlotDesc {
+                    offset: 16,
+                    size: 16,
+                    align: 16,
+                    class: RegClass::Vec128,
+                },
+                SpillSlotDesc {
+                    offset: 32,
+                    size: 8,
+                    align: 8,
+                    class: RegClass::Gpr64,
+                },
+            ],
+            frame_size: 48,
+            max_align: 16,
+        };
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 0, 1, 1],
+            allocs: vec![px(0)],
+            spill_slots,
+            edits: vec![
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 0),
+                    edit: Edit::Spill {
+                        src: px(9),
+                        slot: SpillSlot(0),
+                        class: RegClass::Gpr64,
+                    },
+                },
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 1),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(0),
+                        dst: px(9),
+                        class: RegClass::Gpr64,
+                    },
+                },
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 2),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(0),
+                        dst: px(10),
+                        class: RegClass::Gpr64,
+                    },
+                },
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 3),
+                    edit: Edit::Spill {
+                        src: pv(3),
+                        slot: SpillSlot(1),
+                        class: RegClass::Vec128,
+                    },
+                },
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 4),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(1),
+                        dst: pv(3),
+                        class: RegClass::Vec128,
+                    },
+                },
+                PlacedEdit {
+                    point: pt0,
+                    order: PlacedEdit::order_key(EditPhase::DefSpill, 5),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(1),
+                        dst: pv(4),
+                        class: RegClass::Vec128,
+                    },
+                },
+                // After call at inst 0, reload slot 0 into x10 must emit ldr.
+                PlacedEdit {
+                    point: pt1,
+                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(0),
+                        dst: px(10),
+                        class: RegClass::Gpr64,
+                    },
+                },
+                // After SP store at inst 1, reload slot 0 into x10 must emit ldr again.
+                PlacedEdit {
+                    point: pt2,
+                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(0),
+                        dst: px(10),
+                        class: RegClass::Gpr64,
+                    },
+                },
+            ],
+            ..AllocOutput::default()
+        };
+        let layout = FrameLayout::default();
+        let mut e = Emitter {
+            a: Assembler::new(),
+            vc: &vc,
+            alloc: &alloc,
+            layout: &layout,
+            format: ObjectFormat::MachO,
+            labels: Vec::new(),
+            resolved_target: Vec::new(),
+            next_emitted: Vec::new(),
+            invoke_sites: Vec::new(),
+            non_invoke_call_labels: Vec::new(),
+            epilog_labels: Vec::new(),
+            slow_epilog_spans: Vec::new(),
+            post_index: Vec::new(),
+            pair_inst: Vec::new(),
+            copy_dyn_32_sym: None,
+            nounwind_syms: None,
+            has_inline_asm: false,
+            dedup_traps: true,
+            opt_cache_enabled: true,
+            min_opt_offset: 0,
+            last_trap_imm: None,
+            last_was_call: false,
+            last_code_block: 0,
+            has_jump_table: false,
+            x17_sp_base: None,
+            gpr_imm_cache: [None; 31],
+            sp_reload_cache: [None; 8],
+        };
+
+        // 1. Spill x9 -> [sp,#0], reload x9 (elided), reload x10 (mov x10, x9),
+        //    spill q3 -> [sp,#16], reload q3 (elided), reload q4 (vmov v4, v3).
+        e.edits(pt0).expect("pt0 edits");
+        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(9)), Some(px(10)));
+        assert_eq!(e.sp_reload_cache_lookup(16, 16, pv(3)), Some(pv(4)));
+
+        // 2. Def of x10 invalidates slot 0 (which was held in x10) but keeps slot 1 in v4.
+        e.emit_a64(A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(11)));
+        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), None);
+        assert_eq!(e.sp_reload_cache_lookup(16, 16, pv(4)), Some(pv(4)));
+
+        // 3. Call invalidates entire cache.
+        e.inst(0, 0).expect("call inst");
+        assert!(e.sp_reload_cache.iter().all(Option::is_none));
+        e.edits(pt1).expect("pt1 edits");
+        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), Some(px(10)));
+
+        // 4. SP store invalidates entire cache.
+        e.inst(1, 0).expect("sp store inst");
+        assert!(e.sp_reload_cache.iter().all(Option::is_none));
+        e.edits(pt2).expect("pt2 edits");
+        assert_eq!(e.sp_reload_cache_lookup(0, 8, px(10)), Some(px(10)));
+
+        // 5. Block label bind resets cache (test via `emit_function_with_opt` with 2 blocks).
+        let asm = e.a.finish().expect("asm finish");
+        let words: Vec<u32> = asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let str_x9 = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(0)));
+        let mov_x10_x9 = encode(&A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(9)));
+        let str_q3 = encode(&A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: VReg::new(3),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(16),
+        });
+        let mov_v4_v3 = encode(&A64Inst::vmov(VReg::new(4), VReg::new(3)));
+        let mov_x10_x11 = encode(&A64Inst::mov(Size::X, Gpr::new(10), Gpr::new(11)));
+        let ldr_x10 = encode(&A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), Gpr::SP, AddrMode::Scaled(0)));
+        let str_x0 = encode(&A64Inst::ldst(LdStOp::StrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(0)));
+        assert_eq!(words.len(), 9, "unexpected word count: {words:#x?}");
+        assert_eq!(words[0], str_x9);
+        assert_eq!(words[1], mov_x10_x9);
+        assert_eq!(words[2], str_q3);
+        assert_eq!(words[3], mov_v4_v3);
+        assert_eq!(words[4], mov_x10_x11);
+        // words[5] is `bl sym0`
+        assert_eq!(words[6], ldr_x10);
+        assert_eq!(words[7], str_x0);
+        assert_eq!(words[8], ldr_x10);
+
+        // 6. Verify block-label reset across blocks in `emit_function_with_opt`.
+        // Insert an intervening `ret` block (`b1`) so `str` and `ldr` are not adjacent in the
+        // instruction stream (avoiding `peephole_misc_cleanup`'s adjacent store-load rule).
+        let mut vc2 = VCode::default();
+        vc2.insts.push(crate::vcode::VInst {
+            kind: MKind::Jump { target: 2 },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc2.insts.push(crate::vcode::VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc2.insts.push(crate::vcode::VInst {
+            kind: MKind::Ret,
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            is_move: None,
+            ir_inst: None,
+        });
+        vc2.blocks.push(crate::vcode::VBlock {
+            start: 0,
+            end: 1,
+            ..crate::vcode::VBlock::default()
+        });
+        vc2.blocks.push(crate::vcode::VBlock {
+            start: 1,
+            end: 2,
+            ..crate::vcode::VBlock::default()
+        });
+        vc2.blocks.push(crate::vcode::VBlock {
+            start: 2,
+            end: 3,
+            ..crate::vcode::VBlock::default()
+        });
+        let alloc2 = AllocOutput {
+            inst_op_start: vec![0, 0, 0, 0],
+            spill_slots: SpillSlotTable {
+                slots: vec![SpillSlotDesc {
+                    offset: 0,
+                    size: 8,
+                    align: 8,
+                    class: RegClass::Gpr64,
+                }],
+                frame_size: 16,
+                max_align: 16,
+            },
+            edits: vec![
+                PlacedEdit {
+                    point: InstPoint::use_pt(Inst(0)),
+                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                    edit: Edit::Spill {
+                        src: px(9),
+                        slot: SpillSlot(0),
+                        class: RegClass::Gpr64,
+                    },
+                },
+                PlacedEdit {
+                    point: InstPoint::use_pt(Inst(2)),
+                    order: PlacedEdit::order_key(EditPhase::Transition, 0),
+                    edit: Edit::Reload {
+                        slot: SpillSlot(0),
+                        dst: px(9),
+                        class: RegClass::Gpr64,
+                    },
+                },
+            ],
+            ..AllocOutput::default()
+        };
+        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let ctx = crate::ModuleCtx {
+            func_syms: &[],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 0,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&mi_m, &ctx);
+        let lowered2 = Lowered {
+            vcode: vc2,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: false,
+            force_fp: false,
+        };
+        let layout2 = FrameLayout {
+            os: Os::MacOs,
+            frameless: true,
+            locals_size: 16,
+            spill_base: 0,
+            ..FrameLayout::default()
+        };
+        let em2 = emit_function_with_opt(&mi, &lowered2, &alloc2, &layout2, false, 0, OptLevel::Default)
+            .expect("emit 3-block fn");
+        let ws2: Vec<u32> = em2
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let ldr_x9 = encode(&A64Inst::ldst(LdStOp::LdrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(0)));
+        assert!(ws2.contains(&str_x9), "expected spill str x9 in block 0: {ws2:#x?}");
+        assert!(
+            ws2.contains(&ldr_x9),
+            "block label bind must invalidate sp_reload_cache so block 2 emits ldr x9: {ws2:#x?}"
+        );
     }
 }

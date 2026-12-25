@@ -1980,9 +1980,71 @@ impl Assembler {
             tgt
         };
         let nom_offs = build_nominal_offsets(&self.items, &self.entries);
+        let falls_through_to = |items: &[Item], start: usize, tgt: Label| -> bool {
+            let mut j = start;
+            while j < items.len() {
+                match items[j] {
+                    Item::Bind(lbl) => {
+                        if lbl == tgt {
+                            return true;
+                        }
+                        j += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let is_flag_only_cmp_tst = |w: u32| -> bool {
+            (w & 0x1F) == 31
+                && ((w & 0x3F80_0000) == 0x3100_0000
+                    || (w & 0x3F20_0000) == 0x2B00_0000
+                    || (w & 0x3F20_0000) == 0x2B20_0000
+                    || (w & 0x7F80_0000) == 0x7200_0000
+                    || (w & 0x7F00_0000) == 0x6A00_0000)
+        };
+        let nzcv_dead_after_binds = |items: &[Item], mut j: usize| -> bool {
+            while matches!(items.get(j), Some(Item::Bind(_))) {
+                j += 1;
+            }
+            for _ in 0..8 {
+                let Some(it) = items.get(j) else {
+                    return true;
+                };
+                match *it {
+                    Item::Word(w) => {
+                        if word_reads_nzcv(w) {
+                            return false;
+                        }
+                        if word_writes_nzcv(w)
+                            || w == RET_WORD
+                            || is_brk_word(w)
+                            || is_udf_word(w)
+                        {
+                            return true;
+                        }
+                    }
+                    Item::Branch {
+                        kind: BranchKind::Bl,
+                        ..
+                    }
+                    | Item::Reloc {
+                        kind: RelocKind::Call26 | RelocKind::Branch26,
+                        ..
+                    } => return true,
+                    Item::Reloc { .. } | Item::PoolLoad { .. } | Item::Adr { .. } => {}
+                    _ => return false,
+                }
+                j += 1;
+            }
+            false
+        };
         let mut changed = false;
         let mut drop_flags = vec![false; n];
         for i in 0..n {
+            if drop_flags[i] {
+                continue;
+            }
             let Item::Branch { kind, target } = self.items[i] else {
                 continue;
             };
@@ -1993,21 +2055,7 @@ impl Assembler {
                     // Drop fallthrough `b L_next` first when only `Bind` items intervene before
                     // `L_next`, so a fallthrough branch to `ret`/`brk` is deleted instead of
                     // emitting a duplicate 4-byte `ret`/`brk`.
-                    let mut j = i + 1;
-                    let mut falls_through = false;
-                    while j < n {
-                        match self.items[j] {
-                            Item::Bind(lbl) => {
-                                if lbl == final_tgt {
-                                    falls_through = true;
-                                    break;
-                                }
-                                j += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                    if falls_through {
+                    if falls_through_to(&self.items, i + 1, final_tgt) {
                         drop_flags[i] = true;
                         changed = true;
                         continue;
@@ -2031,6 +2079,73 @@ impl Assembler {
                 }
                 BranchKind::BCond(_) | BranchKind::Cbz { .. } | BranchKind::Tbz { .. } => {
                     let final_tgt = resolve_b_chain(&self.items, target);
+                    // 1. Drop fallthrough conditional branch (crossing only `Bind` items).
+                    if falls_through_to(&self.items, i + 1, target)
+                        || (final_tgt != target && falls_through_to(&self.items, i + 1, final_tgt))
+                    {
+                        drop_flags[i] = true;
+                        if matches!(kind, BranchKind::BCond(_))
+                            && i > 0
+                            && !drop_flags[i - 1]
+                            && let Item::Word(pw) = self.items[i - 1]
+                            && is_flag_only_cmp_tst(pw)
+                            && nzcv_dead_after_binds(&self.items, i + 1)
+                        {
+                            drop_flags[i - 1] = true;
+                        }
+                        changed = true;
+                        continue;
+                    }
+                    // 2. Invert `b.cc/cbz/tbz L_next; b L_target; L_next:` -> `b.!cc/cbnz/tbnz L_target`.
+                    if let Some(inv) = kind.inverted()
+                        && i + 1 < n
+                        && !drop_flags[i + 1]
+                        && let Item::Branch {
+                            kind: BranchKind::B,
+                            target: b_target,
+                        } = self.items[i + 1]
+                        && falls_through_to(&self.items, i + 2, target)
+                    {
+                        if falls_through_to(&self.items, i + 2, b_target) {
+                            drop_flags[i] = true;
+                            drop_flags[i + 1] = true;
+                            if matches!(kind, BranchKind::BCond(_))
+                                && i > 0
+                                && !drop_flags[i - 1]
+                                && let Item::Word(pw) = self.items[i - 1]
+                                && is_flag_only_cmp_tst(pw)
+                                && nzcv_dead_after_binds(&self.items, i + 2)
+                            {
+                                drop_flags[i - 1] = true;
+                            }
+                            changed = true;
+                            continue;
+                        }
+                        let final_b_tgt = resolve_b_chain(&self.items, b_target);
+                        // Conservative margin avoids pushing a 4B branch into an 8B relaxed pair.
+                        let max_disp = match inv {
+                            BranchKind::Tbz { .. } => 28 * 1024,
+                            _ => 512 * 1024,
+                        };
+                        let chosen = [final_b_tgt, b_target].into_iter().find(|&cand| {
+                            lbl_idx
+                                .get(cand.0 as usize)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|tidx| {
+                                    (nom_offs[tidx] as i64 - nom_offs[i] as i64).abs() <= max_disp
+                                })
+                        });
+                        if let Some(tgt) = chosen {
+                            self.items[i] = Item::Branch {
+                                kind: inv,
+                                target: tgt,
+                            };
+                            drop_flags[i + 1] = true;
+                            changed = true;
+                            continue;
+                        }
+                    }
                     if final_tgt != target
                         && let Some(tidx) = lbl_idx.get(final_tgt.0 as usize).copied().flatten()
                     {
@@ -5318,6 +5433,104 @@ mod debug_anchor_tests {
         assert_eq!(ws_b[0], encode(&A64Inst::Brk { imm: 7 }));
         assert_eq!(ws_b[1], encode(&A64Inst::B { offset: 8 }));
         let _ = x9;
+    }
+
+    #[test]
+    fn peephole_branch_folding_drops_fallthrough_cond_and_inverts_over_b() {
+        let x9 = Gpr::new(9);
+        let x10 = Gpr::new(10);
+
+        // (A1) Fallthrough `b.ls L_next` with dead preceding `cmp` drops both instructions.
+        let mut a = Assembler::new();
+        let l_next = a.new_label();
+        let l_end = a.new_label();
+        a.emit(A64Inst::cmp_imm(Size::W, x9, 0x39));
+        a.b_cond(Cond::Ls, l_next);
+        a.bind(l_next);
+        a.emit(A64Inst::cmp_imm(Size::W, x10, 0));
+        a.b_cond(Cond::Eq, l_end);
+        a.emit(A64Inst::cset(Size::W, x10, Cond::Eq));
+        a.bind(l_end);
+        a.emit(A64Inst::ret());
+        a.peephole_branch_folding(true);
+        let ws_a: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_a.len(), 4, "dead cmp + fallthrough b.ls must drop: {ws_a:#x?}");
+        assert_eq!(ws_a[0], encode(&A64Inst::cmp_imm(Size::W, x10, 0)));
+
+        // (A2) Fallthrough `b.ls L_next` before live NZCV reader `csel` drops only `b.ls`.
+        let mut b = Assembler::new();
+        let l_csel = b.new_label();
+        b.emit(A64Inst::cmp_imm(Size::W, x9, 0x39));
+        b.b_cond(Cond::Ls, l_csel);
+        b.bind(l_csel);
+        b.emit(A64Inst::cset(Size::W, x10, Cond::Ls));
+        b.emit(A64Inst::ret());
+        b.peephole_branch_folding(true);
+        let ws_b: Vec<u32> = b
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_b.len(), 3, "live cset must keep cmp while dropping fallthrough b.ls: {ws_b:#x?}");
+        assert_eq!(ws_b[0], encode(&A64Inst::cmp_imm(Size::W, x9, 0x39)));
+        assert_eq!(ws_b[1], encode(&A64Inst::cset(Size::W, x10, Cond::Ls)));
+
+        // (B) Invert `b.cc/cbz/tbz L_next; b L_target; L_next:`.
+        let mut c = Assembler::new();
+        let (l_n1, l_n2, l_n3, l_mid, l_n4, l_tgt) = (
+            c.new_label(),
+            c.new_label(),
+            c.new_label(),
+            c.new_label(),
+            c.new_label(),
+            c.new_label(),
+        );
+        c.b_cond(Cond::Eq, l_n1);
+        c.b(l_tgt);
+        c.bind(l_n1);
+        c.cbz(Size::X, x9, l_n2);
+        c.b(l_tgt);
+        c.bind(l_n2);
+        c.tbz(x10, 3, l_n3);
+        c.b(l_tgt);
+        c.bind(l_n3);
+        // Negative guard: intervening `Bind(l_mid)` prevents inversion.
+        c.b_cond(Cond::Ne, l_n4);
+        c.bind(l_mid);
+        c.b(l_tgt);
+        c.bind(l_n4);
+        c.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 1));
+        c.bind(l_tgt);
+        c.emit(A64Inst::ret());
+        c.peephole_branch_folding(false);
+        let ws_c: Vec<u32> = c
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // Kept: b.ne l_tgt (0), cbnz l_tgt (1), tbnz l_tgt (2), b.ne l_n4 (3), b l_tgt (4), add (5), ret (6).
+        assert_eq!(ws_c.len(), 7, "expected 3 inversions and 1 guarded pair: {ws_c:#x?}");
+        assert_eq!(ws_c[0], encode(&A64Inst::BCond { cond: Cond::Ne, offset: 24 }));
+        assert_eq!(ws_c[1], encode(&A64Inst::Cbz { nonzero: true, size: Size::X, rt: x9, offset: 20 }));
+        assert_eq!(ws_c[2], encode(&A64Inst::Tbz { nonzero: true, rt: x10, bit: 3, offset: 16 }));
+        assert_eq!(ws_c[3], encode(&A64Inst::BCond { cond: Cond::Ne, offset: 8 }));
+        assert_eq!(ws_c[4], encode(&A64Inst::B { offset: 8 }));
     }
 
     #[test]
