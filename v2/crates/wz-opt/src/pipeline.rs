@@ -271,8 +271,9 @@ const CLEAN_CARRIED_VALUES: u32 = 1 << 9;
 const CLEAN_NARROW_COPIES: u32 = 1 << 10;
 const CLEAN_SINK_COLD_DEFS: u32 = 1 << 11;
 const CLEAN_SWITCH_BIT_TEST: u32 = 1 << 12;
+const CLEAN_LICM: u32 = 1 << 13;
 
-const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN;
+const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN | CLEAN_LICM;
 const CLEAN_FUNC_SIGS_MASK: u32 = CLEAN_TAIL_REC | CLEAN_SROA;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -310,6 +311,9 @@ fn clean_pass_bit(name: &str, func: &Function, module: &Module) -> u32 {
         "narrow-copies" => CLEAN_NARROW_COPIES,
         "sink-cold-defs" => CLEAN_SINK_COLD_DEFS,
         "switch-bit-test" => CLEAN_SWITCH_BIT_TEST,
+        // `LicmPass` can inspect direct defined callees via `readonly_funcs`; only cache
+        // clean state when the function has no direct calls to defined functions.
+        "licm" if !func_has_direct_defined_call(func, module) => CLEAN_LICM,
         _ => 0,
     }
 }
@@ -915,7 +919,6 @@ enum PipelineStage {
     ModuleThenCleanup {
         pass: Box<dyn ModulePass>,
         cleanup: Vec<Box<dyn FunctionPass>>,
-        only_if_prev_changed: bool,
     },
     /// Runs a function pass per function and immediately runs `cleanup` only on
     /// functions where `pass` returned `preserved != PreservedAnalyses::ALL`.
@@ -1078,7 +1081,7 @@ impl OptPipeline {
                     Box::new(DseAdcePass),
                 ],
             );
-            pipe.add_module_if_prev_changed_then_cleanup(
+            pipe.add_module_then_cleanup(
                 InlinePass,
                 vec![
                     Box::new(SroaMem2RegPass),
@@ -1390,19 +1393,6 @@ impl OptPipeline {
         self.stages.push(PipelineStage::ModuleThenCleanup {
             pass: Box::new(pass),
             cleanup,
-            only_if_prev_changed: false,
-        });
-    }
-
-    fn add_module_if_prev_changed_then_cleanup<P: ModulePass + 'static>(
-        &mut self,
-        pass: P,
-        cleanup: Vec<Box<dyn FunctionPass>>,
-    ) {
-        self.stages.push(PipelineStage::ModuleThenCleanup {
-            pass: Box::new(pass),
-            cleanup,
-            only_if_prev_changed: true,
         });
     }
 
@@ -1483,7 +1473,6 @@ impl OptPipeline {
             wz_ir::FunctionMeta::new(module.target.features),
         );
         let mut stage_idx = 0usize;
-        let mut last_module_changed = false;
         while stage_idx < self.stages.len() {
             match &self.stages[stage_idx] {
                 PipelineStage::Module(pass) => {
@@ -1497,7 +1486,6 @@ impl OptPipeline {
                     if let Some(t0) = t0 {
                         timer.record(pass.name(), t0.elapsed(), preserved == PreservedAnalyses::ALL);
                     }
-                    last_module_changed = preserved != PreservedAnalyses::ALL;
                     cache.invalidate_module(preserved);
                     stats.passes_executed += 1;
                     if self.config.verify_each {
@@ -1585,16 +1573,7 @@ impl OptPipeline {
                     }
                     stage_idx += 1;
                 }
-                PipelineStage::ModuleThenCleanup {
-                    pass,
-                    cleanup,
-                    only_if_prev_changed,
-                } => {
-                    if *only_if_prev_changed && !last_module_changed {
-                        last_module_changed = false;
-                        stage_idx += 1;
-                        continue;
-                    }
+                PipelineStage::ModuleThenCleanup { pass, cleanup } => {
                     let before_sigs: Vec<(FuncId, usize, usize, usize, usize)> = module
                         .functions
                         .iter()
@@ -1618,7 +1597,6 @@ impl OptPipeline {
                     if let Some(t0) = t0 {
                         timer.record(pass.name(), t0.elapsed(), preserved == PreservedAnalyses::ALL);
                     }
-                    last_module_changed = preserved != PreservedAnalyses::ALL;
                     cache.invalidate_module(preserved);
                     stats.passes_executed += 1;
                     if self.config.verify_each {

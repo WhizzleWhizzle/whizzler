@@ -505,8 +505,8 @@ fn is_peelable_loop_op(op: Opcode) -> bool {
         )
 }
 
-/// Peels 1 iteration from a small innermost single-preheader single-latch loop (`<= 55` live
-/// insts, `<= 8` blocks) when a header `Phi` alternates from constant `C0` (preheader) to a
+/// Peels 1 iteration from a small innermost single-preheader single-latch loop (`<= 72` non-cold
+/// insts, `<= 12` blocks) when a header `Phi` alternates from constant `C0` (preheader) to a
 /// different constant `C1` (latch) and drives a `Branch` inside the loop body.
 ///
 /// The peeled copy executes with `first = C0` and enters the main loop at `header` with
@@ -529,7 +529,7 @@ fn loop_has_first_flag_phi_shape(
     if header.index() == 0
         || !lp.children.is_empty()
         || func.blocks[header.index()].cold
-        || lp.blocks.len() > 8
+        || lp.blocks.len() > 12
         || lp.blocks.first().copied() != Some(header)
     {
         return false;
@@ -588,7 +588,7 @@ fn peel_first_iteration_flag_loop(
     use crate::passes::util::{const_int_of, insert_const_int_before};
 
     let header = lp.header;
-    if header.index() == 0 || !lp.children.is_empty() || lp.blocks.len() > 8 {
+    if header.index() == 0 || !lp.children.is_empty() || lp.blocks.len() > 12 {
         return false;
     }
     let Some(&first_blk) = lp.blocks.first() else {
@@ -646,6 +646,7 @@ fn peel_first_iteration_flag_loop(
     }
 
     let mut total_insts = 0usize;
+    let mut non_cold_insts = 0usize;
     let mut call_count = 0usize;
     let mut invoke_count = 0usize;
     let mut switch_count = 0usize;
@@ -654,9 +655,13 @@ fn peel_first_iteration_flag_loop(
     let mut exit_edges: Vec<(BlockId, BlockId, bool)> = Vec::new(); // (src, dst, is_unwind)
 
     for &bb in &lp.blocks {
+        let blk_is_cold = func.blocks[bb.index()].cold;
         for iid in func.block_insts(bb) {
             total_insts += 1;
-            if total_insts > 48 {
+            if !blk_is_cold {
+                non_cold_insts += 1;
+            }
+            if non_cold_insts > 72 || total_insts > 128 {
                 return false;
             }
             let inst = func.insts[iid.index()];
@@ -694,12 +699,12 @@ fn peel_first_iteration_flag_loop(
             }
             if inst.op == Opcode::Call || inst.op == Opcode::Invoke {
                 call_count += 1;
-                if call_count > 3 {
+                if call_count > 4 {
                     return false;
                 }
                 if inst.op == Opcode::Invoke {
                     invoke_count += 1;
-                    if invoke_count > 2 {
+                    if invoke_count > 3 {
                         return false;
                     }
                 }
@@ -785,7 +790,43 @@ fn peel_first_iteration_flag_loop(
     }
 
     // Find a header `Phi` alternating from constant `C0` (`pre`) to constant `C1 != C0` (`latch`)
-    // that drives a `Branch` inside the loop body (directly or via a single `ICmp`/`Not`).
+    // that drives a `Branch` inside the loop body (directly or via up to 3 `ICmp`/`Not`/`Trunc`/`ZExt` hops).
+    fn val_depends_on_flag_phi(
+        func: &Function,
+        v: ValueId,
+        phi_val: ValueId,
+        depth: u8,
+    ) -> bool {
+        if v == phi_val {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Some(cm) = func.value_meta(v) else {
+            return false;
+        };
+        if cm.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(&ci) = func.insts.get(cm.def as usize) else {
+            return false;
+        };
+        if !matches!(
+            ci.op,
+            Opcode::ICmp | Opcode::Not | Opcode::Trunc | Opcode::ZExt
+        ) {
+            return false;
+        }
+        let mut hit = false;
+        for_each_inst_value_use(func, &ci, |u| {
+            if !hit && val_depends_on_flag_phi(func, u, phi_val, depth - 1) {
+                hit = true;
+            }
+        });
+        hit
+    }
+
     let mut flag_phi_info: Option<(InstId, ValueId, ValueId, u128)> = None;
     for &(phi_iid, phi_val, vp, vl) in &hdr_phis {
         let Some((c0, w0)) = const_int_of(func, vp) else {
@@ -809,27 +850,7 @@ fn peel_first_iteration_flag_loop(
             let Some(&cond_raw) = func.inst_raw_operands(&term).first() else {
                 return false;
             };
-            let cond = ValueId::new(cond_raw);
-            if cond == phi_val {
-                return true;
-            }
-            let Some(cm) = func.value_meta(cond) else {
-                return false;
-            };
-            if cm.flags.contains(ValueFlags::IS_PARAM) {
-                return false;
-            }
-            let ci = func.insts[cm.def as usize];
-            if matches!(ci.op, Opcode::ICmp | Opcode::Not) {
-                let mut hit = false;
-                for_each_inst_value_use(func, &ci, |u| {
-                    if u == phi_val {
-                        hit = true;
-                    }
-                });
-                return hit;
-            }
-            false
+            val_depends_on_flag_phi(func, ValueId::new(cond_raw), phi_val, 3)
         });
         if drives_branch {
             flag_phi_info = Some((phi_iid, phi_val, vp, c1));
@@ -3145,5 +3166,138 @@ mod tests {
             orig_b2,
             "loop containing LandingPad must NOT be peeled"
         );
+    }
+
+    #[test]
+    fn peels_i8_bool_first_flag_ten_block_two_invoke_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "__gxx_personality_v0_lr_19b",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let step_fn = mb.declare_function(
+            "ser_step_19b",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(step_fn);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let y = fb.add(x, c1);
+            fb.ret(&[y]);
+            fb.finish();
+        }
+        let mut meta = wz_ir::FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "value_serialize_i8_first_19b",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let pre = fb.create_block();
+            let hdr = fb.create_block();
+            let check_first = fb.create_block();
+            let comma_bb = fb.create_block();
+            let after_comma = fb.create_block();
+            let reserve_chk = fb.create_block();
+            let reserve_cold = fb.create_block();
+            let elem_inv1 = fb.create_block();
+            let elem_inv2 = fb.create_block();
+            let body_pad = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+            let unwind = fb.create_block();
+            fb.set_block_cold(reserve_cold, true);
+
+            fb.switch_to_block(pre);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let ten = fb.const_int(TypeId::I64, 10);
+            let t_i8 = fb.const_int(TypeId::I8, 1);
+            let f_i8 = fb.const_int(TypeId::I8, 0);
+            fb.jump(hdr);
+
+            // 10-block loop: hdr, check_first, comma_bb, after_comma, reserve_chk,
+            // reserve_cold, elem_inv1, elem_inv2, body_pad, latch.
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (first_phi, first) = fb.phi(TypeId::I8, &[(pre, t_i8)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, check_first, exit);
+
+            fb.switch_to_block(check_first);
+            let is_first = fb.cast(Opcode::Trunc, first, TypeId::I1);
+            fb.branch(is_first, after_comma, comma_bb);
+
+            fb.switch_to_block(comma_bb);
+            let acc_comma = fb.add(acc, ten);
+            fb.jump(after_comma);
+
+            fb.switch_to_block(after_comma);
+            let (_, acc1) = fb.phi(TypeId::I64, &[(check_first, acc), (comma_bb, acc_comma)]);
+            fb.jump(reserve_chk);
+
+            fb.switch_to_block(reserve_chk);
+            let need_grow = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(need_grow, reserve_cold, elem_inv1);
+
+            fb.switch_to_block(reserve_cold);
+            let acc_grow = fb.add(acc1, one);
+            fb.jump(elem_inv1);
+
+            fb.switch_to_block(elem_inv1);
+            let (_, acc2) = fb.phi(TypeId::I64, &[(reserve_chk, acc1), (reserve_cold, acc_grow)]);
+            let (_, r1_opt) = fb.invoke(step_fn, &[acc2], TypeId::I64, elem_inv2, unwind, None, None);
+            let r1 = r1_opt.unwrap();
+
+            fb.switch_to_block(elem_inv2);
+            let (_, r2_opt) = fb.invoke(step_fn, &[r1], TypeId::I64, body_pad, unwind, None, None);
+            let r2 = r2_opt.unwrap();
+
+            fb.switch_to_block(body_pad);
+            let acc3 = fb.add(r2, i);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, latch, i_next);
+            fb.add_phi_incoming(acc_phi, latch, acc3);
+            fb.add_phi_incoming(first_phi, latch, f_i8);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(unwind);
+            let _ = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+            fb.unreachable();
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let orig_blocks = module.defined_func(fid).unwrap().blocks.len();
+        let before: Vec<i64> = [0, 1, 2, 5].into_iter().map(|n| eval_i64(&module, fid, &[n])).collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        assert!(
+            module.defined_func(fid).unwrap().blocks.len() > orig_blocks,
+            "10-block I8-bool Trunc->Branch loop with 2 invokes must peel"
+        );
+        let after: Vec<i64> = [0, 1, 2, 5].into_iter().map(|n| eval_i64(&module, fid, &[n])).collect();
+        assert_eq!(before, after, "peeled loop must match interpreter output");
     }
 }

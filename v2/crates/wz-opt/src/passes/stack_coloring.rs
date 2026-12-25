@@ -1606,10 +1606,144 @@ fn color_exact_tier(
 
     // Optional exact forward-touched ∩ backward-used-before-kill liveness for strictly
     // unmarked multi-block slots (`is_mb_exact`).
-    let (fwd_in, bwd_in, bwd_out, mb_block_events) = if has_mb {
+    //
+    // A multi-block unmarked slot that is ONLY written via exact offset-0 `ParamKind::SRet`
+    // direct `Call`/`Invoke` arguments to a SINGLE callee `FuncId` (never written via
+    // `Store`/`Memcpy`-dst/`Memmove`-dst/`Memset`/atomics, never passed as a non-`SRet` arg
+    // or duplicated in the same call, and never written by a second distinct `SRet` callee
+    // that could initialize only a shorter prefix) cannot carry partial-field state across
+    // an `SRet` call, so that `SRet` call/normal-edge `Invoke` soundly kills prior liveness
+    // of the slot across loop iterations (e.g. `User::visit_map`).
+    let (fwd_in, bwd_in, bwd_out, mb_block_events, sret_invoke_kills) = if has_mb {
+        let exact_sret_callee = |inst: &Inst, arg_idx: usize, v: ValueId, sid: SlotId| -> Option<wz_ir::FuncId> {
+            let cd = func.aux_calls.get(inst.aux as usize)?;
+            let CallTarget::Direct(callee) = cd.target else {
+                return None;
+            };
+            let sig = if callee == func.id {
+                Some(&func.sig)
+            } else {
+                module.and_then(|m| m.func_signature(callee))
+            };
+            (sig.is_some_and(|s| s.param_attr(arg_idx).kind == ParamKind::SRet)
+                && is_exact_offset0_slot_ptr(func, v, sid))
+            .then_some(callee)
+        };
+        let mut sret_kill_eligible: Vec<bool> = (0..s_count)
+            .map(|ei| is_mb_exact[ei] && func.slots[exact_slots[ei].index()].size > 0)
+            .collect();
+        let mut sret_callee: Vec<Option<wz_ir::FuncId>> = vec![None; s_count];
+        let mut seen_call_sret: Vec<usize> = Vec::new();
+        for &bb in cfg.rpo() {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                let ops = func.inst_raw_operands(&inst);
+                match inst.op {
+                    Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::Phi | Opcode::Select => {}
+                    Opcode::Bitcast if func.value_type(inst.result) == Some(TypeId::PTR) => {}
+                    Opcode::Load | Opcode::AtomicLoad | Opcode::VecMaskedLoad => {}
+                    Opcode::Memcpy | Opcode::Memmove => {
+                        for idx in [0usize, 2usize] {
+                            if let Some(&raw) = ops.get(idx) {
+                                let v = ValueId::new(raw);
+                                if v.is_valid()
+                                    && let Some(slots) = val_slots.get(v.index())
+                                {
+                                    for &sid in slots {
+                                        let ei = slot_to_exact[sid.index()];
+                                        if ei != u32::MAX {
+                                            sret_kill_eligible[ei as usize] = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Call | Opcode::Invoke => {
+                        if let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                            && let Some(tok) = cd.funclet
+                            && tok.is_valid()
+                            && let Some(slots) = val_slots.get(tok.index())
+                        {
+                            for &sid in slots {
+                                let ei = slot_to_exact[sid.index()];
+                                if ei != u32::MAX {
+                                    sret_kill_eligible[ei as usize] = false;
+                                }
+                            }
+                        }
+                        let skip = if inst.op == Opcode::Invoke { 2 } else { 0 };
+                        seen_call_sret.clear();
+                        for (arg_idx, &raw) in ops.iter().skip(skip).enumerate() {
+                            let v = ValueId::new(raw);
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &sid in slots {
+                                    let ei = slot_to_exact[sid.index()];
+                                    if ei == u32::MAX || !sret_kill_eligible[ei as usize] {
+                                        continue;
+                                    }
+                                    let ei_u = ei as usize;
+                                    if seen_call_sret.contains(&ei_u) {
+                                        sret_kill_eligible[ei_u] = false;
+                                    } else if let Some(callee) =
+                                        exact_sret_callee(&inst, arg_idx, v, sid)
+                                    {
+                                        match sret_callee[ei_u] {
+                                            None => {
+                                                sret_callee[ei_u] = Some(callee);
+                                                seen_call_sret.push(ei_u);
+                                            }
+                                            Some(prev) if prev == callee => {
+                                                seen_call_sret.push(ei_u);
+                                            }
+                                            Some(_) => {
+                                                sret_kill_eligible[ei_u] = false;
+                                            }
+                                        }
+                                    } else {
+                                        sret_kill_eligible[ei_u] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid()
+                                && let Some(slots) = val_slots.get(v.index())
+                            {
+                                for &sid in slots {
+                                    let ei = slot_to_exact[sid.index()];
+                                    if ei != u32::MAX {
+                                        sret_kill_eligible[ei as usize] = false;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let is_exact_sret_kill = |inst: &Inst, sid: SlotId| -> bool {
+            let skip = match inst.op {
+                Opcode::Call => 0,
+                Opcode::Invoke => 2,
+                _ => return false,
+            };
+            let ops = func.inst_raw_operands(inst);
+            ops.iter().skip(skip).enumerate().any(|(arg_idx, &raw)| {
+                let v = ValueId::new(raw);
+                v.is_valid() && exact_sret_callee(inst, arg_idx, v, sid).is_some()
+            })
+        };
+
         let mut fwd_gen = vec![vec![0u64; words]; num_blocks];
         let mut bwd_gen = vec![vec![0u64; words]; num_blocks];
         let mut bwd_kill = vec![vec![0u64; words]; num_blocks];
+        let mut sret_invoke_kills: Vec<Vec<(usize, BlockId, BlockId)>> =
+            vec![Vec::new(); num_blocks];
         type MbBlockEvent = (InstId, Vec<(usize, bool)>);
         let mut mb_block_events: Vec<Vec<MbBlockEvent>> =
             vec![Vec::new(); num_blocks];
@@ -1640,17 +1774,40 @@ fn color_exact_tier(
                 let mut touches = Vec::with_capacity(seen_in_inst.len());
                 for &ei_u in &seen_in_inst {
                     let sid = exact_slots[ei_u];
-                    let is_kill = inst.op != Opcode::Invoke
-                        && first_mem_unconditionally_kills_slot(
+                    let is_kill = if inst.op == Opcode::Invoke {
+                        let ops = func.inst_raw_operands(&inst);
+                        if sret_kill_eligible[ei_u]
+                            && ops.len() >= 2
+                            && is_exact_sret_kill(&inst, sid)
+                        {
+                            sret_invoke_kills[bi].push((
+                                ei_u,
+                                BlockId::new(ops[0]),
+                                BlockId::new(ops[1]),
+                            ));
+                        }
+                        false
+                    } else if sret_kill_eligible[ei_u] && is_exact_sret_kill(&inst, sid) {
+                        true
+                    } else {
+                        first_mem_unconditionally_kills_slot(
                             func, module, val_slots, ptr_bytes, sid, iid,
-                        );
+                        )
+                    };
                     set_bit(&mut fwd_gen[bi], ei_u);
                     touches.push((ei_u, is_kill));
                 }
                 mb_block_events[bi].push((iid, touches));
             }
-            for (_, touches) in mb_block_events[bi].iter().rev() {
+            for (ev_i, (_, touches)) in mb_block_events[bi].iter().enumerate().rev() {
+                let is_last_ev = ev_i + 1 == mb_block_events[bi].len();
                 for &(ei_u, is_kill) in touches {
+                    if is_last_ev
+                        && !sret_invoke_kills[bi].is_empty()
+                        && sret_invoke_kills[bi].iter().any(|&(k, _, _)| k == ei_u)
+                    {
+                        continue;
+                    }
                     if is_kill {
                         clear_bit(&mut bwd_gen[bi], ei_u);
                         set_bit(&mut bwd_kill[bi], ei_u);
@@ -1701,6 +1858,7 @@ fn color_exact_tier(
 
         let mut bwd_in = vec![vec![0u64; words]; num_blocks];
         let mut bwd_out = vec![vec![0u64; words]; num_blocks];
+        let mut adj_out = vec![0u64; words];
         let mut b_changed = true;
         while b_changed {
             b_changed = false;
@@ -1716,9 +1874,16 @@ fn color_exact_tier(
                         *dst |= src;
                     }
                 }
+                adj_out.copy_from_slice(&new_out);
+                for &(ei_u, _norm_bb, unwind_bb) in &sret_invoke_kills[bi] {
+                    if !(cfg.is_reachable(unwind_bb) && test_bit(&bwd_in[unwind_bb.index()], ei_u))
+                    {
+                        clear_bit(&mut adj_out, ei_u);
+                    }
+                }
                 for (((dst, &out_w), &k_w), &g_w) in new_in
                     .iter_mut()
-                    .zip(&new_out)
+                    .zip(&adj_out)
                     .zip(&bwd_kill[bi])
                     .zip(&bwd_gen[bi])
                 {
@@ -1734,9 +1899,9 @@ fn color_exact_tier(
             }
         }
 
-        (fwd_in, bwd_in, bwd_out, mb_block_events)
+        (fwd_in, bwd_in, bwd_out, mb_block_events, sret_invoke_kills)
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
 
     // Build triangular interference matrix via linear sweep over reachable blocks.
@@ -1765,8 +1930,21 @@ fn color_exact_tier(
                     for &(ei_u, _) in touches {
                         after_vec.push((ei_u, test_bit(&bwd_cur, ei_u)));
                     }
+                    let is_last_ev = ev_i + 1 == events.len();
                     for &(ei_u, is_kill) in touches {
-                        if is_kill {
+                        if is_last_ev
+                            && let Some(&(_, _norm_bb, unwind_bb)) = sret_invoke_kills[bi]
+                                .iter()
+                                .find(|&&(k, _, _)| k == ei_u)
+                        {
+                            if cfg.is_reachable(unwind_bb)
+                                && test_bit(&bwd_in[unwind_bb.index()], ei_u)
+                            {
+                                set_bit(&mut bwd_cur, ei_u);
+                            } else {
+                                clear_bit(&mut bwd_cur, ei_u);
+                            }
+                        } else if is_kill {
                             clear_bit(&mut bwd_cur, ei_u);
                         } else {
                             set_bit(&mut bwd_cur, ei_u);
@@ -3484,6 +3662,302 @@ mod tests {
                 after.defined_func(fid).unwrap().slots.len(),
                 2,
                 "overlapping multi-block unmarked slots must NOT merge"
+            );
+        }
+    }
+
+    #[test]
+    fn sequential_loop_sret_invoke_slots_merge_and_prefix_write_rejected() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // 1. Positive: User::visit_map-shaped loop with disjoint sequential unmarked sret Invoke
+        //    slots (48 B each) merges into 1 stack slot.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0_sc_19b_pos",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("next_value_pos_19b", sret_sig);
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta(
+                "visit_map_seq_sret_pos_19b",
+                wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let n = fb.param(0);
+                let s0 = fb.create_slot(48, 8);
+                let s1 = fb.create_slot(48, 8);
+                let bb0 = fb.create_block();
+                let hdr = fb.create_block();
+                let disp = fb.create_block();
+                let arm0 = fb.create_block();
+                let arm0_ok = fb.create_block();
+                let arm1 = fb.create_block();
+                let arm1_ok = fb.create_block();
+                let exit = fb.create_block();
+                let unwind = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let z = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, z)]);
+                let (acc_phi, acc) = fb.phi(TypeId::I64, &[(bb0, z)]);
+                let done = fb.icmp(wz_ir::ICmpPred::Eq, i, n);
+                fb.branch(done, exit, disp);
+
+                fb.switch_to_block(disp);
+                let bit = fb.binop(Opcode::And, InstFlags::NONE, i, one);
+                let is_even = fb.icmp(wz_ir::ICmpPred::Eq, bit, z);
+                fb.branch(is_even, arm0, arm1);
+
+                fb.switch_to_block(arm0);
+                fb.invoke(callee, &[p0, i], TypeId::VOID, arm0_ok, unwind, None, None);
+
+                fb.switch_to_block(arm0_ok);
+                let v0 = fb.load(p0, TypeId::I64, 8);
+                let acc0 = fb.add(acc, v0);
+                let i0 = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, arm0_ok, i0);
+                fb.add_phi_incoming(acc_phi, arm0_ok, acc0);
+                fb.jump(hdr);
+
+                fb.switch_to_block(arm1);
+                fb.invoke(callee, &[p1, i], TypeId::VOID, arm1_ok, unwind, None, None);
+
+                fb.switch_to_block(arm1_ok);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                let acc1 = fb.add(acc, v1);
+                let i1 = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, arm1_ok, i1);
+                fb.add_phi_incoming(acc_phi, arm1_ok, acc1);
+                fb.jump(hdr);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc]);
+
+                fb.switch_to_block(unwind);
+                let _ = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+                fb.unreachable();
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                1,
+                "disjoint sequential loop SRet Invoke slots must merge into 1"
+            );
+        }
+
+        // 2. Negative: slot with a direct Store at offset +8 before a prefix SRet call MUST NOT
+        //    be treated as killed across the SRet call (must stay separate from s1).
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("prefix_sret_19b", sret_sig);
+            let fid = mb.declare_function(
+                "prefix_write_sret_neg_19b",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let s0 = fb.create_slot(16, 8);
+                let s1 = fb.create_slot(16, 8);
+                let bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                let bb2 = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                let p0_hi = fb.ptr_offset(p0, c8);
+                fb.store(p0_hi, a, 8);
+                fb.jump(bb1);
+
+                fb.switch_to_block(bb1);
+                fb.store(p1, b, 8);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                fb.call(callee, &[p0, v1], TypeId::VOID, None, None);
+                fb.jump(bb2);
+
+                fb.switch_to_block(bb2);
+                let v0 = fb.load(p0_hi, TypeId::I64, 8);
+                let out = fb.add(v0, v1);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                2,
+                "slot with direct Store before SRet call must NOT be killed by SRet"
+            );
+        }
+
+        // 3. Negative: Invoke SRet slot read in the unwind landingpad must stay live across
+        //    the Invoke and interfere with another slot live at the Invoke.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let pers = mb.declare_extern(
+                "__gxx_personality_v0_sc_19b_neg",
+                wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+            );
+            let sret_sig = wz_ir::Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            )
+            .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            let callee = mb.declare_extern("next_value_unwind_19b", sret_sig);
+            let mut meta = wz_ir::FunctionMeta::new(target.features);
+            meta.personality = Some(pers);
+            let fid = mb.declare_function_with_meta(
+                "sret_unwind_live_neg_19b",
+                wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                meta,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let n = fb.param(0);
+                let s0 = fb.create_slot(48, 8);
+                let s1 = fb.create_slot(48, 8);
+                let bb0 = fb.create_block();
+                let hdr = fb.create_block();
+                let inv_bb = fb.create_block();
+                let norm = fb.create_block();
+                let unwind = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let z = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.jump(hdr);
+
+                fb.switch_to_block(hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, z)]);
+                let done = fb.icmp(wz_ir::ICmpPred::Eq, i, n);
+                fb.branch(done, exit, inv_bb);
+
+                fb.switch_to_block(inv_bb);
+                fb.invoke(callee, &[p1, i], TypeId::VOID, norm, unwind, None, None);
+
+                fb.switch_to_block(norm);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                let ni = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, norm, ni);
+                let _ = v1;
+                // Invoke s0 after s1 is dead on norm, but unwind reads s0 while s1 is live.
+                fb.invoke(callee, &[p0, ni], TypeId::VOID, hdr, unwind, None, None);
+
+                fb.switch_to_block(unwind);
+                let _ = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+                let u0 = fb.load(p0, TypeId::I64, 8);
+                fb.ret(&[u0]);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[z]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                2,
+                "SRet Invoke slot read on unwind path must interfere with slot live across Invoke"
+            );
+        }
+
+        // Negative: two distinct SRet callees writing offset-0 of `s0` (e.g. 48B `make_pair`
+        // followed by 24B prefix `make_head` while `tail` at +24 stays live across `s1`) must
+        // NOT mark `make_head` as a full-slot kill of `s0`.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sret_sig = wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust)
+                .with_param_attrs(vec![wz_ir::ParamAttrs::SRET]);
+            let make_pair = mb.declare_extern("make_pair_48b_19b", sret_sig.clone());
+            let make_tmp = mb.declare_extern("make_tmp_48b_19b", sret_sig.clone());
+            let make_head = mb.declare_extern("make_head_24b_19b", sret_sig);
+            let fid = mb.declare_function(
+                "sret_distinct_callee_prefix_neg_19b",
+                vec![],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let s0 = fb.create_slot(48, 8);
+                let s1 = fb.create_slot(48, 8);
+                let bb0 = fb.create_block();
+                let bb1 = fb.create_block();
+                let bb2 = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let p0 = fb.addr_of_slot(s0);
+                let p1 = fb.addr_of_slot(s1);
+                fb.call(make_pair, &[p0], TypeId::VOID, None, None);
+                fb.jump(bb1);
+
+                fb.switch_to_block(bb1);
+                fb.call(make_tmp, &[p1], TypeId::VOID, None, None);
+                let v1 = fb.load(p1, TypeId::I64, 8);
+                fb.call(make_head, &[p0], TypeId::VOID, None, None);
+                fb.jump(bb2);
+
+                fb.switch_to_block(bb2);
+                let c24 = fb.const_int(TypeId::I64, 24);
+                let tail_ptr = fb.ptr_offset(p0, c24);
+                let v0 = fb.load(tail_ptr, TypeId::I64, 8);
+                let sum = fb.add(v0, v1);
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(StackColoringPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            assert_eq!(
+                m.defined_func(fid).unwrap().slots.len(),
+                2,
+                "distinct SRet callees writing offset-0 of s0 must NOT treat second call as a full-slot kill"
             );
         }
     }

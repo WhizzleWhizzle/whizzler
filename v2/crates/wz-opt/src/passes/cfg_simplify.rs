@@ -5779,6 +5779,29 @@ fn match_float_classify_cond(
             }
         }
     }
+    if linst.op == Opcode::LShr
+        && rhs_c == exp_mask_raw
+        && const_int_of(func, ValueId::new(lops[1])).is_some_and(|(k, _)| k == shift + 1)
+    {
+        let inner = ValueId::new(lops[0]);
+        if let Some(im) = func.value_meta(inner)
+            && !im.flags.contains(ValueFlags::IS_PARAM)
+            && let Some(ii) = func.insts.get(im.def as usize)
+            && ii.op == Opcode::Shl
+        {
+            let iops = func.inst_raw_operands(ii);
+            if iops.len() >= 2
+                && const_int_of(func, ValueId::new(iops[1])).is_some_and(|(k, _)| k == 1)
+            {
+                return cls_from_exp(pred).map(|cls| {
+                    (
+                        peel_float_abs_and_bitcast(func, ValueId::new(iops[0]), is_f64),
+                        cls,
+                    )
+                });
+            }
+        }
+    }
     if linst.op == Opcode::And {
         let (inner, mval) = if let Some((k, _)) = const_int_of(func, ValueId::new(lops[1])) {
             (ValueId::new(lops[0]), k)
@@ -5794,6 +5817,25 @@ fn match_float_classify_cond(
         if mval == exp_mask_shifted && rhs_c == exp_mask_shifted {
             return cls_from_exp(pred)
                 .map(|cls| (peel_float_abs_and_bitcast(func, inner, is_f64), cls));
+        }
+        if mval == shl_thresh
+            && rhs_c == shl_thresh
+            && let Some(im) = func.value_meta(inner)
+            && !im.flags.contains(ValueFlags::IS_PARAM)
+            && let Some(ii) = func.insts.get(im.def as usize)
+            && ii.op == Opcode::Shl
+        {
+            let iops = func.inst_raw_operands(ii);
+            if iops.len() >= 2
+                && const_int_of(func, ValueId::new(iops[1])).is_some_and(|(k, _)| k == 1)
+            {
+                return cls_from_exp(pred).map(|cls| {
+                    (
+                        peel_float_abs_and_bitcast(func, ValueId::new(iops[0]), is_f64),
+                        cls,
+                    )
+                });
+            }
         }
         if mval == exp_mask_raw
             && rhs_c == exp_mask_raw
@@ -5988,7 +6030,22 @@ fn fold_same_cond_diamond_branches(
         let mut mant_split_src: Option<(FloatBitSrc, BlockId, BlockId)> = None;
         let targets_pair = if let Some(inverted) = same_or_inverted_cond(func, c1, c2) {
             let (t2_norm, f2_norm) = if inverted { (f2, t2) } else { (t2, f2) };
-            (t1 == t2_norm && f1 == f2_norm).then_some((t1, f1))
+            if t1 == t2_norm && f1 == f2_norm {
+                if let Some((fsrc, fcls)) = match_float_classify_cond(func, c1, 4)
+                    && float_src_available_outside(func, fsrc, &[b1, b2])
+                    && matches!(fcls, FloatClassCond::Finite | FloatClassCond::NotFinite)
+                {
+                    let (fin_bb, nonfin_bb) = if fcls == FloatClassCond::Finite {
+                        (t1, f1)
+                    } else {
+                        (f1, t1)
+                    };
+                    mant_split_src = Some((fsrc, fin_bb, nonfin_bb));
+                }
+                Some((t1, f1))
+            } else {
+                None
+            }
         } else if let Some((msrc, m_eq_zero)) = match_float_mant_zero_cond(func, cond_bb, 4)
             && float_src_available_outside(func, msrc, &[b1, b2])
         {
@@ -6319,15 +6376,16 @@ fn fold_sequential_range_and_dup_branches(
 
             // (C) Sequential boolean consensus (e.g. `f64::is_finite` lowered as
             //     `(exp == 0x7ff && mant == 0) || (exp == 0x7ff && mant != 0) -> exp == 0x7ff`,
-            //     or `is_nan(f) || is_infinite(f)` / `!is_nan(f) && !is_infinite(f)`).
-            let (cont2, dead2) = if bb2_taken_on_true {
-                (true2, false2)
+            //     or `is_nan(f) || is_infinite(f)` / `!is_nan(f) && !is_infinite(f)` regardless
+            //     of `bb2`'s branch polarity).
+            let (cont2, c2_to_cont_on_true) = if true2 == other1 && false2 != other1 {
+                (false2, false)
+            } else if false2 == other1 && true2 != other1 {
+                (true2, true)
             } else {
-                (false2, true2)
+                continue;
             };
-            if dead2 == other1
-                && cont2 != other1
-                && !touched.contains(&cont2)
+            if !touched.contains(&cont2)
                 && !cfg.preds(cont2).contains(&bb1)
                 && phi_incomings_match(func, other1, bb1, bb2)
             {
@@ -6336,29 +6394,18 @@ fn fold_sequential_range_and_dup_branches(
                     && same_float_bit_src(func, s1, s2)
                     && float_src_available_outside(func, s1, &[bb2])
                 {
-                    let folds_to_is_fin = if bb2_taken_on_true {
-                        matches!(
-                            (k1, k2),
-                            (FloatClassCond::NotNan, FloatClassCond::NotInfinite)
-                                | (FloatClassCond::NotInfinite, FloatClassCond::NotNan)
-                                | (FloatClassCond::Finite, FloatClassCond::NotNan)
-                                | (FloatClassCond::NotNan, FloatClassCond::Finite)
-                                | (FloatClassCond::Finite, FloatClassCond::NotInfinite)
-                                | (FloatClassCond::NotInfinite, FloatClassCond::Finite)
-                                | (FloatClassCond::Finite, FloatClassCond::Finite)
-                        )
-                    } else {
-                        matches!(
-                            (k1, k2),
-                            (FloatClassCond::Nan, FloatClassCond::Infinite)
-                                | (FloatClassCond::Infinite, FloatClassCond::Nan)
-                                | (FloatClassCond::NotFinite, FloatClassCond::Nan)
-                                | (FloatClassCond::Nan, FloatClassCond::NotFinite)
-                                | (FloatClassCond::NotFinite, FloatClassCond::Infinite)
-                                | (FloatClassCond::Infinite, FloatClassCond::NotFinite)
-                                | (FloatClassCond::NotFinite, FloatClassCond::NotFinite)
-                        )
-                    };
+                    let e1 = if bb2_taken_on_true { k1 } else { k1.invert() };
+                    let e2 = if c2_to_cont_on_true { k2 } else { k2.invert() };
+                    let folds_to_is_fin = matches!(
+                        (e1, e2),
+                        (FloatClassCond::NotNan, FloatClassCond::NotInfinite)
+                            | (FloatClassCond::NotInfinite, FloatClassCond::NotNan)
+                            | (FloatClassCond::Finite, FloatClassCond::NotNan)
+                            | (FloatClassCond::NotNan, FloatClassCond::Finite)
+                            | (FloatClassCond::Finite, FloatClassCond::NotInfinite)
+                            | (FloatClassCond::NotInfinite, FloatClassCond::Finite)
+                            | (FloatClassCond::Finite, FloatClassCond::Finite)
+                    );
                     folds_to_is_fin.then_some(s1)
                 } else {
                     None
@@ -6382,8 +6429,9 @@ fn fold_sequential_range_and_dup_branches(
                         changed = true;
                         break;
                     }
-                } else if let Some(common_p) =
-                    match_consensus_branch_pair(func, c1, c2, bb2_taken_on_true)
+                } else if c2_to_cont_on_true == bb2_taken_on_true
+                    && let Some(common_p) =
+                        match_consensus_branch_pair(func, c1, c2, bb2_taken_on_true)
                 {
                     let uses = shared_val_uses.get_or_build(func);
                     if is_pure_branch_only_block(func, bb2, t2_id, uses) {
@@ -14890,6 +14938,142 @@ mod tests {
                 has_icmp,
                 "truncating PtrToInt(Select(c, null, nonnull)) -> I8 == 0 must NOT fold to c"
             );
+        }
+    }
+
+    #[test]
+    fn cfg_simplify_folds_number_serialize_four_branch_is_finite() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let test_vals: [(f64, i64); 9] = [
+            (0.0, 1),
+            (-0.0, 1),
+            (1.0, 1),
+            (-1.5, 1),
+            (f64::INFINITY, 0),
+            (f64::NEG_INFINITY, 0),
+            (f64::NAN, 0),
+            (-f64::NAN, 0),
+            (f64::from_bits(1), 1),
+        ];
+
+        for variant in 0..2 {
+            let mut mb = wz_ir::ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                if variant == 0 {
+                    "number_serialize_is_finite_uge_eq"
+                } else {
+                    "number_serialize_is_finite_ugt_ne_shl_lshr"
+                },
+                vec![TypeId::F64],
+                vec![TypeId::I64],
+                wz_target::CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let f = fb.param(0);
+                let bb0 = fb.create_block();
+                let bb_mant0 = fb.create_block();
+                let bb_mant_nz = fb.create_block();
+                let bb_mant_nz_2 = fb.create_block();
+                let bb_nonfin = fb.create_block();
+                let bb_fin = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let bits = fb.cast(Opcode::Bitcast, f, TypeId::I64);
+                let man_mask = fb.const_int(TypeId::I64, 0x000f_ffff_ffff_ffff);
+                let mant = fb.binop(Opcode::And, InstFlags::NONE, bits, man_mask);
+                let z = fb.const_zero(TypeId::I64);
+                let mant_zero = fb.icmp(ICmpPred::Eq, mant, z);
+                fb.branch(mant_zero, bb_mant0, bb_mant_nz);
+
+                fb.switch_to_block(bb_mant0);
+                if variant == 0 {
+                    let exp_mask = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+                    let exp = fb.binop(Opcode::And, InstFlags::NONE, bits, exp_mask);
+                    let is_inf = fb.icmp(ICmpPred::Eq, exp, exp_mask);
+                    fb.branch(is_inf, bb_nonfin, bb_fin);
+                } else {
+                    let one = fb.const_int(TypeId::I64, 1);
+                    let sh53 = fb.const_int(TypeId::I64, 53);
+                    let sh1 = fb.binop(Opcode::Shl, InstFlags::NONE, bits, one);
+                    let exp = fb.binop(Opcode::LShr, InstFlags::NONE, sh1, sh53);
+                    let exp_max = fb.const_int(TypeId::I64, 0x7ff);
+                    let is_inf = fb.icmp(ICmpPred::Eq, exp, exp_max);
+                    fb.branch(is_inf, bb_nonfin, bb_fin);
+                }
+
+                fb.switch_to_block(bb_mant_nz);
+                let one = fb.const_int(TypeId::I64, 1);
+                let shl1 = fb.binop(Opcode::Shl, InstFlags::NONE, bits, one);
+                let shl_thresh = fb.const_int(TypeId::I64, 0x7ffu128 << 53);
+                if variant == 0 {
+                    let is_not_fin = fb.icmp(ICmpPred::Uge, shl1, shl_thresh);
+                    fb.branch(is_not_fin, bb_nonfin, bb_mant_nz_2);
+                } else {
+                    let is_nan = fb.icmp(ICmpPred::Ugt, shl1, shl_thresh);
+                    fb.branch(is_nan, bb_nonfin, bb_mant_nz_2);
+                }
+
+                fb.switch_to_block(bb_mant_nz_2);
+                let exp_mask = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
+                let exp = fb.binop(Opcode::And, InstFlags::NONE, bits, exp_mask);
+                if variant == 0 {
+                    let is_inf = fb.icmp(ICmpPred::Eq, exp, exp_mask);
+                    fb.branch(is_inf, bb_nonfin, bb_fin);
+                } else {
+                    // Inverted polarity in bb2 (`!= 0x7ff0... -> fin, nonfin`).
+                    let is_fin = fb.icmp(ICmpPred::Ne, exp, exp_mask);
+                    fb.branch(is_fin, bb_fin, bb_nonfin);
+                }
+
+                fb.switch_to_block(bb_nonfin);
+                let r0 = fb.const_zero(TypeId::I64);
+                fb.ret(&[r0]);
+                fb.switch_to_block(bb_fin);
+                let r1 = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[r1]);
+                fb.finish();
+            }
+
+            let mut module = mb.finish();
+            CfgSimplifyPass
+                .run(
+                    module.defined_func_mut(fid).unwrap(),
+                    None,
+                    &cfg,
+                    &mut FunctionAnalysisCache::default(),
+                )
+                .unwrap();
+            wz_ir::verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            assert_eq!(
+                f.blocks.len(),
+                3,
+                "variant {variant}: 4-branch Number::serialize is_finite must collapse to 1 branch"
+            );
+            let bb0_insts: Vec<_> = f
+                .block_insts(BlockId::new(0))
+                .map(|iid| f.insts[iid.index()])
+                .collect();
+            assert!(
+                bb0_insts.iter().any(|i| i.op == Opcode::LShr)
+                    && bb0_insts.iter().any(|i| i.op == Opcode::And)
+                    && bb0_insts.iter().any(|i| {
+                        i.op == Opcode::ICmp && ICmpPred::from_u16(i.aux) == Some(ICmpPred::Ult)
+                    }),
+                "variant {variant}: must emit canonical LShr+And+ICmp(Ult)"
+            );
+            for (v, want) in test_vals {
+                let res = wz_ir::Interpreter::new(&module, wz_ir::InterpConfig::default())
+                    .run(fid, &[wz_ir::InterpValue::f64(v)])
+                    .unwrap();
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(want)]),
+                    "variant {variant}: mismatch for v={v:?}"
+                );
+            }
         }
     }
 }
