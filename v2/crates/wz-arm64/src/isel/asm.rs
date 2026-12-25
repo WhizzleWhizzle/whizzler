@@ -1565,6 +1565,31 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 off,
             })
         }
+        "prfm" | "prfum" if ops.len() == 2 => {
+            let prfop = parse_prfop(ops[0], slots)?;
+            if mnemonic == "prfum" {
+                let (rn, off) = parse_mem_operand(ops[1], slots)?;
+                if !(-256..=255).contains(&off) {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `prfum` offset `{off}` out of simm9 range"
+                    )));
+                }
+                Ok(AsmStep::Prfm {
+                    prfop,
+                    rn,
+                    off: AsmMemOff::Imm(off),
+                    unscaled: true,
+                })
+            } else {
+                let (rn, off) = parse_ldst_mem_operand(ops[1], slots, 3)?;
+                Ok(AsmStep::Prfm {
+                    prfop,
+                    rn,
+                    off,
+                    unscaled: false,
+                })
+            }
+        }
         "negs" if ops.len() == 2 => {
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
             let (rm, sz2) = parse_gpr_operand(ops[1], slots)?;
@@ -2749,6 +2774,28 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
                 ))),
             }
         }
+        AsmStep::Prfm {
+            prfop,
+            rn,
+            off,
+            unscaled,
+        } => {
+            let rn = dummy_g(rn);
+            let mode = match off {
+                AsmMemOff::Imm(offset) if unscaled => AddrMode::Unscaled(offset as i16),
+                AsmMemOff::Imm(_) => AddrMode::Scaled(0),
+                AsmMemOff::Reg {
+                    rm,
+                    extend,
+                    shifted,
+                } => AddrMode::Reg {
+                    rm: dummy_g(rm),
+                    extend,
+                    shifted,
+                },
+            };
+            check(&A64Inst::Prfm { prfop, rn, mode })
+        }
         AsmStep::VMov { rd, rn } => check(&A64Inst::vmov(dummy_f(rd), dummy_f(rn))),
         AsmStep::VecBin(op, arr, rd, rn, rm) => {
             check(&A64Inst::vec(op, arr, dummy_f(rd), dummy_f(rn), dummy_f(rm)))
@@ -3156,6 +3203,42 @@ fn parse_mem_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmGpr, i64), Code
     }
 }
 
+fn parse_prfop(tok: &str, slots: &[ArgSlot]) -> Result<u8, CodegenError> {
+    let norm = tok.trim().to_ascii_lowercase();
+    let named = match norm.as_str() {
+        "pldl1keep" => Some(0b00_00_0),
+        "pldl1strm" => Some(0b00_00_1),
+        "pldl2keep" => Some(0b00_01_0),
+        "pldl2strm" => Some(0b00_01_1),
+        "pldl3keep" => Some(0b00_10_0),
+        "pldl3strm" => Some(0b00_10_1),
+        "plil1keep" => Some(0b01_00_0),
+        "plil1strm" => Some(0b01_00_1),
+        "plil2keep" => Some(0b01_01_0),
+        "plil2strm" => Some(0b01_01_1),
+        "plil3keep" => Some(0b01_10_0),
+        "plil3strm" => Some(0b01_10_1),
+        "pstl1keep" => Some(0b10_00_0),
+        "pstl1strm" => Some(0b10_00_1),
+        "pstl2keep" => Some(0b10_01_0),
+        "pstl2strm" => Some(0b10_01_1),
+        "pstl3keep" => Some(0b10_10_0),
+        "pstl3strm" => Some(0b10_10_1),
+        _ => None,
+    };
+    if let Some(op) = named {
+        return Ok(op);
+    }
+    if let Ok(imm) = parse_imm(tok, slots)
+        && (0..=31).contains(&imm)
+    {
+        return Ok(imm as u8);
+    }
+    Err(CodegenError::unsupported(&format!(
+        "inline asm prefetch op `{tok}`"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use wz_ir::{
@@ -3165,6 +3248,144 @@ mod tests {
     use wz_target::TargetSpec;
 
     use crate::{ModuleCtx, compile_module};
+
+    #[test]
+    fn prfm_and_prfum_inline_asm_encode_exact_words() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("asm_prfm", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let p0 = f.params[0];
+        let p1 = f.params[1];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        b.inline_asm(
+            AsmData {
+                template: concat!(
+                    "prfm pldl1keep, [{0}]\n",
+                    "prfm pldl1keep, [{0}, #64]\n",
+                    "prfm pstl2strm, [sp, #16]\n",
+                    "prfum pldl1keep, [{0}, #-16]\n",
+                    "prfm pldl1keep, [{0}, {1}, lsl #3]"
+                )
+                .to_owned(),
+                operands: vec![
+                    AsmOperandKind::In {
+                        constraint: "x0".to_owned(),
+                        value: p0,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "x1".to_owned(),
+                        value: p1,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            },
+            TypeId::VOID,
+        );
+        b.ret(&[]);
+        verify_module(&m).expect("prfm inline asm must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile prfm/prfum asm");
+        let words: Vec<u32> = compiled.functions[0]
+            .bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for expected in [
+            0xf980_0000u32, // prfm pldl1keep, [x0]
+            0xf980_2000u32, // prfm pldl1keep, [x0, #64]
+            0xf980_0bf3u32, // prfm pstl2strm, [sp, #16]
+            0xf89f_0000u32, // prfum pldl1keep, [x0, #-16]
+            0xf8a1_7800u32, // prfm pldl1keep, [x0, x1, lsl #3]
+        ] {
+            assert!(
+                words.contains(&expected),
+                "missing expected prfm word {expected:#010x} in {words:#010x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn widening_i16_sext_mul_add_fuses_to_smlal_and_smlal2() {
+        use wz_ir::{InstFlags, LaneType, VecWidth};
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let v16 = TypeId::vec(VecWidth::V128, LaneType::I16);
+        let v32 = TypeId::vec(VecWidth::V256, LaneType::I32);
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I32],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("widening_smlal", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let p0 = f.params[0];
+        let p1 = f.params[1];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let a = b.load(p0, v16, 2);
+        let w = b.load(p1, v16, 2);
+        let acc0 = b.const_zero(v32);
+        let ea = b.cast(Opcode::SExt, a, v32);
+        let ew = b.cast(Opcode::SExt, w, v32);
+        let prod = b.binop(Opcode::Mul, InstFlags::NONE, ea, ew);
+        let acc1 = b.binop(Opcode::Add, InstFlags::NONE, acc0, prod);
+        let sum = b.vec_reduce(Opcode::VecReduceAdd, acc1);
+        b.ret(&[sum]);
+        verify_module(&m).expect("widening smlal IR must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile widening smlal");
+        let words: Vec<u32> = compiled.functions[0]
+            .bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // smlal.4s mask:  (word & 0xffe0_fc00) == 0x0e60_8000
+        // smlal2.4s mask: (word & 0xffe0_fc00) == 0x4e60_8000
+        let has_smlal = words.iter().any(|&w| (w & 0xffe0_fc00) == 0x0e60_8000);
+        let has_smlal2 = words.iter().any(|&w| (w & 0xffe0_fc00) == 0x4e60_8000);
+        assert!(has_smlal, "expected smlal.4s in {words:#010x?}");
+        assert!(has_smlal2, "expected smlal2.4s in {words:#010x?}");
+    }
 
     #[test]
     fn token_multi_output_inline_asm_four_outputs_and_narrow_zext() {

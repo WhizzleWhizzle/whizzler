@@ -62,17 +62,8 @@ impl FunctionPass for FillMemsetPass {
         }
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let ptr_bits = (ptr_bytes * 8) as u8;
-        let ptr_int_ty = if ptr_bits == 32 {
-            TypeId::I32
-        } else {
-            TypeId::I64
-        };
-
-        let mut changed = false;
-        let loops = analyses.loop_forest(func).clone();
-        let cfg_info = analyses.cfg(func).clone();
-        let dom = analyses.dom_tree(func).clone();
+        let mut fills = Vec::new();
+        let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
         let escapes = compute_escape_map(func, None);
 
         // Process innermost loops only.
@@ -80,20 +71,22 @@ impl FunctionPass for FillMemsetPass {
             if !lp.children.is_empty() {
                 continue;
             }
-            if try_lower_fill_loop(func, &cfg_info, &dom, &escapes, lp, ptr_bytes, ptr_int_ty) {
-                changed = true;
-                // CFG changed; break and let next pipeline iteration handle any remaining loops
-                // cleanly with fresh analyses.
-                break;
+            if let Some(fill) = plan_fill_loop(func, cfg_info, dom, &escapes, lp, ptr_bytes) {
+                fills.push(fill);
             }
         }
 
-        if changed {
-            func.recompute_cfg();
-            Ok(PreservedAnalyses::NONE)
-        } else {
-            Ok(PreservedAnalyses::ALL)
+        // Match on the original graph. Each candidate owns an unconditional
+        // preheader and a disjoint innermost loop. Exit phis are extended in
+        // place, so sequential fills need only one CFG rebuild.
+        if fills.is_empty() {
+            return Ok(PreservedAnalyses::ALL);
         }
+        for fill in fills {
+            lower_fill_loop(func, fill);
+        }
+        func.recompute_cfg();
+        Ok(PreservedAnalyses::NONE)
     }
 }
 
@@ -113,18 +106,20 @@ struct FillPattern {
     align: u32,
 }
 
-fn try_lower_fill_loop(
-    func: &mut Function,
+struct FillPlan {
+    pattern: FillPattern,
+    exit_phis: Vec<(InstId, ValueId)>,
+}
+
+fn plan_fill_loop(
+    func: &Function,
     cfg_info: &CfgInfo,
     dom: &DomTree,
     escapes: &[EscapeKind],
     lp: &LoopInfo,
     ptr_bytes: u32,
-    ptr_int_ty: TypeId,
-) -> bool {
-    let Some(pattern) = match_fill_loop(func, cfg_info, dom, escapes, lp, ptr_bytes) else {
-        return false;
-    };
+) -> Option<FillPlan> {
+    let pattern = match_fill_loop(func, cfg_info, dom, escapes, lp, ptr_bytes)?;
 
     // Guarded fast path inserted between `preheader` and `header`:
     //   preheader: ...; br (count == 0), exit_bb, check_bb
@@ -136,11 +131,11 @@ fn try_lower_fill_loop(
     // from `header`, and copy those exact incoming entries for `preheader` and `memset_bb`.
     let ph_term = func.blocks[pattern.preheader.index()].last_inst;
     if ph_term.is_invalid() || func.insts[ph_term.index()].op != Opcode::Jump {
-        return false;
+        return None;
     }
     let ph_ops = func.inst_raw_operands(&func.insts[ph_term.index()]);
     if ph_ops.first().copied() != Some(pattern.header.raw()) {
-        return false;
+        return None;
     }
 
     let exit_phis: Vec<(InstId, ValueId)> = {
@@ -150,35 +145,32 @@ fn try_lower_fill_loop(
             .take_while(|&id| func.insts[id.index()].op == Opcode::Phi)
         {
             let inst = func.insts[iid.index()];
-            let Some((_, inc_val)) = func
+            let (_, inc_val) = func
                 .phi_incomings(&inst)
                 .into_iter()
-                .find(|&(p, _)| p == pattern.header)
-            else {
-                return false;
-            };
+                .find(|&(p, _)| p == pattern.header)?;
             // Ensure `inc_val` dominates `preheader` so it is valid on the bypass/memset edges.
             if !value_dominates_block(func, dom, inc_val, pattern.preheader) {
-                return false;
+                return None;
             }
             out.push((iid, inc_val));
         }
         out
     };
 
+    // Do not mutate the graph until all legality checks succeed.
+    if func.value_type(pattern.count) != Some(TypeId::I64) {
+        return None;
+    }
+    Some(FillPlan { pattern, exit_phis })
+}
+
+fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPlan) {
+    let ph_term = func.blocks[pattern.preheader.index()].last_inst;
     let check_bb = func.create_block();
     let memset_bb = func.create_block();
-
-    // 1. Rewrite `preheader`: `br (count == 0), exit_bb, check_bb` (skip memset on 0-trip).
-    // Restrict `count` to `i64` (Rust `usize` on 64-bit targets) so `PtrOffset`
-    // cannot sign-extend a 32-bit offset or wrap `i32` multiplication.
-    let _ = ptr_int_ty;
-    let Some(count_ty) = func.value_type(pattern.count) else {
-        return false;
-    };
-    if count_ty != TypeId::I64 {
-        return false;
-    }
+    // 1. Skip the fill on a zero trip count.
+    let count_ty = TypeId::I64;
     let zero = insert_const_int_before(func, ph_term, count_ty, 0);
     let is_zero = insert_binop_before(
         func,
@@ -285,8 +277,6 @@ fn try_lower_fill_loop(
         func.insts[phi_id.index()].ops_start = ops_start;
         func.insts[phi_id.index()].ops_len = ops_len;
     }
-
-    true
 }
 
 fn match_fill_loop(
@@ -1104,6 +1094,66 @@ mod tests {
             .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
             .filter(|&iid| f.insts[iid.index()].op == Opcode::Memset)
             .count()
+    }
+
+    #[test]
+    fn lowers_consecutive_fills_in_one_pass() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "two_fills",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let n = fb.param(0);
+        let buf = fb.create_slot(64, 8);
+        let mut pre = fb.create_block();
+        fb.switch_to_block(pre);
+        let base = fb.addr_of_slot(buf);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let shift = fb.const_int(TypeId::I64, 3);
+        let ones = fb.const_int(TypeId::I64, u64::MAX as u128);
+        fb.store(base, zero, 8);
+        let mut sum = zero;
+        for val in [ones, zero] {
+            let head = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.jump(head);
+            fb.switch_to_block(head);
+            let (phi, i) = fb.phi(TypeId::I64, &[(pre, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, i, shift);
+            let dst = fb.ptr_offset(base, off);
+            fb.store(dst, val, 8);
+            let next = fb.add(i, one);
+            fb.add_phi_incoming(phi, body, next);
+            fb.jump(head);
+            fb.switch_to_block(exit);
+            let value = fb.load(base, TypeId::I64, 8);
+            sum = fb.add(sum, value);
+            pre = exit;
+        }
+        fb.ret(&[sum]);
+        fb.finish();
+        let module = mb.finish();
+        for n in [0, 1, 8] {
+            let after = diff_check_pass(
+                &module,
+                &FillMemsetPass,
+                fid,
+                &[InterpValue::i64(n)],
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(count_memsets(&after, fid), 2);
+        }
     }
 
     #[test]

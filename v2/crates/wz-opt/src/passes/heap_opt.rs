@@ -1178,7 +1178,7 @@ fn try_scalarize_vec_slot(
     //    - Store/Memset into `heap_ptrs` (dead buffer write)
     //    - Memcpy/Memmove with BOTH dst and src in `heap_ptrs` (dead self-copy)
     //    - Load from `heap_ptrs` whose EVERY use is a Store into `heap_ptrs` (dead self-swap)
-    //    - PtrToInt whose EVERY use is ICmp(Eq/Ne, _, 0) (OOM null check)
+    //    - PtrToInt whose EVERY use is ICmp(Eq/Ne, _, 0) or direct ICmp(Eq/Ne, _, null) (OOM null check)
     //    - Call/Invoke to extern `___rust_dealloc` with arg0 in `heap_ptrs`
     let mut dead_mem_ops: Vec<InstId> = Vec::new();
     let mut self_swap_loads: Vec<(InstId, ValueId)> = Vec::new();
@@ -1232,6 +1232,17 @@ fn try_scalarize_vec_slot(
             }
             Opcode::PtrToInt if inst.result.is_valid() => {
                 oom_p2is.push(inst.result);
+            }
+            Opcode::ICmp if ops.len() >= 2 => {
+                let pred = ICmpPred::from_u16(inst.aux);
+                let lhs = ValueId::new(ops[0]);
+                let rhs = ValueId::new(ops[1]);
+                let ok_null_cmp = matches!(pred, Some(ICmpPred::Eq | ICmpPred::Ne))
+                    && ((heap_ptrs.contains(&lhs) && is_const_null_ptr(func, rhs))
+                        || (heap_ptrs.contains(&rhs) && is_const_null_ptr(func, lhs)));
+                if !ok_null_cmp {
+                    return false;
+                }
             }
             Opcode::Call | Opcode::Invoke => {
                 let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
@@ -6843,6 +6854,26 @@ fn const_dangling_ptr_align(func: &Function, v: ValueId) -> Option<u128> {
         return Some(c);
     }
     None
+}
+
+fn is_const_null_ptr(func: &Function, v: ValueId) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => meta.ty == TypeId::PTR,
+        Opcode::IntToPtr => func
+            .inst_raw_operands(inst)
+            .first()
+            .is_some_and(|&w| const_int_of(func, ValueId::new(w)).is_some_and(|(c, _)| c == 0)),
+        _ => false,
+    }
 }
 
 fn is_const_dangling_or_null_ptr(func: &Function, v: ValueId) -> bool {

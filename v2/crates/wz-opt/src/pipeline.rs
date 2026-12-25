@@ -1158,8 +1158,8 @@ impl OptPipeline {
             ColdSlotPromotePass, DseAdcePass, FillMemsetPass, GvnPass, HeapOptPass,
             InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass, MultiversionX86Pass,
             NarrowCopiesPass, NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass,
-            SccpPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass,
-            SwitchLutPass, TailRecPass,
+            SccpPass, SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
+            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
         };
 
         if level == OptLevel::Aggressive {
@@ -1213,6 +1213,27 @@ impl OptPipeline {
             pipe.add_function_pass(FillMemsetPass);
         }
         pipe.add_function_pass(ByteReductionsPass);
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_then_cleanup(
+                TinyConstLoopUnrollPass,
+                vec![
+                    Box::new(SroaMem2RegPass),
+                    Box::new(LicmPass),
+                    Box::new(InstCombinePass),
+                    Box::new(GvnPass),
+                    Box::new(CfgSimplifyPass),
+                ],
+            );
+            pipe.add_function_then_cleanup(
+                SimdLoopVecPass,
+                vec![
+                    Box::new(GvnPass),
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                ],
+            );
+        }
         pipe.add_function_pass(ScanUnrollPass);
         // Lower remaining unvectorized byte switches BEFORE LoopRotatePass and run
         // LICM/InstCombine/GVN on modified functions so generated bitmasks (e.g.

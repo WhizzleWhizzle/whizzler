@@ -226,8 +226,11 @@ pub enum RetAbi {
     },
     /// Two-value direct IR return (`ScalarPair` or 2-unit `CastTarget`).
     Pair(TypeId, TypeId),
-    /// Multi-unit `CastTarget` (>2 units, e.g., 3/4-element ARM64 HFA).
-    /// Lowered via an implicit hidden sret pointer in `wz-ir` so `Signature::returns.len() <= 2`.
+    /// 3- or 4-unit homogeneous direct IR return (e.g., ARM64 AAPCS64 HFA/HVA
+    /// such as `CGRect` / `[f64; 4]` returned in `d0..d3`).
+    MultiDirect { elem: TypeId, count: u8 },
+    /// Multi-unit `CastTarget` (>4 units, heterogeneous, or non-native SIMD direct return).
+    /// Lowered via an implicit hidden sret pointer in `wz-ir`.
     MultiCastSret {
         cast_ty: WzType,
         units: Vec<TypeId>,

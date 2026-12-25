@@ -281,6 +281,11 @@ impl<'tcx> BaseTypeCodegenMethods for WzCodegenCx<'tcx> {
             WzType::Ir(t) => {
                 if let Some((a, b)) = t.pair_elements() {
                     (vec![a, b], crate::repr::RetAbi::Pair(a, b))
+                } else if let Some((elem, count)) = t.multi_elements() {
+                    (
+                        vec![elem; usize::from(count)],
+                        crate::repr::RetAbi::MultiDirect { elem, count },
+                    )
                 } else {
                     (
                         vec![t],

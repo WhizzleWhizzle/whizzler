@@ -2,6 +2,9 @@
 //! Cargo's arguments and the per-unit environment of the compiler.
 
 use std::ffi::{OsStr, OsString};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use wz_runtime::conductor::env_registry::{lookup, Readers};
 
@@ -112,6 +115,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         push(&mut dress, "-Clinker=rust-lld".to_string(), true);
     }
     let apple_link = host.contains("-apple-darwin") && target.contains("-apple-darwin") && line.links_artifact();
+    let direct_ld64 = direct_macos_ld64_eligible(host, target, line, base);
     let user_has_oso_prefix = line.words.iter().any(|w| w.contains("-oso_prefix"));
     if apple_link
         && !user_has_oso_prefix
@@ -120,16 +124,25 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     {
         // Use the canonical yard path when available (e.g. `/private/tmp/...` on macOS) so
         // ld64 strips `N_OSO` prefixes even when Cargo's `trim-paths` sets `line.user_remap`.
-        // Skip if `yard` contains `,` (which splits `-Wl,` arguments).
         let resolved = std::fs::canonicalize(yard).unwrap_or_else(|_| yard.to_path_buf());
-        if let Some(yard_str) = resolved.to_str()
-            && !yard_str.contains(',')
-        {
-            push(&mut dress, format!("-Clink-arg=-Wl,-oso_prefix,{}/", yard_str.trim_end_matches('/')), false);
+        if let Some(yard_str) = resolved.to_str() {
+            let prefix = format!("{}/", yard_str.trim_end_matches('/'));
+            if direct_ld64.is_some() {
+                push(&mut dress, "-Clink-arg=-oso_prefix".to_string(), false);
+                push(&mut dress, format!("-Clink-arg={prefix}"), false);
+            } else if !yard_str.contains(',') {
+                // Skip if `yard` contains `,` (which splits `-Wl,` arguments).
+                push(&mut dress, format!("-Clink-arg=-Wl,-oso_prefix,{prefix}"), false);
+            }
         }
     }
     if apple_link && line.makes_macro_lib() && let Some(stem) = line.artifact_stem() {
-        push(&mut dress, format!("-Clink-arg=-Wl,-install_name,@rpath/lib{stem}.dylib"), true);
+        if direct_ld64.is_some() {
+            push(&mut dress, "-Clink-arg=-install_name".to_string(), true);
+            push(&mut dress, format!("-Clink-arg=@rpath/lib{stem}.dylib"), true);
+        } else {
+            push(&mut dress, format!("-Clink-arg=-Wl,-install_name,@rpath/lib{stem}.dylib"), true);
+        }
     }
     let user_has_dead_strip = line.words.iter().any(|w| {
         w.split([',', '=', ' '])
@@ -146,7 +159,11 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         && !user_has_dead_strip
         && !user_keeps_dead_code
     {
-        push(&mut dress, "-Clink-arg=-Wl,-dead_strip".to_string(), true);
+        if direct_ld64.is_some() {
+            push(&mut dress, "-Clink-arg=-dead_strip".to_string(), true);
+        } else {
+            push(&mut dress, "-Clink-arg=-Wl,-dead_strip".to_string(), true);
+        }
     }
     if line.links_artifact() && line.yields_exe() {
         let shape = UnitShape {
@@ -158,7 +175,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             opt: line.opt_level().is_some_and(|o| o != "0"),
             stripped: line.knob("strip").is_some_and(|s| s != "none"),
         };
-        if let Some(redirect) = crate::splice::redirect_for(&shape) {
+        if let Some(redirect) = crate::splice::redirect_for_with_ld64(&shape, base, direct_ld64.as_deref()) {
             for flag in redirect.rustc_args {
                 push(&mut dress, flag, true);
             }
@@ -169,17 +186,28 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         }
     }
     #[cfg(target_os = "macos")]
-    if apple_link
-        && !dress.redirected
-        && !line.user_linker()
-        && !line.has_knob("linker-flavor")
-        && let Some(linker) = base.present_value(names::MACOS_LINKER).and_then(|v| v.to_str())
-        && is_executable_file(std::path::Path::new(linker))
-    {
-        // Bypass `whizzler cc-alias` and `/usr/bin/cc` (`xcrun`) by invoking the resolved
-        // Xcode/CLT `clang` directly. Kept unkeyed (matching default `cc` behavior where
-        // `explicit-linker` stays `0`) so depot keys remain portable across Xcode paths.
-        push(&mut dress, format!("-Clinker={linker}"), false);
+    if !dress.redirected {
+        if let Some(ref ld) = direct_ld64 {
+            // Invoke Xcode/CLT `ld64` directly, bypassing the `clang` driver completely.
+            // `rustc -Clinker-flavor=ld` already emits `-lSystem -lc -lm -arch arm64
+            // -platform_version macos ... -syslibroot <sdk>`, so we do not duplicate
+            // `-lSystem` or `-syslibroot`. Kept unkeyed (matching default `cc` behavior
+            // where `explicit-linker` stays `0`) so depot keys remain portable.
+            if let Some(ld_str) = ld.to_str() {
+                push(&mut dress, format!("-Clinker={ld_str}"), false);
+                push(&mut dress, "-Clinker-flavor=ld".to_string(), false);
+            }
+        } else if apple_link
+            && !line.user_linker()
+            && !line.has_knob("linker-flavor")
+            && let Some(linker) = base.present_value(names::MACOS_LINKER).and_then(|v| v.to_str())
+            && is_executable_file(Path::new(linker))
+        {
+            // Bypass `whizzler cc-alias` and `/usr/bin/cc` (`xcrun`) by invoking the resolved
+            // Xcode/CLT `clang` directly. Kept unkeyed (matching default `cc` behavior where
+            // `explicit-linker` stays `0`) so depot keys remain portable across Xcode paths.
+            push(&mut dress, format!("-Clinker={linker}"), false);
+        }
     }
 
     if plugin_unit {
@@ -216,10 +244,197 @@ fn sysroot_crate(line: &RustcLine) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn is_executable_file(path: &std::path::Path) -> bool {
+fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.is_absolute()
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(target_os = "macos")]
+fn is_valid_macos_sdk_dir(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_dir()
+        && (path.join("SDKSettings.json").is_file() || path.join("SDKSettings.plist").is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn is_cpp_or_runtime_native_lib(lib: &str) -> bool {
+    let check = |name: &str| {
+        matches!(name, "c++" | "stdc++" | "c++abi" | "libc++" | "libstdc++" | "libc++abi")
+            || name.starts_with("clang_rt")
+            || name.starts_with("libclang_rt")
+            || name.starts_with("gcc")
+            || name.starts_with("libgcc")
+    };
+    lib.split(':').any(check)
+}
+
+#[cfg(target_os = "macos")]
+fn is_known_ld64_dash_f_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-framework"
+            | "-force_load"
+            | "-fatal_warnings"
+            | "-filelist"
+            | "-final_output"
+            | "-fixup_chains"
+            | "-function_starts"
+            | "-flat_namespace"
+            | "-force_flat_namespace"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_clang_driver_only_link_flag(flag: &str) -> bool {
+    let flag = flag.trim();
+    flag.starts_with("--")
+        || flag.starts_with("-g")
+        || flag.starts_with("-W")
+        || flag.starts_with("-Q")
+        || flag.starts_with("-B")
+        || flag.starts_with("-X")
+        || flag.starts_with("-ccc-")
+        || flag.starts_with("-m")
+        || (flag.starts_with("-f") && !is_known_ld64_dash_f_flag(flag))
+        || flag == "-coverage"
+        || flag.starts_with("-stdlib=")
+        || flag == "-nodefaultlibs"
+        || flag == "-nostartfiles"
+        || flag.starts_with("-nostdlib")
+        || flag == "-nolibc"
+        || flag.starts_with("-rtlib")
+        || flag.starts_with("-unwindlib")
+        || flag == "-no-canonical-prefixes"
+        || flag == "-isysroot"
+        || flag.starts_with("-isysroot=")
+        || (flag.starts_with("-isysroot") && flag.len() > "-isysroot".len())
+        || flag == "-iframework"
+        || flag.starts_with("-iframework=")
+        || flag == "-iframeworkwithsysroot"
+        || flag.starts_with("-iframeworkwithsysroot=")
+        || flag == "-target"
+        || flag.starts_with("-target=")
+        || flag == "-pthread"
+        || flag == "-static"
+        || flag == "-shared"
+        || flag == "-dynamiclib"
+        || flag == "-bundle"
+        || flag == "-pie"
+        || flag == "-no-pie"
+        || flag == "-rdynamic"
+        || flag == "-Zsanitizer"
+        || flag.starts_with("-Zsanitizer=")
+}
+
+#[cfg(target_os = "macos")]
+fn has_clang_driver_only_link_flag(line: &RustcLine) -> bool {
+    if line.has_unstable("sanitizer") {
+        return true;
+    }
+    if line
+        .codegen
+        .iter()
+        .any(|(k, v)| k == "link-arg" && v.as_deref().is_some_and(is_clang_driver_only_link_flag))
+    {
+        return true;
+    }
+    line.words.iter().any(|w| {
+        if w == "-Zsanitizer" || w.starts_with("-Zsanitizer=") {
+            return true;
+        }
+        let extracted = w
+            .strip_prefix("-Clink-arg=")
+            .or_else(|| w.strip_prefix("-Clink_arg="))
+            .or_else(|| w.strip_prefix("--codegen=link-arg="))
+            .or_else(|| w.strip_prefix("--codegen=link_arg="))
+            .or_else(|| w.strip_prefix("link-arg="))
+            .or_else(|| w.strip_prefix("link_arg="));
+        extracted.is_some_and(is_clang_driver_only_link_flag)
+    })
+}
+
+/// Returns `Some(ld_path)` only when direct macOS `ld64` linking
+/// (`-Clinker=<xcode ld> -Clinker-flavor=ld`) satisfies every safety invariant;
+/// otherwise returns `None` so callers fall back seamlessly to the existing
+/// Xcode `clang` + `-Wl,...` path.
+pub(crate) fn direct_macos_ld64_eligible(
+    host: &str,
+    target: &str,
+    line: &RustcLine,
+    env: &ConductorEnv,
+) -> Option<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (host, target, line, env);
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        direct_macos_ld64_eligible_with_usr_local_lib(host, target, line, env, Path::new("/usr/local/lib"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn direct_macos_ld64_eligible_with_usr_local_lib(
+    host: &str,
+    target: &str,
+    line: &RustcLine,
+    env: &ConductorEnv,
+    usr_local_lib: &Path,
+) -> Option<PathBuf> {
+    // 1. macOS arm64 host & target linking an artifact.
+    if host != "aarch64-apple-darwin" || target != "aarch64-apple-darwin" || !line.links_artifact() {
+        return None;
+    }
+    // `clang` respects `TOOLCHAINS`, `LIBRARY_PATH`, and implicit `/usr/local/lib`,
+    // whereas direct `ld64` does not.
+    if env.present_value("TOOLCHAINS").is_some()
+        || env.present_value("LIBRARY_PATH").is_some()
+        || usr_local_lib.is_dir()
+    {
+        return None;
+    }
+    // 2. Crate types strictly within `{bin, test, proc-macro, dylib}`.
+    let crate_types_ok = if line.crate_types.is_empty() {
+        line.test_harness
+    } else {
+        line.crate_types
+            .iter()
+            .all(|t| matches!(t.as_str(), "bin" | "test" | "proc-macro" | "dylib"))
+    };
+    if !crate_types_ok {
+        return None;
+    }
+    // 3. No user linker / flavor / self-contained / bulk link-args overrides.
+    if line.user_linker()
+        || line.has_knob("linker-flavor")
+        || line.has_knob("link-self-contained")
+        || line.has_knob("link-args")
+    {
+        return None;
+    }
+    // 4. No C++ or compiler-runtime native libraries.
+    if line.native_libs.iter().any(|(_, lib)| is_cpp_or_runtime_native_lib(lib)) {
+        return None;
+    }
+    // 5. No clang-driver-only link flags or sanitizers.
+    if has_clang_driver_only_link_flag(line) {
+        return None;
+    }
+    // 6. Validated executable `__WHIZZLER_MACOS_LD`, and if `SDKROOT` is set it must
+    //    be a valid absolute macOS SDK directory (rejecting symbolic names like `macosx`).
+    let ld = env.present_value(names::MACOS_LD).and_then(|v| v.to_str()).map(PathBuf::from)?;
+    if !is_executable_file(&ld) {
+        return None;
+    }
+    if let Some(raw_sdk) = env.present_value(names::SDKROOT) {
+        let sdk = Path::new(raw_sdk);
+        if !is_valid_macos_sdk_dir(sdk) || sdk.to_str().is_none() {
+            return None;
+        }
+    }
+    Some(ld)
 }
 
 #[cfg(test)]
@@ -544,6 +759,360 @@ mod tests {
         let bad_base = env_of(&[(names::MACOS_LINKER, non_exec.to_str().unwrap())]);
         let d_bad = dress(&mac, "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3", true, false, &bad_base);
         assert!(!d_bad.flags.iter().any(|f| f.starts_with("-Clinker=")), "{:?}", d_bad.flags);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn direct_macos_ld64_injects_raw_flags_and_coordinates_with_splice_and_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::chores::burrow::scratch_den("inject-direct-ld64");
+        let fake_ld = dir.join("ld");
+        let fake_clang = dir.join("clang");
+        let fake_sdk = dir.join("MacOSX.sdk");
+        let bad_sdk_dir = dir.join("NotAnSdk");
+        let fake_usr_local_lib = dir.join("usr_local_lib");
+        let absent_usr_local_lib = dir.join("no_usr_local_lib");
+        std::fs::create_dir_all(&fake_sdk).unwrap();
+        std::fs::create_dir_all(&bad_sdk_dir).unwrap();
+        std::fs::create_dir_all(&fake_usr_local_lib).unwrap();
+        std::fs::write(fake_sdk.join("SDKSettings.json"), b"{\"Version\":\"1\"}").unwrap();
+        for tool in [&fake_ld, &fake_clang] {
+            std::fs::write(tool, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let non_exec = dir.join("non-exec-ld");
+        std::fs::write(&non_exec, b"nope").unwrap();
+
+        let mac = handoff("aarch64-apple-darwin", &[]);
+        let ld_str = fake_ld.to_str().unwrap();
+        let clang_str = fake_clang.to_str().unwrap();
+        let sdk_str = fake_sdk.to_str().unwrap();
+        let base = env_of(&[(names::MACOS_LD, ld_str), (names::MACOS_LINKER, clang_str)]);
+
+        if !Path::new("/usr/local/lib").is_dir() {
+            // 1. Release bin: direct ld64 + raw -oso_prefix + raw -dead_strip, unkeyed linker/flavor,
+            //    and NO duplicate `-syslibroot` or `-lSystem` (which rustc already emits).
+            let rel = dress(
+                &mac,
+                "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3",
+                true,
+                true,
+                &base,
+            );
+            assert!(!rel.redirected);
+            for expected in [
+                format!("-Clinker={ld_str}"),
+                "-Clinker-flavor=ld".to_string(),
+                "-Clink-arg=-oso_prefix".to_string(),
+                "-Clink-arg=/w/target/".to_string(),
+                "-Clink-arg=-dead_strip".to_string(),
+            ] {
+                assert!(rel.flags.contains(&expected), "missing {expected} in {:?}", rel.flags);
+            }
+            assert!(!rel.flags.iter().any(|f| f.contains("-Wl,")), "no -Wl, flags in direct ld64 mode: {:?}", rel.flags);
+            assert!(!rel.flags.iter().any(|f| f.contains("-syslibroot") || f.contains("-lSystem")), "{:?}", rel.flags);
+            assert!(rel.keyed_flags.contains(&"-Clink-arg=-dead_strip".to_string()));
+            for unkeyed in [
+                format!("-Clinker={ld_str}"),
+                "-Clinker-flavor=ld".to_string(),
+                "-Clink-arg=-oso_prefix".to_string(),
+                "-Clink-arg=/w/target/".to_string(),
+            ] {
+                assert!(!rel.keyed_flags.contains(&unkeyed), "{unkeyed} must stay unkeyed: {:?}", rel.keyed_flags);
+            }
+
+            // 2. Proc-macro: direct ld64 + two-arg raw -install_name + -oso_prefix.
+            let pm = dress(
+                &mac,
+                "--crate-name m src/lib.rs --crate-type proc-macro --emit=link -C extra-filename=-9",
+                true,
+                true,
+                &base,
+            );
+            assert!(!pm.redirected);
+            let install_idx = pm.flags.iter().position(|f| f == "-Clink-arg=-install_name").expect("raw -install_name");
+            assert_eq!(pm.flags.get(install_idx + 1).map(String::as_str), Some("-Clink-arg=@rpath/libm-9.dylib"));
+            assert!(pm.keyed_flags.contains(&"-Clink-arg=-install_name".to_string()));
+            assert!(pm.keyed_flags.contains(&"-Clink-arg=@rpath/libm-9.dylib".to_string()));
+            assert!(!pm.flags.iter().any(|f| f.contains("-Wl,")), "{:?}", pm.flags);
+
+            // 3. Dylib, build script, and allowed ld64 `-f*` flags (`-fatal_warnings`, `-framework`, etc.) + top-level `-g`/`-W`.
+            for args in [
+                "--crate-name d src/lib.rs --crate-type dylib --emit=link",
+                "--crate-name build_script_build build.rs --crate-type bin --emit=link",
+                "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=2 -g -Wunused -Clink-arg=-fatal_warnings -Clink-arg=-framework -Clink-arg=CoreFoundation",
+            ] {
+                let d = dress(&mac, args, true, false, &base);
+                assert!(!d.redirected);
+                assert!(d.flags.contains(&format!("-Clinker={ld_str}")), "{args}: {:?}", d.flags);
+                assert!(d.flags.contains(&"-Clinker-flavor=ld".to_string()), "{args}: {:?}", d.flags);
+            }
+
+            // 4. Dev bin / test harness (splice redirected): coordinates with splice for raw ld64 + -headerpad 0x200.
+            for args in [
+                "--crate-name app src/main.rs --crate-type bin --emit=link",
+                "--crate-name tests tests/t.rs --test --emit=link",
+            ] {
+                let dev = dress(&mac, args, true, true, &base);
+                assert!(dev.redirected, "expected splice redirect for `{args}`");
+                assert_eq!(dev.env.text(names::REAL_LINKER), Some(ld_str));
+                assert_eq!(dev.env.text(names::ROLE_LINK), Some("1"));
+                assert!(dev.flags.contains(&"-Clinker-flavor=ld".to_string()), "{:?}", dev.flags);
+                assert!(!dev.flags.iter().any(|f| f.contains("-syslibroot") || f.contains("-lSystem")), "{:?}", dev.flags);
+                let hp_idx = dev.flags.iter().position(|f| f == "-Clink-arg=-headerpad").expect("raw -headerpad");
+                assert_eq!(dev.flags.get(hp_idx + 1).map(String::as_str), Some("-Clink-arg=0x200"));
+                assert!(dev.flags.contains(&"-Clink-arg=-oso_prefix".to_string()), "{:?}", dev.flags);
+                assert!(!dev.flags.iter().any(|f| f.contains("-Wl,")), "{:?}", dev.flags);
+                // Must NOT inject a duplicate `-Clinker=<ld>` alongside splice's `-Clinker=<self_exe>`.
+                assert_eq!(dev.flags.iter().filter(|f| f.starts_with("-Clinker=")).count(), 1, "{:?}", dev.flags);
+            }
+        }
+
+        // 5. Negative guards: every single one must reject direct ld64 and fall back to MACOS_LINKER (clang).
+        let negative_arg_cases = [
+            "--crate-name c src/lib.rs --crate-type cdylib --emit=link -C opt-level=3",
+            "--crate-name s src/lib.rs --crate-type staticlib --emit=link -C opt-level=3",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C linker-flavor=gcc",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C link-self-contained=yes",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -C link-args=-dead_strip",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -l c++",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -l dylib=stdc++",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -l static=c++abi",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -l static=clang_rt.osx",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -l dylib=gcc_s.1",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Wl,-rpath,@loader_path",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Wno-unused-command-line-argument",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-g",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-gdwarf-4",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Qunused-arguments",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-B/usr/local/bin",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-Xlinker",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-ccc-gcc-name",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-fuse-ld=lld",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-flto",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-fobjc-arc",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-fsanitize=address",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-fprofile-instr-generate",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-coverage",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-stdlib=libc++",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=--stdlib=libc++",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=--target=arm64-apple-macos12",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=--ld-path=/custom/ld",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=--sysroot=/sdk",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-nodefaultlibs",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-nostartfiles",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-nostdlib",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-nostdlib++",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-nolibc",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-rtlib=compiler-rt",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-unwindlib=libunwind",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-no-canonical-prefixes",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-isysroot",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-target",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-pthread",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-static",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-shared",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-dynamiclib",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-bundle",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-pie",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-no-pie",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-rdynamic",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Clink-arg=-mmacosx-version-min=12.0",
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3 -Zsanitizer=address",
+        ];
+        for args in negative_arg_cases {
+            let line = read_rustc_line(args.split_whitespace().map(str::to_string).collect()).unwrap();
+            assert_eq!(
+                direct_macos_ld64_eligible_with_usr_local_lib(
+                    "aarch64-apple-darwin",
+                    "aarch64-apple-darwin",
+                    &line,
+                    &base,
+                    &absent_usr_local_lib,
+                ),
+                None,
+                "guard failed for `{args}`"
+            );
+            let d = dress(&mac, args, true, false, &base);
+            assert!(
+                !d.flags.contains(&format!("-Clinker={ld_str}")),
+                "unexpected direct ld64 for `{args}`: {:?}",
+                d.flags
+            );
+            if !args.contains("linker-flavor") {
+                assert!(
+                    d.flags.contains(&format!("-Clinker={clang_str}")),
+                    "expected fallback to MACOS_LINKER for `{args}`: {:?}",
+                    d.flags
+                );
+            }
+        }
+
+        // 6. Negative environment & filesystem guards: invalid SDKROOT, non-exec ld, TOOLCHAINS,
+        //    LIBRARY_PATH, existing /usr/local/lib, and non-arm64 target.
+        let plain_line = read_rustc_line(
+            "--crate-name app src/main.rs --crate-type bin --emit=link -C opt-level=3"
+                .split_whitespace()
+                .map(str::to_string)
+                .collect(),
+        )
+        .unwrap();
+        for bad_env in [
+            env_of(&[(names::MACOS_LD, ld_str), (names::SDKROOT, "macosx")]),
+            env_of(&[(names::MACOS_LD, ld_str), (names::SDKROOT, bad_sdk_dir.to_str().unwrap())]),
+            env_of(&[(names::MACOS_LD, non_exec.to_str().unwrap())]),
+            env_of(&[(names::MACOS_LD, ld_str), ("TOOLCHAINS", "swift")]),
+            env_of(&[(names::MACOS_LD, ld_str), ("LIBRARY_PATH", "/opt/custom/lib")]),
+        ] {
+            assert_eq!(
+                direct_macos_ld64_eligible_with_usr_local_lib(
+                    "aarch64-apple-darwin",
+                    "aarch64-apple-darwin",
+                    &plain_line,
+                    &bad_env,
+                    &absent_usr_local_lib,
+                ),
+                None,
+                "expected None for bad env {bad_env:?}"
+            );
+        }
+        // Existing `/usr/local/lib` disables direct ld64 so clang's implicit `-L/usr/local/lib` is preserved.
+        assert_eq!(
+            direct_macos_ld64_eligible_with_usr_local_lib(
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                &plain_line,
+                &base,
+                &fake_usr_local_lib,
+            ),
+            None,
+        );
+        // Valid absolute SDKROOT is accepted.
+        let sdkroot_env = env_of(&[(names::MACOS_LD, ld_str), (names::SDKROOT, sdk_str)]);
+        assert_eq!(
+            direct_macos_ld64_eligible_with_usr_local_lib(
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+                &plain_line,
+                &sdkroot_env,
+                &absent_usr_local_lib,
+            ),
+            Some(fake_ld.clone()),
+        );
+        // Non-arm64 target rejected.
+        assert_eq!(
+            direct_macos_ld64_eligible_with_usr_local_lib(
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+                &plain_line,
+                &base,
+                &absent_usr_local_lib,
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn host_rustc_links_bin_proc_macro_and_dylib_with_injected_direct_ld64_flags() {
+        use std::process::Command;
+
+        if Path::new("/usr/local/lib").is_dir() {
+            return;
+        }
+        let Ok(ld_out) = Command::new("/usr/bin/xcrun").args(["--find", "ld"]).output() else {
+            return;
+        };
+        if !ld_out.status.success() {
+            return;
+        }
+        let ld = String::from_utf8_lossy(&ld_out.stdout).trim().to_string();
+        if !is_executable_file(Path::new(&ld)) {
+            return;
+        }
+
+        let dir = crate::chores::burrow::scratch_den("host-rustc-direct-ld64");
+        let yard = dir.join("target");
+        std::fs::create_dir_all(&yard).unwrap();
+        let h = handoff(
+            "aarch64-apple-darwin",
+            &[("__WHIZZLER_TREE_YARD", yard.to_str().unwrap())],
+        );
+        let base = env_of(&[(names::MACOS_LD, &ld)]);
+
+        // Link `bin` (with -oso_prefix, -headerpad 0x200, -dead_strip, and `-fatal_warnings`
+        // proving zero duplicate `-lSystem` or mismatched `-syslibroot` warnings), `proc-macro`
+        // (-install_name + -oso_prefix), and `dylib` (-oso_prefix).
+        let bin_src = dir.join("app.rs");
+        std::fs::write(&bin_src, b"fn main() { println!(\"direct-ld64-ok\"); }\n").unwrap();
+        let pm_src = dir.join("pm.rs");
+        std::fs::write(
+            &pm_src,
+            b"extern crate proc_macro; use proc_macro::TokenStream; #[proc_macro] pub fn id(t: TokenStream) -> TokenStream { t }\n",
+        )
+        .unwrap();
+        let dy_src = dir.join("dy.rs");
+        std::fs::write(&dy_src, b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+
+        let cases = [
+            (
+                "bin",
+                format!(
+                    "--crate-name app {} --crate-type bin --emit=link -C opt-level=2 -Clink-arg=-fatal_warnings --out-dir {}",
+                    bin_src.display(),
+                    yard.display()
+                ),
+            ),
+            (
+                "proc-macro",
+                format!(
+                    "--crate-name pm {} --crate-type proc-macro --emit=link -C extra-filename=-7 -Clink-arg=-fatal_warnings --out-dir {}",
+                    pm_src.display(),
+                    yard.display()
+                ),
+            ),
+            (
+                "dylib",
+                format!(
+                    "--crate-name dy {} --crate-type dylib --emit=link -Clink-arg=-fatal_warnings --out-dir {}",
+                    dy_src.display(),
+                    yard.display()
+                ),
+            ),
+        ];
+        for (label, raw_args) in cases {
+            let d = dress(&h, &raw_args, false, true, &base);
+            assert!(d.flags.contains(&format!("-Clinker={ld}")), "{label}: {:?}", d.flags);
+            assert!(d.flags.contains(&"-Clinker-flavor=ld".to_string()), "{label}: {:?}", d.flags);
+            assert!(d.flags.contains(&"-Clink-arg=-oso_prefix".to_string()), "{label}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("-syslibroot") || f.contains("-lSystem")), "{label}: {:?}", d.flags);
+            if label == "proc-macro" {
+                assert!(d.flags.contains(&"-Clink-arg=-install_name".to_string()), "{:?}", d.flags);
+            }
+            let mut cmd = Command::new("rustc");
+            cmd.args(raw_args.split_whitespace());
+            cmd.args(d.flags.iter().filter(|f| !f.starts_with("-Z")));
+            if label == "bin" {
+                cmd.args(["-Clink-arg=-headerpad", "-Clink-arg=0x200", "-Clink-arg=-dead_strip"]);
+            }
+            let out = cmd.output().expect("spawn host rustc");
+            assert!(
+                out.status.success(),
+                "{label} rustc direct ld64 failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+        let run_out = Command::new(yard.join("app")).output().expect("run linked bin");
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "direct-ld64-ok");
+        assert!(yard.join("libpm-7.dylib").is_file());
+        assert!(yard.join("libdy.dylib").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

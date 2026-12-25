@@ -956,6 +956,25 @@ impl Parser {
             let a = self.parse_type_inner(depth + 1)?;
             self.expect(&TokKind::Comma)?;
             let b = self.parse_type_inner(depth + 1)?;
+            if *self.peek_kind() == TokKind::Comma {
+                let mut elems = vec![a, b];
+                while *self.peek_kind() == TokKind::Comma {
+                    self.bump();
+                    elems.push(self.parse_type_inner(depth + 1)?);
+                }
+                self.expect(&TokKind::RParen)?;
+                if (elems.len() == 3 || elems.len() == 4)
+                    && elems.iter().all(|&e| e == elems[0])
+                    && let Some(mt) = TypeId::multi(elems[0], elems.len() as u8)
+                {
+                    return Ok(mt);
+                }
+                return Err(self.err_at(
+                    t.line,
+                    t.col,
+                    format!("invalid multi-return tuple type ({elems:?})"),
+                ));
+            }
             self.expect(&TokKind::RParen)?;
             return TypeId::pair(a, b).ok_or_else(|| {
                 self.err_at(t.line, t.col, format!("invalid pair type ({a}, {b})"))

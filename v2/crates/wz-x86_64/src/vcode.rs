@@ -664,6 +664,8 @@ pub enum MKind {
     },
     /// Scalar integer store (`mov [addr], r`).
     Store { size: GprSize, addr: VAddr },
+    /// Ordinary (unlocked) load, wrapping increment and store at one address.
+    IncMem { size: GprSize, addr: VAddr },
     /// Atomic `lock` read-modify-write (`xchg`, `lock xadd`, or `lock cmpxchg` loop).
     LockRmw {
         op: AtomicRmwOp,

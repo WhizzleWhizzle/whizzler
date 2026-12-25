@@ -481,6 +481,14 @@ pub enum VecBinOp {
     Sqrdmulh,
     Mla,
     Mls,
+    /// Widening multiply-accumulate (`smlal`/`smlal2`/`umlal`/`umlal2`/`smlsl`/`smlsl2`).
+    /// `arr` specifies the narrow source element size (`B8`/`B16`, `H4`/`H8`, `S2`/`S4`).
+    Smlal,
+    Smlal2,
+    Umlal,
+    Umlal2,
+    Smlsl,
+    Smlsl2,
     Cmeq,
     Cmgt,
     Cmge,
@@ -820,6 +828,13 @@ pub enum A64Inst {
         rn: Gpr,
         mode: AddrMode,
     },
+    /// Prefetch memory (`prfm` / `prfum`). `prfop` is a 5-bit hint (`0..=31`);
+    /// `rn` may be `SP`. Pre/post-indexed addressing modes are not valid.
+    Prfm {
+        prfop: u8,
+        rn: Gpr,
+        mode: AddrMode,
+    },
     /// Integer `ldp/stp/ldpsw`. `offset` in bytes (multiple of access size,
     /// scaled `-64..=63`).
     LoadStorePair {
@@ -884,6 +899,8 @@ pub enum A64Inst {
     },
     /// `ldar{b,h} rt, [rn]`.
     LoadAcquire { size: MemSize, rt: Gpr, rn: Gpr },
+    /// `ldapr{b,h} rt, [rn]` (ARMv8.3-A FEAT_LRCPC release-consistent load-acquire).
+    LoadAcquireRcpc { size: MemSize, rt: Gpr, rn: Gpr },
     /// `stlr{b,h} rt, [rn]`.
     StoreRelease { size: MemSize, rt: Gpr, rn: Gpr },
     /// `cas{a}{l}{b,h} rs, rt, [rn]` (FEAT_LSE).

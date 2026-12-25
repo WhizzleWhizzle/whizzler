@@ -4,8 +4,9 @@
 //! for system headers every project root). `__has_include` names get the same
 //! treatment, with their present/absent state recorded.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use crate::nativecc::argscan::{LineRoot, RungFlavor};
 use crate::nativecc::screen::IncludeProbe;
@@ -193,7 +194,264 @@ pub struct ShadowFacts<'a> {
 /// True when `rel` is a relative include spelling with no `..` traversal.
 fn is_clean_relative(rel: &str) -> bool {
     let p = Path::new(rel);
-    !p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    !p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Output of [`collapsed_shadow_marks`]: collapsed absent directory/prefix marks plus the
+/// remaining leaf shadow and `__has_include` candidates whose parent directories exist.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CollapsedMarks {
+    /// Directory or subdirectory prefix paths already proven `NotFound` via `symlink_metadata`.
+    pub absent_prefixes: Vec<String>,
+    /// Remaining leaf shadow candidates (parents exist, or non-clean-relative / non-dir parent).
+    pub leaf_shadows: Vec<String>,
+    /// Remaining leaf `__has_include` candidates (parents exist, or non-clean-relative / non-dir parent).
+    pub leaf_asked: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixState {
+    /// `symlink_metadata` returned `NotFound`; already recorded in `absent_prefixes`.
+    Absent,
+    /// Path resolves to an existing directory (directly or via symlink).
+    PresentDir,
+    /// Regular file, dangling symlink, permission error, `PATH_MAX`, etc.: do not collapse.
+    Other,
+}
+
+/// Strips trailing slashes so `symlink_metadata` checks the directory entry itself (never
+/// following a dangling symlink via a trailing `/`). Returns `None` for `.`, `..`, `/`, empty,
+/// or paths ending in `/.` or `/..`.
+fn normalize_dir_mark(raw: &str) -> Option<&str> {
+    let trimmed = if raw.len() > 1 { raw.trim_end_matches('/') } else { raw };
+    if trimmed.is_empty()
+        || matches!(trimmed, "/" | "." | "..")
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("/..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn probe_prefix(full: &Path) -> PrefixState {
+    match std::fs::symlink_metadata(full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PrefixState::Absent,
+        Err(_) => PrefixState::Other,
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                if std::fs::metadata(full).is_ok_and(|m| m.is_dir()) {
+                    PrefixState::PresentDir
+                } else {
+                    PrefixState::Other
+                }
+            } else if meta.is_dir() {
+                PrefixState::PresentDir
+            } else {
+                PrefixState::Other
+            }
+        }
+    }
+}
+
+struct PrefixCollapser<'a> {
+    cwd: &'a Path,
+    cache: HashMap<PathBuf, PrefixState>,
+    absent: BTreeSet<String>,
+}
+
+impl<'a> PrefixCollapser<'a> {
+    fn new(cwd: &'a Path) -> Self {
+        Self { cwd, cache: HashMap::new(), absent: BTreeSet::new() }
+    }
+
+    fn check_prefix(&mut self, mark: &Path) -> PrefixState {
+        if let Some(&state) = self.cache.get(mark) {
+            return state;
+        }
+        let mut state = probe_prefix(&self.cwd.join(mark));
+        if state == PrefixState::Absent {
+            if let Some(text) = mark.to_str() {
+                self.absent.insert(text.to_string());
+            } else {
+                state = PrefixState::Other;
+            }
+        }
+        self.cache.insert(mark.to_path_buf(), state);
+        state
+    }
+
+    /// Attempts to collapse a clean-relative candidate `(dir, spelling)` to its highest
+    /// missing directory or subdirectory prefix. Returns `true` if collapsed (so the caller
+    /// skips materializing the leaf path), or `false` if all parent prefixes exist (or if
+    /// the candidate cannot be collapsed safely and must be checked at the leaf).
+    fn try_collapse(&mut self, dir: &LadderDir, spelling: &str, clean_rel: bool) -> bool {
+        if !clean_rel || spelling.ends_with('/') {
+            return false;
+        }
+        // For framework search dirs, spellings without `/` produce no candidate at all.
+        let fw_split = if dir.framework {
+            let Some((fw_name, inner)) = spelling.split_once('/') else {
+                return true;
+            };
+            if fw_name.is_empty() {
+                return false;
+            }
+            Some((fw_name, inner))
+        } else {
+            None
+        };
+
+        // 1. Check the search directory `dir` itself first.
+        let base_str = if let Some(dir_mark) = normalize_dir_mark(&dir.dir) {
+            match self.check_prefix(Path::new(dir_mark)) {
+                PrefixState::Absent => return true,
+                PrefixState::Other => return false,
+                PrefixState::PresentDir => dir_mark,
+            }
+        } else {
+            &dir.dir
+        };
+
+        // 2. Walk subdirectory prefixes top-down and collapse at the first absent prefix.
+        let mut cur = PathBuf::from(base_str);
+        if let Some((fw_name, inner)) = fw_split {
+            let inner_normals: Vec<&OsStr> = Path::new(inner)
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if inner_normals.is_empty() {
+                return false;
+            }
+            cur.push(format!("{fw_name}.framework"));
+            match self.check_prefix(&cur) {
+                PrefixState::Absent => return true,
+                PrefixState::Other => return false,
+                PrefixState::PresentDir => {}
+            }
+            cur.push("Headers");
+            match self.check_prefix(&cur) {
+                PrefixState::Absent => return true,
+                PrefixState::Other => return false,
+                PrefixState::PresentDir => {}
+            }
+            for &part in &inner_normals[..inner_normals.len() - 1] {
+                cur.push(part);
+                match self.check_prefix(&cur) {
+                    PrefixState::Absent => return true,
+                    PrefixState::Other => return false,
+                    PrefixState::PresentDir => {}
+                }
+            }
+        } else {
+            let normals: Vec<&OsStr> = Path::new(spelling)
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if normals.is_empty() {
+                return false;
+            }
+            for &part in &normals[..normals.len() - 1] {
+                cur.push(part);
+                match self.check_prefix(&cur) {
+                    PrefixState::Absent => return true,
+                    PrefixState::Other => return false,
+                    PrefixState::PresentDir => {}
+                }
+            }
+        }
+        false
+    }
+}
+
+fn unique_includers(facts: &ShadowFacts<'_>) -> Vec<LadderDir> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |dir: String| {
+        if seen.insert(dir.clone()) {
+            out.push(LadderDir { dir, framework: false });
+        }
+    };
+    push(".".to_string());
+    push(parent_text(facts.source));
+    for h in facts.headers.iter().filter(|h| !h.sealed) {
+        push(parent_text(&h.path));
+    }
+    out
+}
+
+/// Like [`shadow_marks`], but collapses clean-relative candidates under missing search
+/// directories or missing subdirectory prefixes to a single absent mark at the highest
+/// missing prefix before materializing full leaf paths.
+pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedMarks {
+    let includers = unique_includers(facts);
+    let project: Vec<LadderDir> = facts
+        .roots
+        .iter()
+        .map(|r| LadderDir { dir: r.dir.clone(), framework: r.kind == RungFlavor::Framework })
+        .collect();
+    let missing: Vec<LadderDir> = facts.ladder.missing.iter().map(|d| plain(d)).collect();
+    let sealed_set: HashSet<&str> = facts.sealed_dirs.iter().map(String::as_str).collect();
+    let mut collapser = PrefixCollapser::new(cwd);
+    let mut leaf_shadows = BTreeSet::new();
+
+    for header in facts.headers {
+        for (at, rung) in facts.ladder.rungs.iter().enumerate() {
+            let Some(spelling) = spelling_in(&header.path, rung) else { continue };
+            let clean_rel = is_clean_relative(&spelling);
+            let in_project = project.iter().any(|p| p.dir == rung.dir);
+            let mut earlier: Vec<&LadderDir> =
+                includers.iter().chain(&missing).chain(&facts.ladder.rungs[..at]).collect();
+            if !in_project {
+                earlier.extend(project.iter());
+            }
+            for dir in earlier {
+                if clean_rel && sealed_set.contains(dir.dir.as_str()) {
+                    continue;
+                }
+                if collapser.try_collapse(dir, &spelling, clean_rel) {
+                    continue;
+                }
+                if let Some(spot) = spot_for(&spelling, dir)
+                    && spot != header.path
+                {
+                    leaf_shadows.insert(spot);
+                }
+            }
+        }
+    }
+
+    let mut leaf_asked = BTreeSet::new();
+    for probe in facts.probes {
+        let clean_rel = is_clean_relative(&probe.name);
+        let dirs = includers.iter().chain(&missing).chain(&facts.ladder.rungs).chain(&project);
+        for dir in dirs {
+            if !probe.quoted && includers.contains(dir) && !facts.ladder.rungs.contains(dir) {
+                continue;
+            }
+            if clean_rel && sealed_set.contains(dir.dir.as_str()) {
+                continue;
+            }
+            if collapser.try_collapse(dir, &probe.name, clean_rel) {
+                continue;
+            }
+            if let Some(spot) = spot_for(&probe.name, dir) {
+                leaf_asked.insert(spot);
+            }
+        }
+    }
+
+    CollapsedMarks {
+        absent_prefixes: collapser.absent.into_iter().collect(),
+        leaf_shadows: leaf_shadows.into_iter().collect(),
+        leaf_asked: leaf_asked.into_iter().collect(),
+    }
 }
 
 /// The candidate paths that must stay absent for the recorded headers to be the ones
@@ -378,5 +636,149 @@ End of search list.\n";
         assert!(!asked.contains(&"/tc/lib/clang/17/include/sys/random.h".to_string()), "{asked:?}");
         // `..` escape probes are never skipped even under sealed dirs.
         assert!(asked.contains(&"/sdk/usr/include/../escape.h".to_string()), "{asked:?}");
+    }
+
+    fn temp_case_dir(tag: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().canonicalize().expect("canonical temp dir");
+        let dir = tmp.join(format!("wz-cc-hdrs-{}-{tag}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clear test dir");
+        }
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn nativecc_collapsed_shadow_marks_collapses_missing_dirs_and_subdir_prefixes() {
+        let dir = temp_case_dir("collapse");
+        let src = dir.join("src");
+        let inc = dir.join("inc");
+        let sys_inc = dir.join("sys_inc");
+        let fw_dir = dir.join("frameworks");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(sys_inc.join("sys/_types")).unwrap();
+        std::fs::create_dir_all(&fw_dir).unwrap();
+        std::fs::write(sys_inc.join("sys/_types/_int8_t.h"), b"").unwrap();
+        std::fs::write(sys_inc.join("sys/_types/_int16_t.h"), b"").unwrap();
+        std::fs::write(sys_inc.join("stdio.h"), b"").unwrap();
+
+        let missing_dir = dir.join("missing_local_inc");
+        let sealed_missing = dir.join("sdk/usr/local/include");
+        let ladder = SearchLadder {
+            rungs: vec![
+                LadderDir { dir: inc.to_string_lossy().into_owned(), framework: false },
+                LadderDir { dir: fw_dir.to_string_lossy().into_owned(), framework: true },
+                LadderDir { dir: sys_inc.to_string_lossy().into_owned(), framework: false },
+            ],
+            missing: vec![
+                missing_dir.to_string_lossy().into_owned(),
+                sealed_missing.to_string_lossy().into_owned(),
+            ],
+        };
+        let roots = vec![
+            LineRoot { dir: inc.to_string_lossy().into_owned(), kind: RungFlavor::Angle },
+            LineRoot { dir: fw_dir.to_string_lossy().into_owned(), kind: RungFlavor::Framework },
+        ];
+        let headers = vec![
+            HeaderSeen { path: sys_inc.join("sys/_types/_int8_t.h").to_string_lossy().into_owned(), sealed: true },
+            HeaderSeen { path: sys_inc.join("sys/_types/_int16_t.h").to_string_lossy().into_owned(), sealed: true },
+            HeaderSeen { path: sys_inc.join("stdio.h").to_string_lossy().into_owned(), sealed: true },
+        ];
+        let probes = vec![
+            IncludeProbe { name: "sys/random.h".into(), quoted: false },
+            IncludeProbe { name: "../escape.h".into(), quoted: false },
+        ];
+        let sealed_dirs = vec![sealed_missing.to_string_lossy().into_owned()];
+        let facts = ShadowFacts {
+            ladder: &ladder,
+            roots: &roots,
+            source: "src/a.c",
+            headers: &headers,
+            probes: &probes,
+            sealed_dirs: &sealed_dirs,
+        };
+
+        let collapsed = collapsed_shadow_marks(&facts, &dir);
+
+        // 1. Sealed missing SDK dir produces zero clean-relative absent prefixes or leaf shadows.
+        let sealed_prefix = sealed_missing.to_string_lossy().into_owned();
+        assert!(!collapsed.absent_prefixes.contains(&sealed_prefix), "{collapsed:?}");
+        assert!(!collapsed.leaf_shadows.iter().any(|s| s.starts_with(&sealed_prefix)), "{collapsed:?}");
+        // Non-clean `..` probe still tracks even under sealed missing dir.
+        assert!(collapsed.leaf_asked.contains(&format!("{sealed_prefix}/../escape.h")), "{collapsed:?}");
+
+        // 2. Non-sealed missing search dir collapses ALL shadows under it to a single mark.
+        let missing_str = missing_dir.to_string_lossy().into_owned();
+        assert!(collapsed.absent_prefixes.contains(&missing_str), "{collapsed:?}");
+        assert!(
+            !collapsed.leaf_shadows.iter().any(|s| s.starts_with(&format!("{missing_str}/"))),
+            "no leaf shadows should be materialized under absent dir: {collapsed:?}"
+        );
+
+        // 3. Existing `inc` with missing `inc/sys` collapses `sys/_types/_int8_t.h`,
+        //    `sys/_types/_int16_t.h`, and `sys/random.h` to a SINGLE `inc/sys` mark,
+        //    while keeping top-level leaf `inc/stdio.h`.
+        let inc_str = inc.to_string_lossy().into_owned();
+        assert!(collapsed.absent_prefixes.contains(&format!("{inc_str}/sys")), "{collapsed:?}");
+        assert!(!collapsed.absent_prefixes.contains(&format!("{inc_str}/sys/_types")), "{collapsed:?}");
+        assert!(!collapsed.leaf_shadows.iter().any(|s| s.starts_with(&format!("{inc_str}/sys/"))), "{collapsed:?}");
+        assert!(!collapsed.leaf_asked.iter().any(|s| s.starts_with(&format!("{inc_str}/sys/"))), "{collapsed:?}");
+        assert!(collapsed.leaf_shadows.contains(&format!("{inc_str}/stdio.h")), "{collapsed:?}");
+
+        // 4. Existing framework dir collapses `sys/...` to `frameworks/sys.framework`.
+        let fw_str = fw_dir.to_string_lossy().into_owned();
+        assert!(collapsed.absent_prefixes.contains(&format!("{fw_str}/sys.framework")), "{collapsed:?}");
+        assert!(!collapsed.leaf_shadows.iter().any(|s| s.starts_with(&format!("{fw_str}/sys.framework/"))), "{collapsed:?}");
+
+        // 5. Includer dir `src` collapses missing `src/sys` to a single mark and keeps `src/stdio.h`.
+        assert!(collapsed.absent_prefixes.contains(&"src/sys".to_string()), "{collapsed:?}");
+        assert!(collapsed.leaf_shadows.contains(&"src/stdio.h".to_string()), "{collapsed:?}");
+        assert!(!collapsed.leaf_shadows.iter().any(|s| s.starts_with("src/sys/")), "{collapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_collapsed_shadow_marks_does_not_collapse_dangling_symlink_or_regular_file_prefix() {
+        let dir = temp_case_dir("non-collapse");
+        let inc = dir.join("inc");
+        let sys_inc = dir.join("sys_inc");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::create_dir_all(sys_inc.join("sys")).unwrap();
+        std::fs::create_dir_all(sys_inc.join("reg")).unwrap();
+        std::fs::write(sys_inc.join("sys/a.h"), b"").unwrap();
+        std::fs::write(sys_inc.join("reg/b.h"), b"").unwrap();
+        // `inc/sys` is a dangling symlink; `inc/reg` is a regular file. Neither is `NotFound`!
+        std::os::unix::fs::symlink(dir.join("nowhere"), inc.join("sys")).unwrap();
+        std::fs::write(inc.join("reg"), b"file").unwrap();
+
+        let ladder = SearchLadder {
+            rungs: vec![
+                LadderDir { dir: inc.to_string_lossy().into_owned(), framework: false },
+                LadderDir { dir: sys_inc.to_string_lossy().into_owned(), framework: false },
+            ],
+            missing: Vec::new(),
+        };
+        let roots = vec![LineRoot { dir: inc.to_string_lossy().into_owned(), kind: RungFlavor::Angle }];
+        let headers = vec![
+            HeaderSeen { path: sys_inc.join("sys/a.h").to_string_lossy().into_owned(), sealed: true },
+            HeaderSeen { path: sys_inc.join("reg/b.h").to_string_lossy().into_owned(), sealed: true },
+        ];
+        let facts = ShadowFacts {
+            ladder: &ladder,
+            roots: &roots,
+            source: "a.c",
+            headers: &headers,
+            probes: &[],
+            sealed_dirs: &[],
+        };
+        let collapsed = collapsed_shadow_marks(&facts, &dir);
+        let inc_str = inc.to_string_lossy().into_owned();
+        assert!(!collapsed.absent_prefixes.contains(&format!("{inc_str}/sys")), "{collapsed:?}");
+        assert!(!collapsed.absent_prefixes.contains(&format!("{inc_str}/reg")), "{collapsed:?}");
+        assert!(collapsed.leaf_shadows.contains(&format!("{inc_str}/sys/a.h")), "{collapsed:?}");
+        assert!(collapsed.leaf_shadows.contains(&format!("{inc_str}/reg/b.h")), "{collapsed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

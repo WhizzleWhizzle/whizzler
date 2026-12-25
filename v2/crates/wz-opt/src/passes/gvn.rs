@@ -79,6 +79,11 @@ enum ExprKey {
         ops: KeyOps,
         shuffle: Option<ShuffleMask>,
     },
+    PureCall {
+        callee: FuncId,
+        ty: TypeId,
+        ops: KeyOps,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -919,6 +924,46 @@ impl FunctionPass for GvnPass {
                                 if let Some(sum) = callee_sum {
                                     if sum.readonly {
                                         // Readonly/readnone calls cannot modify caller memory.
+                                        // Pure (`readnone + nounwind + willreturn`) direct calls
+                                        // with identical resolved arguments can be CSE'd directly.
+                                        if inst.op == Opcode::Call
+                                            && inst.result.is_valid()
+                                            && sum.readnone
+                                            && sum.nounwind
+                                            && sum.willreturn
+                                            && let Some(cd) = func.aux_calls.get(inst.aux as usize)
+                                            && cd.funclet.is_none()
+                                            && let CallTarget::Direct(callee) = cd.target
+                                            && let Some(ty) = func.value_type(inst.result)
+                                        {
+                                            let raw_ops = func.inst_raw_operands(&inst);
+                                            let key_ops = if raw_ops.len() <= 3 {
+                                                let mut arr = [ValueId::INVALID; 3];
+                                                for (k, &w) in raw_ops.iter().enumerate() {
+                                                    arr[k] = resolve_val(&replacements, ValueId::new(w));
+                                                }
+                                                KeyOps::Inline(arr, raw_ops.len() as u8)
+                                            } else {
+                                                KeyOps::Heap(
+                                                    raw_ops
+                                                        .iter()
+                                                        .map(|&w| resolve_val(&replacements, ValueId::new(w)))
+                                                        .collect(),
+                                                )
+                                            };
+                                            let key = ExprKey::PureCall {
+                                                callee,
+                                                ty,
+                                                ops: key_ops,
+                                            };
+                                            if let Some(&leader) = expr_table.get(&key) {
+                                                replacements[inst.result.index()] = Some(leader);
+                                                dead_insts.push(inst_id);
+                                            } else {
+                                                expr_table.insert(key.clone(), inst.result);
+                                                undo_log.push(key);
+                                            }
+                                        }
                                     } else if matches!(
                                         sum.alloc_kind,
                                         Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)

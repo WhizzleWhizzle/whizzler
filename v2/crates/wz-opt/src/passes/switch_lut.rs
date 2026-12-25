@@ -94,7 +94,7 @@ impl ModulePass for SwitchLutPass {
                 // Allocate / deduplicate `.rodata` / `.data.rel.ro` tables at module scope
                 // before mutating `func`.
                 let table_ids = match &lowering {
-                    LoweringPlan::Bitset { .. } => Vec::new(),
+                    LoweringPlan::Bitset { .. } | LoweringPlan::Linear { .. } => Vec::new(),
                     LoweringPlan::Rodata { tables, .. } => {
                         func_emitted_rodata = true;
                         tables
@@ -287,6 +287,16 @@ enum LoweringPlan {
         bitmask: u64,
         /// Present when `default` is constant `0` or `1` (allows completely branchless `select`).
         branchless_default: Option<u128>,
+    },
+    /// Identity or constant-offset linear integer map (`val[slot] = base + step * slot`,
+    /// with `step` in `{0, 1}`) — emits zero `.rodata` and preserves key value-range facts.
+    Linear {
+        k_min: u128,
+        span: usize,
+        /// Per-column `(base, step)` where `step` is `0` (constant) or `1` (identity + base).
+        cols: Vec<(u128, u8)>,
+        /// Present when `default` has constant integer values for every column (branchless `select`).
+        branchless_default: Option<Vec<u128>>,
     },
     Rodata {
         k_min: u128,
@@ -1061,6 +1071,99 @@ fn choose_lowering(
         });
     }
 
+    // 1.5 Identity / constant-offset linear integer map (`val[slot] = base + step * slot`,
+    //     `step` in `{0, 1}`): zero `.rodata`, branchless `select` when default is constant,
+    //     and preserves key range info so downstream bounds checks eliminate cleanly.
+    if cand.key_ty.is_int() && output_tys.iter().all(|&t| t.is_int() && t != TypeId::I1) {
+        let mut linear_cols: Vec<(u128, u8)> = Vec::with_capacity(output_tys.len());
+        let mut all_linear = true;
+        for (col_idx, &out_ty) in output_tys.iter().enumerate() {
+            let Some(out_bits) = out_ty.int_bits() else {
+                all_linear = false;
+                break;
+            };
+            let def_int = match &cand.default {
+                DefaultBehavior::Const { vals, .. } => match vals[col_idx].as_int() {
+                    Some(v) => Some(mask_bits(v, out_bits)),
+                    None => {
+                        all_linear = false;
+                        break;
+                    }
+                },
+                DefaultBehavior::Unreachable { .. } | DefaultBehavior::Arbitrary { .. } => None,
+            };
+            let Some(raw0) = cand.cases[0].1[col_idx].as_int() else {
+                all_linear = false;
+                break;
+            };
+            let base = mask_bits(raw0, out_bits);
+            let mut matched_step: Option<u8> = None;
+            for step in [0u8, 1u8] {
+                let cases_ok = cand.cases.iter().all(|&(k, ref vals)| {
+                    vals[col_idx].as_int().is_some_and(|v| {
+                        let expected = mask_bits(
+                            base.wrapping_add(u128::from(step).wrapping_mul(k - k_min)),
+                            out_bits,
+                        );
+                        mask_bits(v, out_bits) == expected
+                    })
+                });
+                if !cases_ok {
+                    continue;
+                }
+                let gaps_ok =
+                    if !has_gaps || matches!(cand.default, DefaultBehavior::Unreachable { .. }) {
+                        true
+                    } else if let Some(dv) = def_int {
+                        let mut present = vec![false; span];
+                        for &(k, _) in &cand.cases {
+                            present[(k - k_min) as usize] = true;
+                        }
+                        (0..span).all(|slot| {
+                            present[slot] || {
+                                let expected = mask_bits(
+                                    base.wrapping_add(u128::from(step).wrapping_mul(slot as u128)),
+                                    out_bits,
+                                );
+                                dv == expected
+                            }
+                        })
+                    } else {
+                        false
+                    };
+                if gaps_ok {
+                    matched_step = Some(step);
+                    break;
+                }
+            }
+            if let Some(step) = matched_step {
+                linear_cols.push((base, step));
+            } else {
+                all_linear = false;
+                break;
+            }
+        }
+        if all_linear {
+            let branchless_default = match &cand.default {
+                DefaultBehavior::Const { vals, .. } => vals
+                    .iter()
+                    .zip(&output_tys)
+                    .map(|(lv, &ty)| {
+                        lv.as_int()
+                            .map(|v| mask_bits(v, ty.int_bits().unwrap_or(64)))
+                    })
+                    .collect::<Option<Vec<u128>>>(),
+                _ => None,
+            };
+            return Some(LoweringPlan::Linear {
+                k_min,
+                span,
+                cols: linear_cols,
+                branchless_default,
+            });
+        }
+    }
+
     // 2. Constant `.rodata` / `.data.rel.ro` LUT: density `m / span >= 0.50` and target
     //    profitability check.
     if m.saturating_mul(2) < span {
@@ -1633,9 +1736,9 @@ fn apply_lowering(
     };
 
     let (k_min, span) = match *plan {
-        LoweringPlan::Bitset { k_min, span, .. } | LoweringPlan::Rodata { k_min, span, .. } => {
-            (k_min, span)
-        }
+        LoweringPlan::Bitset { k_min, span, .. }
+        | LoweringPlan::Linear { k_min, span, .. }
+        | LoweringPlan::Rodata { k_min, span, .. } => (k_min, span),
     };
 
     // Emit `idx = key.wrapping_sub(k_min)` and `in_range = idx <=u (span - 1)` in `entry_bb`.
@@ -1819,6 +1922,192 @@ fn apply_lowering(
                 }
                 LutOutcome::DirectReturn { .. } => {
                     append_void_inst(func, lut_bb, Opcode::Return, InstFlags::NONE, 0, &[bit.raw()]);
+                }
+            }
+        }
+        LoweringPlan::Linear {
+            cols,
+            branchless_default: Some(def_vals),
+            ..
+        } => {
+            let output_tys = cand.outcome.output_types();
+            let key_bits = cand.key_ty.int_bits().unwrap_or(64);
+            let mut results = Vec::with_capacity(output_tys.len());
+            for ((&out_ty, &(base, step)), &def_v) in
+                output_tys.iter().zip(cols.iter()).zip(def_vals.iter())
+            {
+                let out_bits = out_ty.int_bits().unwrap_or(64);
+                let lin_val = if step == 0 {
+                    insert_const_int_before(func, old_term_id, out_ty, base)
+                } else {
+                    let idx_cast = if key_bits == out_bits {
+                        idx
+                    } else if key_bits < out_bits {
+                        emit_inst_before(
+                            func,
+                            old_term_id,
+                            Opcode::ZExt,
+                            InstFlags::NONE,
+                            0,
+                            &[idx.raw()],
+                            out_ty,
+                        )
+                    } else {
+                        emit_inst_before(
+                            func,
+                            old_term_id,
+                            Opcode::Trunc,
+                            InstFlags::NONE,
+                            0,
+                            &[idx.raw()],
+                            out_ty,
+                        )
+                    };
+                    if base == 0 {
+                        idx_cast
+                    } else {
+                        let base_c = insert_const_int_before(func, old_term_id, out_ty, base);
+                        emit_inst_before(
+                            func,
+                            old_term_id,
+                            Opcode::Add,
+                            InstFlags::NONE,
+                            0,
+                            &[idx_cast.raw(), base_c.raw()],
+                            out_ty,
+                        )
+                    }
+                };
+                let def_c = insert_const_int_before(func, old_term_id, out_ty, def_v);
+                let sel = emit_inst_before(
+                    func,
+                    old_term_id,
+                    Opcode::Select,
+                    InstFlags::NONE,
+                    0,
+                    &[in_range.raw(), lin_val.raw(), def_c.raw()],
+                    out_ty,
+                );
+                results.push(sel);
+            }
+
+            unlink_inst_clean(func, old_term_id);
+            func.branch_weights.retain(|&(b, _, _)| b != entry_bb);
+
+            match &cand.outcome {
+                LutOutcome::MergePhis { merge_bb, .. } => {
+                    append_void_inst(
+                        func,
+                        entry_bb,
+                        Opcode::Jump,
+                        InstFlags::NONE,
+                        0,
+                        &[merge_bb.raw()],
+                    );
+                    new_phi_edges.push((entry_bb, results));
+                }
+                LutOutcome::DirectReturn { .. } => {
+                    let raw: Vec<u32> = results.iter().map(|v| v.raw()).collect();
+                    append_void_inst(func, entry_bb, Opcode::Return, InstFlags::NONE, 0, &raw);
+                }
+            }
+        }
+        LoweringPlan::Linear {
+            cols,
+            branchless_default: None,
+            ..
+        } => {
+            let default_bb = cand.default.target_bb();
+            let lut_bb = func.create_block();
+
+            if let (
+                LutOutcome::MergePhis { merge_bb, .. },
+                DefaultBehavior::Arbitrary {
+                    target_bb,
+                    merge_phi_vals: Some(def_vals),
+                    ..
+                },
+            ) = (&cand.outcome, &cand.default)
+                && *target_bb == *merge_bb
+            {
+                new_phi_edges.push((entry_bb, def_vals.clone()));
+            }
+
+            unlink_inst_clean(func, old_term_id);
+            func.branch_weights.retain(|&(b, _, _)| b != entry_bb);
+            append_void_inst(
+                func,
+                entry_bb,
+                Opcode::Branch,
+                InstFlags::NONE,
+                0,
+                &[in_range.raw(), lut_bb.raw(), default_bb.raw()],
+            );
+
+            let output_tys = cand.outcome.output_types();
+            let key_bits = cand.key_ty.int_bits().unwrap_or(64);
+            let mut results = Vec::with_capacity(output_tys.len());
+            for (&out_ty, &(base, step)) in output_tys.iter().zip(cols.iter()) {
+                let out_bits = out_ty.int_bits().unwrap_or(64);
+                let lin_val = if step == 0 {
+                    append_const_int(func, lut_bb, out_ty, base)
+                } else {
+                    let idx_cast = if key_bits == out_bits {
+                        idx
+                    } else if key_bits < out_bits {
+                        append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::ZExt,
+                            InstFlags::NONE,
+                            0,
+                            &[idx.raw()],
+                            out_ty,
+                        )
+                    } else {
+                        append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::Trunc,
+                            InstFlags::NONE,
+                            0,
+                            &[idx.raw()],
+                            out_ty,
+                        )
+                    };
+                    if base == 0 {
+                        idx_cast
+                    } else {
+                        let base_c = append_const_int(func, lut_bb, out_ty, base);
+                        append_val_inst(
+                            func,
+                            lut_bb,
+                            Opcode::Add,
+                            InstFlags::NONE,
+                            0,
+                            &[idx_cast.raw(), base_c.raw()],
+                            out_ty,
+                        )
+                    }
+                };
+                results.push(lin_val);
+            }
+
+            match &cand.outcome {
+                LutOutcome::MergePhis { merge_bb, .. } => {
+                    append_void_inst(
+                        func,
+                        lut_bb,
+                        Opcode::Jump,
+                        InstFlags::NONE,
+                        0,
+                        &[merge_bb.raw()],
+                    );
+                    new_phi_edges.push((lut_bb, results));
+                }
+                LutOutcome::DirectReturn { .. } => {
+                    let raw: Vec<u32> = results.iter().map(|v| v.raw()).collect();
+                    append_void_inst(func, lut_bb, Opcode::Return, InstFlags::NONE, 0, &raw);
                 }
             }
         }

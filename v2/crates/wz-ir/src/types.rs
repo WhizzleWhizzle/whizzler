@@ -190,6 +190,8 @@ impl fmt::Display for LaneType {
 /// - `16..=22`: `V128(LaneType)`
 /// - `24..=30`: `V256(LaneType)`
 /// - `32..=38`: `V512(LaneType)`
+/// - `0x4000 | (count << 8) | elem`: homogeneous 3- or 4-element tuple `(elem, ...)` for
+///   AAPCS64 HFA/HVA direct multi-value call results (`count` in `3..=4`).
 /// - `0x8000 | (first << 6) | second`: 2-element value pair `(first, second)` for
 ///   overflow/carry/cmpxchg/landingpad/pair-call results.
 /// - `0xFFFF`: [`TypeId::INVALID`].
@@ -197,6 +199,7 @@ impl fmt::Display for LaneType {
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct TypeId(pub u16);
 
+const MULTI_FLAG: u16 = 0x4000;
 const PAIR_FLAG: u16 = 0x8000;
 
 impl TypeId {
@@ -299,6 +302,17 @@ impl TypeId {
         }
     }
 
+    /// Constructs a homogeneous 3- or 4-element tuple type `(elem, ...)` for
+    /// multi-register direct returns (e.g. ARM64 AAPCS64 HFA/HVA `CGRect` / `[f64; 4]`).
+    #[inline]
+    pub const fn multi(elem: Self, count: u8) -> Option<Self> {
+        if (count == 3 || count == 4) && elem.is_pair_element_valid() {
+            Some(Self(MULTI_FLAG | ((count as u16) << 8) | (elem.0 & 0x3F)))
+        } else {
+            None
+        }
+    }
+
     /// Returns the raw `u16` encoding.
     #[inline]
     pub const fn raw(self) -> u16 {
@@ -338,6 +352,13 @@ impl TypeId {
             let first = Self((self.0 >> 6) & 0x3F);
             let second = Self(self.0 & 0x3F);
             first.is_pair_element_valid() && second.is_pair_element_valid()
+        } else if (self.0 & MULTI_FLAG) != 0 {
+            if (self.0 & 0x30C0) != 0 {
+                return false;
+            }
+            let count = (self.0 >> 8) & 0xF;
+            let elem = Self(self.0 & 0x3F);
+            (count == 3 || count == 4) && elem.is_pair_element_valid()
         } else {
             self.0 <= 12 || self.is_single_non_void_non_token()
         }
@@ -415,6 +436,12 @@ impl TypeId {
         (self.0 & PAIR_FLAG) != 0 && self.is_valid()
     }
 
+    /// Returns `true` for 3- or 4-element homogeneous multi-return tuple types.
+    #[inline]
+    pub const fn is_multi(self) -> bool {
+        (self.0 & (PAIR_FLAG | MULTI_FLAG)) == MULTI_FLAG && self.is_valid()
+    }
+
     /// Returns `true` for a valid value-carrying non-void, non-token, non-pair loadable/storable type.
     #[inline]
     pub const fn is_memory_type(self) -> bool {
@@ -463,6 +490,18 @@ impl TypeId {
             let first = Self((self.0 >> 6) & 0x3F);
             let second = Self(self.0 & 0x3F);
             Some((first, second))
+        } else {
+            None
+        }
+    }
+
+    /// Extracts `(elem, count)` (`count` in `3..=4`) if this is a homogeneous multi-return type.
+    #[inline]
+    pub const fn multi_elements(self) -> Option<(Self, u8)> {
+        if self.is_multi() {
+            let count = ((self.0 >> 8) & 0xF) as u8;
+            let elem = Self(self.0 & 0x3F);
+            Some((elem, count))
         } else {
             None
         }
@@ -573,6 +612,15 @@ impl fmt::Display for TypeId {
                     write!(f, "{w}<{lane}>")
                 } else if let Some((a, b)) = other.pair_elements() {
                     write!(f, "({a}, {b})")
+                } else if let Some((elem, count)) = other.multi_elements() {
+                    f.write_str("(")?;
+                    for i in 0..count {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{elem}")?;
+                    }
+                    f.write_str(")")
                 } else {
                     write!(f, "<invalid-ty:{:#x}>", other.0)
                 }

@@ -1589,12 +1589,15 @@ impl Signature {
     }
 
     /// Computes the single SSA result [`TypeId`] produced by calling this signature
-    /// (`VOID` for 0 returns, `returns[0]` for 1 return, `Pair(r0, r1)` for 2 returns).
+    /// (`VOID` for 0 returns, `returns[0]` for 1 return, `Pair(r0, r1)` for 2 returns,
+    /// `Multi(elem, 3|4)` for 3- or 4-element homogeneous returns such as ARM64 HFA/HVA).
     pub fn call_result_type(&self) -> Option<TypeId> {
         match self.returns.as_slice() {
             [] => Some(TypeId::VOID),
             [single] => Some(*single),
             [a, b] => TypeId::pair(*a, *b),
+            [a, b, c] if a == b && b == c => TypeId::multi(*a, 3),
+            [a, b, c, d] if a == b && b == c && c == d => TypeId::multi(*a, 4),
             _ => None,
         }
     }

@@ -152,10 +152,18 @@ impl FrameLayout {
             .enumerate()
             .filter_map(|(idx, &used)| used.then_some(idx))
             .collect();
-        used_indices.sort_unstable_by_key(|&idx| (Reverse(l.frame_objs[idx].align.max(1)), idx));
+        let eff_align = |idx: usize| -> u32 {
+            let o = &l.frame_objs[idx];
+            if o.size >= 32 {
+                o.align.max(16)
+            } else {
+                o.align.max(1)
+            }
+        };
+        used_indices.sort_unstable_by_key(|&idx| (Reverse(eff_align(idx)), idx));
         for idx in used_indices {
             let o = &l.frame_objs[idx];
-            let a = o.align.max(1);
+            let a = eff_align(idx);
             max_align = max_align.max(a);
             off = off.next_multiple_of(u64::from(a));
             obj_offsets[idx] = off;

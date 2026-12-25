@@ -507,6 +507,8 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("invalid_value")
         || name.contains("invalid_length")
         || name.contains("unknown_field")
+        || (name.contains("4Once") && (name.contains("4call") || name.contains("15call_once_force")))
+        || (name.contains("LazyLock") && name.contains("5force"))
         || matches!(name, "exit" | "_exit" | "_Exit")
         || name.ends_with("::exit")
 }

@@ -242,6 +242,14 @@ fn classify_type(ty: TypeId) -> Result<(Vec<AbiPart>, u32, u32), AbiError> {
                 let align = aa.max(ab);
                 let size = sa.next_multiple_of(ab) + sb;
                 Ok((pa, size, align))
+            } else if let Some((elem, count)) = other.multi_elements() {
+                let (pe, se, ae) = classify_type(elem)?;
+                let mut parts = Vec::with_capacity(pe.len() * usize::from(count));
+                for _ in 0..count {
+                    parts.extend_from_slice(&pe);
+                }
+                let stride = se.next_multiple_of(ae);
+                Ok((parts, stride * u32::from(count), ae))
             } else {
                 Err(AbiError::new(format!("wz-x86_64: unsupported ABI type {other}")))
             }

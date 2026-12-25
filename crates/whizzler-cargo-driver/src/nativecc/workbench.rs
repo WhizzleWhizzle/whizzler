@@ -18,11 +18,18 @@ use crate::keys::variant_key;
 use crate::nativecc::argscan::{read_cc_line, CcLang, CcLine};
 use crate::keys::Keyer;
 use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard_env, recall_answer_sheet, reprobe_wanted, AnswerSheet, PeekGrain};
-use crate::nativecc::headers::{depfile_inputs, header_placed, read_ladder, shadow_marks, HeaderSeen, SearchLadder, ShadowFacts};
+use crate::nativecc::headers::{collapsed_shadow_marks, depfile_inputs, header_placed, read_ladder, HeaderSeen, SearchLadder, ShadowFacts};
 use crate::nativecc::keying::{forge_keys, CcKeys, KeyFacts, PathMasks, ShelfKind, MASK_MARK};
 use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, text_taint, IncludeProbe};
 use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
 use crate::seams::RunCode;
+
+#[path = "shadows.rs"]
+mod shadows;
+use self::shadows::{
+    dir_entries_digest, dir_mark_for_shadow_leaf, hash_dir_entry_names, is_sealed_dir_cached,
+    is_sealed_header_cached, is_sealed_missing_dir, DIR_COLLAPSE_THRESHOLD, DIR_ENTRIES_PREFIX,
+};
 
 /// Record value: the path must not exist.
 pub const ABSENT: &str = "-";
@@ -149,6 +156,9 @@ fn ready_call(call: &CcCall) -> Result<Readied, String> {
 pub fn records_hold(records: &[(String, String)], masks: &PathMasks, cwd: &Path) -> bool {
     records.iter().all(|(path, want)| {
         let real = cwd.join(masks.unmask(path));
+        if let Some(want_dir) = want.strip_prefix(DIR_ENTRIES_PREFIX) {
+            return dir_entries_digest(&real).is_some_and(|now| now == want_dir);
+        }
         match want.as_str() {
             ABSENT => std::fs::symlink_metadata(&real).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
             PRESENT => std::fs::metadata(&real).is_ok(),
@@ -418,9 +428,12 @@ enum DirState {
     /// Directory cannot be cached safely (non-`NotFound` error, non-searchable dir,
     /// unreadable entry, canonicalize failure, or non-ASCII entry); fall back to `symlink_metadata`.
     Fallback,
-    /// ASCII-lowercased directory entry leaf names + safe max child filename length
-    /// computed from the directory's canonical path against `PATH_MAX` and `NAME_MAX`.
-    Entries { entries: HashSet<Vec<u8>>, max_name_len: usize },
+    /// ASCII-lowercased directory entry leaf names, safe max child filename length
+    /// computed from the directory's canonical path against `PATH_MAX` and `NAME_MAX`,
+    /// and optional BLAKE3 digest of raw child entry names when `dir` itself is a real
+    /// non-symlink directory (allowing `>= DIR_COLLAPSE_THRESHOLD` absent shadow marks
+    /// in `dir` to collapse into one `dir:<digest>` ledger row).
+    Entries { entries: HashSet<Vec<u8>>, max_name_len: usize, dir_digest: Option<String> },
 }
 
 fn dir_entry_key(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -445,25 +458,30 @@ fn dir_contains(entries: &HashSet<Vec<u8>>, raw: &[u8]) -> Option<bool> {
     }
 }
 
-fn lookup_dir_state(state: &DirState, path: &Path, raw_path: &[u8], file_bytes: &[u8]) -> Option<bool> {
+fn lookup_dir_state<'a>(
+    state: &'a DirState,
+    path: &Path,
+    raw_path: &[u8],
+    file_bytes: &[u8],
+) -> (Option<bool>, Option<&'a str>) {
     let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
     match state {
         DirState::Missing => {
             if raw_path.len() >= path_max / 2 {
-                return presence(path);
+                return (presence(path), None);
             }
-            Some(false)
+            (Some(false), None)
         }
-        DirState::Fallback => presence(path),
-        DirState::Entries { entries, max_name_len } => {
+        DirState::Fallback => (presence(path), None),
+        DirState::Entries { entries, max_name_len, dir_digest } => {
             if file_bytes.len() > *max_name_len {
-                return presence(path);
+                return (presence(path), None);
             }
             match dir_contains(entries, file_bytes) {
-                Some(false) => Some(false),
+                Some(false) => (Some(false), dir_digest.as_deref()),
                 // Confirm hits and non-ASCII lookups via `symlink_metadata` + `metadata` so
                 // case-sensitive volumes, casefold/VirtioFS mounts, and symlinks stay exact.
-                Some(true) | None => presence(path),
+                Some(true) | None => (presence(path), None),
             }
         }
     }
@@ -546,45 +564,56 @@ impl PresenceCache {
         };
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
+        let real_dir = std::fs::symlink_metadata(dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
         let mut entries = HashSet::new();
+        let mut raw_names = Vec::new();
         for entry in rd {
             let Ok(entry) = entry else {
                 return DirState::Fallback;
             };
             let name = entry.file_name();
-            let Some(key) = dir_entry_key(name.as_encoded_bytes()) else {
+            let raw = name.as_encoded_bytes();
+            let Some(key) = dir_entry_key(raw) else {
                 return DirState::Fallback;
             };
+            if real_dir {
+                raw_names.push(raw.to_vec());
+            }
             entries.insert(key);
         }
-        DirState::Entries { entries, max_name_len }
+        let dir_digest = real_dir.then(|| hash_dir_entry_names(&mut raw_names));
+        DirState::Entries { entries, max_name_len, dir_digest }
     }
 
     fn presence(&mut self, path: &Path) -> Option<bool> {
+        self.presence_with_dir_digest(path).0
+    }
+
+    fn presence_with_dir_digest(&mut self, path: &Path) -> (Option<bool>, Option<&str>) {
         let raw_path = path.as_os_str().as_encoded_bytes();
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         if raw_path.ends_with(b"/") || raw_path.len() >= path_max.saturating_sub(1) {
-            return presence(path);
+            return (presence(path), None);
         }
         let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
-            return presence(path);
+            return (presence(path), None);
         };
         let file_bytes = file_name.as_encoded_bytes();
         if parent.as_os_str().is_empty() || file_bytes.len() > 255 || file_bytes.contains(&0) {
-            return presence(path);
+            return (presence(path), None);
         }
         if let Some(ref hot) = self.hot_dirs
             && !hot.contains(parent)
         {
-            return presence(path);
+            return (presence(path), None);
         }
-        if let Some(state) = self.dirs.get(parent) {
-            return lookup_dir_state(state, path, raw_path, file_bytes);
+        if !self.dirs.contains_key(parent) {
+            let loaded = Self::load_dir(parent, self.canon_cwd.as_deref());
+            self.dirs.insert(parent.to_path_buf(), loaded);
         }
-        let loaded = Self::load_dir(parent, self.canon_cwd.as_deref());
-        let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
-        self.dirs.insert(parent.to_path_buf(), loaded);
-        result
+        let state = self.dirs.get(parent).expect("just inserted");
+        lookup_dir_state(state, path, raw_path, file_bytes)
     }
 }
 
@@ -840,117 +869,6 @@ fn select_shelf_and_store(
     }
 }
 
-/// Lexically normalizes an absolute path (resolving `.` and `..` without following symlinks).
-/// Returns `None` if `path` is not absolute or if `..` would traverse above the root.
-fn lexically_normalize_abs(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut normalized = PathBuf::new();
-    let mut depth = 0usize;
-    for comp in path.components() {
-        match comp {
-            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
-            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if depth == 0 {
-                    return None;
-                }
-                normalized.pop();
-                depth -= 1;
-            }
-            std::path::Component::Normal(part) => {
-                normalized.push(part);
-                depth += 1;
-            }
-        }
-    }
-    Some(normalized)
-}
-
-fn path_strictly_inside(path: &Path, sdk_roots: &[PathBuf]) -> bool {
-    sdk_roots.iter().any(|root| path.starts_with(root) && path != root)
-}
-
-fn path_inside_or_eq(path: &Path, sdk_roots: &[PathBuf]) -> bool {
-    sdk_roots.iter().any(|root| path.starts_with(root))
-}
-
-/// True when `dir` is an immutable sealed SDK/builtin directory (both lexically and
-/// canonically inside or equal to `sdk_roots`), reusing `sealed_parent_cache`.
-fn is_sealed_dir_cached(
-    dir: &Path,
-    sdk_roots: &[PathBuf],
-    sealed_parent_cache: &mut HashMap<PathBuf, bool>,
-) -> bool {
-    if sdk_roots.is_empty() {
-        return false;
-    }
-    let Some(lexical) = lexically_normalize_abs(dir) else {
-        return false;
-    };
-    if !path_inside_or_eq(&lexical, sdk_roots) {
-        return false;
-    }
-    if dir.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return std::fs::canonicalize(dir).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
-    }
-    if let Some(&cached) = sealed_parent_cache.get(&lexical) {
-        return cached;
-    }
-    let sealed = std::fs::canonicalize(&lexical).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
-    sealed_parent_cache.insert(lexical, sealed);
-    sealed
-}
-
-/// True when `path` lies strictly inside one of the compiler's immutable SDK or builtin
-/// toolchain include roots both lexically (so user symlinks reached via `..` cannot be
-/// falsely sealed) and after canonicalization (so symlinks inside a sealed root cannot
-/// escape it). Normal project headers fail on the lexical check with 0 syscalls; non-symlink
-/// sealed headers reuse `sealed_parent_cache` to avoid repeated `canonicalize()` calls.
-fn is_sealed_header_cached(
-    path: &Path,
-    sdk_roots: &[PathBuf],
-    sealed_parent_cache: &mut HashMap<PathBuf, bool>,
-) -> bool {
-    if sdk_roots.is_empty() {
-        return false;
-    }
-    let Some(lexical) = lexically_normalize_abs(path) else {
-        return false;
-    };
-    if !path_strictly_inside(&lexical, sdk_roots) {
-        return false;
-    }
-    let raw_bytes = path.as_os_str().as_encoded_bytes();
-    let simple_non_dotdot = !raw_bytes.ends_with(b"/")
-        && !raw_bytes.ends_with(b"/.")
-        && !path.components().any(|c| matches!(c, std::path::Component::ParentDir));
-    if simple_non_dotdot {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return false;
-        };
-        if !meta.file_type().is_symlink() {
-            let Some(parent) = lexical.parent() else {
-                return false;
-            };
-            if let Some(&cached) = sealed_parent_cache.get(parent) {
-                return cached;
-            }
-            let parent_sealed = std::fs::canonicalize(parent).is_ok_and(|c| path_inside_or_eq(&c, sdk_roots));
-            sealed_parent_cache.insert(parent.to_path_buf(), parent_sealed);
-            return parent_sealed;
-        }
-    }
-    std::fs::canonicalize(path).is_ok_and(|canon| path_strictly_inside(&canon, sdk_roots))
-}
-
-#[cfg(test)]
-fn is_sealed_header(path: &Path, sdk_roots: &[PathBuf]) -> bool {
-    is_sealed_header_cached(path, sdk_roots, &mut HashMap::new())
-}
-
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
 fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile: Option<&Path>, before: Option<(u64, u64, u64, i64, i64)>, compile_ms: u64) -> Result<ShelfKind, String> {
     let line = &ready.line;
@@ -1090,12 +1008,17 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if let Some(lost) = headers.iter().find(|h| !header_placed(&h.path, &ladder, &line.source)) {
             return Err(format!("cannot tell how {} was found", lost.path));
         }
-        let sealed_dirs: Vec<String> = ladder
+        let mut sealed_dirs: Vec<String> = ladder
             .rungs
             .iter()
             .filter(|rung| is_sealed_dir_cached(Path::new(&rung.dir), &ready.tool.sdk_roots, &mut sealed_parent_cache))
             .map(|rung| rung.dir.clone())
             .collect();
+        for missing_dir in &ladder.missing {
+            if is_sealed_missing_dir(Path::new(missing_dir), &ready.tool.sdk_roots, &mut sealed_parent_cache) {
+                sealed_dirs.push(missing_dir.clone());
+            }
+        }
         let facts = ShadowFacts {
             ladder: &ladder,
             roots: &line.roots,
@@ -1104,23 +1027,52 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             probes: &probes,
             sealed_dirs: &sealed_dirs,
         };
-        let (mut shadows, asked) = shadow_marks(&facts);
+        let mut collapsed = collapsed_shadow_marks(&facts, cwd);
         for forced in &line.forced {
-            shadows.push(format!("{forced}.gch"));
-            shadows.push(format!("{forced}.pch"));
+            collapsed.leaf_shadows.push(format!("{forced}.gch"));
+            collapsed.leaf_shadows.push(format!("{forced}.pch"));
         }
         if ready.tool.gnu {
-            shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
+            collapsed.leaf_shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
-        let mut presence_cache = PresenceCache::for_probes(cwd, &shadows, &asked);
-        for spot in shadows {
-            match presence_cache.presence(&cwd.join(&spot)) {
-                Some(false) => records.push((spot, ABSENT.into())),
+        for prefix in collapsed.absent_prefixes {
+            records.push((prefix, ABSENT.into()));
+        }
+        let mut presence_cache = PresenceCache::for_probes(cwd, &collapsed.leaf_shadows, &collapsed.leaf_asked);
+        let mut dir_absent: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for spot in collapsed.leaf_shadows {
+            let full = cwd.join(&spot);
+            let (present, dir_digest) = presence_cache.presence_with_dir_digest(&full);
+            match present {
+                Some(false) => {
+                    if let Some(digest) = dir_digest
+                        && let Some(dir_mark) = dir_mark_for_shadow_leaf(&spot)
+                        && !dir_mark.contains(MASK_MARK)
+                    {
+                        let entry = dir_absent
+                            .entry(dir_mark)
+                            .or_insert_with(|| (digest.to_string(), Vec::new()));
+                        if entry.1.len() < DIR_COLLAPSE_THRESHOLD {
+                            entry.1.push(spot);
+                        }
+                    } else {
+                        records.push((spot, ABSENT.into()));
+                    }
+                }
                 Some(true) => {} // exists and was not used: it cannot shadow
                 None => return Err(format!("{spot} is a dangling link")),
             }
         }
-        for spot in asked {
+        for (dir_mark, (digest, spots)) in dir_absent {
+            if spots.len() >= DIR_COLLAPSE_THRESHOLD {
+                records.push((dir_mark, format!("{DIR_ENTRIES_PREFIX}{digest}")));
+            } else {
+                for spot in spots {
+                    records.push((spot, ABSENT.into()));
+                }
+            }
+        }
+        for spot in collapsed.leaf_asked {
             match presence_cache.presence(&cwd.join(&spot)) {
                 Some(false) => records.push((spot, ABSENT.into())),
                 Some(true) => records.push((spot, PRESENT.into())),
@@ -1624,69 +1576,117 @@ mod tests {
     }
 
     #[test]
-    fn nativecc_sealed_header_check_seals_builtin_include_and_tracks_user_headers() {
-        let dir = bench_dir("sealed-check");
-        let builtin_inc = dir.join("toolchain/lib/clang/17/include");
-        let sibling_inc = dir.join("toolchain/lib/clang/17/include_user");
+    fn nativecc_missing_dir_and_subdir_prefix_collapse_invalidates_on_creation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("collapse-e2e");
+        let bin_dir = dir.join("toolchain/bin");
+        let res_dir = dir.join("toolchain/lib/clang/17");
+        let res_inc = res_dir.join("include");
         let user_inc = dir.join("inc");
-        for d in [&builtin_inc, &sibling_inc, &user_inc] {
+        let missing_search = dir.join("missing_inc");
+        let sealed_missing = res_inc.join("missing_sdk_sub");
+        let src_dir = dir.join("src");
+        let out_dir = dir.join("out");
+        let home = dir.join("home");
+        for d in [&bin_dir, &res_inc.join("sys/_types"), &user_inc, &src_dir, &out_dir, &home] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let stddef = builtin_inc.join("stddef.h");
-        let nested = builtin_inc.join("sub/arm_neon.h");
-        let sibling = sibling_inc.join("foo.h");
-        let user_hdr = user_inc.join("user.h");
-        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
-        std::fs::write(&stddef, b"typedef unsigned long size_t;\n").unwrap();
-        std::fs::write(&nested, b"/* neon */\n").unwrap();
-        std::fs::write(&sibling, b"int s;\n").unwrap();
-        std::fs::write(&user_hdr, b"int u;\n").unwrap();
+        let hdr_a = res_inc.join("sys/_types/a.h");
+        let hdr_b = res_inc.join("sys/_types/b.h");
+        std::fs::write(&hdr_a, b"typedef int wz_a;\n").unwrap();
+        std::fs::write(&hdr_b, b"typedef int wz_b;\n").unwrap();
+        std::fs::write(src_dir.join("a.c"), b"int f(void) { return 1; }\n").unwrap();
 
-        let sdk_roots = vec![builtin_inc.clone()];
-        assert!(is_sealed_header(&stddef, &sdk_roots));
-        assert!(is_sealed_header(&nested, &sdk_roots));
-        assert!(is_sealed_header(&builtin_inc.join("../include/stddef.h"), &sdk_roots));
-        assert!(!is_sealed_header(&builtin_inc, &sdk_roots), "root directory itself is not a sealed header");
-        assert!(!is_sealed_header(Path::new("inc/user.h"), &sdk_roots), "relative path is never sealed");
-        assert!(!is_sealed_header(&user_hdr, &sdk_roots));
-        assert!(!is_sealed_header(&sibling, &sdk_roots));
-        assert!(!is_sealed_header(&builtin_inc.join("../../../../inc/user.h"), &sdk_roots));
+        let cc = bin_dir.join("clang");
+        let script = format!(
+            "#!/bin/sh\n\
+case \" $* \" in\n\
+  *\" -E \"*) printf 'clang -cc1\\nignoring nonexistent directory \"{}\"\\nignoring nonexistent directory \"{}\"\\n#include \"...\" search starts here:\\n#include <...> search starts here:\\n {}\\n {}\\nEnd of search list.\\n' >&2; exit 0 ;;\n\
+esac\n\
+if [ \"$*\" = \"-v\" ]; then printf 'clang version 17.0.0\\nInstalledDir: {}\\n' >&2; exit 0; fi\n\
+if [ \"$*\" = \"-print-resource-dir\" ]; then printf '{}\\n'; exit 0; fi\n\
+if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: {}/\\nprograms: ={}\\n'; exit 0; fi\n\
+out=\"\"; dep=\"\"; prev=\"\"\n\
+for word in \"$@\"; do\n\
+  case \"$prev\" in -o) out=\"$word\" ;; -MF) dep=\"$word\" ;; esac\n\
+  prev=\"$word\"\n\
+done\n\
+printf 'obj\\n' > \"$out\"\n\
+if [ -n \"$dep\" ]; then printf '%s: src/a.c %s %s\\n' \"$out\" \"{}\" \"{}\" > \"$dep\"; fi\n\
+exit 0\n",
+            missing_search.display(),
+            sealed_missing.display(),
+            user_inc.display(),
+            res_inc.display(),
+            bin_dir.display(),
+            res_dir.display(),
+            res_dir.display(),
+            bin_dir.display(),
+            hdr_a.display(),
+            hdr_b.display(),
+        );
+        std::fs::write(&cc, script).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
 
-        // (a) A user-controlled symlink pointing to a sealed header (including when reached via `..`)
-        // must NOT be treated as sealed.
-        let src_dir = dir.join("src");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        let user_link = user_inc.join("my_stddef.h");
-        std::os::unix::fs::symlink(&stddef, &user_link).unwrap();
-        assert!(!is_sealed_header(&user_link, &sdk_roots));
-        assert!(!is_sealed_header(&src_dir.join("../inc/my_stddef.h"), &sdk_roots));
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::natives_at(&depot_root);
+        let env = ConductorEnv::seeded_with([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from(names::HOME), home.into_os_string()),
+        ]);
+        let make_call = || CcCall {
+            driver: "cc".into(),
+            real: cc.clone(),
+            args: ["-O2", "-Iinc", "-c", "src/a.c", "-o", "out/a.o"].map(OsString::from).to_vec(),
+            env: env.clone(),
+            cwd: dir.clone(),
+            stderr_tty: false,
+        };
 
-        // (b) A symlink inside a sealed root pointing outside `sdk_roots` must NOT be treated as sealed.
-        let escape_link = builtin_inc.join("escape.h");
-        std::os::unix::fs::symlink(&user_hdr, &escape_link).unwrap();
-        assert!(!is_sealed_header(&escape_link, &sdk_roots));
+        let first = drive_quietly(&make_call(), &depot);
+        assert!(matches!(first, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{first:?}");
 
-        // A symlink inside a sealed root pointing to another header inside `sdk_roots` stays sealed.
-        let internal_link = builtin_inc.join("stddef_alias.h");
-        std::os::unix::fs::symlink(&stddef, &internal_link).unwrap();
-        assert!(is_sealed_header(&internal_link, &sdk_roots));
+        let ready = ready_call(&make_call()).expect("ready call");
+        let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
+        let unmasked: Vec<(String, String)> = found
+            .record
+            .inputs
+            .iter()
+            .map(|(p, v)| (ready.masks.unmask(p), v.clone()))
+            .collect();
 
-        // Parent-dir cache hits on non-symlink siblings, rejects symlinked parent escape,
-        // and rejects `..` traversal through a symlinked directory inside `sdk_roots`.
-        let sub_dir = builtin_inc.join("sub");
-        let sibling_in_sub = sub_dir.join("arm_acle.h");
-        std::fs::write(&sibling_in_sub, b"/* acle */\n").unwrap();
-        let escape_dir_link = builtin_inc.join("escape_dir");
-        std::os::unix::fs::symlink(&user_inc, &escape_dir_link).unwrap();
-        let mut parent_cache = HashMap::new();
-        assert!(is_sealed_header_cached(&nested, &sdk_roots, &mut parent_cache));
-        assert_eq!(parent_cache.get(&sub_dir), Some(&true));
-        assert!(is_sealed_header_cached(&sibling_in_sub, &sdk_roots, &mut parent_cache));
-        assert!(!is_sealed_header_cached(&escape_dir_link.join("user.h"), &sdk_roots, &mut parent_cache));
-        assert_eq!(parent_cache.get(&escape_dir_link), Some(&false));
-        assert!(!is_sealed_header_cached(&escape_dir_link.join("../inc/user.h"), &sdk_roots, &mut parent_cache));
-        assert!(!is_sealed_header_cached(&escape_link, &sdk_roots, &mut parent_cache));
-        assert!(is_sealed_header_cached(&internal_link, &sdk_roots, &mut parent_cache));
+        // Sealed missing SDK dir is completely omitted.
+        let sealed_missing_str = sealed_missing.to_string_lossy().into_owned();
+        assert!(!unmasked.iter().any(|(p, _)| p.starts_with(&sealed_missing_str)), "{unmasked:?}");
+
+        // Missing search dir collapses to a single `(missing_search, "-")`.
+        let missing_str = missing_search.to_string_lossy().into_owned();
+        assert!(unmasked.iter().any(|(p, v)| p == &missing_str && v == ABSENT), "{unmasked:?}");
+        assert!(!unmasked.iter().any(|(p, _)| p.starts_with(&format!("{missing_str}/"))), "{unmasked:?}");
+
+        // Existing `inc` with missing `inc/sys` collapses both `a.h` and `b.h` to `(inc/sys, "-")`.
+        let inc_sys = user_inc.join("sys").to_string_lossy().into_owned();
+        assert!(unmasked.iter().any(|(p, v)| p == &inc_sys && v == ABSENT), "{unmasked:?}");
+        assert!(!unmasked.iter().any(|(p, _)| p.starts_with(&format!("{inc_sys}/"))), "{unmasked:?}");
+
+        // While absent, `records_hold` holds and cache hits.
+        assert!(records_hold(&found.record.inputs, &ready.masks, &dir));
+        std::fs::remove_file(out_dir.join("a.o")).unwrap();
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Hit { .. }));
+
+        // Creating `missing_search` immediately invalidates `records_hold`.
+        std::fs::create_dir(&missing_search).unwrap();
+        assert!(!records_hold(&found.record.inputs, &ready.masks, &dir));
+        std::fs::remove_dir(&missing_search).unwrap();
+        assert!(records_hold(&found.record.inputs, &ready.masks, &dir));
+
+        // Creating `inc/sys` immediately invalidates `records_hold` and forces a recompile.
+        std::fs::create_dir(user_inc.join("sys")).unwrap();
+        assert!(!records_hold(&found.record.inputs, &ready.masks, &dir));
+        assert!(matches!(drive_quietly(&make_call(), &depot), CcOutcome::Compiled { code: RunCode::OK, .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -537,6 +537,7 @@ fn block_is_fast_path_clean(
             MKind::InlineAsm(_) | MKind::LeaSlot { .. } => return false,
             MKind::Load { addr, .. }
             | MKind::Store { addr, .. }
+            | MKind::IncMem { addr, .. }
             | MKind::LockRmw { addr, .. }
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LeaMem { addr }

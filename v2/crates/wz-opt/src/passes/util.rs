@@ -1021,6 +1021,68 @@ pub(crate) fn read_immutable_rodata_le(
     read_immutable_rodata_le_at(func, module, ptr, 0, byte_len)
 }
 
+/// If `ptr` is `PtrOffset(base, idx)` where `base` resolves to byte offset 0 of a small
+/// (`2..=256` byte) reloc-free immutable `DataSection::Rodata` object whose bytes form the
+/// identity table `[0, 1, ..., N-1]` (e.g. Rust enum `ALL` arrays like `Kind::ALL`),
+/// returns `idx` so a non-volatile `Load(I8, ptr)` can fold directly to `Trunc(idx, I8)`.
+pub(crate) fn match_immutable_rodata_identity_byte_load(
+    func: &Function,
+    module: &Module,
+    ptr: ValueId,
+) -> Option<ValueId> {
+    if !matches!(
+        module.target.arch,
+        wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+    ) {
+        return None;
+    }
+    let meta = func.value_meta(ptr)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def = func.insts.get(meta.def as usize)?;
+    if def.op != Opcode::PtrOffset {
+        return None;
+    }
+    let ops = func.inst_raw_operands(def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let base = ValueId::new(ops[0]);
+    let idx = ValueId::new(ops[1]);
+    let (did, off) = resolve_rodata_ptr(func, base)?;
+    if off != 0 {
+        return None;
+    }
+    let obj = module.data_objects.get(did.index())?;
+    if obj.section != DataSection::Rodata
+        || obj.writable
+        || !obj.relocs.is_empty()
+        || !(2..=256).contains(&obj.bytes.len())
+        || !matches!(
+            obj.linkage,
+            Linkage::Internal
+                | Linkage::Private
+                | Linkage::External
+                | Linkage::LinkOnceOdr
+                | Linkage::WeakOdr
+                | Linkage::AvailableExternally
+        )
+    {
+        return None;
+    }
+    if obj
+        .bytes
+        .iter()
+        .enumerate()
+        .all(|(k, &b)| b == k as u8)
+    {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wz_ir::{

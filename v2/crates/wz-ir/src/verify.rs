@@ -277,7 +277,7 @@ fn verify_signature(
     errors: &mut Vec<VerifyError>,
 ) {
     for (idx, &ty) in sig.params.iter().enumerate() {
-        if !ty.is_valid() || ty.is_void() || ty.is_token() {
+        if !ty.is_valid() || ty.is_void() || ty.is_token() || ty.is_multi() {
             push_err(
                 errors,
                 func,
@@ -288,7 +288,7 @@ fn verify_signature(
             );
         }
     }
-    if sig.returns.len() > 2 {
+    if sig.returns.len() > 4 {
         push_err(
             errors,
             func,
@@ -296,13 +296,13 @@ fn verify_signature(
             inst,
             VerifyErrorKind::InvalidType,
             format!(
-                "signature has {} return values; at most 2 direct return values are supported",
+                "signature has {} return values; at most 4 direct return values are supported",
                 sig.returns.len()
             ),
         );
     }
     for (idx, &ty) in sig.returns.iter().enumerate() {
-        if !ty.is_valid() || ty.is_void() || ty.is_token() {
+        if !ty.is_valid() || ty.is_void() || ty.is_token() || ty.is_multi() {
             push_err(
                 errors,
                 func,
@@ -313,7 +313,7 @@ fn verify_signature(
             );
         }
     }
-    if sig.returns.len() == 2 && sig.call_result_type().is_none() {
+    if sig.returns.len() >= 2 && sig.returns.len() <= 4 && sig.call_result_type().is_none() {
         push_err(
             errors,
             func,
@@ -321,8 +321,8 @@ fn verify_signature(
             inst,
             VerifyErrorKind::InvalidType,
             format!(
-                "2-value return signature ({}, {}) cannot contain nested pairs",
-                sig.returns[0], sig.returns[1]
+                "multi-value return signature {:?} cannot form a valid call result type",
+                sig.returns
             ),
         );
     }
@@ -2244,6 +2244,32 @@ fn verify_instruction(
                             ),
                         ),
                     }
+                } else if let Some((elem, count)) = pty.multi_elements() {
+                    if (inst.aux as usize) >= (count as usize) {
+                        push_err(
+                            errors,
+                            fid,
+                            Some(bb),
+                            Some(inst_id),
+                            VerifyErrorKind::OutOfBounds,
+                            format!(
+                                "extract_result index {} out of range (must be < {count})",
+                                inst.aux
+                            ),
+                        );
+                    } else if elem != res_ty {
+                        push_err(
+                            errors,
+                            fid,
+                            Some(bb),
+                            Some(inst_id),
+                            VerifyErrorKind::TypeMismatch,
+                            format!(
+                                "extract_result index {} produces {elem}, but result is {res_ty}",
+                                inst.aux
+                            ),
+                        );
+                    }
                 } else if pty == TypeId::TOKEN {
                     let src_val = ValueId::new(ops[0]);
                     let asm_outputs = func
@@ -2956,7 +2982,12 @@ fn verify_instruction(
             {
                 let ok = match (src.int_bits(), res_ty.int_bits()) {
                     (Some(sb), Some(db)) => db > sb,
-                    _ => false,
+                    _ => match (src.vec_info(), res_ty.vec_info()) {
+                        (Some((_, sl, sn)), Some((_, dl, dn))) => {
+                            sn == dn && sl.is_int() && dl.is_int() && sl.bits() < dl.bits()
+                        }
+                        _ => false,
+                    },
                 };
                 if !ok {
                     push_err(

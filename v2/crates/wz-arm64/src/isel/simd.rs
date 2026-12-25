@@ -646,6 +646,123 @@ impl Lower<'_> {
         }
     }
 
+    /// Matches widening vector multiply-accumulate/subtract:
+    /// `Add/Sub(acc, Mul(SExt/ZExt(a), SExt/ZExt(b)))` where `a, b` are half-width integer
+    /// vectors (`B16->H16`, `H8->S8`, `S4->D4`) extended into a `2*chunks` accumulator.
+    /// Returns `(is_sub, signed, mul_v, ext1_v, ext2_v, a, b, acc, lo_arr, hi_arr)`.
+    pub(crate) fn match_vec_widening_mla(
+        &self,
+        bb: BlockId,
+        op: Opcode,
+        a: ValueId,
+        b: ValueId,
+    ) -> Option<(bool, bool, ValueId, ValueId, ValueId, ValueId, ValueId, ValueId, VArr, VArr)> {
+        let (_, dst_lane, dst_lanes, _, dst_chunks) = vec_neon_info(self.ty(a)).ok()?;
+        if !dst_lane.is_int() || dst_chunks < 2 {
+            return None;
+        }
+        let try_wmul = |mul_v: ValueId, acc: ValueId| {
+            if mul_v == acc
+                || self.uses.get(mul_v.index()).copied().unwrap_or(0) != 1
+                || !self.in_block(mul_v, bb)
+                || self.is_fused(acc)
+            {
+                return None;
+            }
+            let def = self.def_inst(mul_v)?;
+            if def.op != Opcode::Mul {
+                return None;
+            }
+            let mops = self.f.inst_raw_operands(def);
+            if mops.len() < 2 {
+                return None;
+            }
+            let (e1, e2) = (ValueId::new(mops[0]), ValueId::new(mops[1]));
+            let d1 = self.def_inst(e1)?;
+            let d2 = self.def_inst(e2)?;
+            if d1.op != d2.op || !matches!(d1.op, Opcode::SExt | Opcode::ZExt) {
+                return None;
+            }
+            let signed = d1.op == Opcode::SExt;
+            let s1 = ValueId::new(*self.f.inst_raw_operands(d1).first()?);
+            let s2 = ValueId::new(*self.f.inst_raw_operands(d2).first()?);
+            let st1 = self.ty(s1);
+            if st1 != self.ty(s2) {
+                return None;
+            }
+            let (_, src_lane, src_lanes, _, src_chunks) = vec_neon_info(st1).ok()?;
+            if src_lanes != dst_lanes
+                || src_chunks * 2 != dst_chunks
+                || src_lane.bits() * 2 != dst_lane.bits()
+            {
+                return None;
+            }
+            let (lo_arr, hi_arr) = match src_lane {
+                LaneType::I8 => (VArr::B8, VArr::B16),
+                LaneType::I16 => (VArr::H4, VArr::H8),
+                LaneType::I32 => (VArr::S2, VArr::S4),
+                _ => return None,
+            };
+            Some((signed, mul_v, e1, e2, s1, s2, acc, lo_arr, hi_arr))
+        };
+        match op {
+            Opcode::Add => try_wmul(a, b)
+                .or_else(|| try_wmul(b, a))
+                .map(|(signed, mv, e1, e2, s1, s2, acc, lo, hi)| {
+                    (false, signed, mv, e1, e2, s1, s2, acc, lo, hi)
+                }),
+            Opcode::Sub => try_wmul(b, a).map(|(signed, mv, e1, e2, s1, s2, acc, lo, hi)| {
+                (true, signed, mv, e1, e2, s1, s2, acc, lo, hi)
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lower_vec_int_ext(
+        &mut self,
+        signed: bool,
+        a: ValueId,
+        res: ValueId,
+    ) -> Result<(), CodegenError> {
+        let src_ty = self.ty(a);
+        let dst_ty = self.ty(res);
+        let (_, src_lane, src_lanes, _, src_chunks) = vec_neon_info(src_ty)?;
+        let (_, dst_lane, dst_lanes, _, dst_chunks) = vec_neon_info(dst_ty)?;
+        if !src_lane.is_int()
+            || !dst_lane.is_int()
+            || src_lanes != dst_lanes
+            || src_lane.bits() * 2 != dst_lane.bits()
+            || src_chunks * 2 != dst_chunks
+        {
+            return Err(CodegenError::unsupported(&format!(
+                "SIMD int ext {src_ty} -> {dst_ty}"
+            )));
+        }
+        let (lo_arr, hi_arr) = match src_lane {
+            LaneType::I8 => (VArr::B8, VArr::B16),
+            LaneType::I16 => (VArr::H4, VArr::H8),
+            LaneType::I32 => (VArr::S2, VArr::S4),
+            _ => {
+                return Err(CodegenError::unsupported(&format!(
+                    "SIMD int ext {src_ty} -> {dst_ty}"
+                )));
+            }
+        };
+        let sop = if signed {
+            VecShiftOp::Sshll
+        } else {
+            VecShiftOp::Ushll
+        };
+        let ras = self.regs(a)?;
+        let mut out = Vec::with_capacity(dst_chunks);
+        for &ra in ras.iter().take(src_chunks) {
+            out.push(self.vshift_imm(sop, lo_arr, ra, 0));
+            out.push(self.vshift_imm(sop, hi_arr, ra, 0));
+        }
+        self.set(res, out);
+        Ok(())
+    }
+
     pub(crate) fn lower_vec_int_binop(
         &mut self,
         op: Opcode,
@@ -654,6 +771,41 @@ impl Lower<'_> {
         res: ValueId,
     ) -> Result<(), CodegenError> {
         let (arr, lane, _, _, chunks) = vec_neon_info(self.ty(a))?;
+        if matches!(op, Opcode::Add | Opcode::Sub)
+            && let Some((is_sub, signed, _mul_v, _e1, _e2, s1, s2, acc, lo_arr, hi_arr)) =
+                self.match_vec_widening_mla(self.cur_ir(), op, a, b)
+            && !(is_sub && !signed)
+        {
+            let (op_lo, op_hi) = match (is_sub, signed) {
+                (false, true) => (VecBinOp::Smlal, VecBinOp::Smlal2),
+                (false, false) => (VecBinOp::Umlal, VecBinOp::Umlal2),
+                (true, true) => (VecBinOp::Smlsl, VecBinOp::Smlsl2),
+                (true, false) => unreachable!(),
+            };
+            let r1s = self.regs(s1)?;
+            let r2s = self.regs(s2)?;
+            let raccs = self.regs(acc)?;
+            let mut out = Vec::with_capacity(chunks);
+            let src_chunks = chunks / 2;
+            for k in 0..src_chunks {
+                for (sub_idx, (vop, varr)) in [(op_lo, lo_arr), (op_hi, hi_arr)].into_iter().enumerate() {
+                    let acc_r = raccs[2 * k + sub_idx];
+                    let d = self.new_f();
+                    let mut o = OpList::default();
+                    let kc = o.raw(Operand::Use(acc_r, Constraint::AnyReg));
+                    let kd = o.raw(Operand::Def(d, Constraint::Tied(usize::from(kc))));
+                    let rn = o.uv(r1s[k]);
+                    let rm = o.uv(r2s[k]);
+                    self.emit(
+                        MKind::Real(A64Inst::vec(vop, varr, PhysVReg::new(kd), rn, rm)),
+                        o,
+                    );
+                    out.push(d);
+                }
+            }
+            self.set(res, out);
+            return Ok(());
+        }
         if matches!(op, Opcode::Add | Opcode::Sub)
             && let Some((is_sub, _mul_v, m1, m2, acc)) =
                 self.match_vec_mla_mls(self.cur_ir(), op, a, b)

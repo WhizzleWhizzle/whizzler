@@ -12,8 +12,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallTarget, ConstData, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId,
-    StackSlot, TypeId, ValueFlags, ValueId,
+    BlockId, CallTarget, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode,
+    SlotId, StackSlot, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::{EscapeKind, compute_escape_map_with_live};
@@ -232,6 +232,18 @@ impl FunctionPass for SroaMem2RegPass {
             cfg.target.target.arch,
             wz_target::Arch::AArch64 | wz_target::Arch::X86_64
         );
+        if split_const_prefix_before_dyn_tail(
+            func,
+            ptr_bytes,
+            &live_insts,
+            &escapes,
+            &traced.1,
+        ) {
+            changed = true;
+            escapes.resize(func.slots.len(), EscapeKind::NoEscape);
+            collect_live_insts_into(func, &mut live_insts);
+            traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
+        }
         if run_sroa(
             func,
             ptr_bytes,
@@ -3610,6 +3622,573 @@ fn forward_same_block_slot_subloads(
         batch_unlink_insts_clean(func, &dead_stores);
     }
     true
+}
+
+/// Splits a `NoEscape` aggregate slot whose prefix `[0..split_off)` is accessed only at
+/// constant offsets while its tail `[split_off..size)` has a read-only dynamically indexed
+/// array (specifically Rust's `std::array::IntoIter<T, N>` layout: `{ start: usize, end: usize,
+/// data: [T; N] }`). Separating the scalar prefix from the small array tail lets `run_sroa` +
+/// `run_mem2reg` promote `start`/`end` to SSA registers and lets `fold_const_small_stack_byte_luts`
+/// / `TinyConstLoopUnrollPass` eliminate the stack array and unroll the loop.
+fn split_const_prefix_before_dyn_tail(
+    func: &mut Function,
+    ptr_bytes: u32,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    base_dq: &[bool],
+) -> bool {
+    let num_slots = func.slots.len();
+    let mut cand_slots: Vec<usize> = Vec::new();
+    for s in 0..num_slots {
+        if base_dq[s]
+            && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
+            && (17..=64).contains(&func.slots[s].size)
+        {
+            cand_slots.push(s);
+        }
+    }
+    if cand_slots.is_empty() {
+        return false;
+    }
+
+    let mut is_cand = vec![false; num_slots];
+    for &s in &cand_slots {
+        is_cand[s] = true;
+    }
+
+    // Track exact constant-offset pointers and single-step dynamic pointers for candidate slots.
+    let mut const_ptrs: FxHashMap<ValueId, (usize, i128)> = FxHashMap::default();
+    // dyn_ptrs[v] = (slot_idx, base_off, idx_val, ptr_offset_iid)
+    let mut dyn_ptrs: FxHashMap<ValueId, (usize, i128, ValueId, InstId)> = FxHashMap::default();
+    let mut dq = vec![false; num_slots];
+
+    // Seed AddrOfSlot and propagate constant/dynamic PtrOffsets in a fixed-point pass.
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::AddrOfSlot
+            && inst.result.is_valid()
+            && let Some(&sraw) = func.inst_raw_operands(&inst).first()
+        {
+            let s = SlotId::new(sraw).index();
+            if s < num_slots && is_cand[s] {
+                const_ptrs.insert(inst.result, (s, 0));
+            }
+        }
+    }
+    if const_ptrs.is_empty() {
+        return false;
+    }
+    for _ in 0..4 {
+        let mut progressed = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::PtrOffset || !inst.result.is_valid() {
+                continue;
+            }
+            if const_ptrs.contains_key(&inst.result) || dyn_ptrs.contains_key(&inst.result) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let base = ValueId::new(ops[0]);
+            let off_v = ValueId::new(ops[1]);
+            if let Some(&(s, boff)) = const_ptrs.get(&base) {
+                if let Some((c, _)) = const_int_of(func, off_v) {
+                    const_ptrs.insert(inst.result, (s, boff + (c as i64 as i128)));
+                    progressed = true;
+                } else {
+                    dyn_ptrs.insert(inst.result, (s, boff, off_v, iid));
+                    progressed = true;
+                }
+            } else if let Some(&(s, _, _, _)) = dyn_ptrs.get(&base) {
+                // Chained dynamic pointer arithmetic disqualifies the slot.
+                dq[s] = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    // Collect all constant-offset accesses and validate every use of `const_ptrs` and `dyn_ptrs`.
+    // `(iid, off, size, is_load, val_if_store)`
+    let mut const_acc: FxHashMap<usize, Vec<(InstId, u32, u32, bool, Option<ValueId>)>> =
+        FxHashMap::default();
+    // `(dyn_load_iid, base_off, elem_size, idx_val)`
+    let mut dyn_loads: FxHashMap<usize, Vec<(InstId, u32, u32, ValueId)>> = FxHashMap::default();
+    let mut dyn_ptr_insts: FxHashMap<usize, Vec<(InstId, u32)>> = FxHashMap::default();
+    let mut lifetime_insts: FxHashMap<usize, Vec<InstId>> = FxHashMap::default();
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot | Opcode::PtrOffset => {}
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                if let Some(&sraw) = ops.first() {
+                    let s = SlotId::new(sraw).index();
+                    if s < num_slots && is_cand[s] {
+                        lifetime_insts.entry(s).or_default().push(iid);
+                    }
+                }
+            }
+            Opcode::Load if ops.len() >= 2 && inst.result.is_valid() => {
+                let ptr = ValueId::new(ops[0]);
+                if let Some(&(s, off)) = const_ptrs.get(&ptr) {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(sz) = func
+                        .value_type(inst.result)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                    else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if off < 0 || off + i128::from(sz) > i128::from(func.slots[s].size) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    const_acc
+                        .entry(s)
+                        .or_default()
+                        .push((iid, off as u32, sz, true, None));
+                } else if let Some(&(s, boff, idx_v, po_iid)) = dyn_ptrs.get(&ptr) {
+                    if inst.flags.contains(InstFlags::VOLATILE)
+                        || boff <= 0
+                        || boff >= i128::from(func.slots[s].size)
+                    {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(sz) = func
+                        .value_type(inst.result)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                    else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    dyn_loads
+                        .entry(s)
+                        .or_default()
+                        .push((iid, boff as u32, sz, idx_v));
+                    dyn_ptr_insts
+                        .entry(s)
+                        .or_default()
+                        .push((po_iid, boff as u32));
+                }
+            }
+            Opcode::Store if ops.len() >= 3 => {
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                if let Some(&(s, _)) = const_ptrs.get(&val) {
+                    dq[s] = true;
+                }
+                if let Some(&(s, _, _, _)) = dyn_ptrs.get(&val) {
+                    dq[s] = true;
+                }
+                if let Some(&(s, _)) = const_ptrs.get(&ptr) {
+                    let (_, off) = const_ptrs[&ptr];
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(sz) = func.value_type(val).and_then(|t| t.byte_size(ptr_bytes)) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if off < 0 || off + i128::from(sz) > i128::from(func.slots[s].size) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    const_acc
+                        .entry(s)
+                        .or_default()
+                        .push((iid, off as u32, sz, false, Some(val)));
+                } else if let Some(&(s, _, _, _)) = dyn_ptrs.get(&ptr) {
+                    // Dynamic store disqualifies (read-only tail required).
+                    dq[s] = true;
+                }
+            }
+            _ => {
+                for_each_inst_value_use(func, &inst, |u| {
+                    if let Some(&(s, _)) = const_ptrs.get(&u) {
+                        dq[s] = true;
+                    }
+                    if let Some(&(s, _, _, _)) = dyn_ptrs.get(&u) {
+                        dq[s] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    let mut changed = false;
+    for &s in &cand_slots {
+        if dq[s] {
+            continue;
+        }
+        let Some(dloads) = dyn_loads.get(&s) else {
+            continue;
+        };
+        if dloads.is_empty() {
+            continue;
+        }
+        let Some(caccs) = const_acc.get(&s) else {
+            continue;
+        };
+        let slot_size = func.slots[s].size;
+        let split_off = dloads.iter().map(|&(_, boff, _, _)| boff).min().unwrap();
+        if split_off == 0 || split_off >= slot_size {
+            continue;
+        }
+        // Require at least one prefix access, and zero accesses straddling `split_off`.
+        let mut has_prefix = false;
+        let mut straddles = false;
+        for &(_, off, sz, _, _) in caccs {
+            let end = off.saturating_add(sz);
+            if end <= split_off {
+                has_prefix = true;
+            } else if off < split_off {
+                straddles = true;
+                break;
+            }
+        }
+        if !has_prefix || straddles {
+            continue;
+        }
+
+        // Verify every dynamic byte index is provably in `[0, slot_size - boff - elem_sz]`:
+        // either via `value_ranges`, or `IntoIter`'s `alive.start` monotonic `0 / +1` counter
+        // loaded from a scalar prefix field guarded against a constant bound `<= max_elems`.
+        let mut all_idx_bounded = true;
+        for &(load_iid, boff, elem_sz, idx_v) in dloads {
+            let tail_avail = u128::from(slot_size - boff);
+            if tail_avail < u128::from(elem_sz) {
+                all_idx_bounded = false;
+                break;
+            }
+            let max_elems = tail_avail / u128::from(elem_sz);
+            // Peel optional `Shl(raw_idx, log2(elem_sz))` when `elem_sz` is power of 2 > 1.
+            let raw_idx = if elem_sz == 1 {
+                idx_v
+            } else if elem_sz.is_power_of_two()
+                && let Some(im) = func.value_meta(idx_v)
+                && !im.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(ii) = func.insts.get(im.def as usize)
+                && ii.op == Opcode::Shl
+            {
+                let iops = func.inst_raw_operands(ii);
+                if iops.len() >= 2
+                    && const_int_of(func, ValueId::new(iops[1]))
+                        .is_some_and(|(sh, _)| sh == u128::from(elem_sz.trailing_zeros()))
+                {
+                    ValueId::new(iops[0])
+                } else {
+                    all_idx_bounded = false;
+                    break;
+                }
+            } else {
+                all_idx_bounded = false;
+                break;
+            };
+
+            // Fast check: `value_ranges` directly proves `raw_idx < max_elems`.
+            if func
+                .value_ranges
+                .iter()
+                .any(|&(rv, r)| rv == raw_idx && r.hi < max_elems)
+            {
+                continue;
+            }
+
+            // `IntoIter` check: `raw_idx` is loaded from a prefix `i64` field `f_off`
+            // whose stores are exclusively `0` or `Add(load_of_f_off, 1)`, and `load_iid`'s
+            // block (or its single predecessor) is guarded by `raw_idx != N` / `raw_idx < N`
+            // with `N <= max_elems` (either constant or loaded from a constant-stored prefix field).
+            let Some(rm) = func.value_meta(raw_idx) else {
+                all_idx_bounded = false;
+                break;
+            };
+            if rm.flags.contains(ValueFlags::IS_PARAM) {
+                all_idx_bounded = false;
+                break;
+            }
+            let r_iid = InstId::new(rm.def);
+            let Some(&(_, f_off, f_sz, true, _)) =
+                caccs.iter().find(|&&(ci, _, _, is_ld, _)| ci == r_iid && is_ld)
+            else {
+                all_idx_bounded = false;
+                break;
+            };
+            if f_off.saturating_add(f_sz) > split_off || f_sz != 8 {
+                all_idx_bounded = false;
+                break;
+            }
+            // Check every store to `f_off` (or overlapping `f_off..f_off+8`).
+            let f_loads: FxHashSet<ValueId> = caccs
+                .iter()
+                .filter(|&&(_, o, sz, is_ld, _)| is_ld && o == f_off && sz == 8)
+                .map(|&(ci, _, _, _, _)| func.insts[ci.index()].result)
+                .collect();
+            let mut f_init_zero = false;
+            let mut f_stores_ok = true;
+            for &(_, o, sz, is_ld, sval) in caccs {
+                if is_ld || o >= f_off + 8 || o + sz <= f_off {
+                    continue;
+                }
+                if o != f_off || sz != 8 {
+                    f_stores_ok = false;
+                    break;
+                }
+                let Some(sv) = sval else {
+                    f_stores_ok = false;
+                    break;
+                };
+                if const_int_of(func, sv).is_some_and(|(c, _)| c == 0) {
+                    f_init_zero = true;
+                    continue;
+                }
+                let is_inc = func
+                    .value_meta(sv)
+                    .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
+                    .and_then(|m| func.insts.get(m.def as usize))
+                    .is_some_and(|si| {
+                        si.op == Opcode::Add && {
+                            let sops = func.inst_raw_operands(si);
+                            sops.len() >= 2
+                                && ((f_loads.contains(&ValueId::new(sops[0]))
+                                    && const_int_of(func, ValueId::new(sops[1]))
+                                        .is_some_and(|(c, _)| c == 1))
+                                    || (f_loads.contains(&ValueId::new(sops[1]))
+                                        && const_int_of(func, ValueId::new(sops[0]))
+                                            .is_some_and(|(c, _)| c == 1)))
+                        }
+                    });
+                if !is_inc {
+                    f_stores_ok = false;
+                    break;
+                }
+            }
+            if !f_init_zero || !f_stores_ok {
+                all_idx_bounded = false;
+                break;
+            }
+
+            // Helper: resolves a constant upper bound directly or from a single-const-store prefix field.
+            let resolve_const_bound = |v: ValueId| -> Option<u128> {
+                if let Some((c, _)) = const_int_of(func, v) {
+                    return Some(c);
+                }
+                let vm = func.value_meta(v)?;
+                if vm.flags.contains(ValueFlags::IS_PARAM) {
+                    return None;
+                }
+                let v_iid = InstId::new(vm.def);
+                let &(_, bo, bsz, _, _) =
+                    caccs.iter().find(|&&(ci, _, _, is_ld, _)| ci == v_iid && is_ld)?;
+                if bo.saturating_add(bsz) > split_off || bsz != 8 {
+                    return None;
+                }
+                let mut only_c: Option<u128> = None;
+                for &(_, o, sz, is_ld, sval) in caccs {
+                    if is_ld || o >= bo + 8 || o + sz <= bo {
+                        continue;
+                    }
+                    if o != bo || sz != 8 {
+                        return None;
+                    }
+                    let (c, _) = const_int_of(func, sval?)?;
+                    if only_c.is_some_and(|prev| prev != c) {
+                        return None;
+                    }
+                    only_c = Some(c);
+                }
+                only_c
+            };
+
+            // Verify `load_iid`'s block has a single predecessor branching on `raw_idx < bound` / `raw_idx != bound`.
+            let load_bb = func.inst_links[load_iid.index()].block;
+            let mut guarded = false;
+            if load_bb.is_valid() {
+                let mut preds = Vec::new();
+                for pbi in 0..func.blocks.len() {
+                    let pb = BlockId::from_usize(pbi);
+                    let last = func.blocks[pbi].last_inst;
+                    if last.is_valid() {
+                        let term = func.insts[last.index()];
+                        let mut hits = false;
+                        func.for_each_terminator_succ(&term, |succ| {
+                            if succ == load_bb {
+                                hits = true;
+                            }
+                        });
+                        if hits {
+                            preds.push(pb);
+                        }
+                    }
+                }
+                if preds.len() == 1 {
+                    let pb = preds[0];
+                    let p_last = func.blocks[pb.index()].last_inst;
+                    if p_last.is_valid() && func.insts[p_last.index()].op == Opcode::Branch {
+                        let pops = func.inst_raw_operands(&func.insts[p_last.index()]);
+                        if pops.len() >= 3 {
+                            let cond_v = ValueId::new(pops[0]);
+                            let pt = BlockId::new(pops[1]);
+                            let pf = BlockId::new(pops[2]);
+                            let taken_true = if pt == load_bb && pf != load_bb {
+                                Some(true)
+                            } else if pf == load_bb && pt != load_bb {
+                                Some(false)
+                            } else {
+                                None
+                            };
+                            if let Some(is_true) = taken_true
+                                && let Some(cm) = func.value_meta(cond_v)
+                                && !cm.flags.contains(ValueFlags::IS_PARAM)
+                                && let Some(ci) = func.insts.get(cm.def as usize)
+                                && ci.op == Opcode::ICmp
+                                && let Some(cpred) = ICmpPred::from_u16(ci.aux)
+                            {
+                                let cops = func.inst_raw_operands(ci);
+                                if cops.len() >= 2 {
+                                    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                                    let other = if cl == raw_idx {
+                                        Some((cr, cpred))
+                                    } else if cr == raw_idx {
+                                        let sw = match cpred {
+                                            ICmpPred::Eq => ICmpPred::Eq,
+                                            ICmpPred::Ne => ICmpPred::Ne,
+                                            ICmpPred::Ult => ICmpPred::Ugt,
+                                            ICmpPred::Ule => ICmpPred::Uge,
+                                            ICmpPred::Ugt => ICmpPred::Ult,
+                                            ICmpPred::Uge => ICmpPred::Ule,
+                                            _ => continue,
+                                        };
+                                        Some((cl, sw))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((bval, pred)) = other
+                                        && matches!(
+                                            (pred, is_true),
+                                            (ICmpPred::Ult | ICmpPred::Ne, true)
+                                                | (ICmpPred::Uge | ICmpPred::Eq, false)
+                                        )
+                                        && resolve_const_bound(bval)
+                                            .is_some_and(|bc| bc <= max_elems)
+                                    {
+                                        guarded = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !guarded {
+                all_idx_bounded = false;
+                break;
+            }
+        }
+        if !all_idx_bounded {
+            continue;
+        }
+
+        // Split `s` into `prefix_slot` (`[0..split_off)`) and `tail_slot` (`[split_off..slot_size)`).
+        let orig = func.slots[s].clone();
+        let prefix_slot = func.create_slot(wz_ir::StackSlot {
+            size: split_off,
+            align: orig.align,
+            addr_taken: false,
+            name: None,
+        });
+        let tail_align = orig.align.min(1u32 << split_off.trailing_zeros().min(4)).max(1);
+        let tail_slot = func.create_slot(wz_ir::StackSlot {
+            size: slot_size - split_off,
+            align: tail_align,
+            addr_taken: false,
+            name: None,
+        });
+
+        // Rewrite all constant-offset accesses on `s`.
+        for &(acc_iid, off, _, _, _) in caccs {
+            let (target_slot, rel_off) = if off < split_off {
+                (prefix_slot, off)
+            } else {
+                (tail_slot, off - split_off)
+            };
+            let new_base = insert_addr_of_slot_before(func, acc_iid, target_slot);
+            let new_ptr = if rel_off == 0 {
+                new_base
+            } else {
+                let c_off = insert_const_int_before(func, acc_iid, TypeId::I64, u128::from(rel_off));
+                insert_binop_before(func, acc_iid, Opcode::PtrOffset, new_base, c_off, TypeId::PTR)
+            };
+            let (op_start, _) = operand_pool_span(func, &func.insts[acc_iid.index()]);
+            func.operand_pool[op_start] = new_ptr.raw();
+        }
+
+        // Rewrite dynamic `PtrOffset` base pointers to `tail_slot + (boff - split_off)`.
+        if let Some(dpos) = dyn_ptr_insts.get(&s) {
+            let mut seen_po = FxHashSet::default();
+            for &(po_iid, boff) in dpos {
+                if !seen_po.insert(po_iid) {
+                    continue;
+                }
+                let rel_off = boff - split_off;
+                let new_base = insert_addr_of_slot_before(func, po_iid, tail_slot);
+                let new_ptr = if rel_off == 0 {
+                    new_base
+                } else {
+                    let c_off =
+                        insert_const_int_before(func, po_iid, TypeId::I64, u128::from(rel_off));
+                    insert_binop_before(func, po_iid, Opcode::PtrOffset, new_base, c_off, TypeId::PTR)
+                };
+                let (op_start, _) = operand_pool_span(func, &func.insts[po_iid.index()]);
+                func.operand_pool[op_start] = new_ptr.raw();
+            }
+        }
+
+        // Duplicate lifetime markers onto both new slots.
+        if let Some(lts) = lifetime_insts.get(&s) {
+            for &lt_iid in lts {
+                let lt_op = func.insts[lt_iid.index()].op;
+                let (s0, l0) = func.push_operands(&[prefix_slot.raw()]);
+                func.insert_inst_before(
+                    lt_iid,
+                    Inst {
+                        op: lt_op,
+                        flags: InstFlags::NONE,
+                        result: ValueId::INVALID,
+                        ops_start: s0,
+                        ops_len: l0,
+                        aux: 0,
+                    },
+                );
+                let (s1, l1) = func.push_operands(&[tail_slot.raw()]);
+                func.insert_inst_before(
+                    lt_iid,
+                    Inst {
+                        op: lt_op,
+                        flags: InstFlags::NONE,
+                        result: ValueId::INVALID,
+                        ops_start: s1,
+                        ops_len: l1,
+                        aux: 0,
+                    },
+                );
+            }
+        }
+
+        changed = true;
+    }
+
+    changed
 }
 
 fn run_sroa(

@@ -47,6 +47,13 @@ pub fn type_parts(ty: TypeId) -> Result<Vec<Part>, CodegenError> {
                 let mut v = type_parts(a)?;
                 v.extend(type_parts(b)?);
                 v
+            } else if let Some((elem, count)) = t.multi_elements() {
+                let ep = type_parts(elem)?;
+                let mut v = Vec::with_capacity(ep.len() * usize::from(count));
+                for _ in 0..count {
+                    v.extend_from_slice(&ep);
+                }
+                v
             } else if let Some((width, _lane, _)) = t.vec_info() {
                 match width {
                     VecWidth::V128 => vec![Part::Vec],

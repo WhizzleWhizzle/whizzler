@@ -2765,20 +2765,31 @@ fn match_enumerate_ptr_header(
     // Subcase 1: post-`thread_null_check_diamond` pattern:
     //   at_end    = icmp.eq ptr_phi, ptr_end
     //   body_ptr  = select at_end, null, ptr_phi
-    //   hdr_cond  = icmp.eq (ptrtoint body_ptr), 0
+    //   hdr_cond  = icmp.eq (ptrtoint body_ptr), 0  OR  icmp.eq body_ptr, null
     if exit_pred == ICmpPred::Eq {
-        let p2i_cand = if const_int_of(func, crhs).is_some_and(|(c, _)| c == 0) {
+        let body_ptr_cand = if func.value_type(clhs) == Some(TypeId::PTR)
+            && is_const_zero_ptr(func, crhs)
+        {
             Some(clhs)
-        } else if const_int_of(func, clhs).is_some_and(|(c, _)| c == 0) {
+        } else if func.value_type(crhs) == Some(TypeId::PTR) && is_const_zero_ptr(func, clhs) {
             Some(crhs)
         } else {
-            None
+            let p2i_cand = if const_int_of(func, crhs).is_some_and(|(c, _)| c == 0) {
+                Some(clhs)
+            } else if const_int_of(func, clhs).is_some_and(|(c, _)| c == 0) {
+                Some(crhs)
+            } else {
+                None
+            };
+            p2i_cand.and_then(|p2i_v| {
+                let p2i_id = defining_inst_id(func, p2i_v)?;
+                let p2i_inst = func.insts[p2i_id.index()];
+                (p2i_inst.op == Opcode::PtrToInt)
+                    .then(|| func.inst_raw_operands(&p2i_inst).first().map(|&r| ValueId::new(r)))
+                    .flatten()
+            })
         };
-        if let Some(p2i_v) = p2i_cand
-            && let Some(p2i_id) = defining_inst_id(func, p2i_v)
-            && func.insts[p2i_id.index()].op == Opcode::PtrToInt
-        {
-            let body_ptr = ValueId::new(*func.inst_raw_operands(&func.insts[p2i_id.index()]).first()?);
+        if let Some(body_ptr) = body_ptr_cand {
             let sel_id = defining_inst_id(func, body_ptr)?;
             if func.inst_links[sel_id.index()].block != hdr {
                 return None;

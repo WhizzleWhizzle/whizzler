@@ -11,6 +11,8 @@
 //!   the loop when `E` is a dedicated exit).
 //! - Leaves `H` unreachable so `CfgSimplifyPass` prunes it cleanly.
 
+mod unroll;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, ValueFlags, ValueId};
 use wz_target::OptLevel;
@@ -59,6 +61,44 @@ impl FunctionPass for LoopRotatePass {
         }
 
         let mut any_changed = false;
+        if cfg_opt.level == OptLevel::Aggressive {
+            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+            // Only disjoint innermost loops are eligible. Their rewritten
+            // edges stay local, and only the two comparisons need use counts.
+            let mut counts = None;
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && !func.blocks[lp.header.index()].cold
+                    && combine_loop_bounds(func, cfg, dom, lp, &mut counts).is_some()
+                {
+                    any_changed = true;
+                }
+            }
+            if any_changed {
+                func.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+            // Expand only small scalar counter loops left by the vectorizers.
+            // Their original top test still gives us the exact trip bound.
+            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+            let mut expanded = 0;
+            for lp in &loops.loops {
+                if lp.children.is_empty()
+                    && !func.blocks[lp.header.index()].cold
+                    && unroll::counter_loop(func, cfg, dom, lp).is_some()
+                {
+                    expanded += 1;
+                    if expanded == 8 {
+                        break;
+                    }
+                }
+            }
+            if expanded != 0 {
+                any_changed = true;
+                func.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+        }
         // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
         for _ in 0..8 {
             // Check cheap structural rotation eligibility on borrowed analyses BEFORE
@@ -74,7 +114,7 @@ impl FunctionPass for LoopRotatePass {
             if !has_candidate {
                 break;
             }
-            let (cfg, dom, loops, cold_tiers) = if cfg_opt.cold_tier_enabled {
+            let (cfg, dom, mut loops, cold_tiers) = if cfg_opt.cold_tier_enabled {
                 let (cfg_ref, dom_ref, loops_ref, cold_ref) =
                     analyses.cfg_dom_loops_cold_tiers(func, module);
                 let has_non_cold_loop = loops_ref.loops.iter().any(|lp| {
@@ -97,6 +137,11 @@ impl FunctionPass for LoopRotatePass {
             };
 
             let mut rotated_one = false;
+            // Spend the bounded rotation budget on the most deeply nested
+            // loops first. Only the ordered list is used below, not loop IDs.
+            if loops.loops.len() > 8 {
+                loops.loops.sort_by_key(|lp| std::cmp::Reverse(lp.depth));
+            }
             for lp in &loops.loops {
                 if func.blocks[lp.header.index()].cold
                     || cold_tiers
@@ -124,6 +169,189 @@ impl FunctionPass for LoopRotatePass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+/// A limit read only on entry to the body must be defined even if the
+/// loop is empty. Recognize a wrapping counter from an earlier loop, e.g.
+/// a vector length produced by successive pushes.
+fn defined_loop_limit(func: &Function, limit: ValueId) -> bool {
+    use crate::passes::util::const_int_of;
+    let Some(meta) = func.value_meta(limit) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::NO_UNDEF) || const_int_of(func, limit).is_some() {
+        return true;
+    }
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let phi = func.insts[meta.def as usize];
+    if phi.op != Opcode::Phi || phi.ops_len != 4 {
+        return false;
+    }
+    let mut initialized = false;
+    for (_, v) in func.phi_incomings(&phi) {
+        if const_int_of(func, v).is_some() {
+            initialized = true;
+            continue;
+        }
+        let Some(src) = func.value_meta(v) else {
+            return false;
+        };
+        if src.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let step = func.insts[src.def as usize];
+        if step.op != Opcode::Add || step.flags != InstFlags::NONE {
+            return false;
+        }
+        let ops = func.inst_raw_operands(&step);
+        if ops[0] != limit.raw() || const_int_of(func, ValueId::new(ops[1])).is_none() {
+            return false;
+        }
+    }
+    initialized
+}
+
+/// Combine consecutive tests of the same unsigned induction variable:
+///   if i >= end { exit } else if i >= len { fail } else { work }
+/// becomes a single hot check against min(end, len). On leaving the loop
+/// test i < end to distinguish failure from completion, including zero trips.
+/// The original failure edge still carries exactly the first failing index.
+fn combine_loop_bounds(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+    counts: &mut Option<Vec<u32>>,
+) -> Option<()> {
+    use crate::passes::util::{const_int_of, rename_phi_pred, value_use_counts};
+    use wz_ir::{ICmpPred, TypeId};
+
+    let head = lp.header;
+    let pre = lp.preheader?;
+    let before = func.blocks[pre.index()].last_inst;
+    if func.insts[before.index()].op != Opcode::Jump {
+        return None;
+    }
+    let test = |bb: BlockId| {
+        let term = func.blocks[bb.index()].last_inst;
+        let br = func.insts[term.index()];
+        if br.op != Opcode::Branch {
+            return None;
+        }
+        let id = func.inst_links[term.index()].prev;
+        if !id.is_valid() {
+            return None;
+        }
+        let cmp = func.insts[id.index()];
+        let [cond, yes, no] = *func.inst_raw_operands(&br) else {
+            return None;
+        };
+        if cmp.op != Opcode::ICmp || cmp.aux != ICmpPred::Ult as u16 || cmp.result.raw() != cond {
+            return None;
+        }
+        let [i, bound] = *func.inst_raw_operands(&cmp) else {
+            return None;
+        };
+        Some((
+            term,
+            id,
+            ValueId::new(i),
+            ValueId::new(bound),
+            BlockId::new(yes),
+            BlockId::new(no),
+        ))
+    };
+    let (ht, hc, i, end, check, exit) = test(head)?;
+    if !lp.blocks.contains(&check) || lp.blocks.contains(&exit) || cfg.preds(check) != [head] {
+        return None;
+    }
+    let (ct, cc, j, len, work, fail) = test(check)?;
+    if i != j
+        || end == len
+        || !lp.blocks.contains(&work)
+        || work == head
+        || work == check
+        || lp.blocks.contains(&fail)
+        || fail == exit
+        || cfg.preds(work) != [check]
+        || func.blocks[check.index()].first_inst != cc
+        || !defined_loop_limit(func, len)
+        || (const_int_of(func, len).is_some() && const_int_of(func, end).is_some())
+    {
+        return None;
+    }
+    let ty = func.value_type(i)?;
+    if !matches!(ty, TypeId::I32 | TypeId::I64)
+        || !func.block_insts(head).any(|id| {
+            let v = func.insts[id.index()];
+            v.op == Opcode::Phi && v.result == i
+        })
+    {
+        return None;
+    }
+    for v in [end, len] {
+        let meta = func.value_meta(v)?;
+        if !meta.flags.contains(ValueFlags::IS_PARAM)
+            && !dom.dominates(func.inst_links[meta.def as usize].block, pre)
+        {
+            return None;
+        }
+    }
+    let uses = counts.get_or_insert_with(|| value_use_counts(func));
+    if [hc, cc]
+        .iter()
+        .any(|id| uses[func.insts[id.index()].result.index()] != 1)
+    {
+        return None;
+    }
+    let mut emit = |op, ty, aux, ops: &[u32]| {
+        let result = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+        let (ops_start, ops_len) = func.push_operands(ops);
+        func.insert_inst_before(
+            before,
+            Inst {
+                op,
+                flags: InstFlags::NONE,
+                result,
+                ops_start,
+                ops_len,
+                aux,
+            },
+        );
+        result
+    };
+    let smaller = emit(
+        Opcode::ICmp,
+        TypeId::I1,
+        ICmpPred::Ult as u16,
+        &[end.raw(), len.raw()],
+    );
+    let limit = emit(
+        Opcode::Select,
+        ty,
+        0,
+        &[smaller.raw(), end.raw(), len.raw()],
+    );
+    let hcond = func.insts[hc.index()].result.raw();
+    let ccond = func.insts[cc.index()].result.raw();
+    for (id, ops) in [
+        (hc, &[i.raw(), limit.raw()][..]),
+        (ht, &[hcond, work.raw(), check.raw()]),
+        (cc, &[i.raw(), end.raw()]),
+        (ct, &[ccond, fail.raw(), exit.raw()]),
+    ] {
+        let (start, len) = func.push_operands(ops);
+        func.insts[id.index()].ops_start = start;
+        func.insts[id.index()].ops_len = len;
+    }
+    rename_phi_pred(func, work, check, head);
+    rename_phi_pred(func, exit, head, check);
+    if let Some((ok, bad)) = func.branch_weight(check) {
+        func.set_branch_weight(check, bad, ok);
+    }
+    Some(())
 }
 
 /// Cheap zero-allocation pre-check mirroring steps 1–4 of [`try_rotate_loop`].
@@ -478,7 +706,9 @@ fn try_rotate_loop(
                         invalid = true;
                     }
                 }
-                if !in_loop && hdr_phi_set.contains(&v) {
+                // A side exit reached only through the body (e.g. a bounds
+                // panic) still sees the current iteration's phi after rotation.
+                if !in_loop && hdr_phi_set.contains(&v) && !dom.dominates(body_bb, bb) {
                     if !dedicated_exit || !dom.dominates(exit_bb, bb) {
                         invalid = true;
                     } else {
@@ -748,6 +978,11 @@ fn try_rotate_loop(
                     }
                     continue;
                 }
+                // Only normal-exit uses require the final value. The same phi
+                // may also be consumed directly by an early return.
+                if dom.dominates(body_bb, bb) {
+                    continue;
+                }
                 let mut pairs: Vec<(ValueId, ValueId)> = Vec::new();
                 for_each_inst_value_use(func, &inst, |v| {
                     if let Some(&rep) = exit_remap.get(&v) {
@@ -984,6 +1219,153 @@ mod tests {
     }
 
     #[test]
+    fn checked_counter_preserves_tail_and_first_failure() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "count",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let mut b = mb.build_function(fid);
+        let [entry, head, check, latch, bad, done] = std::array::from_fn(|_| b.create_block());
+        b.set_block_cold(bad, true);
+        let n = b.param(0);
+        let limit = b.param(1);
+        b.switch_to_block(entry);
+        let input = b.create_slot(96, 8);
+        let count = b.create_slot(8, 8);
+        let src = b.addr_of_slot(input);
+        let dst = b.addr_of_slot(count);
+        let zero = b.const_int(TypeId::I64, 0);
+        let one = b.const_int(TypeId::I64, 1);
+        let three = b.const_int(TypeId::I64, 3);
+        let factor = b.const_int(TypeId::I64, 100);
+        b.store(dst, zero, 8);
+        for i in 0..12 {
+            let off = b.const_int(TypeId::I64, i * 8);
+            let ptr = b.ptr_offset(src, off);
+            let value = b.const_int(TypeId::I64, i);
+            b.store(ptr, value, 8);
+        }
+        b.jump(head);
+        b.switch_to_block(head);
+        let (phi, i) = b.phi(TypeId::I64, &[(entry, zero)]);
+        let more = b.icmp(ICmpPred::Ult, i, n);
+        b.branch(more, check, done);
+        b.switch_to_block(check);
+        let off = b.binop(Opcode::Shl, InstFlags::NONE, i, three);
+        let p = b.ptr_offset(src, off);
+        let value = b.load(p, TypeId::I64, 8);
+        let ok = b.icmp(ICmpPred::Ult, value, limit);
+        b.branch(ok, latch, bad);
+        b.switch_to_block(latch);
+        let old = b.load(dst, TypeId::I64, 8);
+        let new = b.add(old, one);
+        b.store(dst, new, 8);
+        let next = b.add(i, one);
+        b.add_phi_incoming(phi, latch, next);
+        b.jump(head);
+        b.switch_to_block(bad);
+        // Observe both the first failed index and all preceding writes.
+        let count = b.load(dst, TypeId::I64, 8);
+        let position = b.mul(i, factor);
+        let err = b.add(position, count);
+        b.ret(&[err]);
+        b.switch_to_block(done);
+        let result = b.load(dst, TypeId::I64, 8);
+        b.ret(&[result]);
+        b.finish();
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let f = module.defined_func_mut(fid).unwrap();
+        LoopRotatePass
+            .run(f, None, &cfg, &mut FunctionAnalysisCache::default())
+            .unwrap();
+        assert_eq!(
+            f.insts.iter().filter(|i| i.op == Opcode::Store).count(),
+            13 + 1 + 4
+        );
+        verify_module(&module).unwrap();
+        for n in 0..=12 {
+            for limit in 0..=12 {
+                let expected = if limit < n { limit * 101 } else { n };
+                assert_eq!(
+                    eval_i64(&module, fid, &[n, limit]),
+                    expected,
+                    "n={n} limit={limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_scan_preserves_wrapping_sums_and_rejects_partial_groups() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        for count in [16, 17] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function("scan", vec![], vec![TypeId::I64], CallingConv::C);
+            let mut b = mb.build_function(fid);
+            let [entry, head, body, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let slot = b.create_slot(17 * 8, 8);
+            let base = b.addr_of_slot(slot);
+            let zero = b.const_int(TypeId::I64, 0);
+            let one = b.const_int(TypeId::I64, 1);
+            let three = b.const_int(TypeId::I64, 3);
+            let start = b.const_int(TypeId::I64, u64::MAX as u128);
+            let n = b.const_int(TypeId::I64, count);
+            let mut ptrs = Vec::new();
+            for j in 0..count {
+                let off = b.const_int(TypeId::I64, j * 8);
+                let p = b.ptr_offset(base, off);
+                let value = b.const_int(TypeId::I64, j + 1);
+                b.store(p, value, 8);
+                ptrs.push(p);
+            }
+            b.jump(head);
+            b.switch_to_block(head);
+            let (index, i) = b.phi(TypeId::I64, &[(entry, zero)]);
+            let (prefix, acc) = b.phi(TypeId::I64, &[(entry, start)]);
+            let more = b.icmp(ICmpPred::Ult, i, n);
+            b.branch(more, body, exit);
+            b.switch_to_block(body);
+            let off = b.binop(Opcode::Shl, InstFlags::NONE, i, three);
+            let p = b.ptr_offset(base, off);
+            let old = b.load(p, TypeId::I64, 8);
+            b.store(p, acc, 8);
+            let sum = b.add(acc, old);
+            let next = b.add(i, one);
+            b.add_phi_incoming(index, body, next);
+            b.add_phi_incoming(prefix, body, sum);
+            b.jump(head);
+            b.switch_to_block(exit);
+            let mut digest = acc;
+            for ptr in ptrs {
+                let word = b.load(ptr, TypeId::I64, 8);
+                let scaled = b.mul(digest, three);
+                digest = b.add(scaled, word);
+            }
+            b.ret(&[digest]);
+            b.finish();
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+            let expected = eval_i64(&module, fid, &[]);
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+            let f = module.defined_func_mut(fid).unwrap();
+            LoopRotatePass
+                .run(f, None, &cfg, &mut FunctionAnalysisCache::default())
+                .unwrap();
+            let stores = f.insts.iter().filter(|i| i.op == Opcode::Store).count();
+            assert_eq!(stores - count as usize, if count == 16 { 4 } else { 1 });
+            verify_module(&module).unwrap();
+            assert_eq!(eval_i64(&module, fid, &[]), expected);
+        }
+    }
+
+    #[test]
     fn preserves_nonzero_aux_consts_index_in_cloned_header() {
         // `0` at aux_consts[0], `10` at aux_consts[1] inside header: `while i < 10 { acc += i; i += 1; }`
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
@@ -1191,6 +1573,118 @@ mod tests {
         for (idx, arg) in [0, 2, 3, 5].into_iter().enumerate() {
             let got = eval_i64(&module, fid, &[arg]);
             assert_eq!(got, expected[idx], "mismatch for n={arg}");
+        }
+    }
+
+    #[test]
+    fn only_speculates_defined_counter_limits() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "count",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        let head = fb.create_block();
+        let body = fb.create_block();
+        let exit = fb.create_block();
+        let n = fb.param(0);
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        fb.jump(head);
+        fb.switch_to_block(head);
+        let (phi, count) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let more = fb.icmp(ICmpPred::Ult, count, n);
+        fb.branch(more, body, exit);
+        fb.switch_to_block(body);
+        let next = fb.add(count, one);
+        fb.add_phi_incoming(phi, body, next);
+        fb.jump(head);
+        fb.switch_to_block(exit);
+        fb.ret(&[count]);
+        fb.finish();
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let f = module.defined_func_mut(fid).unwrap();
+        assert!(defined_loop_limit(f, count));
+        let step = f.value_meta(next).unwrap().def as usize;
+        f.insts[step].flags = InstFlags::NSW;
+        assert!(!defined_loop_limit(f, count));
+    }
+
+    #[test]
+    fn preserves_current_index_on_direct_early_return() {
+        check_early_return(false);
+        check_early_return(true);
+    }
+
+    fn check_early_return(constant_limit: bool) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "early_index",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        let head = fb.create_block();
+        let body = fb.create_block();
+        let latch = fb.create_block();
+        let early = fb.create_block();
+        let exit = fb.create_block();
+        let n = fb.param(0);
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let limit = if constant_limit {
+            fb.const_int(TypeId::I64, 3)
+        } else {
+            fb.param(1)
+        };
+        fb.jump(head);
+        fb.switch_to_block(head);
+        let (phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let more = fb.icmp(ICmpPred::Ult, i, n);
+        fb.branch(more, body, exit);
+        fb.switch_to_block(body);
+        let ok = fb.icmp(ICmpPred::Ult, i, limit);
+        fb.branch(ok, latch, early);
+        fb.switch_to_block(latch);
+        let next = fb.add(i, one);
+        fb.add_phi_incoming(phi, latch, next);
+        fb.jump(head);
+        fb.switch_to_block(early);
+        fb.ret(&[i]);
+        fb.switch_to_block(exit);
+        let normal = fb.add(i, one);
+        fb.ret(&[normal]);
+        fb.finish();
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let preserved = LoopRotatePass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let folded = (0..f.blocks.len()).any(|bi| {
+            f.block_insts(BlockId::from_usize(bi))
+                .any(|id| f.insts[id.index()].op == Opcode::Select)
+        });
+        assert_eq!(folded, constant_limit);
+        for (n, expected) in [(0, 1), (1, 2), (3, 4), (5, 3)] {
+            assert_eq!(eval_i64(&module, fid, &[n, 3]), expected);
         }
     }
 

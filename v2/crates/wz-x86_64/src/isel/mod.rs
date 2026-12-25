@@ -316,6 +316,8 @@ pub(super) struct LowerCtx<'a> {
     pub folded_sext_loads: FxHashSet<ValueId>,
     /// Same-block single-use `Trunc(..., i8|i16|i32)` results folded directly into an immediately following `Store`.
     pub folded_trunc_stores: FxHashSet<ValueId>,
+    /// Both single-use results consumed by a memory increment at the store.
+    folded_increments: FxHashSet<ValueId>,
     /// Per-block cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results shared across
     /// chained `PtrOffset(PtrOffset(base, Mul(idx, factor << k)), disp)` memory accesses.
     pub scaled_mul_cache: FxHashMap<(ValueId, u8), VReg>,
@@ -427,6 +429,7 @@ pub(crate) fn lower_function_with_cfg(
         folded_cmp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
+        folded_increments: FxHashSet::default(),
         scaled_mul_cache: FxHashMap::default(),
         pending_carry: None,
         carry_vreg_ready: FxHashMap::default(),
@@ -866,6 +869,7 @@ impl<'a> LowerCtx<'a> {
             self.folded_cmp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
+            self.folded_increments.clear();
             self.scaled_mul_cache.clear();
             self.pending_carry = None;
             self.carry_vreg_ready.clear();
@@ -1019,7 +1023,29 @@ impl<'a> LowerCtx<'a> {
                     let next_inst = self.func.insts[inst_ids[next_pos].index()];
                     if inst.op == Opcode::Load && !inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
                         let ty = self.result_ty(inst);
-                        if next_inst.op == Opcode::ICmp
+                        // Keep the memory operations adjacent. Only constants may
+                        // separate the load and add, and neither value can escape.
+                        if next_inst.op == Opcode::Add
+                            && next_inst.flags == wz_ir::InstFlags::NONE
+                            && matches!(ty, TypeId::I32 | TypeId::I64)
+                            && self.total_uses[next_inst.result.index()] == 1
+                            && next_pos + 1 < term_idx
+                        {
+                            let add = self.func.inst_raw_operands(&next_inst);
+                            let store = self.func.insts[inst_ids[next_pos + 1].index()];
+                            if store.op == Opcode::Store
+                                && !store.flags.contains(wz_ir::InstFlags::VOLATILE)
+                                && ((add[0] == inst.result.raw()
+                                    && self.const_int_val(ValueId::new(add[1])) == Some(1))
+                                    || (add[1] == inst.result.raw()
+                                        && self.const_int_val(ValueId::new(add[0])) == Some(1)))
+                                && self.func.inst_raw_operands(&store)[..2]
+                                    == [self.func.inst_raw_operands(&inst)[0], next_inst.result.raw()]
+                            {
+                                self.folded_increments.insert(inst.result);
+                                self.folded_increments.insert(next_inst.result);
+                            }
+                        } else if next_inst.op == Opcode::ICmp
                             && !self.fused_select_conds.contains(&next_inst.result)
                         {
                             // If `ICmp` is fused with the terminator, ensure no non-const inst sits
@@ -1083,7 +1109,8 @@ impl<'a> LowerCtx<'a> {
                         && (self.fused_select_conds.contains(&inst.result)
                             || self.folded_cmp_loads.contains(&inst.result)
                             || self.folded_sext_loads.contains(&inst.result)
-                            || self.folded_trunc_stores.contains(&inst.result))
+                            || self.folded_trunc_stores.contains(&inst.result)
+                            || self.folded_increments.contains(&inst.result))
                     {
                         continue;
                     }
@@ -3635,6 +3662,42 @@ mod tests {
                     .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
                 "must not emit SetCc or Test for fused f64 Select"
             );
+        }
+    }
+
+    #[test]
+    fn folds_only_single_use_increments_at_the_same_address() {
+        for (same_addr, return_sum) in [(true, false), (false, false), (true, true)] {
+            let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+            let mut m = Module::new(target);
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::SysV64,
+            );
+            let fid = m.define_function("inc", sig, Some(FunctionMeta::new(target.features)));
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let src = f.params[0];
+            let dst = if same_addr { src } else { f.params[1] };
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(bb);
+            let old = b.load(src, TypeId::I64, 8);
+            let one = b.const_int(TypeId::I64, 1);
+            let sum = b.add(old, one);
+            b.store(dst, sum, 8);
+            b.ret(&[if return_sum { sum } else { one }]);
+            let lowered = lower_and_compile(&m);
+            let folded = lowered.vcode.insts.iter().any(|mi| {
+                matches!(
+                    mi.kind,
+                    MKind::IncMem {
+                        size: GprSize::B64,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(folded, same_addr && !return_sum);
         }
     }
 

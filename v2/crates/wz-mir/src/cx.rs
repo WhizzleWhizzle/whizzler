@@ -365,6 +365,10 @@ impl ModuleState {
                     let b_off = align_up(sa, ab as u64);
                     let max_a = aa.max(ab);
                     (align_up(b_off + sb, max_a as u64), max_a)
+                } else if let Some((elem, count)) = ir_ty.multi_elements() {
+                    let (se, ae) = self.type_size_align(WzType::Ir(elem));
+                    let stride = align_up(se, ae as u64);
+                    (stride.saturating_mul(u64::from(count)), ae)
                 } else {
                     let sz = ir_ty.byte_size(ptr_bytes).unwrap_or(0) as u64;
                     let align = (sz as u32).clamp(1, 16);
@@ -1195,6 +1199,14 @@ impl<'tcx> WzCodegenCx<'tcx> {
                 sext: false,
             },
             [a, b] => crate::repr::RetAbi::Pair(*a, *b),
+            [a, b, c] if a == b && b == c => crate::repr::RetAbi::MultiDirect {
+                elem: *a,
+                count: 3,
+            },
+            [a, b, c, d] if a == b && b == c && c == d => crate::repr::RetAbi::MultiDirect {
+                elem: *a,
+                count: 4,
+            },
             _ => crate::repr::RetAbi::Void,
         };
         let param_abis = ir_sig

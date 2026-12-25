@@ -16,8 +16,12 @@ use crate::vcode::{MBase, MKind, MemOp, OpList, def_fixed, use_fixed};
 
 /// Largest constant-length `memcpy`/`memset` expanded inline at `-O0`/`-O1`/`-Os`.
 const INLINE_COPY_MAX: u64 = 64;
-/// Largest constant-length `memcpy`/`memset` expanded inline at `-O2`/`-O3`.
-const INLINE_COPY_MAX_OPT: u64 = 128;
+/// Largest constant-length `memcpy` expanded inline at `-O2`/`-O3` via NEON `ldp q`/`stp q` waves.
+const INLINE_COPY_MAX_OPT: u64 = 256;
+/// Largest constant-length `memset` expanded inline at `-O2`/`-O3`.
+const INLINE_MEMSET_MAX_OPT: u64 = 128;
+/// Largest non-cold zero `memset` expanded inline at `-O2`/`-O3` via `stp q, q` (<= 16 insns).
+const INLINE_MEMSET_ZERO_MAX_OPT: u64 = 512;
 /// Largest constant-length `memmove` expanded inline at `-O0`/`-O1`/`-Os`.
 const INLINE_MOVE_MAX: u64 = 16;
 /// Largest constant-length `memmove` expanded inline at `-O2`/`-O3` (overlap-safe Q-reg sequence).
@@ -851,14 +855,35 @@ impl Lower<'_> {
                 self.mem(false, MemOp::Int(st_op), t1, &daddr, tail);
                 return Ok(());
             }
-            // Non-volatile constant-length `memcpy` of 17..=128 bytes lowers to NEON Q
+            // Non-volatile constant-length `memcpy` of 17..=limit bytes lowers to NEON Q
             // loads strictly followed by Q stores in waves of up to 4 Q registers
             // (paired into `ldp q`/`stp q` by `peephole_pair_ldst`), keeping FP pressure
-            // bounded while avoiding scalar GPR traffic on 32..=128-byte copies.
-            if !overlap && !volatile && (17..=128).contains(&n) {
+            // bounded while avoiding external `memcpy` calls and caller-saved clobbers on
+            // struct copies up to 256 bytes (e.g. 160-byte board states).
+            if !overlap && !volatile && (17..=u128::from(limit)).contains(&n) {
                 let bytes = n as i64;
-                let saddr = self.addr_of(src)?;
-                let daddr = self.addr_of(dst)?;
+                let mut saddr = self.addr_of(src)?;
+                let mut daddr = self.addr_of(dst)?;
+                // For copies >= 64 bytes targeting a stack slot, materialize the frame
+                // pointer once into a register so all NEON Q loads/stores have small
+                // `[reg, #0..240]` offsets and pair cleanly into `ldp q`/`stp q` even
+                // inside large stack frames (> 1008 bytes).
+                if bytes >= 64 && matches!(saddr.base, MBase::Frame(_)) {
+                    let sreg = self.reg(src)?;
+                    saddr = Addr {
+                        base: MBase::Reg,
+                        reg: Some(sreg),
+                        off: 0,
+                    };
+                }
+                if bytes >= 64 && matches!(daddr.base, MBase::Frame(_)) {
+                    let dreg = self.reg(dst)?;
+                    daddr = Addr {
+                        base: MBase::Reg,
+                        reg: Some(dreg),
+                        off: 0,
+                    };
+                }
                 let mut off = 0i64;
                 while off < bytes {
                     let mut offsets = [0i64; 4];
@@ -941,11 +966,21 @@ impl Lower<'_> {
     }
 
     pub(crate) fn lower_memset(&mut self, dst: ValueId, byte: ValueId, len: ValueId) -> Result<(), CodegenError> {
-        let copy_max = if matches!(
+        let is_cold = self.cfg.blocks[self.cur as usize].cold;
+        let opt_speed = matches!(
+            self.opt_level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && matches!(
             self.f.meta.opt_level,
             wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
-        ) {
-            INLINE_COPY_MAX_OPT
+        );
+        let const_byte = self.const_int(byte).map(|c| c as u8);
+        let copy_max = if opt_speed {
+            if !is_cold && const_byte == Some(0) {
+                INLINE_MEMSET_ZERO_MAX_OPT
+            } else {
+                INLINE_MEMSET_MAX_OPT
+            }
         } else {
             INLINE_COPY_MAX
         };
@@ -958,8 +993,8 @@ impl Lower<'_> {
             let d = self.reg(dst)?;
             let mut o = OpList::default();
             o.raw(Operand::Use(d, Constraint::AnyReg));
-            let b = match self.const_int(byte) {
-                Some(c) => Some(c as u8),
+            let b = match const_byte {
+                Some(c) => Some(c),
                 None => {
                     let r = self.reg(byte)?;
                     o.raw(Operand::Use(r, Constraint::AnyReg));
@@ -973,15 +1008,7 @@ impl Lower<'_> {
             self.emit(MKind::InlineFill { len: n as u32, byte: b }, o);
             return Ok(());
         }
-        let is_cold = self.cfg.blocks[self.cur as usize].cold;
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
-        let opt_speed = matches!(
-            self.opt_level,
-            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
-        ) && matches!(
-            self.f.meta.opt_level,
-            wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
-        );
         if opt_speed && !is_cold && in_loop {
             let d = self.reg(dst)?;
             let l = self.reg(len)?;
@@ -1066,6 +1093,12 @@ impl Lower<'_> {
                 MemSize::X => LdStOp::LdrX,
             };
             self.real(|o| A64Inst::ldst(op, o.dg(d), o.ug(p), AddrMode::Scaled(0)));
+        } else if order == AtomicOrder::Acquire && self.features.rcpc {
+            self.real(|o| A64Inst::LoadAcquireRcpc {
+                size,
+                rt: o.dg(d),
+                rn: o.ug(p),
+            });
         } else {
             self.real(|o| A64Inst::LoadAcquire {
                 size,

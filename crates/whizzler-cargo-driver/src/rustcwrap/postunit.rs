@@ -92,16 +92,74 @@ fn transfer_wzid_to_inner(
     }
 }
 
+/// Removes any leftover build-script shim sidecars (`<stem>.wz-inner`, `<stem>.wz-inner.wzid`,
+/// `<stem>.wz-shim`) when wrapping is skipped so downstream checks (such as `hotedit`'s
+/// `verify_open_package_script`) can never observe a stale inner executable after a `build.rs` edit.
+#[cfg(unix)]
+fn remove_stale_shim_sidecars(dir: &Path, stem: &str) {
+    let inner = dir.join(format!("{stem}.wz-inner"));
+    let _ = std::fs::remove_file(&inner);
+    let _ = std::fs::remove_file(wzid_path(&inner));
+    let _ = std::fs::remove_file(dir.join(format!("{stem}.wz-shim")));
+}
+
+/// Maximum source size (bytes) of an external zero-dependency `build.rs` considered trivial
+/// enough to skip shimming. Running such a script directly takes < 1 ms, whereas shimming and
+/// probing the yields cache adds ~20 ms of fork/exec/hash overhead.
+const TRIVIAL_BUILD_SCRIPT_MAX_BYTES: u64 = 8192;
+
+/// True when `job` compiles a tiny, zero-external-dep `build.rs` belonging strictly to an
+/// external dependency outside `job.handoff.tree_top` (`--cap-lints allow`), that cannot
+/// invoke external tools (`Command` / `std::process`) or pull in sibling modules (`mod ` /
+/// `include!`). Skipping `wrap_build_script` is always sound because Cargo executes the
+/// real binary directly in < 1 ms.
+///
+/// All workspace/in-repo scripts (or when `tree_top` is unknown) return `false` so they
+/// always stay eligible for caching and `hotedit`'s `.wz-open-script.json` receipts.
+fn is_trivial_build_script(job: &UnitJob<'_>) -> bool {
+    if job.line.cap_lints.as_deref() != Some("allow") || !job.line.externs.is_empty() {
+        return false;
+    }
+    let Some(tree_top) = job.handoff.tree_top.as_deref() else { return false };
+    let Some(input) = job.line.input.as_deref() else { return false };
+    let src_path = job.cwd.join(input);
+    let Ok(meta) = std::fs::symlink_metadata(&src_path) else { return false };
+    if !meta.file_type().is_file() || meta.len() > TRIVIAL_BUILD_SCRIPT_MAX_BYTES {
+        return false;
+    }
+    let (Ok(canon_src), Ok(canon_top)) = (std::fs::canonicalize(&src_path), std::fs::canonicalize(tree_top)) else {
+        return false;
+    };
+    if canon_src.starts_with(&canon_top) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&canon_src) else { return false };
+    if bytes.len() as u64 > TRIVIAL_BUILD_SCRIPT_MAX_BYTES {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return false };
+    !(text.contains("Command")
+        || text.contains("std::process")
+        || text.contains("mod ")
+        || text.contains("include!"))
+}
+
 /// Wraps a freshly linked build-script binary with the depot's shim (Unix, depot present).
 pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
     if !cfg!(unix) || !job.line.is_setup_script() || !job.line.links_artifact() {
         return;
     }
-    let Some(root) = depot_root else { return };
-    if !default_on_flag_is_on(job.base_env.get(names::BUILD_SCRIPT_CACHE)) {
+    let (Some(dir), Some(stem)) = (job.line.out_dir.as_deref(), job.line.artifact_stem()) else { return };
+    let Some(root) = depot_root else {
+        #[cfg(unix)]
+        remove_stale_shim_sidecars(dir, &stem);
+        return;
+    };
+    if !default_on_flag_is_on(job.base_env.get(names::BUILD_SCRIPT_CACHE)) || is_trivial_build_script(job) {
+        #[cfg(unix)]
+        remove_stale_shim_sidecars(dir, &stem);
         return;
     }
-    let (Some(dir), Some(stem)) = (job.line.out_dir.as_deref(), job.line.artifact_stem()) else { return };
     let exe = dir.join(&stem);
     if exe.is_file() {
         #[cfg(unix)]
@@ -267,6 +325,270 @@ mod tests {
         transfer_wzid_to_inner(&other_exe, &other_inner, pre2, rec2);
         assert!(!wzid_path(&other_exe).exists());
         assert!(!wzid_path(&other_inner).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_build_script_skips_trivial_zero_dep_scripts_and_keeps_nontrivial_ones() {
+        let dir = crate::chores::burrow::scratch_den("postunit-trivial-build-script");
+        let workspace = dir.join("workspace");
+        let registry = dir.join("registry");
+        let out_dir = workspace.join("target/debug/build/demo-1");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+
+        let env = ConductorEnv::seeded_with([
+            ("__WHIZZLER_GEN_ENGINE".into(), "llvm".into()),
+            (names::TREE_TOP.into(), workspace.as_os_str().to_os_string()),
+        ]);
+        let handoff = read_handoff(&env).unwrap();
+
+        let env_no_top = ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "llvm".into())]);
+        let handoff_no_top = read_handoff(&env_no_top).unwrap();
+
+        let check_trivial = |parent: &Path, stem: &str, src_body: &str, extra_args: &[&str], use_top: bool| -> bool {
+            let src = parent.join(format!("{stem}.rs"));
+            std::fs::write(&src, src_body).unwrap();
+            let mut words = vec![
+                "--crate-name".into(),
+                "build_script_build".into(),
+                src.to_string_lossy().into_owned(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--emit=dep-info,link".into(),
+                "-C".into(),
+                format!("extra-filename=-{stem}"),
+                "--out-dir".into(),
+                out_dir.to_string_lossy().into_owned(),
+            ];
+            words.extend(extra_args.iter().map(|s| s.to_string()));
+            let line = read_rustc_line(words).unwrap();
+            let (ho, be) = if use_top { (&handoff, &env) } else { (&handoff_no_top, &env_no_top) };
+            let job = UnitJob {
+                handoff: ho,
+                line: &line,
+                programs: &[],
+                cwd: workspace.clone(),
+                base_env: be,
+                dress: UnitDress::default(),
+                relocation: UnitRelocation::default(),
+                krate: "build_script_build".into(),
+                engine: "llvm".into(),
+                rustc_id: "r1".into(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            is_trivial_build_script(&job)
+        };
+
+        // 1. Trivial external registry crate (`windows_*_gnu` style: outside `tree_top`, `--cap-lints allow`, zero `--extern`, no Command).
+        assert!(
+            check_trivial(
+                &registry,
+                "win",
+                "fn main() { let d = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap(); println!(\"cargo:rustc-link-search=native={d}/lib\"); }\n",
+                &["--cap-lints", "allow"],
+                true,
+            ),
+            "trivial external registry build.rs must be classified trivial"
+        );
+
+        // 2. Missing `tree_top` must fail closed even for an otherwise trivial `--cap-lints allow` script.
+        assert!(
+            !check_trivial(
+                &registry,
+                "no_top",
+                "fn main() { println!(\"cargo:rustc-cfg=fast\"); }\n",
+                &["--cap-lints", "allow"],
+                false,
+            ),
+            "unknown tree_top must fail closed"
+        );
+
+        // 3. Any in-workspace script (even with `rerun-if-changed` AND `--cap-lints allow`) must NOT be skipped.
+        assert!(
+            !check_trivial(
+                &workspace,
+                "ws_rerun",
+                "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-cfg=fast\"); }\n",
+                &["--cap-lints", "allow"],
+                true,
+            ),
+            "in-workspace build.rs must NOT be skipped"
+        );
+
+        // 4. In-workspace open script stays shimmed for `hotedit`.
+        assert!(
+            !check_trivial(
+                &workspace,
+                "ws_open",
+                "fn main() { println!(\"cargo:rustc-cfg=open\"); }\n",
+                &[],
+                true,
+            ),
+            "workspace open build.rs must NOT be skipped"
+        );
+
+        // 5. External script without `--cap-lints allow` (e.g. `warn` or omitted) must NOT be skipped.
+        assert!(
+            !check_trivial(
+                &registry,
+                "cap_warn",
+                "fn main() { println!(\"cargo:rustc-cfg=fast\"); }\n",
+                &["--cap-lints", "warn"],
+                true,
+            ),
+            "non-allow --cap-lints must NOT be skipped"
+        );
+
+        // 6. External script using `Command` stays shimmed even when small and zero-dep.
+        assert!(
+            !check_trivial(
+                &registry,
+                "cmd",
+                "fn main() { let _ = std::process::Command::new(\"rustc\").arg(\"-vV\").output(); }\n",
+                &["--cap-lints", "allow"],
+                true,
+            ),
+            "build.rs spawning Command must NOT be skipped"
+        );
+
+        // 7. External script with an `--extern` crate dep stays shimmed.
+        assert!(
+            !check_trivial(
+                &registry,
+                "dep",
+                "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+                &["--cap-lints", "allow", "--extern", "cc=deps/libcc.rlib"],
+                true,
+            ),
+            "build.rs with --extern must NOT be skipped"
+        );
+
+        // 8. External script larger than TRIVIAL_BUILD_SCRIPT_MAX_BYTES stays shimmed.
+        let huge_src = format!("fn main() {{ /* {} */ }}\n", "x".repeat(TRIVIAL_BUILD_SCRIPT_MAX_BYTES as usize));
+        assert!(
+            !check_trivial(&registry, "huge", &huge_src, &["--cap-lints", "allow"], true),
+            "oversized build.rs must NOT be skipped"
+        );
+
+        // 9. External script pulling in a sibling module (`mod `) or `include!` stays shimmed.
+        assert!(
+            !check_trivial(
+                &registry,
+                "mod",
+                "mod helper;\nfn main() { helper::run(); }\n",
+                &["--cap-lints", "allow"],
+                true,
+            ),
+            "multi-file build.rs with `mod ` must NOT be skipped"
+        );
+        assert!(
+            !check_trivial(
+                &registry,
+                "inc",
+                "fn main() { include!(\"extra.rs\"); }\n",
+                &["--cap-lints", "allow"],
+                true,
+            ),
+            "multi-file build.rs with `include!` must NOT be skipped"
+        );
+
+        // 10. Symlinked build.rs fails closed (not skipped).
+        let target_rs = registry.join("real_trivial.rs");
+        let link_rs = registry.join("link_trivial.rs");
+        std::fs::write(&target_rs, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
+        std::os::unix::fs::symlink(&target_rs, &link_rs).unwrap();
+        let line = read_rustc_line(vec![
+            "--crate-name".into(),
+            "build_script_build".into(),
+            link_rs.to_string_lossy().into_owned(),
+            "--crate-type".into(),
+            "bin".into(),
+            "--emit=dep-info,link".into(),
+            "--cap-lints".into(),
+            "allow".into(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let link_job = UnitJob {
+            handoff: &handoff,
+            line: &line,
+            programs: &[],
+            cwd: workspace.clone(),
+            base_env: &env,
+            dress: UnitDress::default(),
+            relocation: UnitRelocation::default(),
+            krate: "build_script_build".into(),
+            engine: "llvm".into(),
+            rustc_id: "r1".into(),
+            target: "aarch64-apple-darwin".into(),
+            plugin_unit: false,
+        };
+        assert!(!is_trivial_build_script(&link_job), "symlinked build.rs must fail closed");
+
+        // 11. Skipping shimming (trivial script OR cache disabled) removes stale `.wz-inner`,
+        // `.wz-inner.wzid`, and `.wz-shim` sidecars while preserving the freshly linked executable.
+        let depot_root = dir.join("depot");
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        for (case, disable_cache, src_dir) in [
+            ("stale_trivial", false, &registry),
+            ("stale_disabled", true, &workspace),
+        ] {
+            let src = src_dir.join(format!("{case}.rs"));
+            std::fs::write(&src, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
+            let stem = format!("build_script_build-{case}");
+            let exe = out_dir.join(&stem);
+            let inner = out_dir.join(format!("{stem}.wz-inner"));
+            let inner_wzid = wzid_path(&inner);
+            let shim_sidecar = out_dir.join(format!("{stem}.wz-shim"));
+            std::fs::write(&exe, b"fresh exe").unwrap();
+            std::fs::write(&inner, b"stale inner").unwrap();
+            std::fs::write(&inner_wzid, b"stale wzid").unwrap();
+            std::fs::write(&shim_sidecar, b"stale shim").unwrap();
+
+            let mut case_env = env.clone();
+            if disable_cache {
+                case_env.set(names::BUILD_SCRIPT_CACHE, "0");
+            }
+            let case_line = read_rustc_line(vec![
+                "--crate-name".into(),
+                "build_script_build".into(),
+                src.to_string_lossy().into_owned(),
+                "--crate-type".into(),
+                "bin".into(),
+                "--emit=dep-info,link".into(),
+                "-C".into(),
+                format!("extra-filename=-{case}"),
+                "--cap-lints".into(),
+                "allow".into(),
+                "--out-dir".into(),
+                out_dir.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+            let case_job = UnitJob {
+                handoff: &handoff,
+                line: &case_line,
+                programs: &[],
+                cwd: workspace.clone(),
+                base_env: &case_env,
+                dress: UnitDress::default(),
+                relocation: UnitRelocation::default(),
+                krate: "build_script_build".into(),
+                engine: "llvm".into(),
+                rustc_id: "r1".into(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            shim_build_script(&case_job, Some(&depot_root));
+            assert!(exe.is_file(), "{case}: fresh exe must remain");
+            assert!(!inner.exists(), "{case}: stale .wz-inner must be removed");
+            assert!(!inner_wzid.exists(), "{case}: stale .wz-inner.wzid must be removed");
+            assert!(!shim_sidecar.exists(), "{case}: stale .wz-shim must be removed");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Pre-commit benchmark regression gate for Whizzler.
+"""Pre-push benchmark regression gate for Whizzler.
 
 Compares the locally deployed Whizzler binaries against `bench/baselines.json`
 and fails non-zero if any runtime, SIMD kernel, or compile-time metric regresses
 past the allowed threshold (or if any correctness/parity check fails).
 
 Usage:
-  python3 scripts/bench_gate.py                  # auto-detect staged scope
+  python3 scripts/bench_gate.py                  # auto-detect pushed/changed scope
+  python3 scripts/bench_gate.py --files <paths>  # explicit changed paths (used by pre-push)
+  python3 scripts/bench_gate.py --range A..B     # explicit git diff range
   python3 scripts/bench_gate.py --helix          # include helix cold_release check
   python3 scripts/bench_gate.py --update-baseline # ratify improved numbers into bench/baselines.json
 """
@@ -26,7 +28,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BASELINES_PATH = ROOT / "bench" / "baselines.json"
 BENCHMARKS_DOC_PATH = ROOT / "docs" / "benchmarks.md"
-STAMP_PATH = ROOT / ".git" / "whizzler-bench-gate-stamp.json"
+
+
+def resolve_stamp_path() -> Path:
+    res = subprocess.run(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        git_dir = Path(res.stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = ROOT / git_dir
+        return git_dir / "whizzler-bench-gate-stamp.json"
+    return ROOT / ".git" / "whizzler-bench-gate-stamp.json"
+
+
+STAMP_PATH = resolve_stamp_path()
 
 FLAGSHIP_DOC_START = "<!-- BENCH-DOC:FLAGSHIP-MACOS:START -->"
 FLAGSHIP_DOC_END = "<!-- BENCH-DOC:FLAGSHIP-MACOS:END -->"
@@ -58,7 +78,7 @@ def installed_binaries() -> list[Path]:
     ]
 
 
-def check_installed_freshness(staged_files: list[str]) -> tuple[bool, str, str]:
+def check_installed_freshness(changed_files: list[str]) -> tuple[bool, str, str]:
     bins = installed_binaries()
     missing = [str(p) for p in bins if not p.exists()]
     if missing:
@@ -67,12 +87,12 @@ def check_installed_freshness(staged_files: list[str]) -> tuple[bool, str, str]:
             "",
             "Missing locally deployed Whizzler binaries:\n  - "
             + "\n  - ".join(missing)
-            + "\nRebuild & deploy local binaries (see AGENTS.md) before committing.",
+            + "\nRebuild & deploy local binaries (see AGENTS.md) before pushing.",
         )
 
     newest_bin_mtime = min(p.stat().st_mtime for p in bins)
     stale_sources: list[str] = []
-    for rel in staged_files:
+    for rel in changed_files:
         if not rel.endswith(".rs"):
             continue
         src = ROOT / rel
@@ -87,9 +107,9 @@ def check_installed_freshness(staged_files: list[str]) -> tuple[bool, str, str]:
         return (
             False,
             fingerprint,
-            "Staged Rust source files are newer than your deployed ~/.whizzler binaries:\n  - "
+            "Changed Rust source files are newer than your deployed ~/.whizzler binaries:\n  - "
             + "\n  - ".join(stale_sources[:10])
-            + "\nRebuild and deploy local binaries (with `rm -f` + `cp` + `codesign` on macOS and `whizzler pool shutdown`) before committing.",
+            + "\nRebuild and deploy local binaries (with `rm -f` + `cp` + `codesign` on macOS and `whizzler pool shutdown`) before pushing.",
         )
     return True, fingerprint, ""
 
@@ -427,21 +447,46 @@ def check_benchmarks_doc_freshness(baselines: dict) -> list[str]:
     return errors
 
 
-def staged_git_files() -> list[str]:
-    res = subprocess.run(
+def changed_git_files(range_spec: str | None = None, explicit_files: list[str] | None = None) -> list[str]:
+    if explicit_files:
+        return sorted({f.strip() for f in explicit_files if f.strip()})
+    if range_spec:
+        res = subprocess.run(
+            ["git", "diff", "--name-only", range_spec],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    files: set[str] = set()
+    for cmd in (
+        ["git", "diff", "--name-only", "@{upstream}...HEAD"],
+        ["git", "diff", "--name-only", "origin/main...HEAD"],
         ["git", "diff", "--cached", "--name-only"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    ):
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            files.update(line.strip() for line in res.stdout.splitlines() if line.strip())
+            if files and cmd[2] != "--cached":
+                break
+    return sorted(files)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Whizzler pre-commit benchmark regression gate")
+    parser = argparse.ArgumentParser(description="Whizzler pre-push benchmark regression gate")
     parser.add_argument("--helix", action="store_true", help="Always include helix cold_release check")
     parser.add_argument("--force", action="store_true", help="Ignore cached stamp for current binary fingerprint")
+    parser.add_argument(
+        "--range",
+        dest="range_spec",
+        help="Git diff range to inspect for changed files (e.g. origin/main..HEAD)",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        help="Explicit list of changed repository-relative paths (passed by .githooks/pre-push)",
+    )
     parser.add_argument(
         "--update-baseline",
         action="store_true",
@@ -450,7 +495,7 @@ def main() -> int:
     parser.add_argument(
         "--check-docs",
         action="store_true",
-        help="Verify docs/benchmarks.md matches bench/baselines.json (fast pre-commit doc check)",
+        help="Verify docs/benchmarks.md matches bench/baselines.json (fast pre-push doc check)",
     )
     parser.add_argument(
         "--sync-docs",
@@ -484,7 +529,7 @@ def main() -> int:
     doc_errors = check_benchmarks_doc_freshness(baselines)
     if args.check_docs:
         if doc_errors:
-            print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — COMMIT BLOCKED:", file=sys.stderr)
+            print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — PUSH BLOCKED:", file=sys.stderr)
             for e in doc_errors:
                 print(f"  - {e}", file=sys.stderr)
             return 1
@@ -494,22 +539,22 @@ def main() -> int:
     plat = "macos_arm64" if (sys.platform == "darwin" and platform.machine() == "arm64") else None
     if plat is None or plat not in baselines:
         if doc_errors:
-            print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — COMMIT BLOCKED:", file=sys.stderr)
+            print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — PUSH BLOCKED:", file=sys.stderr)
             for e in doc_errors:
                 print(f"  - {e}", file=sys.stderr)
             return 1
         print(f"[bench-gate] no local baseline configured for {sys.platform}/{platform.machine()}; skipping")
         return 0
 
-    staged = staged_git_files()
-    ok, fp, err = check_installed_freshness(staged)
+    changed = changed_git_files(args.range_spec, args.files)
+    ok, fp, err = check_installed_freshness(changed)
     if not ok:
         print(f"[bench-gate] BLOCKED:\n{err}", file=sys.stderr)
         return 1
 
     needs_helix = args.helix or os.environ.get("WHIZZLER_BENCH_GATE_HELIX") == "1" or any(
         f.startswith(("v2/crates/wz-opt/", "v2/crates/wz-mir/src/lto.rs", "v2/crates/wz-mir/src/driver.rs"))
-        for f in staged
+        for f in changed
     )
 
     if not args.force and not args.update_baseline and STAMP_PATH.exists():
@@ -517,7 +562,7 @@ def main() -> int:
             stamp = json.loads(STAMP_PATH.read_text())
             if stamp.get("fingerprint") == fp and (not needs_helix or stamp.get("helix_checked")):
                 if doc_errors:
-                    print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — COMMIT BLOCKED:", file=sys.stderr)
+                    print("\n[bench-gate] docs/benchmarks.md OUT OF DATE — PUSH BLOCKED:", file=sys.stderr)
                     for e in doc_errors:
                         print(f"  - {e}", file=sys.stderr)
                     return 1
@@ -543,7 +588,7 @@ def main() -> int:
             all_errors.extend(e_hx)
 
     if all_errors:
-        print("\n[bench-gate] REGRESSION DETECTED — COMMIT BLOCKED:", file=sys.stderr)
+        print("\n[bench-gate] REGRESSION DETECTED — PUSH BLOCKED:", file=sys.stderr)
         for e in all_errors:
             print(f"  - {e}", file=sys.stderr)
         return 1

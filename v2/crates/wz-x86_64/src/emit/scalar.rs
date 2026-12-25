@@ -175,6 +175,11 @@ pub(super) fn emit_scalar_inst(
         // --- Memory, Effective Addresses & Atomics ---
         MKind::Load { size, signed, addr } => emit_load(asm, ctx, inst, *size, *signed, *addr),
         MKind::Store { size, addr } => emit_store(asm, ctx, inst, *size, *addr),
+        MKind::IncMem { size, addr } => {
+            let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
+            asm.inc_rm(*size, GprRm::Mem(mem))?;
+            Ok(())
+        }
         MKind::LockRmw {
             op,
             size,

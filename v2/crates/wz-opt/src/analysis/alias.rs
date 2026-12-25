@@ -633,18 +633,13 @@ fn compute_escape_map_inner<const WITH_ORIGINS: bool>(
             Opcode::Memcpy | Opcode::Memmove => {
                 if WITH_ORIGINS
                     && !inst.flags.contains(InstFlags::VOLATILE)
-                    && let (Some(&dst_raw), Some(&src_raw)) = (ops.first(), ops.get(1))
+                    && let Some(&dst_raw) = ops.first()
                 {
                     let dst = ValueId::new(dst_raw);
-                    let src = ValueId::new(src_raw);
                     if dst.is_valid()
                         && dst.index() < num_vals
                         && !may_be_non_slot[dst.index()]
                         && !val_slots.is_empty(dst.index())
-                        && src.is_valid()
-                        && src.index() < num_vals
-                        && !may_be_non_slot[src.index()]
-                        && !val_slots.is_empty(src.index())
                     {
                         val_slots.for_each_slot(dst.index(), |s| {
                             slot_has_candidate_write[s.index()] = true;
@@ -2319,6 +2314,38 @@ fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnE
         return None;
     }
     let canon = name.strip_prefix('_').unwrap_or(name);
+    // Pure IEEE-754 libm math functions (no memory reads or writes; Rust `f32`/`f64`
+    // math methods lower to these without inspecting `errno`).
+    let is_unary_f32 = sig.params.as_slice() == [TypeId::F32] && sig.returns.as_slice() == [TypeId::F32];
+    let is_unary_f64 = sig.params.as_slice() == [TypeId::F64] && sig.returns.as_slice() == [TypeId::F64];
+    let is_binary_f32 = sig.params.as_slice() == [TypeId::F32, TypeId::F32]
+        && sig.returns.as_slice() == [TypeId::F32];
+    let is_binary_f64 = sig.params.as_slice() == [TypeId::F64, TypeId::F64]
+        && sig.returns.as_slice() == [TypeId::F64];
+    let is_pure_math = match canon {
+        "logf" | "log2f" | "log10f" | "log1pf" | "expf" | "exp2f" | "expm1f" | "sinf"
+        | "cosf" | "tanf" | "asinf" | "acosf" | "atanf" | "sinhf" | "coshf" | "tanhf"
+        | "cbrtf" | "sqrtf" => is_unary_f32,
+        "log" | "log2" | "log10" | "log1p" | "exp" | "exp2" | "expm1" | "sin" | "cos"
+        | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "cbrt" | "sqrt" => {
+            is_unary_f64
+        }
+        "powf" | "atan2f" | "hypotf" | "copysignf" | "fmodf" => is_binary_f32,
+        "pow" | "atan2" | "hypot" | "copysign" | "fmod" => is_binary_f64,
+        _ => false,
+    };
+    if is_pure_math {
+        let n = sig.params.len();
+        return Some(FnEffectSummary {
+            readnone: true,
+            readonly: true,
+            nounwind: true,
+            willreturn: true,
+            nocapture_params: vec![true; n],
+            param_write_end: vec![Some(0); n],
+            alloc_kind: None,
+        });
+    }
     let is_int = |ty: TypeId| ty.int_bits().is_some();
     let returns_ptr_from_arg0 = match canon {
         "memcmp" | "bcmp" => {

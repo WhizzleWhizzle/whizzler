@@ -128,6 +128,7 @@ pub enum AsmStep {
     Tst { size: Size, rn: AsmGpr, rhs: AsmRhs },
     VecUn(VecUnOp, VArr, AsmFpr, AsmFpr),
     LdSt { load: bool, op: MemOp, rt: AsmDataReg, rn: AsmGpr, off: AsmMemOff },
+    Prfm { prfop: u8, rn: AsmGpr, off: AsmMemOff, unscaled: bool },
     VMov { rd: AsmFpr, rn: AsmFpr },
     FpUnary { op: FpUnaryOp, size: FpSize, rd: AsmFpr, rn: AsmFpr },
     VecShiftImm(VecShiftOp, VArr, AsmFpr, AsmFpr, u8),
@@ -951,6 +952,10 @@ pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> 
             *rn = gm(*rn);
             *m = mode(*m);
         }
+        I::Prfm { rn, mode: m, .. } => {
+            *rn = gm(*rn);
+            *m = mode(*m);
+        }
         I::LoadStorePair { rt, rt2, rn, .. } => {
             *rt = gm(*rt);
             *rt2 = gm(*rt2);
@@ -963,7 +968,10 @@ pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> 
         }
         I::LoadLiteral { rt, .. } => *rt = gm(*rt),
         I::LoadLiteralFp { rt, .. } => *rt = v(*rt),
-        I::LoadExclusive { rt, rn, .. } | I::LoadAcquire { rt, rn, .. } | I::StoreRelease { rt, rn, .. } => {
+        I::LoadExclusive { rt, rn, .. }
+        | I::LoadAcquire { rt, rn, .. }
+        | I::LoadAcquireRcpc { rt, rn, .. }
+        | I::StoreRelease { rt, rn, .. } => {
             *rt = gm(*rt);
             *rn = gm(*rn);
         }

@@ -703,7 +703,18 @@ impl<'a> Lower<'a> {
                             }
                         } else if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                            if let Some((_, mul_v, _, _, _)) =
+                            if let Some((is_sub, signed, mul_v, e1, e2, _, _, _, _, _)) =
+                                self.match_vec_widening_mla(bb, inst.op, a, b)
+                                && !(is_sub && !signed)
+                            {
+                                self.fused[mul_v.index()] = true;
+                                if self.uses[e1.index()] == 1 && self.in_block(e1, bb) {
+                                    self.fused[e1.index()] = true;
+                                }
+                                if self.uses[e2.index()] == 1 && self.in_block(e2, bb) {
+                                    self.fused[e2.index()] = true;
+                                }
+                            } else if let Some((_, mul_v, _, _, _)) =
                                 self.match_vec_mla_mls(bb, inst.op, a, b)
                             {
                                 self.fused[mul_v.index()] = true;
@@ -2584,6 +2595,27 @@ impl<'a> Lower<'a> {
                         ))
                     })?;
                     self.set(res, vec![reg]);
+                    return Ok(());
+                }
+                if let Some((elem, count)) = self.ty(pair).multi_elements() {
+                    let idx = inst.aux as usize;
+                    if idx >= usize::from(count) {
+                        return Err(CodegenError::new(format!(
+                            "wz-arm64: extract_result index {idx} out of range for multi-return ({count})"
+                        )));
+                    }
+                    let ne = type_parts(elem)?.len();
+                    let lo = idx * ne;
+                    let hi = lo + ne;
+                    if let ValState::Const(parts) = self.vals[pair.index()].clone() {
+                        let sel = parts[lo..hi].to_vec();
+                        if matches!(self.vals[res.index()], ValState::Unset) {
+                            self.vals[res.index()] = ValState::Const(sel);
+                            return Ok(());
+                        }
+                    }
+                    let r = self.regs(pair)?;
+                    self.set(res, r[lo..hi].to_vec());
                     return Ok(());
                 }
                 let (a, _) = self

@@ -184,15 +184,20 @@ pub fn lower_fn_abi<'tcx>(cx: &WzCodegenCx<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>
                     ir_ret_attrs.extend([RetAttrs::PLAIN, RetAttrs::PLAIN]);
                     (RetAbi::Pair(*u0, *u1), cast_ty)
                 }
+                units
+                    if (units.len() == 3 || units.len() == 4)
+                        && units.iter().all(|&u| u == units[0])
+                        && TypeId::multi(units[0], units.len() as u8).is_some() =>
+                {
+                    let elem = units[0];
+                    let count = units.len() as u8;
+                    ir_returns.extend_from_slice(units);
+                    ir_ret_attrs.extend(std::iter::repeat_n(RetAttrs::PLAIN, units.len()));
+                    (RetAbi::MultiDirect { elem, count }, cast_ty)
+                }
                 _ => {
-                    // >2 units (e.g., 3/4-element ARM64 HFA): wz-ir caps direct returns at 2,
-                    // so pass a synthetic hidden sret pointer at IR param 0.
-                    //
-                    // ABI-GAP(G2): for `extern "C"` on AAPCS64 a 3/4-element HFA/HVA is
-                    // returned in v0-v3, NOT through a hidden pointer, so calls between this
-                    // code and natively compiled C/LLVM code disagree. Not fixed yet; the
-                    // pointer is marked `sret` (x8) so wz-mir-compiled callers and callees
-                    // at least agree with each other.
+                    // >4 or heterogeneous CastTarget units: fall back to a synthetic hidden
+                    // sret pointer at IR param 0.
                     synthetic_sret = true;
                     ir_params.push(TypeId::PTR);
                     ir_param_attrs.push(ParamAttrs::SRET);

@@ -450,6 +450,12 @@ impl<'a> FunctionBuilder<'a> {
         let res_ty = if let Some((t0, t1)) = pair_ty.pair_elements() {
             assert!(idx <= 1, "extract_result pair index {idx} out of range");
             if idx == 0 { t0 } else { t1 }
+        } else if let Some((elem, count)) = pair_ty.multi_elements() {
+            assert!(
+                (idx as usize) < (count as usize),
+                "extract_result multi index {idx} out of range (len {count})"
+            );
+            elem
         } else if pair_ty == TypeId::TOKEN {
             let meta = self
                 .func

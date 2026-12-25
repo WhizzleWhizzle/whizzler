@@ -101,6 +101,8 @@ pub const GEN_ENGINE: &str = "__WHIZZLER_GEN_ENGINE";
 pub const BACKEND_BLAKE3: &str = "__WHIZZLER_BACKEND_BLAKE3";
 /// Cached resolved macOS Xcode/CLT `clang` path to bypass `/usr/bin/cc` (`xcrun`) and cc-alias.
 pub const MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
+/// Cached resolved macOS Xcode/CLT `ld` (`ld64`) path for direct linking without clang driver overhead.
+pub const MACOS_LD: &str = "__WHIZZLER_MACOS_LD";
 pub const GEN_EH: &str = "__WHIZZLER_GEN_EH";
 pub const GEN_EH_MSVC: &str = "__WHIZZLER_GEN_EH_MSVC";
 pub const GEN_FOREIGN: &str = "__WHIZZLER_GEN_FOREIGN";
@@ -309,7 +311,7 @@ mod tests {
 
     #[test]
     fn names_internal_markers_keep_the_double_underscore() {
-        for name in [ROLE_WRAPPER, ROLE_RUSTDOC, ROLE_LINK, ROLE_CC, CACHE_ROOT, CACHE_BYPASS, CC_OBJDIR, SESSION, BACKEND_BLAKE3, MACOS_LINKER] {
+        for name in [ROLE_WRAPPER, ROLE_RUSTDOC, ROLE_LINK, ROLE_CC, CACHE_ROOT, CACHE_BYPASS, CC_OBJDIR, SESSION, BACKEND_BLAKE3, MACOS_LINKER, MACOS_LD] {
             assert!(name.starts_with(HANDOFF_FAMILY), "{name}");
         }
     }

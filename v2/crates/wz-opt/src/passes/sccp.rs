@@ -1879,10 +1879,24 @@ fn eval_int_inst(
             let Some(&a_raw) = ops.first() else {
                 return Lattice::Overdefined;
             };
-            match get_lat(lattice, ValueId::new(a_raw)) {
+            let a_val = ValueId::new(a_raw);
+            match get_lat(lattice, a_val) {
                 Lattice::Top => Lattice::Top,
                 Lattice::Const(a, w) => eval_bit_unop(inst.op, a, w),
-                Lattice::Range(..) | Lattice::Overdefined => Lattice::Overdefined,
+                lat @ (Lattice::Range(..) | Lattice::Overdefined) => match inst.op {
+                    Opcode::Clz | Opcode::Ctz if width > 0 => {
+                        let non_zero = matches!(lat, Lattice::Range(lo, _, _) if lo >= 1)
+                            || block_single_pred_proves_nonzero(func, bb, a_val);
+                        let hi = if non_zero {
+                            u128::from(width - 1)
+                        } else {
+                            u128::from(width)
+                        };
+                        Lattice::Range(0, hi, width)
+                    }
+                    Opcode::Popcnt if width > 0 => Lattice::Range(0, u128::from(width), width),
+                    _ => Lattice::Overdefined,
+                },
             }
         }
         Opcode::Add
@@ -1920,6 +1934,86 @@ const fn min_signed_bits(w: u8) -> u128 {
     } else {
         1u128 << (w - 1)
     }
+}
+
+/// Returns `true` if walking up single-predecessor blocks from `bb` (up to 4 hops) reaches a
+/// conditional branch whose taken edge proves `val != 0`.
+fn block_single_pred_proves_nonzero(func: &Function, bb: BlockId, val: ValueId) -> bool {
+    let mut cur = bb;
+    for _ in 0..4 {
+        let preds = func.block_preds(cur);
+        if preds.len() != 1 {
+            break;
+        }
+        let pred = preds[0];
+        if pred == cur {
+            break;
+        }
+        let last = func.blocks[pred.index()].last_inst;
+        if last.is_valid() {
+            let term = func.insts[last.index()];
+            if term.op == Opcode::Branch {
+                let tops = func.inst_raw_operands(&term);
+                if tops.len() >= 3 {
+                    let t_bb = BlockId::new(tops[1]);
+                    let f_bb = BlockId::new(tops[2]);
+                    if t_bb != f_bb && (cur == t_bb || cur == f_bb) {
+                        let mut want_true = cur == t_bb;
+                        let mut cond = ValueId::new(tops[0]);
+                        for _ in 0..4 {
+                            let Some(cm) = func.value_meta(cond) else {
+                                break;
+                            };
+                            if cm.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                                break;
+                            }
+                            let ci = func.insts[cm.def as usize];
+                            if ci.op == Opcode::Not {
+                                let nops = func.inst_raw_operands(&ci);
+                                if nops.len() == 1 {
+                                    cond = ValueId::new(nops[0]);
+                                    want_true = !want_true;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if let Some(cm) = func.value_meta(cond)
+                            && !cm.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+                        {
+                            let ci = func.insts[cm.def as usize];
+                            if ci.op == Opcode::ICmp
+                                && let Some(p) = ICmpPred::from_u16(ci.aux)
+                            {
+                                let cops = func.inst_raw_operands(&ci);
+                                if cops.len() >= 2 {
+                                    let lhs = ValueId::new(cops[0]);
+                                    let rhs = ValueId::new(cops[1]);
+                                    let proved_rhs0 = lhs == val
+                                        && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0)
+                                        && ((p == ICmpPred::Ne && want_true)
+                                            || (p == ICmpPred::Eq && !want_true)
+                                            || (p == ICmpPred::Ugt && want_true)
+                                            || (p == ICmpPred::Ule && !want_true));
+                                    let proved_lhs0 = rhs == val
+                                        && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0)
+                                        && ((p == ICmpPred::Ne && want_true)
+                                            || (p == ICmpPred::Eq && !want_true)
+                                            || (p == ICmpPred::Ult && want_true)
+                                            || (p == ICmpPred::Uge && !want_true));
+                                    if proved_rhs0 || proved_lhs0 {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = pred;
+    }
+    false
 }
 
 fn eval_bit_unop(op: Opcode, a: u128, w: u8) -> Lattice {

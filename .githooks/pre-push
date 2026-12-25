@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Allow explicit emergency bypass only when intentionally requested by a human.
+if [ "${WHIZZLER_SKIP_BENCH_GATE:-0}" = "1" ]; then
+  echo "[pre-push] WHIZZLER_SKIP_BENCH_GATE=1 set; skipping benchmark gate."
+  exit 0
+fi
+
+ZERO_OID="0000000000000000000000000000000000000000"
+HAS_PUSH_UPDATE=0
+CHANGED_CODE_FILES=()
+
+# Git passes "<local_ref> <local_oid> <remote_ref> <remote_oid>" lines on stdin.
+while read -r _local_ref local_oid _remote_ref remote_oid; do
+  [ -z "${local_oid:-}" ] && continue
+  # Skip branch/tag deletions.
+  if [ "$local_oid" = "$ZERO_OID" ]; then
+    continue
+  fi
+  HAS_PUSH_UPDATE=1
+
+  if [ "$remote_oid" = "$ZERO_OID" ]; then
+    NEW_COMMITS=$(git rev-list "$local_oid" --not --remotes || true)
+    if [ -n "$NEW_COMMITS" ]; then
+      DIFF_FILES=$(printf '%s\n' "$NEW_COMMITS" | git diff-tree --stdin --no-commit-id --name-only -r --root || true)
+    else
+      DIFF_FILES=""
+    fi
+  else
+    DIFF_FILES=$(git diff --name-only "$remote_oid" "$local_oid" || true)
+  fi
+
+  while IFS= read -r file; do
+    case "$file" in
+      v2/crates/*.rs|crates/*.rs)
+        CHANGED_CODE_FILES+=("$file")
+        ;;
+    esac
+  done <<< "$DIFF_FILES"
+done
+
+if [ "$HAS_PUSH_UPDATE" -eq 0 ]; then
+  exit 0
+fi
+
+# Always verify docs/benchmarks.md is up to date with bench/baselines.json before pushing (<50 ms).
+python3 scripts/bench_gate.py --check-docs
+
+# Run the live benchmark regression gate when pushed commits touch compiler, runtime, or conductor code.
+if [ "${#CHANGED_CODE_FILES[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+UNIQUE_CODE_FILES=()
+while IFS= read -r file; do
+  [ -n "$file" ] && UNIQUE_CODE_FILES+=("$file")
+done < <(printf '%s\n' "${CHANGED_CODE_FILES[@]}" | sort -u)
+
+echo "[pre-push] Compiler/conductor Rust changes detected in push; running Whizzler benchmark regression gate..."
+python3 scripts/bench_gate.py --files "${UNIQUE_CODE_FILES[@]}"

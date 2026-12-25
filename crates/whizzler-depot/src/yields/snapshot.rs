@@ -5,13 +5,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use memchr::memmem;
+use wz_runtime::conductor::sha256::Sha256;
 
 use super::codec::SnapItem;
 use super::watch::{Scene, TOKEN_MARK};
 use super::Refusal;
-use crate::cow::duplicate_into;
+use crate::cow::{clones_switched_off, duplicate_into, reflink_or_fail};
 use crate::fsguard::{has_exec_bit, lexical_normalise, mint_owner_dirs, open_unfollowed, read_capped, erase_path, chmod_path};
-use crate::hexkey::{digest_file, hash_of_bytes, STREAM_CHUNK_BYTES};
+use crate::hexkey::{digest_file, hash_of_bytes, HexKey, STREAM_CHUNK_BYTES};
 use crate::ledger::rel_path_is_safe;
 
 /// The whole snapshot may not exceed this.
@@ -44,8 +45,8 @@ fn make_symlink(_target: &str, _at: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "symbolic links are not restored on this platform"))
 }
 
-/// Creates `path` exclusively (never through a symlink) with `bytes` and `mode`.
-fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+/// Creates `path` exclusively (never through a symlink) with `mode` and returns the open file.
+fn create_new_file(path: &Path, mode: u32) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -53,33 +54,147 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(mode).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let mut file = opts.open(path)?;
+    opts.open(path)
+}
+
+/// Creates `path` exclusively (never through a symlink) with `bytes` and `mode`.
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let mut file = create_new_file(path, mode)?;
     file.write_all(bytes)?;
     drop(file);
     chmod_path(path, mode)
 }
 
-/// True when the file mentions any needle, streamed in chunks.
-fn file_mentions(path: &Path, needles: &[&[u8]]) -> io::Result<bool> {
+/// Single-pass streaming SHA-256 digest and needle scan over a regular file (never
+/// following a final symlink). Keeps a `max_needle_len - 1` sliding overlap window so
+/// needles split across chunk boundaries are detected identically to a full-file scan.
+fn scan_and_digest_file(path: &Path, needles: &[&[u8]], max_bytes: u64) -> Result<(bool, HexKey, u64), Refusal> {
+    let mut file = open_unfollowed(path).map_err(|_| Refusal::Unreadable)?;
+    let meta = file.metadata().map_err(|_| Refusal::Unreadable)?;
+    if !meta.is_file() {
+        return Err(Refusal::Unreadable);
+    }
+    if meta.len() > max_bytes {
+        return Err(Refusal::OverSnapshot);
+    }
+    scan_and_digest_reader(&mut file, None, needles, STREAM_CHUNK_BYTES, max_bytes)
+}
+
+/// Stages `src` into the private staging path `stored` without TOCTOU, returning
+/// `(mentions, sha, size)` of the exact bytes placed in `stored`:
+/// - On the reflink path (`!clones_switched_off()`), clones `src` -> `stored` first, then
+///   scans and digests the private `&stored` file via `open_unfollowed` + `is_file()`.
+/// - On the byte-copy fallback, streams `src` (`open_unfollowed` + `is_file()`) into
+///   `stored` in a single pass while scanning needles and computing SHA-256 simultaneously.
+fn stage_scan_and_digest(
+    src: &Path,
+    stored: &Path,
+    stored_mode: u32,
+    needles: &[&[u8]],
+    max_bytes: u64,
+) -> Result<(bool, HexKey, u64), Refusal> {
+    if !clones_switched_off() {
+        match reflink_or_fail(src, stored) {
+            Ok(()) => {
+                let res = scan_and_digest_file(stored, needles, max_bytes);
+                if res.is_err() {
+                    let _ = erase_path(stored);
+                }
+                return res;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Refusal::Unreadable),
+            Err(_) => {}
+        }
+    }
+    let mut input = open_unfollowed(src).map_err(|_| Refusal::Unreadable)?;
+    let meta = input.metadata().map_err(|_| Refusal::Unreadable)?;
+    if !meta.is_file() {
+        return Err(Refusal::Unreadable);
+    }
+    if meta.len() > max_bytes {
+        return Err(Refusal::OverSnapshot);
+    }
+    let mut output = create_new_file(stored, stored_mode).map_err(|_| Refusal::Unreadable)?;
+    let res = scan_and_digest_reader(&mut input, Some(&mut output), needles, STREAM_CHUNK_BYTES, max_bytes)
+        .and_then(|tuple| {
+            output.flush().map_err(|_| Refusal::Unreadable)?;
+            Ok(tuple)
+        });
+    drop(output);
+    if res.is_err() {
+        let _ = erase_path(stored);
+    }
+    res
+}
+
+fn scan_and_digest_reader(
+    reader: &mut dyn Read,
+    mut sink: Option<&mut dyn Write>,
+    needles: &[&[u8]],
+    chunk_size: usize,
+    max_bytes: u64,
+) -> Result<(bool, HexKey, u64), Refusal> {
+    let finders: Vec<memmem::Finder<'_>> = needles
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| memmem::Finder::new(n))
+        .collect();
     let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-    if longest == 0 {
-        return Ok(false);
-    }
-    let mut file = open_unfollowed(path)?;
-    let mut window: Vec<u8> = Vec::with_capacity(STREAM_CHUNK_BYTES + longest);
-    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let overlap = longest.saturating_sub(1);
+
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; chunk_size.max(1)];
+    let mut tail: Vec<u8> = Vec::with_capacity(overlap);
+    let mut bridge: Vec<u8> = Vec::with_capacity(overlap.saturating_mul(2));
+    let mut total = 0u64;
+    let mut mentioned = false;
+
     loop {
-        let read = file.read(&mut chunk)?;
-        if read == 0 {
-            return Ok(false);
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Refusal::Unreadable),
+        };
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(Refusal::OverSnapshot);
         }
-        window.extend_from_slice(&chunk[..read]);
-        if needles.iter().any(|needle| memmem::find(&window, needle).is_some()) {
-            return Ok(true);
+        let slice = &chunk[..n];
+        if let Some(out) = sink.as_deref_mut() {
+            out.write_all(slice).map_err(|_| Refusal::Unreadable)?;
         }
-        let keep = window.len().min(longest - 1);
-        window.drain(..window.len() - keep);
+        hasher.update(slice);
+
+        if !mentioned && !finders.is_empty() {
+            if !tail.is_empty() {
+                let prefix = n.min(overlap);
+                bridge.clear();
+                bridge.extend_from_slice(&tail);
+                bridge.extend_from_slice(&slice[..prefix]);
+                if finders.iter().any(|finder| finder.find(&bridge).is_some()) {
+                    mentioned = true;
+                }
+            }
+            if !mentioned && finders.iter().any(|finder| finder.find(slice).is_some()) {
+                mentioned = true;
+            }
+            if !mentioned && overlap > 0 {
+                if n >= overlap {
+                    tail.clear();
+                    tail.extend_from_slice(&slice[n - overlap..n]);
+                } else {
+                    let combined = tail.len() + n;
+                    if combined > overlap {
+                        tail.drain(..combined - overlap);
+                    }
+                    tail.extend_from_slice(slice);
+                }
+            }
+        }
     }
+
+    Ok((mentioned, HexKey::from_digest(&hasher.finish()), total))
 }
 
 /// Copies `scene.out_dir` into `dest` (created, 0700) and returns the items in
@@ -123,17 +238,20 @@ pub(super) fn capture(scene: &Scene, dest: &Path) -> Result<Vec<SnapItem>, Refus
                 items.push(SnapItem::Dir { rel: rel.clone(), mode: mode_of(&meta) });
                 subdirs.push((src, rel));
             } else if kind.is_file() {
-                total = total.saturating_add(meta.len());
-                if total > SNAPSHOT_LIMIT_BYTES {
+                if total.saturating_add(meta.len()) > SNAPSHOT_LIMIT_BYTES {
                     return Err(Refusal::OverSnapshot);
                 }
+                let remaining = SNAPSHOT_LIMIT_BYTES - total;
                 let stored_mode = if has_exec_bit(&meta) { STORED_EXEC_MODE } else { STORED_FILE_MODE };
-                let mentions = file_mentions(&src, &needles).map_err(|_| Refusal::Unreadable)?;
+                let (mentions, src_sha, src_size) =
+                    stage_scan_and_digest(&src, &stored, stored_mode, &needles, remaining)?;
+                total = total.saturating_add(src_size);
                 let (size, sha) = if mentions {
-                    if meta.len() > REWRITE_LIMIT_BYTES {
+                    if src_size > REWRITE_LIMIT_BYTES {
+                        let _ = erase_path(&stored);
                         return Err(Refusal::BinaryOutDir);
                     }
-                    let bytes = read_capped(&mut open_unfollowed(&src).map_err(|_| Refusal::Unreadable)?, REWRITE_LIMIT_BYTES)
+                    let bytes = read_capped(&mut open_unfollowed(&stored).map_err(|_| Refusal::Unreadable)?, REWRITE_LIMIT_BYTES)
                         .map_err(|_| Refusal::Unreadable)?;
                     let text = std::str::from_utf8(&bytes).map_err(|_| Refusal::BinaryOutDir)?;
                     if bytes.contains(&0) {
@@ -143,13 +261,12 @@ pub(super) fn capture(scene: &Scene, dest: &Path) -> Result<Vec<SnapItem>, Refus
                         return Err(Refusal::Unrepresentable);
                     }
                     let tokens = scene.to_tokens_bytes(&bytes);
+                    std::fs::remove_file(&stored).map_err(|_| Refusal::Unreadable)?;
                     write_new(&stored, &tokens, stored_mode).map_err(|_| Refusal::Unreadable)?;
                     (tokens.len() as u64, hash_of_bytes(&tokens))
                 } else {
-                    duplicate_into(&src, &stored).map_err(|_| Refusal::Unreadable)?;
                     chmod_path(&stored, stored_mode).map_err(|_| Refusal::Unreadable)?;
-                    let (sha, size) = digest_file(&stored).map_err(|_| Refusal::Unreadable)?;
-                    (size, sha)
+                    (src_size, src_sha)
                 };
                 items.push(SnapItem::File { rel, mode: mode_of(&meta), size, sha, tokens: mentions });
             } else {
@@ -307,5 +424,111 @@ mod tests {
 
         std::fs::write(out.join("ok.txt"), b"fine").unwrap();
         assert!(capture(&scene, &base.join("e5")).is_ok());
+    }
+
+    #[test]
+    fn yields_snapshot_single_pass_scan_and_digest_handles_chunk_boundaries() {
+        let needle = b"/tmp/target/debug/build/demo-1234/out";
+        let short_needle = b"X";
+        let needles: &[&[u8]] = &[needle, short_needle];
+
+        // Test every possible split offset across small chunks (including chunks smaller
+        // than the needle itself) and verify both detection, streaming sink copy, and exact SHA-256 parity.
+        for chunk_size in [1usize, 3, 7, 16, needle.len() - 1, needle.len(), needle.len() + 1, 64] {
+            for prefix_len in 0..=(chunk_size * 2) {
+                let mut data = vec![b'a'; prefix_len];
+                data.extend_from_slice(needle);
+                data.extend_from_slice(b"trailing-bytes");
+                let expected_sha = hash_of_bytes(&data);
+
+                let mut copied = Vec::new();
+                let (hit, sha, len) = scan_and_digest_reader(
+                    &mut &data[..],
+                    Some(&mut copied),
+                    &[needle],
+                    chunk_size,
+                    SNAPSHOT_LIMIT_BYTES,
+                )
+                .unwrap();
+                assert!(hit, "missed needle at prefix_len={prefix_len}, chunk_size={chunk_size}");
+                assert_eq!(sha, expected_sha);
+                assert_eq!(len, data.len() as u64);
+                assert_eq!(copied, data, "streaming copy must match input byte-for-byte");
+
+                let clean = vec![b'b'; prefix_len + needle.len() + 14];
+                let (hit_clean, sha_clean, len_clean) = scan_and_digest_reader(
+                    &mut &clean[..],
+                    None,
+                    needles,
+                    chunk_size,
+                    SNAPSHOT_LIMIT_BYTES,
+                )
+                .unwrap();
+                assert!(!hit_clean, "false positive at prefix_len={prefix_len}, chunk_size={chunk_size}");
+                assert_eq!(sha_clean, hash_of_bytes(&clean));
+                assert_eq!(len_clean, clean.len() as u64);
+            }
+        }
+
+        // Empty needles list still computes exact SHA-256 and length.
+        let payload = b"hello world 0123456789";
+        let (hit, sha, len) = scan_and_digest_reader(&mut &payload[..], None, &[], 5, SNAPSHOT_LIMIT_BYTES).unwrap();
+        assert!(!hit);
+        assert_eq!(sha, hash_of_bytes(payload));
+        assert_eq!(len, payload.len() as u64);
+
+        // Exceeding max_bytes stops with OverSnapshot.
+        assert_eq!(
+            scan_and_digest_reader(&mut &payload[..], None, &[], 5, 10),
+            Err(Refusal::OverSnapshot)
+        );
+
+        // Single-byte needle across chunk boundaries.
+        let with_x = b"aaaaaaXbbbbbb";
+        let (hit_x, sha_x, len_x) =
+            scan_and_digest_reader(&mut &with_x[..], None, &[short_needle], 3, SNAPSHOT_LIMIT_BYTES).unwrap();
+        assert!(hit_x);
+        assert_eq!(sha_x, hash_of_bytes(with_x));
+        assert_eq!(len_x, with_x.len() as u64);
+
+        // Verify file wrapper matches `digest_file` and detects a needle straddling STREAM_CHUNK_BYTES.
+        let base = scratch_dir("yields-snap-single-pass");
+        let big = base.join("straddle.txt");
+        let mut big_bytes = vec![b'z'; STREAM_CHUNK_BYTES - 5];
+        big_bytes.extend_from_slice(needle);
+        big_bytes.extend_from_slice(b"\nend\n");
+        std::fs::write(&big, &big_bytes).unwrap();
+        let (hit_big, sha_big, len_big) = scan_and_digest_file(&big, &[needle], SNAPSHOT_LIMIT_BYTES).unwrap();
+        let (ref_sha, ref_len) = digest_file(&big).unwrap();
+        assert!(hit_big, "needle straddling STREAM_CHUNK_BYTES must be detected");
+        assert_eq!((sha_big, len_big), (ref_sha, ref_len));
+
+        // Verify TOCTOU-free staging on BOTH reflink (default) and streaming byte-copy fallback (`WHIZZLER_STORE_NO_CLONE=1`).
+        for no_clone in [None, Some("1")] {
+            let _guard = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, no_clone);
+            let tag = if no_clone.is_some() { "yields-snap-nocopy" } else { "yields-snap-reflink" };
+            let (sbase, one) = scene_in(tag);
+            let out = one.out_dir.clone();
+            std::fs::write(out.join("plain.bin"), b"binary\0payload").unwrap();
+            std::fs::write(out.join("rewritten.rs"), format!("const P: &str = \"{}\";\n", out.display())).unwrap();
+            let dest = sbase.join("entry/outdir");
+            let items = capture(&one, &dest).unwrap();
+            let (_, two) = scene_in(&format!("{tag}-two"));
+            restore(&two, &dest, &items, true).unwrap();
+            assert_eq!(std::fs::read(two.out_dir.join("plain.bin")).unwrap(), b"binary\0payload");
+            assert_eq!(
+                std::fs::read_to_string(two.out_dir.join("rewritten.rs")).unwrap(),
+                format!("const P: &str = \"{}\";\n", two.out_dir.display())
+            );
+            // Symlink passed directly to `stage_scan_and_digest` must be rejected (no symlink cloned into staging).
+            let link_src = sbase.join("evil-link");
+            let link_dst = sbase.join("staged-link");
+            std::os::unix::fs::symlink(out.join("plain.bin"), &link_src).unwrap();
+            assert_eq!(
+                stage_scan_and_digest(&link_src, &link_dst, STORED_FILE_MODE, &[], SNAPSHOT_LIMIT_BYTES),
+                Err(Refusal::Unreadable)
+            );
+            assert!(std::fs::symlink_metadata(&link_dst).is_err(), "failed stage must leave no file behind");
+        }
     }
 }

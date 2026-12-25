@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, FuncId, Function, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags,
     ValueId,
@@ -29,7 +29,9 @@ use crate::analysis::alias::{
 use crate::analysis::{
     AliasResult, EffectKind, EscapeKind, FnEffectSummary, alias_with_module, classify_inst_effect,
 };
-use crate::passes::util::{const_int_of, for_each_inst_value_use};
+use crate::passes::util::{
+    const_int_of, for_each_inst_value_use, insert_const_int_before, replace_all_uses_with,
+};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Maximum number of active killing stores tracked during intra-block backward DSE.
@@ -119,13 +121,18 @@ fn run_dse(
     let has_noescape = origins.escapes.contains(&EscapeKind::NoEscape);
     let mut changed = false;
 
+    let _ = origins.saw_memset;
+    let mut extra_live_insts: Vec<InstId> = Vec::new();
     if has_noescape {
-        // `forward_noescape_slot_memsets` only rewrites `Memcpy`/`Memmove` into `Memset`
-        // and never alters pointer derivations or creates new candidate slot writes.
-        if origins.saw_memset
-            && origins.saw_copy
-            && forward_noescape_slot_memsets(func, &origins)
+        // `forward_noescape_slot_copies` rewrites `Memset`/`Memcpy`/`Memmove` chains through
+        // `NoEscape` stack slots and deletes `A -> B -> A` roundtrips without creating new
+        // instructions or invalidating slot-origin upper bounds.
+        if origins.saw_copy
+            && forward_noescape_slot_copies(func, module, effects, &origins, ptr_bytes)
         {
+            changed = true;
+        }
+        if fold_const_small_stack_byte_luts(func, &origins, &mut extra_live_insts) {
             changed = true;
         }
         if origins.has_noescape_candidate_write
@@ -135,62 +142,175 @@ fn run_dse(
         }
     }
 
+    if origins.saw_copy {
+        if eliminate_sret_slot_copy(func, &origins) {
+            changed = true;
+        }
+        if eliminate_slot_to_slot_nrvo(func, &origins) {
+            changed = true;
+        }
+    }
+
     if eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes) {
         changed = true;
     }
 
-    (changed, origins.live_insts)
+    let mut live_insts = origins.live_insts;
+    if !extra_live_insts.is_empty() {
+        live_insts.extend(extra_live_insts);
+    }
+    (changed, live_insts)
 }
 
-/// Forwards full-slot non-volatile `Memset(slot, byte, sz)` through `Memcpy`/`Memmove`
-/// from `NoEscape` stack slots: `Memset(s, b, sz); Memcpy(dst, s, sz)` -> `Memset(dst, b, sz)`.
-/// Chained copies (`s0 -> s1 -> dst`) collapse in a single forward pass so subsequent DSE
-/// deletes all redundant large temporary stack initializations.
-fn forward_noescape_slot_memsets(func: &mut Function, origins: &EscapeAndOrigins) -> bool {
+/// Folds dynamic `I8` loads from small (`2..=8`-byte) `NoEscape` stack slots whose bytes were
+/// fully initialized to compile-time constants in the same block (e.g. Rust enum-discriminant
+/// lookup tables `[0, 1, 2, 3][idx]` emitted inside `Table::get`'s hot loop).
+/// - Identity tables (`c[k] == k`) fold directly to `Trunc(idx, I8)`.
+/// - General constant byte tables fold to `Trunc(LShr(packed_u64, Shl(idx, 3)), I8)`.
+/// Subsequent unread-slot DSE immediately deletes the stack stores and eliminates the
+/// store-to-load forwarding stall.
+fn fold_const_small_stack_byte_luts(
+    func: &mut Function,
+    origins: &EscapeAndOrigins,
+    extra_live: &mut Vec<InstId>,
+) -> bool {
     let num_slots = func.slots.len();
     if num_slots == 0 {
         return false;
     }
-
     let escapes = &origins.escapes;
-    let val_slots = &origins.val_slots;
     let exact_slot = &origins.exact_slot;
+    let val_slots = &origins.val_slots;
 
-    let invalidate_val = |slot_fill: &mut [Option<(ValueId, u64)>], v: ValueId| {
-        if v.is_valid() {
-            val_slots.for_each_slot(v.index(), |s| {
-                slot_fill[s.index()] = None;
-            });
+    // Fast pre-check: require at least one small (2..=8 byte) NoEscape slot.
+    let mut has_small = false;
+    for s in 0..num_slots {
+        let sz = func.slots[s].size;
+        if (2..=8).contains(&sz) && escapes.get(s).copied() == Some(EscapeKind::NoEscape) {
+            has_small = true;
+            break;
         }
-    };
+    }
+    if !has_small {
+        return false;
+    }
 
-    // Reuse one `slot_fill` table across blocks, resetting only dirty entries.
-    let mut slot_fill: Vec<Option<(ValueId, u64)>> = vec![None; num_slots];
-    let mut dirty_slots: Vec<usize> = Vec::new();
+    // Pre-pass: identify function-wide immutable constant-initialized small (`2..=8` byte)
+    // `NoEscape` stack slots (e.g., `IntoIter`'s `[Kind::Knight..]` / `Color::ALL` / `Kind::ALL`
+    // initialized in a loop preheader and dynamically loaded inside the loop).
+    let mut global_bytes: Vec<[Option<u8>; 8]> = vec![[None; 8]; num_slots];
+    let mut global_dq: Vec<bool> = vec![false; num_slots];
+    for s in 0..num_slots {
+        let sz = func.slots[s].size;
+        if !(2..=8).contains(&sz) || escapes.get(s).copied() != Some(EscapeKind::NoEscape) {
+            global_dq[s] = true;
+        }
+    }
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::AddrOfSlot
+                | Opcode::PtrOffset
+                | Opcode::Bitcast
+                | Opcode::Select
+                | Opcode::Phi
+                | Opcode::ICmp
+                | Opcode::Load
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd => {}
+                Opcode::Store => {
+                    if let (Some(&ptr_raw), Some(&val_raw)) = (ops.first(), ops.get(1)) {
+                        let ptr = ValueId::new(ptr_raw);
+                        let val = ValueId::new(val_raw);
+                        let mut ok = false;
+                        let store_bytes = match func.value_type(val) {
+                            Some(TypeId::I8) => Some(1usize),
+                            Some(TypeId::I16) => Some(2usize),
+                            Some(TypeId::I32) => Some(4usize),
+                            Some(TypeId::I64) => Some(8usize),
+                            _ => None,
+                        };
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && let Some(nbytes) = store_bytes
+                            && let Some((val_c, _)) = const_int_of(func, val)
+                        {
+                            let slot_off = if let Some(s) =
+                                exact_slot.get(ptr.index()).copied().flatten()
+                            {
+                                Some((s, 0usize))
+                            } else if let Some(pm) = func.value_meta(ptr)
+                                && !pm.flags.contains(ValueFlags::IS_PARAM)
+                                && let Some(&pinst) = func.insts.get(pm.def as usize)
+                                && pinst.op == Opcode::PtrOffset
+                            {
+                                let pops = func.inst_raw_operands(&pinst);
+                                if pops.len() >= 2
+                                    && let Some(s) = exact_slot
+                                        .get(ValueId::new(pops[0]).index())
+                                        .copied()
+                                        .flatten()
+                                    && let Some((off_c, _)) =
+                                        const_int_of(func, ValueId::new(pops[1]))
+                                    && off_c < 8
+                                {
+                                    Some((s, off_c as usize))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((s, off)) = slot_off {
+                                let si = s.index();
+                                let sz = func.slots[si].size as usize;
+                                if !global_dq[si] && off + nbytes <= sz {
+                                    let mut consistent = true;
+                                    for j in 0..nbytes {
+                                        let b = ((val_c >> (j * 8)) & 0xff) as u8;
+                                        if let Some(prev) = global_bytes[si][off + j]
+                                            && prev != b
+                                        {
+                                            consistent = false;
+                                            break;
+                                        }
+                                        global_bytes[si][off + j] = Some(b);
+                                    }
+                                    if consistent {
+                                        ok = true;
+                                    } else {
+                                        global_dq[si] = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !ok && ptr.is_valid() {
+                            val_slots.for_each_slot(ptr.index(), |s| {
+                                global_dq[s.index()] = true;
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    for_each_inst_value_use(func, &inst, |v| {
+                        if v.is_valid() {
+                            val_slots.for_each_slot(v.index(), |s| {
+                                global_dq[s.index()] = true;
+                            });
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let mut slot_bytes: Vec<[Option<u8>; 8]> = vec![[None; 8]; num_slots];
+    let mut dirty: Vec<usize> = Vec::new();
+    let mut dead_loads: Vec<InstId> = Vec::new();
     let mut changed = false;
 
     for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        // Fast pre-check: forwarding requires at least one `Memset` and one `Memcpy`/`Memmove`
-        // in the same block.
-        let mut has_memset = false;
-        let mut has_copy = false;
-        let mut cur = func.blocks[bi].first_inst;
-        while cur.is_valid() {
-            match func.insts[cur.index()].op {
-                Opcode::Memset => has_memset = true,
-                Opcode::Memcpy | Opcode::Memmove => has_copy = true,
-                _ => {}
-            }
-            if has_memset && has_copy {
-                break;
-            }
-            cur = func.inst_links[cur.index()].next;
-        }
-        if !(has_memset && has_copy) {
-            continue;
-        }
-
         let mut cur = func.blocks[bi].first_inst;
         while cur.is_valid() {
             let iid = cur;
@@ -203,19 +323,428 @@ fn forward_noescape_slot_memsets(func: &mut Function, origins: &EscapeAndOrigins
                 | Opcode::Bitcast
                 | Opcode::Select
                 | Opcode::Phi
+                | Opcode::ICmp => {}
+                Opcode::Store => {
+                    if let (Some(&ptr_raw), Some(&val_raw)) = (ops.first(), ops.get(1)) {
+                        let ptr = ValueId::new(ptr_raw);
+                        let val = ValueId::new(val_raw);
+                        let mut handled_const_byte = false;
+                        let store_bytes = match func.value_type(val) {
+                            Some(TypeId::I8) => Some(1usize),
+                            Some(TypeId::I16) => Some(2usize),
+                            Some(TypeId::I32) => Some(4usize),
+                            Some(TypeId::I64) => Some(8usize),
+                            _ => None,
+                        };
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && let Some(nbytes) = store_bytes
+                            && let Some((val_c, _)) = const_int_of(func, val)
+                        {
+                            // Match either exact `slot_addr %s` (offset 0) or `PtrOffset(slot_addr %s, const_off)`.
+                            let slot_off = if let Some(s) =
+                                exact_slot.get(ptr.index()).copied().flatten()
+                            {
+                                Some((s, 0usize))
+                            } else if let Some(pm) = func.value_meta(ptr)
+                                && !pm.flags.contains(ValueFlags::IS_PARAM)
+                                && let Some(&pinst) = func.insts.get(pm.def as usize)
+                                && pinst.op == Opcode::PtrOffset
+                            {
+                                let pops = func.inst_raw_operands(&pinst);
+                                if pops.len() >= 2
+                                    && let Some(s) = exact_slot
+                                        .get(ValueId::new(pops[0]).index())
+                                        .copied()
+                                        .flatten()
+                                    && let Some((off_c, _)) =
+                                        const_int_of(func, ValueId::new(pops[1]))
+                                    && off_c < 8
+                                {
+                                    Some((s, off_c as usize))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((s, off)) = slot_off {
+                                let sz = func.slots[s.index()].size as usize;
+                                if (2..=8).contains(&sz)
+                                    && off + nbytes <= sz
+                                    && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
+                                {
+                                    if slot_bytes[s.index()].iter().all(Option::is_none) {
+                                        dirty.push(s.index());
+                                    }
+                                    for j in 0..nbytes {
+                                        slot_bytes[s.index()][off + j] =
+                                            Some(((val_c >> (j * 8)) & 0xff) as u8);
+                                    }
+                                    handled_const_byte = true;
+                                }
+                            }
+                        }
+                        if !handled_const_byte && ptr.is_valid() {
+                            val_slots.for_each_slot(ptr.index(), |s| {
+                                slot_bytes[s.index()] = [None; 8];
+                            });
+                        }
+                    }
+                }
+                Opcode::Load => {
+                    if !inst.flags.contains(InstFlags::VOLATILE)
+                        && inst.result.is_valid()
+                        && func.value_type(inst.result) == Some(TypeId::I8)
+                        && let Some(&ptr_raw) = ops.first()
+                    {
+                        let ptr = ValueId::new(ptr_raw);
+                        if let Some(pm) = func.value_meta(ptr)
+                            && !pm.flags.contains(ValueFlags::IS_PARAM)
+                            && let Some(&pinst) = func.insts.get(pm.def as usize)
+                            && pinst.op == Opcode::PtrOffset
+                        {
+                            let pops = func.inst_raw_operands(&pinst);
+                            if pops.len() >= 2 {
+                                let base = ValueId::new(pops[0]);
+                                let idx_v = ValueId::new(pops[1]);
+                                if let Some(s) = exact_slot.get(base.index()).copied().flatten()
+                                    && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
+                                {
+                                    let sz = func.slots[s.index()].size as usize;
+                                    let resolved_bytes = if (2..=8).contains(&sz)
+                                        && slot_bytes[s.index()][..sz].iter().all(Option::is_some)
+                                    {
+                                        Some(slot_bytes[s.index()])
+                                    } else if (2..=8).contains(&sz)
+                                        && !global_dq[s.index()]
+                                        && global_bytes[s.index()][..sz].iter().all(Option::is_some)
+                                    {
+                                        Some(global_bytes[s.index()])
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(src_bytes) = resolved_bytes {
+                                        let mut bytes = [0u8; 8];
+                                        for k in 0..sz {
+                                            bytes[k] = src_bytes[k].unwrap();
+                                        }
+                                        let is_identity = (0..sz).all(|k| bytes[k] == k as u8);
+                                        let idx_ty = func.value_type(idx_v);
+                                        let replacement = if is_identity && idx_ty == Some(TypeId::I8) {
+                                            Some(idx_v)
+                                        } else if is_identity
+                                            && idx_ty.and_then(TypeId::int_bits).is_some_and(|b| b > 8)
+                                        {
+                                            let next_id = func.insts.len() as u32;
+                                            let rv = func.alloc_value(
+                                                next_id,
+                                                TypeId::I8,
+                                                ValueFlags::NONE,
+                                            );
+                                            let (os, ol) = func.push_operands(&[idx_v.raw()]);
+                                            let tid = func.insert_inst_before(
+                                                iid,
+                                                wz_ir::Inst {
+                                                    op: Opcode::Trunc,
+                                                    flags: InstFlags::NONE,
+                                                    result: rv,
+                                                    ops_start: os,
+                                                    ops_len: ol,
+                                                    aux: 0,
+                                                },
+                                            );
+                                            extra_live.push(tid);
+                                            Some(rv)
+                                        } else if idx_ty == Some(TypeId::I64) {
+                                            let mut packed = 0u64;
+                                            for k in 0..sz {
+                                                packed |= u64::from(bytes[k]) << (k * 8);
+                                            }
+                                            let c_pack = insert_const_int_before(
+                                                func,
+                                                iid,
+                                                TypeId::I64,
+                                                u128::from(packed),
+                                            );
+                                            let c3 = insert_const_int_before(func, iid, TypeId::I64, 3);
+                                            let sh_id = func.insts.len() as u32;
+                                            let sh_v = func.alloc_value(
+                                                sh_id,
+                                                TypeId::I64,
+                                                ValueFlags::NONE,
+                                            );
+                                            let (os1, ol1) =
+                                                func.push_operands(&[idx_v.raw(), c3.raw()]);
+                                            let sh_iid = func.insert_inst_before(
+                                                iid,
+                                                wz_ir::Inst {
+                                                    op: Opcode::Shl,
+                                                    flags: InstFlags::NONE,
+                                                    result: sh_v,
+                                                    ops_start: os1,
+                                                    ops_len: ol1,
+                                                    aux: 0,
+                                                },
+                                            );
+                                            let lshr_id = func.insts.len() as u32;
+                                            let lshr_v = func.alloc_value(
+                                                lshr_id,
+                                                TypeId::I64,
+                                                ValueFlags::NONE,
+                                            );
+                                            let (os2, ol2) =
+                                                func.push_operands(&[c_pack.raw(), sh_v.raw()]);
+                                            let lshr_iid = func.insert_inst_before(
+                                                iid,
+                                                wz_ir::Inst {
+                                                    op: Opcode::LShr,
+                                                    flags: InstFlags::NONE,
+                                                    result: lshr_v,
+                                                    ops_start: os2,
+                                                    ops_len: ol2,
+                                                    aux: 0,
+                                                },
+                                            );
+                                            let tr_id = func.insts.len() as u32;
+                                            let tr_v = func.alloc_value(
+                                                tr_id,
+                                                TypeId::I8,
+                                                ValueFlags::NONE,
+                                            );
+                                            let (os3, ol3) = func.push_operands(&[lshr_v.raw()]);
+                                            let tr_iid = func.insert_inst_before(
+                                                iid,
+                                                wz_ir::Inst {
+                                                    op: Opcode::Trunc,
+                                                    flags: InstFlags::NONE,
+                                                    result: tr_v,
+                                                    ops_start: os3,
+                                                    ops_len: ol3,
+                                                    aux: 0,
+                                                },
+                                            );
+                                            if let Some(m) = func.value_meta(c_pack) {
+                                                extra_live.push(InstId::new(m.def));
+                                            }
+                                            if let Some(m) = func.value_meta(c3) {
+                                                extra_live.push(InstId::new(m.def));
+                                            }
+                                            extra_live.push(sh_iid);
+                                            extra_live.push(lshr_iid);
+                                            extra_live.push(tr_iid);
+                                            Some(tr_v)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(rep) = replacement {
+                                            replace_all_uses_with(func, inst.result, rep);
+                                            dead_loads.push(iid);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    if let Some(&raw) = ops.first() {
+                        let s = SlotId::new(raw);
+                        if s.index() < num_slots {
+                            slot_bytes[s.index()] = [None; 8];
+                        }
+                    }
+                }
+                _ => {
+                    for_each_inst_value_use(func, &inst, |v| {
+                        if v.is_valid() {
+                            val_slots.for_each_slot(v.index(), |s| {
+                                slot_bytes[s.index()] = [None; 8];
+                            });
+                        }
+                    });
+                }
+            }
+        }
+        for s in dirty.drain(..) {
+            slot_bytes[s] = [None; 8];
+        }
+    }
+
+    if !dead_loads.is_empty() {
+        unlink_insts_batch(func, &dead_loads);
+    }
+    changed
+}
+
+#[derive(Copy, Clone)]
+enum SlotContent {
+    Fill {
+        byte: ValueId,
+        sz: u64,
+    },
+    Copy {
+        src: ValueId,
+        sz: u64,
+        align: u32,
+        src_readonly: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invalidate_written_slot_content(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    val_slots: &crate::analysis::alias::SlotBitSets,
+    slot_content: &mut [Option<SlotContent>],
+    dirty_slots: &[usize],
+    cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    written_dst: ValueId,
+    written_sz: u64,
+) {
+    if written_dst.is_valid() {
+        val_slots.for_each_slot(written_dst.index(), |s| {
+            slot_content[s.index()] = None;
+        });
+    }
+    let dst_base = ensure_decomp(cache, func, module, written_dst);
+    for &si in dirty_slots {
+        if let Some(SlotContent::Copy {
+            src,
+            sz,
+            src_readonly,
+            ..
+        }) = slot_content[si]
+        {
+            if src_readonly {
+                continue;
+            }
+            let src_base = ensure_decomp(cache, func, module, src);
+            let disjoint = match (dst_base, src_base) {
+                (Some(b1), Some(b2)) if bases_provably_disjoint(b1, b2) => true,
+                _ => {
+                    alias_cached(
+                        func,
+                        module,
+                        escapes,
+                        cache,
+                        written_dst,
+                        written_sz,
+                        src,
+                        sz,
+                    ) == AliasResult::NoAlias
+                }
+            };
+            if !disjoint {
+                slot_content[si] = None;
+            }
+        }
+    }
+}
+
+/// Forwards full-slot non-volatile `Memset(slot, byte, sz)` and `Memcpy`/`Memmove(slot, src, sz)`
+/// through `NoEscape` stack slots within each basic block:
+/// - `Memset(s, b, sz); Memcpy(dst, s, sz)` -> `Memset(dst, b, sz)`
+/// - `Memcpy(s, orig, sz); Memcpy(dst, s, sz)` -> `Memcpy(dst, orig, sz)` (when `dst` and `orig`
+///   are provably `NoAlias` and `orig` was not modified in between)
+/// - `Memcpy(s, orig, sz); Memcpy(orig, s, sz)` -> delete redundant roundtrip copy!
+/// Chained copies (`orig -> s0 -> s1 -> dst`) collapse in a single forward pass so subsequent DSE
+/// deletes all redundant large temporary stack copies and initializations.
+fn forward_noescape_slot_copies(
+    func: &mut Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    origins: &EscapeAndOrigins,
+    ptr_bytes: u32,
+) -> bool {
+    let num_slots = func.slots.len();
+    if num_slots == 0 {
+        return false;
+    }
+
+    let escapes = &origins.escapes;
+    let val_slots = &origins.val_slots;
+    let exact_slot = &origins.exact_slot;
+
+    // Reuse one `slot_content` table across blocks, resetting only dirty entries.
+    let mut slot_content: Vec<Option<SlotContent>> = vec![None; num_slots];
+    let mut dirty_slots: Vec<usize> = Vec::new();
+    let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
+    let mut dead_roundtrips: Vec<InstId> = Vec::new();
+    let mut changed = false;
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        // Fast pre-check: forwarding requires at least 2 copy/memset ops in the same block
+        // (at least one `Memcpy`/`Memmove` as consumer).
+        let mut copy_count = 0u32;
+        let mut has_memset = false;
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            match func.insts[cur.index()].op {
+                Opcode::Memset => has_memset = true,
+                Opcode::Memcpy | Opcode::Memmove => copy_count += 1,
+                _ => {}
+            }
+            if copy_count >= 2 || (has_memset && copy_count >= 1) {
+                break;
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        if !(copy_count >= 2 || (has_memset && copy_count >= 1)) {
+            continue;
+        }
+
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            let iid = cur;
+            cur = func.inst_links[iid.index()].next;
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+
+            match inst.op {
+                Opcode::AddrOfSlot
+                | Opcode::PtrOffset
+                | Opcode::Bitcast
+                | Opcode::Select
+                | Opcode::Phi
                 | Opcode::ICmp
                 | Opcode::Load => {}
                 Opcode::LifetimeStart | Opcode::LifetimeEnd => {
                     if let Some(&raw) = ops.first() {
                         let s = SlotId::new(raw);
                         if s.index() < num_slots {
-                            slot_fill[s.index()] = None;
+                            slot_content[s.index()] = None;
+                        }
+                        for &si in &dirty_slots {
+                            if let Some(SlotContent::Copy { src, .. }) = slot_content[si]
+                                && val_slots.contains(src.index(), s)
+                            {
+                                slot_content[si] = None;
+                            }
                         }
                     }
                 }
                 Opcode::Store => {
-                    if let Some(&dst) = ops.first() {
-                        invalidate_val(&mut slot_fill, ValueId::new(dst));
+                    if let Some(&dst_raw) = ops.first() {
+                        let dst = ValueId::new(dst_raw);
+                        let sz = ops
+                            .get(1)
+                            .and_then(|&v| func.value_type(ValueId::new(v)))
+                            .and_then(|t| t.byte_size(ptr_bytes))
+                            .map_or(0, u64::from);
+                        invalidate_written_slot_content(
+                            func,
+                            module,
+                            escapes,
+                            val_slots,
+                            &mut slot_content,
+                            &dirty_slots,
+                            &mut decomp_cache,
+                            dst,
+                            sz,
+                        );
                     }
                 }
                 Opcode::Memset => {
@@ -223,20 +752,35 @@ fn forward_noescape_slot_memsets(func: &mut Function, origins: &EscapeAndOrigins
                         let dst = ValueId::new(ops[0]);
                         let byte_v = ValueId::new(ops[1]);
                         let len_v = ValueId::new(ops[2]);
-                        invalidate_val(&mut slot_fill, dst);
+                        let len_u64 = const_int_of(func, len_v)
+                            .and_then(|(c, _)| u64::try_from(c).ok());
+                        invalidate_written_slot_content(
+                            func,
+                            module,
+                            escapes,
+                            val_slots,
+                            &mut slot_content,
+                            &dirty_slots,
+                            &mut decomp_cache,
+                            dst,
+                            len_u64.unwrap_or(0),
+                        );
                         if !inst.flags.contains(InstFlags::VOLATILE)
                             && dst.is_valid()
                             && let Some(s) = exact_slot.get(dst.index()).copied().flatten()
                             && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
-                            && let Some((len_c, _)) = const_int_of(func, len_v)
+                            && let Some(len_c) = len_u64
                             && let slot_sz = u64::from(func.slots[s.index()].size)
                             && slot_sz > 0
-                            && len_c == u128::from(slot_sz)
+                            && len_c == slot_sz
                         {
-                            if slot_fill[s.index()].is_none() {
+                            if slot_content[s.index()].is_none() {
                                 dirty_slots.push(s.index());
                             }
-                            slot_fill[s.index()] = Some((byte_v, slot_sz));
+                            slot_content[s.index()] = Some(SlotContent::Fill {
+                                byte: byte_v,
+                                sz: slot_sz,
+                            });
                         }
                     }
                 }
@@ -245,49 +789,514 @@ fn forward_noescape_slot_memsets(func: &mut Function, origins: &EscapeAndOrigins
                         let dst = ValueId::new(ops[0]);
                         let src = ValueId::new(ops[1]);
                         let len_v = ValueId::new(ops[2]);
-                        let mut forwarded: Option<(ValueId, u64)> = None;
+                        let cur_align = ops[3];
+                        let len_u64 = const_int_of(func, len_v)
+                            .and_then(|(c, _)| u64::try_from(c).ok());
+                        let mut forwarded: Option<SlotContent> = None;
+                        let mut deleted_roundtrip = false;
+
                         if !inst.flags.contains(InstFlags::VOLATILE)
                             && src.is_valid()
                             && dst.is_valid()
                             && let Some(src_s) = exact_slot.get(src.index()).copied().flatten()
                             && escapes.get(src_s.index()).copied() == Some(EscapeKind::NoEscape)
-                            && let Some((fill_byte, fill_sz)) = slot_fill[src_s.index()]
-                            && !val_slots.contains(dst.index(), src_s)
-                            && const_int_of(func, len_v)
-                                .is_some_and(|(len_c, _)| len_c == u128::from(fill_sz))
+                            && let Some(content) = slot_content[src_s.index()]
+                            && let Some(len_c) = len_u64
                         {
-                            let op_idx = inst.ops_start as usize + 1;
-                            func.insts[iid.index()].op = Opcode::Memset;
-                            func.operand_pool[op_idx] = fill_byte.raw();
-                            changed = true;
-                            forwarded = Some((fill_byte, fill_sz));
+                            match content {
+                                SlotContent::Fill { byte, sz }
+                                    if len_c == sz && !val_slots.contains(dst.index(), src_s) =>
+                                {
+                                    let op_idx = inst.ops_start as usize + 1;
+                                    func.insts[iid.index()].op = Opcode::Memset;
+                                    func.operand_pool[op_idx] = byte.raw();
+                                    changed = true;
+                                    forwarded = Some(SlotContent::Fill { byte, sz });
+                                }
+                                SlotContent::Copy {
+                                    src: orig_src,
+                                    sz,
+                                    align: orig_align,
+                                    src_readonly,
+                                } if len_c == sz => {
+                                    let _ = ensure_decomp(&mut decomp_cache, func, module, dst);
+                                    let _ =
+                                        ensure_decomp(&mut decomp_cache, func, module, orig_src);
+                                    let al = alias_cached(
+                                        func,
+                                        module,
+                                        escapes,
+                                        &decomp_cache,
+                                        dst,
+                                        sz,
+                                        orig_src,
+                                        sz,
+                                    );
+                                    if al == AliasResult::MustAlias {
+                                        // Redundant roundtrip: `orig -> s -> orig`.
+                                        dead_roundtrips.push(iid);
+                                        deleted_roundtrip = true;
+                                        changed = true;
+                                    } else if al == AliasResult::NoAlias {
+                                        // Forward chain: `orig -> s -> dst` => `orig -> dst`.
+                                        let new_align = cur_align.min(orig_align).max(1);
+                                        let base_idx = inst.ops_start as usize;
+                                        func.operand_pool[base_idx + 1] = orig_src.raw();
+                                        func.operand_pool[base_idx + 3] = new_align;
+                                        changed = true;
+                                        forwarded = Some(SlotContent::Copy {
+                                            src: orig_src,
+                                            sz,
+                                            align: new_align,
+                                            src_readonly,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                        invalidate_val(&mut slot_fill, dst);
-                        if let Some((fill_byte, fill_sz)) = forwarded
+
+                        if deleted_roundtrip {
+                            continue;
+                        }
+
+                        invalidate_written_slot_content(
+                            func,
+                            module,
+                            escapes,
+                            val_slots,
+                            &mut slot_content,
+                            &dirty_slots,
+                            &mut decomp_cache,
+                            dst,
+                            len_u64.unwrap_or(0),
+                        );
+
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && dst.is_valid()
                             && let Some(dst_s) = exact_slot.get(dst.index()).copied().flatten()
                             && escapes.get(dst_s.index()).copied() == Some(EscapeKind::NoEscape)
-                            && u64::from(func.slots[dst_s.index()].size) == fill_sz
+                            && let Some(len_c) = len_u64
+                            && let dst_sz = u64::from(func.slots[dst_s.index()].size)
+                            && dst_sz > 0
+                            && len_c == dst_sz
                         {
-                            if slot_fill[dst_s.index()].is_none() {
-                                dirty_slots.push(dst_s.index());
+                            let new_content = if let Some(fc) = forwarded {
+                                Some(fc)
+                            } else if src.is_valid() && !val_slots.contains(src.index(), dst_s) {
+                                let src_readonly = func.value_meta(src).is_some_and(|m| {
+                                    m.flags.contains(ValueFlags::IS_PARAM)
+                                        && m.flags.contains(ValueFlags::NO_ALIAS)
+                                        && m.flags.contains(ValueFlags::READ_ONLY)
+                                });
+                                Some(SlotContent::Copy {
+                                    src,
+                                    sz: dst_sz,
+                                    align: cur_align,
+                                    src_readonly,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(nc) = new_content {
+                                if slot_content[dst_s.index()].is_none() {
+                                    dirty_slots.push(dst_s.index());
+                                }
+                                slot_content[dst_s.index()] = Some(nc);
                             }
-                            slot_fill[dst_s.index()] = Some((fill_byte, fill_sz));
                         }
                     }
                 }
                 _ => {
-                    for_each_inst_value_use(func, &inst, |v| {
-                        invalidate_val(&mut slot_fill, v);
-                    });
+                    let eff = classify_inst_effect(func, &inst, effects);
+                    if !matches!(eff, EffectKind::Pure | EffectKind::ReadOnly) {
+                        for_each_inst_value_use(func, &inst, |v| {
+                            if v.is_valid() {
+                                val_slots.for_each_slot(v.index(), |s| {
+                                    slot_content[s.index()] = None;
+                                });
+                            }
+                        });
+                        for &si in &dirty_slots {
+                            if let Some(SlotContent::Copy {
+                                src_readonly: false,
+                                ..
+                            }) = slot_content[si]
+                            {
+                                slot_content[si] = None;
+                            }
+                        }
+                    }
                 }
             }
         }
 
         for idx in dirty_slots.drain(..) {
-            slot_fill[idx] = None;
+            slot_content[idx] = None;
         }
         let _ = bb;
     }
+
+    if !dead_roundtrips.is_empty() {
+        unlink_insts_batch(func, &dead_roundtrips);
+    }
+    changed
+}
+
+/// Direct `sret` NRVO: when a function's `noalias` hidden struct-return (`sret`) parameter
+/// has a single use across the entire function — a non-volatile full-slot
+/// `Memcpy`/`Memmove(sret, slot_addr(S), S.size, align)` immediately preceding the sole
+/// `Return` — construct `S` directly in `sret` and eliminate the local slot and copy.
+fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> bool {
+    let Some(sret_idx) = func.sig.sret_index() else {
+        return false;
+    };
+    let Some(&sret_val) = func.params.get(sret_idx) else {
+        return false;
+    };
+    let Some(sret_meta) = func.value_meta(sret_val) else {
+        return false;
+    };
+    if sret_meta.ty != TypeId::PTR || !sret_meta.flags.contains(ValueFlags::NO_ALIAS) {
+        return false;
+    }
+
+    let mut ret_bb: Option<BlockId> = None;
+    let mut sret_use: Option<(BlockId, InstId)> = None;
+    let mut sret_use_count = 0usize;
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Return {
+                if ret_bb.is_some() {
+                    return false;
+                }
+                ret_bb = Some(bb);
+            }
+            let mut uses_sret = false;
+            for_each_inst_value_use(func, &inst, |u| {
+                if u == sret_val {
+                    uses_sret = true;
+                }
+            });
+            if uses_sret {
+                sret_use_count += 1;
+                if sret_use_count > 1 {
+                    return false;
+                }
+                sret_use = Some((bb, iid));
+            }
+        }
+    }
+
+    let (Some(ret_bb), Some((copy_bb, copy_iid))) = (ret_bb, sret_use) else {
+        return false;
+    };
+    if copy_bb != ret_bb {
+        return false;
+    }
+
+    let copy_inst = func.insts[copy_iid.index()];
+    if !matches!(copy_inst.op, Opcode::Memcpy | Opcode::Memmove)
+        || copy_inst.flags.contains(InstFlags::VOLATILE)
+    {
+        return false;
+    }
+    let ops = func.inst_raw_operands(&copy_inst);
+    if ops.len() < 4 || ValueId::new(ops[0]) != sret_val {
+        return false;
+    }
+    let src = ValueId::new(ops[1]);
+    let len_v = ValueId::new(ops[2]);
+    let copy_align = ops[3];
+    let Some(slot) = origins.exact_slot.get(src.index()).copied().flatten() else {
+        return false;
+    };
+    if origins.escapes.get(slot.index()).copied() == Some(EscapeKind::GlobalEscape) {
+        return false;
+    }
+    let slot_meta = &func.slots[slot.index()];
+    if slot_meta.size == 0 || copy_align < slot_meta.align {
+        return false;
+    }
+    if !const_int_of(func, len_v).is_some_and(|(c, _)| c == u128::from(slot_meta.size)) {
+        return false;
+    }
+
+    // Ensure nothing after `copy_iid` in `ret_bb` can access memory, trap, or call.
+    let mut cur = func.inst_links[copy_iid.index()].next;
+    while cur.is_valid() {
+        let post_inst = func.insts[cur.index()];
+        if !matches!(
+            post_inst.op,
+            Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::Return
+        ) && classify_inst_effect(func, &post_inst, None) != EffectKind::Pure
+        {
+            return false;
+        }
+        cur = func.inst_links[cur.index()].next;
+    }
+
+    // Replace every `AddrOfSlot(slot)` with `sret_val` and remove the copy + slot lifetimes.
+    let mut slot_addrs: Vec<(InstId, ValueId)> = Vec::new();
+    let mut dead_insts: Vec<InstId> = vec![copy_iid];
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::AddrOfSlot => {
+                    if func.inst_raw_operands(&inst).first().copied() == Some(slot.raw()) {
+                        slot_addrs.push((iid, inst.result));
+                    }
+                }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    if func.inst_raw_operands(&inst).first().copied() == Some(slot.raw()) {
+                        dead_insts.push(iid);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if slot_addrs.is_empty() {
+        return false;
+    }
+
+    unlink_insts_batch(func, &dead_insts);
+    let mut addr_iids: Vec<InstId> = Vec::with_capacity(slot_addrs.len());
+    for (aid, aval) in slot_addrs {
+        replace_all_uses_with(func, aval, sret_val);
+        addr_iids.push(aid);
+    }
+    unlink_insts_batch(func, &addr_iids);
+    true
+}
+
+/// Returns `true` if `inst` touches `slot` beyond pure pointer derivation or lifetime markers.
+#[inline]
+fn inst_uses_slot_real(func: &Function, inst: &wz_ir::Inst, origins: &EscapeAndOrigins, slot: SlotId) -> bool {
+    if matches!(
+        inst.op,
+        Opcode::AddrOfSlot
+            | Opcode::PtrOffset
+            | Opcode::Bitcast
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd
+    ) {
+        return false;
+    }
+    let mut hit = false;
+    for_each_inst_value_use(func, inst, |v| {
+        if !hit && v.is_valid() && origins.val_slots.contains(v.index(), slot) {
+            hit = true;
+        }
+    });
+    hit
+}
+
+/// Local slot-to-slot NRVO: eliminates large (`>= 32B`) full-slot `Memcpy`/`Memmove(dst_s, src_s, sz)`
+/// when `src_s` and `dst_s` have strictly sequential, non-overlapping lifetimes proved by CFG
+/// reachability (`dst_s` is never used on any path from entry before or bypassing `copy_iid`, and
+/// `src_s` is never used after `copy_iid` or on any backedge looping through `copy_iid`).
+fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) -> bool {
+    if func.slots.len() < 2 || func.blocks.is_empty() {
+        return false;
+    }
+
+    let mut candidates: Vec<(BlockId, InstId, SlotId, SlotId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if !matches!(inst.op, Opcode::Memcpy | Opcode::Memmove)
+                || inst.flags.contains(InstFlags::VOLATILE)
+            {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 4 {
+                continue;
+            }
+            let dst = ValueId::new(ops[0]);
+            let src = ValueId::new(ops[1]);
+            let len_v = ValueId::new(ops[2]);
+            let (Some(dst_s), Some(src_s)) = (
+                origins.exact_slot.get(dst.index()).copied().flatten(),
+                origins.exact_slot.get(src.index()).copied().flatten(),
+            ) else {
+                continue;
+            };
+            if dst_s == src_s {
+                continue;
+            }
+            if origins.escapes.get(src_s.index()).copied() == Some(EscapeKind::GlobalEscape) {
+                continue;
+            }
+            let src_meta = &func.slots[src_s.index()];
+            let dst_meta = &func.slots[dst_s.index()];
+            if src_meta.size < 32
+                || src_meta.size != dst_meta.size
+                || dst_meta.align < src_meta.align
+            {
+                continue;
+            }
+            if !const_int_of(func, len_v).is_some_and(|(c, _)| c == u128::from(src_meta.size)) {
+                continue;
+            }
+            candidates.push((bb, iid, src_s, dst_s));
+            if candidates.len() >= 32 {
+                break;
+            }
+        }
+        if candidates.len() >= 32 {
+            break;
+        }
+    }
+
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let num_blocks = func.blocks.len();
+    let mut touched_slots: FxHashSet<SlotId> = FxHashSet::default();
+    let mut visited = vec![false; num_blocks];
+    let mut queue: VecDeque<BlockId> = VecDeque::new();
+    let mut changed = false;
+
+    for (copy_bb, copy_iid, src_s, dst_s) in candidates {
+        if touched_slots.contains(&src_s) || touched_slots.contains(&dst_s) {
+            continue;
+        }
+        if !func.inst_links[copy_iid.index()].block.is_valid() {
+            continue;
+        }
+
+        // Check 1: No real use of `dst_s` anywhere reachable from `bb0` before or bypassing `copy_iid`.
+        visited.fill(false);
+        queue.clear();
+        let entry = BlockId::new(0);
+        visited[entry.index()] = true;
+        queue.push_back(entry);
+        let mut copy_bb_reachable = false;
+        let mut dst_used_before = false;
+
+        while let Some(b) = queue.pop_front() {
+            if b == copy_bb {
+                copy_bb_reachable = true;
+                for iid in func.block_insts(b) {
+                    if iid == copy_iid {
+                        break;
+                    }
+                    if inst_uses_slot_real(func, &func.insts[iid.index()], origins, dst_s) {
+                        dst_used_before = true;
+                        break;
+                    }
+                }
+                if dst_used_before {
+                    break;
+                }
+                // Do not traverse past `copy_bb` (all accesses after `copy_iid` are allowed).
+                continue;
+            }
+            for iid in func.block_insts(b) {
+                if inst_uses_slot_real(func, &func.insts[iid.index()], origins, dst_s) {
+                    dst_used_before = true;
+                    break;
+                }
+            }
+            if dst_used_before {
+                break;
+            }
+            for &succ in func.block_succs(b) {
+                if !visited[succ.index()] {
+                    visited[succ.index()] = true;
+                    queue.push_back(succ);
+                }
+            }
+        }
+        if !copy_bb_reachable || dst_used_before {
+            continue;
+        }
+
+        // Check 2: No real use of `src_s` after `copy_iid` in `copy_bb` or in any block
+        // reachable from `copy_bb`'s successors (including `copy_bb` itself if in a loop!).
+        let mut src_used_after = false;
+        let mut cur = func.inst_links[copy_iid.index()].next;
+        while cur.is_valid() {
+            if inst_uses_slot_real(func, &func.insts[cur.index()], origins, src_s) {
+                src_used_after = true;
+                break;
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        if src_used_after {
+            continue;
+        }
+
+        visited.fill(false);
+        queue.clear();
+        for &succ in func.block_succs(copy_bb) {
+            if !visited[succ.index()] {
+                visited[succ.index()] = true;
+                queue.push_back(succ);
+            }
+        }
+        while let Some(b) = queue.pop_front() {
+            for iid in func.block_insts(b) {
+                if inst_uses_slot_real(func, &func.insts[iid.index()], origins, src_s) {
+                    src_used_after = true;
+                    break;
+                }
+            }
+            if src_used_after {
+                break;
+            }
+            for &succ in func.block_succs(b) {
+                if !visited[succ.index()] {
+                    visited[succ.index()] = true;
+                    queue.push_back(succ);
+                }
+            }
+        }
+        if src_used_after {
+            continue;
+        }
+
+        // Rewrite every `AddrOfSlot(src_s)` to `AddrOfSlot(dst_s)`, remove the copy and
+        // lifetime markers for both slots (widening `dst_s`'s lifetime cleanly).
+        let mut dead_insts: Vec<InstId> = vec![copy_iid];
+        let mut addr_pool_indices: Vec<usize> = Vec::new();
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                match inst.op {
+                    Opcode::AddrOfSlot => {
+                        if func.inst_raw_operands(&inst).first().copied() == Some(src_s.raw()) {
+                            addr_pool_indices.push(inst.ops_start as usize);
+                        }
+                    }
+                    Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                        if let Some(&raw) = func.inst_raw_operands(&inst).first()
+                            && (raw == src_s.raw() || raw == dst_s.raw())
+                        {
+                            dead_insts.push(iid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for idx in addr_pool_indices {
+            func.operand_pool[idx] = dst_s.raw();
+        }
+        unlink_insts_batch(func, &dead_insts);
+        touched_slots.insert(src_s);
+        touched_slots.insert(dst_s);
+        changed = true;
+    }
+
     changed
 }
 
@@ -342,6 +1351,9 @@ fn eliminate_unread_noescape_slot_stores(
     let mut slot_writers: Vec<Vec<u32>> = vec![Vec::new(); num_slots];
 
     for &iid in live_insts {
+        if !func.inst_links[iid.index()].block.is_valid() {
+            continue;
+        }
         let inst = func.insts[iid.index()];
         let ops = func.inst_raw_operands(&inst);
         match inst.op {
@@ -441,11 +1453,11 @@ fn eliminate_unread_noescape_slot_stores(
                         && dst.index() < num_vals
                         && !may_be_non_slot[dst.index()]
                         && !val_slots.is_empty(dst.index())
-                        && src.is_valid()
-                        && src.index() < num_vals
-                        && !may_be_non_slot[src.index()]
-                        && !val_slots.is_empty(src.index())
                     {
+                        let read_val = (src.is_valid()
+                            && src.index() < num_vals
+                            && !val_slots.is_empty(src.index()))
+                        .then_some(src);
                         let w_idx = candidates.len() as u32;
                         val_slots.for_each_slot(dst.index(), |s| {
                             slot_writers[s.index()].push(w_idx);
@@ -453,7 +1465,7 @@ fn eliminate_unread_noescape_slot_stores(
                         candidates.push(CandidateWrite {
                             iid,
                             dst_val: dst,
-                            read_val: Some(src),
+                            read_val,
                             remaining_read_dst_slots: 0,
                             dead: false,
                         });
@@ -1737,5 +2749,171 @@ mod tests {
         }
         assert_eq!(dead_markers, 0, "orphaned lifetimes for dead slot must be swept");
         assert_eq!(live_markers, 2, "lifetimes for live slot must be preserved");
+    }
+
+    #[test]
+    fn dse_forwards_noescape_memcpy_chain_and_deletes_roundtrip() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "copy_chain_and_roundtrip",
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let tmp1 = fb.create_slot(64, 8);
+            let tmp2 = fb.create_slot(64, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let dst = fb.param(0);
+            let src = fb.param(1);
+            let sz = fb.const_int(TypeId::I64, 64);
+            let p1 = fb.addr_of_slot(tmp1);
+            let p2 = fb.addr_of_slot(tmp2);
+            // Chain: src -> tmp1 -> dst
+            fb.memcpy(p1, src, sz, 8, false);
+            fb.memcpy(dst, p1, sz, 8, false);
+            // Roundtrip: dst -> tmp2 -> dst (must be deleted completely)
+            fb.memcpy(p2, dst, sz, 8, false);
+            fb.memcpy(dst, p2, sz, 8, false);
+            let v = fb.load(dst, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let f_mut = mb.module_mut().defined_func_mut(fid).unwrap();
+        f_mut.values[0].flags = f_mut.values[0].flags.union(ValueFlags::NO_ALIAS);
+        f_mut.values[1].flags = f_mut.values[1]
+            .flags
+            .union(ValueFlags::NO_ALIAS)
+            .union(ValueFlags::READ_ONLY);
+
+        let entry = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(entry);
+            let s_in = fb.create_slot(64, 8);
+            let s_out = fb.create_slot(64, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let pin = fb.addr_of_slot(s_in);
+            let pout = fb.addr_of_slot(s_out);
+            let c99 = fb.const_int(TypeId::I64, 99);
+            let z = fb.const_int(TypeId::I8, 0);
+            let sz = fb.const_int(TypeId::I64, 64);
+            fb.memset(pin, z, sz, 8, false);
+            fb.store(pin, c99, 8);
+            let r = fb.call(fid, &[pout, pin], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            entry,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+        let f = after.defined_func(fid).unwrap();
+        let copies = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Memcpy)
+            .count();
+        assert_eq!(copies, 1, "chain + roundtrip must collapse to a single direct memcpy");
+    }
+
+    #[test]
+    fn dse_sret_nrvo_and_slot_to_slot_nrvo_eliminate_large_copies() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let callee = mb.declare_function(
+            "build_struct_sret",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(callee);
+            let local = fb.create_slot(128, 8);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let sret = fb.param(0);
+            let val = fb.param(1);
+            let lp = fb.addr_of_slot(local);
+            let z = fb.const_int(TypeId::I8, 0);
+            let sz = fb.const_int(TypeId::I64, 128);
+            fb.lifetime_start(local);
+            fb.memset(lp, z, sz, 8, false);
+            fb.store(lp, val, 8);
+            fb.memcpy(sret, lp, sz, 8, false);
+            fb.lifetime_end(local);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        {
+            let f_mut = mb.module_mut().defined_func_mut(callee).unwrap();
+            f_mut.sig = f_mut
+                .sig
+                .clone()
+                .with_param_attrs(vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN]);
+            f_mut.values[0].flags = f_mut.values[0].flags.union(ValueFlags::NO_ALIAS);
+        }
+
+        let caller = mb.declare_function("entry", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(caller);
+            let out_sret = fb.create_slot(128, 8);
+            let tmp = fb.create_slot(128, 8);
+            let dst = fb.create_slot(128, 8);
+            let bb0 = fb.create_block();
+            let bb1 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let sp = fb.addr_of_slot(out_sret);
+            let tp = fb.addr_of_slot(tmp);
+            let dp = fb.addr_of_slot(dst);
+            let c123 = fb.const_int(TypeId::I64, 123);
+            let z = fb.const_int(TypeId::I8, 0);
+            let sz = fb.const_int(TypeId::I64, 128);
+            fb.call(callee, &[sp, c123], TypeId::VOID, None, None);
+            let from_callee = fb.load(sp, TypeId::I64, 8);
+            fb.memset(tp, z, sz, 8, false);
+            fb.store(tp, from_callee, 8);
+            fb.memcpy(dp, tp, sz, 8, false);
+            fb.jump(bb1);
+
+            fb.switch_to_block(bb1);
+            let v = fb.load(dp, TypeId::I64, 8);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let after = diff_check_pass(
+            &module,
+            &DseAdcePass,
+            caller,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .expect("diff_check_pass must pass");
+        let f_callee = after.defined_func(callee).unwrap();
+        assert!(
+            !f_callee
+                .block_insts(BlockId::new(0))
+                .any(|iid| f_callee.insts[iid.index()].op == Opcode::Memcpy),
+            "sret NRVO must eliminate the final memcpy in callee"
+        );
+        let f_caller = after.defined_func(caller).unwrap();
+        assert!(
+            !f_caller
+                .block_insts(BlockId::new(0))
+                .any(|iid| f_caller.insts[iid.index()].op == Opcode::Memcpy),
+            "slot-to-slot NRVO must eliminate the disjoint 128-byte memcpy in caller"
+        );
     }
 }

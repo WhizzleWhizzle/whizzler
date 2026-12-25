@@ -458,12 +458,21 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             .max_by_key(|&s| {
                 let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
                 let in_loop = cur_depth > 0 && blocks[s].loop_depth >= cur_depth;
+                // For an unweighted triangle `cur -> {arm, merge}` where `arm` is a
+                // single-predecessor block jumping straight to `merge`, place `arm`
+                // inline before `merge` so the `arm` path executes with 0 taken branches
+                // and eliminates `arm`'s trailing unconditional `b merge`.
+                let is_triangle_arm = blocks[s].preds.len() == 1
+                    && blocks[s].succs.len() == 1
+                    && blocks[s].succs[0] != cur as u32
+                    && blocks[cur].succs.contains(&blocks[s].succs[0]);
                 (
                     !blocks[s].cold,
                     w,
                     in_loop,
                     !is_leaf_exit(s),
                     blocks[s].loop_depth,
+                    is_triangle_arm,
                     std::cmp::Reverse(s),
                 )
             });

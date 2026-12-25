@@ -10,8 +10,8 @@ use wz_ir::{
 
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, insert_const_int_before, mask_bits,
-    read_immutable_rodata_le, read_immutable_rodata_le_at, resolve_immutable_rodata_slice,
-    sign_extend_bits,
+    match_immutable_rodata_identity_byte_load, read_immutable_rodata_le,
+    read_immutable_rodata_le_at, resolve_immutable_rodata_slice, sign_extend_bits,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -475,6 +475,11 @@ enum Action {
         new_pred: ICmpPred,
         new_t: ValueId,
         new_f: ValueId,
+    },
+    RewriteSelect {
+        cond: ValueId,
+        t_val: ValueId,
+        f_val: ValueId,
     },
 }
 
@@ -966,7 +971,7 @@ impl FunctionPass for InstCombinePass {
                         op_ty,
                     } => {
                         let cval = insert_const_int_before(func, iid, op_ty, rhs_const);
-                        if *kb_computed {
+                        if *kb_computed && op_ty.is_int() {
                             kb_storage.set_const(cval, rhs_const, op_ty);
                         }
                         let (ops_start, ops_len) = func.push_operands(&[lhs.raw(), cval.raw()]);
@@ -1163,6 +1168,27 @@ impl FunctionPass for InstCombinePass {
                         slot.ops_start = ops_start;
                         slot.ops_len = ops_len;
                         record_user(u, bc_val, iid);
+                        push_dirty(iid, next_dirty, dirty_stamp);
+                        if inst.result.is_valid() && inst.result.index() < u.len() {
+                            for &u_iid in &u[inst.result.index()] {
+                                if func.inst_links[u_iid.index()].block.is_valid() {
+                                    push_dirty(u_iid, next_dirty, dirty_stamp);
+                                }
+                            }
+                        }
+                    }
+                    Action::RewriteSelect { cond, t_val, f_val } => {
+                        let (ops_start, ops_len) =
+                            func.push_operands(&[cond.raw(), t_val.raw(), f_val.raw()]);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.op = Opcode::Select;
+                        slot.flags = InstFlags::NONE;
+                        slot.aux = 0;
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                        record_user(u, cond, iid);
+                        record_user(u, t_val, iid);
+                        record_user(u, f_val, iid);
                         push_dirty(iid, next_dirty, dirty_stamp);
                         if inst.result.is_valid() && inst.result.index() < u.len() {
                             for &u_iid in &u[inst.result.index()] {
@@ -2044,11 +2070,27 @@ fn try_combine_inst(
                 _ => return None,
             };
             let ptr = ValueId::new(ops[0]);
-            let mut val = read_immutable_rodata_le(func, m, ptr, byte_len)?;
-            if res_ty == TypeId::I1 {
-                val &= 1;
+            if let Some(mut val) = read_immutable_rodata_le(func, m, ptr, byte_len) {
+                if res_ty == TypeId::I1 {
+                    val &= 1;
+                }
+                return Some(Action::ReplaceWithConst(res_ty, val));
             }
-            Some(Action::ReplaceWithConst(res_ty, val))
+            if res_ty == TypeId::I8
+                && let Some(idx_v) = match_immutable_rodata_identity_byte_load(func, m, ptr)
+            {
+                let idx_ty = func.value_type(idx_v)?;
+                if idx_ty == TypeId::I8 {
+                    return Some(Action::ReplaceWithValue(idx_v));
+                }
+                if idx_ty.int_bits().is_some_and(|b| b > 8) {
+                    return Some(Action::RewriteUnary {
+                        op: Opcode::Trunc,
+                        src: idx_v,
+                    });
+                }
+            }
+            None
         }
         Opcode::Mul if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;
@@ -2812,6 +2854,32 @@ fn try_combine_inst(
                 return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
             }
 
+            // Pointer-width null check through `PtrToInt`:
+            // `ICmp(Eq|Ne, PtrToInt(p), 0)` -> `ICmp(Eq|Ne, p, null)`.
+            // Drops dead `PtrToInt` ops from Rust `Option<&T>` / `Option<&mut T>` niche checks so
+            // escape analysis keeps the underlying `StackSlot` `NoEscape` (unlocking SROA & NRVO).
+            if op_ty == ptr_int_ty && matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+                let ptr_zero = |cand: ValueId, other: ValueId| -> Option<ValueId> {
+                    if !const_int_of(func, other).is_some_and(|(c, _)| c == 0) {
+                        return None;
+                    }
+                    let def = defining_inst(func, cand)?;
+                    if def.op != Opcode::PtrToInt {
+                        return None;
+                    }
+                    let p = ValueId::new(*func.inst_raw_operands(&def).first()?);
+                    (func.value_type(p) == Some(TypeId::PTR)).then_some(p)
+                };
+                if let Some(p) = ptr_zero(a, b).or_else(|| ptr_zero(b, a)) {
+                    return Some(Action::RewriteICmpConst {
+                        pred,
+                        lhs: p,
+                        rhs_const: 0,
+                        op_ty: TypeId::PTR,
+                    });
+                }
+            }
+
             fn match_sub_operands(
                 func: &Function,
                 op_ty: TypeId,
@@ -2914,6 +2982,96 @@ fn try_combine_inst(
                             TypeId::I1,
                             u128::from(pred == ICmpPred::Ne),
                         ));
+                    }
+                    // `ICmp(Eq|Ne, Select(cond, arm_t, C), C)` where `cond` is an unsigned
+                    // upper bound proving `arm_t != C` (e.g. `cond = ICmp(Ult, x, 6)` and
+                    // `arm_t` is `x`/`Trunc(x)`/`ZExt(x)` with `C == 0xff >= 6`, Rust's
+                    // `Option<Enum>` niche check): `Eq` folds to `Not(cond)`, `Ne` to `cond`.
+                    let match_niche_select_cmp = |sel_v: ValueId, c_v: ValueId| -> Option<Action> {
+                        let (c_val, _) = const_int_of(func, c_v)?;
+                        let c_masked = c_val & mask;
+                        let sdef = defining_inst(func, sel_v)?;
+                        if sdef.op != Opcode::Select {
+                            return None;
+                        }
+                        let sops = func.inst_raw_operands(&sdef);
+                        if sops.len() < 3 {
+                            return None;
+                        }
+                        let scond = ValueId::new(sops[0]);
+                        let st = ValueId::new(sops[1]);
+                        let sf = ValueId::new(sops[2]);
+                        let cdef = defining_inst(func, scond)?;
+                        if cdef.op != Opcode::ICmp {
+                            return None;
+                        }
+                        let cpred = ICmpPred::from_u16(cdef.aux)?;
+                        let cops = func.inst_raw_operands(&cdef);
+                        if cops.len() < 2 {
+                            return None;
+                        }
+                        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                        // Match `cl <u K` / `cl <=u (K-1)` (or swapped `K >u cr` / `(K-1) >=u cr`)
+                        // as well as inverted `cl >=u K` / `cl >u (K-1)` (`K <=u cr` / `(K-1) <u cr`).
+                        let (bounded_x, upper_excl, in_range_is_true) = match (
+                            cpred,
+                            const_int_of(func, cl),
+                            const_int_of(func, cr),
+                        ) {
+                            (ICmpPred::Ult, None, Some((k, _))) => (cl, k, true),
+                            (ICmpPred::Ule, None, Some((k, _))) => (cl, k.checked_add(1)?, true),
+                            (ICmpPred::Ugt, Some((k, _)), None) => (cr, k, true),
+                            (ICmpPred::Uge, Some((k, _)), None) => (cr, k.checked_add(1)?, true),
+                            (ICmpPred::Uge, None, Some((k, _))) => (cl, k, false),
+                            (ICmpPred::Ugt, None, Some((k, _))) => (cl, k.checked_add(1)?, false),
+                            (ICmpPred::Ule, Some((k, _)), None) => (cr, k, false),
+                            (ICmpPred::Ult, Some((k, _)), None) => (cr, k.checked_add(1)?, false),
+                            _ => return None,
+                        };
+                        if upper_excl > c_masked || upper_excl > mask {
+                            return None;
+                        }
+                        let (in_range_arm, niche_arm) =
+                            if in_range_is_true { (st, sf) } else { (sf, st) };
+                        // Check `niche_arm == C` and `in_range_arm` matches `bounded_x`
+                        // (either directly, via `Trunc`/`ZExt(bounded_x)`, or `bounded_x = ZExt(in_range_arm)`).
+                        if !const_int_of(func, niche_arm)
+                            .is_some_and(|(fc, _)| (fc & mask) == c_masked)
+                        {
+                            return None;
+                        }
+                        let arm_matches = in_range_arm == bounded_x
+                            || defining_inst(func, in_range_arm).is_some_and(|d| {
+                                matches!(d.op, Opcode::Trunc | Opcode::ZExt)
+                                    && func
+                                        .inst_raw_operands(&d)
+                                        .first()
+                                        .is_some_and(|&r| ValueId::new(r) == bounded_x)
+                            })
+                            || defining_inst(func, bounded_x).is_some_and(|d| {
+                                d.op == Opcode::ZExt
+                                    && func
+                                        .inst_raw_operands(&d)
+                                        .first()
+                                        .is_some_and(|&r| ValueId::new(r) == in_range_arm)
+                            });
+                        if !arm_matches {
+                            return None;
+                        }
+                        let returns_scond = (pred == ICmpPred::Ne) == in_range_is_true;
+                        if returns_scond {
+                            Some(Action::ReplaceWithValue(scond))
+                        } else {
+                            Some(Action::RewriteUnary {
+                                op: Opcode::Not,
+                                src: scond,
+                            })
+                        }
+                    };
+                    if let Some(act) =
+                        match_niche_select_cmp(a, b).or_else(|| match_niche_select_cmp(b, a))
+                    {
+                        return Some(act);
                     }
                     // `ICmp(Eq|Ne, SExt(x, wide), C)` -> `ICmp(Eq|Ne, x, C_narrow)` when `C` is
                     // an exact sign-extension of `C_narrow` (otherwise always false/true).
@@ -3270,6 +3428,45 @@ fn try_combine_inst(
                         });
                     }
                     _ => {}
+                }
+            }
+            // `Select(Not(c), t, f)` -> `Select(c, f, t)` and redundant nested selects on
+            // the same condition (`Select(c, Select(c, t2, _), f)` -> `Select(c, t2, f)`).
+            if let Some(cdef) = defining_inst(func, cond)
+                && cdef.op == Opcode::Not
+                && let Some(&inner_raw) = func.inst_raw_operands(&cdef).first()
+            {
+                let inner_c = ValueId::new(inner_raw);
+                if func.value_type(inner_c) == Some(TypeId::I1) {
+                    return Some(Action::RewriteSelect {
+                        cond: inner_c,
+                        t_val: f_val,
+                        f_val: t_val,
+                    });
+                }
+            }
+            if let Some(tdef) = defining_inst(func, t_val)
+                && tdef.op == Opcode::Select
+            {
+                let tops = func.inst_raw_operands(&tdef);
+                if tops.len() >= 3 && ValueId::new(tops[0]) == cond {
+                    return Some(Action::RewriteSelect {
+                        cond,
+                        t_val: ValueId::new(tops[1]),
+                        f_val,
+                    });
+                }
+            }
+            if let Some(fdef) = defining_inst(func, f_val)
+                && fdef.op == Opcode::Select
+            {
+                let fops = func.inst_raw_operands(&fdef);
+                if fops.len() >= 3 && ValueId::new(fops[0]) == cond {
+                    return Some(Action::RewriteSelect {
+                        cond,
+                        t_val,
+                        f_val: ValueId::new(fops[2]),
+                    });
                 }
             }
             // Redundant zero-select folds (`Select(x == 0, 0, x) -> x`, including `PtrToInt(p)`).

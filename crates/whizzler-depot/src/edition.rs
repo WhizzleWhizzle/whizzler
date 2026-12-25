@@ -125,8 +125,10 @@ pub fn claim_root_dir(root: &Path) -> DepotResult<()> {
     let written = (|| {
         let mut file = mint_owner_file(&temp)?;
         file.write_all(EDITION_TEXT.as_bytes())?;
-        file.sync_all()?;
         drop(file);
+        // Atomic write+rename without `F_FULLFSYNC` (`sync_all` costs ~4 ms on macOS):
+        // preserves 0600 + `O_NOFOLLOW`, and `inspect_root` validates exact 25-byte
+        // `EDITION_TEXT` and safely re-claims if the marker is missing.
         std::fs::rename(&temp, root.join(EDITION_MARKER))
     })();
     if let Err(e) = written {
@@ -164,7 +166,15 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::symlink_metadata(root.join(EDITION_MARKER)).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
+        // Re-claiming an already-ready root is a no-op and leaves no temp siblings.
+        claim_root_dir(&root).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(EDITION_MARKER)]);
     }
 
     #[test]

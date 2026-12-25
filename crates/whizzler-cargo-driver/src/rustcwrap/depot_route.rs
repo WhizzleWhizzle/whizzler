@@ -775,6 +775,14 @@ pub struct Harvest<'a> {
     pub compile_ms: u64,
 }
 
+/// Minimum combined output size (bytes) before `shelve_unit` fans output ingestion across
+/// OS threads. Below this threshold, sequential ingestion avoids thread-spawn overhead.
+const SHELVE_PARALLEL_MIN_BYTES: u64 = 512 * 1024;
+
+fn should_parallel_shelve(output_count: usize, total_bytes: u64) -> bool {
+    output_count >= 2 && total_bytes >= SHELVE_PARALLEL_MIN_BYTES
+}
+
 /// Output identities and total byte size of a newly stored unit.
 pub struct ShelvedUnit {
     pub identities: Vec<(PathBuf, HexKey)>,
@@ -815,8 +823,13 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
     } else {
         Vec::new()
     };
-    let ingest_one = |path: &PathBuf| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let output_metas: Vec<(&PathBuf, Metadata)> = harvest
+        .outputs
+        .iter()
+        .map(|path| std::fs::metadata(path).map(|meta| (path, meta)).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let total_bytes: u64 = output_metas.iter().fold(0u64, |acc, (_, meta)| acc.saturating_add(meta.len()));
+    let ingest_one = |(path, meta): (&PathBuf, &Metadata)| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
         // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
         // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
         // same single streaming pass that hashes and stores the object.
@@ -838,16 +851,15 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
             rel_path: rel_path.replace('\\', "/"),
             key: receipt.key,
             size: receipt.size,
-            executable: executable(&meta),
+            executable: executable(meta),
         };
         Ok((out, (path.clone(), receipt.key), receipt.size))
     };
-    let ingested: Vec<(UnitOutput, (PathBuf, HexKey), u64)> = if harvest.outputs.len() >= 2 {
+    let ingested: Vec<(UnitOutput, (PathBuf, HexKey), u64)> = if should_parallel_shelve(output_metas.len(), total_bytes) {
         std::thread::scope(|s| {
-            let handles: Vec<_> = harvest
-                .outputs
+            let handles: Vec<_> = output_metas
                 .iter()
-                .map(|path| s.spawn(|| ingest_one(path)))
+                .map(|(path, meta)| s.spawn(move || ingest_one((path, meta))))
                 .collect();
             handles
                 .into_iter()
@@ -855,7 +867,10 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
                 .collect::<Result<Vec<_>, _>>()
         })?
     } else {
-        harvest.outputs.iter().map(ingest_one).collect::<Result<Vec<_>, _>>()?
+        output_metas
+            .iter()
+            .map(|(path, meta)| ingest_one((path, meta)))
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut outputs = Vec::with_capacity(ingested.len());
     let mut identities = Vec::with_capacity(ingested.len());
@@ -1481,5 +1496,80 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shelve_unit_gates_thread_scope_on_output_bytes_threshold() {
+        assert!(!should_parallel_shelve(0, 0));
+        assert!(!should_parallel_shelve(1, SHELVE_PARALLEL_MIN_BYTES * 4));
+        assert!(!should_parallel_shelve(2, 0));
+        assert!(!should_parallel_shelve(2, SHELVE_PARALLEL_MIN_BYTES - 1));
+        assert!(should_parallel_shelve(2, SHELVE_PARALLEL_MIN_BYTES));
+        assert!(should_parallel_shelve(3, SHELVE_PARALLEL_MIN_BYTES + 1));
+
+        // End-to-end shelve_unit works identically on both sides of the 512 KiB threshold.
+        for (tag, payload_len) in [("small-seq", 2 * 1024usize), ("large-par", 300 * 1024usize)] {
+            let base = crate::chores::burrow::scratch_den(&format!("shelve-thresh-{tag}"));
+            let depot_root = base.join("depot");
+            whizzler_depot::claim_root_dir(&depot_root).unwrap();
+            let depot = Depot::at(depot_root);
+            let out_dir = base.join("out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let rlib = out_dir.join("libdemo-1.rlib");
+            let rmeta = out_dir.join("libdemo-1.rmeta");
+            let depinfo = out_dir.join("demo-1.d");
+            std::fs::write(&rlib, vec![b'R'; payload_len]).unwrap();
+            std::fs::write(&rmeta, vec![b'M'; payload_len]).unwrap();
+            let depinfo_text = format!("{}: src/lib.rs\n", depinfo.display());
+            std::fs::write(&depinfo, &depinfo_text).unwrap();
+
+            let handoff = read_handoff(&ConductorEnv::seeded_with([("__WHIZZLER_GEN_ENGINE".into(), "llvm".into())])).unwrap();
+            let words = vec![
+                "--crate-name".into(),
+                "demo".into(),
+                "src/lib.rs".into(),
+                "--crate-type".into(),
+                "lib".into(),
+                "--emit=dep-info,metadata,link".into(),
+                "--out-dir".into(),
+                out_dir.to_string_lossy().into_owned(),
+            ];
+            let line = read_rustc_line(words).unwrap();
+            let env = ConductorEnv::default();
+            let programs = [PathBuf::from("/nonexistent-wz/rustc")];
+            let job = UnitJob {
+                handoff: &handoff,
+                line: &line,
+                programs: &programs,
+                cwd: base.clone(),
+                base_env: &env,
+                dress: Default::default(),
+                relocation: Default::default(),
+                krate: "demo".into(),
+                engine: crate::keys::LLVM_ENGINE.into(),
+                rustc_id: "r1".into(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            let key = UnitKey { primary: whizzler_depot::hash_of_bytes(tag.as_bytes()), complete: true };
+            let variant = VariantFacts { inputs: Vec::new(), env: Vec::new(), settled: true };
+            let outputs = vec![rlib.clone(), rmeta.clone()];
+            let harvest = Harvest {
+                key: &key,
+                variant: &variant,
+                depinfo_path: &depinfo,
+                depinfo_text: &depinfo_text,
+                stderr: b"",
+                stdout: b"",
+                outputs: &outputs,
+                compile_ms: 5,
+            };
+            let shelved = shelve_unit(&depot, &job, &harvest).unwrap().expect("unit stored");
+            assert_eq!(shelved.bytes, (payload_len * 2) as u64);
+            assert_eq!(shelved.identities.len(), 2);
+            assert_eq!(shelved.identities[0], (rlib.clone(), digest_file(&rlib).unwrap().0));
+            assert_eq!(shelved.identities[1], (rmeta.clone(), digest_file(&rmeta).unwrap().0));
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

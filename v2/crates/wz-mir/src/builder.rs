@@ -401,7 +401,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             WzValue::Zst | WzValue::SlotAddr { .. } => false,
             WzValue::Agg(_) => true,
             WzValue::Ssa { ty, .. } => match ty {
-                WzType::Ir(ir) => ir.is_pair(),
+                WzType::Ir(ir) => ir.is_pair() || ir.is_multi(),
                 WzType::Agg(agg_id) => {
                     !matches!(st.agg_types[agg_id.0 as usize], AggTypeDef::Opaque { .. })
                 }
@@ -410,7 +410,8 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             WzValue::Const(cid) => match &st.consts[cid.0 as usize] {
                 ConstDef::Struct { .. } | ConstDef::SoftVec { .. } => true,
                 ConstDef::Zero(ty) | ConstDef::Undef(ty) | ConstDef::Poison(ty) => {
-                    matches!(ty, WzType::Agg(_)) || matches!(ty, WzType::Ir(ir) if ir.is_pair())
+                    matches!(ty, WzType::Agg(_))
+                        || matches!(ty, WzType::Ir(ir) if ir.is_pair() || ir.is_multi())
                 }
                 _ => false,
             },
@@ -424,7 +425,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         match v {
             WzValue::Zst | WzValue::SlotAddr { .. } => false,
             WzValue::Ssa { ty, .. } => match ty {
-                WzType::Ir(ir) => ir.is_pair(),
+                WzType::Ir(ir) => ir.is_pair() || ir.is_multi(),
                 WzType::Agg(_) => true,
                 WzType::Void => false,
             },
@@ -443,6 +444,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         if Self::is_undef_or_poison_value_in(st, func_id, v)
             && let WzType::Ir(ty) = st.val_ty_in(v)
             && !ty.is_pair()
+            && !ty.is_multi()
             && ty != TypeId::VOID
         {
             return Some(st.materialize_hoisted_const(func_id, HoistedConstKey::Zero(ty)));
@@ -472,6 +474,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 if func == self.func
                     && let WzType::Ir(ir_ty) = ty
                     && !ir_ty.is_pair()
+                    && !ir_ty.is_multi()
                     && ir_ty != TypeId::VOID
                 {
                     let mut st = self.cx.state.borrow_mut();
@@ -1089,31 +1092,52 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             }
             WzValue::Ssa { val: vid, ty, .. } => match ty {
                 WzType::Ir(ir) => {
-                    let (t0, t1) = ir.pair_elements()?;
-                    let mut st = self.cx.state.borrow_mut();
-                    let e0 = self
-                        .emit_val_in(
-                            &mut st,
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            t0,
-                            ValueFlags::NONE,
-                            &[vid.raw()],
-                            0,
-                        )
-                        .1;
-                    let e1 = self
-                        .emit_val_in(
-                            &mut st,
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            t1,
-                            ValueFlags::NONE,
-                            &[vid.raw()],
-                            1,
-                        )
-                        .1;
-                    Some((ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]))
+                    if let Some((t0, t1)) = ir.pair_elements() {
+                        let mut st = self.cx.state.borrow_mut();
+                        let e0 = self
+                            .emit_val_in(
+                                &mut st,
+                                Opcode::ExtractResult,
+                                InstFlags::NONE,
+                                t0,
+                                ValueFlags::NONE,
+                                &[vid.raw()],
+                                0,
+                            )
+                            .1;
+                        let e1 = self
+                            .emit_val_in(
+                                &mut st,
+                                Opcode::ExtractResult,
+                                InstFlags::NONE,
+                                t1,
+                                ValueFlags::NONE,
+                                &[vid.raw()],
+                                1,
+                            )
+                            .1;
+                        Some((ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]))
+                    } else if let Some((elem, count)) = ir.multi_elements() {
+                        let mut st = self.cx.state.borrow_mut();
+                        let mut elems = Vec::with_capacity(usize::from(count));
+                        for idx in 0..count {
+                            let e = self
+                                .emit_val_in(
+                                    &mut st,
+                                    Opcode::ExtractResult,
+                                    InstFlags::NONE,
+                                    elem,
+                                    ValueFlags::NONE,
+                                    &[vid.raw()],
+                                    u16::from(idx),
+                                )
+                                .1;
+                            elems.push(self.ssa(e, elem));
+                        }
+                        Some((ty, elems))
+                    } else {
+                        None
+                    }
                 }
                 WzType::Agg(agg_id) => {
                     let is_opaque = matches!(
@@ -1150,19 +1174,19 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                         }
                         ConstDef::Zero(ty)
                             if matches!(ty, WzType::Agg(_))
-                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair() || ir.is_multi()) =>
                         {
                             ConstAggAction::Zero(*ty)
                         }
                         ConstDef::Undef(ty)
                             if matches!(ty, WzType::Agg(_))
-                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair() || ir.is_multi()) =>
                         {
                             ConstAggAction::Undef(*ty)
                         }
                         ConstDef::Poison(ty)
                             if matches!(ty, WzType::Agg(_))
-                                || matches!(ty, WzType::Ir(ir) if ir.is_pair()) =>
+                                || matches!(ty, WzType::Ir(ir) if ir.is_pair() || ir.is_multi()) =>
                         {
                             ConstAggAction::Poison(*ty)
                         }
@@ -1192,11 +1216,17 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     ) -> Option<(WzType, Vec<WzValue>)> {
         match ty {
             WzType::Ir(ir) => {
-                let (t0, t1) = ir.pair_elements()?;
-                Some((
-                    ty,
-                    vec![mk(self.cx, WzType::Ir(t0)), mk(self.cx, WzType::Ir(t1))],
-                ))
+                if let Some((t0, t1)) = ir.pair_elements() {
+                    Some((
+                        ty,
+                        vec![mk(self.cx, WzType::Ir(t0)), mk(self.cx, WzType::Ir(t1))],
+                    ))
+                } else if let Some((elem, count)) = ir.multi_elements() {
+                    let elems = (0..count).map(|_| mk(self.cx, WzType::Ir(elem))).collect();
+                    Some((ty, elems))
+                } else {
+                    None
+                }
             }
             WzType::Agg(id) => {
                 let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
@@ -1898,6 +1928,32 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 return st.intern_agg_val(logical_ret_ty, vec![self.ssa(e0, t0), self.ssa(e1, t1)]);
             }
 
+            // 3- or 4-unit homogeneous CastTarget struct (e.g. ARM64 HFA/HVA) returned directly in registers.
+            if let Some((elem, count)) = ret_ir_ty.multi_elements() {
+                let saved = self.block;
+                if let Some((then_bb, _)) = invoke_targets {
+                    self.block = then_bb.block;
+                }
+                let mut st = self.cx.state.borrow_mut();
+                let mut elems = Vec::with_capacity(usize::from(count));
+                for idx in 0..count {
+                    let e = self
+                        .emit_val_in(
+                            &mut st,
+                            Opcode::ExtractResult,
+                            InstFlags::NONE,
+                            elem,
+                            ValueFlags::NONE,
+                            &[res_vid.raw()],
+                            u16::from(idx),
+                        )
+                        .1;
+                    elems.push(self.ssa(e, elem));
+                }
+                self.block = saved;
+                return st.intern_agg_val(logical_ret_ty, elems);
+            }
+
             // Direct-returned SoftVec / non-opaque aggregate packed into a single IR scalar (`I8..I128`).
             let is_opaque = matches!(
                 self.cx.state.borrow().agg_types[agg_id.0 as usize],
@@ -1978,7 +2034,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
     }
 
     fn ret(&mut self, v: Self::Value) {
-        let (ret_len, ret0, ret1, synthetic_sret) = {
+        let (rets, synthetic_sret) = {
             let st = self.cx.state.borrow();
             let sig_id = st.func_sig_map[&self.func];
             let def = &st.fn_sigs[sig_id.0 as usize];
@@ -1989,14 +2045,9 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                 };
                 (p, align)
             });
-            let rets = &def.ir_sig.returns;
-            (
-                rets.len(),
-                rets.first().copied().unwrap_or(TypeId::VOID),
-                rets.get(1).copied().unwrap_or(TypeId::VOID),
-                sret,
-            )
+            (def.ir_sig.returns.clone(), sret)
         };
+        let ret_len = rets.len();
 
         if let Some((sret_ptr, align_bytes)) = synthetic_sret {
             let align = Align::from_bytes(u64::from(align_bytes)).unwrap_or(Align::EIGHT);
@@ -2011,14 +2062,15 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             return;
         }
 
-        if ret_len == 2 {
-            let (e0, e1) = if let Some((_, elems)) = self.unpack_agg_elements(v)
-                && elems.len() >= 2
+        if ret_len >= 2 {
+            let vals: Vec<ValueId> = if let Some((_, elems)) = self.unpack_agg_elements(v)
+                && elems.len() >= ret_len
             {
-                (
-                    self.materialize_abi_ir(elems[0]),
-                    self.materialize_abi_ir(elems[1]),
-                )
+                elems
+                    .into_iter()
+                    .take(ret_len)
+                    .map(|e| self.materialize_abi_ir(e))
+                    .collect()
             } else {
                 let raw = self.materialize_ir(v);
                 let mut st = self.cx.state.borrow_mut();
@@ -2027,42 +2079,43 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
                     .defined_func(self.func)
                     .and_then(|f| f.value_type(raw))
                     .unwrap_or(TypeId::INVALID);
-                if ty.is_pair() {
-                    let a = self
-                        .emit_val_in(
-                            &mut st,
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            ret0,
-                            ValueFlags::NONE,
-                            &[raw.raw()],
-                            0,
-                        )
-                        .1;
-                    let b = self
-                        .emit_val_in(
-                            &mut st,
-                            Opcode::ExtractResult,
-                            InstFlags::NONE,
-                            ret1,
-                            ValueFlags::NONE,
-                            &[raw.raw()],
-                            1,
-                        )
-                        .1;
-                    (a, b)
+                if ty.is_pair() || ty.is_multi() {
+                    (0..ret_len)
+                        .map(|idx| {
+                            self.emit_val_in(
+                                &mut st,
+                                Opcode::ExtractResult,
+                                InstFlags::NONE,
+                                rets[idx],
+                                ValueFlags::NONE,
+                                &[raw.raw()],
+                                idx as u16,
+                            )
+                            .1
+                        })
+                        .collect()
                 } else {
-                    let z = st.materialize_hoisted_const(self.func, HoistedConstKey::Zero(ret1));
-                    (raw, z)
+                    let mut out = Vec::with_capacity(ret_len);
+                    out.push(raw);
+                    for &rty in &rets[1..] {
+                        out.push(
+                            st.materialize_hoisted_const(self.func, HoistedConstKey::Zero(rty)),
+                        );
+                    }
+                    out
                 }
             };
             let mut st = self.cx.state.borrow_mut();
-            let e0 = self.coerce_ir_value_in(&mut st, e0, ret0);
-            let e1 = self.coerce_ir_value_in(&mut st, e1, ret1);
-            self.emit_void_in(&mut st, Opcode::Return, InstFlags::NONE, &[e0.raw(), e1.raw()], 0);
+            let raw_ops: Vec<u32> = vals
+                .into_iter()
+                .zip(rets.iter().copied())
+                .map(|(val, rty)| self.coerce_ir_value_in(&mut st, val, rty).raw())
+                .collect();
+            self.emit_void_in(&mut st, Opcode::Return, InstFlags::NONE, &raw_ops, 0);
             return;
         }
 
+        let ret0 = rets[0];
         let val = self.pack_value_to_ir(v, ret0);
         let mut st = self.cx.state.borrow_mut();
         let val = self.coerce_ir_value_in(&mut st, val, ret0);
@@ -4026,6 +4079,19 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
             );
             return self.ssa(r, res_ty);
         }
+        if let Some((elem, count)) = vty.multi_elements()
+            && idx < u64::from(count)
+        {
+            let (_, r) = self.emit_val(
+                Opcode::ExtractResult,
+                InstFlags::NONE,
+                elem,
+                ValueFlags::NONE,
+                &[v.raw()],
+                idx as u16,
+            );
+            return self.ssa(r, elem);
+        }
         agg_val
     }
 
@@ -4480,6 +4546,23 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let v1 = self.load_with_flags(WzType::Ir(t1), p1, al1, flags);
                 self.cx.state.borrow_mut().intern_agg_val(ty, vec![v0, v1])
             }
+            WzType::Ir(multi_ty) if multi_ty.is_multi() => {
+                let (elem, count) = multi_ty.multi_elements().unwrap();
+                let (se, ae) = self.cx.state.borrow().type_size_align(WzType::Ir(elem));
+                let stride = align_up(se, u64::from(ae));
+                let mut elems = Vec::with_capacity(usize::from(count));
+                for idx in 0..u64::from(count) {
+                    let off = idx * stride;
+                    let ep = if off == 0 {
+                        ptr
+                    } else {
+                        self.inbounds_ptradd(ptr, self.cx.const_usize(off))
+                    };
+                    let eal = align.restrict_for_offset(Size::from_bytes(off));
+                    elems.push(self.load_with_flags(WzType::Ir(elem), ep, eal, flags));
+                }
+                self.cx.state.borrow_mut().intern_agg_val(ty, elems)
+            }
             WzType::Agg(id) => {
                 let def = self.cx.state.borrow().agg_types[id.0 as usize].clone();
                 match def {
@@ -4615,6 +4698,22 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 let p1 = self.inbounds_ptradd(ptr, self.cx.const_usize(off1));
                 let al1 = align.restrict_for_offset(Size::from_bytes(off1));
                 self.store_value_with_flags(e1, p1, al1, flags);
+            }
+            WzType::Ir(multi_ty) if multi_ty.is_multi() => {
+                let (elem, count) = multi_ty.multi_elements().unwrap();
+                let (se, ae) = self.cx.state.borrow().type_size_align(WzType::Ir(elem));
+                let stride = align_up(se, u64::from(ae));
+                for idx in 0..u64::from(count) {
+                    let off = idx * stride;
+                    let ep = if off == 0 {
+                        ptr
+                    } else {
+                        self.inbounds_ptradd(ptr, self.cx.const_usize(off))
+                    };
+                    let eal = align.restrict_for_offset(Size::from_bytes(off));
+                    let e = self.extract_value(val, idx);
+                    self.store_value_with_flags(e, ep, eal, flags);
+                }
             }
             WzType::Agg(id) => {
                 if let WzValue::Ssa { val: vid, .. } = val

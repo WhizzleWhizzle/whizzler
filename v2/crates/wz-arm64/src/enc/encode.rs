@@ -317,6 +317,27 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
         need_vec_arr(c, arr);
         return 0x0E00_0800 | (q << 30) | (size << 22) | (rm.hw() << 16) | (opcode << 12) | (rn.hw() << 5) | rd.hw();
     }
+    // Widening multiply-accumulate (`smlal`/`smlal2`/`umlal`/`umlal2`/`smlsl`/`smlsl2`).
+    let wide_mla = match op {
+        Smlal => Some((0u32, 0u32, 0b1000u32)),
+        Smlal2 => Some((1, 0, 0b1000)),
+        Umlal => Some((0, 1, 0b1000)),
+        Umlal2 => Some((1, 1, 0b1000)),
+        Smlsl => Some((0, 0, 0b1010)),
+        Smlsl2 => Some((1, 0, 0b1010)),
+        _ => None,
+    };
+    if let Some((wq, u, opcode)) = wide_mla {
+        c.req(size <= 2, "widening MLA source element must be B/H/S");
+        return 0x0E20_0000
+            | (wq << 30)
+            | (u << 29)
+            | (size << 22)
+            | (rm.hw() << 16)
+            | (opcode << 12)
+            | (rn.hw() << 5)
+            | rd.hw();
+    }
     // Dot product.
     let u = u32::from(op == Udot);
     c.req(matches!(arr, VArr::S2 | VArr::S4), "dot product destination must be 2S/4S");
@@ -753,6 +774,14 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
             let (sz, opc) = fp_mem_fields(size, load);
             ldst_fields(sz, 1, opc, size.log2(), rt.hw(), rn, mode, c)
         }
+        Prfm { prfop, rn, mode } => {
+            c.req(prfop <= 31, "prfm prfop out of 5-bit range");
+            c.req(
+                !matches!(mode, AddrMode::PreIndex(_) | AddrMode::PostIndex(_)),
+                "prfm does not support pre/post-indexed addressing",
+            );
+            ldst_fields(3, 0, 2, 3, u32::from(prfop), rn, mode, c)
+        }
         LoadStorePair {
             op,
             rt,
@@ -848,6 +877,9 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
             rn,
         } => excl(0b10 | size.sf(), 0, 0, 1, c.zr(rs), u32::from(release), c.zr(rt2), c.sp(rn), c.zr(rt)),
         LoadAcquire { size, rt, rn } => excl(size.enc(), 1, 1, 0, 31, 1, 31, c.sp(rn), c.zr(rt)),
+        LoadAcquireRcpc { size, rt, rn } => {
+            ((size.enc() as u32) << 30) | 0x38BF_C000 | ((c.sp(rn) as u32) << 5) | (c.zr(rt) as u32)
+        }
         StoreRelease { size, rt, rn } => excl(size.enc(), 1, 0, 0, 31, 1, 31, c.sp(rn), c.zr(rt)),
         Cas {
             size,

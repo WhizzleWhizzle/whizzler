@@ -55,6 +55,8 @@ pub enum InterpValue {
     },
     /// 2-element pair value `(first, second)`.
     Pair(Box<InterpValue>, Box<InterpValue>),
+    /// 3- or 4-element homogeneous multi-return tuple value.
+    Multi(Vec<InterpValue>),
     /// Structured EH funclet / catch-switch token.
     Token {
         /// Defining pad/switch instruction.
@@ -169,6 +171,9 @@ impl InterpValue {
                 Box::new(Self::zero_of(a)?),
                 Box::new(Self::zero_of(b)?),
             ))
+        } else if let Some((elem, count)) = ty.multi_elements() {
+            let z = Self::zero_of(elem)?;
+            Some(Self::Multi(vec![z; count as usize]))
         } else {
             None
         }
@@ -1500,6 +1505,7 @@ fn assign_call_return(caller: &mut Frame, result_vid: ValueId, mut vals: Vec<Int
                 InterpValue::Pair(Box::new(first), Box::new(second)),
             );
         }
+        3 | 4 => write_reg(caller, result_vid, InterpValue::Multi(vals)),
         _ => {}
     }
 }
@@ -1711,6 +1717,15 @@ fn exec_non_terminator(
             let pair = read_reg(frame, ValueId::new(ops[0]))?;
             match pair {
                 InterpValue::Pair(a, b) => Ok(Some(if inst.aux == 0 { *a } else { *b })),
+                InterpValue::Multi(elems) => elems
+                    .get(inst.aux as usize)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| {
+                        InterpError::InvalidRuntimeState(
+                            "extract_result multi index out of range".to_owned(),
+                        )
+                    }),
                 InterpValue::Poison(_) => Ok(Some(InterpValue::Poison(res_ty))),
                 InterpValue::Undef(_) => Ok(Some(InterpValue::Undef(res_ty))),
                 _ => Err(InterpError::InvalidRuntimeState(
@@ -1824,24 +1839,58 @@ fn exec_non_terminator(
             let dw = res_ty.int_bits().unwrap_or(64);
             Ok(Some(InterpValue::int(bits, dw)))
         }
-        Opcode::ZExt => {
+        Opcode::ZExt | Opcode::SExt => {
             let a = read_reg(frame, ValueId::new(ops[0]))?;
             if matches!(a, InterpValue::Poison(_)) {
                 return Ok(Some(InterpValue::Poison(res_ty)));
             }
-            let (bits, _) = require_int(&a)?;
-            let dw = res_ty.int_bits().unwrap_or(64);
-            Ok(Some(InterpValue::int(bits, dw)))
-        }
-        Opcode::SExt => {
-            let a = read_reg(frame, ValueId::new(ops[0]))?;
-            if matches!(a, InterpValue::Poison(_)) {
-                return Ok(Some(InterpValue::Poison(res_ty)));
+            if matches!(a, InterpValue::Undef(_)) {
+                return Err(InterpError::UndefUse);
+            }
+            let signed = inst.op == Opcode::SExt;
+            if let InterpValue::Vec {
+                bytes: sb,
+                lane: src_lane,
+                ..
+            } = a
+            {
+                let Some((dst_width, dst_lane, lanes)) = res_ty.vec_info() else {
+                    return Err(InterpError::InvalidRuntimeState(
+                        "expected vec dst for vec ext".to_owned(),
+                    ));
+                };
+                let s_bytes = src_lane.bytes() as usize;
+                let d_bytes = dst_lane.bytes() as usize;
+                let s_bits = src_lane.bits() as u8;
+                let mut out = [0u8; 64];
+                for k in 0..usize::from(lanes) {
+                    let mut raw = 0u128;
+                    for j in 0..s_bytes {
+                        raw |= u128::from(sb[k * s_bytes + j]) << (8 * j);
+                    }
+                    let val = if signed {
+                        sign_extend(raw, s_bits) as u128
+                    } else {
+                        raw
+                    };
+                    for j in 0..d_bytes {
+                        out[k * d_bytes + j] = (val >> (8 * j)) as u8;
+                    }
+                }
+                return Ok(Some(InterpValue::Vec {
+                    bytes: out,
+                    width: dst_width,
+                    lane: dst_lane,
+                }));
             }
             let (bits, sw) = require_int(&a)?;
             let dw = res_ty.int_bits().unwrap_or(64);
-            let sext = sign_extend(bits, sw) as u128;
-            Ok(Some(InterpValue::int(sext, dw)))
+            let val = if signed {
+                sign_extend(bits, sw) as u128
+            } else {
+                bits
+            };
+            Ok(Some(InterpValue::int(val, dw)))
         }
         Opcode::PtrToInt => {
             let a = read_reg(frame, ValueId::new(ops[0]))?;

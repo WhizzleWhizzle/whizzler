@@ -674,10 +674,85 @@ impl Lower<'_> {
         }
     }
 
-    /// Exact Granlund–Montgomery / Hacker's Delight magic-multiplier strength reduction
-    /// for constant signed `div`/`rem` by non-power-of-two `|d| >= 3` (`i32` / `i64`).
+    /// Exact strength reduction for constant signed `div`/`rem` (`i32` / `i64`):
+    /// - Power-of-two `|d| = 2^k` (`1 <= k <= bits - 2`): branchless 2–3 instruction `asr`/`add`/`asr`
+    ///   (avoiding 12-cycle hardware `sdiv`), plus 1-instruction `sub/add shifted` for `rem`.
+    /// - Non-power-of-two `|d| >= 3`: Granlund–Montgomery / Hacker's Delight magic-multiplier.
     fn try_magic_sdiv_rem(&mut self, want_rem: bool, bits: u8, ra: VReg, raw_d: u64) -> Option<VReg> {
         let size = if bits == 32 { Size::W } else { Size::X };
+        let (ad_pow2, is_neg_pow2) = if bits == 32 {
+            let d = raw_d as i32;
+            (u64::from(d.unsigned_abs()), d < 0)
+        } else {
+            let d = raw_d as i64;
+            (d.unsigned_abs(), d < 0)
+        };
+        if ad_pow2 >= 2 && ad_pow2.is_power_of_two() && ad_pow2 < (1u64 << (bits - 1)) {
+            let k = ad_pow2.trailing_zeros() as u8;
+            let adj = if k == 1 {
+                let t = self.new_g();
+                self.real(|o| A64Inst::AddSubShifted {
+                    op: AddSubOp::Add,
+                    size,
+                    rd: o.dg(t),
+                    rn: o.ug(ra),
+                    rm: o.ug(ra),
+                    shift: Shift::Lsr,
+                    amount: bits - 1,
+                });
+                t
+            } else {
+                let sign = self.new_g();
+                self.real(|o| A64Inst::asr_imm(size, o.dg(sign), o.ug(ra), bits - 1));
+                let t = self.new_g();
+                self.real(|o| A64Inst::AddSubShifted {
+                    op: AddSubOp::Add,
+                    size,
+                    rd: o.dg(t),
+                    rn: o.ug(ra),
+                    rm: o.ug(sign),
+                    shift: Shift::Lsr,
+                    amount: bits - k,
+                });
+                t
+            };
+            let q_pos = self.new_g();
+            self.real(|o| A64Inst::asr_imm(size, o.dg(q_pos), o.ug(adj), k));
+            let q = if is_neg_pow2 {
+                let neg_q = self.new_g();
+                self.real(|o| A64Inst::AddSubShifted {
+                    op: AddSubOp::Sub,
+                    size,
+                    rd: o.dg(neg_q),
+                    rn: Gpr::ZR,
+                    rm: o.ug(q_pos),
+                    shift: Shift::Lsl,
+                    amount: 0,
+                });
+                neg_q
+            } else {
+                q_pos
+            };
+            if want_rem {
+                let rem = self.new_g();
+                let op = if is_neg_pow2 {
+                    AddSubOp::Add
+                } else {
+                    AddSubOp::Sub
+                };
+                self.real(|o| A64Inst::AddSubShifted {
+                    op,
+                    size,
+                    rd: o.dg(rem),
+                    rn: o.ug(ra),
+                    rm: o.ug(q),
+                    shift: Shift::Lsl,
+                    amount: k,
+                });
+                return Some(rem);
+            }
+            return Some(q);
+        }
         let (mut t, s, adj, d_val) = if bits == 32 {
             let d = raw_d as i32;
             let ad = d.unsigned_abs();
@@ -2190,6 +2265,9 @@ impl Lower<'_> {
             if op == Opcode::Bitcast {
                 return self.lower_vec_bitcast(a, res, st, dt);
             }
+            if matches!(op, Opcode::SExt | Opcode::ZExt) {
+                return self.lower_vec_int_ext(op == Opcode::SExt, a, res);
+            }
             return Err(CodegenError::unsupported(&format!("SIMD {}", op.as_str())));
         }
         if op == Opcode::Bitcast {
@@ -2220,7 +2298,9 @@ impl Lower<'_> {
                         vec![lo, z]
                     }
                 } else if db < sb {
-                    if self.is_low_bits_only(res) && matches!(db, 8 | 16) {
+                    if (self.is_low_bits_only(res) && matches!(db, 8 | 16))
+                        || self.already_zero_extended_to(a, sb, db)
+                    {
                         vec![lo]
                     } else {
                         vec![self.zext_from(lo, db)]
@@ -2232,6 +2312,36 @@ impl Lower<'_> {
         };
         self.set(res, out);
         Ok(())
+    }
+
+    /// Returns `true` if integer value `v` (of width `sb`) is already provably
+    /// zero-extended within `db` bits (`0 <= v < (1 << db)`), allowing `Trunc`
+    /// to skip emitting a redundant `and w, w, #(2^db - 1)` mask.
+    fn already_zero_extended_to(&self, v: ValueId, sb: u8, db: u8) -> bool {
+        if db == 0 || db >= 64 {
+            return false;
+        }
+        let dst_mask = (1u64 << db) - 1;
+        let Some(def) = self.def_inst(v) else {
+            return false;
+        };
+        let ops = self.f.inst_raw_operands(def);
+        match def.op {
+            Opcode::And if ops.len() >= 2 => {
+                self.ir_const_int(ValueId::new(ops[1]))
+                    .is_some_and(|c| (c as u64) <= dst_mask)
+                    || self
+                        .ir_const_int(ValueId::new(ops[0]))
+                        .is_some_and(|c| (c as u64) <= dst_mask)
+            }
+            Opcode::LShr if ops.len() >= 2 => self
+                .ir_const_int(ValueId::new(ops[1]))
+                .is_some_and(|sh| sh < u128::from(sb) && (sb as u128 - sh) <= u128::from(db)),
+            Opcode::ZExt if !ops.is_empty() => {
+                int_bits(self.ty(ValueId::new(ops[0]))).is_some_and(|ib| ib <= db)
+            }
+            _ => false,
+        }
     }
 
     fn lower_bitcast(&mut self, a: ValueId, res: ValueId, st: TypeId, dt: TypeId) -> Result<(), CodegenError> {
@@ -2826,7 +2936,7 @@ impl Lower<'_> {
             return None;
         }
         let bits = int_bits(self.ty(res))?;
-        if bits != 32 && bits != 64 {
+        if !matches!(bits, 8 | 16 | 32 | 64) {
             return None;
         }
         let size = sz(bits);
@@ -2839,7 +2949,8 @@ impl Lower<'_> {
 
         match inst.op {
             Opcode::And => {
-                // (x >> lsb) & ((1 << width) - 1) -> ubfx
+                // (x >> lsb) & ((1 << width) - 1) -> ubfx (exact for 8/16/32/64-bit
+                // canonical zero-extended values whenever `lsb + width <= bits`).
                 for (lhs, rhs) in [(a, b), (b, a)] {
                     let Some(m) = self.ir_const_int(rhs) else {
                         continue;
@@ -2877,7 +2988,7 @@ impl Lower<'_> {
                 }
                 None
             }
-            Opcode::LShr | Opcode::AShr => {
+            Opcode::LShr | Opcode::AShr if bits == 32 || bits == 64 => {
                 // (x << s1) >>u/s s2 -> ubfx / sbfx
                 let s2 = self.ir_const_int(b)? as u64;
                 if s2 == 0 || s2 >= u64::from(bits) || !self.is_single_use_in_block(a, bb) {
@@ -2913,7 +3024,7 @@ impl Lower<'_> {
                     })
                 }
             }
-            Opcode::Or | Opcode::Add => {
+            Opcode::Or | Opcode::Add if bits == 32 || bits == 64 => {
                 // 1. `(hi << (W - k)) | (lo >> k)` or `(hi << (W - k)) + (lo >> k)` -> `extr`
                 for (lhs, rhs) in [(a, b), (b, a)] {
                     if !self.is_single_use_in_block(lhs, bb)

@@ -2,9 +2,9 @@
 
 These rules apply to every AI agent and contributor making changes in this repository.
 
-## Mandatory Pre-Commit Benchmark & Parity Gate
+## Mandatory Pre-Push Benchmark & Parity Gate
 
-Before committing **any** change to compiler optimization, lowering, LTO, codegen, object emission (`v2/crates/*`), or the build conductor / depot / daemon (`crates/*`), you **must** rebuild and deploy the local binaries and run the benchmark and parity checks below to prove there are **zero runtime, compile-time, or correctness regressions**:
+Local commits do **not** require running the benchmark or parity gate. Before **pushing** any change to compiler optimization, lowering, LTO, codegen, object emission (`v2/crates/*`), or the build conductor / depot / daemon (`crates/*`), you **must** rebuild and deploy the local binaries and run the benchmark and parity checks below to prove there are **zero runtime, compile-time, or correctness regressions**:
 
 ### 1. Rebuild and deploy locally (before benchmarking)
 Use the pinned nightly toolchain (`nightly-2026-11-13`):
@@ -38,14 +38,14 @@ Use the pinned nightly toolchain (`nightly-2026-11-13`):
 - `cargo test --manifest-path v2/crates/wz-mir/Cargo.toml --lib`
 - `WHIZZLER_BACKEND_PLUGIN=... WHIZZLER_DAEMON_BIN=... cargo test -p whizzler-conductor --test llvm_diff_gate --locked`
 
-### 4. Automated Git pre-commit regression & docs freshness hook
-This repository ships an automated pre-commit regression and documentation freshness gate in `.githooks/pre-commit` backed by `scripts/bench_gate.py` and `bench/baselines.json`:
+### 4. Automated Git pre-push regression & docs freshness hook
+This repository ships an automated pre-push regression and documentation freshness gate in `.githooks/pre-push` backed by `scripts/bench_gate.py` and `bench/baselines.json` (commits are intentionally ungated):
 - Enable it once per checkout: `git config core.hooksPath .githooks`
-- On **every commit**, the hook verifies `docs/benchmarks.md` matches `bench/baselines.json` (`python3 scripts/bench_gate.py --check-docs`) with zero stale pre-tuning figures.
-- Whenever staged changes touch `v2/crates/**/*.rs` or `crates/**/*.rs`, the hook also blocks commits if deployed binaries are stale or if `bench/assembly`, `bfs_maze`, `levenshtein`, or `helix` cold release regresses against `bench/baselines.json`.
+- On **every push**, the hook verifies `docs/benchmarks.md` matches `bench/baselines.json` (`python3 scripts/bench_gate.py --check-docs`) with zero stale pre-tuning figures.
+- Whenever pushed commits touch `v2/crates/**/*.rs` or `crates/**/*.rs`, the hook also blocks pushes if deployed binaries are stale or if `bench/assembly`, `bfs_maze`, `levenshtein`, or `helix` cold release regresses against `bench/baselines.json`.
 - After verifying a genuine speedup, ratchet the baseline and sync `docs/benchmarks.md` automatically with `python3 scripts/bench_gate.py --helix --update-baseline` (or `python3 scripts/bench_gate.py --sync-docs --crates-json bench/out/crates_main_macos.json` after running `bench/crates.py`).
 
-Do **not** commit if any benchmark above regresses materially—profile, fix the root cause, and re-measure first.
+Do **not** push if any benchmark above regresses materially—profile, fix the root cause, and re-measure first.
 
 ## Commit & Workspace Hygiene
 - Never touch unrelated directories owned by sibling sessions (for example `demos/`).

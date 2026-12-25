@@ -977,20 +977,36 @@ impl Emitter<'_> {
                 });
             } else {
                 // Darwin probe protocol: size in bytes in x9; ___chkstk_darwin touches
-                // every page below sp and preserves all registers (including x9) except x16/x17.
+                // every page below sp. Do not reuse x9 after the call: statically linked
+                // `___chkstk_darwin_probe` implementations decrement x9 in place during
+                // their 4 KiB page loop, leaving x9 <= 0x1000 on return.
                 for i in materialize_imm64(Gpr::new(9), total, Size::X).iter() {
                     a.emit(*i);
                 }
                 a.bl_sym(chkstk, 0);
-                a.emit(A64Inst::AddSubExtended {
-                    op: AddSubOp::Sub,
-                    size: Size::X,
-                    rd: Gpr::SP,
-                    rn: Gpr::SP,
-                    rm: Gpr::new(9),
-                    extend: Extend::Uxtx,
-                    amount: 0,
-                });
+                if total & 0xfff == 0 && (total >> 12) < 4096 {
+                    a.emit(A64Inst::AddSubImm {
+                        op: AddSubOp::Sub,
+                        size: Size::X,
+                        rd: Gpr::SP,
+                        rn: Gpr::SP,
+                        imm12: (total >> 12) as u16,
+                        lsl12: true,
+                    });
+                } else {
+                    for i in materialize_imm64(X17, total, Size::X).iter() {
+                        a.emit(*i);
+                    }
+                    a.emit(A64Inst::AddSubExtended {
+                        op: AddSubOp::Sub,
+                        size: Size::X,
+                        rd: Gpr::SP,
+                        rn: Gpr::SP,
+                        rm: X17,
+                        extend: Extend::Uxtx,
+                        amount: 0,
+                    });
+                }
             }
         } else if total > 0 {
             if total < 4096 {
@@ -1269,6 +1285,7 @@ impl Emitter<'_> {
                     clear(&mut self.gpr_imm_cache, rn);
                 }
             }
+            A64Inst::Prfm { .. } => {}
             A64Inst::LoadStorePair {
                 op,
                 rt,
@@ -1290,7 +1307,9 @@ impl Emitter<'_> {
                     clear(&mut self.gpr_imm_cache, rn);
                 }
             }
-            A64Inst::LoadExclusive { rt, .. } | A64Inst::LoadAcquire { rt, .. } => {
+            A64Inst::LoadExclusive { rt, .. }
+            | A64Inst::LoadAcquire { rt, .. }
+            | A64Inst::LoadAcquireRcpc { rt, .. } => {
                 clear(&mut self.gpr_imm_cache, rt);
             }
             A64Inst::StoreExclusive { rs, .. } | A64Inst::StoreExclusivePair { rs, .. } => {
@@ -3483,6 +3502,42 @@ impl Emitter<'_> {
                         _ => unreachable!("inline asm load/store reg class mismatch"),
                     }
                 }
+                AsmStep::Prfm {
+                    prfop,
+                    rn,
+                    off,
+                    unscaled,
+                } => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    let (eff_rn, mode) = match off {
+                        AsmMemOff::Imm(offset) if unscaled && (-256..=255).contains(&offset) => {
+                            (rn, AddrMode::Unscaled(offset as i16))
+                        }
+                        AsmMemOff::Imm(offset) => {
+                            self.x17_sp_base = None;
+                            let res = self.addr(rn, 8, offset);
+                            self.x17_sp_base = None;
+                            res
+                        }
+                        AsmMemOff::Reg {
+                            rm,
+                            extend,
+                            shifted,
+                        } => (
+                            rn,
+                            AddrMode::Reg {
+                                rm: self.resolve_asm_gpr(i, rm),
+                                extend,
+                                shifted,
+                            },
+                        ),
+                    };
+                    self.a.emit(A64Inst::Prfm {
+                        prfop,
+                        rn: eff_rn,
+                        mode,
+                    });
+                }
                 AsmStep::VMov { rd, rn } => {
                     let rd = self.resolve_asm_fpr(i, rd);
                     let rn = self.resolve_asm_fpr(i, rn);
@@ -3887,6 +3942,7 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
             (is_load && gpr_is_x17_or_sp(rt)) || addr_mode_writes_x17_or_sp(rn, mode)
         }
         A64Inst::LoadStoreFp { rn, mode, .. } => addr_mode_writes_x17_or_sp(rn, mode),
+        A64Inst::Prfm { .. } => false,
         A64Inst::LoadStorePair {
             op,
             rt,
@@ -3900,7 +3956,9 @@ fn a64_writes_x17_or_sp(inst: &A64Inst) -> bool {
                 || pair_mode_writes_x17_or_sp(rn, mode)
         }
         A64Inst::LoadStorePairFp { rn, mode, .. } => pair_mode_writes_x17_or_sp(rn, mode),
-        A64Inst::LoadExclusive { rt, .. } | A64Inst::LoadAcquire { rt, .. } => {
+        A64Inst::LoadExclusive { rt, .. }
+        | A64Inst::LoadAcquire { rt, .. }
+        | A64Inst::LoadAcquireRcpc { rt, .. } => {
             gpr_is_x17_or_sp(rt)
         }
         A64Inst::StoreExclusive { rs, .. } | A64Inst::StoreExclusivePair { rs, .. } => {
@@ -4836,7 +4894,24 @@ fn extract_inst_effects(
                 I::VecBinary { op, rd, rn, rm, .. } => {
                     eff.read_fp(rn);
                     eff.read_fp(rm);
-                    if matches!(op, VecBinOp::Mla | VecBinOp::Mls) {
+                    if matches!(
+                        op,
+                        VecBinOp::Mla
+                            | VecBinOp::Mls
+                            | VecBinOp::Smlal
+                            | VecBinOp::Smlal2
+                            | VecBinOp::Umlal
+                            | VecBinOp::Umlal2
+                            | VecBinOp::Smlsl
+                            | VecBinOp::Smlsl2
+                            | VecBinOp::Sdot
+                            | VecBinOp::Udot
+                            | VecBinOp::Fmla
+                            | VecBinOp::Fmls
+                            | VecBinOp::Bsl
+                            | VecBinOp::Bit
+                            | VecBinOp::Bif
+                    ) {
                         eff.read_fp(rd);
                     }
                     eff.write_fp(rd);
@@ -7882,7 +7957,7 @@ mod tests {
     }
 
     #[test]
-    fn darwin_chkstk_reuses_x9_without_rematerializing_x17() {
+    fn darwin_chkstk_does_not_reuse_x9() {
         let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let m = wz_ir::Module::new(target);
         let ctx = crate::ModuleCtx {
@@ -7900,60 +7975,76 @@ mod tests {
         let mi = crate::isel::ModuleInfo::new(&m, &ctx);
         let vc = VCode::default();
         let alloc = AllocOutput::default();
-        let layout = FrameLayout {
-            os: Os::MacOs,
-            locals_size: 0x2_0000,
-            ..FrameLayout::default()
+        let emit_prologue_words = |locals_size: u64| -> Vec<u32> {
+            let layout = FrameLayout {
+                os: Os::MacOs,
+                locals_size,
+                ..FrameLayout::default()
+            };
+            let mut e = Emitter {
+                a: Assembler::new(),
+                vc: &vc,
+                alloc: &alloc,
+                layout: &layout,
+                format: ObjectFormat::MachO,
+                labels: Vec::new(),
+                resolved_target: Vec::new(),
+                next_emitted: Vec::new(),
+                invoke_sites: Vec::new(),
+                non_invoke_call_labels: Vec::new(),
+                epilog_labels: Vec::new(),
+                slow_epilog_spans: Vec::new(),
+                post_index: Vec::new(),
+                pair_inst: Vec::new(),
+                copy_dyn_32_sym: None,
+                nounwind_syms: None,
+                has_inline_asm: false,
+                dedup_traps: true,
+                opt_cache_enabled: true,
+                min_opt_offset: 0,
+                last_trap_imm: None,
+                last_was_call: false,
+                last_code_block: 0,
+                has_jump_table: false,
+                x17_sp_base: None,
+                gpr_imm_cache: [None; 31],
+            };
+            let _ = e.prologue(SymRef(42));
+            let out = e.a.finish().expect("chkstk finish");
+            out.code
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect()
         };
-        let mut e = Emitter {
-            a: Assembler::new(),
-            vc: &vc,
-            alloc: &alloc,
-            layout: &layout,
-            format: ObjectFormat::MachO,
-            labels: Vec::new(),
-            resolved_target: Vec::new(),
-            next_emitted: Vec::new(),
-            invoke_sites: Vec::new(),
-            non_invoke_call_labels: Vec::new(),
-            epilog_labels: Vec::new(),
-            slow_epilog_spans: Vec::new(),
-            post_index: Vec::new(),
-            pair_inst: Vec::new(),
-            copy_dyn_32_sym: None,
-            nounwind_syms: None,
-            has_inline_asm: false,
-            dedup_traps: true,
-            opt_cache_enabled: true,
-            min_opt_offset: 0,
-            last_trap_imm: None,
-            last_was_call: false,
-            last_code_block: 0,
-            has_jump_table: false,
-            x17_sp_base: None,
-            gpr_imm_cache: [None; 31],
-        };
-        let _ = e.prologue(SymRef(42));
-        let out = e.a.finish().expect("chkstk finish");
-        let ws: Vec<u32> = out
-            .code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        let expected_sub = crate::enc::encode(&A64Inst::AddSubExtended {
+
+        // Page-aligned 0x2_0000: uses shifted immediate `sub sp, sp, #0x20, lsl #12` (never x9).
+        let ws_aligned = emit_prologue_words(0x2_0000);
+        let expected_aligned_sub = crate::enc::encode(&A64Inst::AddSubImm {
             op: AddSubOp::Sub,
             size: Size::X,
             rd: Gpr::SP,
             rn: Gpr::SP,
-            rm: Gpr::new(9),
+            imm12: 0x20,
+            lsl12: true,
+        });
+        assert_eq!(ws_aligned.len(), 5, "expected 5 prologue instructions: {ws_aligned:#x?}");
+        assert_eq!(ws_aligned[4], expected_aligned_sub, "expected sub sp, sp, #0x20, lsl #12");
+
+        // Non-page-aligned 0x3870: rematerializes total in x17 and emits `sub sp, sp, x17`.
+        let ws_unaligned = emit_prologue_words(0x3870);
+        let expected_unaligned_sub = crate::enc::encode(&A64Inst::AddSubExtended {
+            op: AddSubOp::Sub,
+            size: Size::X,
+            rd: Gpr::SP,
+            rn: Gpr::SP,
+            rm: X17,
             extend: Extend::Uxtx,
             amount: 0,
         });
-        // stp x29, x30, [sp, #-16]!; mov x29, sp; movz x9, #2, lsl #16; bl ___chkstk_darwin; sub sp, sp, x9
-        assert_eq!(ws.len(), 5, "expected 5 prologue instructions (no x17 remat): {ws:#x?}");
-        assert_eq!(ws[4], expected_sub, "expected sub sp, sp, x9");
+        assert_eq!(ws_unaligned.len(), 6, "expected 6 prologue instructions: {ws_unaligned:#x?}");
+        assert_eq!(ws_unaligned[5], expected_unaligned_sub, "expected sub sp, sp, x17");
         let _ = mi;
     }
 }
