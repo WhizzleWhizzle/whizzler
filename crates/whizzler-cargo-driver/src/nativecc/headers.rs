@@ -386,6 +386,21 @@ fn unique_includers(facts: &ShadowFacts<'_>) -> Vec<LadderDir> {
     out
 }
 
+fn earlier_shadow_dirs<'a>(
+    includers: &'a [LadderDir],
+    missing: &'a [LadderDir],
+    before: &'a [LadderDir],
+    project: &'a [LadderDir],
+    in_project: bool,
+) -> Vec<&'a LadderDir> {
+    let mut earlier: Vec<&'a LadderDir> =
+        includers.iter().chain(missing).chain(before).collect();
+    if !in_project {
+        earlier.extend(project.iter().filter(|&p| !before.contains(p)));
+    }
+    earlier
+}
+
 /// Like [`shadow_marks`], but collapses clean-relative candidates under missing search
 /// directories or missing subdirectory prefixes to a single absent mark at the highest
 /// missing prefix before materializing full leaf paths.
@@ -409,11 +424,7 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
             let Some(spelling) = spelling_in(&header.path, rung) else { continue };
             let clean_rel = is_clean_relative(&spelling);
             let in_project = project.iter().any(|p| p.dir == rung.dir);
-            let mut earlier: Vec<&LadderDir> =
-                includers.iter().chain(&missing).chain(&facts.ladder.rungs[..at]).collect();
-            if !in_project {
-                earlier.extend(project.iter());
-            }
+            let earlier = earlier_shadow_dirs(&includers, &missing, &facts.ladder.rungs[..at], &project, in_project);
             for dir in earlier {
                 if clean_rel && sealed_set.contains(dir.dir.as_str()) {
                     continue;
@@ -830,5 +841,16 @@ End of search list.\n";
         assert!(!asked.contains(&"src/ang.h".to_string()));
         assert!(asked.contains(&"src/quo.h".to_string()));
         assert!(asked.contains(&"inc/quo.h".to_string()));
+    }
+
+    #[test]
+    fn nativecc_earlier_shadow_dirs_skips_project_dirs_already_in_rungs_before() {
+        let inc = LadderDir { dir: "inc".into(), framework: false };
+        let fw_inc = LadderDir { dir: "inc".into(), framework: true };
+        let late = LadderDir { dir: "late".into(), framework: false };
+        let before = vec![inc.clone()];
+        let project = vec![inc.clone(), fw_inc.clone(), late.clone()];
+        let earlier = earlier_shadow_dirs(&[], &[], &before, &project, false);
+        assert_eq!(earlier, vec![&inc, &fw_inc, &late]);
     }
 }

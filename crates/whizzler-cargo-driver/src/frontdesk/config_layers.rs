@@ -80,6 +80,37 @@ impl ConfigLayers {
         self.docs.iter().any(|doc| doc.get("build").and_then(|b| b.get("incremental")).is_some())
     }
 
+    /// Resolves the effective Cargo `[env]` value for `name`, honouring Cargo's
+    /// layer precedence (`--config` > nearest `.cargo/config{,.toml}` > `$CARGO_HOME`)
+    /// and `force = true` semantics (non-forced entries yield to a process `env` entry
+    /// of the same name, even if empty).
+    pub fn effective_env_value(&self, name: &str, env: &ConductorEnv) -> Option<String> {
+        let mut config_val: Option<(String, bool)> = None;
+        for doc in &self.docs {
+            let Some(item) = doc.get("env").and_then(|e| e.get(name)) else {
+                continue;
+            };
+            if let Some(s) = item.as_str() {
+                config_val = Some((s.to_owned(), false));
+                break;
+            }
+            if let Some(table) = item.as_table_like()
+                && let Some(s) = table.get("value").and_then(Item::as_str)
+            {
+                let force = table.get("force").and_then(Item::as_bool).unwrap_or(false);
+                config_val = Some((s.to_owned(), force));
+                break;
+            }
+        }
+        if let Some((val, true)) = config_val {
+            return Some(val);
+        }
+        if let Some(os_val) = env.get(name) {
+            return Some(os_val.to_string_lossy().into_owned());
+        }
+        config_val.map(|(val, _)| val)
+    }
+
     /// Every flag word of `build.rustflags`, `build.rustdocflags` and each
     /// `target.<triple or cfg>.rustflags`, across all layers.
     pub fn flag_words(&self) -> Vec<String> {
@@ -247,6 +278,42 @@ mod tests {
         let from_walk = ConfigLayers::gather(&sub, Some(&home), &[]);
         assert_eq!(from_disc.chooses_incremental(), from_walk.chooses_incremental());
         assert_eq!(from_disc.flag_words(), from_walk.flag_words());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn effective_env_value_honors_layer_precedence_and_force_semantics() {
+        let base = crate::chores::burrow::scratch_den("env-layers");
+        crate::chores::burrow::plant_files(
+            &base,
+            &[
+                ("home/config.toml", b"[env]\nHOST_CC = \"kache cc\"\nCC_KNOWN_WRAPPER_CUSTOM = \"kache\"\nFORCED_CC = { value = \"sccache cc\", force = true }\n"),
+                ("p/.cargo/config.toml", b"[env]\nHOST_CC = \"cc\"\n"),
+            ],
+        );
+        let project = base.join("p");
+        let home = base.join("home");
+        let empty = ConductorEnv::default();
+        let layers = ConfigLayers::gather(&project, Some(&home), &[]);
+        // Nearest project config overrides CARGO_HOME.
+        assert_eq!(layers.effective_env_value("HOST_CC", &empty).as_deref(), Some("cc"));
+        assert_eq!(layers.effective_env_value("CC_KNOWN_WRAPPER_CUSTOM", &empty).as_deref(), Some("kache"));
+        assert_eq!(layers.effective_env_value("FORCED_CC", &empty).as_deref(), Some("sccache cc"));
+
+        // Non-forced config yields to process env (even when empty), while `force = true` wins.
+        let mut proc_env = ConductorEnv::default();
+        proc_env.set("CC_KNOWN_WRAPPER_CUSTOM", "");
+        proc_env.set("FORCED_CC", "clang");
+        assert_eq!(layers.effective_env_value("CC_KNOWN_WRAPPER_CUSTOM", &proc_env).as_deref(), Some(""));
+        assert_eq!(layers.effective_env_value("FORCED_CC", &proc_env).as_deref(), Some("sccache cc"));
+
+        // `--config` CLI override takes top precedence.
+        let cli_layers = ConfigLayers::gather(
+            &project,
+            Some(&home),
+            &[OsString::from("--config"), OsString::from("env.CC_KNOWN_WRAPPER_CUSTOM=\"\"")],
+        );
+        assert_eq!(cli_layers.effective_env_value("CC_KNOWN_WRAPPER_CUSTOM", &empty).as_deref(), Some(""));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

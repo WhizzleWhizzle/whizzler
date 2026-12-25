@@ -3,11 +3,40 @@
 //! assembler includes, `__builtin_FILE`, clang module and GCC PCH pragmas), plus the
 //! `__has_include` probes whose answers depend on files that may not exist.
 
+use std::sync::LazyLock;
+
 use memchr::memmem;
 
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::nativecc::argscan::WALLCLOCK_MACRO_NAMES;
+
+static FIND_DOUBLE_UNDERSCORE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__"));
+static FIND_DATE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__DATE__"));
+static FIND_TIME: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__TIME__"));
+static FIND_TIMESTAMP: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__TIMESTAMP__"));
+static FIND_HAS_EMBED: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__has_embed"));
+static FIND_BUILTIN_FILE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__builtin_FILE"));
+static FIND_HAS_INCLUDE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"__has_include"));
+static FIND_INCBIN: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b".incbin"));
+static FIND_INCLUDE_ASM: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b".include"));
+static FIND_CLANG: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"clang"));
+static FIND_MODULE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"module"));
+static FIND_PCH_PREPROCESS: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"pch_preprocess"));
+static FIND_BLOCK_END: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"*/"));
 
 /// Variables that feed the compiler options, inputs or outputs we cannot see.
 pub const UNSEEN_COMPILER_VARS: &[&str] = &[
@@ -114,13 +143,18 @@ fn has_directive(bytes: &[u8], word: &[u8]) -> bool {
 
 /// `.incbin` / `.include` followed by blanks and a quote (assembler or inline asm).
 fn has_asm_include(bytes: &[u8]) -> bool {
-    [&b".incbin"[..], &b".include"[..]].iter().any(|word| {
-        memmem::find_iter(bytes, word).any(|at| {
-            let after = at + word.len();
-            let next = skip_blanks(bytes, after);
-            next > after && bytes.get(next).is_some_and(|b| matches!(b, b'"' | b'<' | b'\\'))
+    if memchr::memchr(b'.', bytes).is_none() {
+        return false;
+    }
+    [(&*FIND_INCBIN, b".incbin".len()), (&*FIND_INCLUDE_ASM, b".include".len())]
+        .into_iter()
+        .any(|(finder, len)| {
+            finder.find_iter(bytes).any(|at| {
+                let after = at + len;
+                let next = skip_blanks(bytes, after);
+                next > after && bytes.get(next).is_some_and(|b| matches!(b, b'"' | b'<' | b'\\'))
+            })
         })
-    })
 }
 
 fn skip_line_continuation(bytes: &[u8], at: usize) -> Option<usize> {
@@ -135,7 +169,7 @@ fn skip_line_continuation(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    match memmem::find(&bytes[start + 2..], b"*/") {
+    match FIND_BLOCK_END.find(&bytes[start + 2..]) {
         Some(rel) => start + 2 + rel + 2,
         None => bytes.len(),
     }
@@ -340,7 +374,7 @@ fn matches_pragma_operator_clang_module(bytes: &[u8], after_op: usize) -> bool {
 /// Real `#pragma clang module ...` directives and `_Pragma("clang module ...")` operators,
 /// ignoring line/block comments and ordinary string literals.
 fn has_clang_module_pragma(bytes: &[u8]) -> bool {
-    if memmem::find(bytes, b"clang").is_none() || memmem::find(bytes, b"module").is_none() {
+    if FIND_CLANG.find(bytes).is_none() || FIND_MODULE.find(bytes).is_none() {
         return false;
     }
     let mut i = 0;
@@ -412,24 +446,32 @@ fn has_clang_module_pragma(bytes: &[u8]) -> bool {
 /// Why this text must not be cached, if anything. `source` adds the rules that only
 /// apply to the compiled file itself (`__builtin_FILE`).
 pub fn text_taint(bytes: &[u8], source: bool) -> Option<&'static str> {
-    for clock in WALLCLOCK_MACRO_NAMES {
-        if memmem::find(bytes, clock.as_bytes()).is_some() {
-            return Some(clock);
+    debug_assert_eq!(WALLCLOCK_MACRO_NAMES, ["__DATE__", "__TIME__", "__TIMESTAMP__"]);
+    let has_dunder = FIND_DOUBLE_UNDERSCORE.find(bytes).is_some();
+    if has_dunder {
+        if FIND_DATE.find(bytes).is_some() {
+            return Some(WALLCLOCK_MACRO_NAMES[0]);
+        }
+        if FIND_TIME.find(bytes).is_some() {
+            return Some(WALLCLOCK_MACRO_NAMES[1]);
+        }
+        if FIND_TIMESTAMP.find(bytes).is_some() {
+            return Some(WALLCLOCK_MACRO_NAMES[2]);
         }
     }
-    if has_directive(bytes, b"embed") || memmem::find(bytes, b"__has_embed").is_some() {
+    if has_directive(bytes, b"embed") || (has_dunder && FIND_HAS_EMBED.find(bytes).is_some()) {
         return Some("#embed");
     }
     if has_asm_include(bytes) {
         return Some("an assembler .incbin/.include");
     }
-    if source && memmem::find(bytes, b"__builtin_FILE").is_some() {
+    if source && has_dunder && FIND_BUILTIN_FILE.find(bytes).is_some() {
         return Some("__builtin_FILE");
     }
     if has_clang_module_pragma(bytes) {
         return Some("#pragma clang module");
     }
-    if memmem::find(bytes, b"pch_preprocess").is_some() {
+    if FIND_PCH_PREPROCESS.find(bytes).is_some() {
         return Some("a GCC PCH pragma");
     }
     None
@@ -446,7 +488,7 @@ pub struct IncludeProbe {
 /// one is computed from a macro (its answer cannot be recorded).
 pub fn include_probes(bytes: &[u8]) -> Result<Vec<IncludeProbe>, String> {
     let mut found = Vec::new();
-    for at in memmem::find_iter(bytes, b"__has_include") {
+    for at in FIND_HAS_INCLUDE.find_iter(bytes) {
         let mut next = at + b"__has_include".len();
         if bytes[next..].starts_with(b"_next") {
             next += 5;
